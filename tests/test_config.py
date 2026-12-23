@@ -737,6 +737,31 @@ class TestKTableFileName:
             assert f"/.{name}.*.tmp" in ignored
 
 
+class TestModelRowWeights:
+    """How much each training row counts, and the weighting test's own folder."""
+
+    def test_the_choices_and_the_shipped_numbers(self):
+        # "hour" comes first: model_lab reads the first choice as the one that
+        # weights nothing
+        assert config.MODEL_ROW_WEIGHT_CHOICES == (
+            "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
+        assert config.MODEL_ROW_WEIGHTS in config.MODEL_ROW_WEIGHT_CHOICES
+        assert config.MODEL_WEIGHT_MIN_LIFE_HOURS == 24
+        assert config.MODEL_PAIR_ROW_CAP == 16
+
+    def test_the_file_format_did_not_change_with_them(self):
+        # A new format would give every model a new key and make live runs
+        # refuse every model file already saved
+        assert config.MODEL_FILE_FORMAT == "model-file-v1"
+
+    def test_git_ignores_the_weighting_test_s_folder(self):
+        assert config.MODEL_WEIGHT_TEST_DIR == (
+            config.PROJECT_ROOT / config.MODEL_WEIGHT_TEST_DIRNAME)
+        ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(
+            encoding="utf-8").splitlines()
+        assert f"/{config.MODEL_WEIGHT_TEST_DIRNAME}/" in ignored
+
+
 class TestPairDataFile:
     """
     The pair database's file, its format text, what git leaves out for it and

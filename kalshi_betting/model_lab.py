@@ -98,6 +98,14 @@ Notes:
       gives a month the same rows. Rows after contract A's stated
       deadline has passed, while A's market is still open, are kept: a live
       run sees the same rows for a pair the finder still lists.
+    - Row weights. config.MODEL_ROW_WEIGHTS says how much each training row
+      counts. "hour" (the default) counts every row the same and passes the
+      libraries no weights at all, since even weights of 1 can change a
+      model's forecasts. Every other choice starts from 1 / the pair's
+      planned hours (_row_weights), keeps the rows that count more with a
+      higher chance (_choose_rows, by the same draw), and passes the weights
+      to the model, to its calibration and to the neural network's column
+      importance. Filling empty values and scaling columns stay unweighted.
     - Columns. Each month's model reads the database's model input columns
       (its meta table's list, every value from candles at or before the
       hour), less each one-hot column (one Kalshi category or tag on one
@@ -122,7 +130,8 @@ Notes:
       learns a month's model only when all its rows are before that month.
     - Reuse. A month model's key is a SHA-256 of its kind, month, settings,
       seed, columns, training rows and outcomes, calibration split, library
-      versions and file format. A later run trains a month again only when
+      versions and file format, and, unless every row counts the same, of
+      how its rows were weighted. A later run trains a month again only when
       its key changed (or its file is missing), and then scores all its
       hours again; otherwise it scores only the hours with no forecast yet,
       or whose values changed. A final model is reused the same way while
@@ -159,7 +168,7 @@ import time
 import traceback
 import warnings
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -186,6 +195,13 @@ _BREAK_EVEN_COLUMN = "break_even"
 _BUYABLE_COLUMN = "buyable"
 # The label a final model's key is made under, in place of a month
 _FINAL_LABEL = "final"
+# The one choice of config.MODEL_ROW_WEIGHT_CHOICES that weights nothing: every
+# training row counts the same, as in every model trained before the choice existed
+_EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
+# The start of scikit-learn's warning that the frozen model takes no weights.
+# It has already learned, so only the calibration needs them
+_FROZEN_WEIGHTS_WARNING = "Since FrozenEstimator does not appear to accept sample_weight"
+_HOUR = 3_600
 # The row set of scored_rows that reads the scores' sample of every test
 # hour: the first of config.MODEL_ROW_SETS ("all"); the other ("monday")
 # reads the test hours at a Monday checkpoint
@@ -460,6 +476,9 @@ class _Constants:
         range_level (float): config.MODEL_RANGE_LEVEL.
         resamples (int): config.MODEL_BOOTSTRAP_RESAMPLES.
         metric_bins (int): config.MODEL_METRIC_BINS.
+        row_weights (str): config.MODEL_ROW_WEIGHTS.
+        weight_min_life_hours (int): config.MODEL_WEIGHT_MIN_LIFE_HOURS.
+        pair_row_cap (int): config.MODEL_PAIR_ROW_CAP.
     """
     settle_days: int
     max_rows: int
@@ -478,6 +497,9 @@ class _Constants:
     range_level: float
     resamples: int
     metric_bins: int
+    row_weights: str
+    weight_min_life_hours: int
+    pair_row_cap: int
 
 
 def _constants_now() -> _Constants:
@@ -491,8 +513,11 @@ def _constants_now() -> _Constants:
     Raises:
         ValueError: If a count is not a whole number of at least 1 (the
             settle days and the event and pair gates may be 0), a share or
-            level is not between 0 and 1, or MODEL_PARAMS does not hold a
-            dict for exactly the kinds of config.MODEL_KINDS.
+            level is not between 0 and 1, MODEL_PARAMS does not hold a
+            dict for exactly the kinds of config.MODEL_KINDS,
+            MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
+            or it is "pair_leaf" while the random forest's smallest leaf is
+            not a whole number of rows.
     """
     params = config.MODEL_PARAMS
     if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
@@ -512,7 +537,9 @@ def _constants_now() -> _Constants:
         permutation_rows=config.MODEL_PERMUTATION_ROWS,
         permutation_repeats=config.MODEL_PERMUTATION_REPEATS,
         range_level=config.MODEL_RANGE_LEVEL, resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
-        metric_bins=config.MODEL_METRIC_BINS)
+        metric_bins=config.MODEL_METRIC_BINS, row_weights=config.MODEL_ROW_WEIGHTS,
+        weight_min_life_hours=config.MODEL_WEIGHT_MIN_LIFE_HOURS,
+        pair_row_cap=config.MODEL_PAIR_ROW_CAP)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -520,7 +547,8 @@ def _constants_now() -> _Constants:
             raise ValueError(f"the training constant {name} must be a whole number of at least "
                              f"0, got {value!r}")
     for name in ("max_rows", "test_sample_rows", "calibration_bins", "importance_top",
-                 "permutation_rows", "permutation_repeats", "resamples", "metric_bins"):
+                 "permutation_rows", "permutation_repeats", "resamples", "metric_bins",
+                 "weight_min_life_hours", "pair_row_cap"):
         value = getattr(constants, name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"the training constant {name} must be a whole number of at least "
@@ -530,6 +558,14 @@ def _constants_now() -> _Constants:
         if not (isinstance(value, int | float) and 0 < value < 1):
             raise ValueError(f"the training constant {name} must be between 0 and 1, "
                              f"got {value!r}")
+    if constants.row_weights not in config.MODEL_ROW_WEIGHT_CHOICES:
+        raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
+                         f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
+                         f"got {constants.row_weights!r}")
+    leaf = constants.params["random_forest"].get("min_samples_leaf")
+    if constants.row_weights == "pair_leaf" and (type(leaf) is not int or leaf < 1):
+        raise ValueError("pair_leaf needs the random forest's min_samples_leaf to be a whole "
+                         f"number of rows of at least 1, got {leaf!r}")
     return constants
 
 
@@ -541,7 +577,8 @@ def row_draw(ticker_a: str, ticker_b: str, ts: int) -> float:
 
     A row is kept in a month's training rows when its draw is below that
     month's rate, min(1, config.MODEL_TRAIN_MAX_ROWS / the month's buyable
-    hours), and in the scores' sample of a month's test hours when it is
+    hours), or below the row's own chance when rows do not all count the
+    same (_choose_rows), and in the scores' sample of a month's test hours when it is
     below min(1, config.MODEL_TEST_SAMPLE_ROWS / that month's test hours).
     The draw depends only on the row (its two tickers and its hour), never
     on its pair's other rows, so a pair gives rows in proportion to its
@@ -886,8 +923,9 @@ class _Database:
         pair_id (np.ndarray): int64 pair numbers.
         ticker_a (tuple[str, ...]): Each pair's contract A ticker.
         ticker_b (tuple[str, ...]): Each pair's contract B ticker.
-        deadline_b (np.ndarray): int64: contract B's stated deadline as a
-            date ordinal (date.toordinal).
+        deadline_a (np.ndarray): int64: contract A's stated deadline (the
+            earlier one) as a date ordinal (date.toordinal).
+        deadline_b (np.ndarray): int64: contract B's, the same way.
         label_known_ts (np.ndarray): int64: when the later of the two
             contracts settled, Unix seconds.
         first_ts (np.ndarray): int64: the pair's first hourly row.
@@ -912,6 +950,7 @@ class _Database:
     pair_id: np.ndarray
     ticker_a: tuple[str, ...]
     ticker_b: tuple[str, ...]
+    deadline_a: np.ndarray
     deadline_b: np.ndarray
     label_known_ts: np.ndarray
     first_ts: np.ndarray
@@ -1048,7 +1087,7 @@ def _read_database(conn: sqlite3.Connection, path: Path) -> _Database:
     rows = conn.execute(
         """SELECT p.pair_id, p.ticker_a, p.ticker_b, p.ladder, p.gap_days, p.pair_paid,
   p.a_resolved_yes, p.b_resolved_yes, p.label_known_ts, p.first_ts, p.last_ts,
-  ca.event_ticker, cb.event_ticker, cb.stated_deadline
+  ca.event_ticker, cb.event_ticker, cb.stated_deadline, ca.stated_deadline
 FROM pairs AS p
 JOIN contracts AS ca ON ca.ticker = p.ticker_a
 JOIN contracts AS cb ON cb.ticker = p.ticker_b
@@ -1081,6 +1120,8 @@ ORDER BY p.ticker_a, p.ticker_b""").fetchall()
         onehot_map=onehot_map,
         pair_id=np.array([row[0] for row in rows], dtype=np.int64),
         ticker_a=tuple(row[1] for row in rows), ticker_b=tuple(row[2] for row in rows),
+        deadline_a=np.array([date.fromisoformat(row[14]).toordinal() for row in rows],
+                            dtype=np.int64),
         deadline_b=np.array([date.fromisoformat(row[13]).toordinal() for row in rows],
                             dtype=np.int64),
         label_known_ts=np.array([row[8] for row in rows], dtype=np.int64),
@@ -1136,6 +1177,27 @@ def _pair_rows(conn: sqlite3.Connection, pair_id: int, *, start_ts: int | None =
                 np.zeros((0, len(pair_features.SNAPSHOT_COLUMNS)), dtype=np.float64))
     values = np.array(rows, dtype=np.float64)
     return values[:, 0].astype(np.int64), values[:, 1:]
+
+
+def _pair_hours(conn: sqlite3.Connection, pair_id: int, end_ts: int) -> np.ndarray:
+    """
+    Read the hours one pair could be bought in, oldest first, without their columns.
+
+    The same hours _pair_rows reads up to end_ts, for the weights, which
+    need every hour of a month's pairs before any row is chosen.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        pair_id (int): The pair's number.
+        end_ts (int): Read hours strictly before this (Unix seconds).
+
+    Returns:
+        np.ndarray: int64, the hours in Unix seconds.
+    """
+    rows = conn.execute(
+        f"SELECT ts FROM snapshots WHERE pair_id = ? AND {_quoted(_BUYABLE_COLUMN)} = 1 "
+        "AND ts < ? ORDER BY ts", (int(pair_id), int(end_ts))).fetchall()
+    return np.array([row[0] for row in rows], dtype=np.int64)
 
 
 def _inputs(db: _Database, pair: np.ndarray, snapshots: np.ndarray) -> np.ndarray:
@@ -1392,11 +1454,21 @@ class _TrainingSet:
         paid (np.ndarray): int8: what each row's pair paid.
         pair (np.ndarray): int64: each row's pair.
         held (np.ndarray): bool: rows of a group kept back for calibration.
-        rate (float): The share of buyable hours kept (row_draw below it).
+        rate (float): The share of buyable hours kept: with every row
+            counting the same, the one rate each row's draw is below;
+            otherwise the rows kept over the buyable hours.
         calibrated (bool): Whether the model is calibrated on the held rows.
         why_uncalibrated (str | None): Why not, in plain words; None when it is.
         digest (str): SHA-256 hex of the column list, the rows' values and
             outcomes and the held flags, in row order.
+        weights (np.ndarray | None): float64: how much each row counts,
+            averaging 1 over the rows learned from and 1 over the rows kept
+            back; None when every row counts the same ("hour").
+        multiplier (float | None): What a row's raw weight is multiplied by
+            to give its chance of being kept (_keep_multiplier); None with
+            "hour", and infinite when every row was kept.
+        leaf_size (int | None): The random forest's smallest leaf for this
+            model, with "pair_leaf" only.
     """
     plan: _Plan
     inputs: np.ndarray
@@ -1407,10 +1479,230 @@ class _TrainingSet:
     calibrated: bool
     why_uncalibrated: str | None
     digest: str
+    weights: np.ndarray | None = None
+    multiplier: float | None = None
+    leaf_size: int | None = None
 
 
 class _Untrainable(Exception):
     """A model's training rows cannot be fitted (no rows, or one outcome only)."""
+
+
+def _planned_hours(db: _Database, constants: _Constants) -> np.ndarray:
+    """
+    Give each pair the hours it was planned to be open, as known on its first day.
+
+    From the pair's first hourly row to the end of contract A's stated
+    deadline, and never fewer than weight_min_life_hours. Never the hours it
+    really lasted: a market closes early when its event happens, and before
+    contract A's deadline that means the pair paid, so the real length would
+    give the result away.
+
+    Args:
+        db (_Database): The database's facts.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        np.ndarray: float64, one number of hours per pair.
+    """
+    # The one rule for the moment a stated deadline ends
+    ends = np.array([pair_features.deadline_end_ts(date.fromordinal(int(day)))
+                     for day in db.deadline_a], dtype=np.int64)
+    return np.maximum((ends - db.first_ts) / _HOUR, float(constants.weight_min_life_hours))
+
+
+def _row_weights(db: _Database, pair: np.ndarray, ts: np.ndarray, constants: _Constants
+                 ) -> np.ndarray:
+    """
+    Work out how much each buyable hour counts, before any row is chosen.
+
+    Every choice but "hour" starts from one vote per pair spread over its
+    planned life: 1 / the pair's planned hours (_planned_hours).
+    "pair_event_root" and "pair_event" then share an event's say between its
+    pairs, dividing by the square root of, or by, how many of the event
+    group's pairs in this list could be bought at that hour.
+    "pair_capped" and "pair_leaf" use the plain vote: they differ in which
+    rows are kept and in the random forest's leaf (_choose_rows).
+
+    A weight reads nothing that was not known at its hour: a pair's later
+    rows and its result change none of its earlier weights.
+
+    Args:
+        db (_Database): The database's facts.
+        pair (np.ndarray): int64: each hour's pair. Pass every buyable hour
+            of every training pair, since two choices count pairs by the hour.
+        ts (np.ndarray): int64: the hours, in Unix seconds.
+        constants (_Constants): The run's constants (row_weights and
+            weight_min_life_hours).
+
+    Returns:
+        np.ndarray: float64, one weight above 0 per hour (all 1 for "hour").
+    """
+    if constants.row_weights == _EVERY_ROW_ALIKE:
+        return np.ones(len(pair), dtype=np.float64)
+    weights = 1.0 / _planned_hours(db, constants)[pair]
+    if constants.row_weights in ("pair_event_root", "pair_event") and len(pair):
+        # One number for each (event group, hour), so equal ones can be counted
+        group = db.group[pair]
+        hour = (ts - ts.min()) // _HOUR
+        _, place, count = np.unique(group * (int(hour.max()) + 1) + hour, return_inverse=True,
+                                    return_counts=True)
+        sharing = count[place].astype(np.float64)
+        weights /= np.sqrt(sharing) if constants.row_weights == "pair_event_root" else sharing
+    return weights
+
+
+def _keep_multiplier(weights: np.ndarray, max_rows: int) -> float:
+    """
+    Find the number c that makes min(1, c x weight) add up to the most rows a model may read.
+
+    Each row is then kept with a chance of min(1, c x its weight), so rows
+    that count more are kept more often. Found by halving a range until it
+    cannot be halved further, so the same weights always give the same c.
+
+    Args:
+        weights (np.ndarray): float64: every hour's raw weight, above 0.
+        max_rows (int): The most rows to expect, at least 1.
+
+    Returns:
+        float: c; infinity when there are no more hours than max_rows, so
+            every row is kept.
+    """
+    if len(weights) <= max_rows:
+        return math.inf
+    low, high = 0.0, 1.0 / float(weights.min())
+    while True:
+        middle = (low + high) / 2.0
+        if not low < middle < high:
+            return low
+        if float(np.minimum(1.0, middle * weights).sum()) > max_rows:
+            high = middle
+        else:
+            low = middle
+
+
+def _leaf_size(constants: _Constants, votes_rows: int, capped_rows: int) -> int:
+    """
+    The random forest's smallest leaf for "pair_leaf", in rows.
+
+    The usual smallest leaf times how many times more rows "pair_planned"
+    learns from than "pair_capped" does. A leaf then holds about as many
+    different pairs as it would with the capped rows, without dropping any.
+
+    Args:
+        constants (_Constants): The run's constants (the forest's
+            min_samples_leaf).
+        votes_rows (int): The rows pair_planned learns from this month.
+        capped_rows (int): The rows pair_capped learns from; 0 counts as 1.
+
+    Returns:
+        int: The leaf size, at least 1.
+    """
+    usual = constants.params["random_forest"]["min_samples_leaf"]
+    return max(1, round(usual * votes_rows / max(1, capped_rows)))
+
+
+@dataclass
+class _RowChoice:
+    """
+    Which buyable hours a model learns from, and how much each counts.
+
+    Attributes:
+        kept (dict[int, np.ndarray]): Pair -> bool, one per buyable hour of
+            the pair before the cutoff, oldest first: True for a row kept.
+        weights (np.ndarray): float64: each kept row's weight, pair by pair
+            and oldest first, before it is scaled to average 1.
+        multiplier (float): _keep_multiplier's number for the month.
+        leaf_size (int | None): The random forest's smallest leaf, with
+            "pair_leaf" only.
+    """
+    kept: dict[int, np.ndarray]
+    weights: np.ndarray
+    multiplier: float
+    leaf_size: int | None
+
+
+def _draws_of(db: _Database, index: int, ts: np.ndarray,
+              draws: dict[int, tuple[np.ndarray, np.ndarray]] | None) -> np.ndarray:
+    """
+    Give one pair's rows their draws, worked out once in a run.
+
+    Args:
+        db (_Database): The database's facts.
+        index (int): The pair.
+        ts (np.ndarray): int64: its rows' hours.
+        draws (dict | None): Pair -> (its rows' hours, their draws), read and
+            added to; None keeps nothing.
+
+    Returns:
+        np.ndarray: float64, one draw per row (row_draw).
+    """
+    held = None if draws is None else draws.get(index)
+    if held is not None and np.array_equal(held[0], ts):
+        return held[1]
+    row_draws = _row_draws(db.ticker_a[index], db.ticker_b[index], ts)
+    if draws is not None:
+        draws[index] = (ts, row_draws)
+    return row_draws
+
+
+def _choose_rows(conn: sqlite3.Connection, db: _Database, plan: _Plan, constants: _Constants,
+                 draws: dict[int, tuple[np.ndarray, np.ndarray]] | None) -> _RowChoice:
+    """
+    Choose a model's training rows when rows do not all count the same.
+
+    Each buyable hour of the plan's pairs gets a raw weight (_row_weights)
+    and a chance of being kept, min(1, c x its weight), where c makes the
+    chances add up to max_rows (_keep_multiplier). It is kept when its draw
+    is below its chance, and its weight is then divided by that chance, so a
+    pair's expected total is the same whether or not rows were left out.
+
+    "pair_capped" changes the rows the model learns from, never those kept
+    back to calibrate it: each is kept with a chance of min(1, pair_row_cap
+    / the pair's planned hours) and counts as 1. "pair_leaf" keeps
+    pair_planned's rows and weights and works out a larger leaf from how many
+    rows each of the two would learn from.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        db (_Database): The database's facts.
+        plan (_Plan): The plan (its pairs, cutoff and kept-back groups).
+        constants (_Constants): The run's constants; row_weights is not "hour".
+        draws (dict | None): The run's kept draws (_draws_of).
+
+    Returns:
+        _RowChoice: The rows and their weights.
+    """
+    cutoff_ts = _utc_ts(plan.cutoff)
+    hours = [_pair_hours(conn, int(db.pair_id[index]), cutoff_ts) for index in plan.pairs]
+    counts = [len(ts) for ts in hours]
+    if not sum(counts):
+        return _RowChoice(kept={}, weights=np.zeros(0), multiplier=math.inf, leaf_size=None)
+    pair = np.repeat(plan.pairs, counts)
+    row_draws = np.concatenate([_draws_of(db, int(index), ts, draws)
+                                for index, ts in zip(plan.pairs, hours, strict=True)])
+    weights = _row_weights(db, pair, np.concatenate(hours), constants)
+    multiplier = _keep_multiplier(weights, constants.max_rows)
+    chance = np.ones(len(pair)) if math.isinf(multiplier) else np.minimum(1.0,
+                                                                          multiplier * weights)
+    leaf_size = None
+    if constants.row_weights in ("pair_capped", "pair_leaf"):
+        learned = ~plan.held_groups[db.group[pair]]
+        # weights is 1 / the pair's planned hours for both of these choices
+        capped = np.minimum(1.0, constants.pair_row_cap * weights)
+        if constants.row_weights == "pair_leaf":
+            leaf_size = _leaf_size(constants, int((learned & (row_draws < chance)).sum()),
+                                   int((learned & (row_draws < capped)).sum()))
+        else:
+            chance = np.where(learned, capped, chance)
+            # Divided by its chance below, so each row learned from counts as 1
+            weights = np.where(learned, capped, weights)
+    kept = row_draws < chance
+    ends = np.cumsum(counts)
+    return _RowChoice(
+        kept={int(index): kept[end - count:end]
+              for index, count, end in zip(plan.pairs, counts, ends, strict=True)},
+        weights=(weights / chance)[kept], multiplier=multiplier, leaf_size=leaf_size)
 
 
 def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
@@ -1418,11 +1710,15 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
                   draws: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
                   ) -> _TrainingSet:
     """
-    Read a plan's training rows: a fixed-rate sample of its pairs' buyable hours.
+    Read a plan's training rows: a sample of its pairs' buyable hours.
 
-    The rate is min(1, max_rows / the training pairs' buyable hours), and a
-    row is kept when its row_draw is below it. Rows are read pair by pair,
-    in ticker order and then by hour, never past the cutoff.
+    When every row counts the same ("hour"), the rate is min(1, max_rows /
+    the training pairs' buyable hours), a row is kept when its row_draw is
+    below it, and the rows carry no weights. With any other choice
+    _choose_rows picks the rows and their weights, which are then scaled to
+    average 1 over the rows learned from and, separately, over those kept
+    back to calibrate the model. Rows are read pair by pair, in ticker order
+    and then by hour, never past the cutoff.
 
     Args:
         conn (sqlite3.Connection): The pair database, read-only.
@@ -1442,19 +1738,18 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
     qualifying = int(db.buyable_rows[plan.pairs].sum())
     rate = min(1.0, constants.max_rows / qualifying) if qualifying else 1.0
     cutoff_ts = _utc_ts(plan.cutoff)
+    choice = None
+    if constants.row_weights != _EVERY_ROW_ALIKE:
+        choice = _choose_rows(conn, db, plan, constants, draws)
     parts, paid, pairs = [], [], []
     for index in plan.pairs:
         ts, snapshots = _pair_rows(conn, int(db.pair_id[index]), end_ts=cutoff_ts)
         if len(ts) == 0:
             continue
-        held = None if draws is None else draws.get(int(index))
-        if held is not None and np.array_equal(held[0], ts):
-            row_draws = held[1]
+        if choice is None:
+            kept = _draws_of(db, int(index), ts, draws) < rate
         else:
-            row_draws = _row_draws(db.ticker_a[index], db.ticker_b[index], ts)
-            if draws is not None:
-                draws[int(index)] = (ts, row_draws)
-        kept = row_draws < rate
+            kept = choice.kept[int(index)]
         if not kept.any():
             continue
         rows = np.full(int(kept.sum()), index, dtype=np.int64)
@@ -1486,6 +1781,19 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
         calibrated, why = False, "the hours it would learn from hold one outcome only"
     if not calibrated:
         held = np.zeros(len(pair), dtype=bool)
+        if choice is not None and plan.why_uncalibrated is None:
+            # Which rows are kept, and the leaf size, can depend on the groups
+            # kept back, so choose again now that none is
+            return _training_set(conn, db, replace(
+                plan, held_groups=np.zeros_like(plan.held_groups), calibration_events=0,
+                why_uncalibrated=why), constants, draws)
+    weights = None
+    if choice is not None:
+        weights = choice.weights.copy()
+        rate = len(pair) / qualifying
+        for part in (held, ~held):
+            if part.any():
+                weights[part] /= weights[part].mean()
     digest = hashlib.sha256()
     digest.update(json.dumps(list(plan.columns)).encode())
     digest.update(inputs.tobytes())
@@ -1493,13 +1801,76 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
     digest.update(held.tobytes())
     return _TrainingSet(plan=plan, inputs=inputs, paid=outcome, pair=pair, held=held, rate=rate,
                         calibrated=calibrated, why_uncalibrated=why,
-                        digest=digest.hexdigest())
+                        digest=digest.hexdigest(), weights=weights,
+                        multiplier=None if choice is None else choice.multiplier,
+                        leaf_size=None if choice is None else choice.leaf_size)
+
+
+def _weighting_facts(training: _TrainingSet, constants: _Constants) -> dict:
+    """
+    Name how a model's rows were weighted, for its key and its file.
+
+    Args:
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        dict: "choice", "min_life_hours", "pair_row_cap" and "leaf_size"
+            (None unless the choice is "pair_leaf"), as plain values; empty
+            when every row counted the same ("hour").
+    """
+    if training.weights is None:
+        return {}
+    return {"choice": constants.row_weights, "min_life_hours": constants.weight_min_life_hours,
+            "pair_row_cap": constants.pair_row_cap, "leaf_size": training.leaf_size}
+
+
+def _weighting_field(training: _TrainingSet, constants: _Constants) -> dict:
+    """
+    The one extra field a model file holds when its rows did not all count the same.
+
+    Args:
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        dict: {"row_weights": _weighting_facts' values}; empty with "hour",
+            so such a file holds exactly what it always has.
+    """
+    facts = _weighting_facts(training, constants)
+    return {"row_weights": facts} if facts else {}
+
+
+def _weighting_text(training: _TrainingSet, constants: _Constants) -> str:
+    """
+    Say how a model's rows were weighted, for its log line.
+
+    Args:
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        str: e.g. "row weights hour", or "row weights pair_leaf (keep
+            multiplier 812.5, smallest leaf 140)".
+    """
+    text = f"row weights {constants.row_weights}"
+    if training.weights is None:
+        return text
+    parts = ["every row kept" if math.isinf(training.multiplier)
+             else f"keep multiplier {training.multiplier:.6g}"]
+    if training.leaf_size is not None:
+        parts.append(f"smallest leaf {training.leaf_size}")
+    return f"{text} ({', '.join(parts)})"
 
 
 def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Constants,
                versions: dict[str, str]) -> str:
     """
     The key of one model: a SHA-256 of everything it learned from and how.
+
+    When rows do not all count the same it also covers the weighting's name,
+    its two numbers, the month's leaf size and every row's weight. With
+    "hour" nothing is added, so those keys are the ones every earlier run made.
 
     Args:
         kind (str): The model's kind.
@@ -1518,6 +1889,10 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
                  config.MODEL_FILE_FORMAT):
         digest.update(part.encode())
         digest.update(b"\x00")
+    if training.weights is not None:
+        digest.update(json.dumps(_weighting_facts(training, constants), sort_keys=True).encode())
+        digest.update(b"\x00")
+        digest.update(training.weights.tobytes())
     return digest.hexdigest()
 
 
@@ -1605,7 +1980,8 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
     back, and scikit-learn's CalibratedClassifierCV then fits a sigmoid from
     its frozen forecasts to the outcomes of the kept-back rows, read all at
     once (one split holding every kept-back row). Without, it learns from
-    every row.
+    every row. The rows' weights, when they have any, go to both steps; the
+    steps that fill empty values and scale columns read every row alike.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -1617,22 +1993,40 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
             forecasts), and how many warnings the libraries raised while
             fitting it.
     """
+    if kind == "random_forest" and training.leaf_size is not None:
+        # This month's larger leaf, in a copy so no other kind or month sees it
+        constants = replace(constants, params={**constants.params, kind: {
+            **constants.params[kind], "min_samples_leaf": training.leaf_size}})
+    weights = training.weights
+
+    def weighted(rows: np.ndarray | slice, name: str) -> dict:
+        """The rows' weights as the keyword a fit takes them by; no keyword when there are none."""
+        return {} if weights is None else {name: weights[rows]}
+
+    # XGBoost is fitted directly; every other kind is the last step of a pipeline
+    to_model = "sample_weight" if kind == "xgboost" else "model__sample_weight"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        if weights is not None:
+            # The frozen model needs no weights: it has already learned
+            warnings.filterwarnings("ignore", message=_FROZEN_WEIGHTS_WARNING)
         if not training.calibrated:
-            model = _estimator(kind, constants).fit(training.inputs, training.paid)
+            model = _estimator(kind, constants).fit(training.inputs, training.paid,
+                                                    **weighted(slice(None), to_model))
             return model, len(caught)
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.frozen import FrozenEstimator
         from sklearn.model_selection import PredefinedSplit
         base_rows = ~training.held
         base = _estimator(kind, constants).fit(training.inputs[base_rows],
-                                               training.paid[base_rows])
+                                               training.paid[base_rows],
+                                               **weighted(base_rows, to_model))
         held_inputs = training.inputs[training.held]
         model = CalibratedClassifierCV(
             FrozenEstimator(base), method="sigmoid",
             cv=PredefinedSplit(np.zeros(len(held_inputs), dtype=np.int64))).fit(
-                held_inputs, training.paid[training.held])
+                held_inputs, training.paid[training.held],
+                **weighted(training.held, "sample_weight"))
     return model, len(caught)
 
 
@@ -1681,8 +2075,8 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
     feature importances. Neural network: scikit-learn's permutation
     importance (how much the log loss worsens when one column is
     shuffled), on at most permutation_rows of the rows kept back to
-    calibrate it (its training rows when it was not calibrated), below 0
-    read as 0.
+    calibrate it (its training rows when it was not calibrated), each
+    counting by its weight when rows have weights, below 0 read as 0.
 
     Args:
         kind (str): The model's kind.
@@ -1719,7 +2113,8 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
             warnings.simplefilter("ignore")
             result = permutation_importance(
                 model, training.inputs[places], training.paid[places], scoring="neg_log_loss",
-                n_repeats=constants.permutation_repeats, random_state=constants.seed, n_jobs=1)
+                n_repeats=constants.permutation_repeats, random_state=constants.seed, n_jobs=1,
+                sample_weight=None if training.weights is None else training.weights[places])
         weights = np.clip(np.asarray(result.importances_mean, dtype=np.float64), 0.0, None)
     weights = np.where(np.isfinite(weights), weights, 0.0)
     total = float(weights.sum())
@@ -2912,7 +3307,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                     _dump({"format": config.MODEL_FILE_FORMAT, "kind": kind,
                            "month": _month_text(month), "key": key, "model": model,
                            "columns": list(training.plan.columns), "trained_at": stamp,
-                           "calibrated": training.calibrated, "versions": versions}, path)
+                           "calibrated": training.calibrated, "versions": versions,
+                           **_weighting_field(training, constants)}, path)
                     if old_key is not None and old_key != key:
                         pconn.execute("DELETE FROM forecasts WHERE kind = ? AND key = ?",
                                       (kind, old_key))
@@ -2940,9 +3336,9 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                  int(training.calibrated), int(len(training.paid)),
                  json.dumps(list(training.plan.columns))))
             logger.info("Model training: %s %s %s: %d pairs on %d event groups, %d rows, "
-                        "calibrated %s, %d rows forecast, %.1f s%s",
+                        "%s, calibrated %s, %d rows forecast, %.1f s%s",
                         config.MODEL_NAMES[kind], _month_text(month), status, len(plan.pairs),
-                        plan.events, len(training.paid),
+                        plan.events, len(training.paid), _weighting_text(training, constants),
                         "yes" if training.calibrated else f"no ({training.why_uncalibrated})",
                         len(places), time.monotonic() - began,
                         f"; {warned} warnings from the library" if warned else "")
@@ -3065,7 +3461,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                        "data_through": db.data_through.isoformat(), "versions": versions,
                        "key": key, "training_pairs": facts[0], "training_events": facts[1],
                        "calibration_events": facts[2], "calibrated": facts[3],
-                       "history": json.loads(history)}
+                       "history": json.loads(history),
+                       **_weighting_field(training, constants)}
             name, digest = _write_final_model(out_dir, kind, payload, stamp)
         except Exception as exc:
             not_trained[kind] = _not_trained_reason(
@@ -3081,8 +3478,9 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         "importance": importance, "training": facts}
         written.append(kind)
         logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
-                    "%d rows, calibrated %s, %.1f s%s)", config.MODEL_NAMES[kind], name,
-                    facts[0], facts[1], len(training.paid), "yes" if facts[3] else "no",
+                    "%d rows, %s, calibrated %s, %.1f s%s)", config.MODEL_NAMES[kind], name,
+                    facts[0], facts[1], len(training.paid),
+                    _weighting_text(training, constants), "yes" if facts[3] else "no",
                     time.monotonic() - began,
                     f"; {warned} warnings from the library" if warned else "")
     return finals, written

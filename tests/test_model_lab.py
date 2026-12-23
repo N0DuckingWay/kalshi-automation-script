@@ -85,6 +85,11 @@ _SMALL = {
     "MODEL_BOOTSTRAP_RESAMPLES": 40,
     "MODEL_PERMUTATION_ROWS": 400,
     "MODEL_PERMUTATION_REPEATS": 2,
+    # Every row counts the same, whatever config.py ships, so each test here that
+    # does not choose a weighting tests how models have always been trained
+    "MODEL_ROW_WEIGHTS": "hour",
+    "MODEL_WEIGHT_MIN_LIFE_HOURS": 24,
+    "MODEL_PAIR_ROW_CAP": 16,
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
@@ -222,6 +227,526 @@ def test_would_buy_needs_a_forecast_above_break_even():
     p = np.array([0.9, 0.9, 0.9, 0.9])
     break_even = np.array([0.8, 0.9, 0.9 - config.PRICE_EPSILON / 2, np.nan])
     assert model_lab.would_buy(p, break_even).tolist() == [True, False, False, False]
+
+
+# ── How much each training row counts ─────────────────────────────────────────
+
+# Every choice that weights rows, in the order config lists them
+_WEIGHTINGS = config.MODEL_ROW_WEIGHT_CHOICES[1:]
+
+
+def _weighted_constants(choice: str, **changes) -> model_lab._Constants:
+    """The run's constants with another way to count rows, and any other changes."""
+    return replace(model_lab._constants_now(), row_weights=choice, **changes)
+
+
+@pytest.fixture(scope="module")
+def month_sets(base_db, facts) -> dict[str, model_lab._TrainingSet]:
+    """
+    August 2026's training rows under every choice, "hour" included.
+
+    With room for every row: at the row limit each kept row's weight over its
+    chance comes to one number, and pair_planned would weight nothing.
+    """
+    conn = pair_db.open_read_only(base_db)
+    try:
+        plan = model_lab._plan(facts, date(2026, 8, 1), model_lab._constants_now())
+        # A cap of 4 keeps clearly fewer rows than one vote per pair does
+        return {choice: model_lab._training_set(
+                    conn, facts, plan,
+                    _weighted_constants(choice, pair_row_cap=4, max_rows=100_000))
+                for choice in config.MODEL_ROW_WEIGHT_CHOICES}
+    finally:
+        conn.close()
+
+
+def _three_pairs(facts, *, groups=(0, 0, 0), first_days=(0, 0, 0), deadlines=(10, 10, 10)):
+    """
+    The made-up database's facts cut to three pairs with chosen lives.
+
+    Args:
+        facts (_Database): The facts to start from.
+        groups (tuple): Each pair's event group.
+        first_days (tuple): The day each pair's first hourly row falls on,
+            counted from 1 June 2026.
+        deadlines (tuple): The day contract A's stated deadline falls on,
+            counted the same way.
+
+    Returns:
+        tuple: (the facts, each hour's pair, each hour's moment), with every
+            hour from a pair's first row to the end of its deadline day.
+    """
+    start = date(2026, 6, 1)
+    first = np.array([_ts(start) + day * 86_400 for day in first_days], dtype=np.int64)
+    deadline = np.array([start.toordinal() + day for day in deadlines], dtype=np.int64)
+    cut = replace(facts, group=np.array(groups, dtype=np.int64), first_ts=first,
+                  deadline_a=deadline)
+    hours = [np.arange(first[i], _ts(start) + (deadlines[i] + 1) * 86_400, 3_600)
+             for i in range(3)]
+    pair = np.repeat(np.arange(3), [len(ts) for ts in hours])
+    return cut, pair, np.concatenate(hours).astype(np.int64)
+
+
+def _key_as_first_written(kind, label, training, constants, versions) -> str:
+    """The key every model had before rows could count differently, worked out on its own."""
+    digest = hashlib.sha256()
+    for part in (kind, label, json.dumps(constants.params[kind], sort_keys=True),
+                 str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
+                 "model-file-v1"):
+        digest.update(part.encode() + b"\x00")
+    return digest.hexdigest()
+
+
+def test_every_row_counts_the_same_unless_the_setting_says_otherwise():
+    """The shipped choice is "hour", with a floor of 24 hours and a cap of 16 rows."""
+    source = Path(config.__file__).read_text(encoding="utf-8")
+    assert '\nMODEL_ROW_WEIGHTS = "hour"\n' in source
+    assert "\nMODEL_WEIGHT_MIN_LIFE_HOURS = 24\n" in source
+    assert "\nMODEL_PAIR_ROW_CAP = 16\n" in source
+    assert _WEIGHTINGS == ("pair_planned", "pair_event_root", "pair_event", "pair_capped",
+                           "pair_leaf")
+
+
+def test_hour_keeps_the_keys_every_earlier_run_made(base_db, base_run, facts):
+    """With "hour" each month's key is the old formula's, on rows that carry no weights."""
+    constants = model_lab._constants_now()
+    assert constants.row_weights == "hour"
+    versions = config.installed_model_libraries()
+    kept = {(kind, month): key for kind, month, key in _rows(
+        base_run.predictions_file, "SELECT kind, month, key FROM months")}
+    conn = pair_db.open_read_only(base_db)
+    try:
+        for month in (_FIRST_MONTH, date(2026, 8, 1), _LAST_MONTH):
+            plan = model_lab._plan(facts, month, constants)
+            training = model_lab._training_set(conn, facts, plan, constants)
+            assert (training.weights, training.multiplier, training.leaf_size) == (None,) * 3
+            for kind in config.MODEL_KINDS:
+                label = month.strftime("%Y-%m")
+                assert kept[(kind, label)] == _key_as_first_written(
+                    kind, label, training, constants, versions)
+    finally:
+        conn.close()
+
+
+def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypatch):
+    """With "hour" no fit or importance is handed a weight, and a file holds nothing new."""
+    import joblib
+    seen = _recorded_fits(month_sets["hour"], monkeypatch)
+    assert seen == [{}]
+    for path in base_run.out_dir.rglob("*.joblib"):
+        assert "row_weights" not in joblib.load(path)
+
+
+def _recorded_fits(training, monkeypatch, kind="logit") -> list[dict]:
+    """The extra keywords _fit hands the model it fits, one dict per fit."""
+    from sklearn.linear_model import LogisticRegression
+    seen = []
+
+    class Recorder(LogisticRegression):
+        """A small model that notes the keywords it is fitted with."""
+
+        def fit(self, inputs, outcomes, **keywords):
+            """Note the keywords, then fit on the first column alone."""
+            seen.append(keywords)
+            return super().fit(np.nan_to_num(inputs), outcomes)
+
+        def decision_function(self, inputs):
+            """Score rows with their empty values read as 0."""
+            return super().decision_function(np.nan_to_num(inputs))
+
+    monkeypatch.setattr(model_lab, "_estimator", lambda kind, constants: Recorder())
+    model_lab._fit(kind, training, model_lab._constants_now())
+    return seen
+
+
+def test_two_pairs_with_the_same_planned_life_get_equal_votes(facts):
+    """Pairs open every hour of equal planned lives have equal totals, of one vote each."""
+    cut, pair, ts = _three_pairs(facts, groups=(0, 1, 2), first_days=(0, 5, 0),
+                                 deadlines=(10, 15, 100))
+    weights = model_lab._row_weights(cut, pair, ts, _weighted_constants("pair_planned"))
+    totals = np.bincount(pair, weights=weights)
+    np.testing.assert_allclose(totals, 1.0)
+    # The long pair has nine times the rows, each counting a ninth as much
+    assert weights[pair == 2][0] == pytest.approx(1 / (101 * 24))
+
+
+def test_a_pair_listed_on_its_deadline_day_counts_as_a_day_long(facts):
+    """Fewer than 24 planned hours are read as 24, so such a pair cannot outvote the rest."""
+    cut, pair, ts = _three_pairs(facts)
+    cut = replace(cut, first_ts=cut.first_ts + np.array([10 * 86_400 + 20 * 3_600, 0, 0]))
+    hours = model_lab._planned_hours(cut, _weighted_constants("pair_planned"))
+    assert hours.tolist() == [24.0, 264.0, 264.0]
+    assert model_lab._planned_hours(
+        cut, _weighted_constants("pair_planned", weight_min_life_hours=2))[0] == 4.0
+
+
+@pytest.mark.parametrize("choice", _WEIGHTINGS)
+def test_a_weight_uses_nothing_learned_later(base_db, facts, tmp_path, choice):
+    """Cutting off a pair's later rows, or changing its result, moves none of its earlier weights."""
+    changed = tmp_path / "changed.sqlite"
+    shutil.copy(base_db, changed)
+    constants = _weighted_constants(choice)
+    cutoff = int(np.median(facts.last_ts))
+    # A pair open on both sides of the cutoff, whose event is in no other event's pairs
+    alone = np.bincount(facts.group)[facts.group] == 3
+    target = int(np.flatnonzero(alone & (facts.first_ts < cutoff - 86_400)
+                                & (facts.last_ts > cutoff + 86_400))[0])
+    pair_id = int(facts.pair_id[target])
+
+    def early_weights(path: Path) -> tuple[np.ndarray, np.ndarray]:
+        """Each pair's weights at the hours before the cutoff, and those hours."""
+        conn = pair_db.open_read_only(path)
+        try:
+            db = model_lab._read_database(conn, path)
+            hours = [model_lab._pair_hours(conn, int(number), 2**40) for number in db.pair_id]
+        finally:
+            conn.close()
+        pair = np.repeat(np.arange(len(hours)), [len(ts) for ts in hours])
+        ts = np.concatenate(hours)
+        weights = model_lab._row_weights(db, pair, ts, constants)
+        return weights[ts < cutoff], ts[ts < cutoff]
+
+    writer = sqlite3.connect(changed)
+    with writer:
+        writer.execute("DELETE FROM snapshots WHERE pair_id = ? AND ts >= ?", (pair_id, cutoff))
+        writer.execute("UPDATE pairs SET last_ts = ?, label_known_ts = ? WHERE pair_id = ?",
+                       (cutoff - 3_600, cutoff, pair_id))
+        # The other result: if the pair paid, its event now happens between the
+        # pair's two deadlines; if it lost, the event now never happens
+        rungs = [ticker for ticker, in writer.execute(
+            "SELECT ticker FROM contracts WHERE event_ticker = (SELECT event_ticker FROM "
+            "contracts WHERE ticker = ?) ORDER BY stated_deadline", (facts.ticker_a[target],))]
+        first = rungs.index(facts.ticker_a[target])
+        for place, ticker in enumerate(rungs):
+            happened = int(bool(facts.paid[target]) and place > first)
+            writer.execute("UPDATE contracts SET result = ?, resolved_yes = ? WHERE ticker = ?",
+                           ("yes" if happened else "no", happened, ticker))
+        settled = "(SELECT resolved_yes FROM contracts WHERE ticker = ticker_{})"
+        a_yes, b_yes = settled.format("a"), settled.format("b")
+        writer.execute(f"UPDATE pairs SET a_resolved_yes = {a_yes}, b_resolved_yes = {b_yes}, "
+                       f"pair_paid = ({a_yes} = 1 OR {b_yes} = 0), impossible = 0 "
+                       "WHERE ticker_a IN (?, ?)", rungs[:2])
+        (paid,), = writer.execute("SELECT pair_paid FROM pairs WHERE pair_id = ?", (pair_id,))
+        assert paid != facts.paid[target]
+    writer.close()
+    for before, after in zip(early_weights(base_db), early_weights(changed), strict=True):
+        np.testing.assert_array_equal(before, after)
+
+
+@pytest.mark.parametrize("choice", ["pair_planned", "pair_event_root", "pair_event"])
+def test_a_pairs_expected_total_is_the_same_with_and_without_the_row_limit(base_db, facts,
+                                                                           choice):
+    """Averaged over every draw, a pair's kept weights add up to its raw weights."""
+    constants = _weighted_constants(choice, max_rows=15_000)
+    conn = pair_db.open_read_only(base_db)
+    try:
+        plan = model_lab._plan(facts, date(2026, 8, 1), constants)
+        everything = model_lab._choose_rows(conn, facts, plan,
+                                            replace(constants, max_rows=10**9), {})
+        assert math.isinf(everything.multiplier)
+        assert all(kept.all() for kept in everything.kept.values())
+        rows = np.array([len(everything.kept[int(i)]) for i in plan.pairs])
+        raw = np.add.reduceat(everything.weights, np.r_[0, np.cumsum(rows)[:-1]])
+        hours = {int(i): model_lab._pair_hours(conn, int(facts.pair_id[i]), _ts(plan.cutoff))
+                 for i in plan.pairs}
+        # Every row of a turn gets the same draw, and the turns' draws are spread evenly
+        turns, totals = 60, np.zeros(len(plan.pairs))
+        for turn in range(turns):
+            draws = {i: (ts, np.full(len(ts), (turn + 0.5) / turns)) for i, ts in hours.items()}
+            choice_made = model_lab._choose_rows(conn, facts, plan, constants, draws)
+            assert not math.isinf(choice_made.multiplier)
+            kept = np.array([int(choice_made.kept[int(i)].sum()) for i in plan.pairs])
+            owner = np.repeat(np.arange(len(plan.pairs)), kept)
+            totals += np.bincount(owner, weights=choice_made.weights,
+                                  minlength=len(plan.pairs)) / turns
+        # A turn is 1/60 of the draws, so a row's share of them is out by at most half a turn
+        smallest = np.minimum(1.0, choice_made.multiplier * np.minimum.reduceat(
+            everything.weights, np.r_[0, np.cumsum(rows)[:-1]]))
+        assert (np.abs(totals - raw) <= raw / (2 * turns * smallest) + 1e-9).all()
+        assert abs(totals.sum() - raw.sum()) < 0.01 * raw.sum()
+    finally:
+        conn.close()
+
+
+def test_the_multiplier_keeps_the_rows_the_limit_allows():
+    """The chances add up to the limit, however uneven the weights; under it every row is kept."""
+    weights = 1.0 / np.random.default_rng(4).integers(24, 5_000, size=3_000)
+    for limit in (1, 50, 1_500, 2_999):
+        multiplier = model_lab._keep_multiplier(weights, limit)
+        assert np.minimum(1.0, multiplier * weights).sum() == pytest.approx(limit, rel=1e-9)
+    assert math.isinf(model_lab._keep_multiplier(weights, 3_000))
+
+
+def test_an_events_pairs_share_one_pairs_say(facts):
+    """Three alike pairs of one event add up to one pair's hourly weight; the root gives √3 times it."""
+    cut, pair, ts = _three_pairs(facts)
+    alone = 1 / (11 * 24)
+    for choice, together in (("pair_event", alone), ("pair_event_root", alone * math.sqrt(3))):
+        weights = model_lab._row_weights(cut, pair, ts, _weighted_constants(choice))
+        _, hour = np.unique(ts, return_inverse=True)
+        np.testing.assert_allclose(np.bincount(hour, weights=weights), together)
+    # Only pairs buyable at that very hour share: on its own, a pair keeps its whole weight
+    apart, pair, ts = _three_pairs(facts, first_days=(0, 20, 40), deadlines=(10, 30, 50))
+    np.testing.assert_allclose(
+        model_lab._row_weights(apart, pair, ts, _weighted_constants("pair_event")), alone)
+    # Pairs of other events never share
+    others, pair, ts = _three_pairs(facts, groups=(0, 1, 2))
+    np.testing.assert_allclose(
+        model_lab._row_weights(others, pair, ts, _weighted_constants("pair_event")), alone)
+
+
+def test_the_cap_keeps_rows_by_planned_life_alone_and_none_twice(base_db, facts):
+    """"pair_capped" keeps a row learned from when its draw is below cap / planned hours."""
+    constants = _weighted_constants("pair_capped", pair_row_cap=4)
+    conn = pair_db.open_read_only(base_db)
+    try:
+        plan = model_lab._plan(facts, date(2026, 8, 1), constants)
+        chosen = model_lab._choose_rows(conn, facts, plan, constants, None)
+        votes = model_lab._choose_rows(conn, facts, plan,
+                                       replace(constants, row_weights="pair_planned"), None)
+        learned = 0
+        for index in map(int, plan.pairs):
+            ts, _ = model_lab._pair_rows(conn, int(facts.pair_id[index]),
+                                         end_ts=_ts(plan.cutoff))
+            assert len(set(ts.tolist())) == len(ts) == len(chosen.kept[index])
+            if plan.held_groups[facts.group[index]]:
+                np.testing.assert_array_equal(chosen.kept[index], votes.kept[index])
+                continue
+            planned = (_ts(date.fromordinal(int(facts.deadline_a[index]))) + 86_400
+                       - facts.first_ts[index]) / 3_600
+            draws = model_lab._row_draws(facts.ticker_a[index], facts.ticker_b[index], ts)
+            np.testing.assert_array_equal(chosen.kept[index],
+                                          draws < min(1.0, 4 / max(24.0, planned)))
+            learned += int(chosen.kept[index].sum())
+        assert learned > 0
+    finally:
+        conn.close()
+
+
+def test_the_capped_choice_is_calibrated_on_exactly_the_votes_rows(month_sets):
+    """"pair_capped" learns from rows that all count 1, and calibrates as "pair_planned" does."""
+    capped, votes = month_sets["pair_capped"], month_sets["pair_planned"]
+    assert capped.calibrated and votes.calibrated
+    np.testing.assert_array_equal(capped.weights[~capped.held], 1.0)
+    np.testing.assert_array_equal(capped.inputs[capped.held], votes.inputs[votes.held])
+    np.testing.assert_array_equal(capped.weights[capped.held], votes.weights[votes.held])
+    assert (~capped.held).sum() < (~votes.held).sum()
+
+
+def test_weights_average_one_on_each_side_of_the_split(month_sets):
+    """The rows learned from average 1, and so do the rows kept back to calibrate."""
+    for choice in _WEIGHTINGS:
+        training = month_sets[choice]
+        assert len(training.weights) == len(training.paid) and training.held.any()
+        for part in (training.held, ~training.held):
+            assert training.weights[part].mean() == pytest.approx(1.0), choice
+        assert (training.weights > 0).all()
+
+
+def test_the_larger_leaf_holds_as_many_pairs_as_the_capped_rows_would(month_sets):
+    """The leaf is 5 x the votes' rows / the capped rows, rounded; only "pair_leaf" has one."""
+    votes, capped = month_sets["pair_planned"], month_sets["pair_capped"]
+    leaf = month_sets["pair_leaf"]
+    expected = round(5 * (~votes.held).sum() / (~capped.held).sum())
+    assert leaf.leaf_size == expected > 5
+    np.testing.assert_array_equal(leaf.inputs, votes.inputs)
+    np.testing.assert_array_equal(leaf.weights, votes.weights)
+    assert all(month_sets[choice].leaf_size is None
+               for choice in config.MODEL_ROW_WEIGHT_CHOICES if choice != "pair_leaf")
+
+
+def test_only_the_random_forest_gets_the_larger_leaf(month_sets):
+    """The forest is built with the month's leaf; the other kinds are "pair_planned"'s models."""
+    constants = _weighted_constants("pair_leaf")
+    before = json.dumps(constants.params, sort_keys=True)
+    leaf, votes = month_sets["pair_leaf"], month_sets["pair_planned"]
+    model, _ = model_lab._fit("random_forest", leaf, constants)
+    forest = model.estimator.estimator.named_steps["model"]
+    assert forest.min_samples_leaf == leaf.leaf_size
+    assert json.dumps(constants.params, sort_keys=True) == before
+    for kind in ("logit", "xgboost", "neural_network"):
+        one, _ = model_lab._fit(kind, leaf, constants)
+        other, _ = model_lab._fit(kind, votes, constants)
+        np.testing.assert_array_equal(one.predict_proba(leaf.inputs[:200]),
+                                      other.predict_proba(leaf.inputs[:200]))
+
+
+@pytest.mark.parametrize("kind, keyword", [
+    ("logit", "model__sample_weight"), ("random_forest", "model__sample_weight"),
+    ("neural_network", "model__sample_weight"), ("xgboost", "sample_weight")])
+def test_the_model_learns_with_its_rows_weights(month_sets, monkeypatch, kind, keyword):
+    """Each kind is handed the weights of exactly the rows it learns from, once."""
+    training = month_sets["pair_planned"]
+    seen = _recorded_fits(training, monkeypatch, kind)
+    assert [list(keywords) for keywords in seen] == [[keyword]]
+    np.testing.assert_array_equal(seen[0][keyword], training.weights[~training.held])
+
+
+def test_every_kind_is_changed_by_the_weights_and_warns_of_nothing_new(month_sets):
+    """Weights reach all four libraries, and scikit-learn's frozen-model warning is not counted."""
+    training = month_sets["pair_planned"]
+    even = replace(training, weights=np.ones(len(training.weights)))
+    constants = _weighted_constants("pair_planned")
+    for kind in config.MODEL_KINDS:
+        weighted, warned = model_lab._fit(kind, training, constants)
+        unweighted, warned_even = model_lab._fit(kind, even, constants)
+        # The model itself, before its calibration, already differs
+        rows = training.inputs[:300]
+        assert not np.allclose(weighted.estimator.estimator.predict_proba(rows),
+                               unweighted.estimator.estimator.predict_proba(rows)), kind
+        assert (warned, warned_even) == ((0, 0) if kind != "neural_network" else
+                                         (warned_even, warned_even)), kind
+
+
+def test_the_calibration_uses_the_weights_of_the_rows_kept_back(month_sets):
+    """The calibration curve is the one its rows' own weights give, not an even one."""
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.frozen import FrozenEstimator
+    training = month_sets["pair_planned"]
+    constants = _weighted_constants("pair_planned")
+    model, _ = model_lab._fit("random_forest", training, constants)
+    curve = model.calibrated_classifiers_[0].calibrators[0]
+
+    def refit(weights) -> tuple[float, float]:
+        """The curve fitted again on the frozen model with these weights."""
+        inputs, paid = training.inputs[training.held], training.paid[training.held]
+        cv = [(np.arange(len(paid)), np.arange(len(paid)))]
+        with pytest.warns(UserWarning, match="FrozenEstimator"):
+            again = CalibratedClassifierCV(FrozenEstimator(model.estimator.estimator),
+                                           method="sigmoid", cv=cv, ensemble=True).fit(
+                                               inputs, paid, sample_weight=weights)
+        fitted = again.calibrated_classifiers_[0].calibrators[0]
+        return fitted.a_, fitted.b_
+
+    held = training.weights[training.held]
+    assert (curve.a_, curve.b_) == pytest.approx(refit(held))
+    assert (curve.a_, curve.b_) != pytest.approx(refit(np.ones(len(held))), rel=1e-3)
+
+
+def test_the_networks_column_importance_counts_rows_by_their_weights(month_sets, monkeypatch):
+    """The neural network's importance is measured with its rows' weights, or none with "hour"."""
+    import sklearn.inspection
+    real, seen = sklearn.inspection.permutation_importance, []
+
+    def spy(*args, **keywords):
+        """Note the weights, then measure as usual."""
+        seen.append((args[1], keywords["sample_weight"]))
+        return real(*args, **keywords)
+
+    monkeypatch.setattr(sklearn.inspection, "permutation_importance", spy)
+    for choice in ("pair_planned", "hour"):
+        training = month_sets[choice]
+        constants = _weighted_constants(choice)
+        model, _ = model_lab._fit("neural_network", training, constants)
+        assert model_lab._importance("neural_network", model, training, constants)
+    (rows, weights), (_, none) = seen
+    assert none is None and len(weights) == len(rows)
+    training = month_sets["pair_planned"]
+    held = {row.tobytes(): weight for row, weight in zip(
+        training.inputs[training.held], training.weights[training.held], strict=True)}
+    np.testing.assert_array_equal(weights, [held[row.tobytes()] for row in rows])
+
+
+def test_each_way_of_counting_gives_every_model_its_own_key(month_sets):
+    """The choice, the floor, the cap, the leaf size and any one weight each change the key."""
+    versions = config.installed_model_libraries()
+
+    def key(training, choice="pair_planned", **changes) -> str:
+        """The August forest's key for these rows and constants."""
+        return model_lab._model_key("random_forest", "2026-08", training,
+                                    _weighted_constants(choice, **changes), versions)
+
+    keys = [key(month_sets[choice], choice) for choice in config.MODEL_ROW_WEIGHT_CHOICES]
+    votes = month_sets["pair_planned"]
+    keys += [key(votes, choice) for choice in _WEIGHTINGS[1:]]
+    keys += [key(votes, weight_min_life_hours=25), key(votes, pair_row_cap=17),
+             key(replace(votes, leaf_size=70)), key(replace(votes, leaf_size=71))]
+    for place in (np.flatnonzero(votes.held)[0], np.flatnonzero(~votes.held)[0]):
+        moved = votes.weights.copy()
+        moved[place] *= 1.0001
+        keys.append(key(replace(votes, weights=moved)))
+    assert len(set(keys)) == len(keys)
+    assert key(votes) == key(votes)
+
+
+def test_a_split_that_cannot_be_used_is_chosen_again_without_one(base_db, facts):
+    """With nothing to calibrate on, the capped choice caps every row and the leaf counts them all."""
+    conn = pair_db.open_read_only(base_db)
+    try:
+        plan = model_lab._plan(facts, date(2026, 8, 1), model_lab._constants_now())
+        nobody = np.zeros(len(facts.groups), dtype=bool)
+        nobody[np.setdiff1d(np.arange(len(facts.groups)), facts.group[plan.pairs])] = True
+        everyone = np.zeros(len(facts.groups), dtype=bool)
+        everyone[facts.group[plan.pairs]] = True
+        found = {}
+        for choice in ("pair_planned", "pair_capped", "pair_leaf"):
+            constants = _weighted_constants(choice, pair_row_cap=4)
+            sets = [model_lab._training_set(conn, facts, replace(plan, held_groups=held),
+                                            constants) for held in (nobody, everyone)]
+            for training in sets:
+                assert not training.calibrated and not training.held.any()
+                assert "have no hour" in training.why_uncalibrated
+                assert training.weights.mean() == pytest.approx(1.0)
+            assert sets[0].digest == sets[1].digest
+            found[choice] = sets[0]
+        np.testing.assert_array_equal(found["pair_capped"].weights, 1.0)
+        assert found["pair_leaf"].leaf_size == round(
+            5 * len(found["pair_planned"].paid) / len(found["pair_capped"].paid))
+    finally:
+        conn.close()
+
+
+def test_a_weighted_run_is_recorded_loads_live_and_is_undone_by_the_setting(
+        base_db, base_run, tmp_path, monkeypatch):
+    """A weighted run names its weighting in the log and its files; "hour" then reuses its own months."""
+    import joblib
+
+    from kalshi_betting import model_live
+    out = _copy_models(base_run, tmp_path / "models")
+    monkeypatch.setattr(config, "MODELS_DIR", out)
+    monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "pair_leaf")
+    monkeypatch.setattr(config, "MODEL_PAIR_ROW_CAP", 4)
+    run = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
+    assert all(months == base_run.tested_months for months in run.months_trained.values())
+    assert "row weights pair_leaf (keep multiplier" in (tmp_path / "lab.log").read_text()
+    for kind, file, digest, *_ in run.final_models:
+        held = joblib.load(out / file)
+        assert held["format"] == config.MODEL_FILE_FORMAT
+        weighting = held["row_weights"]
+        assert weighting["leaf_size"] > 5
+        assert {**weighting, "leaf_size": 0} == {
+            "choice": "pair_leaf", "min_life_hours": 24, "pair_row_cap": 4, "leaf_size": 0}
+        # The live loader ignores the field: it reads only the names it knows
+        pin = config.ModelPin(kind=kind, file=file, digest=digest)
+        assert model_live.load_pinned_model(pin).pin == pin
+    monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "hour")
+    back = model_lab.train(base_db, out, log_file=tmp_path / "back.log")
+    assert all(months == () for months in back.months_trained.values())
+    assert all(months == base_run.tested_months for months in back.months_reused.values())
+    assert back.history == base_run.history and back.entry_check == base_run.entry_check
+    assert "row weights hour" in (tmp_path / "back.log").read_text()
+
+
+@pytest.mark.parametrize("name, value", [
+    ("MODEL_ROW_WEIGHTS", "pair"), ("MODEL_ROW_WEIGHTS", None), ("MODEL_ROW_WEIGHTS", ""),
+    ("MODEL_WEIGHT_MIN_LIFE_HOURS", 0), ("MODEL_WEIGHT_MIN_LIFE_HOURS", 24.0),
+    ("MODEL_PAIR_ROW_CAP", 0), ("MODEL_PAIR_ROW_CAP", True)])
+def test_a_weighting_setting_out_of_range_is_refused(monkeypatch, name, value):
+    """An unknown choice, or a floor or cap that is not a whole number of at least 1, is refused."""
+    monkeypatch.setattr(config, name, value)
+    with pytest.raises(ValueError):
+        model_lab._constants_now()
+
+
+def test_a_larger_leaf_needs_a_leaf_counted_in_rows(monkeypatch):
+    """"pair_leaf" is refused when the forest's smallest leaf is a share of the rows."""
+    params = json.loads(json.dumps(config.MODEL_PARAMS))
+    params["random_forest"]["min_samples_leaf"] = 0.01
+    monkeypatch.setattr(config, "MODEL_PARAMS", params)
+    model_lab._constants_now()
+    monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "pair_leaf")
+    with pytest.raises(ValueError, match="min_samples_leaf"):
+        model_lab._constants_now()
 
 
 # ── Forecast scores ────────────────────────────────────────────────────────────

@@ -90,6 +90,10 @@ eda_dashboard.html
 # model_lab's log (config.MODEL_LAB_LOG_FILENAME), named here as well as by
 # *.log above
 kalshi_model_lab.log
+# What scripts/model_weight_test.py writes (config.MODEL_WEIGHT_TEST_DIRNAME):
+# its copy of the pair database, its forecasts, every purchase and its report,
+# which names the user's own settings
+/model_weight_test/
 
 # Saved live trading defaults (operator state, written by
 # config.save_live_defaults when defaults_server's confirmation page is
