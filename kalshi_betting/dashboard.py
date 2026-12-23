@@ -9846,12 +9846,14 @@ _SYNC_BLOCKED_TEXT = {
 # "sync_catk_wait". K by days, which gives a live pair the k of the days
 # between its deadlines, has no control on the bar: while the Trading tab has
 # it on, "sync_days_on" says so and which choices here switch it off there
-# (those its values were measured with), and "sync_days_off" that one just
-# did. A choice on the bar changes on the Trading tab only the
-# settings the reader chose, so it keeps these. "sync_unshown" goes first
-# when the proposal could not be drawn (a chunk file that cannot be
-# loaded): the bar still shows the scenario before it, and the reader's
-# next choice proposes the settings the bar shows
+# (those its values were measured with, and per-category k or a trained
+# model, which take its place), and "sync_days_off" that one just did, with
+# both reasons, as the note does not say which choice it was. A choice on
+# the bar changes on the Trading tab only the settings the reader chose, so
+# it keeps these. "sync_unshown" goes first when the proposal could not be
+# drawn (a chunk file that cannot be loaded): the bar still shows the
+# scenario before it, and the reader's next choice proposes the settings
+# the bar shows
 _SYNC_APPLY_TEXT = {
     "sync_not_here": ("The bar cannot show all of the Trading tab's proposal: {items}. A "
                       "choice on the bar changes only the settings chosen, so the Trading "
@@ -9872,9 +9874,11 @@ _SYNC_APPLY_TEXT = {
                        "per-category k figures wait {runs})"),
     "sync_days_on": (f"{K_BY_DAYS_LABEL} Yes (every figure the bar shows is at one k; changing "
                      "Spread band, Tier floors, an Exclude menu or how soon a pair may close "
-                     "here switches it off on the Trading tab)"),
+                     "here, or picking Yes at Per-category k or Model based trading, switches "
+                     "it off on the Trading tab)"),
     "sync_days_off": (f"This switched {K_BY_DAYS_LABEL} off on the Trading tab: its values "
-                      "hold only for the settings they were measured with."),
+                      "hold only for the settings they were measured with, and never together "
+                      "with per-category k or a trained model."),
     "sync_fields": {"catk": "Per-category k", "band": "Spread band", "tier": "Tier floors",
                     "k": "k", "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",

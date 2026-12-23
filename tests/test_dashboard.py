@@ -26730,6 +26730,10 @@ class TestMixedSelection:
         assert query["model"] == data["model_digest"][data["model_kinds"][0]]
         assert query["k_by_days"] == "off"
         assert data["text"]["sync_days_off"] in _note(snaps["yes"])
+        # The words are true for this choice too, and were said before it
+        assert "never together with per-category k or a trained model" in _note(snaps["yes"])
+        assert ("picking Yes at Per-category k or Model based trading, switches it off on the "
+                "Trading tab") in data["text"]["sync_days_on"]
 
     def test_k_by_days_the_bar_never_heard_is_left_out(self, monkeypatch, tmp_path):
         # Before any proposal the field is left out: the server keeps the saved
