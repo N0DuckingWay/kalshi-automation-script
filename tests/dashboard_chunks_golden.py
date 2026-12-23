@@ -247,7 +247,7 @@ def _sell_only(fx, mp):
 
 def _sell_fails(fx, mp):
     """The Sell build fails after one of its tasks wrote files: the select stays shut."""
-    def fail(tasks, workers):
+    def fail(tasks, slots):
         (tasks[0].out_dir / "chunk-9.js").write_text("x", encoding="utf-8")
         (tasks[0].out_dir / "left-over.js").write_text("x", encoding="utf-8")
         raise RuntimeError("the pool could not start")
@@ -377,7 +377,7 @@ def build(fx, name: str, folder: Path, *, in_memory: bool = False) -> Path:
         return dashboard.generate_dashboard(
             trades, curve, fx._FLT_START, 1000.0, sweep=sweep,
             interval_discount=None if sweep is None else 0.75,
-            series_categories=fx._FLT_SERIES_TIERS, sell_workers=1, period_end=PERIOD_END)
+            series_categories=fx._FLT_SERIES_TIERS, workers=1, period_end=PERIOD_END)
 
 
 def rendering_environment() -> dict[str, str | None]:

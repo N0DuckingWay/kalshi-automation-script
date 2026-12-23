@@ -136,6 +136,7 @@ from kalshi_betting import (
     model_lab,
     model_page,
     pair_db,
+    parallel,
 )
 from kalshi_betting.auth import AccountBalance
 from kalshi_betting.backtester import (
@@ -1025,7 +1026,7 @@ class TestSellSweepArgument:
             _run(monkeypatch)
         assert cli["sweep_kwargs"]["sell_sweep"] is True
         # The band and cap sweeps' substrings other tests read stay a prefix
-        assert "| band sweep=on | cap sweep=on | sell sweep=on (" in caplog.text
+        assert "| band sweep=on | cap sweep=on | sell sweep=on | " in caplog.text
 
     def test_no_sell_sweep_turns_only_it_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1046,18 +1047,18 @@ class TestRebalanceSweepArgument:
         with caplog.at_level(logging.INFO):
             _run(monkeypatch)
         assert cli["sweep_kwargs"]["rebalance_sweep"] is True
-        assert ") | rebalance sweep=on | live rule=" in caplog.text
+        assert "| sell sweep=on | rebalance sweep=on | live rule=" in caplog.text
         # The family the old flags named is gone from the call
         assert "add_on_sweep" not in cli["sweep_kwargs"]
         assert "trim_sweep" not in cli["sweep_kwargs"]
 
     def test_no_rebalance_sweep_turns_only_it_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--no-rebalance-sweep", "--no-cap-sweep", "--sell-workers", "1")
+            _run(monkeypatch, "--no-rebalance-sweep", "--no-cap-sweep", "--workers", "1")
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["sell_sweep"], kwargs["band_sweep"],
                 kwargs["cap_sweep"]) == (False, True, True, False)
-        assert ("| cap sweep=off | sell sweep=on (1 worker process) | rebalance sweep=off "
+        assert ("| cap sweep=off | sell sweep=on | rebalance sweep=off "
                 "| live rule=") in caplog.text
 
     @pytest.mark.parametrize("flag", ["--no-add-on-sweep", "--no-trim-sweep",
@@ -1096,7 +1097,7 @@ class TestMoveSweepArgument:
             _run(monkeypatch)
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["move_sweep"]) == (True, True)
-        assert ") | rebalance sweep=on | live rule=" in self._echo(caplog)
+        assert "| sell sweep=on | rebalance sweep=on | live rule=" in self._echo(caplog)
 
     def test_no_move_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1127,7 +1128,7 @@ class TestMoveSweepArgument:
             _run(monkeypatch, *flags)
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["move_sweep"]) == (False, False)
-        assert ") | rebalance sweep=off | live rule=" in self._echo(caplog)
+        assert "| sell sweep=on | rebalance sweep=off | live rule=" in self._echo(caplog)
 
     def test_the_help_names_the_select_it_skips(self, cli, monkeypatch, capsys):
         with pytest.raises(SystemExit) as exc:
@@ -1165,7 +1166,7 @@ class TestMaturitySweepArgument:
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["move_sweep"], kwargs["maturity_sweep"]) == (
             True, True, True)
-        assert ") | rebalance sweep=on | live rule=" in self._echo(caplog)
+        assert "| sell sweep=on | rebalance sweep=on | live rule=" in self._echo(caplog)
 
     def test_no_maturity_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1204,7 +1205,7 @@ class TestMaturitySweepArgument:
             _run(monkeypatch, *flags)
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["maturity_sweep"]) == (False, False)
-        assert ") | rebalance sweep=off | live rule=" in self._echo(caplog)
+        assert "| sell sweep=on | rebalance sweep=off | live rule=" in self._echo(caplog)
 
     def test_the_echo_names_each_part_left_out(self):
         assert backtest._rebalance_echo(False, True, True) == "off"
@@ -1240,7 +1241,7 @@ class TestWaitSweepArgument:
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["maturity_sweep"],
                 kwargs["wait_sweep"]) == (True, True, True)
-        assert ") | rebalance sweep=on | live rule=" in self._echo(caplog)
+        assert "| sell sweep=on | rebalance sweep=on | live rule=" in self._echo(caplog)
 
     def test_no_wait_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1360,7 +1361,7 @@ class TestCategoryKSweepArgument:
         assert TestMoveSweepArgument._echo(caplog) == default_echo
 
     def test_the_help_says_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-category-k-sweep", "--sell-workers")
+        text = _option_help(monkeypatch, capsys, "--no-category-k-sweep", "--workers")
         assert text.startswith("Skip the per-category k option's table and its four runs")
         # The walk-forward start reads config's own count, never a typed one
         assert (f"once {config.CATEGORY_K_MIN_TABLE_CANDIDATES} of them "
@@ -1380,33 +1381,45 @@ class TestCategoryKSweepArgument:
         assert "sweep_kwargs" not in cli
 
 
-class TestSellWorkersArgument:
-    """--sell-workers: how many worker processes the dashboard simulates its
-    Sell select in — by default one less than the CPU count, within
-    config.DASHBOARD_SELL_MAX_WORKERS, and at least 1 — handed to
-    generate_dashboard and named in the echo."""
+class TestWorkersArgument:
+    """--workers: how many worker processes the dashboard simulates its
+    Rebalance, "Skip if closing within" and Sell menus in. By default what the
+    machine's cores and memory allow (parallel.worker_count); handed to
+    generate_dashboard, and logged with what limited it. --sell-workers is
+    its old name."""
 
-    @pytest.mark.parametrize(("cpus", "expected"), [
-        (1, 1), (2, 1), (4, 3), (64, config.DASHBOARD_SELL_MAX_WORKERS), (None, 1)])
-    def test_the_default_leaves_one_cpu_and_stays_in_the_bound(self, cli, monkeypatch,
-                                                                 cpus, expected):
-        monkeypatch.setattr(backtest.os, "cpu_count", lambda: cpus)
+    @pytest.mark.parametrize(("cpus", "memory_gb", "expected"), [
+        (1, 16, 1), (2, 16, 1), (4, 16, 2), (8, 16, 6), (12, 16, 8), (64, 64, config.WORKER_MAX),
+        (12, 10, 2), (None, 16, 1)])
+    def test_the_default_fits_the_machine(self, cli, monkeypatch, cpus, memory_gb, expected):
+        sizes = {"SC_PAGE_SIZE": 1000, "SC_PHYS_PAGES": memory_gb * 10**6}
+        monkeypatch.setattr(parallel.os, "cpu_count", lambda: cpus)
+        monkeypatch.setattr(parallel.os, "sysconf", sizes.__getitem__)
         _run(monkeypatch)
-        assert cli["dashboard"][1]["sell_workers"] == expected
+        assert cli["dashboard"][1]["workers"] == expected
+
+    def test_the_old_name_still_works_and_both_together_are_refused(self, cli, monkeypatch,
+                                                                    capsys):
+        _run(monkeypatch, "--sell-workers", "2")
+        assert cli["dashboard"][1]["workers"] == 2
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--sell-workers", "2", "--workers", "2")
+        assert exc.value.code == 2
+        assert "not allowed with argument" in capsys.readouterr().err
 
     def test_a_count_is_handed_through_and_echoed(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--sell-workers", "3")
-        assert cli["dashboard"][1]["sell_workers"] == 3
-        assert ("| sell sweep=on (3 worker processes) | rebalance sweep=on | live rule="
-                in caplog.text)
+            _run(monkeypatch, "--workers", "3")
+        assert cli["dashboard"][1]["workers"] == 3
+        assert "| sell sweep=on | rebalance sweep=on | live rule=" in caplog.text
+        assert "will use 3 worker processes (set by --workers)" in caplog.text
 
     @pytest.mark.parametrize("value", ["0", "-2"])
     def test_a_count_below_one_is_refused(self, cli, monkeypatch, capsys, value):
         with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--sell-workers", value)
+            _run(monkeypatch, "--workers", value)
         assert exc.value.code == 2
-        assert "--sell-workers must be a positive integer" in capsys.readouterr().err
+        assert "--workers must be a positive integer" in capsys.readouterr().err
         assert "sweep_kwargs" not in cli
 
 
@@ -1464,7 +1477,7 @@ class TestDepthModel:
         assert echo.index("| live rule=") < echo.index("| fills=")
         assert echo.endswith("| fills=walked book (3 snapshots, 4120 ladders)")
         k = backtest.TIME_SERIES_INTERVAL_PROB_DISCOUNT
-        assert "| sell sweep=on (" in echo and f"k={k:.3f}" in echo
+        assert "| sell sweep=on | " in echo and f"k={k:.3f}" in echo
 
     def test_the_echo_comes_before_the_fetch(self, cli, monkeypatch, caplog):
         # The line is logged before run_backtest_sweep is called, so an operator
@@ -1929,7 +1942,7 @@ class TestDataPage:
     def test_it_is_built_after_the_backtest_page_with_the_runs_sweep_and_listing(
             self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--sell-workers", "2")
+            _run(monkeypatch, "--workers", "2")
         assert cli["pages"] == ["backtest", "data", "pairs", "models"]
         [kwargs] = cli["eda"]
         assert kwargs["sweep"] is cli["result"]
@@ -1946,9 +1959,9 @@ class TestDataPage:
         assert building < written
 
     def test_its_workers_never_pass_the_eda_bound(self, cli, monkeypatch):
-        _run(monkeypatch, "--sell-workers", str(config.EDA_MAX_WORKERS + 3))
+        _run(monkeypatch, "--workers", str(config.EDA_MAX_WORKERS + 3))
         assert cli["eda"][0]["workers"] == config.EDA_MAX_WORKERS
-        assert cli["dashboard"][1]["sell_workers"] == config.EDA_MAX_WORKERS + 3
+        assert cli["dashboard"][1]["workers"] == config.EDA_MAX_WORKERS + 3
 
     def test_no_eda_skips_it(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1991,7 +2004,7 @@ class TestDataPage:
     def test_the_rebuild_builds_it_too(self, rebuild, monkeypatch):
         rebuild["eda"].clear()
         rebuild["pages"].clear()
-        _run(monkeypatch, "--dashboard-only", "--sell-workers", "1")
+        _run(monkeypatch, "--dashboard-only", "--workers", "1")
         assert rebuild["pages"] == ["backtest", "data", "pairs", "models"]
         [kwargs] = rebuild["eda"]
         # The saved run's sweep and listing, read back from the file
@@ -2103,7 +2116,7 @@ class TestPairsPage:
         rebuild["eda"].clear()
         rebuild["pages"].clear()
         rebuild["pairs"].clear()
-        _run(monkeypatch, "--dashboard-only", "--sell-workers", "1")
+        _run(monkeypatch, "--dashboard-only", "--workers", "1")
         assert rebuild["pages"] == ["backtest", "data", "pairs", "models"]
         # The saved run's own k, read back from the file
         assert rebuild["pairs"] == [
@@ -2272,7 +2285,7 @@ class TestModelsPage:
         _run(monkeypatch)
         for key in ("eda", "pages", "pairs", "models"):
             cli[key].clear()
-        _run(monkeypatch, "--dashboard-only", "--sell-workers", "1")
+        _run(monkeypatch, "--dashboard-only", "--workers", "1")
         assert cli["pages"] == ["backtest", "data", "pairs", "models"]
         [(results, kwargs)] = cli["models"]
         # The saved run's own results, read back from the file, the bill yields read
@@ -3682,21 +3695,21 @@ class TestTheFullRunSavesItsDashboardInputs:
 class TestDashboardOnly:
     """--dashboard-only rebuilds the page from the saved inputs: no fetch and
     no Kalshi request, the T-bill yields read again, generate_dashboard called
-    with the run's own arguments and this command's --sell-workers."""
+    with the run's own arguments and this command's --workers."""
 
     def test_it_hands_generate_dashboard_what_the_run_did(self, rebuild, monkeypatch):
-        _run(monkeypatch, "--dashboard-only", "--sell-workers", "3")
+        _run(monkeypatch, "--dashboard-only", "--workers", "3")
         args, kwargs = rebuild["dashboard"]
         full_args, full_kwargs = rebuild["full_dashboard"]
         assert args[2:] == full_args[2:]
         pd.testing.assert_frame_equal(args[1], full_args[1])
         assert args[0] is kwargs["sweep"].primary.trades
         assert set(kwargs) == set(full_kwargs)
-        for key in set(kwargs) - {"sweep", "risk_free", "sell_workers", "remove_stale_k_table"}:
+        for key in set(kwargs) - {"sweep", "risk_free", "workers", "remove_stale_k_table"}:
             assert kwargs[key] == full_kwargs[key], key
         assert kwargs["sweep"].primary.k == full_kwargs["sweep"].primary.k
         assert kwargs["risk_free"] is rebuild["risk_free"]
-        assert kwargs["sell_workers"] == 3
+        assert kwargs["workers"] == 3
         # A full run may remove an earlier run's per-category k table file;
         # a rebuild never does
         assert full_kwargs["remove_stale_k_table"] is True
@@ -3704,8 +3717,8 @@ class TestDashboardOnly:
 
     def test_the_default_workers_are_the_full_runs(self, rebuild, monkeypatch):
         _run(monkeypatch, "--dashboard-only")
-        assert (rebuild["dashboard"][1]["sell_workers"]
-                == rebuild["full_dashboard"][1]["sell_workers"])
+        assert (rebuild["dashboard"][1]["workers"]
+                == rebuild["full_dashboard"][1]["workers"])
 
     @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
                              ids=["per-category k kept", "per-category k dropped"])
@@ -3908,7 +3921,7 @@ class TestDashboardOnly:
         # never quietly ignores it
         dests = {a.dest for a in backtest._build_parser()._actions} - {"help"}
         run_only = {dest for dest, _ in backtest._RUN_ONLY_FLAGS}
-        rebuild = {"dashboard_only", "accept_changed_simulator", "sell_workers",
+        rebuild = {"dashboard_only", "accept_changed_simulator", "workers",
                    "no_cap_sweep", "no_sell_sweep", "no_rebalance_sweep", "no_move_sweep",
                    "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_category_k_sweep",
                    "no_eda", "no_pair_page", "no_model_page"}
@@ -3917,7 +3930,7 @@ class TestDashboardOnly:
 
     def test_a_bad_worker_count_is_refused(self, rebuild, monkeypatch):
         with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--dashboard-only", "--sell-workers", "0")
+            _run(monkeypatch, "--dashboard-only", "--workers", "0")
         assert exc.value.code == 2
 
     def test_the_skip_flags_drop_their_families(self, cli, monkeypatch, tmp_path, caplog):
@@ -4346,7 +4359,7 @@ def saved_golden_run(tmp_path_factory):
         def page(inputs, label):
             folder = tmp_path_factory.mktemp(label)
             mp.setattr(dashboard, "PROJECT_ROOT", folder)
-            return backtest._build_dashboard(inputs, risk_free=None, sell_workers=1), folder
+            return backtest._build_dashboard(inputs, risk_free=None, workers=1), folder
 
         swept = run()
         inputs = inputs_of(swept)
@@ -4481,7 +4494,7 @@ class TestRebuildFromTheSavedSweep:
         older = tmp_path / config.K_TABLE_FILENAME
         older.write_text("an earlier run's table", encoding="utf-8")
         monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        backtest._build_pages({**loaded, "sweep": sweep}, risk_free=None, sell_workers=1,
+        backtest._build_pages({**loaded, "sweep": sweep}, risk_free=None, workers=1,
                               data_page=False, pairs_page=False, models_page=False,
                               remove_stale_k_table=remove)
         assert (tmp_path / config.DASHBOARD_FILENAME).exists()

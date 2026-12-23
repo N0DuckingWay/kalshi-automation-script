@@ -1117,7 +1117,7 @@ EDA_SUMMARY_VERSION = 2
 # at a time, so memory grows with this number only by the record in hand,
 # besides what each worker imports (a worker started from a backtest also
 # imports backtest.py's modules, pandas and plotly among them). A backtest
-# uses the lower of this and its own --sell-workers count.
+# uses the lower of this and its own --workers count.
 EDA_MAX_WORKERS = 4
 # How long to wait for the first worker process to answer before counting
 # every slice in the calling process instead (a worker that cannot start, for
@@ -2993,14 +2993,40 @@ SETTLED_FETCH_CHUNK_RECORDS = 50_000
 # (0.15s) between its pages.
 CANDLESTICK_FETCH_MAX_WORKERS = 8
 
-# The most worker PROCESSES the backtest dashboard uses to simulate its Sell
-# select's levels (dashboard._build_sell_grid), and the default of
-# backtest.py's --sell-workers, which caps it at one less than the machine's
-# CPU count. Processes, not threads: the work is pure-Python simulation, which
-# threads would run one at a time. Each worker holds one spread band's entries
-# and its own share of the page's simulations, so memory grows with the count;
-# 1 runs everything in the main process (what the tests use).
-DASHBOARD_SELL_MAX_WORKERS = 8
+# The backtest dashboard simulates its Rebalance, "Skip if closing within" and
+# Sell menus in worker processes (parallel.py). Processes, not threads: the
+# work is pure-Python simulation, which threads would run one at a time. Their
+# default count (backtest.py --workers) is the smallest of three limits: the
+# machine's cores less WORKER_SPARE_CORES (left for the main process, which
+# works too, and an hourly live run); WORKER_MAX; and how many of
+# WORKER_MEMORY_GB fit in the memory left after WORKER_SYSTEM_MEMORY_GB for the
+# system and other apps and WORKER_MAIN_MEMORY_GB for the main process, which
+# holds the whole run. Each worker holds one spread band's trades at a time.
+# On 12 cores and 16 GB that is 8. A count of 1 runs everything in the main
+# process (what the tests use).
+WORKER_SPARE_CORES = 2
+WORKER_MAX = 8
+WORKER_MEMORY_GB = 1.0
+WORKER_SYSTEM_MEMORY_GB = 4.0
+WORKER_MAIN_MEMORY_GB = 3.5
+# How far below normal priority a worker runs (os.nice), so that a live
+# trading run started meanwhile gets the processor first
+WORKER_NICE = 10
+# How often a worker checks that the main process is still there, in seconds:
+# one whose main process was killed ends itself
+WORKER_PARENT_CHECK_SECONDS = 5.0
+# The longest the main process waits for word from a worker before it looks at
+# all of them again, in seconds
+WORKER_POLL_SECONDS = 1.0
+# After this many workers in a row have died with no task finished between
+# them, no more are started: the main process does the rest itself
+WORKER_MAX_DEATHS_IN_A_ROW = 3
+# A task counts as hung, and its worker is stopped, once it has run this many
+# times as long as the slowest task finished so far, and at least two hours
+WORKER_HANG_FACTOR = 10
+WORKER_HANG_MIN_SECONDS = 2 * 60 * 60
+# How often the log names a task that is still running, in seconds
+WORKER_STILL_RUNNING_SECONDS = 10 * 60
 
 # GROUPABLE-market count above which backtester._prepare_candidates (the first
 # half of _prepare_entries) warns the operator about the RAM the

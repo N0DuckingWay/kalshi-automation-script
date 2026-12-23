@@ -12,9 +12,10 @@ Purpose:
     --max-volume-share / --no-volume-cap,
     --buy-min-days-to-close / --no-buy-min-days-to-close,
     --spread-min, --spread-max, --no-band-sweep,
-    --no-cap-sweep, --no-sell-sweep, --sell-workers, --no-rebalance-sweep,
+    --no-cap-sweep, --no-sell-sweep, --no-rebalance-sweep,
     --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
-    --no-category-k-sweep, --no-eda, --no-pair-page, --no-model-page,
+    --no-category-k-sweep, --workers (or its old name --sell-workers),
+    --no-eda, --no-pair-page, --no-model-page,
     --no-pair-data / --pair-data-only, --no-models,
     --dashboard-only, --accept-changed-simulator), configures logging to
     kalshi_backtest.log, constructs the necessary API clients, works out the
@@ -116,8 +117,8 @@ Dependencies:
     PAIR_DATA_FILENAME and PAIR_DATA_START_DATE (the pair-data flags' help
     text and the rebuild's log line), PAIR_DATA_PAGE_FILENAME (the
     --no-pair-page help text),
-    PROJECT_ROOT, DASHBOARD_SELL_MAX_WORKERS (the --sell-workers default's
-    bound), EDA_MAX_WORKERS (the most worker processes the Data page counts
+    PROJECT_ROOT, WORKER_MAX (named in the --workers help text),
+    EDA_MAX_WORKERS (the most worker processes the Data page counts
     day files in), BACKTEST_SWEEP_FILENAME, BACKTEST_SWEEP_FORMAT and
     BACKTEST_SWEEP_HEADER_MAX_BYTES (the saved sweep file: where it goes, the
     format tag it is written in, the most of its first line a rebuild reads),
@@ -189,9 +190,10 @@ Notes:
     live run trades with a model file only once it is picked on the
     dashboard's Trading tab and saved (or given to main.py with --model).
 
-    --sell-workers N sets how many worker processes the dashboard simulates
-    its Sell select in (default: one less than the CPU count, at most
-    config.DASHBOARD_SELL_MAX_WORKERS; 1 runs it in the main process). The
+    --workers N sets how many worker processes the dashboard simulates its
+    Rebalance, "Skip if closing within" and Sell menus in (default: what the
+    machine's cores and memory allow, parallel.worker_count; 1 runs them in
+    the main process; --sell-workers is its old name). The
     workers are spawned, so they re-import this module: main() must only ever
     run under the `if __name__ == "__main__"` guard at the bottom of the file.
 
@@ -429,7 +431,7 @@ Notes:
     --dashboard-only rebuilds the page from that file, with no fetch and no
     Kalshi request: it reads the T-bill yields again and calls
     generate_dashboard with the run's own arguments and its own
-    --sell-workers. It never trains a model or reads the forecasts file: the
+    --workers. It never trains a model or reads the forecasts file: the
     Models page is drawn from the saved sweep's own model results. The flags
     that shape a
     run (_RUN_ONLY_FLAGS: --start-date, --balance, --no-cache,
@@ -475,7 +477,6 @@ import json
 import logging
 import logging.handlers
 import math
-import os
 import pickle
 import platform
 import time
@@ -500,7 +501,6 @@ from .config import (
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
     CATEGORY_K_MIN_TABLE_CANDIDATES,
-    DASHBOARD_SELL_MAX_WORKERS,
     EDA_MAX_WORKERS,
     K_TABLE_FILENAME,
     MAX_DEADLINE_GAP_DAYS,
@@ -515,6 +515,7 @@ from .config import (
     SHORT_DEADLINE_GAP_DAYS,
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
+    WORKER_MAX,
     LiveDefaultsError,
     LiveDefaultsMissing,
     describe_time_series_rule,
@@ -542,6 +543,7 @@ from .pair_db import (
     write_pair_data,
 )
 from .pair_page import build_pair_page
+from .parallel import code_hashes, worker_count
 from .step_log import log_free_disk, log_step
 from .treasury import load_risk_free_rates
 
@@ -1208,7 +1210,7 @@ _SIMULATOR_MODULES = ("backtester", "strategy", "scanner", "depth_model", "histo
 
 # What a full run saves for the dashboard, by key: exactly what main() hands
 # generate_dashboard but the T-bill yields (read again by a rebuild) and the
-# worker count (a rebuild's own --sell-workers). The trades and the equity
+# worker count (a rebuild's own --workers). The trades and the equity
 # curve are the sweep's primary point's, so they are not saved twice.
 _DASHBOARD_INPUT_KEYS = frozenset({
     "sweep", "start_date", "initial_balance", "balance_source", "series_categories",
@@ -1479,7 +1481,7 @@ def _dashboard_inputs(sweep: BacktestSweep, start_date: date, start: StartingBal
     }
 
 
-def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
+def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
                      remove_stale_k_table: bool = False) -> Path:
     """
     Write the dashboard from a run's inputs: the one call a full run and a rebuild share.
@@ -1493,7 +1495,7 @@ def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
-        sell_workers (int): The most worker processes the Sell select is built in.
+        workers (int): The most worker processes the page's menus are simulated in.
         remove_stale_k_table (bool): Keyword-only. Whether an earlier run's
             per-category k table file is removed when this sweep holds no
             four runs to write in its place: True for a full run, False for
@@ -1511,13 +1513,13 @@ def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
                               inputs["start_date"], inputs["initial_balance"],
                               sweep=sweep, interval_discount=inputs["interval_discount"],
                               series_categories=inputs["series_categories"],
-                              risk_free=risk_free, sell_workers=sell_workers,
+                              risk_free=risk_free, workers=workers,
                               balance_source=inputs["balance_source"],
                               period_end=inputs["period_end"],
                               remove_stale_k_table=remove_stale_k_table)
 
 
-def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
+def _build_data_page(inputs: Mapping[str, Any], *, workers: int) -> None:
     """
     Rebuild the Data page (the live dashboard's Data tab) from a run's inputs, never stopping the run.
 
@@ -1530,7 +1532,7 @@ def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy
             of it (its sweep and its /series listing are read).
-        sell_workers (int): The Sell select's worker count; the Data page
+        workers (int): The dashboard's worker count; the Data page
             uses at most that many, and never more than config.EDA_MAX_WORKERS.
     """
     # Before the call, so a long first build is not taken for a hang
@@ -1541,7 +1543,7 @@ def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
     try:
         page = build_eda_page(sweep=inputs["sweep"],
                               series_categories=inputs["series_categories"],
-                              workers=min(sell_workers, EDA_MAX_WORKERS))
+                              workers=min(workers, EDA_MAX_WORKERS))
     except Exception as e:
         logging.warning("Data page not built (%s); the backtest page above is unchanged",
                         api_error_summary(e), exc_info=True)
@@ -1625,7 +1627,7 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
         logging.info("Models page written: %s (the live dashboard's Models tab)", page)
 
 
-def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
+def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
                  data_page: bool, pairs_page: bool, models_page: bool,
                  remove_stale_k_table: bool = False) -> None:
     """
@@ -1640,7 +1642,7 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
-        sell_workers (int): The most worker processes the Sell select is built in.
+        workers (int): The most worker processes the page's menus are simulated in.
         data_page (bool): False (--no-eda) skips the Data page.
         pairs_page (bool): Keyword-only. False (--no-pair-page) skips the Pairs
             page, which is drawn with the run's own k (inputs["interval_discount"]).
@@ -1656,12 +1658,12 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
     # The page and the files beside it; only a full run may remove an
     # earlier run's per-category k table file
     with log_step("building the results page, all steps"):
-        _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers,
+        _build_dashboard(inputs, risk_free=risk_free, workers=workers,
                          remove_stale_k_table=remove_stale_k_table)
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
         with log_step("building the Data page"):
-            _build_data_page(inputs, sell_workers=sell_workers)
+            _build_data_page(inputs, workers=workers)
     if pairs_page:
         # After the Data page (which can take minutes on a first build), reading
         # the database the run rebuilt before its sweep, or the one already there
@@ -1927,21 +1929,25 @@ def _configure_logging() -> None:
     )
 
 
-def _sell_workers(requested: int | None) -> int:
+def _workers(requested: int | None) -> int:
     """
-    The worker processes the dashboard builds its Sell select in.
+    Decide how many worker processes the dashboard's simulations use, and log it.
+
+    Also notes the code as it is on disk now (parallel.code_hashes), so that a
+    worker started hours later can tell whether it changed meanwhile.
 
     Args:
-        requested (int | None): --sell-workers, or None when not given.
+        requested (int | None): --workers, or None when not given.
 
     Returns:
-        int: The flag's value, or one less than the CPU count (the main
-            process waits on them), at least 1 and at most
-            config.DASHBOARD_SELL_MAX_WORKERS.
+        int: The count, at least 1 (parallel.worker_count).
     """
-    if requested is not None:
-        return requested
-    return max(1, min((os.cpu_count() or 1) - 1, DASHBOARD_SELL_MAX_WORKERS))
+    code_hashes()
+    count, reason = worker_count(requested)
+    logging.info("The dashboard's Rebalance, \"Skip if closing within\" and Sell simulations "
+                 "will use %d worker process%s (%s)%s", count, "" if count == 1 else "es", reason,
+                 ": the main process itself" if count == 1 else "")
+    return count
 
 
 def _log_how_to_open() -> None:
@@ -1965,7 +1971,7 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
 
     Fetches nothing and makes no Kalshi request: it loads the saved file,
     reads the T-bill yields again (treasury.load_risk_free_rates) and calls
-    generate_dashboard as the run did, with this command's --sell-workers,
+    generate_dashboard as the run did, with this command's --workers,
     then rebuilds the Data page from the saved sweep and listing unless
     --no-eda, the Pairs page from the pair database as it is unless
     --no-pair-page, and the Models page from the saved sweep's model results
@@ -1989,7 +1995,7 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     names the files that changed.
 
     Exits 2, before logging is configured, for a run-only flag, a bad
-    --sell-workers, a missing file or a refused fingerprint; exits 1 for a
+    --workers, a missing file or a refused fingerprint; exits 1 for a
     file that cannot be read or loaded (its header before logging is
     configured, the run itself after, with an ERROR in the log).
 
@@ -2002,8 +2008,8 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     if given:
         parser.error(f"{', '.join(given)} cannot be used with --dashboard-only: the page is "
                      "rebuilt from the saved run, with that run's settings")
-    if args.sell_workers is not None and args.sell_workers < 1:
-        parser.error("--sell-workers must be a positive integer")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers must be a positive integer")
     path = PROJECT_ROOT / BACKTEST_SWEEP_FILENAME
     if not path.exists():
         parser.exit(2, f"backtest: no saved backtest at {path}: a full run "
@@ -2037,6 +2043,8 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     # A rebuild simulates most of what a full run does, so it takes hours too
     keep_mac_awake()
     log_free_disk()
+    # Also notes the code this run started with, for workers started later
+    workers = _workers(args.workers)
     logging.info("Dashboard rebuild from %s: saved %s by a run that started %s (%.1f MB)",
                  path, header.get("saved_at"), header.get("start_date"),
                  path.stat().st_size / 1e6)
@@ -2069,7 +2077,7 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     # the saved sweep's results when they hold the four runs, and never
     # removes it
     _build_pages({**inputs, "sweep": sweep}, risk_free=risk_free,
-                 sell_workers=_sell_workers(args.sell_workers), data_page=not args.no_eda,
+                 workers=workers, data_page=not args.no_eda,
                  pairs_page=not args.no_pair_page, models_page=not args.no_model_page,
                  remove_stale_k_table=False)
     _log_how_to_open()
@@ -2327,14 +2335,17 @@ def _build_parser() -> argparse.ArgumentParser:
              "per-category table saved with its live defaults, if they hold one (main.py "
              "--category-k for one run)",
     )
-    parser.add_argument(
-        "--sell-workers", type=int, default=None, metavar="N",
-        help="Worker processes the dashboard simulates its Sell select in "
-             "(default: one less than this machine's CPU count, at most "
-             f"{DASHBOARD_SELL_MAX_WORKERS} — config.DASHBOARD_SELL_MAX_WORKERS); "
-             "1 runs them in the main process. Each worker holds one spread band's "
-             "entries, so memory grows with the count",
+    workers = parser.add_mutually_exclusive_group()
+    workers.add_argument(
+        "--workers", type=int, default=None, metavar="N",
+        help="Worker processes the dashboard simulates its Rebalance, \"Skip if closing "
+             "within\" and Sell menus in (default: what this machine's cores and memory "
+             f"allow, at most {WORKER_MAX} — config.WORKER_MAX; the log says what limited "
+             "it); 1 runs them in the main process. Each worker holds one spread band's "
+             "trades, so memory grows with the count",
     )
+    workers.add_argument("--sell-workers", dest="workers", type=int, default=None,
+                         metavar="N", help="The old name of --workers; give one or the other")
     parser.add_argument(
         "--no-eda", action="store_true",
         help="Skip the Data page (eda_dashboard.html, the live dashboard's Data tab). By "
@@ -2409,7 +2420,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dashboard-only", action="store_true",
         help="Rebuild the dashboard from the inputs the last full run saved "
              f"({BACKTEST_SWEEP_FILENAME} in the repo root) instead of running the "
-             "backtest: no fetch and no Kalshi request. --sell-workers, --no-eda, "
+             "backtest: no fetch and no Kalshi request. --workers, --no-eda, "
              "--no-pair-page and --no-model-page apply, "
              "and each --no-*-sweep flag but --no-band-sweep drops its family from the "
              "saved run for a quicker page; the flags that shape a run are refused",
@@ -2437,7 +2448,7 @@ def main() -> None:
     --no-buy-min-days-to-close, --spread-min,
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
-    --no-close-sweep, --no-category-k-sweep, --sell-workers, --no-eda,
+    --no-close-sweep, --no-category-k-sweep, --workers (or --sell-workers), --no-eda,
     --no-pair-page, --no-model-page, --no-pair-data, --pair-data-only, --no-models,
     --dashboard-only, --accept-changed-simulator); with
     --dashboard-only it
@@ -2516,8 +2527,8 @@ def main() -> None:
         parser.error("--balance must be a positive number of dollars")
     if args.max_horizon_days is not None and args.max_horizon_days < 1:
         parser.error("--max-horizon-days must be a positive integer")
-    if args.sell_workers is not None and args.sell_workers < 1:
-        parser.error("--sell-workers must be a positive integer")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers must be a positive integer")
     # Above 0, as the live sizer the backtest sizes through requires (k = 0
     # would price every time-series pair as riskless)
     if args.interval_discount is not None and not (0.0 < args.interval_discount <= 1.0):
@@ -2584,6 +2595,8 @@ def main() -> None:
     # Before anything is fetched: a run can take days, and sleep pauses it
     keep_mac_awake()
     log_free_disk()
+    # Also notes the code this run started with, for workers started later
+    workers = _workers(args.workers)
     if args.pair_data_only:
         # Rebuild the pair database and stop: nothing below runs (exit 1,
         # with a message, when it was not rebuilt)
@@ -2688,9 +2701,6 @@ def main() -> None:
     # candidates, and, once enough have settled, its four runs, simulated
     # during the run (not lazily), so the opt-out saves run time
     category_k_sweep = not args.no_category_k_sweep
-    # The dashboard simulates the Sell select in worker processes: one less
-    # than the CPUs (the main process waits on them), within the config bound
-    sell_workers = _sell_workers(args.sell_workers)
     # The saved live defaults' rule and filter, for the echo only: a read of its
     # own, separate from run_backtest_sweep's (which logs the INFO or WARNING).
     # Fails soft, unlike the checks above (one echo clause must not abort a run)
@@ -2748,8 +2758,7 @@ def main() -> None:
         start_date, start.dollars, "on" if use_cache else "off", scheduled_echo,
         effective_k, stale_echo, volume_echo, ladders_echo, echo_floor, echo_ceiling,
         skip_echo, "on" if band_sweep else "off", "on" if cap_sweep else "off",
-        f"on ({sell_workers} worker process{'' if sell_workers == 1 else 'es'})"
-        if sell_sweep else "off",
+        "on" if sell_sweep else "off",
         # A default run reads "on"; the family without its minimum price
         # movements, its "Rebalance until" choices or its other waits says so
         _rebalance_echo(rebalance_sweep, move_sweep, maturity_sweep, wait_sweep),
@@ -2987,7 +2996,7 @@ def main() -> None:
     # run removes an
     # earlier run's per-category k table file when it holds no four runs
     # whose table it writes in its place
-    _build_pages(inputs, risk_free=risk_free, sell_workers=sell_workers,
+    _build_pages(inputs, risk_free=risk_free, workers=workers,
                  data_page=not args.no_eda, pairs_page=not args.no_pair_page,
                  models_page=not args.no_model_page, remove_stale_k_table=True)
     _log_how_to_open()
