@@ -65,6 +65,10 @@ from .conftest import make_k_table
 # the depth path alone. Tests that mean to exercise the cap set their own.
 _AMPLE_BALANCE_CENTS = 100_000_000
 
+# The pair choice the picker tests hand select_portfolio unless they say otherwise:
+# the shipped one, which ranks by profit if it wins (monthly_profit_ratio)
+WIDEST = config.PAIR_CHOICE_WIDEST
+
 # Pair types that are not time-series, each refused where pairs come in: the
 # retired same-title type, a missing type, an empty one, an unknown one and a
 # test double's auto-attribute
@@ -939,9 +943,10 @@ class TestForecastReadsTheMidSpread:
 
     @pytest.mark.parametrize("mid", [None, 0.0, config.PRICE_EPSILON, -0.05, float("nan")])
     def test_no_usable_mid_spread_is_refused_and_said(self, caplog, mid):
-        line = "No forecast for 'test pair': no usable mid spread — skipping"
         pair = make_pair(pA=_TS_PA, pB=_TS_PB, nA=_TS_NA, nB=_TS_NB, pair_type="time_series",
                          mid_spread=mid)
+        pair.market_a.ticker, pair.market_b.ticker = "EARLY", "LATE"
+        line = "No forecast for 'test pair' (EARLY / LATE): no usable mid spread — skipping"
         assert strategy._kelly_p_at(pair, 0.75) is None
         for quiet, level in ((False, logging.INFO), (True, logging.DEBUG)):
             caplog.clear()
@@ -963,7 +968,8 @@ class TestForecastReadsTheMidSpread:
             assert compute_trade(pair, 1_000_000, settings=_live(), quiet=quiet) is None
         assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
             (logging.DEBUG if quiet else logging.INFO,
-             "Not adding to held pair 'booked pair': no forecast (no usable mid spread)")]
+             "Not adding to held pair 'booked pair' (A1 / B1): no forecast (no usable mid "
+             "spread)")]
 
     def test_a_spec_without_a_mid_spread_is_never_shrunk(self):
         # _spec_at_count re-checks the expected profit at the forecast, which
@@ -1164,7 +1170,7 @@ class TestComputeTradeAddsToHeldPair:
                  if r.getMessage().startswith("Not adding to held pair")]
         # One line, however many sizes the book search tried
         assert lines == [
-            f"Not adding to held pair '{pair.canonical_title}': it already holds its "
+            f"Not adding to held pair {scanner.pair_full_name(pair)}: it already holds its "
             "Kelly share (30 contracts each, worth $30.00 at today's prices, fees paid "
             "$0.90, portfolio value $211.00)"]
 
@@ -1194,7 +1200,7 @@ class TestComputeTradeAddsToHeldPair:
                                  cash_cents=18_450) is None
         assert [r.getMessage() for r in caplog.records
                 if r.getMessage().startswith("Not adding to held pair")] == [
-            f"Not adding to held pair '{pair.canonical_title}': it already holds its "
+            f"Not adding to held pair {scanner.pair_full_name(pair)}: it already holds its "
             "Kelly share (28 contracts each, worth $19.60 at today's prices, fees paid "
             "$0.90, portfolio value $204.10)"]
         # Non-vacuous: with the fees left out of the stake ($19.60 against
@@ -1256,7 +1262,7 @@ class TestComputeTradeAddsToHeldPair:
             assert compute_trade(pair, 1_000_000, settings=self._SETTINGS) is None
         lines = [r.getMessage() for r in caplog.records
                  if r.getMessage().startswith("Not adding to held pair")]
-        assert lines == [f"Not adding to held pair '{pair.canonical_title}': "
+        assert lines == [f"Not adding to held pair {scanner.pair_full_name(pair)}: "
                          "no size fits this run"]
 
     @pytest.mark.parametrize("path", ["bookless", "booked"])
@@ -1270,7 +1276,7 @@ class TestComputeTradeAddsToHeldPair:
             assert self._size(pair, cash_cents=0) is None
         assert [r.getMessage() for r in caplog.records
                 if r.getMessage().startswith("Not adding to held pair")] == [
-            f"Not adding to held pair '{pair.canonical_title}': no size fits this run"]
+            f"Not adding to held pair {scanner.pair_full_name(pair)}: no size fits this run"]
         # Non-vacuous: with cash the same pair adds to the held one
         assert self._size(pair) is not None
 
@@ -1421,8 +1427,8 @@ class TestComputeTradeQuiet:
             held=_held_pair(value=8.0), tradeable=False)
         spec, loud = self._run(caplog, pair, quiet=False)
         assert spec is None
-        assert loud == [(logging.INFO, "Not adding to held pair 'booked pair': no size fits "
-                                       "this run")]
+        assert loud == [(logging.INFO, "Not adding to held pair 'booked pair' (A1 / B1): no "
+                                       "size fits this run")]
         _spec, quiet = self._run(caplog, pair, quiet=True)
         assert quiet == [(logging.DEBUG, loud[0][1])]
 
@@ -1434,7 +1440,7 @@ class TestComputeTradeQuiet:
     def test_ast_the_quiet_check_catches_its_mutants(self):
         source = inspect.getsource(strategy)
         not_tradeable = ("    if not pair.tradeable:\n"
-                         "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                         "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                          "                       portfolio_value_cents=portfolio_value_cents, "
                          "level=info)\n")
         assert source.count(not_tradeable) == 1
@@ -1445,8 +1451,8 @@ class TestComputeTradeQuiet:
         no_size_call = ("    if min_payoff <= PRICE_EPSILON:\n"
                         "        _log_no_size(pair, settings, level=info)\n")
         assert source.count(no_size_call) == 1
-        no_size_line = ('        logging.log(level, "No size fits \'%s\' this run at %s", '
-                        "pair.canonical_title, text)\n")
+        no_size_line = ('        logging.log(level, "No size fits %s this run at %s", '
+                        "pair_full_name(pair), text)\n")
         assert source.count(no_size_line) == 1
         mutants = {
             "a refusal line at INFO": source.replace(
@@ -2034,9 +2040,10 @@ def _pair_k_problems(source: str) -> list[str]:
     _holds_kelly_share to _evaluate_size, and _evaluate_size to the
     forecast, _kelly_p_at(pair, k). pair_k reads the one rule for a pair's k,
     pair_interval_discount(settings, getattr(pair, "category", None),
-    pair_mid_spread(pair), model_p=getattr(pair, "model_p", None)), at the
-    pair's own category, mid spread and model score, and _kelly_p prices at
-    its k too. The module
+    pair_mid_spread(pair), model_p=getattr(pair, "model_p", None),
+    gap_days=known_gap_days(pair)), at the pair's own category, mid spread,
+    model score and days between its deadlines, and _kelly_p prices at its k
+    too. The module
     reads no run's k (settings.interval_discount): the one interval_discount
     it reads is the spec's, in _spec_at_count, the k the spec was sized at.
 
@@ -2100,9 +2107,10 @@ def _pair_k_problems(source: str) -> list[str]:
         problems.append("_evaluate_size does not forecast at its k")
     if unparsed(_def_named(source, "pair_k"), "pair_interval_discount") != [
             "pair_interval_discount(settings, getattr(pair, 'category', None), "
-            "pair_mid_spread(pair), model_p=getattr(pair, 'model_p', None))"]:
+            "pair_mid_spread(pair), model_p=getattr(pair, 'model_p', None), "
+            "gap_days=known_gap_days(pair))"]:
         problems.append("pair_k does not read the one rule at the pair's category, "
-                        "mid spread and model score")
+                        "mid spread, model score and days between its deadlines")
     kelly_p = _def_named(source, "_kelly_p")
     if (unparsed(kelly_p, "pair_k") != ["pair_k(pair, settings)"] or binds_k(kelly_p) != 1
             or unparsed(kelly_p, "_kelly_p_at") != ["_kelly_p_at(pair, k)"]):
@@ -2147,7 +2155,9 @@ def _series_listing_problems(source: str) -> list[str]:
       defined in backtester.py (a class through its __init__), of such a
       function bound by functools.partial (by keyword), of
       historical.listed_category, or of historical.series_labels from
-      _without_excluded alone (the Models tab's exclusion filter): the two
+      _without_excluded (the Models tab's exclusion filter) and
+      _live_tradeable_entries (live's own exclusion rule, applied to the
+      candidates before the side-by-side rankings) alone: the two
       historical functions it may reach. The only other use allowed is a
       test of it being missing or empty: not series_categories,
       series_categories is None or is not None.
@@ -2194,10 +2204,12 @@ def _series_listing_problems(source: str) -> list[str]:
                        if isinstance(node, ast.ImportFrom) and node.module == "historical"
                        for alias in node.names}
     filing_parameters = list(inspect.signature(historical.listed_category).parameters)
-    # The other filing rule the listing may reach, and the one function that
-    # may hand it there: the Models tab's exclusion filter
+    # The other filing rule the listing may reach, and the two functions that
+    # may hand it there: the Models tab's exclusion filter, which drops a
+    # finished replay's trades, and the side-by-side rankings' filter, which
+    # drops candidates before anything is simulated
     labels_parameters = list(inspect.signature(historical.series_labels).parameters)
-    labels_filer = "_without_excluded"
+    labels_filers = ("_without_excluded", "_live_tradeable_entries")
 
     def parameters(node: ast.AST) -> tuple[list[str], set[str]]:
         """A function's positional parameters (a class's __init__'s, after
@@ -2236,11 +2248,11 @@ def _series_listing_problems(source: str) -> list[str]:
                 bound = keyword if keyword in named else None
             return None if bound == listing else f"hands the listing to {callee} as {bound}"
         if callee in from_historical:
-            if callee == "series_labels" and enclosing(call) == labels_filer:
+            if callee == "series_labels" and enclosing(call) in labels_filers:
                 rule_parameters = labels_parameters
             elif callee == "series_labels":
                 return (f"hands the listing to historical's series_labels from "
-                        f"{enclosing(call)}, not {labels_filer}")
+                        f"{enclosing(call)}, not {' or '.join(labels_filers)}")
             elif callee == "listed_category":
                 rule_parameters = filing_parameters
             else:
@@ -3153,6 +3165,11 @@ class TestRepricedCostFitsTheBudget:
         assert len(needed) >= 3, needed
 
 
+# The days a backtest trim reads a pair's k at, as _kelly_trim writes them
+_TRIM_DAYS = ("first.lone_gap_days if lone and settings.k_by_days is not None "
+              "else first.deadline_gap_days")
+
+
 class TestTimeSeriesKellyParity:
     """The three sizers — strategy._kelly_p / compute_trade, dashboard._kelly_fraction
     and the backtester (run_backtest -> _simulate_at_discount) — must all price
@@ -3241,7 +3258,7 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(strategy, "compute_trade", "pair_mid_spread")
         for module, func in ((scanner, "_enrich_pair"), (backtester, "_candidate_pair"),
                              (backtester, "_simulate_at_discount"),
-                             (backtester, "_interval_calibration"),
+                             (backtester, "_calibration_observation"),
                              (dashboard, "_kelly_fraction"), (dashboard, "_entry_mid_spread")):
             assert _function_calls(module, func, "time_series_mid_spread"), (module, func)
         # The scatter forecasts at the entry quotes' mid spread, never at the fills
@@ -3280,7 +3297,7 @@ class TestTimeSeriesKellyParity:
                     if (name, func.name) == ("backtester", "_in_between_forecast"):
                         # The forecast scores' one forecast takes its spread
                         # as its first parameter: an observation's implied
-                        # mid spread, which _interval_calibration works out
+                        # mid spread, which _calibration_observation works out
                         # with time_series_mid_spread (pinned below)
                         assert spread_name == func.args.args[0].arg == "implied"
                         continue
@@ -3341,8 +3358,8 @@ class TestTimeSeriesKellyParity:
             # scored hour's four asks as the pair database holds them (the
             # NO asks as the candles store them, as the Kelly gate reads them)
             ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
-            ("backtester", "_interval_calibration"): [["entry['pA']", "entry['nA']",
-                                                        "entry['pB']", "entry['nB']"]],
+            ("backtester", "_calibration_observation"): [["entry['pA']", "entry['nA']",
+                                                           "entry['pB']", "entry['nB']"]],
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
             ("dashboard", "_entry_mid_spread"): [["t.entry_pA", "t.entry_nA", "t.entry_pB",
                                                   "t.entry_nB"]],
@@ -3385,6 +3402,48 @@ class TestTimeSeriesKellyParity:
         assert not [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Attribute)
                     and n.attr == "interval_discount" and ast.unparse(n.value) == "settings"]
 
+    def test_ast_every_reader_of_a_k_names_the_pair_s_days(self):
+        # The rule for a pair's k, and the two functions that read it for a
+        # trim and for a log line, take the days between the pair's deadlines
+        # with no default, so a caller that forgets them is an error. This
+        # checks what each caller in the bot names, so none can pass None
+        # where the days are known
+        expected = {
+            ("strategy", "pair_k"): ["known_gap_days(pair)"],
+            ("strategy", "_no_k_text"): ["known_gap_days(pair)"],
+            ("strategy", "_log_no_size"): ["known_gap_days(pair)"],
+            ("strategy", "_priced_at_text"): ["known_gap_days(pair)"],
+            ("seller", "_trim_one"): ["gap_days", "gap_days"],
+            # A lone later leg's own days, which only K by days reads: None
+            # where a live run could not count them either
+            ("backtester", "_kelly_trim"): [_TRIM_DAYS],
+            ("backtester", "_simulate_at_discount"): ["entry['gap_days']"],
+            ("backtester", "_category_k_results"): ["o.gap_days"],
+            ("backtester", "_k_by_days_results"): ["o.gap_days"],
+            ("backtester", "_saved_forecasts"): ["days", "days", "days"],
+            ("config", "held_pair_kelly_prob"): ["gap_days"],
+            # The k before and after a change, once for each group of days
+            ("config", "_k_cell_rises"): ["gap_days", "gap_days"],
+            # A model's chance, which reads no days
+            ("main", "_log_model_scores"): ["None"],
+        }
+        readers = ("pair_interval_discount", "held_pair_kelly_prob", "pair_k_text")
+        found: dict = {}
+        for path in sorted(Path(config.__file__).parent.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for func in tree.body:
+                calls = [n for n in ast.walk(func) if isinstance(n, ast.Call)
+                         and (n.func.attr if isinstance(n.func, ast.Attribute)
+                              else getattr(n.func, "id", None)) in readers]
+                for call in sorted(calls, key=lambda n: (n.lineno, n.col_offset)):
+                    named = [ast.unparse(kw.value) for kw in call.keywords
+                             if kw.arg == "gap_days"]
+                    found.setdefault((path.stem, func.name), []).extend(named or ["missing"])
+        assert found == expected
+        for reader in readers:
+            spec = inspect.signature(getattr(config, reader)).parameters["gap_days"]
+            assert spec.kind is spec.KEYWORD_ONLY and spec.default is spec.empty
+
     def test_ast_the_own_k_check_catches_its_mutants(self):
         # The check above, run on changed copies of strategy.py: each change
         # sizes some pair, or prices some spec, at a k other than its own
@@ -3395,7 +3454,8 @@ class TestTimeSeriesKellyParity:
         read = "    k = pair_k(pair, settings)\n    if k is None:\n"
         rule = ('    return pair_interval_discount(settings, getattr(pair, "category", None),\n'
                 '                                  pair_mid_spread(pair), '
-                'model_p=getattr(pair, "model_p", None))\n')
+                'model_p=getattr(pair, "model_p", None),\n'
+                '                                  gap_days=known_gap_days(pair))\n')
         step = ("        sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, "
                 "settings,\n                               k=k, cash_cents=cash_cents)\n")
         check = "settings, k=k, cash_cents=cash_cents),"
@@ -3430,6 +3490,8 @@ class TestTimeSeriesKellyParity:
                 rule, rule.replace('model_p=getattr(pair, "model_p", None)', "model_p=None")),
             "a rule read with no model score at all": source.replace(
                 rule, rule.replace(', model_p=getattr(pair, "model_p", None)', "")),
+            "a rule read at no days": source.replace(
+                rule, rule.replace("gap_days=known_gap_days(pair)", "gap_days=None")),
             "a size checked at the run's k": source.replace(
                 step, step.replace("k=k,", f"k={run_k},")),
             "the refusal check at the run's k": source.replace(
@@ -3477,7 +3539,7 @@ class TestTimeSeriesKellyParity:
 
         assert bound("pair_k") == [
             "None if monday_settings is None else pair_interval_discount(monday_settings, "
-            "kalshi_category, spread, model_p=model_p)"]
+            "kalshi_category, spread, model_p=model_p, gap_days=entry['gap_days'])"]
         assert bound("monday_settings") == ["settings_on(entry_date)"]
         # ... and in a model replay at the model's forecast for the pair that
         # day, read through the replay's one lookup (None with no model)
@@ -3949,9 +4011,16 @@ class TestTimeSeriesKellyParity:
         readers = {name for name, node in functions.items()
                    if name != "_maturity_close" and _calls_to(node, "_maturity_close")}
         # _buy_rule_close ("Skip if closing within") reads the scheduled
-        # close only, never the realized one: see the pin below
+        # close only, never the realized one: see the pin below. K by days
+        # reads it for the days a lone later leg has left (_lone_gap_days),
+        # and, the scheduled close alone, for whether a pair's days were set
+        # in advance and when its result counts
         assert readers == {"_find_entry", "_simulate_at_discount", "_apply_scheduled_closes",
-                           "_buy_rule_close"}
+                           "_buy_rule_close", "_lone_gap_days", "_close_set_ahead",
+                           "_k_days_counts_on"}
+        for name in ("_close_set_ahead", "_k_days_counts_on"):
+            for call in _calls_to(functions[name], "_maturity_close"):
+                assert "scheduled_only=True" in ast.unparse(call), name
         # ... and neither does the pair database's list, which orders a pair
         # on its stated deadlines and ends its rows at the first of the
         # recorded closes and settlements
@@ -4054,9 +4123,11 @@ class TestTimeSeriesKellyParity:
         # ... and nothing in the backtester names the same-title search, its
         # close gate, its sport and competition check or the listing's
         # loader; the series_labels filing that check read the /series
-        # listing through is named by one function alone, the Models tab's
+        # listing through is named by two functions alone: the Models tab's
         # exclusion filter (_without_excluded), which files each replayed
-        # trade as the Backtest tab's filter reads it
+        # trade as the Backtest tab's filter reads it, and the side-by-side
+        # rankings' (_live_tradeable_entries), which files both markets of
+        # each candidate as a live run does
         named = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -4080,14 +4151,15 @@ class TestTimeSeriesKellyParity:
                          if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                          and any(isinstance(n, ast.Name) and n.id == "series_labels"
                                  for n in ast.walk(node))}
-        assert naming_labels == {"_without_excluded"}
+        assert naming_labels == {"_without_excluded", "_live_tradeable_entries"}
         # Kalshi's /series listing (series_categories) is in the backtester
         # for two reasons: per-category k files each k-hat observation by
         # historical.listed_category, the rule live runs file a pair's
         # category by, so a backtest candidate counts in the table row a
         # live pair of its series reads; and the Models tab's replays drop
         # the trades the saved live defaults exclude, filing each by
-        # historical.series_labels (from _without_excluded alone). The
+        # historical.series_labels, as the side-by-side rankings drop the
+        # candidates they exclude (from those two functions alone). The
         # backtester never loads it (no name historical loads it through
         # appears here: it is handed in) and never reads it itself: every
         # use hands the whole listing on, under the same name, to a
@@ -4397,12 +4469,14 @@ class TestTimeSeriesKellyParity:
     # With them, the reader of the backtest's per-category k table file
     # (k_table.json), whose table a save can copy into the saved defaults:
     # defaults_server._backtest_table, the Trading tab's one read of it, is
-    # its only caller, so no live run reads that file
+    # its only caller, so no live run reads that file. The backtest's K by days
+    # file (k_by_days.json) likewise: only defaults_server._backtest_days reads it
     _DEFAULTS_READERS = {
         "live_defaults": frozenset({("main", "_resolve_live_settings")}),
         "read_saved_live_defaults": frozenset({("scheduler", "_check_live_defaults"),
                                                ("defaults_server", "_current_defaults")}),
         "read_k_table_file": frozenset({("defaults_server", "_backtest_table")}),
+        "read_k_by_days_file": frozenset({("defaults_server", "_backtest_days")}),
     }
 
     # The writer of the saved live defaults and the functions that may call it,
@@ -4574,6 +4648,8 @@ class TestTimeSeriesKellyParity:
             "BUY_MIN_DAYS_TO_CLOSE",
             "CATEGORY_K",
             "MODEL",
+            "PAIR_CHOICE",
+            "K_BY_DAYS",
         } | self._SAVED_FILE_INTERNALS
         # Every toggle constant config.live_settings() builds the toggles from is
         # forbidden, one per toggle, so a toggle added there cannot slip past
@@ -5541,14 +5617,14 @@ class TestTimeSeriesKellyParity:
         assert source.count(budget) == 1
         refusal = ("    if min_payoff <= PRICE_EPSILON:\n"
                    "        _log_no_size(pair, settings, level=info)\n"
-                   "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                   "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                    "                       portfolio_value_cents=portfolio_value_cents, "
                    "level=info)\n")
         assert source.count(refusal) == 1
         unnamed = "        _log_no_size(pair, settings, level=info)\n"
         assert source.count(unnamed) == 5
-        no_k = ("            logging.log(info, \"No k for '%s' (%s): not sized\", "
-                "pair.canonical_title,\n")
+        no_k = ('            logging.log(info, "No k for %s (%s): not sized", '
+                "pair_full_name(pair),\n")
         assert source.count(no_k) == 1
         cash = "settings, k=k, cash_cents=cash_cents),"
         assert source.count(cash) == 2
@@ -5563,7 +5639,7 @@ class TestTimeSeriesKellyParity:
         resolve = "    settings = live_settings() if settings is None else settings\n"
         assert source.count(resolve) == 1
         not_tradeable = ("    if not pair.tradeable:\n"
-                         "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                         "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                          "                       portfolio_value_cents=portfolio_value_cents, "
                          "level=info)\n"
                          "        return None\n")
@@ -5605,7 +5681,7 @@ class TestTimeSeriesKellyParity:
                 type_refusal, '    if pair.pair_type != "time_series":\n        return None\n'),
             "the type refusal on the add-on line": source.replace(
                 type_refusal, '    if pair.pair_type != "time_series":\n'
-                "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                 "                       portfolio_value_cents=portfolio_value_cents)\n"
                 "        return None\n"),
             "the type refusal after the settings": source.replace(type_refusal, "").replace(
@@ -5985,7 +6061,7 @@ class TestTimeSeriesKellyParity:
         # replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "model_p")]
+            ("model_p", "model_p"), ("gap_days", _TRIM_DAYS)]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -6573,20 +6649,28 @@ class TestTimeSeriesKellyParity:
             "rebalance": "bool(add_to_held or trim_to_kelly)"}
         assert _bound_from(func, built) == ["settings"]
         # Every other settings object it makes is a copy of that one: with a
-        # day's per-category k table in it (settings_on), with no cap
-        # for cap_free_from (at the table with the smallest k on a run given
-        # tables), and, in a model replay, with the pin of the model whose
-        # forecasts it reads (model mode on). None is ever built with
-        # category_k=None (the option off), or from settings built anywhere else
+        # day's per-category k table or K by days values in it
+        # (settings_on), with no cap for cap_free_from (at the table with the
+        # smallest k on a run given tables), with the rules K by days was
+        # measured under (its entries were found and filtered under them), and, in
+        # a model replay, with the pin of the model whose forecasts it reads
+        # (model mode on). None is ever built with category_k=None (the
+        # option off), or from settings built anywhere else
         copies = sorted(ast.unparse(call) for call in _calls_to(func, "replace")
                         if call.args and "settings" in ast.unparse(call.args[0]))
         assert copies == ["replace(settings, category_k=table)",
+                          "replace(settings, k_by_days=table)",
                           "replace(settings, model=model.pin)",
+                          "replace(settings, pair_choice=PAIR_CHOICE_EXPECTED, "
+                          "buy_min_days_to_close=measured.buy_min_days_to_close, "
+                          "exclude_categories=measured.exclude_categories, "
+                          "exclude_tags=measured.exclude_tags)",
                           "replace(settings, size_cap=1.0)",
-                          "replace(settings, size_cap=1.0, category_k=lowest)"]
+                          "replace(settings, size_cap=1.0, category_k=lowest)",
+                          "replace(settings, size_cap=1.0, k_by_days=lowest)"]
         assert [_bound_from(func, call) for call in _calls_to(func, "replace")
                 if call.args and ast.unparse(call.args[0]) == "settings"
-                and "size_cap=1.0" in ast.unparse(call)] == [["uncapped"], ["uncapped"]]
+                and "size_cap=1.0" in ast.unparse(call)] == [["uncapped"]] * 3
         # The cap a simulation shares from reads the live bound on the search
         assert _function_calls(backtester, "_simulate_at_discount", "max_kelly_fraction")
         # Both of CapSweep's sharing branches (the eager seed and a simulated
@@ -7209,10 +7293,11 @@ class TestTimeSeriesKellyParity:
         # setting) and _sweep_from_candidates' branch for a run without a
         # band sweep, per-category k's own scan in _sweep_from_candidates
         # (its fixed rules: "off", the tier floors off, band 0-1), and the
-        # Models tab's two scans there (model mode's fixed rules, the same
-        # as per-category k's, and the saved settings' own rules), each when
-        # no family already holds its entries. Every other pass, the run's
-        # own included, leaves it out and applies the run's minimum
+        # two scans there for the Models tab and the side-by-side rankings
+        # (model mode's fixed rules, the same as per-category k's, and the
+        # saved settings' own rules), each when no family already holds its
+        # entries. Every other pass, the run's own included, leaves it out
+        # and applies the run's minimum
         functions = {node.name: node for node in ast.walk(ast.parse(inspect.getsource(backtester)))
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         naming: dict[str, list] = {}
@@ -7240,13 +7325,23 @@ class TestTimeSeriesKellyParity:
         [loop] = [n for n in branch.body if isinstance(n, ast.For)]
         assert (ast.unparse(loop.target), ast.unparse(loop.iter)) == ("days", "close_days")
         call, own_scan, model_scan, saved_scan = naming["_sweep_from_candidates"]
-        # ... the Models tab's two, inside the branch its replays open: model
-        # mode's entries (per-category k's fixed rules) and the saved
-        # settings' own, each scanned only when no list already holds them
-        [models_tab] = [n for n in sweep.body if isinstance(n, ast.If)
-                        and ast.unparse(n.test) == "replays_wanted"
-                        and _calls_to(n, "_entries_for_band")]
-        assert _calls_to(models_tab, "_entries_for_band") == [model_scan, saved_scan]
+        # ... the two for the Models tab and the side-by-side rankings, each
+        # inside the branch those replays open: model mode's entries
+        # (per-category k's fixed rules), which saved settings with a table
+        # trade too, and which K by days is measured on when the saved
+        # settings trade a model, and the saved settings' own, each scanned only
+        # when no list already holds them
+        by_test = {ast.unparse(n.test): _calls_to(n, "_entries_for_band") for n in sweep.body
+                   if isinstance(n, ast.If) and _calls_to(n, "_entries_for_band")}
+        assert by_test["replays_wanted or table_wanted"] == [model_scan]
+        [table] = [n for n in ast.walk(sweep) if isinstance(n, ast.Assign)
+                   and [ast.unparse(t) for t in n.targets] == ["table_wanted"]]
+        assert ast.unparse(table.value) == (
+            "(rankings_wanted or days_wanted) and saved_rule.settings is not None "
+            "and (saved_rule.settings.category_k is not None) "
+            "or (days_wanted and saved_rule.settings is None)")
+        assert by_test["(replays_wanted or rankings_wanted or days_wanted) "
+                       "and saved_rule.settings is not None"] == [saved_scan]
         assert ast.unparse(model_scan) == ("_entries_for_band(candidates, no_band, "
                                            "tier_floors=False, _close_days=0)")
         assert ast.unparse(saved_scan) == (
@@ -7590,25 +7685,25 @@ class TestKellyRiskIncludesFees:
 
 class TestSelectPortfolio:
     def test_empty_input(self):
-        assert select_portfolio([], 100_000) == []
+        assert select_portfolio([], 100_000, pair_choice=WIDEST) == []
 
     def test_returns_best_monthly_return_first(self):
         high = make_spec(monthly_profit_ratio=0.20, total_cost=50.0)
         low = make_spec(monthly_profit_ratio=0.05, total_cost=50.0)
-        result = select_portfolio([low, high], 100_000)
+        result = select_portfolio([low, high], 100_000, pair_choice=WIDEST)
         assert result[0] is high
 
     def test_greedy_stops_when_balance_insufficient(self):
         spec = make_spec(total_cost=600.0)
         # Balance of $500 cannot afford a $600 trade
-        result = select_portfolio([spec], 50_000)  # $500
+        result = select_portfolio([spec], 50_000, pair_choice=WIDEST)  # $500
         assert result == []
 
     def test_selects_all_that_fit(self):
         a = make_spec(monthly_profit_ratio=0.20, total_cost=200.0)
         b = make_spec(monthly_profit_ratio=0.10, total_cost=200.0)
         # $500 balance fits both ($400 total cost)
-        result = select_portfolio([a, b], 50_000)
+        result = select_portfolio([a, b], 50_000, pair_choice=WIDEST)
         assert len(result) == 2
 
     def test_equal_returns_keep_the_order_they_came_in(self):
@@ -7620,14 +7715,14 @@ class TestSelectPortfolio:
         worst = make_spec(monthly_profit_ratio=0.05, total_cost=10.0)
         for order in ([0, 1, 2], [2, 0, 1], [1, 2, 0]):
             first, second, third = (tied[i] for i in order)
-            got = select_portfolio([first, worst, second, best, third], 100_000)
+            got = select_portfolio([first, worst, second, best, third], 100_000, pair_choice=WIDEST)
             assert [id(s) for s in got] == [id(s) for s in (best, first, second, third, worst)]
 
     def test_partial_selection_when_second_trade_doesnt_fit(self):
         cheap = make_spec(monthly_profit_ratio=0.10, total_cost=100.0)
         expensive = make_spec(monthly_profit_ratio=0.05, total_cost=500.0)
         # Balance = $200: cheap fits, expensive doesn't
-        result = select_portfolio([cheap, expensive], 20_000)
+        result = select_portfolio([cheap, expensive], 20_000, pair_choice=WIDEST)
         assert cheap in result
         assert expensive not in result
 
@@ -7636,10 +7731,10 @@ class TestSelectPortfolio:
         # (cost + both legs' fees) does not — the trade must be skipped, or
         # order submission would be rejected for insufficient funds.
         spec = make_spec(total_cost=498.0, total_cost_with_fees=503.0)
-        assert select_portfolio([spec], 50_000) == []
+        assert select_portfolio([spec], 50_000, pair_choice=WIDEST) == []
         # Sanity: with fees still inside the balance, it is selected
         spec_ok = make_spec(total_cost=490.0, total_cost_with_fees=499.0)
-        assert select_portfolio([spec_ok], 50_000) == [spec_ok]
+        assert select_portfolio([spec_ok], 50_000, pair_choice=WIDEST) == [spec_ok]
 
 
 def _ladder_market(ticker: str, event_ticker: str, title: str) -> SimpleNamespace:
@@ -7648,12 +7743,15 @@ def _ladder_market(ticker: str, event_ticker: str, title: str) -> SimpleNamespac
 
 
 def _ladder_spec(market_a, market_b, *, pair_type: str | None = "time_series",
-                 ratio: float = 0.10, cost: float = 10.0) -> TradeSpec:
-    """A spec on two given markets, ranked by `ratio`, costing `cost` dollars."""
+                 ratio: float = 0.10, cost: float = 10.0,
+                 expected: float | None = None) -> TradeSpec:
+    """A spec on two given markets, costing `cost` dollars, ranked by `ratio`
+    at the "Widest gap" pair choice and by `expected` at the other."""
     pair = SimpleNamespace(pair_type=pair_type, market_a=market_a, market_b=market_b)
     return TradeSpec(pair=pair, x=1, y=1, total_cost=cost, total_cost_with_fees=cost,
                      min_payoff=0.10, profit_ratio=0.05, days_to_close=30,
-                     monthly_profit_ratio=ratio, kelly_p=0.90, kelly_fraction=0.10)
+                     monthly_profit_ratio=ratio, kelly_p=0.90, kelly_fraction=0.10,
+                     expected_monthly_return=expected)
 
 
 # One question asked at four deadlines, all listed in one event
@@ -7663,6 +7761,92 @@ _R1, _R2, _R3, _R4 = (_ladder_market(f"STAR-{d}", "KXSTAR-14", _STAR % f"March {
 # A question on its own event, sharing no label with the Starship ladder
 _OTHER_A = _ladder_market("RAIN-1", "KXRAIN-1", "Will it rain in NYC by March 1, 2026?")
 _OTHER_B = _ladder_market("RAIN-2", "KXRAIN-2", "Will it rain in NYC by March 11, 2026?")
+
+
+class TestSelectPortfolioPairChoice:
+    """The run's pair choice decides what select_portfolio ranks by: profit if
+    it wins, per 30 days ("Widest gap"), or what a trade is expected to earn on
+    the money at risk, per 30 days ("Highest expected return")."""
+
+    @staticmethod
+    def _specs(*scores):
+        """One spec per (profit if it wins, expected return), each on two
+        markets and a question of its own, $10 each."""
+        return [_ladder_spec(
+            _ladder_market(f"Q{n}-1", f"KXQ{n}A-1", f"Will item {n} ship by March 1, 2026?"),
+            _ladder_market(f"Q{n}-2", f"KXQ{n}B-1", f"Will item {n} ship by March 11, 2026?"),
+            ratio=ratio, expected=expected) for n, (ratio, expected) in enumerate(scores)]
+
+    def test_each_choice_ranks_by_its_own_score(self):
+        specs = self._specs((0.30, 0.01), (0.20, 0.03), (0.10, 0.02))
+        assert select_portfolio(specs, 100_000, pair_choice="widest") == specs
+        assert select_portfolio(specs, 100_000, pair_choice="expected") == [
+            specs[1], specs[2], specs[0]]
+        # With cash for one trade, the choice decides which is bought
+        for choice, bought in (("widest", specs[0]), ("expected", specs[1])):
+            assert select_portfolio(specs, 1_000, pair_choice=choice) == [bought]
+
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    def test_equal_scores_keep_the_order_they_came_in(self, choice):
+        specs = self._specs(*[(0.10, 0.10)] * 4)
+        for order in ([0, 1, 2, 3], [3, 1, 0, 2], [2, 3, 1, 0]):
+            given = [specs[i] for i in order]
+            assert select_portfolio(given, 100_000, pair_choice=choice) == given
+
+    def test_one_question_gives_one_trade_the_highest_expected(self, caplog):
+        # Three pairs of one event, as the finder hands them on at this choice:
+        # the best is bought, and the two others are on its ladder. Two reuse
+        # one of its contracts and one shares only the event
+        wide = _ladder_spec(_R1, _R4, ratio=0.30, expected=0.01)
+        best = _ladder_spec(_R1, _R2, ratio=0.10, expected=0.05)
+        apart = _ladder_spec(_R3, _R4, ratio=0.20, expected=0.04)
+        with caplog.at_level(logging.INFO):
+            assert select_portfolio([wide, apart, best], 100_000,
+                                    pair_choice="expected") == [best]
+        assert select_portfolio([wide, apart, best], 100_000, pair_choice="widest") == [wide]
+
+    def test_a_question_s_next_pair_is_bought_when_the_best_does_not_fit(self):
+        dear = _ladder_spec(_R1, _R2, expected=0.05, cost=50.0)
+        next_best = _ladder_spec(_R3, _R4, expected=0.04, cost=10.0)
+        assert select_portfolio([dear, next_best], 2_000, pair_choice="expected") == [next_best]
+
+    def test_a_spec_with_no_score_is_never_picked_by_expected_return(self, caplog):
+        scored, bare = _ladder_spec(_R1, _R2, expected=0.01), _ladder_spec(_OTHER_A, _OTHER_B)
+        with caplog.at_level(logging.WARNING):
+            assert select_portfolio([bare, scored], 100_000, pair_choice="expected") == [scored]
+        [record] = caplog.records
+        assert "RAIN-1 / RAIN-2" in record.getMessage()
+        assert "no expected return to rank it by" in record.getMessage()
+        # "Widest gap" does not read the score
+        assert len(select_portfolio([bare, scored], 100_000, pair_choice="widest")) == 2
+
+    @pytest.mark.parametrize("wrong", [None, "", "Widest", "win-profit", 1])
+    def test_an_unknown_choice_is_refused(self, wrong):
+        for specs in ([], self._specs((0.1, 0.1))):
+            with pytest.raises(ValueError, match="pair_choice"):
+                select_portfolio(specs, 100_000, pair_choice=wrong)
+
+    def test_a_caller_that_leaves_it_out_fails(self):
+        with pytest.raises(TypeError, match="pair_choice"):
+            select_portfolio([], 100_000)
+
+    @pytest.mark.parametrize("run", ["_run_prod", "_run_dev"])
+    def test_ast_both_run_types_pass_the_run_s_own_choice(self, run):
+        # A constant, a default or the saved defaults' choice here would rank a
+        # one-run override (--pair-choice) by the wrong rule
+        values = _keyword_values(main, run, "select_portfolio", "pair_choice")
+        assert [ast.unparse(value) for value in values] == ["settings.pair_choice"]
+        # ... and the finder reads the choice from the same settings
+        finders = _keyword_values(main, run, "find_time_series_pairs", "settings")
+        assert finders and {ast.unparse(value) for value in finders} == {"settings"}
+
+    def test_no_other_module_calls_the_picker(self):
+        for path in Path(config.__file__).parent.glob("*.py"):
+            calls = [node for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                     if isinstance(node, ast.Call)
+                     and getattr(node.func, "id", getattr(node.func, "attr", None))
+                     == "select_portfolio"]
+            assert len(calls) == (2 if path.name == "main.py" else 0), path.name
 
 
 class TestSelectPortfolioLadders:
@@ -7677,7 +7861,7 @@ class TestSelectPortfolioLadders:
         second = _ladder_spec(_R2, _R4, ratio=0.10)
         # The two share no ticker, so only the ladder rule can stop the second
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([second, best], 100_000) == [best]
+            assert select_portfolio([second, best], 100_000, pair_choice=WIDEST) == [best]
         assert ("Time-series trades skipped because the account already holds, or "
                 "this run already picked, a trade on the same ladder: 1") in caplog.text
 
@@ -7685,7 +7869,7 @@ class TestSelectPortfolioLadders:
         star = _ladder_spec(_R1, _R3, ratio=0.20)
         rain = _ladder_spec(_OTHER_A, _OTHER_B, ratio=0.10)
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([rain, star], 100_000) == [star, rain]
+            assert select_portfolio([rain, star], 100_000, pair_choice=WIDEST) == [star, rain]
         # Silent at zero
         assert "on the same ladder" not in caplog.text
 
@@ -7693,14 +7877,15 @@ class TestSelectPortfolioLadders:
         star = _ladder_spec(_R1, _R3, ratio=0.20)
         rain = _ladder_spec(_OTHER_A, _OTHER_B, ratio=0.10)
         held = frozenset({("event", "KXSTAR-14")})
-        assert select_portfolio([star, rain], 100_000, held_ladders=held) == [rain]
+        assert select_portfolio([star, rain], 100_000, held_ladders=held,
+                                pair_choice=WIDEST) == [rain]
 
     def test_a_held_event_of_market_b_alone_blocks_a_time_series_spec(self):
         rain = _ladder_spec(_OTHER_A, _OTHER_B, ratio=0.10)
         # Only the later market is in the held event
         held = frozenset({("event", "KXRAIN-2")})
         assert not held & scanner.market_ladder_keys(_OTHER_A)
-        assert select_portfolio([rain], 100_000, held_ladders=held) == []
+        assert select_portfolio([rain], 100_000, held_ladders=held, pair_choice=WIDEST) == []
 
     def test_a_picked_spec_claims_the_ladders_of_its_market_b_too(self):
         first = _ladder_spec(_OTHER_A, _OTHER_B, ratio=0.20)
@@ -7710,7 +7895,7 @@ class TestSelectPortfolioLadders:
         second = _ladder_spec(snow_a, snow_b, ratio=0.10)
         shared = scanner.pair_ladder_keys(first.pair) & scanner.pair_ladder_keys(second.pair)
         assert shared == frozenset({("event", "KXRAIN-2")})
-        assert select_portfolio([first, second], 100_000) == [first]
+        assert select_portfolio([first, second], 100_000, pair_choice=WIDEST) == [first]
 
     @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
     def test_a_spec_of_another_type_is_refused_and_claims_nothing(self, caplog, pair_type):
@@ -7720,7 +7905,7 @@ class TestSelectPortfolioLadders:
         odd = _ladder_spec(_R1, _R3, pair_type=pair_type, ratio=0.30, cost=1_000.0)
         ts = _ladder_spec(_R1, _R3, ratio=0.10, cost=1_000.0)
         with caplog.at_level(logging.INFO):
-            got = select_portfolio([ts, odd], 100_000)
+            got = select_portfolio([ts, odd], 100_000, pair_choice=WIDEST)
         assert [id(s) for s in got] == [id(ts)]
         # One WARNING, naming the spec (by its tickers: its pair has no
         # title) and its type; the ladder rule refused nothing
@@ -7730,7 +7915,7 @@ class TestSelectPortfolioLadders:
             "only"]
         assert "on the same ladder" not in caplog.text
         # Alone, off every held ladder, it is still refused
-        assert select_portfolio([odd], 100_000) == []
+        assert select_portfolio([odd], 100_000, pair_choice=WIDEST) == []
 
     @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
     def test_a_spec_of_another_type_behind_a_pick_on_its_ticker_is_still_refused(
@@ -7743,7 +7928,7 @@ class TestSelectPortfolioLadders:
         ts = _ladder_spec(_R1, _R3, ratio=0.30)
         odd = _ladder_spec(_R1, _OTHER_B, pair_type=pair_type, ratio=0.10)
         with caplog.at_level(logging.INFO):
-            got = select_portfolio([odd, ts], 100_000)
+            got = select_portfolio([odd, ts], 100_000, pair_choice=WIDEST)
         assert [id(s) for s in got] == [id(ts)]
         assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
             f"Trade on STAR-1 / RAIN-2 not picked for the portfolio: its type is "
@@ -7754,7 +7939,7 @@ class TestSelectPortfolioLadders:
         caplog.clear()
         same = _ladder_spec(_R1, _OTHER_B, ratio=0.10)
         with caplog.at_level(logging.INFO):
-            got = select_portfolio([same, ts], 100_000)
+            got = select_portfolio([same, ts], 100_000, pair_choice=WIDEST)
         assert [id(s) for s in got] == [id(ts)]
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         assert "on the same ladder" not in caplog.text
@@ -7767,22 +7952,22 @@ class TestSelectPortfolioLadders:
         star = _ladder_spec(_R1, _R3, ratio=0.20)
         # The only label the two share is the question
         assert {kind for kind, _ in held & scanner.pair_ladder_keys(star.pair)} == {"question"}
-        assert select_portfolio([star], 100_000, held_ladders=held) == []
+        assert select_portfolio([star], 100_000, held_ladders=held, pair_choice=WIDEST) == []
         # control: holding a position on an unrelated ladder blocks nothing
         other = scanner.market_ladder_keys(_OTHER_A)
-        assert select_portfolio([star], 100_000, held_ladders=other) == [star]
+        assert select_portfolio([star], 100_000, held_ladders=other, pair_choice=WIDEST) == [star]
 
     def test_a_spec_skipped_for_cash_leaves_its_ladder_free(self):
         # The better spec does not fit the balance, so it never takes the ladder
         too_dear = _ladder_spec(_R1, _R3, ratio=0.20, cost=600.0)
         fits = _ladder_spec(_R2, _R4, ratio=0.10, cost=100.0)
-        assert select_portfolio([too_dear, fits], 50_000) == [fits]
+        assert select_portfolio([too_dear, fits], 50_000, pair_choice=WIDEST) == [fits]
 
     def test_no_held_ladders_is_the_same_as_an_empty_set(self):
         specs = [_ladder_spec(_R1, _R3, ratio=0.20), _ladder_spec(_R2, _R4, ratio=0.10),
                  _ladder_spec(_OTHER_A, _OTHER_B, ratio=0.05)]
-        assert select_portfolio(specs, 100_000) == select_portfolio(
-            specs, 100_000, held_ladders=frozenset())
+        assert select_portfolio(specs, 100_000, pair_choice=WIDEST) == select_portfolio(
+            specs, 100_000, held_ladders=frozenset(), pair_choice=WIDEST)
 
 
 def _add_on_spec(market_a, market_b, *, ratio: float = 0.10) -> TradeSpec:
@@ -7808,7 +7993,8 @@ class TestSelectPortfolioAddOns:
         add_on = _add_on_spec(_R1, _R3)
         held = scanner.pair_ladder_keys(add_on.pair)
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([add_on], 100_000, held_ladders=held) == [add_on]
+            assert select_portfolio([add_on], 100_000, held_ladders=held,
+                                    pair_choice=WIDEST) == [add_on]
         assert "on the same ladder" not in caplog.text
 
     @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
@@ -7821,14 +8007,15 @@ class TestSelectPortfolioAddOns:
         held = scanner.pair_ladder_keys(add_on.pair)
         assert scanner.pair_ladder_keys(odd.pair) & held
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([add_on, odd], 100_000, held_ladders=held) == [add_on]
+            assert select_portfolio([add_on, odd], 100_000, held_ladders=held,
+                                    pair_choice=WIDEST) == [add_on]
         assert "on the same ladder" not in caplog.text
         # Control: a time-series spec picked first on that ladder (nothing
         # held, so it is taken) does block the add-on
         ts = _ladder_spec(_R2, _R4, ratio=0.20)
         caplog.clear()
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([add_on, ts], 100_000) == [ts]
+            assert select_portfolio([add_on, ts], 100_000, pair_choice=WIDEST) == [ts]
         assert self._LADDER_LINE + "1" in caplog.text
 
     def test_an_ordinary_spec_on_a_held_ladder_is_still_refused(self, caplog):
@@ -7837,7 +8024,7 @@ class TestSelectPortfolioAddOns:
         held = scanner.pair_ladder_keys(add_on.pair)
         with caplog.at_level(logging.INFO):
             assert select_portfolio([ordinary, add_on], 100_000,
-                                    held_ladders=held) == [add_on]
+                                    held_ladders=held, pair_choice=WIDEST) == [add_on]
         assert self._LADDER_LINE + "1" in caplog.text
 
     def test_a_held_pair_naming_other_markets_is_no_exemption(self, caplog):
@@ -7848,7 +8035,7 @@ class TestSelectPortfolioAddOns:
                                   cost_dollars=1.0, value_dollars=0.9, fees_dollars=0.1)
         held = scanner.pair_ladder_keys(spec.pair)
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([spec], 100_000, held_ladders=held) == []
+            assert select_portfolio([spec], 100_000, held_ladders=held, pair_choice=WIDEST) == []
         assert self._LADDER_LINE + "1" in caplog.text
 
     def test_a_held_pair_bought_the_other_way_round_is_no_exemption(self):
@@ -7859,7 +8046,7 @@ class TestSelectPortfolioAddOns:
                                   count=30.0, cost_dollars=18.9, value_dollars=18.0,
                                   fees_dollars=0.9)
         held = scanner.pair_ladder_keys(spec.pair)
-        assert select_portfolio([spec], 100_000, held_ladders=held) == []
+        assert select_portfolio([spec], 100_000, held_ladders=held, pair_choice=WIDEST) == []
 
     @staticmethod
     def _lone_spec(new_market, held_market, *, ratio: float = 0.10) -> TradeSpec:
@@ -7875,7 +8062,8 @@ class TestSelectPortfolioAddOns:
         spec = self._lone_spec(_R2, _R4)
         held = scanner.market_ladder_keys(_R4)
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([spec], 100_000, held_ladders=held) == [spec]
+            assert select_portfolio([spec], 100_000, held_ladders=held,
+                                    pair_choice=WIDEST) == [spec]
         assert "on the same ladder" not in caplog.text
 
     def test_a_lone_legs_new_market_on_another_held_ladder_is_refused(self, caplog):
@@ -7886,11 +8074,12 @@ class TestSelectPortfolioAddOns:
         held = scanner.market_ladder_keys(_R4) | scanner.market_ladder_keys(other)
         assert scanner.market_ladder_keys(new) & scanner.market_ladder_keys(other)
         with caplog.at_level(logging.INFO):
-            assert select_portfolio([spec], 100_000, held_ladders=held) == []
+            assert select_portfolio([spec], 100_000, held_ladders=held, pair_choice=WIDEST) == []
         assert self._LADDER_LINE + "1" in caplog.text
         # CONTROL: with only the leg's own ladders held, it is taken
         assert select_portfolio([spec], 100_000,
-                                held_ladders=scanner.market_ladder_keys(_R4)) == [spec]
+                                held_ladders=scanner.market_ladder_keys(_R4),
+                                pair_choice=WIDEST) == [spec]
 
     def test_an_add_on_picked_first_claims_its_ladder(self):
         # Two add-ons on one ladder: held_pairs never builds this, but the
@@ -7898,7 +8087,8 @@ class TestSelectPortfolioAddOns:
         first = _add_on_spec(_R1, _R3, ratio=0.20)
         second = _add_on_spec(_R2, _R4, ratio=0.10)
         held = scanner.pair_ladder_keys(first.pair) | scanner.pair_ladder_keys(second.pair)
-        assert select_portfolio([second, first], 100_000, held_ladders=held) == [first]
+        assert select_portfolio([second, first], 100_000, held_ladders=held,
+                                pair_choice=WIDEST) == [first]
 
     def test_a_shrunk_add_on_keeps_its_held_pair_and_passes_the_send_check(self, caplog):
         # An add-on too big for the cash left is shrunk like any spec and is
@@ -7919,17 +8109,19 @@ class TestSelectPortfolioAddOns:
         assert scanner.pair_ladder_keys(rival.pair) & ladders
         held_ladders = ladders | scanner.pair_ladder_keys(rival.pair)
         with caplog.at_level(logging.INFO):
-            got = select_portfolio([rival, spec], 11_421, held_ladders=held_ladders)
+            got = select_portfolio([rival, spec], 11_421, held_ladders=held_ladders,
+                                   pair_choice=WIDEST)
         # 11,420 cents buys the add-on 128 pairs, as it does any spec on this book
         [shrunk] = got
         assert shrunk.x == 128 and shrunk.cash_need_cents == 11_420
         assert pair_held(shrunk.pair) is held
         assert shrunk.kelly_fraction == spec.kelly_fraction
-        assert "Shrunk 'booked pair' from 700 to 128 contract pairs" in caplog.text
+        assert "Shrunk 'booked pair' (A1 / B1) from 700 to 128 contract pairs" in caplog.text
         # The shrunk add-on claimed its ladder, so the second add-on waits behind it
         assert self._LADDER_LINE + "1" in caplog.text
         # Non-vacuous: alone, with the cent that was left, the second add-on is taken
-        assert select_portfolio([rival], 1, held_ladders=held_ladders) == [rival]
+        assert select_portfolio([rival], 1, held_ladders=held_ladders,
+                                pair_choice=WIDEST) == [rival]
         # The trader's check before the NO leg passes on the held pair's own
         # positions (-30 NO on B1, +30 YES on A1), and each leg buys the 128
         no_leg, yes_leg = trader._ordered_legs(shrunk)
@@ -7976,20 +8168,20 @@ class TestSelectPortfolioShrinksToCash:
         # averages (50 x 0.51 + 78 x 0.56) / 128 = 0.5405, limit 0.56: $71.68 +
         # the fee at 0.5405 (0.07 x 128 x 0.5405 x 0.4595 = $2.2253, up to $2.23)
         # = 7,391 cents. 11,420 cents in all.
-        [got] = select_portfolio([spec], 11_420)
+        [got] = select_portfolio([spec], 11_420, pair_choice=WIDEST)
         assert got.x == got.y == 128
         assert got.cash_need_cents == 11_420
         # A cent less and 127 is the largest that fits
-        [got] = select_portfolio([spec], 11_419)
+        [got] = select_portfolio([spec], 11_419, pair_choice=WIDEST)
         assert got.x == 127
         # Below 126's 11,242 cents only the counts under the hole fit, and the
         # largest of them is taken
-        [got] = select_portfolio([spec], 11_241)
+        [got] = select_portfolio([spec], 11_241, pair_choice=WIDEST)
         assert got.x == 50
 
     def test_the_shrunk_spec_is_the_same_trade_at_its_own_fill(self):
         spec = _held_spec(make_booked_pair(_HOLE_LADDER), 700)
-        [got] = select_portfolio([spec], 11_420)
+        [got] = select_portfolio([spec], 11_420, pair_choice=WIDEST)
         n = got.x
         # Priced over exactly its own 128 contracts
         assert got.pair.pA == pytest.approx(0.29)
@@ -8023,14 +8215,14 @@ class TestSelectPortfolioShrinksToCash:
         spec = _held_spec(make_booked_pair(levels, pB=0.85), 1_020)
         # 96 pairs: YES avg 36.5 / 96, limit 0.40: $38.40 + $1.62 of fee =
         # 4,002 cents; NO limit 0.21: $20.16 + $1.12 = 2,128 cents; 6,130 in all
-        assert select_portfolio([spec], 6_130)[0].x == 96
+        assert select_portfolio([spec], 6_130, pair_choice=WIDEST)[0].x == 96
         # A cent short of that, nothing between 21 and 95 can stand in: 20
         # pairs (YES avg 0.305, limit 0.32: $6.40 + $0.31; NO $4.20 + $0.24)
         # need 1,115 cents
-        [got] = select_portfolio([spec], 6_129)
+        [got] = select_portfolio([spec], 6_129, pair_choice=WIDEST)
         assert got.x == 20 and got.cash_need_cents == 1_115
         # 100 pairs need 4,168 + 2,217 = 6,385 cents, 101 need 6,449
-        assert select_portfolio([spec], 6_448)[0].x == 100
+        assert select_portfolio([spec], 6_448, pair_choice=WIDEST)[0].x == 100
 
     def test_the_orders_limits_must_fit_not_just_the_fill(self):
         # A deci-cent book: YES 0.301 and NO 0.451, 100 each, limits one tick
@@ -8047,7 +8239,7 @@ class TestSelectPortfolioShrinksToCash:
         # $78.42 of cash covers the fills but not the limits: 99 pairs need
         # (99 x 0.302 + $1.47 = $31.368 -> 3,137) + (99 x 0.452 + $1.72 =
         # $46.468 -> 4,647) = 7,784 cents
-        [got] = select_portfolio([spec], 7_842)
+        [got] = select_portfolio([spec], 7_842, pair_choice=WIDEST)
         assert got.x == 99 and got.cash_need_cents == 7_784
         assert sum(trader._required_cents_by_shard([got]).values()) <= 7_842
 
@@ -8056,8 +8248,8 @@ class TestSelectPortfolioShrinksToCash:
         # shard: 501 + 500 = 1,001 cents
         spec = make_spec(total_cost=9.0, total_cost_with_fees=9.999)
         spec.cost_with_fees_a, spec.cost_with_fees_b = 5.0005, 4.9985
-        assert select_portfolio([spec], 1_000) == []
-        assert select_portfolio([spec], 1_001) == [spec]
+        assert select_portfolio([spec], 1_000, pair_choice=WIDEST) == []
+        assert select_portfolio([spec], 1_001, pair_choice=WIDEST) == [spec]
 
     def test_a_bookless_spec_shrinks_at_its_stored_prices(self):
         # At k 0.5 the pair's f* (about 0.46) is over the 20% cap, so the
@@ -8067,7 +8259,7 @@ class TestSelectPortfolioShrinksToCash:
         assert spec.x == 317
         # Each leg: n x 0.31 plus the fee at 0.31. 77 pairs need 2 x 2,503 =
         # 5,006 cents; 76 need 2 x 2,470 = 4,940
-        [got] = select_portfolio([spec], 5_000)
+        [got] = select_portfolio([spec], 5_000, pair_choice=WIDEST)
         assert got.x == 76 and got.cash_need_cents == 4_940
         # No book: the pair itself, at its stored prices
         assert got.pair is spec.pair
@@ -8084,21 +8276,21 @@ class TestSelectPortfolioShrinksToCash:
         spec = TradeSpec(pair=pair, x=1, y=1, total_cost=6.0, total_cost_with_fees=6.0,
                          min_payoff=0.1, profit_ratio=0.1, days_to_close=30,
                          monthly_profit_ratio=0.1, kelly_p=0.9, kelly_fraction=0.1)
-        assert select_portfolio([spec], 500) == []
+        assert select_portfolio([spec], 500, pair_choice=WIDEST) == []
 
     def test_the_shrink_is_logged_and_counted(self, caplog):
         spec = _held_spec(make_booked_pair(_HOLE_LADDER), 700)
         with caplog.at_level(logging.INFO):
-            select_portfolio([spec], 11_420)
-        assert ("Shrunk 'booked pair' from 700 to 128 contract pairs to fit the $114.20 "
-                "of cash left") in caplog.text
+            select_portfolio([spec], 11_420, pair_choice=WIDEST)
+        assert ("Shrunk 'booked pair' (A1 / B1) from 700 to 128 contract pairs to fit the "
+                "$114.20 of cash left") in caplog.text
         assert "Trades shrunk to fit the cash left: 1" in caplog.text
         # The summary names the cash the walk set aside
         assert "(up to $114.20 of cash at the orders' limit prices)" in caplog.text
         # Silent at zero
         caplog.clear()
         with caplog.at_level(logging.INFO):
-            select_portfolio([spec], 1_000_000)
+            select_portfolio([spec], 1_000_000, pair_choice=WIDEST)
         assert "shrunk" not in caplog.text.lower()
 
     def test_a_shrunk_spec_claims_its_tickers_and_ladders(self, caplog):
@@ -8124,7 +8316,8 @@ class TestSelectPortfolioShrinksToCash:
             shrinks.pair)
         # 11,420 cents buys the shrunk spec 128 pairs; three are left
         with caplog.at_level(logging.INFO):
-            got = select_portfolio([other, on_its_ladder, same_ticker, shrinks], 11_423)
+            got = select_portfolio([other, on_its_ladder, same_ticker, shrinks], 11_423,
+                                   pair_choice=WIDEST)
         assert [s.x for s in got] == [128, 1]
         assert got[1] is other
         # The ladder rule, not the cash, refused the time-series spec
@@ -8141,9 +8334,9 @@ class TestSelectPortfolioShrinksToCash:
         # 128 pairs: each leg 128 x its 0.11 limit + the fee at 0.11 (0.07 x
         # 128 x 0.11 x 0.89 = $0.8772, up to $0.88) = 1,496 cents, 2,992 in
         # all; 129 pairs need 3,016
-        [got] = select_portfolio([spec], 3_000)
+        [got] = select_portfolio([spec], 3_000, pair_choice=WIDEST)
         assert got.x == 128 and got.cash_need_cents == 2_992
-        assert select_portfolio([spec], 2_991)[0].x == 127
+        assert select_portfolio([spec], 2_991, pair_choice=WIDEST)[0].x == 127
 
     def test_a_shrink_keeps_a_positive_expected_value_at_the_exact_fees(self):
         # pA 0.01 / nB 0.97 / pB 0.03 at k 0.80: p = 1 - 0.80 x 0.02 = 0.984.
@@ -8159,9 +8352,9 @@ class TestSelectPortfolioShrinksToCash:
         # 0.984 x 0.11 - 0.016 x 6.89 = -$0.002), so no cash under the
         # 804 cents 8 pairs need buys a trade at all
         for cash in range(0, 804):
-            assert select_portfolio([spec], cash) == [], cash
+            assert select_portfolio([spec], cash, pair_choice=WIDEST) == [], cash
         # 8 pairs: a win pays $0.13 and $7.87 is at risk: +$0.002
-        [got] = select_portfolio([spec], 804)
+        [got] = select_portfolio([spec], 804, pair_choice=WIDEST)
         assert got.x == 8
         p = 1 - 0.80 * (0.03 - got.pair.pA)
         assert p * got.min_payoff > (1 - p) * got.total_cost_with_fees
@@ -8176,18 +8369,18 @@ class TestSelectPortfolioShrinksToCash:
         assert pair.mid_spread == pytest.approx(0.38)
         spec = compute_trade(pair, 1_000_000, settings=_live(k=0.80, cap=0.10))
         assert spec.kelly_p == pytest.approx(0.696)
-        assert select_portfolio([spec], 72) == []
-        assert select_portfolio([spec], 142) == []
-        assert select_portfolio([spec], 143)[0].x == 2
+        assert select_portfolio([spec], 72, pair_choice=WIDEST) == []
+        assert select_portfolio([spec], 142, pair_choice=WIDEST) == []
+        assert select_portfolio([spec], 143, pair_choice=WIDEST)[0].x == 2
 
     def test_a_hand_built_time_series_spec_without_its_k_is_not_shrunk(self):
         # Its p at a smaller size cannot be priced, so it is skipped rather
         # than taken at a size the model never judged
         spec = _held_spec(make_booked_pair(_HOLE_LADDER), 700, k=None)
-        assert select_portfolio([spec], 11_420) == []
+        assert select_portfolio([spec], 11_420, pair_choice=WIDEST) == []
         # Control: with its k the same spec is shrunk to 128 pairs
         assert select_portfolio([dataclasses.replace(spec, interval_discount=0.40)],
-                                11_420)[0].x == 128
+                                11_420, pair_choice=WIDEST)[0].x == 128
 
     def test_the_shard_funder_never_finds_the_portfolio_short(self):
         # Over random portfolios on random books, grids and shards: what the
@@ -8233,7 +8426,7 @@ class TestSelectPortfolioShrinksToCash:
                 if spec is not None:
                     specs.append(spec)
             cash = rng.choice([300, 2_000, 10_000, 60_000, 1_000_000])
-            selected = select_portfolio(specs, cash)
+            selected = select_portfolio(specs, cash, pair_choice=WIDEST)
             shrunk += sum(s not in specs for s in selected)
             checked += len(selected)
             assert sum(s.cash_need_cents for s in selected) <= cash
@@ -8796,7 +8989,7 @@ class TestPortfolioSummaryIsFeeInclusive:
             make_spec(total_cost=20.0, total_cost_with_fees=21.40),
         ]
         with caplog.at_level(logging.INFO):
-            select_portfolio(specs, 100_000)
+            select_portfolio(specs, 100_000, pair_choice=WIDEST)
         line = next(r.getMessage() for r in caplog.records
                     if "Portfolio:" in r.getMessage())
         assert "total cost $32.10 incl. fees" in line
@@ -8847,6 +9040,26 @@ class TestComputeTradeChargesEachLegItsMultiplier:
         price = (price_a, price_b)[halved]
         assert (fee_a, fee_b)[halved] < fee_leg_exact(n, price, multiplier=1.0)
         assert f"| fee multipliers {want[0]:g}/{want[1]:g}" in caplog.text
+
+    @pytest.mark.parametrize("mult_a, mult_b", [(None, None), (None, 0.5), (0.5, None)])
+    @pytest.mark.parametrize("days", [1, 3, 30])
+    def test_the_score_reads_each_leg_s_multiplier_and_the_days(self, monkeypatch, mult_a,
+                                                               mult_b, days):
+        # The expected monthly return a trade is ranked by: its chance over what
+        # a contract pair costs with each leg's own fee, per 30 days. A payout a
+        # day away counts as one day, not as a week
+        monkeypatch.setattr(config, "CONFIRMED_FEE_MULTIPLIERS", frozenset({1.0, 0.5}))
+        pair = self._pair(mult_a, mult_b)
+        closes = datetime.now(UTC) + timedelta(days=days, hours=1)
+        pair.market_a.close_time = closes - timedelta(hours=1)
+        pair.market_b.close_time = closes
+        spec = compute_trade(pair, 1_000_000, settings=_live())
+        assert spec is not None and spec.days_to_close == days
+        price_a, price_b = leg_prices(spec.pair)
+        fee = fee_per_pair_approx(price_a, price_b, multiplier_a=mult_a or 1.0,
+                                  multiplier_b=mult_b or 1.0)
+        assert spec.expected_monthly_return == pytest.approx(
+            (spec.kelly_p / (price_a + price_b + fee) - 1) * 30 / days, rel=1e-12)
 
     def test_an_unconfirmed_half_is_charged_in_full(self, caplog):
         full = compute_trade(self._pair(), 1_000_000, settings=_live())
@@ -9363,7 +9576,7 @@ def _one_k(k: float, cap: float) -> LiveSettings:
     """
     A run's settings with per-category k off: one k for every pair.
 
-    The eight toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
+    The nine toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
     are at those values, as _k_table_on's are, so at the same size cap the
     two differ only in the table and the run's k.
 
@@ -9436,20 +9649,28 @@ class TestOneKSizesAsPinned:
         assert dataclasses.replace(spec.pair, pA=pair.pA, nB=pair.nB,
                                    max_contracts=pair.max_contracts) == pair
         assert {*_MATRIX_SPEC_FIELDS, "pair", "y", "days_to_close", "interval_discount",
-                "fee_multipliers"} == {f.name for f in dataclasses.fields(TradeSpec)}
+                "fee_multipliers", "expected_monthly_return"} == {
+            f.name for f in dataclasses.fields(TradeSpec)}
+        # The score, from the pinned figures: the chance over what a contract pair
+        # costs with its fee estimate, per 30 days
+        price = spec.pair.pA + spec.pair.nB
+        assert spec.expected_monthly_return == pytest.approx(
+            (spec.kelly_p / (price + fee_per_pair_approx(spec.pair.pA, spec.pair.nB)) - 1)
+            * 30 / 29, rel=1e-12)
         # The cash is above or below the Kelly budget, as the case says
         budget_cents = _MATRIX_VALUE_CENTS * spec.kelly_fraction
         assert (budget_cents < _MATRIX_CASH_CENTS[cash]) == (cash == "ample")
         # select_portfolio, with half the cash the spec's orders can take,
         # shrinks it to the pinned size and keeps every figure it does not re-price
-        [shrunk] = select_portfolio([spec], spec.cash_need_cents // 2)
+        [shrunk] = select_portfolio([spec], spec.cash_need_cents // 2, pair_choice=WIDEST)
         _check_pinned(shrunk, _MATRIX_SHRINK_FIELDS, shrink_pin[:n_shrink],
                       f"{case_id} shrunk")
         _check_pinned(shrunk.pair, _MATRIX_PAIR_FIELDS, shrink_pin[n_shrink:],
                       f"{case_id} shrunk pair")
         assert shrunk.y == shrunk.x < spec.x
-        for name in ("profit_ratio", "monthly_profit_ratio", "kelly_p", "kelly_fraction",
-                     "days_to_close", "interval_discount", "fee_multipliers"):
+        for name in ("profit_ratio", "monthly_profit_ratio", "expected_monthly_return",
+                     "kelly_p", "kelly_fraction", "days_to_close", "interval_discount",
+                     "fee_multipliers"):
             assert getattr(shrunk, name) == getattr(spec, name), name
         assert dataclasses.replace(shrunk.pair, pA=pair.pA, nB=pair.nB,
                                    max_contracts=pair.max_contracts) == pair
@@ -9458,7 +9679,7 @@ class TestOneKSizesAsPinned:
 class TestATableOfOneKSizesAsThatK:
     """A per-category k table whose every k is 0.55 (each category's cells,
     each band's and the overall one) sizes every pair exactly as a run k of
-    0.55 does with the same other settings: the eight toggles the table holds
+    0.55 does with the same other settings: the nine toggles the table holds
     fixed (config.CATEGORY_K_FIXED_TOGGLES) at those values on both sides,
     and the same size cap. TradeSpec's own == compares the specs, so every
     field matches exactly: for a pair in the category the table lists and one
@@ -9488,8 +9709,8 @@ class TestATableOfOneKSizesAsThatK:
             sized += 1
             assert got.interval_discount == 0.55, where
             half = want.cash_need_cents // 2
-            shrunk = select_portfolio([got], half)
-            assert shrunk == select_portfolio([want], half) and shrunk, where
+            shrunk = select_portfolio([got], half, pair_choice=WIDEST)
+            assert shrunk == select_portfolio([want], half, pair_choice=WIDEST) and shrunk, where
         # Non-vacuous: every new pair sizes, and every add-on but those whose
         # $300 stake is over a 5% share
         assert sized == 20, sized
@@ -9581,8 +9802,8 @@ class TestEachPairIsSizedAtItsOwnK:
             assert got.interval_discount == k, where
             assert got.kelly_p == pytest.approx(1.0 - k * 0.80), where
             half = got.cash_need_cents // 2
-            shrunk = select_portfolio([got], half)
-            assert shrunk == select_portfolio([want], half) and shrunk, where
+            shrunk = select_portfolio([got], half, pair_choice=WIDEST)
+            assert shrunk == select_portfolio([want], half, pair_choice=WIDEST) and shrunk, where
             assert shrunk[0].interval_discount == k, where
         # Non-vacuous: every new pair sizes, and every add-on but those whose
         # $300 stake is over a 5% share
@@ -9595,8 +9816,8 @@ class TestEachPairIsSizedAtItsOwnK:
         # and its line says so. Were the refusal judged at the run's k 0.3
         # (a share of about 69%, over the 6% stake) while the size was
         # searched at 0.95, the line would read "no size fits this run"
-        line = ("Not adding to held pair 'matrix pair': it already holds its Kelly share "
-                "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+        line = ("Not adding to held pair 'matrix pair' (MX-A / MX-B): it already holds its "
+                "Kelly share (1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
                 "portfolio value $5000.00)")
         pair = dataclasses.replace(_matrix_pair(path, "add-on"), category="Politics")
         for settings in (_k_table_on(make_k_table(0.95), 1.0, run_k=0.3), _one_k(0.95, 1.0)):
@@ -9665,13 +9886,15 @@ class TestEachPairIsSizedAtItsOwnK:
                              quiet=True)
         assert spec is not None and spec.interval_discount == 0.0 and spec.kelly_p == 1.0
         half = spec.cash_need_cents // 2
-        [shrunk] = select_portfolio([spec], half)
+        [shrunk] = select_portfolio([spec], half, pair_choice=WIDEST)
         assert shrunk.interval_discount == 0.0 and shrunk.kelly_p == 1.0
         assert shrunk.x < spec.x and shrunk.cash_need_cents <= half
-        [near] = select_portfolio([dataclasses.replace(spec, interval_discount=1e-12)], half)
+        [near] = select_portfolio([dataclasses.replace(spec, interval_discount=1e-12)], half,
+                                  pair_choice=WIDEST)
         assert shrunk.x == near.x
         # Non-vacuous: priced at k 0.75, the same shrink keeps fewer, or none
-        at_other_k = select_portfolio([dataclasses.replace(spec, interval_discount=0.75)], half)
+        at_other_k = select_portfolio([dataclasses.replace(spec, interval_discount=0.75)], half,
+                                      pair_choice=WIDEST)
         assert not at_other_k or at_other_k[0].x < shrunk.x
 
     def test_a_k_of_one_never_sizes_the_pair(self):
@@ -9696,9 +9919,10 @@ class TestEachPairIsSizedAtItsOwnK:
     def test_a_pair_with_no_category_is_not_sized_and_says_so(self, caplog, path):
         # One line per pair: a new pair's "No k" line, or an add-on's add-on
         # line alone, at INFO, or DEBUG when quiet
-        lines = {"new": "No k for 'matrix pair' (category none, mid spread 0.800): not sized",
-                 "add-on": "Not adding to held pair 'matrix pair': no k (category none, "
-                           "mid spread 0.800)"}
+        lines = {"new": "No k for 'matrix pair' (MX-A / MX-B) (category none, mid spread "
+                        "0.800): not sized",
+                 "add-on": "Not adding to held pair 'matrix pair' (MX-A / MX-B): no k "
+                           "(category none, mid spread 0.800)"}
         settings = _k_table_on(_each_cell_table(), 1.0)
         for kind, line in lines.items():
             pair = _matrix_pair(path, kind)
@@ -9718,12 +9942,13 @@ class TestEachPairIsSizedAtItsOwnK:
         # A test double's auto-attribute is no category: the pair is not
         # sized, and its line says it has none
         pair = make_pair(pA=_TS_PA, pB=_TS_PB, nA=_TS_NA, nB=_TS_NB, pair_type="time_series")
+        pair.market_a.ticker, pair.market_b.ticker = "EARLY", "LATE"
         assert not isinstance(pair.category, str)
         settings = _k_table_on(make_k_table(0.5), 1.0)
         with caplog.at_level(logging.INFO):
             assert compute_trade(pair, 1_000_000, settings=settings) is None
         assert [r.getMessage() for r in caplog.records] == [
-            "No k for 'test pair' (category none, mid spread 0.300): not sized"]
+            "No k for 'test pair' (EARLY / LATE) (category none, mid spread 0.300): not sized"]
         assert strategy._kelly_p(pair, settings) is None
         # Control: named a category the table lists, the same pair is sized
         pair.category = "Politics"
@@ -9737,8 +9962,10 @@ class TestEachPairIsSizedAtItsOwnK:
         no_forecast = dataclasses.replace(_matrix_pair("book", "new"), mid_spread=None)
         not_tradeable = dataclasses.replace(_matrix_pair("book", "add-on"), tradeable=False)
         for pair, line in (
-                (no_forecast, "No forecast for 'matrix pair': no usable mid spread — skipping"),
-                (not_tradeable, "Not adding to held pair 'matrix pair': no size fits this run")):
+                (no_forecast, "No forecast for 'matrix pair' (MX-A / MX-B): no usable mid "
+                              "spread — skipping"),
+                (not_tradeable, "Not adding to held pair 'matrix pair' (MX-A / MX-B): no size "
+                                "fits this run")):
             caplog.clear()
             with caplog.at_level(logging.DEBUG):
                 assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=settings) is None
@@ -9795,7 +10022,7 @@ def _model_on(cap: float, run_k: float = 0.9) -> LiveSettings:
             sized at it would show.
 
     Returns:
-        LiveSettings: The settings, with the six toggles model mode holds at
+        LiveSettings: The settings, with the seven toggles model mode holds at
             their fixed values.
     """
     return LiveSettings(**config.MODEL_FIXED_TOGGLES, interval_discount=run_k,
@@ -9836,7 +10063,7 @@ class TestModelModeSizing:
             assert got.kelly_p == pytest.approx(p, abs=1e-12), where
             assert got.interval_discount == k, where
             half = got.cash_need_cents // 2
-            [shrunk] = select_portfolio([got], half) or [None]
+            [shrunk] = select_portfolio([got], half, pair_choice=WIDEST) or [None]
             if shrunk is not None:
                 assert shrunk.interval_discount == k, where
                 assert shrunk.kelly_p == pytest.approx(p, abs=1e-12), where
@@ -9865,12 +10092,14 @@ class TestModelModeSizing:
                 assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0),
                                      cash_cents=cash) is None
             # The one line names the model and the chance it gave the pair
-            text = config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=p)
+            text = config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=p,
+                                      gap_days=None)
             assert text.startswith(f"model Logit 1a2b3c4d: p {max(p, 0.001):.3f} (k ")
             assert [r.getMessage() for r in caplog.records] == [
-                f"No size fits 'matrix pair' this run at {text}"]
+                f"No size fits 'matrix pair' (MX-A / MX-B) this run at {text}"]
         pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.10)
-        assert config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=0.10) == (
+        assert config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=0.10,
+                                  gap_days=None) == (
             "model Logit 1a2b3c4d: p 0.100 (k 1.12 at mid spread 0.800)")
 
     @pytest.mark.parametrize("score", [None, True, math.nan, math.inf, "0.8",
@@ -9885,8 +10114,9 @@ class TestModelModeSizing:
             reason = ("model Logit 1a2b3c4d: no score" if score is None else
                       f"model Logit 1a2b3c4d: no usable score (p {score!r} at mid spread "
                       f"{pair.mid_spread!r})")
-            want = (f"No k for 'matrix pair' ({reason}): not sized" if kind == "new"
-                    else f"Not adding to held pair 'matrix pair': no k ({reason})")
+            want = (f"No k for 'matrix pair' (MX-A / MX-B) ({reason}): not sized"
+                    if kind == "new" else
+                    f"Not adding to held pair 'matrix pair' (MX-A / MX-B): no k ({reason})")
             assert [r.getMessage() for r in caplog.records] == [want], (path, kind)
 
     @pytest.mark.parametrize("path", _MATRIX_PATHS)
@@ -9900,8 +10130,8 @@ class TestModelModeSizing:
         with caplog.at_level(logging.INFO):
             assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0)) is None
         assert [r.getMessage() for r in caplog.records] == [
-            "Not adding to held pair 'matrix pair': it already holds its Kelly share "
-            "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+            "Not adding to held pair 'matrix pair' (MX-A / MX-B): it already holds its Kelly "
+            "share (1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
             "portfolio value $5000.00) at the model's chance p 0.240 (k 0.95 at mid spread "
             "0.800)"]
         # With model mode off the same line ends where it always has
@@ -9910,8 +10140,8 @@ class TestModelModeSizing:
             assert compute_trade(dataclasses.replace(pair, model_p=None), _MATRIX_VALUE_CENTS,
                                  settings=_one_k(0.95, 1.0)) is None
         assert [r.getMessage() for r in caplog.records] == [
-            "Not adding to held pair 'matrix pair': it already holds its Kelly share "
-            "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+            "Not adding to held pair 'matrix pair' (MX-A / MX-B): it already holds its Kelly "
+            "share (1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
             "portfolio value $5000.00)"]
 
     def test_an_add_on_no_size_fits_names_the_model_s_chance(self, caplog):
@@ -9920,7 +10150,7 @@ class TestModelModeSizing:
         with caplog.at_level(logging.INFO):
             assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0)) is None
         [line] = [r.getMessage() for r in caplog.records]
-        assert line.startswith("Not adding to held pair 'matrix pair': ")
+        assert line.startswith("Not adding to held pair 'matrix pair' (MX-A / MX-B): ")
         assert line.endswith(" at the model's chance p 0.100 (k 1.12 at mid spread 0.800)")
 
     def test_a_score_with_model_mode_off_is_refused(self):
@@ -10264,7 +10494,7 @@ def _no_size_problems() -> list[str]:
 
     For each case, new and adding to a held pair, with per-category k on and
     off, loud and quiet: nothing may be sized; a new pair with the mode on
-    gets exactly one line, "No size fits '<title>' this run at <its k and
+    gets exactly one line, "No size fits <pair> this run at <its k and
     its source>", at INFO or DEBUG when quiet, in the words
     config.pair_k_text gives its category and mid spread; a new pair with
     the mode off gets no line at all; an add-on gets its own "Not adding to
@@ -10288,17 +10518,17 @@ def _no_size_problems() -> list[str]:
                     if spec is not None:
                         problems.append(f"{where}: sized {spec.x}")
                     if kind == "new" and mode == "on":
-                        text = config.pair_k_text(on, pair.category, pair.mid_spread)
-                        want = [(level, f"No size fits '{pair.canonical_title}' this run at "
-                                        f"{text}")]
+                        text = config.pair_k_text(on, pair.category, pair.mid_spread, gap_days=None)
+                        want = [(level, f"No size fits {scanner.pair_full_name(pair)} this run "
+                                        f"at {text}")]
                         if text != _NO_SIZE_K_TEXT:
                             problems.append(f"{where}: the pair's k reads {text!r}")
                     elif kind == "new":
                         want = []
                     else:
                         want = [line for line in lines
-                                if line[1].startswith(f"Not adding to held pair "
-                                                      f"'{pair.canonical_title}': ")]
+                                if line[1].startswith("Not adding to held pair "
+                                                      f"{scanner.pair_full_name(pair)}: ")]
                         if [line[0] for line in want] != [level]:
                             problems.append(f"{where}: add-on lines {want}")
                     if lines != want:
@@ -10336,15 +10566,16 @@ class TestNoSizeLine:
                 assert compute_trade(pair, _NO_SIZE_CENTS, settings=on,
                                      cash_cents=_NO_SIZE_CENTS, quiet=quiet) is None
             assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
-                (level, f"No size fits 'no-size pair' this run at {_NO_SIZE_K_TEXT}")]
+                (level, "No size fits 'no-size pair' (NS-A / NS-B) this run at "
+                        f"{_NO_SIZE_K_TEXT}")]
         # A category the table has no row for is named with its own source
         caplog.clear()
         with caplog.at_level(logging.INFO):
             assert compute_trade(dataclasses.replace(pair, category="Sports"), _NO_SIZE_CENTS,
                                  settings=on, cash_cents=_NO_SIZE_CENTS) is None
         assert [r.getMessage() for r in caplog.records] == [
-            "No size fits 'no-size pair' this run at k 0.95 ('Sports' in band 0.2-0.4: the "
-            "band's k, as the table has no row for this category)"]
+            "No size fits 'no-size pair' (NS-A / NS-B) this run at k 0.95 ('Sports' in band "
+            "0.2-0.4: the band's k, as the table has no row for this category)"]
         # Controls: the same pair sizes at Crypto's k 0, and at the run's k 0.3,
         # so the line is about the pair's own k
         crypto = compute_trade(dataclasses.replace(pair, category="Crypto"), _NO_SIZE_CENTS,
@@ -10407,16 +10638,18 @@ class TestNoSizeLine:
             """The line with the mode off too, naming the run's k."""
             if strategy.pair_held(pair) is not None:
                 return
-            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair))
-            logging.log(level, "No size fits '%s' this run at %s", pair.canonical_title,
+            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair),
+                                      gap_days=None)
+            logging.log(level, "No size fits %s this run at %s", scanner.pair_full_name(pair),
                         text or f"k {strategy.pair_k(pair, settings):.2f}")
 
         def for_an_add_on_too(pair, settings, *, level):
             """The line for an add-on as well as its own line."""
-            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair))
+            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair),
+                                      gap_days=None)
             if text is not None:
-                logging.log(level, "No size fits '%s' this run at %s", pair.canonical_title,
-                            text)
+                logging.log(level, "No size fits %s this run at %s",
+                            scanner.pair_full_name(pair), text)
 
         def always_at_info(pair, settings, *, level):
             """The line at INFO, whatever quiet says."""
@@ -10428,7 +10661,7 @@ class TestNoSizeLine:
                 "pair_k", lambda pair, settings: settings.interval_discount),
             "the line fires with the mode off": ("_log_no_size", fires_with_the_mode_off),
             "the line names the run's k": (
-                "pair_k_text", lambda settings, category, mid_spread, model_p=None: (
+                "pair_k_text", lambda settings, category, mid_spread, model_p=None, *, gap_days: (
                     None if settings.category_k is None
                     else f"k {settings.interval_discount:.2f} ({category!r})")),
             "an add-on gets the line too": ("_log_no_size", for_an_add_on_too),
@@ -10441,9 +10674,10 @@ class TestNoSizeLine:
                 assert _no_size_problems(), name
 
     def test_ast_the_line_reads_the_k_where_the_sizer_does(self):
-        # The line names the k pair_k reads, from the same four inputs (the
-        # run's settings, the pair's category, its mid spread and its model
-        # score), in the one wording a live trim's line uses too
+        # The line names the k pair_k reads, from the same five inputs (the
+        # run's settings, the pair's category, its mid spread, its model
+        # score and the days between its deadlines), in the one wording a
+        # live trim's line uses too
         source = inspect.getsource(strategy)
         [named] = _calls_to(_def_named(source, "_log_no_size"), "pair_k_text")
         [rule] = _calls_to(_def_named(source, "pair_k"), "pair_interval_discount")
@@ -10452,6 +10686,7 @@ class TestNoSizeLine:
             "settings", "getattr(pair, 'category', None)", "pair_mid_spread(pair)"]
         assert [(kw.arg, ast.unparse(kw.value)) for kw in named.keywords] == [
             (kw.arg, ast.unparse(kw.value)) for kw in rule.keywords] == [
-            ("model_p", "getattr(pair, 'model_p', None)")]
+            ("model_p", "getattr(pair, 'model_p', None)"),
+            ("gap_days", "known_gap_days(pair)")]
         assert strategy.pair_k_text is config.pair_k_text
         assert seller.pair_k_text is config.pair_k_text

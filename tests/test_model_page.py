@@ -465,6 +465,17 @@ class TestPage:
         notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
         assert any(n.startswith("Counted: 1 row from 1 event. ") for n in notes)
 
+    @pytest.mark.parametrize("choice, words", [
+        (config.RANK_BY_EXPECTED, "highest expected return"),
+        (config.RANK_BY_WIN_PROFIT, "highest profit if it wins")])
+    def test_the_settings_say_what_pairs_were_ranked_by(self, choice, words):
+        results = fx.model_results(saved="band")
+        plain = model_page._settings_note(results)
+        assert "ranked by" not in plain
+        results.rank_by = choice
+        assert model_page._settings_note(results) == plain.replace(
+            " First tested month", f" Pairs ranked by: {words}, per 30 days. First tested month")
+
     def test_the_settings_under_the_table(self, pages):
         def settings(page):
             notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)

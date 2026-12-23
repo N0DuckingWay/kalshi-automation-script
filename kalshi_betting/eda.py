@@ -2061,7 +2061,7 @@ def khat_view(sweep: Any, *, series_categories: dict | None = None) -> dict | No
              "in_between": hits, "rate": hits / n, "implied": gap / n}
             for i, (n, hits, gap) in sorted(slots.items())]
     bands = []
-    for lo, hi in backtester._CALIBRATION_GAP_BANDS:
+    for lo, hi in config.DEADLINE_GAP_GROUPS:
         members = [o for o in observations if o.gap_days is not None and lo <= o.gap_days <= hi]
         if members:
             bands.append(_khat_stat(f"{lo}-{hi}d", members, backtester, dashboard))

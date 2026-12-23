@@ -50,7 +50,9 @@ Dependencies:
     definition of the close-time test held_pair_kind applies to two held
     markets whose stated deadline cannot be read.
     pair_gap_days() is the single reader of that gap for everything
-    downstream of pair formation, and pair_mid_spread() the single reader of
+    downstream of pair formation (known_gap_days gives the same count, or
+    None when it cannot be read, for the k a pair is sized at, and
+    held_pair_gap_days for a pair the account holds), and pair_mid_spread() the single reader of
     the mid spread on a time-series pair (the later market's midpoint minus
     the earlier one's, config.time_series_mid_spread), which enrichment writes
     from the two books and the backtest's _candidate_pair from candle quotes,
@@ -88,7 +90,9 @@ Dependencies:
     two identically worded markets never are); for main._run_prod,
     get_resting_orders (a run trims nothing while an order rests). For
     seller.plan_add_ons, get_fill_times too and listed_ask (a held market's
-    ask as this run's market list shows it). pair_log_name names a pair in
+    ask as this run's market list shows it). pair_full_name names a pair by
+    its title and its two contracts in every line about pricing or sizing it
+    (two pairs on one question share a title), and pair_log_name names one in
     the WARNING that refuses it for not being time-series, here and in
     strategy.compute_trade and strategy.select_portfolio.
     filter_markets_closing_far_enough applies "Skip if closing within" to the
@@ -197,6 +201,7 @@ from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import Any
 
 from ._http import api_call_with_retry, api_error_summary, fetch_json_page
@@ -220,6 +225,9 @@ from .config import (
     MVE_MAX_EMPTY_PAGES,
     MVE_SERIES_FAMILY_PREFIX,
     ORDERS_PAGE_SIZE,
+    PAID_OUT_CLOSE_MAX_DAYS,
+    PAIR_CHOICE_EXPECTED,
+    PAIR_CHOICE_LABELS,
     POSITION_PAGE_SIZE,
     PRICE_EPSILON,
     ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT,
@@ -1560,6 +1568,33 @@ def pair_gap_days(pair: Any) -> int:
     if type(stated) is int:
         return stated
     return deadline_gap_days(pair.market_a, pair.market_b)
+
+
+def known_gap_days(pair: Any) -> int | None:
+    """
+    Return the days between a pair's two deadlines (pair_gap_days); None when they cannot be read.
+
+    What a pair's k is read with (config.pair_interval_discount's gap_days):
+    strategy.pair_k reads it for a pair to buy or add to, and
+    held_pair_gap_days for a pair the account holds, so the two count the
+    days one way. A pair the finder formed always has them; None is a close
+    time that is missing or no datetime, or one with a time zone beside one
+    without, on a pair with no stated days. It never raises, so days that
+    cannot be read reach the k rule as "not known".
+
+    Args:
+        pair (Any): A CandidatePair, or anything standing in for one.
+
+    Returns:
+        int | None: The whole days, 0 or more; None when they cannot be read.
+    """
+    try:
+        gap = pair_gap_days(pair)
+    except (AttributeError, TypeError):
+        # A close time that is missing, or two that cannot be subtracted
+        return None
+    # By exact type, as pair_gap_days reads the stated days
+    return gap if type(gap) is int else None
 
 
 def pair_mid_spread(pair: Any) -> float | None:
@@ -4659,7 +4694,7 @@ def _stated(market: Any, profile: tuple) -> date | None:
                            getattr(market, "subtitle", "") or "")
 
 
-def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | None:
+def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any, int | None] | None:
     """
     Read whether two held markets are a time-series pair, and which is market A.
 
@@ -4708,10 +4743,14 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
             paid-out partner).
 
     Returns:
-        tuple[str, Any, Any] | None: (pair type, market A, market B), the type
-            always "time_series"; None when the two cannot be shown to be a
-            time-series pair held that way round, and for two identically
-            worded markets.
+        tuple[str, Any, Any, int | None] | None: (pair type, market A, market
+            B, stated days), the type always "time_series". The stated days
+            are the days between the two deadlines the wording states for
+            two rungs of one event, as the finder writes them on a pair to
+            buy (CandidatePair.stated_gap_days), and None for two events,
+            whose days are counted from their closes (held_pair_gap_days).
+            None when the two cannot be shown to be a time-series pair held
+            that way round, and for two identically worded markets.
     """
     by_side = {"yes": yes_market, "no": no_market}
     # Both event tickers must be known
@@ -4742,7 +4781,7 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
         # One event's rungs are ordered on their stated deadlines alone (DR-73)
         if ladder is None or ladder is SAME_DAY or ladder[0]:
             return None
-        return "time_series", market_a, market_b
+        return "time_series", market_a, market_b, ladder[1]
     # Across events: stated days that both read must differ, A's the earlier
     if ladder is SAME_DAY or (ladder is not None and ladder[0]):
         return None
@@ -4757,7 +4796,73 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
             or (close_a.utcoffset() is None) != (close_b.utcoffset() is None)
             or not close_a < close_b):
         return None
-    return "time_series", market_a, market_b
+    return "time_series", market_a, market_b, None
+
+
+def closed_on_its_deadline(closed: datetime, deadline: date) -> bool:
+    """
+    Say whether a contract that has paid out closed when its wording said it would.
+
+    A contract can close before its deadline, when the event happens first.
+    Its closing time then says nothing about how far its deadline is from
+    another contract's. The one test, for a live trim (held_pair_gap_days)
+    and the backtest's (backtester._lone_gap_days) alike.
+
+    Args:
+        closed (datetime): When it closed; read in UTC when it has a time zone.
+        deadline (date): The last day its wording includes.
+
+    Returns:
+        bool: True when the two are at most config.PAID_OUT_CLOSE_MAX_DAYS
+            calendar days apart.
+    """
+    closed_on = (closed if closed.utcoffset() is None else closed.astimezone(UTC)).date()
+    return abs((closed_on - deadline).days) <= PAID_OUT_CLOSE_MAX_DAYS
+
+
+def held_pair_gap_days(market_a: Any, market_b: Any, stated_days: int | None, *,
+                       paid_out: Any = None) -> int | None:
+    """
+    Return the days between a held pair's two deadlines, or None when they cannot be read.
+
+    Counted exactly as when a pair is bought (pair_gap_days, through
+    known_gap_days): two rungs of one event by the days their wording states,
+    two events by their closing times. seller._trim_one reads it for a pair
+    held_pair_kind has just read, and hands it to the one rule for a pair's k
+    (config.held_pair_kelly_prob).
+
+    A lone leg's partner has paid out, and a contract can close before its
+    deadline (when the event happens first, say). Its closing time then says
+    nothing about how far apart the two deadlines are, so for two events the
+    closes count only when the partner closed within
+    config.PAID_OUT_CLOSE_MAX_DAYS calendar days (read in UTC) of the
+    deadline its wording states; otherwise, or when that wording names no
+    single day, the days are not known. For two rungs of one event the
+    stated days are enough.
+
+    Args:
+        market_a (Any): Market A, the earlier deadline (for a lone leg, the
+            paid-out partner), from held_pair_kind.
+        market_b (Any): Market B, the later deadline, from held_pair_kind.
+        stated_days (int | None): held_pair_kind's fourth item: the stated
+            days for two rungs of one event, None for two events.
+        paid_out (Any): Keyword-only. The partner that has paid out, for a
+            lone leg; None (the default) while both markets are open.
+
+    Returns:
+        int | None: The whole days, 0 or more; None when they cannot be read.
+    """
+    if stated_days is None and paid_out is not None:
+        closed = getattr(paid_out, "close_time", None)
+        # The deadline its wording states, read as the finder reads a rung's
+        deadline = _stated(paid_out, _market_deadline_profile(paid_out))
+        if not isinstance(closed, datetime) or deadline is None:
+            return None
+        if not closed_on_its_deadline(closed, deadline):
+            return None
+    # The one count of a pair's days, handed what it reads of a pair
+    return known_gap_days(SimpleNamespace(market_a=market_a, market_b=market_b,
+                                          stated_gap_days=stated_days))
 
 
 def _shard_index(m: dict) -> int:
@@ -5669,11 +5774,15 @@ def find_time_series_pairs(
          group's one-best contest below.
 
     Per normalized title+outcome key, keeps the single best pair (tradeable
-    preferred, then largest pB - pA). NOTE: since DR-01 that key carries the
-    outcome label, so the rule no longer bounds one FAMILY to one pair — a
-    daily family of N strikes now yields up to N pairs, every one on the same
-    underlying over the same window (two that share an event are one ladder,
-    so the bot never holds both).
+    preferred, then largest pB - pA). At the run's "Highest expected return"
+    pair choice (settings.pair_choice) it keeps every tradeable pair of the
+    key instead, widest first, for strategy.select_portfolio to choose among
+    once each is priced and sized; a key with no tradeable pair still gives
+    its single best one, so the run's report reads the same at either choice.
+    The key carries the outcome label (DR-01), so one FAMILY can give more
+    than one pair: a daily family of N strikes yields up to N, every one on
+    the same underlying over the same window (two that share an event are one
+    ladder, so the bot never holds both).
 
     The legs are YES on A at pA and NO on B at nB, so tradeable=True when
     pA + nB < 1 - fee_per_pair_approx(pA, nB) AND pB > pA. A cumulative-deadline
@@ -5707,8 +5816,9 @@ def find_time_series_pairs(
             every caller does today, making the fallback unreachable. None
             excludes no shard.
         settings (LiveSettings | None): Keyword-only. The run's toggles (items 8
-            and 10). None resolves config.live_settings() once (tests and
-            direct calls only: a live run hands the run's settings).
+            and 10, and the pair choice). None resolves config.live_settings()
+            once (tests and direct calls only: a live run hands the run's
+            settings).
         held_ladders (frozenset): Keyword-only. Ladder labels of the markets we
             hold, from resolve_held_ladders (item 0). Empty refuses nothing.
         add_on_pairs (dict | None): Keyword-only. What this run may add to,
@@ -5720,11 +5830,12 @@ def find_time_series_pairs(
 
     Returns:
         list: CandidatePair objects, one per normalized title+outcome group
-            that produced a pair, each carrying pair_type="time_series". Empty
-            if no group has two markets on different event_tickers — or, with
+            that produced a pair (at the "Highest expected return" pair
+            choice, each of the group's tradeable pairs, widest first),
+            each carrying pair_type="time_series". Empty if no group has two
+            markets on different event_tickers — or, with
             TIME_SERIES_SAME_EVENT_LADDERS on, two dated rungs of ONE event —
-            within the
-            deadline-gap cap that the one-series rule (items 3 and 5) does
+            within the deadline-gap cap that the one-series rule (items 3 and 5) does
             not refuse and whose wording states two different cumulative
             deadlines — the two deadlines compared as normalized strings by
             item 4 and, for a cross-event pair whose two stated days both
@@ -6293,14 +6404,20 @@ def find_time_series_pairs(
         if not group_pairs:
             continue
 
-        # Keep only the single best pair per normalized title+outcome group to avoid flooding
-        # the portfolio with many near-identical positions. Tradeable pairs rank above
-        # non-tradeable ones; within each tier, the largest pB - pA (the YES-ask gap the
-        # entry rule screens; the forecast reads the mid spread) wins. pB > pA holds for
-        # every entry in group_pairs (see the directional filter above), so no abs() is
-        # needed.
+        # Best first: tradeable pairs above non-tradeable ones; within each tier, the
+        # largest pB - pA (the YES-ask gap the entry rule screens; the forecast reads the
+        # mid spread) first. pB > pA holds for every entry in group_pairs (see the
+        # directional filter above), so no abs() is needed.
         group_pairs.sort(key=lambda p: (p.tradeable, p.pB - p.pA), reverse=True)
-        candidate_pairs.append(group_pairs[0])
+        if settings.pair_choice == PAIR_CHOICE_EXPECTED and group_pairs[0].tradeable:
+            # Every tradeable pair goes on to be priced and sized, widest first:
+            # select_portfolio ranks them and buys at most one, since pairs of one
+            # group share a question and so a ladder
+            candidate_pairs.extend(p for p in group_pairs if p.tradeable)
+        else:
+            # Only the single best pair per normalized title+outcome group, to avoid
+            # flooding the portfolio with many near-identical positions
+            candidate_pairs.append(group_pairs[0])
 
     if held_ladder_skips:
         logging.info(
@@ -6687,6 +6804,28 @@ def pair_log_name(pair: Any) -> str:
     if isinstance(title, str) and title:
         return f"'{title}'"
     return f"{_pair_ticker(pair, 'market_a')} / {_pair_ticker(pair, 'market_b')}"
+
+
+def pair_full_name(pair: Any) -> str:
+    """
+    Name a pair in a log line by its title and its two contracts.
+
+    Two pairs on one question share a title, and a run at the "Highest
+    expected return" pair choice prices and sizes several of them, so every
+    line about pricing or sizing one pair names its two contracts too. It
+    names even a malformed pair without raising (pair_log_name, _pair_ticker).
+
+    Args:
+        pair (Any): A CandidatePair, or anything standing in for one.
+
+    Returns:
+        str: "'<title>' (<market A's ticker> / <market B's ticker>)", or the
+            two tickers alone for a pair with no title.
+    """
+    name = pair_log_name(pair)
+    if not name.startswith("'"):
+        return name
+    return f"{name} ({_pair_ticker(pair, 'market_a')} / {_pair_ticker(pair, 'market_b')})"
 
 
 def _bids_to_ask_levels(bids_raw: list, ticker: str = "<unknown>") -> list[tuple[float, float]]:
@@ -7386,15 +7525,15 @@ def _enrich_pair(
         qualifying, yes_multiplier=yes_mult, no_multiplier=no_mult)
     if before and not qualifying:
         log(logging.INFO,
-            "No contract pair for '%s' keeps an edge after the fee — skipping",
-            pair.canonical_title)
+            "No contract pair for %s keeps an edge after the fee — skipping",
+            pair_full_name(pair))
         return dc_replace(pair, tradeable=False), ENRICH_NO_EDGE_AFTER_FEE
 
     if not qualifying:
         # No depth available at the required gap — mark untradeable to skip execution
         log(logging.INFO,
-            "No qualifying contract pairs for '%s' after price gap filter — skipping",
-            pair.canonical_title)
+            "No qualifying contract pairs for %s after price gap filter — skipping",
+            pair_full_name(pair))
         return dc_replace(pair, tradeable=False), ENRICH_NO_QUALIFYING
 
     # Orient the levels into MARKET order — (market_a's leg price,
@@ -7436,13 +7575,15 @@ def _enrich_pair(
         # binding one is whichever is smaller. A bound of 0 gets its own
         # wording: only 1 - k rounding to 0 (k = 1) makes one, since a
         # time-series pair's per-trade cap is never 0. With per-category k
-        # on, the bound reads the smallest k the run's table gives any pair
-        # (config.max_kelly_fraction), so the line names the table: every k
-        # in it is 1, and the run's own k is not read.
+        # or K by days on, the bound reads the smallest k the run's table
+        # gives any pair (config.max_kelly_fraction), so the line names the
+        # table: every k in it is 1, and the run's own k is not read.
         why = ""
         if bound == 0:
             k_text = ("every k in the per-category k table is 1.00"
                       if settings.category_k is not None
+                      else "every k in the K by days table is 1.00"
+                      if settings.k_by_days is not None
                       else f"k = {settings.interval_discount:.2f}")
             why = (
                 f"; the per-trade bound is 0 ({k_text}: "
@@ -7452,9 +7593,9 @@ def _enrich_pair(
         if affordable < 1 and _cash_binds(portfolio_value_cents, bound, cash_cents):
             why += f"; the ${cash_cents / 100:.2f} of cash binds"
         log(logging.INFO,
-            "No affordable contract pairs for '%s' — %.2f contract(s) rest at "
+            "No affordable contract pairs for %s — %.2f contract(s) rest at "
             "the gap and the budget affords %d%s; skipping",
-            pair.canonical_title, total_qty, affordable, why)
+            pair_full_name(pair), total_qty, affordable, why)
         return dc_replace(pair, tradeable=False), (
             ENRICH_UNAFFORDABLE if affordable < 1 else ENRICH_THIN_BOOK)
 
@@ -7493,9 +7634,9 @@ def _enrich_pair(
         direction_ok = False
         refused = ENRICH_NO_REFERENCE
         log(logging.WARNING,
-            "Pair '%s' dropped: the later contract has no YES ask on its book "
+            "Pair %s dropped: the later contract has no YES ask on its book "
             "(no resting NO bids), so nothing prices its in-between mass now",
-            pair.canonical_title)
+            pair_full_name(pair))
     elif ref_yes + no_levels[0][0] < 1.0 - PRICE_EPSILON:
         # no_levels[0][0] is the later market's best NO ask, 1 - its best
         # YES bid; a YES ask below that bid is a crossed book. Its midpoint
@@ -7504,9 +7645,9 @@ def _enrich_pair(
         direction_ok = False
         refused = ENRICH_CROSSED
         log(logging.WARNING,
-            "Pair '%s' dropped: the later contract's YES ask %.4f sits below "
+            "Pair %s dropped: the later contract's YES ask %.4f sits below "
             "its own YES bid %.4f — a crossed book",
-            pair.canonical_title, ref_yes, 1.0 - no_levels[0][0])
+            pair_full_name(pair), ref_yes, 1.0 - no_levels[0][0])
     elif yes_ask_a + no_ask_a < 1.0 - PRICE_EPSILON:
         # The earlier market's YES ask below its own YES bid (1 - no_ask_a):
         # a crossed book, whose midpoint sits above its YES ask, and Kelly
@@ -7514,9 +7655,9 @@ def _enrich_pair(
         direction_ok = False
         refused = ENRICH_CROSSED
         log(logging.WARNING,
-            "Pair '%s' dropped: the earlier contract's YES ask %.4f sits below "
+            "Pair %s dropped: the earlier contract's YES ask %.4f sits below "
             "its own YES bid %.4f — a crossed book",
-            pair.canonical_title, yes_ask_a, 1.0 - no_ask_a)
+            pair_full_name(pair), yes_ask_a, 1.0 - no_ask_a)
     else:
         # Positivity and the floor are tested on the YES-ask gap at the
         # YES leg's fill (the prefix average the order pays), the ceiling
@@ -7533,17 +7674,17 @@ def _enrich_pair(
         refused = refusal
         if refusal == SPREAD_NOT_POSITIVE:
             log(logging.WARNING,
-                "Pair '%s' dropped: the later contract no longer prices above "
-                "the YES leg fill %.4f — %s", pair.canonical_title, avg_yes, basis)
+                "Pair %s dropped: the later contract no longer prices above "
+                "the YES leg fill %.4f — %s", pair_full_name(pair), avg_yes, basis)
         elif refusal == SPREAD_BELOW_FLOOR:
             log(logging.WARNING,
-                "Pair '%s' dropped: pB - pA %.4f at the YES leg fill is under the "
-                "%.2f entry floor — %s", pair.canonical_title, ref_yes - avg_yes,
+                "Pair %s dropped: pB - pA %.4f at the YES leg fill is under the "
+                "%.2f entry floor — %s", pair_full_name(pair), ref_yes - avg_yes,
                 live_time_series_floor(gap, settings), basis)
         elif refusal == SPREAD_ABOVE_CEILING:
             log(logging.WARNING,
-                "Pair '%s' dropped: pB - pA %.4f at the top of the book exceeds "
-                "the spread band's %g ceiling — %s", pair.canonical_title,
+                "Pair %s dropped: pB - pA %.4f at the top of the book exceeds "
+                "the spread band's %g ceiling — %s", pair_full_name(pair),
                 ref_yes - qualifying[0][0], settings.spread_band[1], basis)
 
     # Re-validate tradeability at the depth-weighted prices (the pair may still be
@@ -7555,8 +7696,8 @@ def _enrich_pair(
         # Kept as its own arm so this line only ever reports the profitability
         # verdict — a direction drop has already logged its own WARNING above
         log(logging.INFO,
-            "Pair '%s' unprofitable after depth adjustment: avg_no=%.3f avg_yes=%.3f",
-            pair.canonical_title, avg_no, avg_yes)
+            "Pair %s unprofitable after depth adjustment: avg_no=%.3f avg_yes=%.3f",
+            pair_full_name(pair), avg_no, avg_yes)
         if refused is None:
             refused = ENRICH_UNPROFITABLE
 
@@ -7593,10 +7734,10 @@ def _enrich_pair(
         reach = unwind_reach(pair, unwind_levels, *fills)
         if reach < cap:
             log(logging.INFO,
-                "Pair '%s': at the most it could buy, %d contract pair(s) at an "
+                "Pair %s: at the most it could buy, %d contract pair(s) at an "
                 "average NO price of %.4f, the YES asks on the later market could "
                 "close %.2f NO contract(s) within the %d-cent loss cap trades are sized for",
-                pair.canonical_title, cap, avg_no, reach,
+                pair_full_name(pair), cap, avg_no, reach,
                 ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
     return dc_replace(
         pair,
@@ -7679,8 +7820,8 @@ def enrich_with_orderbook_prices(
             # depth (max_contracts=0 is treated as "no cap" downstream) — the
             # opposite of what pre_execution_check is meant to catch.
             logging.warning(
-                "Orderbook unavailable for '%s' — marking non-tradeable",
-                pair.canonical_title,
+                "Orderbook unavailable for %s — marking non-tradeable",
+                pair_full_name(pair),
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -7690,6 +7831,10 @@ def enrich_with_orderbook_prices(
                                         settings=settings, cash_cents=cash_cents)
         enriched.append(priced)
 
+    # The run's pair choice, and how many pairs' books it read: one a question at
+    # the widest gap, every tradeable pair of a question at the other
+    logging.info("Pair choice: %s | pairs priced from their order books: %d",
+                 PAIR_CHOICE_LABELS[settings.pair_choice], sum(1 for p in pairs if p.tradeable))
     tradeable_after = sum(1 for p in enriched if p.tradeable)
     logging.info(
         "Orderbook depth check: %d/%d pairs remain tradeable after price gap filter",
@@ -7822,8 +7967,8 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
 
     if ob_a is None or ob_b is None:
         logging.warning(
-            "Pre-execution orderbook unavailable for '%s' — dropping",
-            pair.canonical_title,
+            "Pre-execution orderbook unavailable for %s — dropping",
+            pair_full_name(pair),
         )
         return False
 
@@ -7847,8 +7992,8 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
         # before submission. This is the single log line for the drop —
         # pre_execution_check deliberately does not log a second one.
         logging.warning(
-            "Pre-execution check failed for '%s' — gap no longer qualifies; dropping",
-            pair.canonical_title,
+            "Pre-execution check failed for %s — gap no longer qualifies; dropping",
+            pair_full_name(pair),
         )
         return False
 
@@ -7859,8 +8004,8 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
         qualifying, yes_multiplier=yes_mult, no_multiplier=no_mult)
     if not qualifying:
         logging.warning(
-            "Pre-execution check failed for '%s' — no contract pair on the book now "
-            "keeps an edge after the fee; dropping", pair.canonical_title)
+            "Pre-execution check failed for %s — no contract pair on the book now "
+            "keeps an edge after the fee; dropping", pair_full_name(pair))
         return False
 
     # The later market's YES asks now: the sellers an unwind of the NO leg
@@ -7870,17 +8015,17 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
     if ref_now is None:
         # Fail CLOSED, as enrichment does: nothing prices the in-between mass
         logging.warning(
-            "Pre-execution check failed for '%s' — the later contract has no YES "
-            "ask on its book now; dropping", pair.canonical_title)
+            "Pre-execution check failed for %s — the later contract has no YES "
+            "ask on its book now; dropping", pair_full_name(pair))
         return False
     # The band's ceiling on the fresh top of book, as enrichment tests it
     spread = ref_now - qualifying[0][0]
     if (time_series_spread_refusal(spread, pair_gap_days(pair), settings)
             == SPREAD_ABOVE_CEILING):
         logging.warning(
-            "Pre-execution check failed for '%s' — pB - pA %.4f at the top of the "
+            "Pre-execution check failed for %s — pB - pA %.4f at the top of the "
             "book now exceeds the spread band's %g ceiling; dropping",
-            pair.canonical_title, spread, settings.spread_band[1])
+            pair_full_name(pair), spread, settings.spread_band[1])
         return False
 
     # Require enough depth for the full contract count at or under each leg's
@@ -7900,9 +8045,9 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
 
     if total_qty < spec.x:
         logging.warning(
-            "Pre-execution check failed for '%s' — only %.1f contracts reachable at the"
+            "Pre-execution check failed for %s — only %.1f contracts reachable at the"
             " FoK limit (need %d); dropping",
-            pair.canonical_title, total_qty, spec.x,
+            pair_full_name(pair), total_qty, spec.x,
         )
         return False
 
@@ -7918,17 +8063,17 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
     unwind_now = unwind_reach(pair, unwind_now_levels, price_a, price_b)
     if unwind_now < no_count:
         logging.warning(
-            "Pre-execution check failed for '%s' — the YES asks on the later market "
+            "Pre-execution check failed for %s — the YES asks on the later market "
             "could close only %.1f of the %d NO contracts within the %d-cent "
             "loss cap trades are sized for; dropping",
-            pair.canonical_title, unwind_now, no_count,
+            pair_full_name(pair), unwind_now, no_count,
             ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
         return False
     # One INFO line for every trade that passes, so a run's log shows how
     # much room the unwind had (a drop logs only its WARNING above)
     logging.info(
-        "Unwind reach for '%s': the YES asks on the later market could close %.1f "
+        "Unwind reach for %s: the YES asks on the later market could close %.1f "
         "NO contract(s) within the %d-cent loss cap; the trade holds %d",
-        pair.canonical_title, unwind_now, ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, no_count)
+        pair_full_name(pair), unwind_now, ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, no_count)
 
     return True
