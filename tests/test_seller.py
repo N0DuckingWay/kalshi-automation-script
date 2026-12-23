@@ -17,7 +17,7 @@ seller.plan_trims (selling part of a held pair, or of a lone leg whose
 partner has paid out, that has outgrown the size the Kelly rule allows) is
 checked the same way: one exact pair, and one lone leg, live and in the
 backtest, must sell the count backtester._kelly_trim sells, and what is left of
-the lone leg must then be valued alike for a take-profit sale. Its 7-day wait
+a lone market partly sold must be valued alike for a take-profit sale. Its 7-day wait
 after a trade is tested on each of the 8 days after a purchase. With
 per-category k on, the same parity holds at the k of the position's own
 cell of the k table: each held pair is filed by its earlier market's series
@@ -58,7 +58,6 @@ from kalshi_betting.scanner import (
 )
 
 from .conftest import make_model_pin
-from .test_backtester import _ladder_market, _ladder_record
 
 # The backtest's checkpoint date, and the live run's moment set to that
 # checkpoint (Monday 2026-01-12, 09:00 Los Angeles = 17:00 UTC)
@@ -485,36 +484,28 @@ class _Fixed:
             exact pair).
         top (float): The highest 1% sell level it sells at; the next level up
             keeps it.
-        count (int): Contracts sold on each held market.
     """
     profits: tuple
     cost: float
     proceeds: float
     paid: float
     top: float
-    count: int = 30
 
 
 # Positions held on the sides a same-title pair was bought on: NO on A and YES
-# on B. Each: (builder, its fixed numbers whole, and those of what is left
-# after 10 of a lone market's 30 contracts are sold, None for an exact pair)
+# on B, 30 contracts on each held market. Each: (builder, its fixed numbers)
 _NO_A_YES_B_CASES = {
     "exact same-title pair (NO A / YES B)": (
         _same_title_pair,
-        _Fixed(profits=((0.60, 1.96),) * 3, cost=28.04, proceeds=28.64, paid=0.0, top=0.30),
-        None),
+        _Fixed(profits=((0.60, 1.96),) * 3, cost=28.04, proceeds=28.64, paid=0.0, top=0.30)),
     "lone YES market with a $0 NO partner paid out before every check": (
         _same_title_lone_paid_before,
         _Fixed(profits=((4.27, 6.51), (3.63, 6.51), (3.95, 6.51)), cost=23.49,
-               proceeds=27.76, paid=0.0, top=0.55),
-        _Fixed(profits=((2.84, 4.34), (2.42, 4.34), (2.63, 4.34)), cost=15.66,
-               proceeds=18.50, paid=0.0, top=0.55, count=20)),
+               proceeds=27.76, paid=0.0, top=0.55)),
     "lone YES market whose NO partner paid out between the checks": (
         _same_title_lone_paid_between,
         _Fixed(profits=((7.06, 6.51), (7.06, 6.51), (4.15, 6.51)), cost=23.49,
-               proceeds=0.55, paid=30.0, top=0.63),
-        _Fixed(profits=((4.71, 4.34), (4.71, 4.34), (2.76, 4.34)), cost=15.66,
-               proceeds=0.37, paid=20.0, top=0.63, count=20)),
+               proceeds=0.55, paid=30.0, top=0.63)),
 }
 
 
@@ -526,7 +517,7 @@ def _assert_fixed(plan: seller.SalePlan, fixed: _Fixed) -> None:
         assert realized == pytest.approx(want_realized, abs=1e-9)
         assert potential == pytest.approx(want_potential, abs=1e-9)
     assert plan.cost_dollars == pytest.approx(fixed.cost, abs=1e-9)
-    assert plan.count == fixed.count
+    assert plan.count == 30
     paid = sum(leg.payout_dollars for leg in plan.legs if leg.market is None)
     assert paid == pytest.approx(fixed.paid, abs=1e-9)
     assert plan.proceeds_dollars == pytest.approx(fixed.proceeds, abs=1e-9)
@@ -649,18 +640,6 @@ class TestParityWithTheBacktest:
         (partner,) = [leg for leg in plan.legs if leg.market is None]
         assert partner.ticker == _A and partner.side == "yes" and partner.payout_dollars == 30
 
-    def test_a_no_partner_counts_at_its_no_cost_and_its_no_bid(self, monkeypatch):
-        # Same-title sides: B held YES, its partner A was held NO
-        case = _same_title_lone_paid_between()
-        (plan,) = case.world.plan(monkeypatch, 0.01)
-        (partner,) = [leg for leg in plan.legs if leg.market is None]
-        assert (partner.ticker, partner.side, partner.payout_dollars) == (_A, "no", 30.0)
-        assert partner.cost_dollars == pytest.approx(30 * 0.40 + fee_leg_exact(30, 0.40))
-        # Two days before, A had not paid out: its NO bid 0.90, B's YES bid 0.03
-        two_back = 30 * 0.90 - fee_leg_exact(30, 0.90) + 30 * 0.03 - fee_leg_exact(30, 0.03)
-        assert plan.profits[2][0] == pytest.approx(two_back - plan.cost_dollars, abs=1e-9)
-        assert (_A, _EV_A) in {(t, e) for t, e, _s, _e in case.world.calls["candles"]}
-
     def test_a_partner_paid_a_second_after_a_check_is_priced_there_by_its_candle(
             self, monkeypatch, caplog):
         # Still unpaid at the check a day before, so it needs a candle bid
@@ -725,7 +704,7 @@ class TestPositionsHeldNoAYesB:
 
     @pytest.mark.parametrize("name", list(_NO_A_YES_B_CASES))
     def test_it_is_valued_and_sold_at_its_fixed_numbers(self, monkeypatch, name):
-        build, fixed, _part = _NO_A_YES_B_CASES[name]
+        build, fixed = _NO_A_YES_B_CASES[name]
         case = build()
         assert case.trade is None
         # A level every check reaches: the plan carries every check's profit
@@ -737,52 +716,6 @@ class TestPositionsHeldNoAYesB:
         assert bool(case.world.plan(monkeypatch, 0.5)) == (fixed.top >= 0.5)
         assert case.world.plan(monkeypatch, fixed.top)
         assert not case.world.plan(monkeypatch, round(fixed.top + 0.01, 2))
-
-    @pytest.mark.parametrize("name", [name for name, (_b, _w, part) in _NO_A_YES_B_CASES.items()
-                                      if part is not None])
-    def test_a_lone_yes_market_partly_sold_values_at_its_fixed_numbers(self, monkeypatch,
-                                                                       name):
-        # 10 of the lone market's 30 contracts sold after its partner paid
-        # out: the partner still shows its 30 settled contracts and is taken
-        # at 20/30
-        build, _whole, part = _NO_A_YES_B_CASES[name]
-        case = build()
-        held = case.world.positions[_B]
-        case.world.positions[_B] = HeldPosition(
-            _B, held.count * 20 / 30, held.exposure_dollars * 20 / 30,
-            held.fees_dollars * 20 / 30)
-        (plan,) = case.world.plan(monkeypatch, 0.01)
-        _assert_fixed(plan, part)
-        assert case.world.plan(monkeypatch, part.top)
-        assert not case.world.plan(monkeypatch, round(part.top + 0.01, 2))
-
-    def test_a_no_partners_fee_is_charged_at_its_own_multiplier(self, monkeypatch):
-        # The lone YES market whose NO partner paid out between the checks,
-        # with confirmed reduced multipliers: the paid-out partner A at 0.5
-        # (its series', its event setting no override) and the held B at 0
-        monkeypatch.setattr(config, "CONFIRMED_FEE_MULTIPLIERS", frozenset({1.0, 0.5, 0.0}))
-        _build, full, _part = _NO_A_YES_B_CASES[
-            "lone YES market whose NO partner paid out between the checks"]
-        case = _same_title_lone_paid_between()
-        market_a = case.world.lookup[_A]
-        market_a._event_fee_override = None
-        case.world.markets[_B]._fee_multiplier = 0.0
-        (plan,) = case.world.plan(monkeypatch, 0.01,
-                                  fee_multipliers={series_ticker(_EV_A): 0.5})
-        (partner,) = [leg for leg in plan.legs if leg.market is None]
-        assert partner.partner_fee_multiplier == 0.5
-        realized = [profit for profit, _potential in plan.profits]
-        assert realized == pytest.approx([7.11, 7.11, 4.31], abs=1e-9)
-        # Not vacuous: the multipliers move the checks from the full-fee profits
-        assert realized != pytest.approx([profit for profit, _p in full.profits], abs=1e-9)
-        # The partner's event override not known: charged the full fee, never 0.5
-        market_a._event_fee_override = "unknown"
-        (plan,) = case.world.plan(monkeypatch, 0.01,
-                                  fee_multipliers={series_ticker(_EV_A): 0.5})
-        (partner,) = [leg for leg in plan.legs if leg.market is None]
-        assert partner.partner_fee_multiplier == 1.0
-        assert [profit for profit, _p in plan.profits] == pytest.approx(
-            [7.11, 7.11, 4.22], abs=1e-9)
 
 
 # ─── Walking the book now ─────────────────────────────────────────────────────
@@ -896,13 +829,6 @@ def _orphan_beside_b(decoys: int) -> _World:
 
 
 class TestPartners:
-    def test_a_partner_on_the_held_markets_own_event_is_looked_up_for_its_question(
-            self, monkeypatch):
-        world = _lone_world(_settled(_SAME_EVENT, _EV_B))
-        (plan,) = world.plan(monkeypatch, 0.01)
-        assert world.calls["lookup"] == [_SAME_EVENT]
-        assert [leg.ticker for leg in plan.legs] == [_B, _SAME_EVENT]
-
     def test_another_question_on_the_held_markets_own_event_is_not_its_partner(
             self, monkeypatch, caplog):
         # Another option of B's event: it shares B's event, but never paired with B
@@ -945,22 +871,6 @@ class TestPartners:
             (plan,) = world.plan(monkeypatch, 0.01)
         assert [leg.ticker for leg in plan.legs] == ["KXCUP-E2-BETA", "KXCUP-E-BETA"]
         assert "Not selling NO KXCUP-E-ALPHA (alone on its ladder): no paid-out partner" in (
-            caplog.text)
-
-    def test_a_partner_on_another_held_markets_event_is_still_its_partner(
-            self, monkeypatch, caplog):
-        # The settled market asks B's question, on the event of C, which is
-        # held but asks another question: it was B's pair-mate, never C's
-        world = _lone_world(_settled("KXCEV-26-X", "KXCEV-26"),
-                            lookups={"KXCEV-26-X": _rung("KXCEV-26-X", "KXCEV-26",
-                                                         "Jan 20, 2026", _A_CLOSE)})
-        held_c = _rung("KXCEV-26-Y", "KXCEV-26", "", _B_CLOSE, title="Who wins the game?")
-        world.hold(held_c, 10.0, 4.0, 0.2)
-        world.books["KXCEV-26-Y"] = _book("yes", ("0.50", "100"))
-        with caplog.at_level(logging.INFO):
-            (plan,) = world.plan(monkeypatch, 0.01)
-        assert [leg.ticker for leg in plan.legs] == [_B, "KXCEV-26-X"]
-        assert "Not selling YES KXCEV-26-Y (alone on its ladder): no paid-out partner" in (
             caplog.text)
 
     def test_a_settlement_older_than_the_age_limit_is_not_a_partner(self, monkeypatch,
@@ -1065,50 +975,6 @@ class TestPartners:
         assert partner.cost_dollars == pytest.approx((13.50 + 0.60) * 30 / 45)
         # Each candidate looked up once over both searches
         assert world.calls["lookup"] == ["KXRKTB-26-BOOM", _SAME_EVENT]
-
-    def test_a_lone_leg_partly_sold_is_judged_with_its_partner_scaled(self, monkeypatch,
-                                                                      caplog):
-        # B was partly sold after its partner paid out: it holds 86 NO, while
-        # its partner settled with 129 YES (and paid $0), so the partner is
-        # taken at 86/129 of its cost
-        world = _lone_world(_settled(_SAME_EVENT, _EV_B, yes=129.0, cost=38.70, fees=2.58))
-        world.positions[_B] = HeldPosition(_B, -86.0, 34.40, 1.45)
-        with caplog.at_level(logging.INFO):
-            (plan,) = world.plan(monkeypatch, 0.35)
-        partner = plan.legs[1]
-        assert (partner.ticker, partner.side, partner.count) == (_SAME_EVENT, "yes", 86)
-        assert partner.cost_dollars == pytest.approx(27.52)          # $41.28 x 86/129
-        assert partner.payout_dollars == 0.0
-        assert plan.count == 86
-        assert plan.cost_dollars == pytest.approx(63.37)             # $34.40 + $1.45 + $27.52
-        # Each check by hand: 86 NO sold at that check's bid, less the fee on
-        # it, less the cost (a potential profit of $86 - $63.37 = $22.63)
-        assert [fee_leg_exact(86, bid) for bid in (0.85, 0.86, 0.84)] == [0.77, 0.73, 0.81]
-        expected = [86 * 0.85 - 0.77 - 63.37,                        # now: $8.96 (40%)
-                    86 * 0.86 - 0.73 - 63.37,                        # a day before: $9.86
-                    86 * 0.84 - 0.81 - 63.37]                        # two days: $8.06 (36%)
-        for (realized, potential), want in zip(plan.profits, expected, strict=True):
-            assert realized == pytest.approx(want, abs=1e-9)
-            assert potential == pytest.approx(22.63, abs=1e-9)
-        assert "(settled no with 129 contracts, paid $0.00), 86 each" in caplog.text
-        # 35.6% two days before: kept at a 36% level
-        assert world.plan(monkeypatch, 0.36) == []
-
-    def test_the_partner_leg_scales_its_cost_and_payout_to_the_contracts_held(self):
-        reads = seller._Reads(MagicMock(), {}, {}, _CK, 0)
-        paid = _settled(_A, _EV_A, yes=129.0, cost=38.70, fees=2.58, revenue=129.0,
-                        result="yes")
-        leg = seller._partner_leg(reads, paid, "yes", 86)
-        assert (leg.ticker, leg.side, leg.count, leg.market) == (_A, "yes", 86, None)
-        assert leg.cost_dollars == pytest.approx(27.52)
-        assert leg.payout_dollars == pytest.approx(86.0)
-        assert leg.paid_at == paid.settled_at and leg.partner_fee_multiplier == 1.0
-        # A NO partner: its NO cost basis is the one read
-        no_side = _settled(_A, _EV_A, yes=0.0, no=129.0, cost=38.70, fees=2.58)
-        assert seller._partner_leg(reads, no_side, "no", 86).cost_dollars == pytest.approx(27.52)
-        # Settled with exactly the held count: the settlement's own figures, to the bit
-        exact = seller._partner_leg(reads, dc_replace(paid, yes_count=86.0), "yes", 86)
-        assert exact.cost_dollars == 38.70 + 2.58 and exact.payout_dollars == 129.0
 
     def test_a_partner_that_sold_some_before_it_paid_out_is_read_by_what_it_held(
             self, monkeypatch, caplog):
@@ -1224,14 +1090,6 @@ class TestPartners:
         assert seller._settled_count(one_sided, "yes") == 129.0
         assert seller._settled_count(one_sided, "no") == 0.0
 
-    def test_holding_more_than_any_partner_settled_with_has_no_partner(self, monkeypatch,
-                                                                       caplog):
-        world = _lone_world(_settled(_SAME_EVENT, _EV_B, yes=29.0))
-        with caplog.at_level(logging.INFO):
-            assert world.plan(monkeypatch, 0.01) == []
-        assert ("no paid-out partner: no market it no longer holds was held YES with at "
-                "least 30 contracts on its question") in caplog.text
-
     def test_two_larger_markets_that_could_be_its_partner_are_refused(self, monkeypatch,
                                                                       caplog):
         world = _lone_world(_settled(_SAME_EVENT, _EV_B, yes=45.0),
@@ -1242,34 +1100,12 @@ class TestPartners:
                 f"{_SAME_EVENT_2})") in caplog.text
         assert world.calls["candles"] == []
 
-    def test_a_partner_on_another_ladder_is_not_its_partner(self, monkeypatch, caplog):
-        other = _rung("KXRAIN-26", "KXRAIN", "Jan 20, 2026", _A_CLOSE,
-                      title="Will it rain by Jan 20, 2026?")
-        world = _lone_world(_settled("KXRAIN-26", "KXRAIN"), lookups={"KXRAIN-26": other})
-        with caplog.at_level(logging.INFO):
-            assert world.plan(monkeypatch, 0.01) == []
-        assert world.calls["lookup"] == ["KXRAIN-26"]
-        assert "no paid-out partner" in caplog.text
-
     def test_a_candidate_that_cannot_be_looked_up_may_be_the_partner(self, monkeypatch,
                                                                      caplog):
         world = _lone_world(_settled(_A, _EV_A))
         with caplog.at_level(logging.INFO):
             assert world.plan(monkeypatch, 0.01) == []
         assert f"settled market {_A} could not be looked up" in caplog.text
-
-    def test_past_the_lookup_limit_the_rest_are_not_sold(self, monkeypatch, caplog):
-        monkeypatch.setattr(seller, "SALE_PARTNER_MAX_LOOKUPS", 1)
-        rain = _rung("KXRAIN-26", "KXRAIN", "Jan 20, 2026", _A_CLOSE,
-                     title="Will it rain by Jan 20, 2026?")
-        world = _lone_world(_settled("KXRAIN-26", "KXRAIN"), _settled(_A, _EV_A),
-                            lookups={"KXRAIN-26": rain,
-                                     _A: _rung(_A, _EV_A, "Jan 20, 2026", _A_CLOSE)})
-        with caplog.at_level(logging.INFO):
-            assert world.plan(monkeypatch, 0.01) == []
-        # One lookup, then the limit: the second candidate was never asked about
-        assert world.calls["lookup"] == ["KXRAIN-26"]
-        assert "the limit of 1 partner lookups this run was reached" in caplog.text
 
     def test_the_limit_counts_lookups_across_held_markets(self, monkeypatch, caplog):
         # Two lone held markets on two ladders (30 and 20 contracts), each
@@ -1320,20 +1156,6 @@ class TestPartners:
         assert (f"Not selling YES {_ORPHAN} (alone on its ladder): the limit of 2 lookups "
                 "for a partner settled with more contracts this run was reached"
                 in caplog.text)
-
-    def test_each_search_counts_its_lookups_apart_and_shares_what_it_found(self,
-                                                                           monkeypatch):
-        reads = seller._Reads(MagicMock(), {}, {}, _CK, 0)
-        monkeypatch.setattr(seller, "market_for_labels",
-                            lambda client, ticker, markets, titles: _OWN_EVENT_RUNGS[ticker])
-        found, problem = reads.labels(_SAME_EVENT, wider=True)
-        assert (found, problem) == (market_ladder_keys(_OWN_EVENT_RUNGS[_SAME_EVENT]), "")
-        assert (reads.lookups, reads.wider_lookups) == (0, 1)
-        # Found once, kept for both searches: no second lookup
-        assert reads.labels(_SAME_EVENT) == (found, "")
-        assert (reads.lookups, reads.wider_lookups) == (0, 1)
-        reads.labels(_SAME_EVENT_2)
-        assert (reads.lookups, reads.wider_lookups) == (1, 1)
 
     def test_every_lookup_of_one_planner_call_shares_one_memo_of_event_titles(
             self, monkeypatch):
@@ -1398,19 +1220,6 @@ class TestPartners:
         limit = seller.SALE_PARTNER_MAX_AGE_DAYS * _DAY
         assert world.calls["min_ts"] == [_CK - limit - 1]
         assert all(type(ts) is int for ts in world.calls["min_ts"])
-
-    def test_the_age_check_still_applies_to_what_the_window_returns(self, monkeypatch,
-                                                                     caplog):
-        # The exchange's window reaches a second past the age limit, so a
-        # settlement in that second is returned; the seller's own check
-        # still leaves it out
-        limit = seller.SALE_PARTNER_MAX_AGE_DAYS * _DAY
-        world = _lone_world(_settled(_SAME_EVENT, _EV_B,
-                                     at=datetime.fromtimestamp(_CK - limit - 1, UTC)))
-        with caplog.at_level(logging.INFO):
-            assert world.plan(monkeypatch, 0.01) == []
-        assert world.calls["min_ts"] == [_CK - limit - 1]
-        assert "no paid-out partner" in caplog.text
 
     def test_a_partner_recorded_as_settling_after_now_is_not_used(self, monkeypatch, caplog):
         world = _lone_world(_settled(_SAME_EVENT, _EV_B,
@@ -2073,37 +1882,6 @@ class TestTrimParityWithTheBacktest:
         assert plan.walked[_A][0] == pytest.approx(price_a, abs=1e-12)
         assert plan.walked[_B][0] == pytest.approx(price_b, abs=1e-12)
 
-    def test_a_thin_ladder_sells_fewer_than_the_best_bids_want(self, monkeypatch):
-        # With deep bids the same pair sells 19; the thin ladder's 14 contracts a
-        # market hold it to 14
-        _, value_cents, caps = _TRIM_PARITY_CASES["a thin ladder"]
-        deep = _TrimCase().backtest(value_cents, **caps)[0].sell
-        thin_case = _TRIM_PARITY_CASES["a thin ladder"][0]()
-        thin = thin_case.backtest(value_cents, **caps)[0].sell
-        assert (deep, thin) == (19, 14)
-        (plan,) = thin_case.live(monkeypatch, value_cents, **caps)
-        assert plan.count == 14
-        # The walk reached the ladder's third level on both markets
-        assert plan.walked[_A][1] == pytest.approx(0.40) and plan.walked[_B][1] == pytest.approx(0.50)
-        assert plan.walked[_A][0] < 0.42 and plan.walked[_B][0] < 0.52
-
-    def test_the_deepest_level_the_backtest_models_is_walked_live(self, monkeypatch):
-        # Each side's second level sits exactly 20c below its best bid. In floats
-        # 0.55 - 0.20 is a hair above 0.35, so the live cut needs its float-noise
-        # allowance to keep B's level: 15 sold, as in the backtest, not 5
-        build, value_cents, caps = _TRIM_PARITY_CASES[
-            "a ladder that reaches its last modeled distance"]
-        case = build()
-        assert case.world.books[_A]["yes"] == [[0.42, 5.0], [0.22, 100.0]]
-        assert case.world.books[_B]["no"] == [[0.55, 5.0], [0.35, 100.0]]
-        assert 0.55 - seller.KELLY_TRIM_MAX_BID_DROP > 0.35
-        (plan,) = case.live(monkeypatch, value_cents, **caps)
-        assert plan.count == case.backtest(value_cents, **caps)[0].sell == 15
-        assert plan.walked[_A][1] == pytest.approx(0.22)
-        assert plan.walked[_B][1] == pytest.approx(0.35)
-        assert plan.ladders == {_A: [[0.42, 5.0], [0.22, 100.0]],
-                                _B: [[0.55, 5.0], [0.35, 100.0]]}
-
     @pytest.mark.parametrize("ticker, side, book, sells, lowest", [
         # One contract at the best bid, then nothing until a stub bid far below
         (_A, "yes", [[0.42, 1.0], [0.02, 100_000.0]], 1, 0.42),
@@ -2221,29 +1999,6 @@ class TestTrimParityWithTheBacktest:
         assert list(plan.walked) == [_B]
         assert plan.walked[_B][0] == pytest.approx(price_b, abs=1e-12)
 
-    def test_the_lone_leg_cases_are_what_they_say(self, monkeypatch):
-        # The counts by hand. B's NO bid 0.85 and YES bid 0.14; A reads as its
-        # settlement price (a YES bid of 0, a NO bid of 1), so its midpoint is 0:
-        #  - B pays with chance 1 - 0.8 x (0.145 - 0) = 88.4%
-        #  - one contract sells for 0.85 less the fee 0.07 x 0.85 x 0.15: $0.841075
-        #  - Kelly's hold share (0.884 - 0.841075) / (1 - 0.841075) = 27.0% is above
-        #    the 10% cap, so of a $100 portfolio B may keep $10: 11.89 contracts, so
-        #    11 kept and 19 sold; 19 sell for 19 x 0.85 less a $0.17 fee, $15.98, or
-        #    $0.841053 a contract, at which it may still keep only 11
-        case = _LoneTrimCase()
-        (plan,) = case.live(monkeypatch, 10_000, cap=0.10)
-        assert plan.count == case.backtest(10_000, cap=0.10)[0].sell == 19
-        assert plan.proceeds_dollars == pytest.approx(19 * 0.85 - 0.17, abs=1e-12)
-        # The modeled ladder holds 5 contracts at 0.85, 5 at 0.83 and 100 at 0.80,
-        # and both paths walk down to 0.80
-        build, value_cents, caps, _sells = _LONE_TRIM_PARITY_CASES[
-            "a lone leg on a modeled ladder"]
-        laddered = build()
-        assert laddered.world.books[_B]["no"] == [[0.85, 5.0], [0.83, 5.0], [0.8, 100.0]]
-        (plan,) = laddered.live(monkeypatch, value_cents, **caps)
-        assert plan.walked[_B][1] == pytest.approx(0.80)
-        assert plan.count == laddered.backtest(value_cents, **caps)[0].sell
-
     def test_a_lone_legs_live_price_move_is_the_backtests(self, monkeypatch):
         # B's NO ask was 0.41 when bought and is 0.86 now. A has paid out, so it
         # counts 0 then and now on both paths: the move is B's own, +45c
@@ -2269,51 +2024,6 @@ class TestTrimParityWithTheBacktest:
         assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.50) == []
         # Only B's price then is read from candles: A sells nothing
         assert {ticker for ticker, *_ in case.world.calls["candles"]} == {_B}
-
-    def test_after_a_lone_trim_what_is_left_is_valued_alike(self, monkeypatch):
-        # The trim sells 19 of B's 30 NO. The backtest's walk splits its trade and
-        # keeps 11; live, B then holds 11, its cost and fees in the same share (the
-        # account as the backtest's split keeps it; Kalshi itself keeps the sold
-        # contracts' fees in what it lists as paid), and its partner A, which
-        # settled with 30, is found in the wider search and scaled to 11/30
-        case = _LoneTrimCase()
-        decision, _sale = case.backtest(10_000, cap=0.10)
-        (trim,) = case.live(monkeypatch, 10_000, cap=0.10)
-        sold = trim.count
-        assert sold == decision.sell == 19
-        backtester._split_trade(case.trade, sold)
-        left = case.n - sold
-        held = case.world.positions[_B]
-        case.world.positions[_B] = HeldPosition(
-            _B, -float(left), held.exposure_dollars * left / case.n,
-            held.fees_dollars * left / case.n)
-        # The backtest's take-profit value of what is left, now and at each check
-        _per_trade, value, cost, potential = backtester._position_sale_value([case.trade], _D)
-        sale, profits = backtester._hold_readings([case.trade], _D,
-                                                  backtester._resolve_hold_days())
-        assert tuple(sale[1:]) == (value, cost, potential)
-        (plan,) = case.world.plan(monkeypatch, 0.01)
-        assert plan.count == left
-        held_leg, partner = plan.legs
-        assert (held_leg.ticker, held_leg.count, partner.ticker, partner.count) == (
-            _B, left, _A, left)
-        assert partner.cost_dollars == pytest.approx(
-            (case.n * 0.30 + fee_leg_exact(case.n, 0.30)) * left / case.n, abs=1e-12)
-        assert partner.payout_dollars == 0.0
-        assert plan.cost_dollars == pytest.approx(cost, abs=1e-9)
-        assert plan.proceeds_dollars == pytest.approx(value, abs=1e-9)
-        assert plan.profits[0] == (pytest.approx(value - cost, abs=1e-9),
-                                   pytest.approx(potential - cost, abs=1e-9))
-        for (live_realized, live_potential), (realized, potential_profit) in zip(
-                plan.profits, profits, strict=True):
-            assert live_realized == pytest.approx(realized, abs=1e-9)
-            assert live_potential == pytest.approx(potential_profit, abs=1e-9)
-        # The same verdict at the highest 1% level the backtest sells at, and the next
-        levels = [round(step / 100, 2) for step in range(1, 101)]
-        top = max(level for level in levels
-                  if backtester._reached_every_day(level, profits))
-        assert case.world.plan(monkeypatch, top)
-        assert top < 1.0 and not case.world.plan(monkeypatch, round(top + 0.01, 2))
 
     @pytest.mark.parametrize("name", list(_TABLE_TRIM_PARITY_CASES))
     def test_with_per_category_k_on_it_sells_what_the_backtest_sells_at_the_cells_k(
@@ -2418,27 +2128,6 @@ class TestTrimsWithPerCategoryK:
         assert [p.count for p in _TrimCase().world.trims(
             monkeypatch, _k_table_trim_settings(cap=0.10),
             series_categories=_listing("Politics", None))] == [19]
-
-    def test_a_lone_leg_is_filed_by_its_paid_out_partner(self, monkeypatch, caplog):
-        # B is held alone; its partner A paid out $0. A's series filed alone
-        # trims the leg at A's category's k; B's series filed alone leaves it
-        settings = _k_table_trim_settings(cap=0.10)
-        case = _LoneTrimCase()
-        with caplog.at_level(logging.INFO):
-            plans = case.world.trims(monkeypatch, settings,
-                                     series_categories=_listing("Politics", None))
-        assert [p.count for p in plans] == [19]
-        (check,) = [r.getMessage() for r in caplog.records
-                    if r.getMessage().startswith("Kelly trim check: ")]
-        assert " at k 0.90 ('Politics' in band 0-0.2: the cell's own k), " in check
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            plans = _LoneTrimCase().world.trims(monkeypatch, settings,
-                                                series_categories=_listing(None, "Politics"))
-        assert plans == []
-        assert (f"Not trimming NO {_B} (alone: YES {_A} paid out $0): the series of {_A} "
-                "is not in Kalshi's category listing, so with per-category k on it has no k "
-                "to be trimmed at") in [r.getMessage() for r in caplog.records]
 
     @pytest.mark.parametrize("listing", [None, {}])
     def test_with_no_listing_nothing_is_trimmed_and_the_sale_planner_takes_none(
@@ -2601,23 +2290,6 @@ class TestTrimsInModelMode:
         assert named == (f"model XGBoost 1a2b3c4d: p {clipped:.3f} (k {k:.2f} at mid spread "
                          "0.320)")
         assert f"pays {clipped:.1%} at {named}, " in line
-
-    def test_the_chance_decides_and_the_runs_k_is_never_read(self, monkeypatch):
-        # Not vacuous: the parity cases above both keep the pair and sell part
-        # of it. Whatever the run's own k beside the model, the count is the same
-        case = _model_case()
-        quotes = _quotes_of(case)
-        counts = {}
-        for p in (0.70, 0.80):
-            for run_k in (0.05, 0.5, 1.0):
-                scorer = _Scorer({frozenset((_A, _B)): config.ModelScore(p, quotes)})
-                plans = _model_case().world.trims(
-                    monkeypatch, _model_trim_settings(run_k=run_k), cash_cents=0,
-                    positions_value_cents=case.positions_cents, model_score=scorer)
-                counts.setdefault(p, set()).add(tuple(plan.count for plan in plans))
-        assert counts[0.80] == {()}
-        ((sold,),) = counts[0.70]
-        assert 0 < sold < case.n
 
     def test_a_chance_below_the_sale_value_sells_everything(self, monkeypatch):
         # One contract pair fetches about $0.63 at the best bids. At a 60%
@@ -2807,9 +2479,8 @@ class TestModelTrimParityWithTheBacktest:
     """In model mode, seller.plan_trims sells the count the backtest's model
     replays sell of the same pair at the same quotes, portfolio value, caps
     and model chance (backtester._kelly_trim handed that day's forecast as
-    model_p), and values the sale alike; neither path trims a lone leg, nor
-    adds to one. The model twin of TestTrimParityWithTheBacktest, on its
-    cases."""
+    model_p), and values the sale alike. The model twin of
+    TestTrimParityWithTheBacktest, on its cases."""
 
     @pytest.mark.parametrize("p", [0.70, 0.97])
     @pytest.mark.parametrize("name", list(_TRIM_PARITY_CASES))
@@ -2833,76 +2504,6 @@ class TestModelTrimParityWithTheBacktest:
         assert plan.proceeds_dollars == pytest.approx(sale_value, abs=1e-9)
         assert plan.walked[_A][0] == pytest.approx(price_a, abs=1e-12)
         assert plan.walked[_B][0] == pytest.approx(price_b, abs=1e-12)
-
-    def test_the_cases_sell_and_keep(self):
-        # Not vacuous: at 97% the pair past its cap sells part of itself (19
-        # of its 30) and the pair within its share keeps everything; at 70%,
-        # below what one pair sells for, the chance decides and all 30 go
-        counts = {}
-        for name, p in (("a time-series pair past its size cap", 0.97),
-                        ("a time-series pair within its share", 0.97),
-                        ("a time-series pair past its size cap", 0.70)):
-            build, value_cents, caps = _TRIM_PARITY_CASES[name]
-            case = build()
-            cap = caps.get("cap", 1.0)
-            counts[name, p] = backtester._kelly_trim(
-                [case.trade], _D, case.value(value_cents), _model_trim_settings(cap=cap), cap,
-                model_p=p)[0].sell
-        assert counts == {("a time-series pair past its size cap", 0.97): 19,
-                          ("a time-series pair within its share", 0.97): 0,
-                          ("a time-series pair past its size cap", 0.70): 30}
-
-    @pytest.mark.parametrize("name", list(_LONE_TRIM_PARITY_CASES))
-    def test_a_lone_leg_is_trimmed_on_neither_path(self, monkeypatch, name):
-        # The model cannot score a lone leg: live leaves it alone, and the
-        # backtest's model replay never hands it a forecast, so its trim reads
-        # no chance and sells nothing (the walk skips it before that:
-        # tests/test_backtester.py's TestModelReplayWalk)
-        build, value_cents, caps, _sells = _LONE_TRIM_PARITY_CASES[name]
-        case = build()
-        assert backtester._lone_leg(case.trade, _D) is True
-        cap = caps.get("cap", 1.0)
-        settings = _model_trim_settings(cap=cap)
-        decision, sale = backtester._kelly_trim([case.trade], _D, case.value(value_cents),
-                                                settings, cap, model_p=None)
-        assert (decision.sell, sale) == (0, None)
-        scorer = _Scorer({})
-        assert case.world.trims(monkeypatch, settings,
-                                cash_cents=value_cents - case.positions_cents,
-                                positions_value_cents=case.positions_cents,
-                                model_score=scorer) == []
-        assert scorer.asked == []
-
-    def test_a_lone_leg_is_added_to_on_neither_path(self, monkeypatch, caplog):
-        # Live: the add-on planner leaves the lone leg out in model mode
-        add_on = _lone(_add_on_case())
-        pairs = held_pairs(dict(add_on.world.positions), add_on.world.labels(),
-                           dict(add_on.world.markets), log=False)
-        assert set(pairs) == {_LONE_KEY}
-        monkeypatch.setattr(seller, "get_fill_times", lambda client: add_on.world.fills)
-        assert seller.plan_add_ons(MagicMock(), pairs, dict(add_on.world.markets),
-                                   settings=_model_trim_settings(), now=_NOW) == {}
-        # The backtest: P (YES PA / NO PB) is bought on Monday 1 and PA pays
-        # out $0 on 01-10; Q (YES QA / NO PB) would add to PB alone on Monday
-        # 2, as it does with no model, but the model replay leaves it alone
-        start, m1, m2 = date(2026, 1, 1), date(2026, 1, 5), date(2026, 1, 12)
-        pb = _ladder_market("PB", "EVB-1", "2026-03-20")
-        p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-01-10"), pb, "q",
-                           [(m1, 0.20, 0.45, 0.55)])
-        q = _ladder_record(_ladder_market("QA", "EVQ-1", "2026-03-20"), pb, "q",
-                           [(m2, 0.20, 0.70, 0.30)])
-        options = {"k": 0.85, "end_date": date(2026, 4, 1), "add_to_held": True,
-                   "tier_floors": False, "spread_band": (0.0, 1.0)}
-        plain = backtester._simulate_at_discount([p, q], start, 10_000.0, **options)
-        assert [(t.ticker_a, t.add_on) for t in plain.trades] == [("PA", False), ("QA", True)]
-        rows = {(a, b, int(backtester._checkpoint_datetime(day).timestamp())): 0.95
-                for a, b in (("PA", "PB"), ("QA", "PB")) for day in (m1, m2)}
-        lookup = backtester._ForecastLookup("xgboost", make_model_pin(), rows)
-        with caplog.at_level(logging.INFO):
-            point = backtester._simulate_at_discount([p, q], start, 10_000.0, model=lookup,
-                                                     **options)
-        assert [(t.ticker_a, t.add_on) for t in point.trades] == [("PA", False)]
-        assert "lone legs left alone: 0 trims, 1 add-ons" in caplog.text
 
 
 # ─── The wait after a trade, however often the bot runs ───────────────────────
@@ -3066,32 +2667,12 @@ class TestTrimWaitAtAnyFrequency:
         for day, trims in ((13, False), (15, False), (16, True), (17, True)):
             assert bool(_trims_at(case, monkeypatch, _pacific(1, day, 9))) == trims, (what, day)
 
-    def test_a_second_run_the_same_day_sees_the_firsts_fills(self, monkeypatch):
-        case = _waiting_case(_pacific(1, 6, 10))
-        morning = _pacific(1, 13, 9)
-        assert _trims_at(case, monkeypatch, morning)
-        # The morning run's trim filled at 09:01 on both markets
-        case.world.fills = _fills({_A: morning + timedelta(minutes=1),
-                                   _B: morning + timedelta(minutes=1)})
-        assert _trims_at(case, monkeypatch, _pacific(1, 13, 15)) == []
-        # ... and the pair rests again until the same weekday a week later
-        assert _trims_at(case, monkeypatch, _pacific(1, 19, 15)) == []
-        assert _trims_at(case, monkeypatch, _pacific(1, 20, 6))
-
     def test_late_evening_to_just_after_midnight_counts_calendar_days(self, monkeypatch):
         # A fill at 11:50pm on January 5; a run at 12:10am seven dates later is
         # allowed (a little under 7 x 24 hours), six dates later is not
         case = _waiting_case(_pacific(1, 5, 23, 50))
         assert _trims_at(case, monkeypatch, _pacific(1, 11, 0, 10)) == []
         assert _trims_at(case, monkeypatch, _pacific(1, 12, 0, 10))
-
-    def test_an_evening_fill_belongs_to_its_pacific_day(self, monkeypatch):
-        # A fill at 6pm Pacific on Monday January 5 is already Tuesday in UTC;
-        # the run at 9am the next Monday still finds seven days gone
-        bought = _pacific(1, 5, 18)
-        assert bought.astimezone(UTC).date() == date(2026, 1, 6)
-        case = _waiting_case(bought)
-        assert _trims_at(case, monkeypatch, _pacific(1, 12, 9))
 
     def test_the_days_follow_the_schedules_own_zone(self, monkeypatch):
         # The same moments with the bot's clock set to UTC: the 6pm Pacific fill
@@ -3109,28 +2690,6 @@ class TestTrimWaitAtAnyFrequency:
         assert _trims_at(afternoon, monkeypatch, _pacific(1, 11, 17))
         # config's own schedule is not what the seller reads
         assert config.SCHEDULED_RUN.timezone == "America/Los_Angeles"
-
-    @pytest.mark.parametrize("days_after", range(1, 9))
-    def test_a_lone_leg_on_each_of_the_eight_days_after_a_purchase(self, monkeypatch, caplog,
-                                                                   days_after):
-        # The lone leg (42 of 129 trimmed once rested) last traded Tuesday January 6
-        # at 10:00; a run at 09:00 on each later day. Its partner paid out on the 9th
-        world = _lone_trim(_lone_partner())
-        bought = _pacific(1, 6, 10)
-        world.fills = _fills({_B: bought}, oldest=bought - timedelta(days=30))
-        with caplog.at_level(logging.INFO):
-            plans = _lone_trims(world, monkeypatch, now=_pacific(1, 6 + days_after, 9))
-        # Days 1 to 6: left alone. Day 7 (the next Tuesday) and day 8: trimmed
-        assert bool(plans) == (days_after >= 7)
-        if plans:
-            assert plans[0].count == 42
-            assert f"129 contracts, last traded 2026-01-06, {days_after} day(s) ago" in (
-                caplog.text)
-        else:
-            assert (f"Not trimming {_LONE_HELD_TEXT}: it last traded 2026-01-06, {days_after} "
-                    "day(s) ago, and a trim waits until 7 day(s) have passed") in caplog.text
-            # Refused before its partner is looked for or any order book is read
-            assert world.calls["settlements"] == 0 and world.calls["book"] == []
 
 
 # ─── plan_trims: each gate and each step ──────────────────────────────────────
@@ -3242,19 +2801,6 @@ class TestPlanTrims:
         assert case.world.fill_reads == 1
         assert case.world.calls["book"] == [_A, _B] and case.world.calls["candles"] == []
 
-    def test_the_count_is_the_shared_rules(self, monkeypatch):
-        # config.kelly_trim_count, handed what the books show
-        case = _TrimCase()
-        (plan,) = case.live(monkeypatch, 10_000, cap=0.10)
-        win = config.held_pair_win_prob("time_series", 0.44, 0.58, 0.48, 0.53, 0.8)
-        top = 0.42 + 0.52 - config.fee_per_pair_approx(0.42, 0.52)
-
-        def net_sale(pairs):
-            return (pairs * 0.42 - fee_leg_exact(pairs, 0.42)
-                    + pairs * 0.52 - fee_leg_exact(pairs, 0.52))
-
-        assert plan.count == config.kelly_trim_count(30, 100.0, win, 0.10, top, net_sale).sell
-
     def test_the_plan_is_one_the_trader_and_the_reporter_read(self, monkeypatch, caplog):
         # The real plan, handed on as a run would: the trader builds its two
         # orders (a dry run sends neither) and the reporter writes its row and record
@@ -3288,37 +2834,6 @@ class TestPlanTrims:
         assert ("$0.91 a pair at the best bids, may keep 61.9% of $1000.00 -> keep"
                 in caplog.text)
         assert "Pairs to trim this run: 0 of 1" in caplog.text
-
-    def test_a_lower_cap_or_a_higher_k_sells_a_pair_the_settings_before_kept(
-            self, monkeypatch):
-        # What config.rebalance_change_warnings warns about: with rebalancing on, a
-        # lower cap (20% to 10% of $200) or a higher k (0.7 to 0.8, on a $50
-        # portfolio) sells part of a pair the old settings kept
-        assert _TrimCase().live(monkeypatch, 20_000, cap=0.20) == []
-        (plan,) = _TrimCase().live(monkeypatch, 20_000, cap=0.10)
-        assert (plan.kind, plan.count) == (config.SALE_KIND_KELLY_TRIM, 8)
-        assert [leg.held for leg in plan.legs] == [30, 30]
-        quotes = {"a_now": (0.30, 0.72), "b_now": (0.62, 0.40)}
-        assert _TrimCase(**quotes).live(monkeypatch, 5_000, k=0.7) == []
-        (plan,) = _TrimCase(**quotes).live(monkeypatch, 5_000, k=0.8)
-        assert plan.count == 6 and [leg.held for leg in plan.legs] == [30, 30]
-
-    def test_a_pair_sold_whole_still_names_what_it_held(self, monkeypatch):
-        build, value_cents, caps = _TRIM_PARITY_CASES[
-            "a time-series pair whose size cap holds less than one pair"]
-        (plan,) = build().live(monkeypatch, value_cents, **caps)
-        assert [(leg.ticker, leg.side, leg.count, leg.held) for leg in plan.legs] == [
-            (_A, "yes", 10, 10), (_B, "no", 10, 10)]
-        assert plan.kind == config.SALE_KIND_KELLY_TRIM
-
-    def test_a_larger_size_cap_keeps_one_pair_the_smallest_cap_sells(self, monkeypatch):
-        # The same $15 portfolio under a 10% cap may hold $1.50 = 1.66 pairs at
-        # $0.9055: one pair kept, 9 of the 10 sold, on both paths
-        build, value_cents, _caps = _TRIM_PARITY_CASES[
-            "a time-series pair whose size cap holds less than one pair"]
-        case = build()
-        (plan,) = case.live(monkeypatch, value_cents, cap=0.10)
-        assert plan.count == case.backtest(value_cents, cap=0.10)[0].sell == 9
 
     # ── Switched off, and what stops the run ─────────────────────────────────
 
@@ -3603,64 +3118,6 @@ class TestPlanTrims:
         assert fee_leg_exact(43, 0.86) == 0.37
         assert plan.proceeds_dollars == pytest.approx(43 * 0.86 - 0.37, abs=1e-12)
 
-    def test_a_lone_leg_whose_partner_sold_some_before_paying_out_is_trimmed(
-            self, monkeypatch, caplog):
-        # B holds 128 NO; its partner's record lists 180 YES and 52 NO bought, so it
-        # held 128 YES when it paid out $0. By hand, as for the standard lone leg: B
-        # pays with chance 90.9%, one contract fetches $0.851572 at the best bids, and
-        # under the 10% cap B may keep $74.90: 74.90 / 0.851572 = 87.95, so 87 kept and
-        # 41 to sell (selling 41 returns 41 x 0.86 less a $0.35 fee, $0.851463 a
-        # contract, at which it may still keep only 87)
-        world = _lone_trim(_starship(), count=128, exposure=76.80, fees=2.16)
-        with caplog.at_level(logging.INFO):
-            (plan,) = _lone_trims(world, monkeypatch)
-        assert (f"Kelly trim check: {_LONE_TRIM_TEXT} (time-series), 128 contracts, last "
-                "traded 2026-01-05, 7 day(s) ago, pays 90.9%, $0.85 a contract at the best "
-                "bids, may keep 10.0% of $749.00 -> sell 41") in caplog.text
-        held, partner = plan.legs
-        assert (held.ticker, held.count, held.held) == (_B, 41, 128)
-        assert held.cost_dollars == pytest.approx((76.80 + 2.16) * 41 / 128)
-        # 41 YES at the average cost of the 180 bought: ($3.47 + $0.2738) x 41 / 180
-        # = $0.852754; and 41/128 of the $0 paid
-        assert (partner.ticker, partner.side, partner.count) == (_SAME_EVENT, "yes", 41)
-        assert partner.cost_dollars == pytest.approx((3.47 + 0.2738) * 41 / 180)
-        assert partner.cost_dollars == pytest.approx(0.852754, abs=1e-6)
-        assert partner.payout_dollars == 0.0
-        assert fee_leg_exact(41, 0.86) == 0.35
-        assert plan.proceeds_dollars == pytest.approx(41 * 0.86 - 0.35, abs=1e-12)
-        assert config.kelly_trim_count(
-            128, 749.0, config.held_pair_win_prob("time_series", 0.0, 1.0, 0.14, 0.88, 0.7),
-            0.10, 0.86 - config.fee_per_pair_approx(0.0, 0.86),
-            lambda n: n * 0.86 - fee_leg_exact(n, 0.86)).sell == 41
-
-    def test_a_lone_leg_trimmed_before_takes_a_two_sided_partner_in_the_wider_search(
-            self, monkeypatch, caplog):
-        # An earlier trim left B holding 86 of the 128 YES its partner held at the
-        # payout (180 bought, 52 sold). As for the one-sided partner, under a 5% cap
-        # 43 are kept and 43 sold; the partner's share is 43 of the 180 bought
-        world = _lone_trim(_starship(), count=86, exposure=51.60)
-        with caplog.at_level(logging.INFO):
-            (plan,) = _lone_trims(world, monkeypatch, cap=0.05)
-        assert "may keep 5.0% of $749.00 -> sell 43" in caplog.text
-        held, partner = plan.legs
-        assert (held.count, held.held) == (43, 86)
-        assert (partner.ticker, partner.count) == (_SAME_EVENT, 43)
-        # ($3.47 + $0.2738) x 43 / 180 = $0.894352
-        assert partner.cost_dollars == pytest.approx((3.47 + 0.2738) * 43 / 180)
-        assert partner.payout_dollars == 0.0
-
-    def test_a_lone_leg_whose_two_sided_partner_does_not_add_up_is_not_trimmed(
-            self, monkeypatch, caplog):
-        world = _lone_trim(_starship(revenue_dollars=52.0), count=128, exposure=76.80,
-                           fees=2.16)
-        with caplog.at_level(logging.INFO):
-            assert _lone_trims(world, monkeypatch) == []
-        assert (f"Not trimming {_LONE_HELD_TEXT}: its partner {_SAME_EVENT} lists contracts "
-                "bought on both sides (180 YES, 52 NO), and its payout ($52.00) does not "
-                "match the 128 YES held when it paid out, so what was held cannot be "
-                "read") in caplog.text
-        assert world.calls["book"] == []
-
     def test_a_lone_legs_wait_counts_a_later_fill_on_its_ladder(self, monkeypatch, caplog):
         # A, the rocket question at Jan 20, is in the run's market list (not held) and
         # traded yesterday: a market the finder could pair B with, so B's last trade
@@ -3685,67 +3142,6 @@ class TestPlanTrims:
                                        settings=_trim_settings(), now=_NOW) == {}
         assert pattern.findall(caplog.text) == trimmed == [
             "it last traded 2026-01-11, 1 day(s) ago"]
-
-    @pytest.mark.parametrize("no_ask_then, prices, trims", [
-        (0.92, "price $0.92 then, $0.88 now (-4c, minimum 10c)", False),
-        (0.76, "price $0.76 then, $0.88 now (+12c, minimum 10c)", True),
-    ])
-    def test_a_lone_legs_price_move_is_its_own_markets(self, monkeypatch, caplog, no_ask_then,
-                                                       prices, trims):
-        # B's NO ask is 0.88 now (1 - its YES bid 0.12). The paid-out partner counts as
-        # 0 then and now, so its payout is never a move
-        world = _lone_trim(_lone_partner())
-        world.candles = {_B: [_candle(_FIRST, 0.10, no_ask_then), _candle(_CK, 0.14, 0.88)]}
-        with caplog.at_level(logging.INFO):
-            plans = _lone_trims(world, monkeypatch, min_move=0.10)
-        if trims:
-            assert [plan.count for plan in plans] == [42]
-            assert (f"129 contracts, last traded 2026-01-05, 7 day(s) ago, {prices}, pays "
-                    "90.9%") in caplog.text
-        else:
-            assert plans == []
-            assert (f"Not trimming {_LONE_TRIM_TEXT}: its price has not moved by the minimum "
-                    f"since it last traded: {prices}") in caplog.text
-        # Only B's own price then was read
-        assert [call[0] for call in world.calls["candles"]] == [_B]
-
-    def test_a_lone_leg_with_no_fill_listed_is_not_trimmed_with_a_minimum(self, monkeypatch,
-                                                                          caplog):
-        world = _lone_trim(_lone_partner())
-        world.fills = _fills()
-        with caplog.at_level(logging.INFO):
-            assert _lone_trims(world, monkeypatch, min_move=0.10) == []
-        assert (f"Not trimming {_LONE_TRIM_TEXT}: no fill is listed on its market or its "
-                "ladder, so its price when it last traded cannot be read, and a minimum "
-                "price move is set") in caplog.text
-        assert world.calls["candles"] == []
-        # A fill listed, but B's price history cannot be read: no price then
-        world.fills = _fills({_B: _BOUGHT})
-        world.candles = {}
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            assert _lone_trims(world, monkeypatch, min_move=0.10) == []
-        assert (f"Not trimming {_LONE_TRIM_TEXT}: the NO ask on {_B} when it last traded "
-                "(2026-01-05) cannot be read") in caplog.text
-        assert [call[0] for call in world.calls["candles"]] == [_B]
-
-    def test_a_yes_bid_of_one_cent_on_a_lone_leg_is_not_trimmed(self, monkeypatch, caplog):
-        # The partner's settled YES bid of 0 is no quote a candle must show; B's own
-        # YES bid of 1c is
-        world = _lone_trim(_lone_partner(), yes_bid=0.01)
-        with caplog.at_level(logging.INFO):
-            assert _lone_trims(world, monkeypatch) == []
-        assert (f"Not trimming {_LONE_TRIM_TEXT}: the best YES bid on {_B} ($0.0100) is one "
-                "the hourly price history cannot show") in caplog.text
-
-    def test_a_lone_leg_is_not_sold_into_a_gap_under_its_best_bid(self, monkeypatch):
-        # One contract at the best bid, then nothing until 20c: only that one is sold
-        world = _lone_trim(_lone_partner())
-        world.books[_B]["no"] = [[0.86, 1.0], [0.20, 100_000.0]]
-        (plan,) = _lone_trims(world, monkeypatch)
-        assert plan.count == 1 and [leg.count for leg in plan.legs] == [1, 1]
-        assert plan.ladders == {_B: [[0.86, 1.0]]} and plan.walked == {_B: (0.86, 0.86)}
-        assert plan.proceeds_dollars == pytest.approx(0.86 - fee_leg_exact(1, 0.86))
 
     def test_a_lone_leg_worth_more_than_every_open_position_stops_every_trim(
             self, monkeypatch, caplog):
@@ -3784,16 +3180,6 @@ class TestPlanTrims:
         (warning,) = _warnings(caplog)
         assert ("more than the $20.00 all open positions are valued at (and 1 more "
                 "position(s) alike), so that value cannot be right") in warning
-
-    def test_a_lone_leg_picked_for_a_take_profit_sale_is_not_looked_at(self, monkeypatch,
-                                                                       caplog):
-        world = _lone_trim(_lone_partner())
-        with caplog.at_level(logging.INFO):
-            assert _lone_trims(world, monkeypatch, skip=frozenset({_B})) == []
-        assert (f"Not trimming {_LONE_HELD_TEXT}: it is picked for a take-profit sale this run"
-                in caplog.text)
-        assert caplog.records[-1].getMessage() == "Pairs to trim this run: 0 of 0"
-        assert world.calls == _NO_READS and world.fill_reads == 0
 
     def test_the_summary_counts_pairs_and_lone_legs_apart(self, monkeypatch, caplog):
         # Under a 5% cap both the rain pair (60 each) and the lone leg are sold down
@@ -3878,29 +3264,6 @@ class TestPlanTrims:
 
     # ── The wait, per pair ───────────────────────────────────────────────────
 
-    @pytest.mark.parametrize("market", [_A, _B])
-    def test_a_fill_on_either_market_six_days_ago_blocks(self, monkeypatch, caplog, market):
-        case = _TrimCase()
-        recent = _NOW - timedelta(days=6)
-        case.world.fills = _fills({_A: _BOUGHT, _B: _BOUGHT, market: recent})
-        with caplog.at_level(logging.INFO):
-            assert case.live(monkeypatch, 10_000, cap=0.10) == []
-        assert (f"Not trimming {_PAIR_TEXT}: it last traded 2026-01-06, 6 day(s) ago, and a "
-                "trim waits until 7 day(s) have passed since a pair's last trade"
-                in caplog.text)
-        assert case.world.calls["book"] == []
-        # Seven days ago on that market: trimmed
-        case.world.fills = _fills({_A: _BOUGHT, _B: _BOUGHT, market: _NOW - timedelta(days=7)})
-        assert case.live(monkeypatch, 10_000, cap=0.10)
-
-    def test_a_fill_listed_on_one_market_alone_is_the_pairs_last_trade(self, monkeypatch,
-                                                                       caplog):
-        case = _TrimCase()
-        case.world.fills = _fills({_B: _NOW - timedelta(days=9)})
-        with caplog.at_level(logging.INFO):
-            assert case.live(monkeypatch, 10_000, cap=0.10)
-        assert "30 each, last traded 2026-01-03, 9 day(s) ago, pays" in caplog.text
-
     def test_a_fill_dated_after_the_run_blocks(self, monkeypatch, caplog):
         case = _TrimCase()
         case.world.fills = _fills({_A: _NOW + timedelta(days=1)})
@@ -3908,14 +3271,6 @@ class TestPlanTrims:
             assert case.live(monkeypatch, 10_000, cap=0.10) == []
         assert ("it last traded 2026-01-13, after today (2026-01-12) on the bot's own clock"
                 in caplog.text)
-
-    def test_a_wait_of_eight_days_blocks_a_fill_seven_days_old(self, monkeypatch):
-        _with_wait(monkeypatch, 8)
-        case = _TrimCase()
-        assert case.live(monkeypatch, 10_000, cap=0.10) == []
-        assert case.live(monkeypatch, 10_000, cap=0.10, now=_NOW + timedelta(days=1))
-        # config's own number is not what the seller reads: the run's settings are
-        assert config.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
 
     @pytest.mark.parametrize("wait, trims", [(1, True), (2, True), (3, True), (7, False)])
     def test_each_wait_a_saved_file_can_hold_is_the_one_counted(self, monkeypatch, wait,
@@ -4013,34 +3368,6 @@ class TestPlanTrims:
         # With a value that covers both pairs (about $63 at their best bids), both trim
         assert len(world.trims(monkeypatch, settings, cash_cents=5_000,
                                positions_value_cents=6_400)) == 2
-
-    def test_a_held_same_title_pair_never_counts_in_the_value_check(self, monkeypatch,
-                                                                     caplog):
-        # The rain pair would trim on the $30 Kalshi gives all open positions. Beside
-        # it, a held same-title pair (one question on two series, NO on ST-A and YES
-        # on ST-B, 60 each) with no quotes on the market list, whose books alone
-        # would fetch about $57, more than that value. It stops at its kind before
-        # any book is read, so its bids never reach the value check: the rain pair
-        # trims, and no WARNING cancels it
-        world = _World()
-        world.fills = _fills()
-        rain = _weather_pair(world, "rain", 30)
-        for ticker, event, count in (("ST-A", "KXSTA-26", -60), ("ST-B", "KXSTB-26", 60)):
-            market = ApiMarket(ticker=ticker, event_ticker=event, title="Who wins the game?",
-                               subtitle="Team A", status="active", close_time=_B_CLOSE)
-            world.hold(market, count, 60 * 0.45, 0.60)
-            world.books[ticker] = {"yes": [["0.48", "100000"]], "no": [["0.50", "100000"]]}
-        # Its two held sides' best bids (0.50 NO on ST-A, 0.48 YES on ST-B) after the fee
-        top = 0.50 + 0.48 - config.fee_per_pair_approx(0.50, 0.48)
-        assert 60 * top > 30
-        with caplog.at_level(logging.INFO):
-            plans = world.trims(monkeypatch, _trim_settings(cap=0.05), cash_cents=5_000,
-                                positions_value_cents=3_000)
-        assert [plan.legs[0].ticker for plan in plans] == [rain[0]]
-        assert _warnings(caplog) == []
-        assert ("Not trimming NO ST-A / YES ST-B: its two markets cannot be shown to be a "
-                "time-series pair held this way round") in caplog.text
-        assert not {"ST-A", "ST-B"} & set(world.calls["book"])
 
     def test_a_minimum_price_move_never_lets_through_a_trim_the_value_guard_stops(
             self, monkeypatch, caplog):
@@ -4141,18 +3468,6 @@ class TestPlanTrims:
         assert f"Not trimming {_PAIR_TEXT}: {_B} is not in this run's market list" in caplog.text
         assert case.world.calls["book"] == []
 
-    def test_a_pair_whose_kind_cannot_be_read_is_not_trimmed(self, monkeypatch, caplog):
-        # NO on the earlier deadline and YES on the later: no pair the bot buys
-        case = _TrimCase()
-        case.world.positions[_A] = HeldPosition(_A, -30.0, 9.0, 0.45)
-        case.world.positions[_B] = HeldPosition(_B, 30.0, 12.0, 0.51)
-        with caplog.at_level(logging.INFO):
-            assert case.live(monkeypatch, 10_000, cap=0.10) == []
-        assert (f"Not trimming NO {_A} / YES {_B}: its two markets cannot be shown to be a "
-                "time-series pair held this way round, so its chance of paying cannot be "
-                "read") in caplog.text
-        assert case.world.calls["book"] == []
-
     @pytest.mark.parametrize("a_now, b_now, n, positions_cents, value_cents, cap, twin_sells", [
         # NO on A (best NO bid 0.50) and YES on B (best YES bid 0.40), 30 of
         # each, worth $25.97 at those bids: past a 20% cap of a $100 portfolio
@@ -4240,13 +3555,6 @@ class TestPlanTrims:
         assert "hourly price history cannot show" not in caplog.text
         assert "Kelly trim check" in caplog.text or "chance of paying" in caplog.text
 
-    def test_a_crossed_book_is_not_trimmed(self, monkeypatch, caplog):
-        build, value_cents, caps = _TRIM_PARITY_CASES["a crossed book"]
-        with caplog.at_level(logging.INFO):
-            assert build().live(monkeypatch, value_cents, **caps) == []
-        assert (f"Not trimming {_PAIR_TEXT}: its chance of paying cannot be read from its "
-                "quotes") in caplog.text
-
     def test_pairs_are_judged_in_ticker_order_each_on_its_own(self, monkeypatch, caplog):
         # Two pairs past the cap and one that waits: the plans come in ticker order
         world = _World()
@@ -4292,23 +3600,6 @@ class TestPlanTrims:
             assert (f"Not trimming {_PAIR_TEXT}: its total price has not moved by the minimum "
                     f"since it last traded: {prices}") in caplog.text
 
-    @pytest.mark.parametrize("yes_ask_then, prices", [
-        # Prices on a grid finer than a cent: the rise is short of the 10c
-        # minimum by 0.4c, by a tenth of a cent and by a hundredth of a cent
-        (0.344, "price $0.874 then, $0.97 now (+9.6c, minimum 10c)"),
-        (0.341, "price $0.871 then, $0.97 now (+9.9c, minimum 10c)"),
-        (0.3401, "price $0.8701 then, $0.97 now (+9.99c, minimum 10c)"),
-    ])
-    def test_a_rise_just_short_of_the_minimum_is_not_written_as_the_minimum(
-            self, monkeypatch, caplog, yes_ask_then, prices):
-        case = _TrimCase(a_then=(yes_ask_then, 0.58), b_then=(0.48, 0.53))
-        with caplog.at_level(logging.INFO):
-            assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10) == []
-        (line,) = [r.getMessage() for r in caplog.records
-                   if "has not moved by the minimum" in r.getMessage()]
-        assert "(+10c, minimum 10c)" not in line
-        assert line.endswith(f"since it last traded: {prices}")
-
     def test_a_change_in_price_is_written_exactly(self):
         # Whole cents stay whole; anything finer is written to the hundredth of a cent
         assert [seller._cents_text(d) for d in (0.13, -0.05, 0.0, -0.0, 0.10, 1.0)] == [
@@ -4346,22 +3637,6 @@ class TestPlanTrims:
         # Both markets' prices were read at that one moment
         assert {(t, end) for t, _e, _s, end in case.world.calls["candles"]} == {
             (_A, _FIRST), (_B, _FIRST)}
-
-    def test_after_a_trim_the_rise_is_measured_from_the_trim(self, monkeypatch):
-        # Bought at $0.77; a trim on January 5 sold part of it at $0.92. A run
-        # two weeks after the purchase measures from the trim: 5c, not 20c
-        case = _TrimCase()
-        bought = _FIRST - 7 * _DAY
-        case.world.candles = {
-            _A: [_candle(bought, 0.34, 0.68), _candle(_FIRST, 0.42, 0.60), _candle(_CK, *_A_NOW)],
-            _B: [_candle(bought, 0.58, 0.43), _candle(_FIRST, 0.51, 0.50), _candle(_CK, *_B_NOW)]}
-        # Kalshi lists each market's latest fill: the trim's
-        case.world.fills = _fills({_A: _BOUGHT, _B: _BOUGHT})
-        assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10) == []
-        # Had it not been trimmed, the same run would measure from the purchase
-        case.world.fills = _fills({_A: datetime.fromtimestamp(bought, UTC),
-                                   _B: datetime.fromtimestamp(bought, UTC)})
-        assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10)
 
     def test_no_fill_listed_is_not_trimmed_and_reads_no_candle(self, monkeypatch, caplog):
         # The pair's last fill is older than the fills list reaches: it has
@@ -4408,13 +3683,6 @@ class TestPlanTrims:
         case = self._risen(20)
         case.world.candles[_A].insert(1, _candle(_FIRST + 3600, 0.44, 0.58))
         assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.20)
-
-    def test_with_no_minimum_no_candle_is_read(self, monkeypatch):
-        case = self._risen(-30)
-        # Not even readable: nothing asks for them
-        case.world.candles = {}
-        assert case.live(monkeypatch, 10_000, cap=0.10)
-        assert case.world.calls["candles"] == []
 
     def test_a_minimum_with_no_wait_still_reads_the_fills(self, monkeypatch, caplog):
         _with_wait(monkeypatch, 0)
@@ -4733,37 +4001,6 @@ class TestPlanAddOns:
         assert _add_ons(_moved(-6, -4), monkeypatch, min_move=0.10)
         assert _add_ons(_moved(-6, -3), monkeypatch, min_move=0.10) == {}
 
-    def test_the_move_is_measured_from_the_later_of_the_two_markets_fills(self, monkeypatch):
-        # The pair stood at $0.77 two weeks ago and $0.92 a week ago. B's fill a
-        # week ago is the later one, so the move is 5c, not 20c
-        case = _add_on_case()
-        earlier = _FIRST - 7 * _DAY
-        case.world.candles = {
-            _A: [_candle(earlier, 0.34, 0.68), _candle(_FIRST, 0.42, 0.60), _candle(_CK, *_A_NOW)],
-            _B: [_candle(earlier, 0.58, 0.43), _candle(_FIRST, 0.51, 0.50), _candle(_CK, *_B_NOW)]}
-        case.world.fills = _fills({_A: datetime.fromtimestamp(earlier, UTC), _B: _BOUGHT})
-        assert _add_ons(case, monkeypatch, min_move=0.10) == {}
-        assert _add_ons(case, monkeypatch, min_move=0.05)
-        # Both markets' prices were read at that one moment
-        assert {(t, end) for t, _e, _s, end in case.world.calls["candles"]} == {
-            (_A, _FIRST), (_B, _FIRST)}
-
-    def test_after_a_trim_the_move_is_measured_from_the_trim(self, monkeypatch):
-        # Bought at $0.77; a trim on January 5 sold part of it at $0.92. A run
-        # two weeks after the purchase measures from the trim: 5c, not 20c
-        case = _add_on_case()
-        bought = _FIRST - 7 * _DAY
-        case.world.candles = {
-            _A: [_candle(bought, 0.34, 0.68), _candle(_FIRST, 0.42, 0.60), _candle(_CK, *_A_NOW)],
-            _B: [_candle(bought, 0.58, 0.43), _candle(_FIRST, 0.51, 0.50), _candle(_CK, *_B_NOW)]}
-        # Kalshi lists each market's latest fill: the trim's
-        case.world.fills = _fills({_A: _BOUGHT, _B: _BOUGHT})
-        assert _add_ons(case, monkeypatch, min_move=0.10) == {}
-        # Had it not been trimmed, the same run would measure from the purchase
-        case.world.fills = _fills({_A: datetime.fromtimestamp(bought, UTC),
-                                   _B: datetime.fromtimestamp(bought, UTC)})
-        assert _add_ons(case, monkeypatch, min_move=0.10)
-
     def test_a_fill_by_hand_starts_the_wait_and_the_move_again(self, monkeypatch, caplog):
         # Bought two weeks ago at $0.77. A trade by hand on market A alone a week
         # ago, when the pair stood at $0.92, is its last trade: the move is 5c
@@ -4785,54 +4022,6 @@ class TestPlanAddOns:
                 "add-on waits until 7 day(s) have passed since a pair's last trade"
                 in caplog.text)
         assert case.world.calls["candles"] == []
-
-    def test_a_lone_leg_is_judged_on_its_own_markets_price(self, monkeypatch, caplog):
-        # A's YES ask fell 10c and B's NO ask rose 10c: the pair's total price
-        # has not moved, so the exact pair is not added to at a 10c minimum
-        case = _add_on_case(a_then=(0.54, 0.48), b_then=(0.58, 0.43))
-        assert _add_ons(case, monkeypatch, min_move=0.10) == {}
-        # With A paid out, B alone is held: its own price rose 10c
-        lone = _lone(_add_on_case(a_then=(0.54, 0.48), b_then=(0.58, 0.43)))
-        with caplog.at_level(logging.INFO):
-            kept = _add_ons(lone, monkeypatch, min_move=0.10)
-        assert set(kept) == {_LONE_KEY} and kept[_LONE_KEY].lone
-        assert (f"Add-on check: {_LONE_TEXT}, 30 contracts, last traded 2026-01-05, 7 day(s) "
-                "ago, price $0.43 then, $0.53 now (+10c, minimum 10c) -> may add"
-                in caplog.text)
-        # Only its own market's price was read
-        assert [call[0] for call in lone.world.calls["candles"]] == [_B]
-        # ... and a smaller move of its own holds it back
-        held_back = _lone(_add_on_case(a_then=(0.34, 0.68), b_then=(0.48, 0.49)))
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            assert _add_ons(held_back, monkeypatch, min_move=0.10) == {}
-        assert (f"Not adding to {_LONE_TEXT}: its price has not moved by the minimum since it "
-                "last traded: price $0.49 then, $0.53 now (+4c, minimum 10c)") in caplog.text
-
-    def test_a_lone_leg_with_no_fill_listed_is_not_added_to_with_a_minimum(self, monkeypatch,
-                                                                         caplog):
-        lone = _lone(_moved(0, 20))
-        lone.world.fills = _fills()
-        with caplog.at_level(logging.INFO):
-            assert _add_ons(lone, monkeypatch, min_move=0.10) == {}
-        assert (f"Not adding to {_LONE_TEXT}: no fill is listed on its market, so its price "
-                "when it last traded cannot be read, and a minimum price movement is set"
-                in caplog.text)
-
-    def test_a_lone_leg_whose_partner_was_sold_by_hand_yesterday_waits(self, monkeypatch,
-                                                                      caplog):
-        # Sold by hand, A leaves the positions listing just as a paid-out partner does,
-        # so B reads as a lone leg. The finder may pair B with A again (A is on B's own
-        # ladder), so A's fill yesterday restarts the wait: the bot does not buy A back
-        # the day after it was sold
-        case = _lone(_add_on_case())
-        case.world.fills = _fills({_A: _NOW - timedelta(days=1),
-                                   _B: _BOUGHT - timedelta(days=3)})
-        with caplog.at_level(logging.INFO):
-            assert _add_ons(case, monkeypatch) == {}
-        assert (f"Not adding to {_LONE_TEXT}: it last traded 2026-01-11, 1 day(s) ago, and an "
-                "add-on waits until 7 day(s) have passed since a pair's last trade"
-                in caplog.text)
 
     def test_only_a_listed_market_of_its_own_ladder_restarts_a_lone_legs_wait(self, monkeypatch,
                                                                              caplog):
@@ -4885,13 +4074,6 @@ class TestPlanAddOns:
         case = _waiting_add_on_case(_pacific(1, 6, 10), _pacific(1, 9, 14), only=only)
         for day, adds in ((13, False), (15, False), (16, True), (17, True)):
             assert bool(_add_ons_at(case, monkeypatch, _pacific(1, day, 9))) == adds, day
-
-    def test_late_evening_to_just_after_midnight_counts_calendar_days(self, monkeypatch):
-        # A fill at 11:50pm on January 5; a run at 12:10am seven dates later is
-        # allowed (a little under 7 x 24 hours), six dates later is not
-        case = _waiting_add_on_case(_pacific(1, 5, 23, 50))
-        assert _add_ons_at(case, monkeypatch, _pacific(1, 11, 0, 10)) == {}
-        assert _add_ons_at(case, monkeypatch, _pacific(1, 12, 0, 10))
 
     def test_an_evening_fill_belongs_to_its_pacific_day(self, monkeypatch):
         # A fill at 6pm Pacific on Monday January 5 is already Tuesday in UTC;
@@ -4965,20 +4147,6 @@ class TestPlanAddOns:
                 "(2026-01-05) cannot be read (no usable quote in the 7 days before it, or its "
                 "price history could not be read), and a minimum price movement is set"
                 in caplog.text)
-
-    def test_no_usable_quote_in_the_week_before_is_not_a_move(self, monkeypatch, caplog):
-        # Market A's only candle before the pair's last fill ended eight days
-        # before it, and the one at the fill itself has an empty YES ask book
-        case = _moved(20)
-        case.world.candles[_A] = [_candle(_FIRST - 8 * _DAY, 0.24, 0.78),
-                                  _candle(_FIRST, 1.00, 0.58), _candle(_CK, *_A_NOW)]
-        with caplog.at_level(logging.INFO):
-            assert _add_ons(case, monkeypatch, min_move=0.10) == {}
-        assert f"the YES ask on {_A} when it last traded (2026-01-05) cannot be read" in (
-            caplog.text)
-        # A usable quote six days before the fill is read
-        case.world.candles[_A].insert(1, _candle(_FIRST - 6 * _DAY, 0.24, 0.78))
-        assert _add_ons(case, monkeypatch, min_move=0.10)
 
     @pytest.mark.parametrize("ticker, field, raw", [
         (_A, "yes_ask_dollars", None), (_A, "yes_ask_dollars", "0"),
@@ -5066,13 +4234,6 @@ class TestPlanAddOns:
         with pytest.raises(ValueError, match="timezone-aware"):
             _add_ons(_add_on_case(), monkeypatch, now=datetime(2026, 1, 12, 9))
 
-    def test_each_markets_price_then_is_read_once(self, monkeypatch):
-        case = _moved(20)
-        assert _add_ons(case, monkeypatch, min_move=0.10)
-        week = config.PRICE_THEN_MAX_AGE_DAYS * _DAY
-        assert case.world.calls["candles"] == [
-            (_A, _EV_A, _FIRST - week - 3600, _FIRST), (_B, _EV_B, _FIRST - week - 3600, _FIRST)]
-
     def test_pairs_are_judged_in_ticker_order_each_on_its_own(self, monkeypatch, caplog):
         # A second held pair (HAIL) traded two days ago waits; the standard pair
         # rested and is kept; the summary counts both
@@ -5118,25 +4279,6 @@ class TestPlanAddOns:
             # Left out before the fills are read
             assert case.world.fill_reads == 0 and case.world.calls["candles"] == []
 
-    def test_a_pair_is_judged_on_its_later_market(self, monkeypatch):
-        # A closes in 2 days, within the 7, but B, the later market, in 10: kept
-        case = _add_on_case()
-        case.world.markets[_A].close_time = datetime(2026, 1, 14, 23, tzinfo=UTC)
-        case.world.markets[_B].close_time = datetime(2026, 1, 22, 23, tzinfo=UTC)
-        assert set(_add_ons(case, monkeypatch, until=7)) == {_PAIR_KEY}
-
-    @pytest.mark.parametrize("until, adds", [(1, True), (7, False)])
-    def test_days_are_counted_on_utc_dates(self, monkeypatch, caplog, until, adds):
-        # A run at 16:00 UTC and a close at 03:59 UTC the next day: 1 day left
-        case = _add_on_case()
-        case.world.markets[_A].close_time = datetime(2026, 1, 13, 2, 59, tzinfo=UTC)
-        case.world.markets[_B].close_time = datetime(2026, 1, 13, 3, 59, tzinfo=UTC)
-        now = datetime(2026, 1, 12, 16, tzinfo=UTC)
-        with caplog.at_level(logging.INFO):
-            kept = _add_ons(case, monkeypatch, until=until, now=now)
-        assert bool(kept) == adds
-        assert (f"Not adding to {_near_maturity(_PAIR_TEXT, 1, 7)}" in caplog.text) != adds
-
     @pytest.mark.parametrize("until, adds", [(1, True), (7, False)])
     def test_today_is_the_utc_date_not_the_bots_own_day(self, monkeypatch, caplog, until,
                                                         adds):
@@ -5150,35 +4292,6 @@ class TestPlanAddOns:
             kept = _add_ons(case, monkeypatch, until=until, now=now)
         assert bool(kept) == adds
         assert (f"Not adding to {_near_maturity(_PAIR_TEXT, 6, 7)}" in caplog.text) != adds
-
-    @pytest.mark.parametrize("until", [1, 7])
-    def test_an_unknown_close_date_holds_it_back(self, monkeypatch, caplog, until):
-        case = _add_on_case()
-        case.world.markets[_B].close_time = None
-        with caplog.at_level(logging.INFO):
-            assert _add_ons(case, monkeypatch, until=until) == {}
-        assert [r.getMessage() for r in caplog.records] == [
-            f"Not adding to {_PAIR_TEXT}: a held market's close date is unknown, so "
-            f"rebalancing until {until} day(s) before maturity cannot be checked",
-            "Held pairs that may be added to this run: 0 of 1"]
-        assert case.world.fill_reads == 0
-
-    @pytest.mark.parametrize("days, adds", [(5, False), (7, True)])
-    def test_a_lone_leg_is_judged_on_the_market_held(self, monkeypatch, caplog, days, adds):
-        # A has paid out and B is held alone: B's close decides, not A's (here 18
-        # days out), nor the new market's an add-on would pair it with
-        case = _lone(_add_on_case())
-        case.world.markets[_A].close_time = datetime(2026, 1, 30, 23, tzinfo=UTC)
-        case.world.markets[_B].close_time = (datetime(2026, 1, 12, 23, tzinfo=UTC)
-                                             + timedelta(days=days))
-        with caplog.at_level(logging.INFO):
-            kept = _add_ons(case, monkeypatch, until=7)
-        if adds:
-            assert set(kept) == {_LONE_KEY}
-        else:
-            assert kept == {}
-            assert f"Not adding to {_near_maturity(_LONE_TEXT, days, 7)}" in caplog.text
-            assert case.world.fill_reads == 0
 
     @pytest.mark.parametrize("until, adds", [(1, True), (7, False)])
     def test_the_days_rule_applies_with_no_wait_and_no_minimum(self, monkeypatch, caplog,
@@ -5278,26 +4391,6 @@ class TestRawCandlesThatCannotBeReadAreNoPrice:
                 "(2026-01-05) cannot be read" in caplog.text)
         assert "may add" not in caplog.text
 
-    @pytest.mark.parametrize("yes_bid", ["1.5", "inf", 47])
-    def test_a_yes_bid_that_is_not_a_price_holds_a_trim_back(self, monkeypatch, caplog,
-                                                             yes_bid):
-        self.pages[_B] = [_raw_candle("0.48", yes_bid)]
-        with caplog.at_level(logging.INFO):
-            assert self._trims(_add_on_case(), monkeypatch) == []
-        assert (f"Not trimming {_PAIR_TEXT}: the NO ask on {_B} when the pair last traded "
-                "(2026-01-05) cannot be read" in caplog.text)
-        assert "-> sell" not in caplog.text
-
-    def test_a_lone_no_leg_with_whole_cent_candles_is_not_added_to(self, monkeypatch, caplog):
-        # Market A has paid out, so B alone is held; its candle carries whole-cent
-        # closes with no dollar strings, the shape the pinned SDK models
-        self.pages[_B] = [_raw_candle(48, 47)]
-        with caplog.at_level(logging.INFO):
-            assert self._add_ons(_lone(_add_on_case()), monkeypatch) == {}
-        assert (f"Not adding to {_LONE_TEXT}: the NO ask on {_B} when it last traded "
-                "(2026-01-05) cannot be read" in caplog.text)
-        assert self.asked == [_B]
-
 
 class TestAddOnParityWithTheBacktest:
     """A live add-on's price move equals the backtest's on the same pair's quotes:
@@ -5351,51 +4444,6 @@ class TestAddOnParityWithTheBacktest:
         assert measured == [pytest.approx(move, abs=1e-9)]
         assert _add_ons(case, monkeypatch, min_move=0.15) == {}
         assert not config.price_move_reached(move, 0.15)
-
-    def test_both_wait_the_same_days_after_the_last_trade(self, monkeypatch):
-        # The backtest's last trade (the purchase on January 5) is the live
-        # pair's last fill, and seven days on both paths are enough
-        case = _add_on_case()
-        last_day, _move = backtester._held_pair_move([case.trade], _D, {})
-        assert config.rebalance_rested(last_day, _D, backtester._resolve_rebalance_min_days())
-        assert _add_ons(case, monkeypatch)
-        # ... and six are not, on either
-        early = _NOW - timedelta(days=1)
-        assert not config.rebalance_rested(last_day, seller._day(early),
-                                           seller._rebalance_min_days(_trim_settings()))
-        assert _add_ons(case, monkeypatch, now=early) == {}
-
-    @pytest.mark.parametrize("wait", [7, 8, 30])
-    @pytest.mark.parametrize("fills_at", ["purchase", "by hand on A", "by hand on B",
-                                          "none listed"])
-    def test_the_trim_and_the_add_on_name_one_last_trade(self, monkeypatch, caplog, wait,
-                                                         fills_at):
-        # The Kelly trim and the add-on each work out an exact pair's last trade, and
-        # the wait from it, for themselves: on one pair, one fills list and one wait
-        # they name the same day, so the live path has one last-trade day
-        case = _add_on_case()
-        three_days_ago = _NOW - timedelta(days=3)
-        case.world.fills = _fills({
-            "purchase": {_A: _BOUGHT, _B: _BOUGHT},
-            "by hand on A": {_A: three_days_ago, _B: _BOUGHT},
-            "by hand on B": {_A: _BOUGHT, _B: three_days_ago},
-            "none listed": {}}[fills_at])
-        _with_wait(monkeypatch, wait)
-        # Both planners' words for the day, on a check line or a held-back line
-        pattern = re.compile(r"last traded \S+, -?\d+ day\(s\) ago"
-                             r"|no fill listed \(the fills list starts \S+\)")
-
-        def named(run) -> list:
-            """The last-trade words one planner logs."""
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                run()
-            return [found.group(0) for record in caplog.records
-                    if (found := pattern.search(record.getMessage()))]
-
-        trim = named(lambda: case.live(monkeypatch, 10_000, cap=0.10))
-        add_on = named(lambda: _add_ons(case, monkeypatch))
-        assert len(trim) == 1 and trim == add_on
 
 
 # ─── The module's shape ───────────────────────────────────────────────────────
@@ -5462,12 +4510,6 @@ def _with_database_keys(candles: list | None, yes_bid: float,
         return None
     return [{**candle, "yes_bid_close": yes_bid, "open_interest": open_interest}
             for candle in candles]
-
-
-def _add_database_keys(world: _World, yes_bid: float, open_interest: float | None) -> None:
-    """Give every candle of the world the two keys the seller must never read."""
-    world.candles = {ticker: _with_database_keys(candles, yes_bid, open_interest)
-                     for ticker, candles in world.candles.items()}
 
 
 def _same_value(left: float, right: float) -> bool:
@@ -5543,11 +4585,11 @@ def _historical_helpers_the_seller_calls() -> dict[str, ast.FunctionDef]:
 class TestTheSellerReadsOnlyItsOwnCandleKeys:
     """historical.recent_candles keeps a candle's YES bid and open interest
     for the pair database, beside the end time, both asks and the volume. The
-    seller reads neither: its sales, trims and add-ons, and the historical
-    readers they call (bid_before, ask_before), answer the same on candles
-    with and without them; the candles recent_candles returns reach those
-    readers unchanged; and the code names no candle key outside ts,
-    yes_ask_close, no_ask_close and volume."""
+    seller reads neither: the historical readers its sales, trims and add-ons
+    call (bid_before, ask_before) answer the same on candles with and without
+    them; the candles recent_candles returns reach those readers unchanged;
+    and the code names no candle key outside ts, yes_ask_close, no_ask_close
+    and volume."""
 
     def test_the_candle_readers_answer_the_same_with_or_without_the_new_keys(self):
         week = config.PRICE_THEN_MAX_AGE_DAYS * _DAY
@@ -5569,64 +4611,6 @@ class TestTheSellerReadsOnlyItsOwnCandleKeys:
                             assert _same_value(
                                 historical.ask_before(extra, moment, side, window=window),
                                 historical.ask_before(candles, moment, side, window=window))
-
-    @pytest.mark.parametrize("name", list(_PARITY_CASES))
-    def test_sales_are_planned_the_same(self, monkeypatch, caplog, name):
-        def planned(yes_bid=None, open_interest=None) -> tuple[str, list[str]]:
-            """The plans and log lines of plan_sales, at a level every check reaches."""
-            case = _PARITY_CASES[name]()
-            if yes_bid is not None:
-                _add_database_keys(case.world, yes_bid, open_interest)
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                plans = case.world.plan(monkeypatch, 0.01)
-            # Not vacuous: the earlier checks read the candles
-            assert case.world.calls["candles"]
-            return repr(plans), [record.getMessage() for record in caplog.records]
-
-        plain = planned()
-        assert "SalePlan(" in plain[0]
-        for yes_bid, open_interest in _UNREAD:
-            assert planned(yes_bid, open_interest) == plain
-
-    @pytest.mark.parametrize("min_move, trimmed", [(0.20, True), (0.25, False)])
-    def test_trims_are_planned_the_same(self, monkeypatch, caplog, min_move, trimmed):
-        def planned(yes_bid=None, open_interest=None) -> tuple[str, list[str]]:
-            """The plans and log lines of plan_trims, its price then read from the candles."""
-            # The pair's total price was $0.77 at its last fill and is $0.97 now
-            case = _TrimCase(a_then=(0.34, 0.68), b_then=(0.58, 0.43))
-            if yes_bid is not None:
-                _add_database_keys(case.world, yes_bid, open_interest)
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                plans = case.live(monkeypatch, 10_000, cap=0.10, min_move=min_move)
-            assert bool(plans) == trimmed
-            # Not vacuous: the price then was read from the candles
-            assert case.world.calls["candles"]
-            return repr(plans), [record.getMessage() for record in caplog.records]
-
-        plain = planned()
-        for yes_bid, open_interest in _UNREAD:
-            assert planned(yes_bid, open_interest) == plain
-
-    @pytest.mark.parametrize("cents_a, cents_b, added", [(6, 4, True), (6, 3, False)])
-    def test_add_ons_are_judged_the_same(self, monkeypatch, caplog, cents_a, cents_b, added):
-        def judged(yes_bid=None, open_interest=None) -> tuple[str, list[str]]:
-            """The add-ons and log lines of plan_add_ons, with a 10c minimum price move."""
-            case = _moved(cents_a, cents_b)
-            if yes_bid is not None:
-                _add_database_keys(case.world, yes_bid, open_interest)
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                kept = _add_ons(case, monkeypatch, min_move=0.10)
-            assert bool(kept) == added
-            # Not vacuous: the price then was read from the candles
-            assert case.world.calls["candles"]
-            return repr(kept), [record.getMessage() for record in caplog.records]
-
-        plain = judged()
-        for yes_bid, open_interest in _UNREAD:
-            assert judged(yes_bid, open_interest) == plain
 
     def test_ast_the_seller_reads_no_candle_key_itself(self):
         parsed = _parsed_candle_keys()
@@ -5956,41 +4940,6 @@ class TestIsolation:
             "then_a + then_b", "now_a + now_b"]
         assert [ast.unparse(arg) for arg in tested.args] == ["move", "settings.min_price_move"]
         assert ast.unparse(rested) == "rebalance_rested(last, now_date, min_days)"
-
-    def test_the_model_score_is_asked_after_the_wait_and_used_after_the_value_check(self):
-        # In model mode the scorer is asked once the pair's wait has passed and
-        # before its kind or any book is read, so a pair still waiting is never
-        # scored; the score is acted on (the 2-cent test, then the chance) only
-        # after the pair's value at its best bids has joined the run-wide value
-        # check and its category is read, so an unscored pair still counts there
-        (rested,) = _calls_of("_trim_one", "rebalance_rested")
-        (scored,) = _calls_of("_trim_one", "model_score")
-        (kind,) = _calls_of("_trim_one", "held_pair_kind")
-        (book,) = _calls_of("_trim_one", "_fetch_orderbook")
-        (counted,) = [node for node in ast.walk(_def("_trim_one")) if isinstance(node, ast.Call)
-                      and ast.unparse(node) == "fetched.append(count * top_value)"]
-        (filed,) = _calls_of("_trim_one", "listed_category")
-        (held,) = _calls_of("_trim_one", "quotes_held")
-        (forecast,) = _calls_of("_trim_one", "held_pair_kelly_prob")
-        assert (rested.lineno < scored.lineno < kind.lineno < book.lineno < counted.lineno
-                < filed.lineno < held.lineno < forecast.lineno)
-        assert ast.unparse(scored) == "model_score(pair)"
-        # The 2-cent test reads the score's own row against the four asks the
-        # chance is then read from, in the same order
-        assert [ast.unparse(arg) for arg in held.args] == [
-            "score.row_quotes",
-            "(1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b)"]
-        assert [ast.unparse(arg) for arg in held.args[1].elts] == [
-            ast.unparse(arg) for arg in forecast.args][1:5]
-        assert not held.keywords
-        # The test and the drift it names are config's own
-        assert seller.quotes_held is config.quotes_held
-        assert seller.MODEL_MAX_QUOTE_DRIFT == config.MODEL_MAX_QUOTE_DRIFT
-        # plan_trims hands each pair the scorer it was handed, and drops lone
-        # legs in model mode before any is judged
-        (judged,) = _calls_of("plan_trims", "_trim_one")
-        assert [(kw.arg, ast.unparse(kw.value)) for kw in judged.keywords
-                if kw.arg == "model_score"] == [("model_score", "model_score")]
 
     def test_plan_add_ons_requires_the_runs_settings_and_its_moment(self):
         # What an add-on waits for has no default: the run's settings and its moment

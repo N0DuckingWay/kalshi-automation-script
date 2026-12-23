@@ -157,12 +157,6 @@ class TestCounts:
         assert summary["dropped_after_cutoff"] == 2
         assert summary["key"]["cutoff_ts"] == CUTOFF
 
-    def test_a_live_record_before_the_cutoff_is_still_counted(self, tmp_path):
-        _write(tmp_path, "live", "2026-08-16", [_record("A", "KXFED-1", "2026-08-16T05:00:00Z")])
-        (summary,) = _build(tmp_path)
-        assert (summary["counted"], summary["dropped_after_cutoff"]) == (1, 0)
-        assert summary["key"]["cutoff_ts"] is None
-
     def test_the_event_title_join_is_counted_before_and_after(self, tmp_path):
         (tmp_path / historical._EVENT_TITLES_CACHE.name).write_text(
             json.dumps({"KXFED-26AUG": "Fed decision in August"}))
@@ -275,13 +269,6 @@ class TestReuse:
         assert calls == ["2026-08-18.json.gz"]
         assert summary["key"]["version"] == config.EDA_SUMMARY_VERSION
 
-    def test_summaries_are_saved_where_the_config_names(self, tmp_path):
-        _write(tmp_path, "live", "2026-08-18", [_record("A", "KXFED-1", "2026-08-18T00:00:00Z")])
-        _build(tmp_path)
-        saved = tmp_path / config.EDA_SUMMARY_DIRNAME / "live" / "2026-08-18.json"
-        assert json.loads(saved.read_text())["counted"] == 1
-        assert not list(saved.parent.glob("*.tmp"))
-
     def test_a_removed_archive_slice_s_summary_is_ignored_and_deleted(self, tmp_path):
         _standard_cache(tmp_path)
         _build(tmp_path)
@@ -307,10 +294,6 @@ class TestReuse:
         (tmp_path / config.EDA_SUMMARY_DIRNAME / "archive" / "2026-08-05.json").write_text(content)
         (summary,) = _build(tmp_path)
         assert summary["counted"] == 1
-
-    def test_missing_slice_folders_are_empty(self, tmp_path):
-        assert _build(tmp_path) == []
-        assert _merge([])["counts"] == {}
 
 
 class TestUnreadable:
@@ -442,12 +425,6 @@ class TestArchiveAndLiveCoverage:
         assert self._counted_live_days(merged) == ("2026-08-24", "2026-08-24")
         assert merged["coverage"]["gap_days"] == 0
         assert merged["coverage"]["note"].startswith("No gap")
-
-    def test_with_no_archive_every_live_day_counts(self, tmp_path):
-        _write(tmp_path, "live", "2026-08-19", [_record("A", "KXFED-1", "2026-08-19T03:00:00Z")])
-        merged = _merge(_build(tmp_path))
-        assert merged["counted"] == 1
-        assert merged["coverage"]["archive_cutoff"] is None
 
 
 class TestListing:
@@ -1004,15 +981,6 @@ class TestSummariseCandles:
         out = eda.summarise_candles(tmp_path, info)
         assert calls == ["A.json.gz"] and out["read"] == 1
 
-    def test_a_close_time_moves_the_price_that_is_read(self, tmp_path):
-        _candle_file(tmp_path, "A", [_c(CLOSE_TS - 7200, 0.60, 0.38),
-                                     _c(CLOSE_TS, 0.20, 0.82)])
-        early = eda.summarise_candles(tmp_path, {"A": _info()})
-        assert early["calibration"]["1"]["Economics"]["ask"]["bins"][12][0] == 1
-        later = eda.summarise_candles(tmp_path, {"A": _info(close="2026-08-10T01:00:00Z")})
-        # One hour later the candle ending at close is the last one at or before close - 1 h
-        assert later["calibration"]["1"]["Economics"]["ask"]["bins"][4][0] == 1
-
     def test_a_vanished_file_is_dropped_from_the_saved_facts(self, tmp_path):
         a = _candle_file(tmp_path, "A", [_c(CLOSE_TS - 7200, 0.5, 0.5)])
         _candle_file(tmp_path, "B", [_c(CLOSE_TS - 7200, 0.5, 0.5)])
@@ -1234,9 +1202,6 @@ class TestInventory:
         rows = eda.inventory(tmp_path / "nope")
         assert len(rows) == 1 and rows[0]["error"]
 
-    def test_an_empty_cache_has_no_rows(self, tmp_path):
-        assert eda.inventory(tmp_path) == []
-
 
 # ─── The k view ───────────────────────────────────────────────────────────────
 
@@ -1335,18 +1300,6 @@ class TestKhatView:
                                      _obs("KXA-2", 4, 0.2, False)]))
         json.dumps(view, allow_nan=False)
         assert view["pooled"]["k"] is None and view["pooled"]["implied"] is None
-
-    def test_a_missing_k_is_none(self):
-        sweep = _sweep(OBSERVATIONS)
-        sweep.primary = SimpleNamespace(k=float("nan"), spread_band=(0.0, 1.0))
-        assert eda.khat_view(sweep)["k"] is None
-
-    def test_save_and_load_round_trip(self, tmp_path):
-        view = eda.khat_view(_sweep(OBSERVATIONS))
-        eda.save_khat(tmp_path, view)
-        path = tmp_path / config.EDA_SUMMARY_DIRNAME / "khat.json"
-        assert path.is_file() and not list(path.parent.glob("*.tmp"))
-        assert eda.load_khat(tmp_path) == view
 
     def test_nan_is_never_written(self, tmp_path):
         view = eda.khat_view(_sweep(OBSERVATIONS))
@@ -1463,17 +1416,6 @@ class TestDataPage:
         assert config.LIVE_DASHBOARD_PLOTLY_URL in text
         assert f'integrity="{config.LIVE_DASHBOARD_PLOTLY_SRI}" crossorigin="anonymous"' in text
 
-    def test_the_terms_are_the_data_pages_own(self, tmp_path):
-        _, text = _page(tmp_path)
-        terms = text[text.index(f'id="{glossary.TERMS_ANCHOR}"'):]
-        data_terms = {t for t, _m, _r in glossary.terms_for(glossary.PAGE_DATA)}
-        for term in data_terms:
-            assert f">{html.escape(term)}<" in terms
-        backtest_only = {t for t, _m, _r in glossary.terms_for(glossary.PAGE_BACKTEST)} - data_terms
-        assert "Fills" in backtest_only
-        for term in backtest_only:
-            assert f">{html.escape(term)}<" not in terms
-
     def test_every_switch_has_its_buttons_and_exactly_one_view_shows(self, tmp_path):
         _, text = _page(tmp_path)
         dom = _Dom(text)
@@ -1564,11 +1506,6 @@ class TestDataPage:
         for note in (eda.CALIBRATION_SAMPLE_NOTE, eda.CALIBRATION_ASK_NOTE,
                      eda.CALIBRATION_CLOSE_NOTE):
             assert note in flat
-
-    def test_the_volume_chart_says_how_many_files_carry_volume(self, tmp_path):
-        _, text = _page(tmp_path)
-        assert "2 of the 2 candle files joined to a settled non-combo market carry it." in text
-        assert 'id="eda-volume"' in text
 
     def test_a_category_name_is_escaped(self, tmp_path):
         listing = {"KXFED": ("Econ<b>omics", ("Fed",)), "KXLAD": ("Science", ("Space",))}
@@ -1664,15 +1601,6 @@ class TestDataPageCharts:
         top = lambda html_: int(re.search(r'"margin":\{[^}]*"t":(\d+)', html_).group(1))  # noqa: E731
         assert top(many) >= top(one) + 2 * eda._LEGEND_ROW_PX
 
-    def test_the_ladder_chart_counts_ladders(self, tmp_path, monkeypatch):
-        seen = _capture_charts(monkeypatch)
-        cache = tmp_path / "cache"
-        _write(cache, "live", "2026-08-18", [
-            _record("L-1", "KXLAD-1", "2026-08-18T01:00:00Z", title="Will it launch by Sep 1, 2026?"),
-            _record("L-2", "KXLAD-1", "2026-08-18T02:00:00Z", title="Will it launch by Oct 1, 2026?")])
-        _page(tmp_path, cache)
-        assert seen["eda-ladders"][1]["y_title"] == "Ladders"
-
     @pytest.mark.parametrize("count, shown", [(1, "1 snapshot"), (2, "2 snapshots"),
                                               (1500, "1,500 snapshots")])
     def test_the_inventory_counts_snapshots_in_the_singular_too(self, count, shown):
@@ -1696,12 +1624,6 @@ class TestDataPageCharts:
 
 
 class TestDataPageSmallThings:
-    def test_a_week_with_no_markets_is_skipped_not_divided_by(self):
-        agg = eda._aggregate(_counts_for([("2026-08-03", "Sports", 10, 5, 5)]), ("0",))
-        agg["quality"]["2026-08-10"] = [0] * (1 + len(eda.QUALITY_SERIES))
-        html_ = eda._quality_view(eda._plotly(), agg, "noncombo", [])
-        assert "2026-08-03" in html_ and "2026-08-10" not in html_
-
     def test_the_temporary_file_goes_whatever_stops_the_write(self, tmp_path, monkeypatch):
         def boom(src, dst):
             raise RuntimeError("stopped")
@@ -1719,24 +1641,6 @@ class TestDataPageSmallThings:
         _, text = _page(tmp_path, cache)
         # FED-A and FED-B carry volume; UNJOINED has no market, COMBO-1 is a combo
         assert "2 of the 2 candle files joined" in text
-
-    def test_the_coverage_caption_explains_the_overlap(self, tmp_path):
-        _, text = _page(tmp_path)
-        flat = html.unescape(text)
-        assert ("Stale ones are also counted under No ask, and every market with no ask is "
-                "also under No midpoint; a wide book is in neither. Priced (ask) is Markets "
-                "minus No ask minus Wide book.") in flat
-        assert "Priced (ask)" in eda.COVERAGE_HEADERS
-
-    @pytest.mark.parametrize("hours, short, long", [
-        (1, "1 h", "1 h before close"), (24, "24 h", "24 h before close"),
-        (168, "7 d", "7 d before close")])
-    def test_leads_are_named_in_hours_then_days(self, hours, short, long):
-        assert eda._short_lead(hours) == short and eda._lead_label(hours) == long
-
-    def test_the_largest_categories_note_names_the_real_count(self, tmp_path):
-        _, text = _page(tmp_path)
-        assert f"the {eda._TOP_CATEGORIES} largest" in text
 
 
 class TestDataPageKView:

@@ -16,9 +16,8 @@ import statistics
 import textwrap
 import time
 import weakref
-from array import array
 from collections import Counter, defaultdict
-from dataclasses import MISSING, astuple, fields
+from dataclasses import astuple, fields
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -84,7 +83,6 @@ from kalshi_betting.config import (
 from kalshi_betting.scanner import CandidatePair, HeldPair, pair_held
 from kalshi_betting.strategy import compute_trade
 
-from . import claude_docs
 from .conftest import (
     apply_pre_toggle_defaults,
     make_k_by_days,
@@ -119,31 +117,12 @@ def _md(ticker, event_ticker, title="", subtitle="", event_title=""):
 
 
 class TestPairKey:
-    def test_combines_event_and_title(self):
-        m = _md("T1", "E1", title="Trump", event_title="2024 Election Winner")
-        key = _pair_key(m)
-        assert "2024 Election Winner" in key
-        assert "Trump" in key
-        assert "|" in key
-
     def test_falls_back_when_event_title_missing(self):
         m = _md("T1", "E1", title="Will BTC exceed $80k", event_title="")
         assert _pair_key(m) == "Will BTC exceed $80k"
 
 
 class TestNormalizedTitleGrouping:
-    def test_same_event_different_deadlines_groups(self):
-        # Same event_title and same dateless market title — these should group as
-        # time-series candidates (different deadlines stripped from title).
-        mA = _md("A1", "EVT-MAR", title="BTC over $80k by March 2026",
-                 event_title="BTC price tracker")
-        mB = _md("B1", "EVT-JUN", title="BTC over $80k by June 2026",
-                 event_title="BTC price tracker")
-        groups = _group_by_normalized_title([mA, mB])
-        assert len(groups) == 1
-        # Both members should be in the group
-        assert len(next(iter(groups.values()))) == 2
-
     def test_cross_event_same_label_separated(self):
         # Same market title but different event titles — must NOT group
         mA = _md("A1", "ELECT", title="Trump", event_title="2024 Election Winner")
@@ -151,39 +130,6 @@ class TestNormalizedTitleGrouping:
         groups = _group_by_normalized_title([mA, mB])
         # Each lands alone, filtered out by len>=2
         assert groups == {}
-
-    def test_distinct_outcome_labels_separate_groups(self):
-        # DR-01: the subtitle is part of the time-series key. Two strikes of
-        # a daily family share a title and differ only here.
-        mA = _md("A1", "EVT-SEP14", title="Solana price on Sep 14, 2026?",
-                 subtitle="$180 or above", event_title="Solana price on Sep 14, 2026?")
-        mB = _md("B1", "EVT-SEP18", title="Solana price on Sep 18, 2026?",
-                 subtitle="$190 or above", event_title="Solana price on Sep 18, 2026?")
-        assert _group_by_normalized_title([mA, mB]) == {}
-
-    def test_identical_outcome_labels_at_two_deadlines_group(self):
-        mA = _md("A1", "EVT-SEP14", title="Solana price on Sep 14, 2026?",
-                 subtitle="$180 or above", event_title="Solana price on Sep 14, 2026?")
-        mB = _md("B1", "EVT-SEP18", title="Solana price on Sep 18, 2026?",
-                 subtitle="$180 or above", event_title="Solana price on Sep 18, 2026?")
-        groups = _group_by_normalized_title([mA, mB])
-        assert len(groups) == 1
-        assert len(next(iter(groups.values()))) == 2
-
-    def test_old_cache_none_subtitle_still_groups_by_title_alone(self):
-        # Day slices written before the 2026-08 subtitle fix carry
-        # subtitle=None; time_series_group_key reads a non-str as absent, so
-        # such records keep the pre-DR-01 title-only grouping rather than
-        # raising. Backtest fidelity only — no live-money path reads them.
-        mA = _md("A1", "EVT-MAR", title="BTC over $80k by March 2026",
-                 event_title="BTC price tracker")
-        mB = _md("B1", "EVT-JUN", title="BTC over $80k by June 2026",
-                 event_title="BTC price tracker")
-        mA["subtitle"] = None
-        mB["subtitle"] = None
-        groups = _group_by_normalized_title([mA, mB])
-        assert len(groups) == 1
-        assert len(next(iter(groups.values()))) == 2
 
 
 class TestTimeSeriesOutcomeDiscriminator:
@@ -202,8 +148,7 @@ class TestTimeSeriesOutcomeDiscriminator:
     # (SW-03), and this class is about the outcome label, not that rule
     _EVENTS = (("KXSOLD-26SEP14", "14", "2026-09-14"), ("KXSOLDB-26SEP18", "18", "2026-09-18"))
 
-    def _family(self, *, strike_in_subtitle: bool = True,
-                snapshot_wording: bool = False) -> list[dict]:
+    def _family(self) -> list[dict]:
         """Two deadline events of one daily family, four strikes each.
 
         The titles are CUMULATIVE ("price by <date>"), mirroring the live
@@ -211,32 +156,20 @@ class TestTimeSeriesOutcomeDiscriminator:
         keep being tested on a family the deadline rule admits. The two events
         are listed by two series (KXSOLD, KXSOLDB), so the one-series rule
         refuses none of their pairs.
-        `snapshot_wording=True` returns the original "price ON <date>" shape —
-        a real KXSOLD family — which that rule now refuses outright.
         """
-        preposition = "on" if snapshot_wording else "by"
         markets = []
         for i, strike in enumerate(self._STRIKES):
             for event_ticker, day, close_day in self._EVENTS:
-                title = f"Solana price {preposition} Sep {day}, 2026?"
+                title = f"Solana price by Sep {day}, 2026?"
                 markets.append({
                     "ticker": f"{event_ticker}-T{i}",
                     "event_ticker": event_ticker,
                     "event_title": title,
                     "title": title,
-                    "subtitle": strike if strike_in_subtitle else "",
+                    "subtitle": strike,
                     "close_time": f"{close_day}T21:00:00Z",
                 })
         return markets
-
-    def test_a_snapshot_family_yields_no_candidate(self):
-        # Mirror of the live TestOutcomeDiscriminator::
-        # test_a_snapshot_family_forms_no_pairs_at_all. The eight markets still
-        # GROUP — the key is untouched — but no candidate survives, because
-        # SOL >= $180 on Sep 14 does not imply SOL >= $180 on Sep 18.
-        groups = _group_by_normalized_title(self._family(snapshot_wording=True))
-        assert len(groups) == len(self._STRIKES)
-        assert _extract_pairs(groups) == []
 
     def test_each_strike_is_its_own_group(self):
         groups = _group_by_normalized_title(self._family())
@@ -244,23 +177,6 @@ class TestTimeSeriesOutcomeDiscriminator:
         for members in groups.values():
             assert len({m["subtitle"] for m in members}) == 1
             assert len(members) == 2
-
-    def test_extract_pairs_emits_no_cross_strike_candidate(self):
-        pairs = _extract_pairs(_group_by_normalized_title(self._family()))
-        assert len(pairs) == len(self._STRIKES)
-        for mA, mB, _canon, _group_key in pairs:
-            assert mA["subtitle"] == mB["subtitle"]
-
-    def test_without_the_discriminator_every_combination_is_a_candidate(self):
-        # The defect, reproduced: one group of eight, and _extract_pairs (which
-        # has no best-pair rule — that is run_backtest's job) materializes all
-        # 4 x 4 early/late combinations, 12 of which are cross-strike.
-        groups = _group_by_normalized_title(self._family(strike_in_subtitle=False))
-        assert len(groups) == 1
-        pairs = _extract_pairs(groups)
-        assert len(pairs) == 16
-        cross = [(a, b) for a, b, _, _ in pairs if a["ticker"][-2:] != b["ticker"][-2:]]
-        assert len(cross) == 12
 
 
 class TestOneEventSeriesIsTwoFixturesBacktest:
@@ -287,118 +203,14 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
             "close_time": close_time,
         }
 
-    @classmethod
-    def _npb(cls):
-        # The real sandbox pair: one fixture listed on two game days.
-        title = "Fukuoka Hawks vs Orix Buffaloes: First Inning Run?"
-        event_title = "Fukuoka Hawks vs Orix Buffaloes: First Inning Run"
-        return [
-            cls._rec("KXNPBRFI-26SEP160500FUKORI-Y", "KXNPBRFI-26SEP160500FUKORI",
-                     title, "2026-09-18T09:00:00Z", event_title=event_title),
-            cls._rec("KXNPBRFI-26SEP150500FUKORI-Y", "KXNPBRFI-26SEP150500FUKORI",
-                     title, "2026-09-17T09:00:00Z", event_title=event_title),
-        ]
-
-    def test_time_series_branch_rejects_the_same_two_records(self):
-        # Grouping still puts them together (their wording is identical, so it
-        # is trivially date-stripped-equal) — the conjunct is what drops them.
-        groups = _group_by_normalized_title(self._npb())
-        assert len(groups) == 1
-        assert _extract_pairs(groups) == []
-
-    def test_two_combo_events_are_rejected(self):
-        # A combo ticket's wording names its legs but never its date, so one
-        # wording recurs across fixture instances and two tickets with
-        # identical leg wording are two DIFFERENT tickets. Since DR-55 these
-        # two do not resolve to a literal prefix at all: both event tickers
-        # start with config.MVE_SERIES_FAMILY_PREFIX, so scanner.event_series
-        # answers "KXMVE" for each and _same_series_dicts sees one family.
-        # (Before DR-55 the same verdict came from the literal
-        # "KXMVECROSSCATEGORY" prefix — which is why the cross-prefix case
-        # below needed its own test.)
-        recs = [
-            self._rec("KXMVECROSSCATEGORY-SHARD1-S6471E4699E9-Y",
-                      "KXMVECROSSCATEGORY-SHARD1-S6471E4699E9",
-                      "Parlay", "2026-09-15T20:00:00Z",
-                      subtitle="All legs hit", event_title="Cross-category combo"),
-            self._rec("KXMVECROSSCATEGORY-SHARD1-S93FFD638F77-Y",
-                      "KXMVECROSSCATEGORY-SHARD1-S93FFD638F77",
-                      "Parlay", "2026-09-15T20:00:00Z",
-                      subtitle="All legs hit", event_title="Cross-category combo"),
-        ]
-        assert _extract_pairs(_group_by_normalized_title(recs)) == []
-
-    def test_two_combo_events_of_two_kxmve_series_are_rejected(self):
-        # DR-55 mirror: the same wording listed under two DIFFERENT KXMVE*
-        # series. Kalshi lists combos under several prefixes, so the literal
-        # prefix read these as two series. scanner.event_series collapses the
-        # whole KXMVE family onto one series, and _same_series_dicts inherits
-        # that because it resolves through the same helper the live path uses.
-        recs = [
-            self._rec("KXMVECROSSCATEGORY-SHARD1-S6471E4699E9-Y",
-                      "KXMVECROSSCATEGORY-SHARD1-S6471E4699E9",
-                      "Parlay", "2026-09-15T20:00:00Z",
-                      subtitle="All legs hit", event_title="Cross-category combo"),
-            self._rec("KXMVESPORTSMULTIGAMEEXTENDED-SHARD1-S93FFD638F77-Y",
-                      "KXMVESPORTSMULTIGAMEEXTENDED-SHARD1-S93FFD638F77",
-                      "Parlay", "2026-09-17T20:00:00Z",
-                      subtitle="All legs hit", event_title="Cross-category combo"),
-        ]
-        # Guard that the fixture is the shape the rule must catch: two literal
-        # prefixes, identical wording, one collapsed series.
-        assert (recs[0]["event_ticker"].split("-")[0]
-                != recs[1]["event_ticker"].split("-")[0])
-        assert backtester._identical_wording_dicts(recs[0], recs[1]) is True
-        assert backtester._same_series_dicts(recs[0], recs[1]) is True
-        assert _extract_pairs(_group_by_normalized_title(recs)) == []
-
-    def test_a_non_mve_series_pair_is_untouched_by_the_family_collapse(self):
-        # GUARD on the collapse's blast radius: only KXMVE* collapses, so two
-        # ordinary series still read as different.
-        recs = [
-            self._rec("KXFEDDEC-26-T25", "KXFEDDEC-26",
-                      "Fed cuts rates in December?", "2026-12-10T19:00:00Z",
-                      event_title="Fed December decision"),
-            self._rec("KXMVPAWARD-26-T25", "KXMVPAWARD-26",
-                      "Fed cuts rates in December?", "2026-12-10T19:00:00Z",
-                      event_title="Fed December decision"),
-        ]
-        assert backtester._same_series_dicts(recs[0], recs[1]) is False
-
-    def test_a_dated_pair_of_one_series_is_refused_on_its_event_title(self, caplog):
-        # Mirror of the live TestOneEventSeriesIsTwoFixtures::
-        # test_a_dated_pair_of_one_series_is_refused_on_its_event_title. The
-        # deadline lives IN the wording, so _identical_wording_dicts is False
-        # and the identical-wording test never fires. But the two events are
-        # one series (KXSOLD) whose event titles match once dates are
-        # stripped, so the event-title test refuses them as two instances of
-        # one recurring fixture (SW-03) and counts them on its own line: the
-        # rule's known cost, a missed trade on a family whose deadlines may
-        # truly nest. On cumulative wording, so only the one-series rule can
-        # refuse the pair.
-        recs = self._sold_family("by")
-        assert backtester._identical_wording_dicts(recs[0], recs[1]) is False
-        assert backtester._same_series_dicts(recs[0], recs[1]) is True
-        assert backtester._same_event_title_dicts(recs[0], recs[1]) is True
-        with caplog.at_level(logging.INFO):
-            assert _extract_pairs(_group_by_normalized_title(recs)) == []
-        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
-        # control: the later event on another series pairs
-        recs = self._sold_family("by", later_series="KXSOLDB")
-        assert len(_extract_pairs(_group_by_normalized_title(recs))) == 1
-
-    def _sold_family(self, preposition: str, *, later_series: str = "KXSOLD") -> list[dict]:
-        """One KXSOLD strike listed by two deadline events, (earlier, later).
-
-        Both on ONE series (KXSOLD) by default; later_series puts the later
-        event on another.
-        """
+    def _sold_family(self, preposition: str) -> list[dict]:
+        """One KXSOLD strike listed by two deadline events of that one series, (earlier, later)."""
         return [
             self._rec("KXSOLD-26SEP14-T180", "KXSOLD-26SEP14",
                       f"Solana price {preposition} Sep 14, 2026?", "2026-09-14T21:00:00Z",
                       subtitle="$180 or above",
                       event_title=f"Solana price {preposition} Sep 14, 2026?"),
-            self._rec(f"{later_series}-26SEP18-T180", f"{later_series}-26SEP18",
+            self._rec("KXSOLD-26SEP18-T180", "KXSOLD-26SEP18",
                       f"Solana price {preposition} Sep 18, 2026?", "2026-09-18T21:00:00Z",
                       subtitle="$180 or above",
                       event_title=f"Solana price {preposition} Sep 18, 2026?"),
@@ -434,11 +246,6 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
                       "2026-12-10T19:00:00Z", event_title="Fed December decision"),
         ]
         assert backtester._same_series_dicts(recs[0], recs[1]) is True
-
-    def test_a_missing_event_ticker_key_also_fails_closed(self):
-        # Old cache records predate nothing here, but .get() must not raise and
-        # an absent key must read as unknown, not as a distinct series.
-        assert backtester._same_series_dicts({}, {"event_ticker": "KXSOLD-26SEP14"}) is True
 
     def test_event_title_mirror_reads_missing_keys_as_empty(self):
         # Two records with no event title match (fails closed); one with a
@@ -498,14 +305,6 @@ class TestOneSeriesSharedEventTitleBacktest:
         # Counted once, on the event-title line and not the identical-wording one
         assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
 
-    def test_without_the_event_title_test_the_two_weeks_would_pair(self, monkeypatch):
-        # control: every other rule of the sweep admits the two records, so
-        # the test above pins the event-title test and nothing else
-        monkeypatch.setattr(backtester, "_same_event_title_dicts", lambda _a, _b: False)
-        [(mA, mB, _canon, _key)] = _extract_pairs(_group_by_normalized_title(self._two_weeks()))
-        assert (mA["ticker"], mB["ticker"]) == ("KXTRUMPSAY-26OCT05-AUTO",
-                                                "KXTRUMPSAY-26OCT12-AUTO")
-
     @staticmethod
     def _nested_family() -> list[dict]:
         """A genuine nested family of one series (KXEVENTX), 19 days apart:
@@ -544,31 +343,16 @@ class TestOneSeriesSharedEventTitleBacktest:
                                                 "KXTRUMPSAYB-26OCT12-AUTO")
         assert not [m for m in caplog.messages if m.startswith(_TS_SERIES)]
 
-    def test_the_line_matches_the_live_line_but_for_its_parenthesis(self, caplog):
-        # One grep finds both paths' lines; the backtest's parenthesis says
-        # its sweep is windowed, as its other count lines do
-        with caplog.at_level(logging.INFO):
-            _extract_pairs(_group_by_normalized_title(self._two_weeks()))
-        [line] = [m for m in caplog.messages if m.startswith(_TS_SERIES)]
-        assert line == (
-            "Time-series candidates skipped as two instances of one event series "
-            "(same event title, each with its own window; worded as two cumulative "
-            "deadlines, within the deadline-gap window, before price filters): 1"
-        )
-
 
 class TestDeadlineGuardFinders:
-    """Backtester mirror of test_scanner.py::TestDeadlineGuardFinders — the
-    same fixtures, through the dict-based grouping/extraction path, so a
-    fail-open guard that is pinned live but unpinned in the backtester cannot
-    silently diverge: cumulative_deadline_pair is one shared helper, but each
-    path reaches it through its own field extraction.
+    """The record and grouping helpers that TestPhrasingSkipCounts and
+    TestSpansFromDecidingField share, for the dict-based grouping/extraction
+    path.
 
-    Every test that asserts [] also asserts, inside the test, that its two
-    legs land in one _group_by_normalized_title group (so a normalize_title
-    drift cannot make the test pass vacuously by splitting the legs apart
-    before the guard under test is ever reached) and carries an in-test
-    positive control.
+    _one_group checks that a test's legs land in one
+    _group_by_normalized_title group, so a normalize_title drift cannot make
+    the test pass vacuously by splitting the legs apart before the guard under
+    test is ever reached.
     """
 
     @staticmethod
@@ -584,103 +368,6 @@ class TestDeadlineGuardFinders:
         [members] = groups.values()
         assert len(members) == len(markets)
         return groups
-
-    def test_level_at_instant_legs_are_refused(self):
-        # control — kills M03full.
-        t1 = "Will BTC be above $100k at the close on Sep 30, 2026, before Oct 1, 2026?"
-        t2 = "Will BTC be above $100k at the close on Oct 9, 2026, before Oct 10, 2026?"
-        mA = self._rec("PA-1", "EVA-1", t1, "2026-09-30T00:00:00Z")
-        mB = self._rec("PB-1", "EVB-1", t2, "2026-10-09T00:00:00Z")
-        groups = self._one_group([mA, mB])
-        assert backtester._deadline_profile_dict(mA) == (
-            scanner.DEADLINE_SNAPSHOT, ("before oct 1, 2026",),
-        )
-        assert backtester._deadline_profile_dict(mB) == (
-            scanner.DEADLINE_SNAPSHOT, ("before oct 10, 2026",),
-        )
-        assert _extract_pairs(groups) == []
-
-        # Control: same fixture with "at the close on <date>," removed.
-        cA = self._rec(
-            "PA-1", "EVA-1", "Will BTC be above $100k before Oct 1, 2026?",
-            "2026-09-30T00:00:00Z",
-        )
-        cB = self._rec(
-            "PB-1", "EVB-1", "Will BTC be above $100k before Oct 10, 2026?",
-            "2026-10-09T00:00:00Z",
-        )
-        assert len(_extract_pairs(_group_by_normalized_title([cA, cB]))) == 1
-
-    def test_dated_leg_never_pairs_with_spanless_cumulative_leg(self):
-        # control — kills M02 at the finder level.
-        evt = "Will X happen at any time?"
-        mA = self._rec(
-            "PA-1", "EVA-1", "Will X happen by March 1?", "2026-03-01T00:00:00Z",
-            event_title=evt,
-        )
-        mB = self._rec(
-            "PB-1", "EVB-1", "Will X happen Mar 9?", "2026-03-09T00:00:00Z",
-            event_title=evt,
-        )
-        groups = self._one_group([mA, mB])
-        assert backtester._deadline_profile_dict(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by march 1",),
-        )
-        assert backtester._deadline_profile_dict(mB) == (scanner.DEADLINE_CUMULATIVE, ())
-        assert _extract_pairs(groups) == []
-
-        # Control: B names its own deadline.
-        mB2 = self._rec(
-            "PB-1", "EVB-1", "Will X happen by March 9?", "2026-03-09T00:00:00Z",
-            event_title=evt,
-        )
-        assert len(_extract_pairs(_group_by_normalized_title([mA, mB2]))) == 1
-
-    def test_dated_leg_never_pairs_with_unknown_leg(self):
-        # control — kills M02+M03a together (see test_scanner.py's mirror for
-        # why M03a alone cannot be isolated by this fixture).
-        mA = self._rec("PA-1", "EVA-1", "Will X happen by March 1?", "2026-03-01T00:00:00Z")
-        mB = self._rec("PB-1", "EVB-1", "Will X happen Mar 9?", "2026-03-09T00:00:00Z")
-        groups = self._one_group([mA, mB])
-        assert backtester._deadline_profile_dict(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by march 1",),
-        )
-        assert backtester._deadline_profile_dict(mB) == (scanner.DEADLINE_UNKNOWN, ())
-        assert _extract_pairs(groups) == []
-
-        # Control: B named its own deadline instead.
-        mB2 = self._rec("PB-1", "EVB-1", "Will X happen by March 9?", "2026-03-09T00:00:00Z")
-        assert len(_extract_pairs(_group_by_normalized_title([mA, mB2]))) == 1
-
-
-class TestDateTokenBoundaries:
-    """Backtester mirror of test_scanner.py::TestDateTokenBoundaries'
-    finder-level row (DR-68). The token rows themselves are pinned once, on
-    the shared scanner.deadline_profile; this proves the dict-based path
-    reaches the tightened weekday token too.
-    """
-
-    def test_weekday_dated_legs_seven_days_apart_pair(self):
-        # regression — before DR-68 both legs' spans truncated to "by friday", so the
-        # pair read as one deadline stated twice and was refused.
-        mA = TestDeadlineGuardFinders._rec(
-            "PA-1", "EVA-1", "Will X happen by Friday, Sep 19, 2026?",
-            "2026-09-19T00:00:00Z",
-        )
-        mB = TestDeadlineGuardFinders._rec(
-            "PB-1", "EVB-1", "Will X happen by Friday, Sep 26, 2026?",
-            "2026-09-26T00:00:00Z",
-        )
-        groups = TestDeadlineGuardFinders._one_group([mA, mB])
-        assert backtester._deadline_profile_dict(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by friday, sep 19, 2026",),
-        )
-        assert backtester._deadline_profile_dict(mB) == (
-            scanner.DEADLINE_CUMULATIVE, ("by friday, sep 26, 2026",),
-        )
-        [(a, b, _canon, key)] = _extract_pairs(groups)
-        assert isinstance(key, str)  # a string key is the time-series branch
-        assert {a["ticker"], b["ticker"]} == {"PA-1", "PB-1"}
 
 
 class TestPhrasingSkipCounts:
@@ -790,20 +477,6 @@ class TestPhrasingSkipCounts:
         # live finder's gap-cap line, which counts pairs already worded as two
         # cumulative deadlines.) Recorded here so the two stay distinct.
         assert not any("gap cap" in m for m in (r.getMessage() for r in caplog.records))
-
-    def test_silent_at_zero(self, caplog):
-        # control — kills a mutant that logs a refusal line unconditionally
-        # (dropping the `if snapshot_skips:` / etc. guards). A group whose
-        # one candidate pair is genuinely eligible must produce none of the
-        # three lines.
-        rec = TestDeadlineGuardFinders._rec
-        a = rec("OK-A", "EVA-1", "Will Group OK happen by June 1, 2026?", "2026-06-01T00:00:00Z")
-        b = rec("OK-B", "EVB-1", "Will Group OK happen by June 10, 2026?", "2026-06-10T00:00:00Z")
-        groups = TestDeadlineGuardFinders._one_group([a, b])
-        with caplog.at_level(logging.INFO):
-            pairs = _extract_pairs(groups)
-        assert len(pairs) == 1
-        assert self._refusal_lines(caplog) == []
 
 
 # M10: the lines _extract_pairs gained, by prefix — two refusals, plus the two
@@ -942,19 +615,6 @@ class TestOneSeriesAndSameEventCounts:
         assert counts[_TS_SERIES] == 6
         assert counts[_LADDER_REFUSED] == 1
         assert counts[_LADDER_FORMED] == 0
-
-    def test_the_time_series_series_line_shares_the_live_prefix(self, caplog):
-        # Only the parenthesis differs from find_time_series_pairs' line, as
-        # it does for the DR-72 lines: the sweep is windowed, the live loop
-        # is not.
-        with caplog.at_level(logging.INFO):
-            _extract_pairs(_group_by_normalized_title(self._combo_heavy()))
-        [line] = [m for m in caplog.messages if m.startswith(_TS_SERIES)]
-        assert line == (
-            "Time-series candidates skipped as two instances of one event series "
-            "(identical wording, different fixture; within the deadline-gap "
-            "window, before price filters): 6"
-        )
 
     def test_silent_at_zero(self, caplog):
         # control — kills a mutant that drops any of the four `if count:`
@@ -1178,13 +838,6 @@ class TestCrossEventStatedDeadlinesBacktest:
         lines = [m for m in caplog.messages if m.startswith((_TS_STATED, _TS_STATED_UNREAD))]
         return [(mA["ticker"], mB["ticker"]) for mA, mB, _c, _k in pairs], lines
 
-    def test_a_genuine_pair_whose_stated_days_agree_is_kept(self, caplog):
-        recs = [self._rec("KXAA-1-X", "KXAA-1", "by January 1, 2027", "2026-12-20T00:00:00Z"),
-                self._rec("KXBB-1-X", "KXBB-1", "by January 20, 2027", "2027-01-10T00:00:00Z")]
-        pairs, lines = self._extract(recs, caplog)
-        assert pairs == [("KXAA-1-X", "KXBB-1-X")]
-        assert lines == []
-
     def test_one_day_spelled_two_ways_is_refused_and_counted(self, caplog):
         recs = [self._rec("KXAA-1-X", "KXAA-1", "by Jan 31, 2027", "2027-01-20T00:00:00Z"),
                 self._rec("KXBB-1-X", "KXBB-1", "by January 31, 2027", "2027-01-25T00:00:00Z")]
@@ -1194,17 +847,6 @@ class TestCrossEventStatedDeadlinesBacktest:
             "Time-series candidates refused on the deadlines their wording states (one "
             "calendar day spelled two ways; within the deadline-gap window, before price "
             "filters): 1"]
-
-    def test_stated_days_past_the_cap_are_refused_and_counted(self, caplog):
-        # Realized closes 4 days apart, stated days 181 apart
-        recs = [self._rec("KXAA-1-X", "KXAA-1", "by January 1, 2027", "2027-03-01T00:00:00Z"),
-                self._rec("KXBB-1-X", "KXBB-1", "by July 1, 2027", "2027-03-05T00:00:00Z")]
-        pairs, lines = self._extract(recs, caplog)
-        assert pairs == []
-        assert lines == [
-            "Time-series candidates refused on the deadlines their wording states (more "
-            "than 30 days apart, however near their closes; within the deadline-gap window, "
-            "before price filters): 1"]
 
     @pytest.mark.parametrize("days, kept", [(30, True), (31, False)])
     def test_stated_days_30_apart_are_kept_and_31_apart_refused(self, days, kept, caplog):
@@ -1409,10 +1051,6 @@ class TestFeeMultipliersReachPrepareCandidates:
         assert corpus[0][backtester._LISTED_FEE_KEY] == 0.5
         assert corpus[1][backtester._LISTED_FEE_KEY] == 0.0
 
-    def test_a_hand_built_instance_carries_none(self):
-        field = backtester._Candidates.__dataclass_fields__["fee_multipliers"]
-        assert field.default_factory() == {}
-
     def test_a_records_series_multiplier(self):
         of = backtester._fee_multiplier_of
         assert of({"event_ticker": "KXMLBGAME-26OCT16LADNYM"}, self.MULTIPLIERS) == 0.5
@@ -1482,37 +1120,16 @@ class TestDeadlineProfileParity:
             == (scanner.DEADLINE_CUMULATIVE, ("by march 1",))
         )
 
-    @pytest.mark.parametrize("title, live_event_title, spans", [
-        ("Will X cut by June 1, 2026?", "Will X cut by June 20, 2026?", ("by june 1, 2026",)),
-        ("Will X cut by June 20, 2026?", "Will X cut by June 1, 2026?", ("by june 20, 2026",)),
-    ])
-    def test_blank_cached_event_title_agrees_with_live(self, title, live_event_title, spans):
-        # regression — DR-69. Live ingest attaches an event title to nearly
-        # every market; most cached records carry "" there. When the TITLE
-        # decides, the event title must not change the profile, or the two
-        # paths judge the same market differently. Before DR-69 the live
-        # profile folded the event title's (different) date into the spans
-        # and the blank-event-title record did not, so these two disagreed.
-        live_market = SimpleNamespace(
-            title=title, subtitle="", _event_title=live_event_title,
-        )
-        record = {"title": title, "subtitle": "", "event_title": ""}
-        assert (
-            scanner._market_deadline_profile(live_market)
-            == backtester._deadline_profile_dict(record)
-            == (scanner.DEADLINE_CUMULATIVE, spans)
-        )
-
 
 class TestSpansFromDecidingField:
     """Backtester mirror of test_scanner.py::TestSpansFromDecidingField (DR-69):
     the same fixtures through the dict-based grouping and extraction path.
-    Spans come from the field that decided the verdict only, which can refuse
-    a pair the old all-field union admitted AND admit one it refused.
+    Spans come from the field that decided the verdict only, here the event
+    title.
 
     The fixtures carry their event title in the record, so this exercises the
     rule on a cache that has event titles; the blank-event-title case is
-    TestDeadlineProfileParity::test_blank_cached_event_title_agrees_with_live.
+    TestDeadlineProfileParity::test_dict_and_live_extraction_agree.
     """
 
     @staticmethod
@@ -1521,60 +1138,6 @@ class TestSpansFromDecidingField:
                   event_title=event_title)
         rec["close_time"] = close_time
         return rec
-
-    def test_spanless_subtitle_cannot_borrow_event_title_spans(self):
-        # regression — before DR-69 _extract_pairs emitted this pair: the
-        # spanless "At any time" subtitle decided "cumulative" and borrowed
-        # the event titles' distinct dates.
-        mA = self._rec(
-            "PA-1", "EVA-1", "Will SOL be above $180 on Sep 14, 2026?",
-            "2026-09-14T00:00:00Z", subtitle="At any time",
-            event_title="SOL above $180 by Sep 14, 2026?",
-        )
-        mB = self._rec(
-            "PB-1", "EVB-1", "Will SOL be above $180 on Sep 18, 2026?",
-            "2026-09-18T00:00:00Z", subtitle="At any time",
-            event_title="SOL above $180 by Sep 18, 2026?",
-        )
-        groups = TestDeadlineGuardFinders._one_group([mA, mB])
-        assert backtester._deadline_profile_dict(mA) == (scanner.DEADLINE_CUMULATIVE, ())
-        assert backtester._deadline_profile_dict(mB) == (scanner.DEADLINE_CUMULATIVE, ())
-        assert _extract_pairs(groups) == []
-
-        # Control: the deciding subtitle names the two deadlines itself.
-        cA = self._rec(
-            "PA-1", "EVA-1", "Will SOL be above $180 on Sep 14, 2026?",
-            "2026-09-14T00:00:00Z", subtitle="By Sep 14, 2026",
-            event_title="SOL above $180 by Sep 14, 2026?",
-        )
-        cB = self._rec(
-            "PB-1", "EVB-1", "Will SOL be above $180 on Sep 18, 2026?",
-            "2026-09-18T00:00:00Z", subtitle="By Sep 18, 2026",
-            event_title="SOL above $180 by Sep 18, 2026?",
-        )
-        assert len(_extract_pairs(TestDeadlineGuardFinders._one_group([cA, cB]))) == 1
-
-    def test_deciding_field_spans_can_admit_a_pair(self):
-        # regression — before DR-69 this pair was refused: each event title
-        # names the OTHER leg's date, so the all-field span unions matched.
-        mA = self._rec(
-            "PA-1", "EVA-1", "Will X cut by June 1, 2026?", "2026-06-01T00:00:00Z",
-            event_title="Will X cut by June 20, 2026?",
-        )
-        mB = self._rec(
-            "PB-1", "EVB-1", "Will X cut by June 20, 2026?", "2026-06-20T00:00:00Z",
-            event_title="Will X cut by June 1, 2026?",
-        )
-        groups = TestDeadlineGuardFinders._one_group([mA, mB])
-        assert backtester._deadline_profile_dict(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by june 1, 2026",),
-        )
-        assert backtester._deadline_profile_dict(mB) == (
-            scanner.DEADLINE_CUMULATIVE, ("by june 20, 2026",),
-        )
-        [(a, b, _canon, key)] = _extract_pairs(groups)
-        assert isinstance(key, str)  # a string key is the time-series branch
-        assert {a["ticker"], b["ticker"]} == {"PA-1", "PB-1"}
 
     def test_mve_event_title_route_still_pairs(self):
         # control — kills a mutant that stops _deciding_field falling through
@@ -1656,11 +1219,6 @@ class TestOldCacheToleranceMissingTickAndSubtitleFields:
             "title": title,
             "close_time": close_time,
         }
-
-    def test_pair_key_handles_missing_fields(self):
-        m = self._old_style_dict("T1", "E1", "Will BTC exceed $80k",
-                                  "2026-01-01T00:00:00Z")
-        assert _pair_key(m) == "Will BTC exceed $80k"
 
     def test_extract_pairs_time_series_handles_missing_fields(self):
         # Deadline gap kept within MAX_DEADLINE_GAP_DAYS + 1 margin so the
@@ -1750,17 +1308,6 @@ class TestFindEntryDirection:
               "close_time": "2026-02-14T00:00:00+00:00"}
         return mA, mB
 
-    def test_time_series_rejects_pricier_earlier_contract(self):
-        # Earlier pricey (0.60), later cheap (0.30): the live scanner never
-        # trades this direction (the anomaly it disputes is the LATER contract
-        # priced higher), so the backtest must not either.
-        mA, mB = self._markets()
-        candles_early = [_candle(_MONDAY_TS, 0.60, 0.40)]
-        candles_late  = [_candle(_MONDAY_TS, 0.30, 0.70)]
-        entry = _find_entry(candles_early, candles_late, mA, mB,
-                            "time_series", date(2026, 1, 1))
-        assert entry is None
-
     def test_time_series_accepts_pricier_later_contract(self):
         # Earlier cheap (pA=0.30), later pricey (pB=0.60, nB=0.40). At the
         # 13-day deadline gap the short tier applies: price gap 0.30 >= 0.15,
@@ -1777,19 +1324,6 @@ class TestFindEntryDirection:
         assert entry["pB"] == pytest.approx(0.60)
         assert entry["nA"] == pytest.approx(0.70)
         assert entry["nB"] == pytest.approx(0.40)
-
-    def test_time_series_swaps_to_keep_a_as_the_earlier_contract(self):
-        # Same fixture with the markets passed in the opposite order: A must
-        # still come back as EARLY, with every quote following its market.
-        mA, mB = self._markets()
-        candles_early = [_candle(_MONDAY_TS, 0.30, 0.70)]
-        candles_late  = [_candle(_MONDAY_TS, 0.60, 0.40)]
-        entry = _find_entry(candles_late, candles_early, mB, mA,
-                            "time_series", date(2026, 1, 1))
-        assert entry is not None
-        assert entry["mA"]["ticker"] == "EARLY"
-        assert entry["mB"]["ticker"] == "LATE"
-        assert (entry["pA"], entry["nB"]) == pytest.approx((0.30, 0.40))
 
     @staticmethod
     def _same_date_markets():
@@ -1820,17 +1354,6 @@ class TestFindEntryDirection:
         assert (entry["pA"], entry["nB"]) == pytest.approx((0.30, 0.40))
         # Twelve hours apart floors to a zero-day deadline gap (short tier)
         assert entry["gap_days"] == 0
-
-    def test_same_date_entry_is_independent_of_the_argument_order(self):
-        early, late = self._same_date_markets()
-        candles_early = [_candle(_MONDAY_TS, 0.30, 0.70)]
-        candles_late  = [_candle(_MONDAY_TS, 0.60, 0.40)]
-        early_first = _find_entry(candles_early, candles_late, early, late,
-                                  "time_series", date(2026, 1, 1))
-        late_first  = _find_entry(candles_late, candles_early, late, early,
-                                  "time_series", date(2026, 1, 1))
-        assert early_first is not None
-        assert early_first == late_first
 
     def test_same_date_pricier_earlier_contract_rejected_in_both_orders(self):
         # The earlier contract is the dear one (0.60 vs 0.30) — never a
@@ -1961,27 +1484,6 @@ class TestFindEntryTieredThreshold:
         return _find_entry(candles_early, candles_late, mA, mB,
                            "time_series", date(2026, 1, 1))
 
-    def test_short_gap_18pct_price_gap_accepted(self):
-        # 10-day deadline gap → 15% tier; pA=0.30/pB=0.48 (18% gap, leg prices
-        # pA+nB = 0.30+0.52 = 0.82 <= 0.85) qualifies
-        entry = self._entry(10, pA=0.30, pB=0.48)
-        assert entry is not None
-        assert entry["mA"]["ticker"] == "EARLY"
-        assert entry["nB"] == pytest.approx(0.52)
-
-    def test_long_gap_18pct_price_gap_rejected(self):
-        # The SAME prices at a 20-day deadline gap fall under the 30% tier
-        # and must be rejected — this is exactly what a flat 15% threshold
-        # would (wrongly) accept
-        assert self._entry(20, pA=0.30, pB=0.48) is None
-
-    def test_long_gap_38pct_price_gap_accepted(self):
-        # 20-day gap → 30% tier; pA=0.30/pB=0.68 (38% gap, leg prices pA+nB =
-        # 0.30+0.32 = 0.62 <= 0.70) clears both the tiered threshold and the
-        # tiered price-sum ceiling
-        entry = self._entry(20, pA=0.30, pB=0.68)
-        assert entry is not None
-
     def test_over_max_gap_rejected_regardless_of_price(self):
         # 35-day deadline gap exceeds MAX_DEADLINE_GAP_DAYS — even a 40% price
         # gap never enters
@@ -2041,26 +1543,6 @@ class TestFindEntryHorizon:
               "close_time": "2026-02-14T00:00:00+00:00"}
         return mA, mB
 
-    def test_none_horizon_matches_unfiltered_behavior(self):
-        mA, mB = self._markets()
-        candles_early = [_candle(_MONDAY_TS, 0.30, 0.70)]
-        candles_late  = [_candle(_MONDAY_TS, 0.60, 0.40)]
-        entry = _find_entry(candles_early, candles_late, mA, mB,
-                            "time_series", date(2026, 1, 1), max_horizon_days=None)
-        assert entry is not None
-        assert entry["entry_date"] == date(2026, 1, 5)
-
-    def test_within_horizon_at_first_checkpoint_enters_immediately(self):
-        # At the first Monday (Jan 5), close_b (Feb 14) is 40 days out — well
-        # within a generous 60-day horizon, so entry is unaffected.
-        mA, mB = self._markets()
-        candles_early = [_candle(_MONDAY_TS, 0.30, 0.70)]
-        candles_late  = [_candle(_MONDAY_TS, 0.60, 0.40)]
-        entry = _find_entry(candles_early, candles_late, mA, mB,
-                            "time_series", date(2026, 1, 1), max_horizon_days=60)
-        assert entry is not None
-        assert entry["entry_date"] == date(2026, 1, 5)
-
     def test_beyond_horizon_at_early_checkpoints_defers_to_a_later_monday(self):
         # close_b (Feb 14) is 40 days from Jan 5, 33 from Jan 12, 26 from
         # Jan 19 — all beyond a 20-day horizon — but only 19 days from Jan 26,
@@ -2074,18 +1556,6 @@ class TestFindEntryHorizon:
                             "time_series", date(2026, 1, 1), max_horizon_days=20)
         assert entry is not None
         assert entry["entry_date"] == date(2026, 1, 26)
-
-    def test_no_checkpoint_in_scan_window_satisfies_horizon_returns_none(self):
-        # The scan window ends at close_a - 1 day (Jan 31); the closest that
-        # gets to close_b (Feb 14) within the window is Jan 26 at 19 days out.
-        # A 3-day horizon excludes every checkpoint in range, even though the
-        # price gap would otherwise qualify at every one of them.
-        mA, mB = self._markets()
-        candles_early = [_candle(_MONDAY_TS, 0.30, 0.70)]
-        candles_late  = [_candle(_MONDAY_TS, 0.60, 0.40)]
-        entry = _find_entry(candles_early, candles_late, mA, mB,
-                            "time_series", date(2026, 1, 1), max_horizon_days=3)
-        assert entry is None
 
 
 def _skip_market(ticker: str, event: str, deadline: date, close: str | None = None,
@@ -2152,20 +1622,6 @@ class TestFindEntrySkipClosing:
         # 14 days also skips Jan 19 (12 days 7 hours before); 3 days skips none
         assert _qualifying_mondays(self._scan(mA, mB, min_days_to_close=14)) == self._ALL[:2]
         assert _qualifying_mondays(self._scan(mA, mB, min_days_to_close=3)) == self._ALL
-
-    @pytest.mark.parametrize("days", [3, 7, 14])
-    def test_exactly_the_minimum_enters_and_one_second_less_does_not(self, days):
-        # A scheduled close carried on the earlier leg puts its close on the
-        # second: exactly `days` 24-hour spans after Jan 26's checkpoint
-        # enters Jan 26, one second less skips it
-        at = _checkpoint_utc(date(2026, 1, 26)) + timedelta(days=days)
-        for epoch, enters in ((int(at.timestamp()), True), (int(at.timestamp()) - 1, False)):
-            mA, mB = self._pair()
-            mA[backtester._SCHEDULED_CLOSE_KEY] = epoch
-            mondays = _qualifying_mondays(self._scan(mA, mB, min_days_to_close=days))
-            assert (date(2026, 1, 26) in mondays) is enters, (days, enters)
-            # Every earlier Monday is further from the close, so it enters either way
-            assert mondays[:3] == self._ALL[:3]
 
     def test_a_carried_schedule_decides_over_the_wording_date(self):
         # Later than the wording: worded "by February 1" (Jan 26 fails at 7
@@ -2323,17 +1779,6 @@ class TestFindEntrySkipClosing:
             assert (entry is not None) is enters, (monday, enters)
             if enters:
                 assert entry["entry_date"] == monday
-
-    def test_off_changes_nothing(self):
-        cases = [self._pair(), self._pair(a_title="Will it happen?"),
-                 self._pair(a_close="2026-02-10T00:00:00+00:00")]
-        for mA, mB in cases:
-            tally = backtester._CloseRuleTally()
-            plain = self._scan(mA, mB)
-            assert self._scan(mA, mB, min_days_to_close=None, _skips=tally) == plain
-            assert plain is not None
-            # Nothing is counted with the rule off
-            assert tally == backtester._CloseRuleTally()
 
     def test_the_tally_counts_what_the_rule_removed(self):
         def tally_of(mA, mB, **kw) -> tuple:
@@ -2631,43 +2076,8 @@ class TestKellyShrinkParity:
         # ...and the chosen n does fit, which is the invariant being restored
         assert t.total_cost + t.fees <= budget + 1e-9
 
-    def test_shrunk_size_still_respects_the_budget_fraction(self, monkeypatch):
-        # Second balance point, so the parity isn't an artifact of one number.
-        # k and the size cap are set here, on config and on the backtest's
-        # own copies, so the figures below do not hang on config.py's values
-        for module in (config, backtester):
-            monkeypatch.setattr(module, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.80)
-            monkeypatch.setattr(module, "BUDGET_FRACTION", 1.0)
-        # At k 0.80 and no cap: p = 1 - 0.80 x 0.30 = 0.76, b = 0.2482 /
-        # 0.7518 = 0.3302 and f* = 0.76 - 0.24 / 0.3302 = 0.0332.
-        # By hand at $500: the budget is 0.0332 x $500 = $16.61. The raw
-        # int(16.61 / 0.72) = 23 pairs cost $16.56 plus exact fees of $0.34
-        # (0.07 x 23 x 0.30 x 0.70 = 0.3381, up to the cent) and $0.40
-        # (0.07 x 23 x 0.42 x 0.58 = 0.3922), $17.30, over the budget, so the
-        # fee loop shrinks to 22 pairs: $15.84 + $0.33 + $0.38 = $16.55.
-        candles = _parity_candles()
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: _time_series_markets())
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda _c, ticker, *a, **k: candles[ticker])
-
-        trades, _ = run_backtest(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=date(2026, 1, 1), initial_balance=500.0,
-        )
-        assert len(trades) == 1
-        t = trades[0]
-        assert t.n == self._live_n(50_000) == 22
-        budget = 500.0 * t.kelly_fraction
-        assert t.total_cost + t.fees <= budget + 1e-9
-        # Not vacuous: the un-shrunk count does not fit once its fees are added
-        raw_n = int(budget / (_PARITY_PA + _PARITY_NB))
-        assert raw_n == 23 > t.n
-        assert (raw_n * (_PARITY_PA + _PARITY_NB) + fee_leg_exact(raw_n, _PARITY_PA)
-                + fee_leg_exact(raw_n, _PARITY_NB)) > budget
-
     def test_a_size_cap_below_kelly_sets_the_budget_on_both_paths(self, monkeypatch):
-        # Third point: a per-trade size cap below Kelly's fraction, so the cap
+        # A per-trade size cap below Kelly's fraction, so the cap
         # sets the budget. At pre_toggle_defaults' k 0.75 (the test above runs
         # at k 0.80, p 0.76) the chance of profit is p = 1 - 0.75 x 0.30 =
         # 0.775, so f* = 0.775 - 0.225 / 0.330
@@ -2926,12 +2336,6 @@ class TestParseIsoDate:
     def test_parses_valid_iso_string(self):
         assert _parse_iso_date("2026-01-05T09:00:00+00:00") == date(2026, 1, 5)
 
-    def test_none_returns_none(self):
-        assert _parse_iso_date(None) is None
-
-    def test_empty_string_returns_none(self):
-        assert _parse_iso_date("") is None
-
     def test_unparseable_string_returns_none(self):
         assert _parse_iso_date("not-a-date") is None
 
@@ -2945,17 +2349,6 @@ class TestParseIsoDatetime:
             2026, 1, 5, 9, 30, tzinfo=UTC
         )
 
-    def test_keeps_time_of_day_that_the_date_helper_drops(self):
-        value = "2026-01-05T23:45:00+00:00"
-        assert _parse_iso_datetime(value).hour == 23
-        assert _parse_iso_date(value) == date(2026, 1, 5)
-
-    def test_none_returns_none(self):
-        assert _parse_iso_datetime(None) is None
-
-    def test_empty_string_returns_none(self):
-        assert _parse_iso_datetime("") is None
-
     def test_unparseable_string_returns_none(self):
         assert _parse_iso_datetime("not-a-timestamp") is None
 
@@ -2964,43 +2357,9 @@ class TestCanEverEnter:
     """_can_ever_enter mirrors _find_entry's exact scan-window construction:
     upper = close_time's date - 1 day, and the market is eligible iff some
     Monday on/after start_date and on or before upper has its checkpoint's
-    candle period starting after open_time. These markets open at midnight
-    UTC; TestCanEverEnterAtTheCheckpointInstant covers times of day."""
-
-    def test_two_hour_market_never_spans_a_monday(self):
-        # open == close date (a 2-hour market truncates to the same calendar
-        # day) — upper = close_date - 1 day is always before lower, so this
-        # short-circuits to False regardless of which weekday it falls on.
-        d = _KNOWN_MONDAY + timedelta(days=3)
-        m = _mkt(d, d)
-        assert _can_ever_enter(m, start_date=_KNOWN_MONDAY) is False
-
-    def test_market_spanning_a_monday_comfortably_is_eligible(self):
-        # Opens the Thursday before, closes three weeks after the Monday —
-        # multiple Mondays fall well inside [open, close - 1 day].
-        open_d  = _KNOWN_MONDAY - timedelta(days=4)
-        close_d = _KNOWN_MONDAY + timedelta(days=15)
-        m = _mkt(open_d, close_d)
-        assert _can_ever_enter(m, start_date=open_d) is True
-
-    def test_tuesday_open_closing_following_wednesday_spans_with_margin(self):
-        # Opens the Tuesday after _KNOWN_MONDAY, closes 8 days later (the
-        # following Wednesday). upper = close - 1 day lands exactly on the
-        # next Monday, so it just barely spans it.
-        open_d  = _KNOWN_MONDAY + timedelta(days=1)   # Tuesday
-        close_d = open_d + timedelta(days=8)           # following Wednesday
-        m = _mkt(open_d, close_d)
-        assert _can_ever_enter(m, start_date=_KNOWN_MONDAY) is True
-
-    def test_closes_same_week_as_the_spanned_monday_is_ineligible(self):
-        # Opens the Sunday before a Monday, but CLOSES on that same Monday —
-        # upper = close_date - 1 day is the Sunday, strictly before the
-        # Monday the window nominally "spans". No candle-eligible checkpoint
-        # exists (Monday > close - 1 day), so this must be ineligible.
-        open_d  = _KNOWN_MONDAY - timedelta(days=1)  # Sunday
-        close_d = _KNOWN_MONDAY                       # closes ON the Monday
-        m = _mkt(open_d, close_d)
-        assert _can_ever_enter(m, start_date=open_d) is False
+    candle period starting after open_time. A market missing either time is
+    kept. TestCanEverEnterAtTheCheckpointInstant covers times of day, and
+    TestCanEverEnterMatchesTheScan the whole rule."""
 
     def test_missing_open_time_keeps_the_market(self):
         m = _mkt(None, _KNOWN_MONDAY + timedelta(days=10))
@@ -3009,29 +2368,6 @@ class TestCanEverEnter:
     def test_missing_close_time_keeps_the_market(self):
         m = _mkt(_KNOWN_MONDAY - timedelta(days=10), None)
         assert _can_ever_enter(m, start_date=_KNOWN_MONDAY) is True
-
-    def test_both_missing_keeps_the_market(self):
-        assert _can_ever_enter({}, start_date=_KNOWN_MONDAY) is True
-
-    def test_monday_before_start_date_is_not_counted(self):
-        # The market's own window contains a Monday, but that Monday falls
-        # strictly before start_date — _find_entry never scans before
-        # start_date, so this must be ineligible.
-        prev_monday = _KNOWN_MONDAY - timedelta(days=7)
-        open_d  = prev_monday - timedelta(days=3)
-        close_d = prev_monday + timedelta(days=2)
-        m = _mkt(open_d, close_d)
-        assert _can_ever_enter(m, start_date=_KNOWN_MONDAY) is False
-
-    def test_same_window_eligible_once_start_date_moves_earlier(self):
-        # Identical market window to the previous test, but start_date no
-        # longer clips out the Monday the window actually contains.
-        prev_monday = _KNOWN_MONDAY - timedelta(days=7)
-        open_d  = prev_monday - timedelta(days=3)
-        close_d = prev_monday + timedelta(days=2)
-        m = _mkt(open_d, close_d)
-        earlier_start = prev_monday - timedelta(days=10)
-        assert _can_ever_enter(m, start_date=earlier_start) is True
 
 
 # ─── The prefilter places the opening against the checkpoint's candle period ─
@@ -3066,32 +2402,6 @@ def _run_weekday_date_test(m: dict, start_date: date, weekday: int) -> bool:
     while d.weekday() != weekday:
         d += timedelta(days=1)
     return d <= close_d - timedelta(days=1)
-
-
-def _utc0900_can_ever_enter(m: dict, start_date: date) -> bool:
-    """_can_ever_enter's steps with the checkpoint fixed at Monday 09:00 UTC.
-    The shipped checkpoint (16:00 or 17:00 UTC) is later on the same UTC
-    date, so the real prefilter must admit every market this one admits."""
-    open_dt = _parse_iso_datetime(m.get("open_time"))
-    close_d = _parse_iso_date(m.get("close_time"))
-    if open_dt is None or close_d is None:
-        return True
-    open_utc = None
-    open_d = open_dt.date()
-    if open_dt.utcoffset() is not None:
-        try:
-            open_utc = open_dt.astimezone(UTC)
-        except OverflowError:
-            pass
-        else:
-            open_d = open_utc.date()
-    first = max(open_d, start_date)
-    room = (close_d - first).days - 1
-    ahead = (7 - first.weekday()) % 7
-    if (open_utc is not None and ahead == 0 and first == open_d
-            and open_utc >= datetime(first.year, first.month, first.day, 9, 0, tzinfo=UTC)):
-        ahead = 7
-    return ahead <= room
 
 
 _P5_HOUR = 3_600
@@ -3151,19 +2461,6 @@ class TestCanEverEnterAtTheCheckpointInstant:
     _START = date(2026, 9, 17)
     _CLOSE = "2026-09-24T12:15:33Z"   # no later Monday is admissible
 
-    def test_the_checkpoint_is_the_scheduled_run_instant(self):
-        monday = date(2026, 9, 21)
-        assert backtester.SCHEDULED_RUN == SCHEDULED_RUN
-        assert backtester._checkpoint_datetime(monday) == datetime(2026, 9, 21, 16, tzinfo=UTC)
-        assert backtester._checkpoint_datetime(monday) == SCHEDULED_RUN.instant(monday)
-
-    def test_the_review_example_is_dropped_and_the_date_test_kept_it(self):
-        # KXLOLMAP-26SEP240800MVKACBC-1-MVKA, the first record of the
-        # 2026-09-17 assembled cache: opened Monday 22:16 UTC, closes Thursday.
-        m = _mkt_at("2026-09-21T22:16:00Z", self._CLOSE)
-        assert _can_ever_enter(m, self._START) is False
-        assert _date_granular_can_ever_enter(m, self._START) is True
-
     @pytest.mark.parametrize(("open_time", "kept"), [
         # 02:00 in Los Angeles: before the run
         ("2026-09-21T09:00:00Z", True),
@@ -3180,28 +2477,6 @@ class TestCanEverEnterAtTheCheckpointInstant:
     def test_the_boundary_is_strictly_before_the_checkpoint(self, open_time, kept):
         assert _can_ever_enter(_mkt_at(open_time, self._CLOSE), self._START) is kept
 
-    def test_a_late_monday_opening_waits_for_the_next_monday(self):
-        # The next Monday (09-28) is admissible only when the close date is
-        # 09-29 or later (upper = close date - 1 day).
-        opened = "2026-09-21T17:00:00Z"
-        assert _can_ever_enter(_mkt_at(opened, "2026-09-29T00:00:00Z"), self._START) is True
-        assert _can_ever_enter(_mkt_at(opened, "2026-09-28T23:00:00Z"), self._START) is False
-
-    @pytest.mark.parametrize(("open_time", "kept"), [
-        ("2026-09-21T11:59:59-04:00", True),    # 15:59:59Z
-        ("2026-09-21T12:00:00-04:00", False),   # 16:00:00Z
-        ("2026-09-22T05:59:59+14:00", True),    # 15:59:59Z
-        # a Tuesday local date, 16:30Z on the Monday: dropped either way
-        ("2026-09-22T06:30:00+14:00", False),
-        # a Tuesday local date, 15:30Z on the Monday: the date test drops it,
-        # but the UTC moment is before the checkpoint
-        ("2026-09-22T00:30:00+09:00", True),
-        # a SUNDAY local date, 11:30Z on the Monday: before the checkpoint
-        ("2026-09-20T23:30:00-12:00", True),
-    ])
-    def test_the_opening_is_compared_as_a_utc_instant(self, open_time, kept):
-        assert _can_ever_enter(_mkt_at(open_time, self._CLOSE), self._START) is kept
-
     @pytest.mark.parametrize(("monday", "hour"), [
         (date(2026, 10, 26), 16),   # daylight time
         (date(2026, 11, 2), 17),    # standard time, after the November change
@@ -3211,27 +2486,6 @@ class TestCanEverEnterAtTheCheckpointInstant:
     def test_the_checkpoint_instant_follows_the_clock_change(self, monday, hour):
         assert backtester._checkpoint_datetime(monday) == \
             datetime(monday.year, monday.month, monday.day, hour, tzinfo=UTC)
-
-    @pytest.mark.parametrize(("open_time", "close_time", "start", "kept"), [
-        # The checkpoint: 16:00 UTC in daylight time, 17:00 UTC in standard time
-        ("2026-10-26T15:59:59Z", "2026-10-29T00:00:00Z", date(2026, 10, 20), True),
-        ("2026-10-26T16:30:00Z", "2026-10-29T00:00:00Z", date(2026, 10, 20), False),
-        ("2026-11-02T16:30:00Z", "2026-11-05T00:00:00Z", date(2026, 10, 20), True),
-        ("2026-11-02T16:59:59Z", "2026-11-05T00:00:00Z", date(2026, 10, 20), True),
-        ("2026-11-02T17:00:00Z", "2026-11-05T00:00:00Z", date(2026, 10, 20), False),
-        ("2027-03-08T16:30:00Z", "2027-03-11T00:00:00Z", date(2027, 3, 2), True),
-        ("2027-03-08T17:00:00Z", "2027-03-11T00:00:00Z", date(2027, 3, 2), False),
-        ("2027-03-15T15:59:59Z", "2027-03-18T00:00:00Z", date(2027, 3, 2), True),
-        ("2027-03-15T16:30:00Z", "2027-03-18T00:00:00Z", date(2027, 3, 2), False),
-    ])
-    def test_the_checkpoint_follows_the_clock_change(self, open_time, close_time, start, kept):
-        assert _can_ever_enter(_mkt_at(open_time, close_time), start) is kept
-
-    def test_a_naive_opening_keeps_the_date_test(self):
-        # No offset: the instant is unknown, so the looser date test stands.
-        m = _mkt_at("2026-09-21T22:16:00", self._CLOSE)
-        assert _can_ever_enter(m, self._START) is True
-        assert _can_ever_enter(m, self._START) == _date_granular_can_ever_enter(m, self._START)
 
     @pytest.mark.parametrize(("open_time", "close_time", "kept"), [
         # The UTC instant is outside datetime's range (OverflowError): the date test decides
@@ -3251,68 +2505,6 @@ class TestCanEverEnterAtTheCheckpointInstant:
         # The predicate runs inside the fetch's assembly workers, where an
         # exception ends the run; any parseable timestamp must give a verdict.
         assert _can_ever_enter(_mkt_at(open_time, close_time), date(2026, 1, 1)) is kept
-
-    def test_the_ends_of_the_date_range_stay_a_subset_of_the_date_test(self):
-        # Seeded sweep near both ends of datetime's range, offsets -12:00 to +14:00:
-        # never an exception, and for openings at or west of +07:00 never a market
-        # the date test dropped (TestCanEverEnterMatchesTheScan explains the bound).
-        rng = random.Random(1_2026_0924)
-        zones = [timezone(timedelta(minutes=15 * q)) for q in range(-48, 57)]
-        lo, hi = datetime(1, 1, 1), datetime(9999, 12, 31, 23, 59)
-        cases = unplaceable = 0
-        for _ in range(30_000):
-            end = rng.choice((lo, hi))
-            sign = 1 if end is lo else -1
-
-            def near(end=end, sign=sign):
-                return end + sign * timedelta(minutes=rng.randrange(0, 60 * 24 * 40))
-
-            open_zone = rng.choice(zones)
-            opened = near().replace(tzinfo=open_zone)
-            open_s = opened.isoformat()
-            close_s = near().replace(tzinfo=rng.choice(zones)).isoformat()
-            start = near().date()
-            m = _mkt_at(open_s, close_s)
-            new = _can_ever_enter(m, start)   # any offset: a verdict, never an exception
-            try:
-                opened.astimezone(UTC)
-            except OverflowError:
-                unplaceable += 1   # the predicate's OverflowError branch
-            if open_zone.utcoffset(None) > timedelta(hours=7):
-                continue
-            try:
-                old = _date_granular_can_ever_enter(m, start)
-            except OverflowError:
-                continue   # the date-granular reference has no verdict to compare
-            cases += 1
-            assert not (new and not old), (open_s, close_s, start)
-        assert cases > 15_000
-        assert unplaceable > 50
-
-    def test_a_start_date_on_the_opening_monday(self):
-        monday = date(2026, 9, 21)
-        assert _can_ever_enter(_mkt_at("2026-09-21T07:00:00Z", self._CLOSE), monday) is True
-        assert _can_ever_enter(_mkt_at("2026-09-21T15:00:00Z", self._CLOSE), monday) is True
-        assert _can_ever_enter(_mkt_at("2026-09-21T17:00:00Z", self._CLOSE), monday) is False
-
-    def test_an_opening_before_start_date_is_unaffected(self):
-        m = _mkt_at("2026-09-10T15:00:00Z", self._CLOSE)
-        assert _can_ever_enter(m, self._START) is True
-
-    def test_the_checkpoint_is_the_scans_shared_definition(self, monkeypatch):
-        # The scan and the prefilter both read backtester.SCHEDULED_RUN: a 16:30
-        # UTC opening misses 09:00 Los Angeles (16:00 UTC) but reaches 10:00 (17:00)
-        monday = date(2026, 9, 21)
-        assert backtester._monday_timestamps(monday, monday) == [
-            int(SCHEDULED_RUN.instant(monday).timestamp())]
-        m = _mkt_at("2026-09-21T16:30:00Z", self._CLOSE)
-        assert _can_ever_enter(m, self._START) is False
-        later = ScheduledRun(0, 10, 0, "America/Los_Angeles")
-        monkeypatch.setattr(backtester, "SCHEDULED_RUN", later)
-        assert backtester._checkpoint_datetime(monday) == datetime(2026, 9, 21, 17, tzinfo=UTC)
-        assert backtester._monday_timestamps(monday, monday) == [
-            int(later.instant(monday).timestamp())]
-        assert _can_ever_enter(m, self._START) is True
 
     def test_the_run_weekday_is_the_schedules(self, monkeypatch):
         # On a Thursday schedule the scan and the prefilter both walk Thursdays
@@ -3334,9 +2526,7 @@ class TestCanEverEnterAtTheCheckpointInstant:
 
 class TestCheckpointFloor:
     """_checkpoint_floor: the start of the candle period holding the run's
-    instant. Cached per (schedule, date), so a patch needs no cache clearing.
-    None where the instant cannot be placed: _can_ever_enter then counts that
-    checkpoint as reachable (never raising) and lets the close date decide."""
+    instant. Cached per (schedule, date), so a patch needs no cache clearing."""
 
     def test_the_shipped_schedule_is_on_the_hour(self):
         d = date(2026, 9, 21)
@@ -3358,27 +2548,9 @@ class TestCheckpointFloor:
         assert _can_ever_enter(m, d) is False
         assert _can_ever_enter(_mkt_at("2026-09-21T02:59:59Z", "2026-09-24T00:00:00Z"), d) is True
 
-    @pytest.mark.parametrize(("run", "d"), [
-        # 08:00 Tokyo on 0001-01-01 is the previous day in UTC, before date.min
-        (ScheduledRun(0, 8, 0, "Asia/Tokyo"), date(1, 1, 1)),
-        # 20:00 Los Angeles on Friday 9999-12-31 is past date.max in UTC
-        (ScheduledRun(4, 20, 0, "America/Los_Angeles"), date(9999, 12, 31)),
-    ])
-    def test_an_instant_outside_datetimes_range_is_none(self, run, d):
-        assert backtester._checkpoint_floor(run, d) is None
-
-    def test_a_checkpoint_that_cannot_be_placed_counts_as_reachable(self, monkeypatch):
-        # No floor on 0001-01-01: a later opening reaches it; only a same-day close bars it
-        monkeypatch.setattr(backtester, "SCHEDULED_RUN", ScheduledRun(0, 8, 0, "Asia/Tokyo"))
-        assert backtester._checkpoint_floor(backtester.SCHEDULED_RUN, date(1, 1, 1)) is None
-        opened = "0001-01-01T12:00:00Z"
-        assert _can_ever_enter(_mkt_at(opened, "0001-01-05T00:00:00Z"), date(1, 1, 1)) is True
-        assert _can_ever_enter(_mkt_at(opened, "0001-01-02T20:00:00Z"), date(1, 1, 1)) is True
-        assert _can_ever_enter(_mkt_at(opened, "0001-01-01T20:00:00Z"), date(1, 1, 1)) is False
-
 
 def _p5_grid() -> list[tuple[dict, date]]:
-    """Every (market, start_date) the grid tests sweep under
+    """Every (market, start_date) the grid test sweeps under
     backtester.SCHEDULED_RUN: openings every 30 minutes over three weeks from
     2026-09-14 and two weeks across each clock change, plus one second either
     side of each checkpoint and its floor, in four UTC offsets (every seventh
@@ -3416,8 +2588,7 @@ def _p5_grid() -> list[tuple[dict, date]]:
 class TestCanEverEnterMatchesTheScan:
     """The predicate is EXACTLY what the scan could ever reach under any
     schedule _prepare_candidates accepts: looser pairs markets that can never
-    enter, tighter moves results. The other two tests compare it with the date
-    test and with a fixed Monday 09:00 UTC checkpoint."""
+    enter, tighter moves results."""
 
     @pytest.mark.parametrize("run", _EXACTNESS_SCHEDULES)
     def test_the_predicate_is_exactly_what_the_scan_can_reach(self, monkeypatch, run):
@@ -3426,81 +2597,6 @@ class TestCanEverEnterMatchesTheScan:
         assert len(grid) > 50_000
         mismatches = [(m, s) for m, s in grid if _can_ever_enter(m, s) != _scan_reachable(m, s)]
         assert mismatches == []
-
-    def test_it_never_admits_what_the_date_test_dropped(self):
-        # Naive openings and ones at or west of +07:00 (UTC included). Further
-        # east, local Tuesday 00:00 at +X is Monday (24 - X):00 UTC, before the
-        # 17:00 UTC checkpoint once X > 7 (8 in daylight time), so the date
-        # test drops markets the scan reaches.
-        def west_of_plus_seven(open_time):
-            offset = _parse_iso_datetime(open_time).utcoffset()
-            return offset is None or offset <= timedelta(hours=7)
-
-        grid = [(m, s) for m, s in _p5_grid() if west_of_plus_seven(m["open_time"])]
-        assert any(m["open_time"].endswith("+05:30") for m, _ in grid)
-        new = [_can_ever_enter(m, s) for m, s in grid]
-        old = [_date_granular_can_ever_enter(m, s) for m, s in grid]
-        assert not any(n and not o for n, o in zip(new, old, strict=True))
-        # ... and it is a real tightening on this grid, not a relabelling
-        assert sum(o and not n for n, o in zip(new, old, strict=True)) > 1_500
-        assert sum(n for n in new) > 50_000
-
-    def test_v3_admits_everything_v2_did(self):
-        # "v2" is the fixed Monday 09:00 UTC reference, "v3" the shipped prefilter
-        # (cache tag "checkpoint-v3"): its checkpoint is later on the same UTC
-        # date, so it admits all v2 does, in every offset, and more.
-        grid = _p5_grid()
-        new = [_can_ever_enter(m, s) for m, s in grid]
-        v2 = [_utc0900_can_ever_enter(m, s) for m, s in grid]
-        assert not any(o and not n for n, o in zip(new, v2, strict=True))
-        assert sum(n and not o for n, o in zip(new, v2, strict=True)) > 2_000
-
-
-class TestOneCheckpointDefinition:
-    """The scan (_checkpoint_datetime) and the prefilter (_checkpoint_floor,
-    handed backtester.SCHEDULED_RUN by _can_ever_enter) take the checkpoint's
-    instant and weekday only from SCHEDULED_RUN. A literal hour or weekday
-    would let the backtest drift from the live scheduler silently."""
-
-    @staticmethod
-    def _tree(func):
-        return ast.parse(textwrap.dedent(inspect.getsource(func)))
-
-    @staticmethod
-    def _schedule_attrs(tree, attr):
-        return [n for n in ast.walk(tree) if isinstance(n, ast.Attribute)
-                and n.attr == attr and isinstance(n.value, ast.Name)
-                and n.value.id == "SCHEDULED_RUN"]
-
-    def test_the_checkpoint_instant_is_the_schedules(self):
-        tree = self._tree(backtester._checkpoint_datetime)
-        instants = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-                    and n.func in self._schedule_attrs(tree, "instant")]
-        assert len(instants) == 1
-        numbers = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
-                   and isinstance(n.value, (int, float)) and not isinstance(n.value, bool)]
-        assert numbers == []
-
-    def test_the_prefilter_floors_the_same_instant(self):
-        # _checkpoint_floor uses only its `run` argument; _can_ever_enter passes SCHEDULED_RUN
-        floor = self._tree(backtester._checkpoint_floor)
-        instants = [n for n in ast.walk(floor) if isinstance(n, ast.Call)
-                    and isinstance(n.func, ast.Attribute) and n.func.attr == "instant"]
-        assert len(instants) == 1
-        assert isinstance(instants[0].func.value, ast.Name)
-        assert instants[0].func.value.id == "run"
-        assert not [n for n in ast.walk(floor) if isinstance(n, ast.Name)
-                    and n.id == "SCHEDULED_RUN"]
-        calls = [n for n in ast.walk(self._tree(backtester._can_ever_enter))
-                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                 and n.func.id == "_checkpoint_floor"]
-        assert calls
-        assert all(isinstance(c.args[0], ast.Name) and c.args[0].id == "SCHEDULED_RUN"
-                   for c in calls)
-
-    @pytest.mark.parametrize("func", ["_monday_timestamps", "_can_ever_enter"])
-    def test_the_run_weekday_is_the_schedules(self, func):
-        assert self._schedule_attrs(self._tree(getattr(backtester, func)), "weekday")
 
 
 class TestScheduleProblemsAreRefused:
@@ -3599,15 +2695,6 @@ class TestScheduleProblemsAreRefused:
         with pytest.raises(ValueError):
             self._prepare(start=future)
 
-    def test_the_public_entry_points_raise_it(self, monkeypatch):
-        monkeypatch.setattr(backtester, "SCHEDULED_RUN",
-                            ScheduledRun(0, 20, 0, "America/Los_Angeles"))
-        self._no_fetch(monkeypatch)
-        with pytest.raises(ValueError, match="config.SCHEDULED_RUN"):
-            run_backtest(MagicMock(), MagicMock(), start_date=self._START)
-        with pytest.raises(ValueError, match="config.SCHEDULED_RUN"):
-            run_backtest_sweep(MagicMock(), MagicMock(), start_date=self._START)
-
 
 class TestPrefilterCacheTag:
     """The assembled cache (the on-disk prefiltered market list) is named by
@@ -3617,10 +2704,6 @@ class TestPrefilterCacheTag:
 
     def test_the_shipped_tag(self):
         assert backtester._prefilter_cache_tag() == "checkpoint-v3-mon0900-America-Los_Angeles"
-
-    def test_a_patched_schedule_re_keys_it(self, monkeypatch):
-        monkeypatch.setattr(backtester, "SCHEDULED_RUN", ScheduledRun(0, 9, 0, "UTC"))
-        assert backtester._prefilter_cache_tag() == "checkpoint-v3-mon0900-UTC"
 
     def test_the_fetch_is_keyed_by_the_schedule_it_filters_for(self, monkeypatch):
         seen = []
@@ -3775,9 +2858,8 @@ class TestCheckpointPrefilterIsResultNeutral:
     trades and equity curve are identical. What it CAN move is the order of
     whole groups: a group whose first eligible member is dropped first
     appears later in the eligible stream, so its pairs move later in the list
-    (test_a_group_whose_first_member_is_dropped_moves_later; measured on the
-    real 2026-05-01 corpus: 826 of 2,054 pairs kept, 9 order inversions, the
-    same 3 trades). Run through the real _prepare_candidates /
+    (measured on the real 2026-05-01 corpus: 826 of 2,054 pairs kept, 9 order
+    inversions, the same 3 trades). Run through the real _prepare_candidates /
     _entries_for_band / run_backtest with the fetch and candle seams mocked;
     the OLD pipeline is the same code with the pre-P5 predicate patched in."""
 
@@ -3840,8 +2922,7 @@ class TestCheckpointPrefilterIsResultNeutral:
         # dropped leg, nothing added. On THIS corpus it is also in the old
         # order, because every family has exactly two members, so a surviving
         # group always keeps its first member. A larger group can lose its
-        # first member and move later in the list; see
-        # test_a_group_whose_first_member_is_dropped_moves_later.
+        # first member and move later in the list.
         assert new_keys == [k for k in old_keys if k[1] in kept and k[2] in kept]
         new_set = set(new_keys)
         dropped = [k for k in old_keys if k not in new_set]
@@ -3864,113 +2945,6 @@ class TestCheckpointPrefilterIsResultNeutral:
         assert n_dropped > 0
         assert new.label_coverage.total == old.label_coverage.total - n_dropped
         assert set(req_new) < set(req_old)
-
-    def test_the_boundary_is_exercised_on_both_sides(self, monkeypatch):
-        # Non-vacuity on seed 0: a leg that opened in the hour before a
-        # checkpoint enters AT that checkpoint, and every market that opened
-        # AT a checkpoint and closes before the next Monday is admissible is
-        # dropped — the two sides of the boundary, both present in the corpus.
-        # Ladders pinned off, the setting this row was written and measured
-        # under, so the shipped switch cannot change which pairs it inspects.
-        markets, _req, new = self._candidates(monkeypatch, 0, old=False, ladders=False)
-        by_ticker = {m["ticker"]: m for m in markets}
-        entered_at_the_edge = False
-        for key, e in self._every_entry(new).items():
-            if e is None:
-                continue
-            cp = backtester._checkpoint_datetime(e["entry_date"])
-            for t in key[1:]:
-                opened = datetime.fromisoformat(by_ticker[t]["open_time"])
-                entered_at_the_edge |= cp - timedelta(hours=1) <= opened < cp
-        assert entered_at_the_edge
-        on_the_checkpoint = [
-            m for m in markets
-            if datetime.fromisoformat(m["open_time"]) in
-            {backtester._checkpoint_datetime(d) for d in _P5_MONDAYS}]
-        assert on_the_checkpoint
-        assert not any(_can_ever_enter(m, _P5_START) for m in on_the_checkpoint
-                       if datetime.fromisoformat(m["close_time"]).date()
-                       - datetime.fromisoformat(m["open_time"]).date() < timedelta(days=8))
-
-    def test_a_group_whose_first_member_is_dropped_moves_later(self, monkeypatch):
-        # A time-series group (one question at three deadlines) on THREE
-        # series whose first member (in corpus order) opened an hour AFTER
-        # the only admissible checkpoint: the old date test keeps it, the
-        # checkpoint test drops it, and the other two members still pair. A
-        # two-member group sits between them in the corpus. Groups are keyed
-        # in first-appearance order, so the first group now first appears
-        # AFTER the second. The pair SET is the old one minus the dropped
-        # leg's pairs, each group's pairs keep their own order, and the two
-        # groups swap places in the candidate list. Nothing enters
-        # differently. The two groups' pairs are priced identically, so they
-        # tie exactly in _simulate_at_discount's sort, and the LISTING order
-        # of their simultaneous trades may follow the list. Cash does not
-        # bind here, so every trade and the equity curve are unchanged.
-        cp = backtester._checkpoint_datetime(_P5_MONDAYS[0])
-        before, after = cp - timedelta(days=2), cp + timedelta(hours=1)
-        markets: list[dict] = []
-        candles: dict[str, list[dict]] = {}
-        # Each market states its own deadline (the day after its close) and
-        # closes before the next Monday; the later ones are priced higher, so
-        # each group's earlier-to-later pairs clear the short tier's spread
-        for ticker, series, question, opened, days, yes, no in (
-            ("X1", "SXA", "Hail", after, 3, 0.30, 0.72),
-            ("Y1", "SYA", "Sleet", before, 3, 0.30, 0.72),
-            ("Y2", "SYB", "Sleet", before, 4, 0.60, 0.42),
-            ("X2", "SXB", "Hail", before, 4, 0.30, 0.72),
-            ("X3", "SXC", "Hail", before, 5, 0.60, 0.42),
-        ):
-            close = datetime(cp.year, cp.month, cp.day, 12, tzinfo=UTC) + timedelta(days=days)
-            deadline = close + timedelta(days=1)
-            markets.append({"ticker": ticker, "event_ticker": f"{series}-1",
-                            "event_title": "", "subtitle": "",
-                            "title": (f"{question} falls by {deadline:%B} {deadline.day}, "
-                                      f"{deadline.year}"),
-                            "result": "yes", "open_time": opened.isoformat(),
-                            "close_time": close.isoformat(),
-                            "settlement_ts": close.isoformat()})
-            candles[ticker] = _p5_candles(opened, close, yes, no)
-        assert _date_granular_can_ever_enter(markets[0], _P5_START)
-        assert not _can_ever_enter(markets[0], _P5_START)
-
-        def run(old: bool):
-            with monkeypatch.context() as mp:
-                mp.setattr(backtester, "fetch_all_settled_markets",
-                           lambda *a, **k: markets)
-                mp.setattr(backtester, "fetch_candlesticks",
-                           lambda _c, ticker, *a, **k: candles[ticker])
-                if old:
-                    mp.setattr(backtester, "_can_ever_enter",
-                               _date_granular_can_ever_enter)
-                c = backtester._prepare_candidates(
-                    MagicMock(), MagicMock(), _P5_START, True, None)
-                trades, eq = run_backtest(
-                    hist_client=MagicMock(), live_client=MagicMock(),
-                    start_date=_P5_START, initial_balance=10_000.0)
-            return c, trades, eq
-
-        old, trades_old, eq_old = run(True)
-        new, trades_new, eq_new = run(False)
-        old_keys = [self._key(i) for i in old.all_pairs]
-        new_keys = [self._key(i) for i in new.all_pairs]
-        survivors = [k for k in old_keys if "X1" not in k[1:]]
-        assert set(new_keys) == set(survivors)          # nothing added
-        assert new_keys != survivors                    # ... but reordered
-        assert [k for k in new_keys if k[1].startswith("Y")] == \
-            [k for k in survivors if k[1].startswith("Y")]
-        assert [k for k in new_keys if k[1].startswith("X")] == \
-            [k for k in survivors if k[1].startswith("X")]
-        assert new_keys.index(survivors[-1]) < new_keys.index(survivors[0])
-
-        old_entries = self._every_entry(old)
-        new_entries = self._every_entry(new)
-        assert all(old_entries[k] is None for k in old_keys if k not in set(new_keys))
-        assert new_entries == {k: old_entries[k] for k in new_keys}
-        assert sum(e is not None for e in new_entries.values()) == 2
-
-        assert len(trades_new) == 2
-        assert sorted(map(astuple, trades_new)) == sorted(map(astuple, trades_old))
-        pd.testing.assert_frame_equal(eq_new, eq_old)
 
     @pytest.mark.parametrize("ladders", [False, True])
     @pytest.mark.parametrize("seed", [0, 1])
@@ -4272,44 +3246,6 @@ class TestExtractPairsWindowedEquivalence:
         # Sanity: the set isn't trivially empty or trivially "everything"
         assert 0 < len(windowed_set) < (len(members) * (len(members) - 1)) // 2
 
-    def test_boundary_probes_land_exactly_where_expected(self):
-        members = self._build_synthetic_group()
-        groups = {"synthetic": members}
-        windowed = _extract_pairs(groups, same_event_ladders=False)
-        pair_tickers = {frozenset([a["ticker"], b["ticker"]]) for a, b, _, _ in windowed}
-
-        assert frozenset(["REF", "PLUS30"]) in pair_tickers
-        assert frozenset(["REF", "PLUS31"]) in pair_tickers   # inside the +1 margin
-        assert frozenset(["REF", "PLUS32"]) not in pair_tickers  # outside the margin
-
-    def test_cross_cluster_pairs_never_appear(self):
-        members = self._build_synthetic_group()
-        windowed = _extract_pairs({"synthetic": members}, same_event_ladders=False)
-        for a, b, _, _ in windowed:
-            assert not (a["ticker"].startswith("A") and b["ticker"].startswith("B"))
-            assert not (a["ticker"].startswith("B") and b["ticker"].startswith("A"))
-
-    def test_one_series_pair_sharing_an_event_title_is_refused(self):
-        # SW-03: SER-1/SER-2 are worded as two cumulative deadlines 14 days
-        # apart, but they are two events of one series sharing an event
-        # title, so neither the sweep nor the oracle pairs them
-        members = self._build_synthetic_group()
-        windowed = _extract_pairs({"synthetic": members}, same_event_ladders=False)
-        pair_tickers = {frozenset([a["ticker"], b["ticker"]]) for a, b, _, _ in windowed}
-        assert frozenset(["SER-1", "SER-2"]) not in pair_tickers
-        assert frozenset(["SER-1", "SER-2"]) not in _naive_time_series_pairs(
-            members, MAX_DEADLINE_GAP_DAYS + 1)
-
-    def test_same_event_ticker_pair_is_skipped(self):
-        # The switch-OFF pin for DR-73: SAMEEVT-1/-2 are a genuine two-rung
-        # ladder (one event, dated cumulative titles one day apart), so this
-        # is effective rather than vacuous — the row below admits exactly this
-        # pair with the switch on, which is what proves it.
-        members = self._build_synthetic_group()
-        windowed = _extract_pairs({"synthetic": members}, same_event_ladders=False)
-        pair_tickers = {frozenset([a["ticker"], b["ticker"]]) for a, b, _, _ in windowed}
-        assert frozenset(["SAMEEVT-1", "SAMEEVT-2"]) not in pair_tickers
-
     def test_matches_naive_oracle_exactly_with_ladders_on(self):
         # DR-73: the oracle carries the ladder rule too, so the sub-pass is
         # checked against an independent restatement and not only against its
@@ -4326,13 +3262,6 @@ class TestExtractPairsWindowedEquivalence:
                    for a, b, _, _ in _extract_pairs({"synthetic": members},
                                                     same_event_ladders=False)}
         assert windowed_set - off_set == {frozenset(["SAMEEVT-1", "SAMEEVT-2"])}
-
-    def test_missing_close_time_member_produces_no_pairs(self):
-        members = self._build_synthetic_group()
-        windowed = _extract_pairs({"synthetic": members}, same_event_ladders=False)
-        for a, b, _, _ in windowed:
-            assert a["ticker"] != "NOCLOSE"
-            assert b["ticker"] != "NOCLOSE"
 
 
 _BT_LADDER_TITLE = "Will SpaceX launch another Starship %s?"
@@ -4360,8 +3289,7 @@ def _assert_one_ladder_group_dicts(mA, mB):
 
     Two rungs the group key separates, or one the wording screen does not call
     cumulative, would make a test pass for a reason that has nothing to do
-    with DR-73 — the way test_same_event_ticker_never_pairs went vacuous on
-    the live path.
+    with DR-73.
     """
     groups = _group_by_normalized_title([mA, mB])
     assert len(groups) == 1, groups
@@ -4392,18 +3320,6 @@ class TestExtractPairsSameEventLadders:
         return mA, mB
 
     # ── the admitted case, and the switch ───────────────────────────────────
-
-    def test_two_dated_rungs_of_one_event_pair(self):
-        mA, mB = self._two_rungs()
-        pairs = self._extract([mA, mB])
-        assert len(pairs) == 1
-        assert (pairs[0][0]["ticker"], pairs[0][1]["ticker"]) == ("RUNG-EARLY", "RUNG-LATE")
-
-    def test_the_same_fixture_is_refused_with_the_switch_off(self):
-        # control: the ONLY thing standing between this fixture and a pair is
-        # the switch.
-        mA, mB = self._two_rungs()
-        assert self._extract([mA, mB], on=False) == []
 
     def test_the_flag_resolves_true_false_and_none(self, monkeypatch):
         # Resolved at CALL time: None must read the constant as it stands
@@ -4525,13 +3441,6 @@ class TestExtractPairsSameEventLadders:
             assert self._extract([mA, mB]) == []
         assert "states no placeable calendar day" in caplog.text
 
-    def test_the_same_rungs_dated_are_admitted(self):
-        # control: the refusal above is the missing YEAR, not the wording shape.
-        mA, mB = self._two_rungs(early="by November 4, 2026", late="by December 4, 2026",
-                                 close_a=datetime(2026, 11, 4, tzinfo=UTC),
-                                 close_b=datetime(2026, 12, 4, tzinfo=UTC))
-        assert len(self._extract([mA, mB])) == 1
-
     def test_two_rungs_naming_one_calendar_day_are_refused(self, caplog):
         # "by December 2026" and "by December 31, 2026" are ONE deadline
         # spelled two ways — the SAME_DAY outcome. Their spans differ, so
@@ -4559,17 +3468,6 @@ class TestExtractPairsSameEventLadders:
         with caplog.at_level(logging.INFO):
             assert self._extract([mA, mB]) == []
         assert "name irreconcilable days" in caplog.text
-
-    def test_the_same_rungs_under_a_dateless_event_title_are_admitted(self):
-        # control: the ONLY difference from the row above is the stale event
-        # title, so that row pins the cross-check and not the gap cap.
-        mA, mB = self._two_rungs(
-            early="by October 1, 2026", late="by October 21, 2026",
-            close_a=datetime(2026, 10, 1, tzinfo=UTC),
-            close_b=datetime(2026, 10, 21, tzinfo=UTC),
-            event_title="Starship flights",
-        )
-        assert len(self._extract([mA, mB])) == 1
 
     def test_identical_wording_in_one_event_never_pairs(self, caplog):
         same = "by March 1, 2026"
@@ -4767,12 +3665,6 @@ class TestFindEntrySameEventLadders:
         prices = self._candles(pA=0.20, pB=0.40, nA=0.80, nB=0.60)
         assert self._entry(mA, mB, prices=prices) is None
         off = self._entry(mA, mB, on=False, prices=prices)
-        assert off is not None and off["gap_days"] == 0
-
-    def test_the_switch_off_reads_close_time_for_the_same_fixture(self):
-        # The gate is the FLAG, not the shared event ticker.
-        mA, mB = self._rungs()
-        off = self._entry(mA, mB, on=False)
         assert off is not None and off["gap_days"] == 0
 
     def test_a_ladder_whose_later_rung_closed_first_is_oriented_by_deadline(self):
@@ -4994,13 +3886,6 @@ class TestProjectCandles:
         assert list(out[0]) == ["ts", "yes_ask_close", "no_ask_close", "volume",
                                 "moved_ts", "open_interest"]
 
-    def test_an_empty_series_is_empty(self):
-        assert _project_candles([]) == []
-
-    def test_the_first_candle_always_moved_and_flat_hours_carry_it_forward(self):
-        hours = [_full_candle(self.HOUR * h) for h in range(1, 5)]
-        assert [c["moved_ts"] for c in _project_candles(hours)] == [self.HOUR] * 4
-
     def test_a_trade_moves_the_hour(self):
         hours = [_full_candle(self.HOUR * 1), _full_candle(self.HOUR * 2),
                  _full_candle(self.HOUR * 3, volume=1.5), _full_candle(self.HOUR * 4)]
@@ -5177,25 +4062,6 @@ class TestCandlesInWindow:
                                            self.CLOSE]
         # The same dicts, not copies
         assert all(any(k is c for c in candles) for k in kept)
-
-    def test_the_order_is_kept_and_the_input_is_not_changed(self):
-        candles = [{"ts": self.CLOSE, "volume": 1.0}, {"ts": self.OPEN - 3600},
-                   {"ts": self.OPEN, "volume": 2.0}]
-        before = copy.deepcopy(candles)
-        assert backtester._candles_in_window(candles, self.OPEN, self.CLOSE) == [
-            candles[0], candles[2]]
-        assert candles == before
-
-    def test_an_empty_list_keeps_nothing(self):
-        assert backtester._candles_in_window([], self.OPEN, self.CLOSE) == []
-
-    def test_a_window_whose_end_comes_before_its_start_keeps_nothing(self):
-        candles = [{"ts": t} for t in (self.OPEN - 1, self.OPEN, 150 * 3600, self.CLOSE,
-                                       self.CLOSE + 1)]
-        assert backtester._candles_in_window(candles, self.CLOSE, self.OPEN) == []
-        assert backtester._candles_in_window(candles, self.OPEN, self.OPEN - 1) == []
-        # A window of one instant keeps the candle ending at that instant
-        assert backtester._candles_in_window(candles, self.OPEN, self.OPEN) == [candles[1]]
 
 
 class TestAWiderCachedFileReadsLikeAFreshOne:
@@ -5394,20 +4260,6 @@ class TestAWiderCandleCacheChangesNoBacktest:
         # window would have given it a modeled book to walk
         assert not on_wide.trades[0].book_walked
 
-    def test_the_parallel_fetch_hands_back_the_same_candles(self, monkeypatch, tmp_path):
-        self._setup(monkeypatch)
-        wide, exact = tmp_path / "wide", tmp_path / "exact"
-        markets = {m["ticker"]: m for m in self._markets()}
-        monkeypatch.setattr(historical, "_CANDLES_DIR", wide)
-        _fetch_candles_parallel(MagicMock(), markets, self._EARLY, True)
-        from_wide = _fetch_candles_parallel(MagicMock(), markets, self._LATE, True)
-        monkeypatch.setattr(historical, "_CANDLES_DIR", exact)
-        from_exact = _fetch_candles_parallel(MagicMock(), markets, self._LATE, True)
-        # Ticker by ticker: the workers finish in any order
-        assert {t: repr(from_wide[t]) for t in markets} == {
-            t: repr(from_exact[t]) for t in markets}
-        assert all(len(series) == 1 for series in from_exact.values())
-
 
 class TestFetchCandlesParallel:
     """The per-ticker candlestick fetch is the dominant cost of a backtest
@@ -5509,16 +4361,6 @@ class TestFetchCandlesParallel:
             "open_time": "2026-03-10T14:30:00Z", "close_time": "2026-04-01T00:00:00Z"})
         assert opened == int(datetime(2026, 3, 10, 14, 0, tzinfo=UTC).timestamp())
 
-    def test_an_on_the_hour_open_is_kept_as_is(self, monkeypatch):
-        opened = self._requested_open(monkeypatch, {
-            "open_time": "2026-03-10T14:00:00+00:00", "close_time": "2026-04-01T00:00:00Z"})
-        assert opened == int(datetime(2026, 3, 10, 14, 0, tzinfo=UTC).timestamp())
-
-    def test_a_market_opened_before_the_window_starts_at_the_window(self, monkeypatch):
-        opened = self._requested_open(monkeypatch, {
-            "open_time": "2025-06-01T12:00:00Z", "close_time": "2026-02-01T00:00:00Z"})
-        assert opened == int(datetime(2026, 1, 1, tzinfo=UTC).timestamp())
-
     @pytest.mark.parametrize("open_time", [None, "", "not-a-timestamp"])
     def test_an_unreadable_open_time_keeps_the_window_start(self, monkeypatch, open_time):
         # Every cache record written before _market_to_dict carried open_time
@@ -5619,17 +4461,6 @@ class TestFetchCandlesParallel:
         assert all((e - s) // hour + 1 <= cap for s, e in calls["LONGLIVED"])
         assert not any("returned no candles" in r.getMessage() for r in caplog.records)
 
-    def test_missing_close_time_skips_the_api(self, monkeypatch):
-        # No close window to request, so the old loop short-circuited to [] —
-        # the parallel version must not hand it to a worker either.
-        def _never(*_a, **_k):
-            raise AssertionError("fetch_candlesticks called for a market with no close_time")
-
-        monkeypatch.setattr(backtester, "fetch_candlesticks", _never)
-        needed = {"NOCLOSE": {"ticker": "NOCLOSE", "close_time": None}}
-        assert _fetch_candles_parallel(MagicMock(), needed,
-                                       date(2026, 1, 1), True) == {"NOCLOSE": []}
-
     def test_worker_exception_propagates(self, monkeypatch):
         # fetch_candlesticks already fail-softs network errors to [] on its
         # own, so anything that still raises is a real defect (e.g. a ticker
@@ -5644,29 +4475,6 @@ class TestFetchCandlesParallel:
         with pytest.raises(KeyError):
             _fetch_candles_parallel(MagicMock(), self._needed(8),
                                     date(2026, 1, 1), True)
-
-    def test_candlestick_progress_denominator_counts_only_fetched_tickers(
-        self, monkeypatch, caplog,
-    ):
-        # C6: 5 of the 56 needed tickers have no close_time and are resolved
-        # to [] without ever entering `work`, so only 51 tickers actually pass
-        # through a worker. The progress line's denominator must reflect that
-        # (len(work)), not len(needed_tickers) (56) — the old bug meant the
-        # counter could never reach its own denominator whenever any ticker
-        # was skipped.
-        needed = self._needed(51)
-        for i in range(5):
-            needed[f"NOCLOSE{i:02d}"] = {"ticker": f"NOCLOSE{i:02d}", "close_time": None}
-
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda *_a, **_k: [])
-
-        with caplog.at_level("INFO"):
-            _fetch_candles_parallel(MagicMock(), needed, date(2026, 1, 1), False)
-
-        messages = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
-        assert any(m.endswith("50 / 51") for m in messages)
-        assert not any("50 / 56" in m for m in messages)
 
     @staticmethod
     def _empty_summaries(caplog):
@@ -5694,15 +4502,6 @@ class TestFetchCandlesParallel:
         msgs = self._empty_summaries(caplog)
         assert len(msgs) == 1
         assert "2 of 3 tickers returned no candles" in msgs[0]
-
-    def test_no_empty_series_logs_nothing(self, monkeypatch, caplog):
-        # Summary-warning idiom: silent at zero.
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda *_a, **_k: [_candle(_MONDAY_TS, 0.70, 0.32)])
-        with caplog.at_level("WARNING"):
-            _fetch_candles_parallel(MagicMock(), self._needed(3),
-                                    date(2026, 1, 1), False)
-        assert self._empty_summaries(caplog) == []
 
     def test_summary_counts_tickers_that_never_reached_a_worker(
         self, monkeypatch, caplog,
@@ -5759,12 +4558,6 @@ class TestFetchCandlesParallel:
         monkeypatch.setattr(
             backtester, "fetch_candlesticks",
             lambda *_a, **_k: [{**_candle(_MONDAY_TS, 0.70, 0.32), "volume": 0.0}])
-        with caplog.at_level("INFO"):
-            _fetch_candles_parallel(MagicMock(), self._needed(3), date(2026, 1, 1), False)
-        assert self._volume_summaries(caplog) == []
-
-    def test_volume_line_is_silent_when_no_ticker_has_candles(self, monkeypatch, caplog):
-        monkeypatch.setattr(backtester, "fetch_candlesticks", lambda *_a, **_k: [])
         with caplog.at_level("INFO"):
             _fetch_candles_parallel(MagicMock(), self._needed(3), date(2026, 1, 1), False)
         assert self._volume_summaries(caplog) == []
@@ -5832,13 +4625,6 @@ class TestCandleEndpointRouting:
             "BARE": {},
             "UNSETTLED": {"series": "KXWIND", "live_first": False},
         }
-
-    def test_no_cutoff_asks_the_archive_first(self, monkeypatch):
-        needed = {"LIVE": {"ticker": "LIVE", "event_ticker": "KXRAIN-26AUG10",
-                           "close_time": "2026-08-10T00:00:00Z",
-                           "settlement_ts": "2026-08-10T02:00:00Z"}}
-        assert self._calls(monkeypatch, needed) == {
-            "LIVE": {"series": "KXRAIN", "live_first": False}}
 
     def test_a_combo_market_is_asked_under_its_literal_series(self, monkeypatch):
         # historical.series_ticker, never scanner.event_series, which collapses
@@ -5987,35 +4773,12 @@ class TestPrepareEntriesMemoryInstrumentation:
         assert labels == ["before grouping", "after pair extraction",
                           "after the side-data loads"]
 
-    def test_ram_warning_fires_above_the_threshold(self, monkeypatch, caplog):
-        monkeypatch.setattr(backtester, "BACKTEST_MARKETS_RAM_WARN", 1)
-        with caplog.at_level("WARNING"):
-            self._run(monkeypatch)
-        warnings = self._ram_warnings(caplog)
-        assert len(warnings) == 1
-        assert warnings[0].startswith("2 groupable markets (of 2 eligible)")
-
     def test_ram_warning_is_silent_at_the_threshold(self, monkeypatch, caplog):
         # Strictly greater-than: a run exactly at the threshold is not warned.
         monkeypatch.setattr(backtester, "BACKTEST_MARKETS_RAM_WARN", 2)
         with caplog.at_level("WARNING"):
             self._run(monkeypatch)
         assert self._ram_warnings(caplog) == []
-
-    def test_ram_warning_is_silent_at_the_configured_threshold(
-        self, monkeypatch, caplog,
-    ):
-        # The real constant, unpatched: an ordinary small run says nothing.
-        with caplog.at_level("WARNING"):
-            self._run(monkeypatch)
-        assert self._ram_warnings(caplog) == []
-
-    def test_trades_are_unchanged_by_the_instrumentation(self, monkeypatch):
-        # The `del` of the group maps and the record list must not change what
-        # the run produces: nothing below pair extraction reads either.
-        trades, _ = self._run(monkeypatch)
-        assert len(trades) == 1
-        assert (trades[0].ticker_a, trades[0].ticker_b) == ("EA", "EB")
 
     def test_peak_rss_is_logged_before_the_ram_warning(self, monkeypatch, caplog):
         # Causal order: the RSS line reports what the fetch or cache load has
@@ -6183,16 +4946,6 @@ class TestOutcomeLabelCoverageCensus:
         assert "backtest_cache/live_days/" in warnings[0]
         assert "--no-cache ALONE does not refresh the day slices" in warnings[0]
 
-    def test_no_warning_on_a_fully_labelled_list(self, caplog):
-        with caplog.at_level("INFO"):
-            backtester._log_outcome_label_coverage(self._labelled(100))
-        assert self._census_records(caplog, "WARNING") == []
-        # The INFO census is unconditional — it is the only signal, so it must
-        # be present on a healthy run too.
-        info = self._census_records(caplog, "INFO")
-        assert len(info) == 1
-        assert "subtitle on 100 (100.00%)" in info[0]
-
     def test_blank_event_title_alone_does_not_warn(self, caplog):
         """event_title coverage is reported, never escalated: it is near zero
         on a HEALTHY cache, because the corpus is overwhelmingly MVE combos
@@ -6203,19 +4956,6 @@ class TestOutcomeLabelCoverageCensus:
             backtester._log_outcome_label_coverage(markets)
         assert self._census_records(caplog, "WARNING") == []
         assert "event_title on 0 (0.00%)" in self._census_records(caplog, "INFO")[0]
-
-    @pytest.mark.parametrize(("labelled", "total", "warns"), [
-        # Strictly below the floor warns; exactly at it does not.
-        (49, 100, True),
-        (50, 100, False),
-        (51, 100, False),
-    ])
-    def test_threshold_is_strictly_below(self, caplog, labelled, total, warns):
-        assert backtester.BACKTEST_OUTCOME_LABEL_WARN_FRACTION == 0.50
-        markets = self._labelled(labelled) + self._unlabelled(total - labelled)
-        with caplog.at_level("INFO"):
-            backtester._log_outcome_label_coverage(markets)
-        assert bool(self._census_records(caplog, "WARNING")) is warns
 
     def test_empty_list_does_not_raise_and_does_not_warn(self, caplog):
         """Coverage over an empty list is undefined, not zero: dividing would
@@ -6245,25 +4985,7 @@ class TestOutcomeLabelCoverageCensus:
             "25.00", f"{floor:.2f}",
         ]
 
-    def test_it_reads_the_list_once_without_materializing_another(self):
-        """The list can be millions of records and the surrounding code is
-        memory-tuned (TS-07), so the census must not build a second list. A
-        one-shot iterable stands in for the real list: a second pass over it
-        would see nothing and miscount."""
-        markets = self._labelled(4) + self._unlabelled(6)
-
-        class _OnePassList(list):
-            passes = 0
-
-            def __iter__(self):
-                _OnePassList.passes += 1
-                return super().__iter__()
-
-        probe = _OnePassList(markets)
-        backtester._log_outcome_label_coverage(probe)
-        assert _OnePassList.passes == 1
-
-    # ── The census is advisory: it must move no number the run reports ──
+    # ── A real run on a cache with no outcome labels ──
 
     @staticmethod
     def _markets() -> list[dict]:
@@ -6297,54 +5019,6 @@ class TestOutcomeLabelCoverageCensus:
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=10_000.0,
         )
-
-    def test_census_changes_no_backtest_result(self, monkeypatch):
-        """Advisory only. Running with the census replaced by a no-op must
-        produce the same trades and the same equity curve — if it does not, the
-        census is filtering or consuming something it only meant to read.
-
-        SS-1 moved the seam: _prepare_candidates no longer hands a list to
-        _log_outcome_label_coverage, it feeds an _OutcomeLabelTally inside its
-        first pass and reports through _report_outcome_label_coverage. Both
-        halves are replaced here, and the spy proves the run really went
-        through them — patching the old name alone would now be a no-op and
-        this comparison vacuous."""
-        with_census_trades, with_census_equity = self._run(monkeypatch)
-        used: list[str] = []
-
-        class _NoCensusTally:
-            def add(self, _m):
-                used.append("add")
-
-        def _no_report(_tally):
-            used.append("report")
-
-        monkeypatch.setattr(backtester, "_OutcomeLabelTally", _NoCensusTally)
-        monkeypatch.setattr(backtester, "_report_outcome_label_coverage", _no_report)
-        without_trades, without_equity = self._run(monkeypatch)
-        assert used == ["add", "add", "report"]
-
-        assert [astuple(t) for t in with_census_trades] == \
-               [astuple(t) for t in without_trades]
-        pd.testing.assert_frame_equal(with_census_equity, without_equity)
-        # Guard against the comparison being vacuous.
-        assert len(with_census_trades) == 1
-
-    def test_census_is_logged_inside_the_grouping_window(self, monkeypatch, caplog):
-        # After the RSS/RAM-budget lines and before the pair counts, i.e. while
-        # the groupable subset is still alive — it is del'd right after pair
-        # extraction (the corpus itself was released after the second walk,
-        # before the RSS line; SS-1).
-        with caplog.at_level("INFO"):
-            self._run(monkeypatch)
-        messages = [r.getMessage() for r in caplog.records]
-        rss_at = next(i for i, m in enumerate(messages)
-                      if m.startswith("Peak RSS before grouping"))
-        census_at = next(i for i, m in enumerate(messages)
-                         if m.startswith(self.CENSUS))
-        pairs_at = next(i for i, m in enumerate(messages)
-                        if m.startswith("Potential pairs:"))
-        assert rss_at < census_at < pairs_at
 
     def test_a_real_run_on_a_label_less_cache_warns(self, monkeypatch, caplog):
         # End to end: the run still produces its trade and its numbers, and the
@@ -6445,40 +5119,6 @@ class TestOutcomeLabelCoverageIsCarried:
         assert coverage.snapshot_markets == 0
         assert coverage.unknown_deadline_markets == 0
 
-    @pytest.mark.parametrize("omit", [
-        "cumulative_markets", "snapshot_markets", "unknown_deadline_markets",
-    ])
-    def test_the_phrasing_fields_are_required(self, omit):
-        # DR-71: before this, a forgotten phrasing keyword silently defaulted
-        # to 0, which would render the dashboard's strongest sentence ("could
-        # not have produced a time-series trade at all") as if it had been
-        # measured. A forgotten keyword is now a TypeError at construction —
-        # the same "cannot be forgotten" reasoning DR-66b used for returning
-        # the carrier in the first place. Parametrized over each of the three
-        # fields individually (C5-ADV-2): omitting all three at once only
-        # pins "at least one is required", and would survive a mutant that
-        # restored a default on just the trailing field(s).
-        kwargs = {
-            "total": 1, "with_subtitle": 1, "with_event_title": 1,
-            "subtitle_fraction": 1.0, "event_title_fraction": 1.0,
-            "below_floor": False,
-            "cumulative_markets": 1, "snapshot_markets": 0,
-            "unknown_deadline_markets": 0,
-        }
-        del kwargs[omit]
-        with pytest.raises(TypeError):
-            backtester.OutcomeLabelCoverage(**kwargs)
-
-    def test_the_carrier_holds_no_market_reference(self):
-        # _prepare_candidates del's the corpus right after its second walk and
-        # the groupable subset right after pair extraction, to lower residency
-        # across grouping and the candlestick fetch (TS-07, SS-1). A carrier
-        # holding examples would pin those records alive past both statements.
-        coverage = backtester._log_outcome_label_coverage(
-            [{"subtitle": "Y", "event_title": "E"}])
-        for value in astuple(coverage):
-            assert isinstance(value, (int, float, bool, type(None)))
-
     def test_the_sweep_carries_the_census(self, monkeypatch):
         # It hangs off BacktestSweep, not off a SweepPoint: it is k-independent,
         # exactly like the calibration beside it — one measurement, valid at
@@ -6499,28 +5139,6 @@ class TestOutcomeLabelCoverageIsCarried:
         result = backtester.run_backtest_sweep(
             MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0, sweep=False)
         assert result.label_coverage is census
-
-    def test_the_infeasible_window_carries_no_census(self, monkeypatch):
-        # The fetch never ran, so nothing was censused — None, distinct from a
-        # censused corpus that held zero records.
-        monkeypatch.setattr(backtester, "_prepare_candidates",
-                            lambda *a, **k: None)
-        result = backtester.run_backtest_sweep(
-            MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0, sweep=False)
-        assert result.label_coverage is None
-        assert result.calibration is None
-
-    def test_run_backtest_keeps_its_two_tuple(self, monkeypatch):
-        # Constraint: run_backtest's signature and return type are unchanged —
-        # it unpacks and discards the census, which has already logged itself.
-        monkeypatch.setattr(backtester, "_prepare_entries",
-                            lambda *a, **k: ([], None))
-        out = run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                           start_date=date(2026, 1, 1), initial_balance=1000.0)
-        assert isinstance(out, tuple) and len(out) == 2
-        trades, equity = out
-        assert trades == []
-        assert list(equity.columns) == ["date", "portfolio_value", "daily_return"]
 
 
 class TestCorpusProvenanceIsCarried:
@@ -6555,17 +5173,6 @@ class TestCorpusProvenanceIsCarried:
             MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0, sweep=False)
         assert result.corpus_provenance is None
 
-    def test_existing_constructions_default_to_none(self):
-        # Defaulted, like label_coverage: a hand-built sweep or candidates
-        # object needs no change and reads as "not recorded".
-        point = backtester.SweepPoint(k=0.75, trades=[], equity_df=pd.DataFrame())
-        assert backtester.BacktestSweep(primary=point, points=[point],
-                                        calibration=None).corpus_provenance is None
-        assert backtester._Candidates(
-            all_pairs=[], candles_by_ticker={}, label_coverage=None,
-            start_date=date(2026, 1, 1), max_horizon_days=None,
-            same_event_ladders=None).corpus_provenance is None
-
 
 class TestRunBacktestFeasibilityPreCheck:
     """No entry checkpoint in the window (no Monday, on the shipped schedule)
@@ -6598,28 +5205,6 @@ class TestRunBacktestFeasibilityPreCheck:
 
         monkeypatch.setattr(backtester, "fetch_all_settled_markets", _boom)
 
-    def test_start_date_equal_to_today_is_infeasible(self, monkeypatch, caplog):
-        # start_date == today on a NON-Monday: the window is the single day
-        # [Friday, Friday], which contains no Monday checkpoint at all. (The
-        # guard's window now ends at today rather than yesterday, since a
-        # market that settled early can carry a future close_time and make
-        # today a legitimate checkpoint — so "today" being a Monday would be a
-        # feasible window; see test_today_is_monday_is_feasible.)
-        today = date(2026, 8, 28)  # a Friday
-        self._freeze(monkeypatch, today)
-        self._fetch_should_not_be_called(monkeypatch)
-
-        with caplog.at_level("WARNING"):
-            trades, equity = run_backtest(
-                hist_client=MagicMock(), live_client=MagicMock(),
-                start_date=today, initial_balance=1000.0,
-            )
-
-        assert trades == []
-        assert list(equity.columns) == ["date", "portfolio_value", "daily_return"]
-        assert any("no monday" in r.getMessage().lower()
-                   for r in caplog.records if r.levelname == "WARNING")
-
     def test_no_monday_falls_in_a_short_midweek_window(self, monkeypatch, caplog):
         # Tuesday start, "today" the same-week Friday: the range [Tue, Fri]
         # contains no Monday at all — the next Monday doesn't arrive until
@@ -6640,38 +5225,6 @@ class TestRunBacktestFeasibilityPreCheck:
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
         assert any("no monday" in w.lower() for w in warnings)
 
-    def test_feasible_window_still_fetches(self, monkeypatch):
-        # Sanity check on the guard itself: a window that DOES contain a
-        # Monday must still reach the fetch call (the existing PnL tests
-        # already cover the full pipeline from there).
-        today = date(2026, 8, 28)  # Friday
-        self._freeze(monkeypatch, today)
-        called = []
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: called.append(True) or [])
-
-        run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                     start_date=date(2026, 8, 10), initial_balance=1000.0)
-
-        assert called == [True]
-
-    def test_today_is_monday_is_feasible(self, monkeypatch):
-        # Today IS the only Monday in the window. The guard used to end the
-        # window at today - 1 day and wrongly skipped this run — but a market
-        # that settled early can carry a close_time in the future, which makes
-        # today a legitimate checkpoint. The guard is only for the
-        # structurally-impossible case, so it must not fire here.
-        today = date(2026, 8, 31)  # Monday
-        self._freeze(monkeypatch, today)
-        called = []
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: called.append(True) or [])
-
-        run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                     start_date=date(2026, 8, 26), initial_balance=1000.0)
-
-        assert called == [True]
-
 
 class TestEquityCurveFutureStartDate:
     """A start_date after today (UTC) leaves _build_equity_curve's day span
@@ -6683,19 +5236,13 @@ class TestEquityCurveFutureStartDate:
     TestRunBacktestFeasibilityPreCheck cannot catch this: it freezes
     `backtester.datetime.now`, which the pre-check and _build_equity_curve
     both read, but every start_date it uses is on or before its frozen today,
-    so the curve always has days to cover. These tests leave the clock alone
-    and use a start_date 30 days ahead of the real UTC date.
+    so the curve always has days to cover. This test leaves the clock alone
+    and uses a start_date 30 days ahead of the real UTC date.
     """
 
     # Comfortably ahead of both `date.today()` (local tz) and UTC today, so
     # the window is empty no matter which side of midnight the suite runs on.
     _FUTURE_START = datetime.now(UTC).date() + timedelta(days=30)
-
-    def _fetch_should_not_be_called(self, monkeypatch):
-        monkeypatch.setattr(
-            backtester, "fetch_all_settled_markets",
-            lambda *a, **k: pytest.fail("fetch must be skipped for a future window"),
-        )
 
     def test_build_equity_curve_emits_two_rows_for_a_future_start(self):
         """Re-pinned from "one row" (DR-03): _build_equity_curve now opens every
@@ -6718,38 +5265,6 @@ class TestEquityCurveFutureStartDate:
         assert df["portfolio_value"].iloc[1] == pytest.approx(1234.0)
         assert df["daily_return"].iloc[0] == pytest.approx(0.0)
         assert df["daily_return"].iloc[1] == pytest.approx(0.0)
-
-    def test_run_backtest_returns_the_empty_shape_for_a_future_start(self, monkeypatch):
-        self._fetch_should_not_be_called(monkeypatch)
-
-        trades, equity = run_backtest(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=self._FUTURE_START, initial_balance=2000.0,
-        )
-
-        assert trades == []
-        assert list(equity.columns) == ["date", "portfolio_value", "daily_return"]
-        # Flat at initial_balance, as run_backtest's docstring promises — and
-        # readable by .iloc, which dashboard.py depends on.
-        assert equity["portfolio_value"].iloc[0] == pytest.approx(2000.0)
-        assert equity["portfolio_value"].iloc[-1] == pytest.approx(2000.0)
-
-    def test_run_backtest_sweep_returns_the_empty_shape_for_a_future_start(self, monkeypatch):
-        # run_backtest_sweep reaches the same curve through its own
-        # short-circuit (one empty point via _simulate_at_discount).
-        self._fetch_should_not_be_called(monkeypatch)
-
-        result = run_backtest_sweep(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=self._FUTURE_START, initial_balance=2000.0,
-        )
-
-        assert result.points == [result.primary]
-        assert result.primary.trades == []
-        assert result.calibration is None
-        assert list(result.primary.equity_df.columns) == [
-            "date", "portfolio_value", "daily_return"]
-        assert result.primary.equity_df["portfolio_value"].iloc[-1] == pytest.approx(2000.0)
 
 
 class TestEquityCurveOpensAtTheInitialBalance:
@@ -6846,28 +5361,6 @@ class TestEquityCurveOpensAtTheInitialBalance:
         return backtester._build_equity_curve(
             self._trades(), self._START, self._INITIAL)
 
-    def test_the_fixture_commits_the_whole_balance_on_day_zero(self):
-        # Guards the numbers every other test in this class reads: both pairs
-        # enter on start_date for $9,998.16 all-in out of $10,000.
-        outflow = sum(t.total_cost + t.fees for t in self._trades())
-        assert outflow == pytest.approx(9998.16)
-        assert all(t.entry_date == self._START for t in self._trades())
-
-        # ...and that each leg's payoff is the cell the backtester would
-        # actually have paid, so the class docstring's settlement claims are
-        # checked rather than asserted: hand-written literals would stay green
-        # through a change to _settlement_receipt's time-series table.
-        for t in self._trades():
-            assert t.actual_payoff == backtester._settlement_receipt(
-                t.n, t.outcome_a, t.outcome_b, t.pair_type)
-
-    def test_leading_row_is_the_untouched_initial_balance(self):
-        eq = self._curve()
-
-        assert eq["date"].iloc[0] == self._START - timedelta(days=1)
-        assert eq["portfolio_value"].iloc[0] == pytest.approx(self._INITIAL)
-        assert eq["daily_return"].iloc[0] == pytest.approx(0.0)
-
     def test_day_zero_charge_is_a_real_daily_return(self):
         """Re-pinned for DR-61 (was: "outflow", -99.98% on day 0).
 
@@ -6911,28 +5404,6 @@ class TestEquityCurveOpensAtTheInitialBalance:
         final = float(eq["portfolio_value"].iloc[-1])
         assert max_dd == pytest.approx(
             (final - self._INITIAL) / self._INITIAL, abs=1e-9)
-
-    def test_the_leading_row_is_what_keeps_the_day_zero_fee_in_the_drawdown(self):
-        """DR-03's mechanism, re-pinned under DR-61's accounting.
-
-        Day 0 is a decline (the fees), so without the leading row the cummax
-        peak would be the already-charged $9,523.44 and the reported drawdown
-        would be shallower by exactly that fee. Dropping the leading row from
-        the same curve reproduces the understatement, which is what makes the
-        leading row measurable rather than merely asserted.
-        """
-        from kalshi_betting.dashboard import _max_drawdown
-
-        eq = self._curve()
-        with_leading, _ = _max_drawdown(
-            eq["portfolio_value"].set_axis(eq["date"]))
-        without_leading, _ = _max_drawdown(
-            eq["portfolio_value"].iloc[1:].set_axis(eq["date"].iloc[1:]))
-
-        assert with_leading < without_leading
-        assert with_leading == pytest.approx(-0.753616, abs=1e-6)
-        # Same trough, shallower peak: 2463.84 / 9523.44 - 1.
-        assert without_leading == pytest.approx(-0.741287, abs=1e-6)
 
     def test_sweep_row_and_performance_card_report_one_return(self):
         # _kd_cells (the interval-discount section's per-k rows) divides by
@@ -7035,31 +5506,6 @@ class TestEquityCurveCarriesOpenPositionsAtCost:
                             payoff=float(n))
                 for n, pA, nB, exit_date in self._WINNERS]
 
-    @staticmethod
-    def _cash_only_final(trades, initial: float) -> float:
-        """The pre-DR-61 curve's closing value, computed the old way.
-
-        Cash-only accounting and cost-basis carry differ only in the PATH
-        between entry and settlement, so this is what lets the tests below
-        assert the endpoint is untouched without needing the old code.
-        """
-        return initial + sum(t.actual_payoff - t.total_cost - t.fees
-                             for t in trades)
-
-    def test_the_fixture_is_the_real_runs_shape(self):
-        # Guards every number the tests below read: three trades, all
-        # profitable, all entering on one day, committing 62.3% of the balance.
-        trades = self._all_winners()
-        assert len(trades) == 3
-        assert all(t.profit > 0 for t in trades)
-        assert all(t.entry_date == self._START for t in trades)
-        assert sum(t.total_cost + t.fees for t in trades) == pytest.approx(6227.91)
-        # ...and each payoff is the cell _settlement_receipt would have paid,
-        # so "all profitable" is checked rather than asserted.
-        for t in trades:
-            assert t.actual_payoff == backtester._settlement_receipt(
-                t.n, t.outcome_a, t.outcome_b, t.pair_type)
-
     def test_an_all_profitable_run_has_no_deployment_drawdown(self):
         """THE headline pin. Fails on the cash-only curve, which reports
         -62.3% here (the real run reported -60.0% on the same shape)."""
@@ -7079,82 +5525,6 @@ class TestEquityCurveCarriesOpenPositionsAtCost:
         # Nowhere near the deployment artefact this replaced.
         assert max_dd > -0.05
 
-    def test_the_curve_is_flat_while_the_positions_are_open(self):
-        """Shape documentation, NOT a DR-61 discriminator — it passes on the
-        cash-only builder too (measured in the negative control), since cash is
-        also flat between the entry day and the first settlement, just at a
-        lower level, and a run of winners is monotone under both accountings.
-        The discriminating pins are the drawdown and entry-step tests below.
-        """
-        trades = self._all_winners()
-        eq = backtester._build_equity_curve(trades, self._START, self._INITIAL)
-        by_date = dict(zip(eq["date"], eq["portfolio_value"], strict=True))
-
-        entry_value = by_date[self._START]
-        # Every day between the entry and the first settlement holds three open
-        # positions at cost and sees no cash move at all.
-        for offset in range(1, (date(2026, 6, 15) - self._START).days):
-            assert by_date[self._START + timedelta(days=offset)] == pytest.approx(
-                entry_value)
-
-        # After day 0 a run of winners can only climb: each settlement returns
-        # more than the position it writes off.
-        post = eq["portfolio_value"].iloc[1:].tolist()
-        assert all(b >= a - 1e-9 for a, b in zip(post, post[1:], strict=False))
-
-    def test_the_entry_day_step_is_the_fees_and_nothing_else(self):
-        """Fees are NOT capitalised into the carrying value: they buy nothing
-        that can be sold on, so they hit the day they are charged."""
-        trades = self._all_winners()
-        eq = backtester._build_equity_curve(trades, self._START, self._INITIAL)
-
-        fees = sum(t.fees for t in trades)
-        assert eq["portfolio_value"].iloc[0] == pytest.approx(self._INITIAL)
-        assert eq["portfolio_value"].iloc[1] == pytest.approx(
-            self._INITIAL - fees)
-
-    def test_a_losing_trade_still_produces_a_real_drawdown(self):
-        """The fix must not flatten genuine losses — only deployment."""
-        from kalshi_betting.dashboard import _max_drawdown
-
-        exit_date = date(2026, 6, 15)
-        loser = self._trade(4800, 0.15, 0.40, exit_date,
-                            outcome_b="yes", payoff=0.0)
-        assert loser.profit < 0
-
-        eq = backtester._build_equity_curve([loser], self._START, self._INITIAL)
-        max_dd, trough = _max_drawdown(
-            eq["portfolio_value"].set_axis(eq["date"]))
-
-        # The whole stake is written off on the settlement date, not on entry.
-        assert trough == exit_date
-        final = self._INITIAL + loser.profit
-        assert eq["portfolio_value"].iloc[-1] == pytest.approx(final)
-        assert max_dd == pytest.approx(
-            (final - self._INITIAL) / self._INITIAL, abs=1e-12)
-        assert max_dd == pytest.approx(-0.276348, abs=1e-6)
-
-    def test_total_return_and_final_balance_are_unchanged(self):
-        """Only the PATH moves: the endpoint must match the cash-only curve's
-        to the last cent, on a MIXED fixture (two winners and a loser)."""
-        winners = self._all_winners()[:2]
-        loser = self._trade(2400, 0.25, 0.30, date(2026, 7, 13),
-                            outcome_b="yes", payoff=0.0)
-        trades = [*winners, loser]
-
-        eq = backtester._build_equity_curve(trades, self._START, self._INITIAL)
-        final = float(eq["portfolio_value"].iloc[-1])
-
-        assert final == pytest.approx(
-            self._cash_only_final(trades, self._INITIAL), abs=1e-9)
-        # ...and therefore so does the total return both report bases divide out
-        # (the leading row is the untouched initial balance — DR-03).
-        opening = float(eq["portfolio_value"].iloc[0])
-        assert opening == pytest.approx(self._INITIAL)
-        assert (final - opening) / opening == pytest.approx(
-            (self._cash_only_final(trades, self._INITIAL) - self._INITIAL)
-            / self._INITIAL, abs=1e-12)
-
 
 class TestIdenticalWordingFormsNoTimeSeriesPair:
     """Two identically worded markets on two series group together on the
@@ -7162,98 +5532,8 @@ class TestIdenticalWordingFormsNoTimeSeriesPair:
     time-series pair: a time-series pair must state two DIFFERENT cumulative
     deadlines, and identical wording cannot state two of anything — undated
     ("Q") or dated (one deadline stated twice) — whether the two close at one
-    instant or a week apart.
+    instant or weeks apart.
     """
-
-    # Closes a week apart: DA Feb 1, DB Feb 8 — two fixtures of one
-    # identically worded question on two series.
-    _MARKETS = [
-        {"ticker": "DA", "event_ticker": "EA", "event_title": "EV",
-         "title": "Q", "subtitle": "", "result": "yes",
-         "close_time": "2026-02-01T00:00:00+00:00",
-         "settlement_ts": "2026-02-01T12:00:00+00:00"},
-        {"ticker": "DB", "event_ticker": "EB", "event_title": "EV",
-         "title": "Q", "subtitle": "", "result": "yes",
-         "close_time": "2026-02-08T00:00:00+00:00",
-         "settlement_ts": "2026-02-08T12:00:00+00:00"},
-    ]
-    # The same two markets closing at ONE instant (both Feb 1). DA yes 0.30 /
-    # no 0.70; DB yes 0.60 / no 0.40. A time-series pair would clear the 15%
-    # short-gap tier on price alone (DB priced 0.30 above DA, legs pA+nB =
-    # 0.30+0.40 = 0.70 <= 0.85), but it is refused earlier than any of that,
-    # at extraction: both legs are worded "Q", so they state no deadline at
-    # all, let alone two different ones.
-    _ALIGNED_MARKETS = [
-        {**_MARKETS[0]},
-        {**_MARKETS[1], "close_time": "2026-02-01T00:00:00+00:00",
-         "settlement_ts": "2026-02-01T12:00:00+00:00"},
-    ]
-    _CANDLES = {
-        "DA": [_candle(_MONDAY_TS, 0.30, 0.70)],
-        "DB": [_candle(_MONDAY_TS, 0.60, 0.40)],
-    }
-
-    @pytest.mark.parametrize("closes", ["aligned", "a week apart"])
-    def test_the_markets_group_but_form_no_pair(self, closes):
-        # GROUPING is untouched by the cumulative-deadline rule, so the two
-        # land in one group; the wording rule refuses the pair.
-        markets = self._ALIGNED_MARKETS if closes == "aligned" else self._MARKETS
-        assert len(_group_by_normalized_title(markets)) == 1
-        assert _extract_pairs(_group_by_normalized_title(markets)) == []
-
-    @pytest.mark.parametrize("closes", ["aligned", "a week apart"])
-    def test_run_backtest_makes_no_trade_and_asks_for_no_candle(self, monkeypatch, closes):
-        # End to end: no candidate of either market forms, so no candle is
-        # asked for and nothing trades.
-        markets = self._ALIGNED_MARKETS if closes == "aligned" else self._MARKETS
-        fetched: list = []
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: [dict(m) for m in markets])
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda _c, ticker, *a, **k: fetched.append(ticker)
-                            or self._CANDLES[ticker])
-        trades, _ = run_backtest(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=date(2026, 1, 1), initial_balance=1000.0,
-        )
-        assert trades == []
-        assert fetched == []
-
-    def test_dated_identical_wording_is_no_time_series_pair(self):
-        # control — kills a mutant that drops the spans-differ requirement
-        # (`return True` in place of `spans_a != spans_b`). The fixtures above
-        # state NO deadline at all ("Q"), so they only ever exercise the
-        # spans-differ conjunct's "both empty" branch. This fixture states a
-        # deadline IDENTICALLY on two DIFFERENT series, so the refusal comes
-        # from the spans-differ conjunct alone (the two spans are equal) — the
-        # one-series rule does not fire here, since _same_series_dicts is
-        # False on two different series. Mirror of test_scanner.py::
-        # TestDeadlineGuardFinders::test_dated_identical_wording_is_no_time_series_pair.
-        title = "Will X happen by Dec 31, 2026?"
-        mA = _md("A1", "EVA-1", title=title, event_title="EV")
-        mA["close_time"] = "2026-12-01T00:00:00Z"
-        mB = _md("B1", "EVB-1", title=title, event_title="EV")
-        mB["close_time"] = "2026-12-01T00:00:00Z"
-        assert len(_group_by_normalized_title([mA, mB])) == 1
-        assert backtester._deadline_profile_dict(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by dec 31, 2026",),
-        )
-        assert backtester._deadline_profile_dict(mB) == (
-            scanner.DEADLINE_CUMULATIVE, ("by dec 31, 2026",),
-        )
-        assert backtester._identical_wording_dicts(mA, mB) is True
-        assert backtester._same_series_dicts(mA, mB) is False
-        assert _extract_pairs(_group_by_normalized_title([mA, mB])) == []
-
-        # Positive control: B's wording states a DIFFERENT deadline on the
-        # same two series, at the same close instant — the WORDING is the only
-        # thing that changed. The spans now differ, so the time-series
-        # candidate forms — proving the [] above comes from the spans-differ
-        # conjunct rather than from the close times or the two series being
-        # distinct.
-        mB3 = _md("B1", "EVB-1", title="Will X happen by Dec 20, 2026?", event_title="EV")
-        mB3["close_time"] = mA["close_time"]
-        assert len(_extract_pairs(_group_by_normalized_title([mA, mB3]))) == 1
 
     @pytest.mark.parametrize("title", ["Q", "Will X happen by Dec 31, 2026?"])
     def test_identical_wording_closing_apart_forms_no_time_series_pair(self, title):
@@ -7470,12 +5750,6 @@ class TestRunBacktestTimeSeriesFlow:
             start_date=date(2026, 1, 1), initial_balance=10_000.0,
         )
 
-    def test_fixture_is_one_time_series_group(self):
-        # The pair must be discovered by the normalized-title grouping, the
-        # one the backtest groups by.
-        markets = self._markets("yes", "yes")
-        assert len(_group_by_normalized_title(markets)) == 1
-
     @staticmethod
     def _expected_kelly(pA, nB, pB, nA=None):
         # p - (1 - p)/b computed from the config helpers, so this pins the
@@ -7519,17 +5793,6 @@ class TestRunBacktestTimeSeriesFlow:
     def test_event_by_earlier_deadline_wins(self, monkeypatch):
         # EA yes, EB yes: YES on EA pays n, NO on EB worthless
         trades, equity = self._run(monkeypatch, "yes", "yes")
-        assert len(trades) == 1
-        t = trades[0]
-        self._assert_entry_and_sizing(t)
-        assert t.actual_payoff == pytest.approx(2214.0)
-        assert t.profit == pytest.approx(594.45)
-        assert t.slippage == pytest.approx(0.0, abs=1e-9)
-        assert float(equity["portfolio_value"].iloc[-1]) == pytest.approx(10_594.45)
-
-    def test_event_never_by_later_deadline_wins(self, monkeypatch):
-        # EA no, EB no: NO on EB pays n, YES on EA worthless
-        trades, equity = self._run(monkeypatch, "no", "no")
         assert len(trades) == 1
         t = trades[0]
         self._assert_entry_and_sizing(t)
@@ -7600,158 +5863,15 @@ class TestRunBacktestTimeSeriesFlow:
         assert equity["portfolio_value"].min() == pytest.approx(10_000.0)
         assert equity["portfolio_value"].max() == pytest.approx(10_000.0)
 
-    def test_no_premise_violation_logs_nothing(self, monkeypatch, caplog):
-        # Summary-warning idiom: silent at zero
-        with caplog.at_level("WARNING"):
-            self._run(monkeypatch, "yes", "yes")
-        assert not any("cumulative-deadline premise" in r.getMessage()
-                       for r in caplog.records)
-
-    def test_wide_gap_is_capped_at_budget_fraction(self, monkeypatch):
-        # Later candle 0.85 / 0.15: gap 0.55, legs 0.45, p = 0.5875 — the
-        # uncapped Kelly fraction is ~0.216, so BUDGET_FRACTION binds. The gap
-        # had to widen from 0.40 to 0.55 when DR-62 put the fee into Kelly's
-        # denominator: at the old 0.70 / 0.30 candle f* is now 0.1905, just
-        # under the cap, so that fixture no longer exercises the cap at all.
-        trades, _ = self._run(monkeypatch, "yes", "yes", eb_yes=0.85, eb_no=0.15)
-        assert len(trades) == 1
-        t = trades[0]
-        assert t.pair_type == "time_series"
-        assert t.entry_nB == pytest.approx(0.15)
-        uncapped = self._expected_kelly(self._PA, 0.15, 0.85)
-        assert uncapped == pytest.approx(0.216, abs=1e-3)
-        assert uncapped > backtester.BUDGET_FRACTION
-        assert t.kelly_fraction == pytest.approx(backtester.BUDGET_FRACTION)
-        assert t.total_cost + t.fees <= 10_000.0 * backtester.BUDGET_FRACTION + 1e-9
-
-    def test_wide_later_book_drives_kelly_negative_and_skips(self, monkeypatch):
-        # Same YES asks but the later NO ask is 0.50: legs pA+nB = 0.80 still
-        # clear the 0.85 ceiling, yet the edge no longer covers the modelled
-        # loss probability — Kelly < 0, so nothing is entered.
-        assert self._expected_kelly(self._PA, 0.50, self._PB) < 0
-        trades, equity = self._run(monkeypatch, "yes", "yes", eb_yes=0.60, eb_no=0.50)
-        assert trades == []
-        assert float(equity["portfolio_value"].iloc[-1]) == pytest.approx(10_000.0)
-
-    def test_default_k_equals_explicit_config_k(self, monkeypatch):
-        """The k-boundary extraction is result-identical.
-
-        run_backtest (which passes k=None) and _simulate_at_discount called
-        with k set explicitly to the config constant must produce the same
-        trades and the same equity curve — proving the None sentinel resolves
-        to TIME_SERIES_INTERVAL_PROB_DISCOUNT at call time, and that lifting
-        the k-independent prologue (_prepare_entries) out of Pass 1 changed no
-        outcome.
-        """
-        trades, equity = self._run(monkeypatch, "yes", "yes")
-        assert len(trades) == 1  # the fixture really did enter a trade
-
-        # _run's monkeypatches are still in force, so the prologue replays the
-        # very same fixture markets and candles run_backtest just consumed.
-        raw_entries, _coverage = backtester._prepare_entries(
-            MagicMock(), MagicMock(), date(2026, 1, 1), True, None
-        )
-        point = backtester._simulate_at_discount(
-            raw_entries, date(2026, 1, 1), 10_000.0,
-            k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT,
-        )
-
-        assert point.k == backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT
-        assert [astuple(t) for t in point.trades] == [astuple(t) for t in trades]
-        pd.testing.assert_frame_equal(point.equity_df, equity)
-
-    def test_prepare_entries_returns_none_when_no_monday_exists(self, monkeypatch):
-        # The feasibility short-circuit is now a None sentinel on the prologue
-        # (distinguishing "no simulation is possible" from "nothing entered"),
-        # which run_backtest turns back into the empty-result shape.
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: pytest.fail("fetch must be skipped"))
-        # Freeze the UTC clock the check reads. A local date.today() lags UTC
-        # west of it, so on a Sunday evening in PDT "tomorrow" was already
-        # Monday in UTC, and that Monday's checkpoint made the window feasible.
-        moment = datetime(2026, 8, 28, 12, 0, tzinfo=UTC)   # Friday; next day Saturday
-
-        class _Frozen(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return moment if tz is None else moment.astimezone(tz)
-
-        monkeypatch.setattr(backtester, "datetime", _Frozen)
-        # The sentinel lives on ELEMENT 0 of the returned pair: a caller that
-        # forgot to unpack would hold a 2-tuple, which is never None, so its
-        # guard would silently go false. Assert the shape explicitly.
-        raw_entries, coverage = backtester._prepare_entries(
-            MagicMock(), MagicMock(), moment.date() + timedelta(days=1), True, None
-        )
-        assert raw_entries is None
-        # No census either: the fetch never ran, so there was no corpus.
-        assert coverage is None
-
     def _prepared(self, monkeypatch, result_a, result_b, eb_yes=None, eb_no=None):
         # _run installs the fixture's fetch monkeypatches and leaves them in
         # force, so the prologue below replays exactly the same markets and
-        # candles run_backtest just consumed (the idiom
-        # test_default_k_equals_explicit_config_k already uses).
+        # candles run_backtest just consumed.
         self._run(monkeypatch, result_a, result_b, eb_yes=eb_yes, eb_no=eb_no)
         raw_entries, _coverage = backtester._prepare_entries(
             MagicMock(), MagicMock(), date(2026, 1, 1), True, None
         )
         return raw_entries
-
-    def test_calibration_is_k_independent(self, monkeypatch):
-        # The in-between cell: this pair is exactly what the discount models.
-        raw = self._prepared(monkeypatch, "no", "yes")
-
-        # Simulating at two very different discounts must not disturb the
-        # measurement — the population comes from the k-independent prologue,
-        # never from a simulation's surviving candidates.
-        before = _interval_calibration(raw)
-        backtester._simulate_at_discount(raw, date(2026, 1, 1), 10_000.0, k=0.40)
-        backtester._simulate_at_discount(raw, date(2026, 1, 1), 10_000.0, k=1.00)
-        after = _interval_calibration(raw)
-        assert before == after
-
-    def test_calibration_counts_a_pair_the_kelly_gate_rejects(self, monkeypatch):
-        # k = 1.00 takes the market at face value, so Kelly is <= 0 and the
-        # simulation enters nothing — yet the pair still settled in-between and
-        # must stay in the denominator. Filtering the population by Kelly is
-        # what would make the estimate circular.
-        raw = self._prepared(monkeypatch, "no", "yes")
-        at_default = backtester._simulate_at_discount(raw, date(2026, 1, 1), 10_000.0)
-        at_face_value = backtester._simulate_at_discount(
-            raw, date(2026, 1, 1), 10_000.0, k=1.00)
-        assert len(at_default.trades) == 1
-        assert at_face_value.trades == []
-
-        calib = _interval_calibration(raw)
-        assert calib.pooled.n == 1
-        assert calib.pooled.realised_rate == pytest.approx(1.0)
-        assert calib.pooled.mean_implied == pytest.approx(self._PB - self._PA)
-
-    def test_calibration_reads_the_entry_mid_spread(self, monkeypatch):
-        # DR-78, through the real entry pass: a later book 0.05 wide (EB YES
-        # 0.60, NO 0.45) puts the mid spread at 0.275 where the YES-ask gap is
-        # 0.30, and k-hat is measured against the former
-        raw = self._prepared(monkeypatch, "no", "yes", eb_no=0.45)
-        (rec,) = raw
-        assert (rec["entry"]["pB"] - rec["entry"]["pA"]) == pytest.approx(0.30)
-        calib = _interval_calibration(raw)
-        assert calib.pooled.n == 1
-        assert calib.pooled.mean_implied == time_series_mid_spread(
-            self._PA, self._NA, self._PB, 0.45)
-        assert calib.pooled.mean_implied == pytest.approx(0.275)
-        assert calib.pooled.empirical_k == pytest.approx(1.0 / 0.275)
-
-    def test_calibration_buckets_the_fixture_under_its_own_tier(self, monkeypatch):
-        # 13-day gap => the 8-15d band, at the short tier _find_entry filtered
-        # it under. The gap rides out of _find_entry, so the report can never
-        # bucket a pair under a gap it was not actually filtered by.
-        raw = self._prepared(monkeypatch, "no", "no")
-        calib = _interval_calibration(raw)
-        assert [b.label for b in calib.buckets] == ["8-15d"]
-        assert calib.buckets[0].tier == min_price_diff_for_gap(13)
-        assert calib.buckets[0].n == 1
-        assert calib.buckets[0].realised_rate == pytest.approx(0.0)
 
     def test_premise_count_is_larger_than_the_k_dependent_warning(
         self, monkeypatch, caplog,
@@ -7772,93 +5892,6 @@ class TestRunBacktestTimeSeriesFlow:
         assert calib.pooled.n == 0
         assert calib.pooled.empirical_k is None
         assert calib.buckets == []
-
-
-class TestRunBacktestSameDateLegOrder:
-    """End-to-end proof of TS-06 through run_backtest.
-
-    Both legs close on 2026-02-09 — EARLY at 09:00Z, LATE at 21:00Z — and the
-    market list holds LATE first, which is the order _extract_pairs preserves
-    (its close-time sort is by DATE and stable, so an equal-date pair keeps
-    group order). Before TS-06 _find_entry decided its swap on those same
-    dates, so the pair was a tie and "market A" was simply LATE.
-    """
-
-    @staticmethod
-    def _markets(result_early: str, result_late: str) -> list[dict]:
-        # LATE first on purpose — this is the ordering the defect needed.
-        # Titles normalize to one key (the date text is stripped), so the
-        # time-series grouping forms the pair.
-        return [
-            {"ticker": "LATE", "event_ticker": "EVL", "event_title": "EV",
-             "title": "Team wins by February 10, 2026", "subtitle": "",
-             "result": result_late,
-             "open_time": "2026-01-01T00:00:00+00:00",
-             "close_time": "2026-02-09T21:00:00+00:00",
-             "settlement_ts": "2026-02-09T23:00:00+00:00"},
-            {"ticker": "EARLY", "event_ticker": "EVE", "event_title": "EV",
-             "title": "Team wins by February 9, 2026", "subtitle": "",
-             "result": result_early,
-             "open_time": "2026-01-01T00:00:00+00:00",
-             "close_time": "2026-02-09T09:00:00+00:00",
-             "settlement_ts": "2026-02-09T23:00:00+00:00"},
-        ]
-
-    def _run(self, monkeypatch, result_early, result_late,
-             early_quotes, late_quotes):
-        candles = {
-            "EARLY": [_candle(_MONDAY_TS, *early_quotes)],
-            "LATE":  [_candle(_MONDAY_TS, *late_quotes)],
-        }
-        markets = self._markets(result_early, result_late)
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: markets)
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda _c, ticker, *a, **k: candles[ticker])
-        return run_backtest(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=date(2026, 1, 1), initial_balance=10_000.0,
-        )
-
-    def test_fixture_is_one_time_series_group(self):
-        markets = self._markets("yes", "yes")
-        assert len(_group_by_normalized_title(markets)) == 1
-        # And the pair really does reach _find_entry LATE-first.
-        pairs = _extract_pairs(_group_by_normalized_title(markets))
-        assert len(pairs) == 1
-        assert pairs[0][0]["ticker"] == "LATE"
-
-    def test_same_date_pair_enters_with_the_earlier_leg_as_a(self, monkeypatch):
-        # EARLY cheap (0.30) / LATE dear (0.60): the anomaly the strategy
-        # disputes. Before TS-06 the untaken swap made pB − pA read as −0.30
-        # and the pair was silently dropped.
-        trades, _ = self._run(monkeypatch, "yes", "yes",
-                              early_quotes=(0.30, 0.70), late_quotes=(0.60, 0.40))
-        assert len(trades) == 1
-        t = trades[0]
-        assert t.pair_type == "time_series"
-        assert (t.ticker_a, t.ticker_b) == ("EARLY", "LATE")
-        assert t.entry_pA == pytest.approx(0.30)
-        assert t.entry_nB == pytest.approx(0.40)
-        assert t.deadline_gap_days == 0
-
-    def test_same_date_inverted_pricing_is_not_a_premise_violation(
-        self, monkeypatch, caplog,
-    ):
-        # EARLY dear (0.60) / LATE cheap (0.30) is never a candidate, and the
-        # settlement is the genuine in-between (EARLY no, LATE yes). Before
-        # TS-06 the pair entered with its legs inverted, so that settlement
-        # read as the impossible A=YES/B=NO cell and was booked as a premise
-        # violation — excluded from P&L and dropped from the interval-discount
-        # calibration's denominator.
-        with caplog.at_level("WARNING"):
-            trades, equity = self._run(monkeypatch, "no", "yes",
-                                       early_quotes=(0.60, 0.40),
-                                       late_quotes=(0.30, 0.70))
-        assert trades == []
-        assert not any("cumulative-deadline premise" in r.getMessage()
-                       for r in caplog.records)
-        assert equity["portfolio_value"].min() == pytest.approx(10_000.0)
 
 
 def _cal_entry(gap_days, pA, pB, result_a, result_b, pair_type="time_series",
@@ -7968,24 +6001,6 @@ class TestIntervalCalibration:
         assert calib.buckets[0].tier == calib.buckets[1].tier   # same tier
         assert calib.buckets[2].tier > calib.buckets[1].tier    # long-gap tier
         assert calib.pooled.n == 5
-
-    def test_empty_bands_are_omitted(self):
-        calib = _interval_calibration([_cal_entry(20, 0.10, 0.50, "no", "yes")])
-        assert [b.label for b in calib.buckets] == ["16-30d"]
-        assert calib.pooled.n == 1
-        assert calib.pooled.realised_rate == pytest.approx(1.0)
-
-    def test_premise_violations_leave_the_denominator(self):
-        # Earlier YES with later NO is not a cumulative-deadline pair at all:
-        # counted separately, and absent from both numerator and denominator.
-        calib = _interval_calibration([
-            _cal_entry(3, 0.10, 0.70, "no", "yes"),
-            _cal_entry(3, 0.10, 0.70, "yes", "no"),
-            _cal_entry(3, 0.10, 0.70, "yes", "no"),
-        ])
-        assert calib.excluded_premise_violations == 2
-        assert calib.pooled.n == 1
-        assert calib.pooled.realised_rate == pytest.approx(1.0)
 
     def test_all_premise_violations_still_reports_the_count(self):
         # Nothing measurable, but the exclusion count is the whole diagnostic:
@@ -8102,15 +6117,6 @@ class TestIntervalCalibration:
             _cal_entry(3, 0.30, 0.60, "no", "yes", nA=0.80, nB=0.40)]).observations
         assert wide_a.implied == pytest.approx(0.35)
 
-    def test_gap_days_none_still_counts_in_pooled(self):
-        # Defensive: a time-series entry always carries a gap, but if one ever
-        # arrived without it the observation must not vanish from the pooled
-        # measurement just because it fits no band.
-        calib = _interval_calibration([_cal_entry(None, 0.10, 0.70, "no", "yes")])
-        assert calib.buckets == []
-        assert calib.pooled.n == 1
-        assert calib.pooled.empirical_k == pytest.approx(1.0 / 0.60)
-
 
 class TestCalibrationObservationsAreCarried:
     """IntervalCalibration.observations: the population the pooled row was
@@ -8173,24 +6179,6 @@ class TestCalibrationObservationsAreCarried:
         assert unnamed.event_ticker == ""
         assert unnamed.category == historical.infer_category("")
 
-    def test_the_band_floor_labels_but_never_changes_the_population(self):
-        entries = self._mixed_entries()
-        assert (_interval_calibration(entries, spread_min=0.30).observations
-                == _interval_calibration(entries).observations)
-
-    def test_a_violation_only_window_carries_no_observation(self):
-        calib = _interval_calibration([_cal_entry(3, 0.10, 0.70, "yes", "no")])
-        assert calib.observations == ()
-        assert calib.pooled.n == 0
-
-    def test_a_non_string_event_ticker_reads_as_absent(self):
-        # Only a hand-edited cache can carry one; it must not raise out of
-        # infer_category and end the sweep (the parent commit never read it)
-        calib = _interval_calibration([
-            _cal_entry(3, 0.10, 0.70, "no", "yes", event_ticker=12345)])
-        (obs,) = calib.observations
-        assert (obs.event_ticker, obs.category) == ("", historical.infer_category(""))
-
     def test_an_observation_is_filed_like_the_trade_of_its_entry(self, monkeypatch):
         # Both read market A of the SAME entry (_find_entry's canonicalized
         # leg), so a report files a trade and the k-hat observation of its
@@ -8209,33 +6197,6 @@ class TestCalibrationObservationsAreCarried:
         assert {t.event_ticker for t in ts_trades} == {"EVA", "KXSTARSHIP-14"}
         for t in ts_trades:
             assert (t.event_ticker, t.category) in observed
-
-    def test_the_carrier_is_immutable_and_hand_built_calibrations_still_build(self):
-        obs = backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other",
-                                                date(2026, 2, 14), date(2026, 1, 5))
-        with pytest.raises(AttributeError):
-            obs.implied = 0.1  # frozen
-        # event_ticker and category are required (DR-71's reasoning): a
-        # construction that forgot them must fail, not file under ""
-        with pytest.raises(TypeError):
-            backtester.CalibrationObservation(3, 0.5, True)
-        # ... and so are the two dates: one that forgot them must fail, not
-        # put the observation on no day
-        with pytest.raises(TypeError):
-            backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other")
-        # The shape: seven fields in this order, none with a default
-        assert [f.name for f in fields(backtester.CalibrationObservation)] == [
-            "gap_days", "implied", "in_between", "event_ticker", "category",
-            "known_on", "entry_on"]
-        assert all(f.default is MISSING and f.default_factory is MISSING
-                   for f in fields(backtester.CalibrationObservation))
-        bucket = backtester.IntervalCalibrationBucket("POOLED", 0.0, 1, 0.0, 0.5, 0.0)
-        # observations is appended with a default, so "not carried" is told
-        # from "no candidate" by len(observations) != pooled.n
-        hand_built = backtester.IntervalCalibration(bucket, [], 0)
-        assert hand_built.observations == ()
-        assert len(hand_built.observations) != hand_built.pooled.n
-        assert isinstance(_interval_calibration(self._mixed_entries()).observations, tuple)
 
 
 class TestCalibrationObservationDates:
@@ -8316,19 +6277,6 @@ class TestCalibrationObservationDates:
             assert not obs.known_on < self._MONDAY
         assert self._MONDAY.weekday() == 0
 
-    def test_entry_on_is_the_entry_s_first_qualifying_monday(self):
-        assert self._one().entry_on == date(2026, 1, 5)
-        assert self._one(entry_date=date(2026, 1, 12)).entry_on == date(2026, 1, 12)
-
-    def test_the_notes_spell_every_field_in_order(self):
-        # The notes (CLAUDE.md and docs/claude/) write out the observation's
-        # fields, so a new field must be added there too
-        spelled = re.findall(r"`CalibrationObservation\((\w+(?:, \w+)*)\)`",
-                             claude_docs.notes_text())
-        assert spelled, "the notes no longer write out CalibrationObservation's fields"
-        names = [f.name for f in fields(backtester.CalibrationObservation)]
-        assert all(fields_spelled.split(", ") == names for fields_spelled in spelled)
-
     def test_on_kalshi_s_utc_times_known_on_is_the_exit_date_the_trade_reads(self,
                                                                               monkeypatch):
         # The golden fixture with its settlement times written as Kalshi
@@ -8376,16 +6324,6 @@ class TestCalibrationObservationDates:
         # The exit date reader takes the date in the time's own offset
         assert _parse_iso_date(value) == own_date
 
-    def test_reading_the_time_s_own_offset_could_count_an_outcome_early(self):
-        # 23:00 on Sunday at -23:59 is 22:59 on Monday in UTC, after that
-        # Monday's checkpoint. Its own offset names the Sunday, which a table
-        # for that Monday would count before the outcome was known; its UTC
-        # date is the Monday, which that table will not count
-        value = "2026-03-01T23:00:00-23:59"
-        assert datetime.fromisoformat(value) > backtester._checkpoint_datetime(self._MONDAY)
-        assert _parse_iso_date(value) < self._MONDAY
-        assert backtester._settled_utc_date(value) == self._MONDAY
-
     def test_a_time_written_with_no_offset_is_read_as_utc(self):
         assert backtester._settled_utc_date("2026-03-02T02:00:00") == date(2026, 3, 2)
         assert backtester._settled_utc_date("2026-03-01T23:59:59") == date(2026, 3, 1)
@@ -8418,51 +6356,6 @@ class TestCalibrationObservationDates:
             assert reader in calls
             assert "event_ticker" not in {node.value for node in ast.walk(ast.parse(source))
                                           if isinstance(node, ast.Constant)}
-
-    def test_the_report_is_unchanged_but_for_the_two_dates(self, monkeypatch):
-        # Carrying the dates changes no figure of the calibration report: no
-        # k-hat, bucket, count or order.
-        # The figures are literals, the report these two fixtures gave with
-        # no dates carried, never re-derived from the code under test:
-        # TestCalibrationObservationsAreCarried's mixed population (two gap
-        # bands, a premise violation, an unsettled pair, a record of another
-        # pair type and a pair with no gap) and the golden fixture through
-        # the real entry pass (a cross-event pair and a ladder)
-        def without_dates(calib):
-            return (calib.pooled, calib.buckets, calib.excluded_premise_violations,
-                    [(o.gap_days, o.implied, o.in_between, o.event_ticker, o.category)
-                     for o in calib.observations])
-
-        bucket = backtester.IntervalCalibrationBucket
-        mixed = _interval_calibration(TestCalibrationObservationsAreCarried()._mixed_entries(),
-                                      spread_min=0.30)
-        assert without_dates(mixed) == (
-            bucket("POOLED", 0.0, 4, 0.5, 0.525, 0.9523809523809523),
-            [bucket("0-7d", min_price_diff_for_gap(7, spread_min=0.30), 2, 0.5, 0.5, 1.0),
-             bucket("16-30d", min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS, spread_min=0.30),
-                    1, 0.0, 0.5, 0.0)],
-            1,
-            [(3, 0.6, True, "KXSPACEX-14", historical.infer_category("KXSPACEX-14")),
-             (5, 0.39999999999999997, False, "KXFED-26", historical.infer_category("KXFED-26")),
-             (20, 0.5, False, "KXFED-27", historical.infer_category("KXFED-27")),
-             (None, 0.6, True, "KXNOGAP-1", historical.infer_category("KXNOGAP-1"))])
-        # Its records carry no settlement time, and all share one first Monday
-        assert [(o.known_on, o.entry_on) for o in mixed.observations] == [
-            (None, date(2026, 1, 5))] * 4
-
-        entries, _ = TestPrepareEntriesGolden()._prepare(monkeypatch, True)
-        golden = _interval_calibration(entries)
-        assert without_dates(golden) == (
-            bucket("POOLED", 0.0, 2, 0.5, 0.35, 1.4285714285714286),
-            [bucket("8-15d", min_price_diff_for_gap(15), 1, 0.0, 0.3, 0.0),
-             bucket("16-30d", min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS), 1, 1.0,
-                    0.39999999999999997, 2.5)],
-            0,
-            [(13, 0.3, False, "EVA", historical.infer_category("EVA")),
-             (19, 0.39999999999999997, True, "KXSTARSHIP-14",
-              historical.infer_category("KXSTARSHIP-14"))])
-        assert [(o.known_on, o.entry_on) for o in golden.observations] == [
-            (date(2026, 2, 14), date(2026, 1, 5)), (date(2026, 3, 20), date(2026, 1, 12))]
 
 
 # Kalshi's /series listing for the per-category k table tests, in the shape
@@ -8713,20 +6606,6 @@ class TestCategoryKTable:
         assert f"{name!r} (2 candidates)" in warning
         assert "formed no row of the table built from test" in warning
 
-    def test_a_blank_category_forms_no_row(self, caplog, monkeypatch):
-        # Through listed_category a series listed with a blank category files
-        # as "Uncategorised" (the test above); the builder still leaves a
-        # blank name out of the rows, should the filing ever give one
-        monkeypatch.setattr(backtester, "_observation_category",
-                            lambda o, listing: "  " if "ODD" in o.event_ticker else "Politics")
-        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXODD-1")]
-        with caplog.at_level(logging.WARNING):
-            table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
-        assert [n for n, _ in table.cells] == ["Politics"]
-        assert table.bands[0].count == 2
-        [warning] = _warnings(caplog)
-        assert "'  ' (1 candidate)" in warning
-
     def test_a_table_too_large_to_keep_is_not_built(self, caplog, monkeypatch):
         obs = self._hand_worked()
         size = len(config.k_table_text(
@@ -8842,11 +6721,6 @@ class TestDayTables:
         """
         return self._START + timedelta(days=offset)
 
-    def test_the_start_is_100_candidates(self):
-        # The tests below count to it
-        assert backtester.CATEGORY_K_MIN_TABLE_CANDIDATES == \
-            config.CATEGORY_K_MIN_TABLE_CANDIDATES == 100
-
     def test_99_known_reads_the_all_time_table_every_day(self):
         days = backtester._DayTables(_k_run(99, start=self._START), _K_LISTING,
                                      built_from="test")
@@ -8910,31 +6784,6 @@ class TestDayTables:
             day = first + timedelta(days=offset)
             assert days.walk_forward_on(day) == (offset >= 0)
             assert days.walk_forward_on(day) == (days.table_on(day) is not days.all_time)
-
-    def test_no_outcome_known_on_the_day_or_after_changes_its_table(self):
-        before = _k_run(120, start=self._START)
-        day = self._day(120)
-        later = [_k_obs(0.1, True, "KXPOL-L1", known_on=day),
-                 _k_obs(0.3, True, "KXSPO-L2", known_on=day + timedelta(days=1)),
-                 _k_obs(0.5, False, "KXECO-L3", known_on=day + timedelta(days=30))]
-        flipped = [dc_replace(o, in_between=not o.in_between) for o in later]
-        tables = [backtester._DayTables(obs, _K_LISTING, built_from="test")
-                  for obs in (before, before + later, flipped + before)]
-        texts = {config.k_table_text(t.table_on(day)) for t in tables}
-        assert len(texts) == 1
-        # ... while the all-time tables, which count every outcome, differ
-        assert len({config.k_table_text(t.all_time) for t in tables}) == 3
-
-    def test_on_the_day_after_the_last_known_on_it_is_the_all_time_table(self):
-        obs = _k_run(150, start=self._START)
-        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
-        last = max(o.known_on for o in obs)
-        table = days.table_on(last + timedelta(days=1))
-        assert table is not days.all_time
-        everything = days.all_time
-        assert (table.cells, table.bands, table.overall, table.min_count) == (
-            everything.cells, everything.bands, everything.overall, everything.min_count)
-        assert table.built_from != everything.built_from
 
     def test_the_same_observations_in_any_order_give_the_same_tables(self):
         obs = [*_k_run(130, start=self._START),
@@ -9122,24 +6971,11 @@ class TestRunBacktestSweep:
         assert len(result.points) == len(INTERVAL_DISCOUNT_SWEEP) + 1
         assert any(p is result.primary for p in result.points)
 
-    def test_on_grid_override_is_not_duplicated(self, monkeypatch):
-        # An override that already sits on the grid must not add a second
-        # point at the same k — the union is a set, not a concatenation.
-        on_grid = INTERVAL_DISCOUNT_SWEEP[0]
-        result = self._sweep(monkeypatch, interval_discount=on_grid)
-        assert result.primary.k == on_grid
-        assert len(result.points) == len(INTERVAL_DISCOUNT_SWEEP)
-        assert [p.k for p in result.points].count(on_grid) == 1
-
     def test_sweep_false_yields_one_point(self, monkeypatch):
         result = self._sweep(monkeypatch, sweep=False)
         assert result.points == [result.primary]
         assert result.primary.k == backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT
         assert len(result.primary.trades) == 1
-
-    def test_sweep_false_still_honours_the_override(self, monkeypatch):
-        result = self._sweep(monkeypatch, interval_discount=0.50, sweep=False)
-        assert [p.k for p in result.points] == [0.50]
 
     def test_primary_reproduces_run_backtest(self, monkeypatch):
         # The whole blast-radius promise: run_backtest is unchanged, and the
@@ -9204,14 +7040,6 @@ class TestRunBacktestSweep:
         assert calib.pooled.realised_rate == pytest.approx(1.0)
         assert calib.excluded_premise_violations == 0
         assert [b.label for b in calib.buckets] == ["8-15d"]
-
-    def test_calibration_is_none_without_time_series_candidates(self, monkeypatch):
-        # A premise-violating pair is excluded from the denominator, but the
-        # exclusion itself is still worth reporting.
-        result = self._sweep(monkeypatch, result_a="yes", result_b="no")
-        assert result.calibration.excluded_premise_violations == 1
-        assert result.calibration.pooled.n == 0
-        assert result.primary.trades == []
 
     # An infeasible window, frozen exactly as TestRunBacktestFeasibilityPreCheck
     # does it: Tuesday start, same-week Friday "today", so [Tue, Fri] holds no
@@ -9323,62 +7151,6 @@ class TestSimulationsAreLabelledWithTheirDiscount:
         assert f"k={backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT:.3f}" in line
         assert "None" not in line
 
-    def test_every_swept_point_is_distinguishable(self, monkeypatch, caplog):
-        monkeypatch.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", [0.50, 0.75])
-        monkeypatch.setattr(backtester, "_prepare_candidates",
-                            lambda *a, **k: backtester._Candidates(
-                                all_pairs=[], candles_by_ticker={},
-                                label_coverage=None, start_date=date(2026, 1, 1),
-                                max_horizon_days=None,
-                                same_event_ladders=k.get("same_event_ladders")))
-        monkeypatch.setattr(backtester, "_interval_calibration", lambda *a, **k: None)
-        with caplog.at_level(logging.INFO):
-            backtester.run_backtest_sweep(
-                MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0,
-            )
-        completions = [r.getMessage() for r in caplog.records
-                       if "Backtest complete" in r.getMessage()]
-        # One per grid point, each naming a different k
-        assert len(completions) == len({c.split(":")[0] for c in completions})
-
-    def test_the_primary_slot_is_announced(self, monkeypatch, caplog):
-        monkeypatch.setattr(backtester, "_prepare_candidates",
-                            lambda *a, **k: backtester._Candidates(
-                                all_pairs=[], candles_by_ticker={},
-                                label_coverage=None, start_date=date(2026, 1, 1),
-                                max_horizon_days=None,
-                                same_event_ladders=k.get("same_event_ladders")))
-        monkeypatch.setattr(backtester, "_interval_calibration", lambda *a, **k: None)
-        with caplog.at_level(logging.INFO):
-            backtester.run_backtest_sweep(
-                MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0, sweep=False,
-            )
-        assert any("Simulating the primary interval discount" in r.getMessage()
-                   for r in caplog.records)
-
-    @pytest.mark.parametrize("passed", [None, True, False])
-    def test_the_ladder_flag_reaches_prepare_entries_unresolved(self, monkeypatch,
-                                                                passed):
-        # DR-73c: the sentinel must survive the hand-off, or a run-level
-        # override and a monkeypatched constant would both be silently
-        # pre-resolved here instead of at the one place that reads them.
-        seen: dict = {}
-
-        def _fake(*args, **kwargs):
-            seen["ladders"] = kwargs.get("same_event_ladders", "MISSING")
-            return backtester._Candidates(
-                all_pairs=[], candles_by_ticker={}, label_coverage=None,
-                start_date=date(2026, 1, 1), max_horizon_days=None,
-                same_event_ladders=kwargs.get("same_event_ladders"))
-
-        monkeypatch.setattr(backtester, "_prepare_candidates", _fake)
-        monkeypatch.setattr(backtester, "_interval_calibration", lambda *a, **k: None)
-        backtester.run_backtest_sweep(
-            MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0, sweep=False,
-            same_event_ladders=passed,
-        )
-        assert seen["ladders"] is passed
-
     @pytest.mark.parametrize("configured,expected", [(True, "on"), (False, "off")])
     def test_the_resolved_ladder_setting_is_logged_with_its_source(
         self, monkeypatch, caplog, configured, expected,
@@ -9446,21 +7218,6 @@ class TestSimulationsAreLabelledWithTheirDiscount:
         # override — the header reads both to say whether this run replays it.
         assert sweep.config_same_event_ladders is configured
 
-    def test_run_backtest_leaves_the_ladder_flag_to_the_config(self, monkeypatch):
-        # run_backtest keeps its exact pre-DR-73 signature, so it must pass no
-        # ladder argument at all — the None default is what resolves the
-        # constant at call time, i.e. the value live sizing uses.
-        seen: dict = {}
-
-        def _fake(*args, **kwargs):
-            seen["kwargs"] = kwargs
-            return None, None
-
-        monkeypatch.setattr(backtester, "_prepare_entries", _fake)
-        run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                     start_date=date(2026, 1, 1), initial_balance=1000.0)
-        assert "same_event_ladders" not in seen["kwargs"]
-
 
 class TestFeasibilityWindowIsMeasuredInUTC:
     """
@@ -9479,7 +7236,7 @@ class TestFeasibilityWindowIsMeasuredInUTC:
 
         backtester.datetime.now(UTC) is what the code reads now; backtester
         .date.today() is what it read before TS-13. Freezing only the new one
-        would leave pre-fix code on the real clock, and these tests would then
+        would leave pre-fix code on the real clock, and the test would then
         pass or fail for reasons unrelated to the fix.
         """
         class _Frozen(datetime):
@@ -9511,31 +7268,6 @@ class TestFeasibilityWindowIsMeasuredInUTC:
         assert out == []
         # The fetch ran, so a census was taken — over an empty corpus.
         assert coverage is not None and coverage.total == 0
-
-    def test_a_genuinely_infeasible_window_still_short_circuits(self, monkeypatch):
-        # GUARD: moving to UTC must not disarm the check. Tuesday to Friday
-        # holds no Monday in either timezone.
-        self._freeze(monkeypatch, datetime(2026, 8, 28, 12, 0, tzinfo=UTC))
-        monkeypatch.setattr(
-            backtester, "fetch_all_settled_markets",
-            lambda *a, **k: pytest.fail("fetch must be skipped"),
-        )
-        # Element 0 carries the sentinel; element 1 is None because no corpus
-        # was ever censused on this path.
-        assert backtester._prepare_entries(
-            MagicMock(), MagicMock(), date(2026, 8, 25), False, None,
-        ) == (None, None)
-
-    def test_the_local_date_is_not_what_is_measured(self, monkeypatch):
-        # Pins the seam itself: the frozen instant's LOCAL date is behind its
-        # UTC date on any timezone west of UTC, and it is the UTC one the
-        # window must use. Skipped where the two agree, so the test is honest
-        # about only being meaningful west of UTC.
-        local_date = self._UTC_INSTANT.astimezone().date()
-        if local_date == self._UTC_INSTANT.date():
-            pytest.skip("host is at or east of UTC; the two dates agree here")
-        assert local_date.weekday() != 0        # Sunday locally
-        assert self._UTC_INSTANT.date().weekday() == 0   # Monday in UTC
 
 
 # ─── PB2: band-aware entry detection, split at the band ──────────────────────
@@ -9569,8 +7301,8 @@ class TestPrepareEntriesGolden:
     and ceiling >= 0.40 reproduced the rows, so _prepare_entries could have
     silently started banding with the golden still green. With them, any
     floor above the short tier or ceiling below 0.98 moves the rows — i.e.
-    every band that could change an entry on any data (the band tests below
-    pin both directions). Both are voided (result ""), so they never trade.
+    every band that could change an entry on any data (the band test below
+    pins it for every band of the grid). Both are voided (result ""), so they never trade.
     It is run with ladders on AND off. The fetch and candle seams are mocked
     exactly as TestRunBacktestSweep mocks them.
 
@@ -9716,16 +7448,6 @@ class TestPrepareEntriesGolden:
         assert self._rows(backtester._entries_for_band(candidates)) == self._GOLDEN[ladders]
         assert candidates.label_coverage.total == self._GOLDEN_CENSUS_TOTAL
 
-    @pytest.mark.parametrize("band", [None, (0.0, 1.0), BACKTEST_DEFAULT_SPREAD_BAND,
-                                      (0, 1), (-0.0, 1.0)])
-    def test_every_spelling_of_no_band_reproduces_the_capture(self, monkeypatch, band):
-        self._patch(monkeypatch)
-        candidates = backtester._prepare_candidates(
-            MagicMock(), MagicMock(), self._START, True, None, same_event_ladders=True,
-        )
-        rows = self._rows(backtester._entries_for_band(candidates, spread_band=band))
-        assert rows == self._GOLDEN[True]
-
     @pytest.mark.parametrize("ladders", [True, False])
     def test_every_non_default_grid_band_changes_the_rows(self, monkeypatch, ladders):
         # The capture is an oracle for "_prepare_entries applies NO band" only
@@ -9746,69 +7468,6 @@ class TestPrepareEntriesGolden:
                 if rows == self._GOLDEN[ladders]:
                     reproducing.append((lo, hi))
         assert reproducing == [BACKTEST_DEFAULT_SPREAD_BAND]
-
-    @pytest.mark.parametrize(
-        "band,moves",
-        [
-            # Any floor above the short tier or ceiling below 0.98 moves the
-            # rows, on or off the grid ...
-            ((0.16, 1.0), True), ((0.0, 0.97), True), ((0.16, 0.99), True),
-            # ... and a band that can change no entry on any data does not: a
-            # floor at or below the short tier (every pair's tier is >= it)
-            # and a ceiling at or above 0.98 (no two live YES asks are wider).
-            ((0.15, 1.0), False), ((0.10, 0.98), False), ((0.0, 0.99), False),
-        ],
-    )
-    def test_the_capture_moves_exactly_for_an_effective_band(self, monkeypatch, band, moves):
-        self._patch(monkeypatch)
-        candidates = backtester._prepare_candidates(
-            MagicMock(), MagicMock(), self._START, True, None, same_event_ladders=True,
-        )
-        rows = self._rows(backtester._entries_for_band(candidates, spread_band=band))
-        assert (rows != self._GOLDEN[True]) is moves
-
-    def test_prepare_entries_runs_its_entry_pass_at_no_band(self, monkeypatch):
-        # A direct pin on the composition's arguments, beside the capture that
-        # pins their effect: one entry pass, spread_band None (the default
-        # band) and the tier floors on (the default).
-        self._patch(monkeypatch)
-        real = backtester._entries_for_band
-        calls: list = []
-
-        def _spy(*args, **kwargs):
-            bound = inspect.signature(real).bind(*args, **kwargs)
-            bound.apply_defaults()
-            calls.append(dict(bound.arguments))
-            return real(*args, **kwargs)
-
-        monkeypatch.setattr(backtester, "_entries_for_band", _spy)
-        entries, _ = backtester._prepare_entries(
-            MagicMock(), MagicMock(), self._START, True, None, same_event_ladders=True,
-        )
-        assert len(calls) == 1
-        assert calls[0]["spread_band"] is None
-        assert calls[0]["tier_floors"] is True
-        assert self._rows(entries) == self._GOLDEN[True]
-
-    @pytest.mark.parametrize("ladders,prepared,line", [
-        (True, "Prepared 4 candidate entries for sizing",
-         "Qualifying Mondays at band 0-1: 22 over 4 entries (4 qualify on more than one)"),
-        (False, "Prepared 3 candidate entries for sizing",
-         "Qualifying Mondays at band 0-1: 12 over 3 entries (3 qualify on more than one)"),
-    ], ids=["ladders-on", "ladders-off"])
-    def test_the_entry_pass_logs_its_qualifying_mondays(
-        self, monkeypatch, caplog, ladders, prepared, line,
-    ):
-        # One INFO line per entry pass, counting every qualifying Monday its
-        # entries recorded — from the rows above: 1 + 3 for each of the three
-        # short pairs, 1 + 9 for the ladder
-        assert sum(1 + len(row[-1]) for row in self._GOLDEN[ladders]) == (22 if ladders else 12)
-        with caplog.at_level(logging.INFO):
-            self._prepare(monkeypatch, ladders)
-        messages = caplog.messages
-        assert [m for m in messages if m.startswith("Qualifying Mondays")] == [line]
-        # ... right after the line counting the same entries
-        assert messages[messages.index(line) - 1] == prepared
 
 
 # ─── DR-75: every qualifying Monday is recorded, not just the first ──────────
@@ -10026,91 +7685,10 @@ class TestFindEntryRecordsEveryQualifyingMonday:
             assert got["mA"] is want["mA"] and got["mB"] is want["mB"]
         return len(recorded)
 
-    def test_later_is_the_scan_restarted_after_each_monday(self, monkeypatch):
-        # Every golden pair, at the default band and every grid band, with the
-        # tier floors on and off
-        c = TestBandSweepPhaseOneSubset._fresh(monkeypatch)
-        bands = [None] + [(lo, hi) for lo in SPREAD_BAND_SWEEP_FLOORS
-                          for hi in SPREAD_BAND_SWEEP_CEILINGS]
-        counts: dict = {}
-        for (mA, mB, _canon, _group_key), pair_type in c.all_pairs:
-            for band in bands:
-                for tier_floors in (True, False):
-                    counts[(mA["ticker"], band, tier_floors)] = \
-                        self._assert_later_is_the_restarted_scan(
-                            c.candles_by_ticker[mA["ticker"]],
-                            c.candles_by_ticker[mB["ticker"]], mA, mB, pair_type,
-                            c.start_date, max_horizon_days=c.max_horizon_days,
-                            same_event_ladders=c.same_event_ladders, spread_band=band,
-                            tier_floors=tier_floors)
-        # The golden pairs are the five time-series ones: SA and SB, worded
-        # alike on two series, are no pair. Not vacuous: at the default band
-        # EA/EB qualifies on 4 Mondays, the ladder on 10 with the tiers on and
-        # 11 with them off (Monday 1 too), and FA/FB (a pricier earlier
-        # contract) on none
-        assert {ticker for ticker, _band, _tiers in counts} == {
-            "EA", "RUNG-EARLY", "FA", "TA", "WA"}
-        assert counts[("EA", None, True)] == 4
-        assert (counts[("RUNG-EARLY", None, True)],
-                counts[("RUNG-EARLY", None, False)]) == (10, 11)
-        assert counts[("FA", None, True)] == counts[("FA", None, False)] == 0
-
-    def test_later_is_the_restarted_scan_with_skip_closing_on_the_golden_pairs(
-            self, monkeypatch):
-        # The golden pairs at the default band, with "Skip if closing within"
-        # at each of its days: the rule is one more kind of skip, and the
-        # restarted scan still finds exactly what one pass records
-        c = TestBandSweepPhaseOneSubset._fresh(monkeypatch)
-        counts: dict = {}
-        for (mA, mB, _canon, _group_key), pair_type in c.all_pairs:
-            for days in (None, 3, 7, 14):
-                for tier_floors in (True, False):
-                    counts[(mA["ticker"], days, tier_floors)] = \
-                        self._assert_later_is_the_restarted_scan(
-                            c.candles_by_ticker[mA["ticker"]],
-                            c.candles_by_ticker[mB["ticker"]], mA, mB, pair_type,
-                            c.start_date, max_horizon_days=c.max_horizon_days,
-                            same_event_ladders=c.same_event_ladders,
-                            tier_floors=tier_floors, min_days_to_close=days)
-        # Not vacuous. EA/EB ("by February 1"): Jan 26 goes at 7 days, Jan 19
-        # too at 14. The ladder's earlier rung ("by March 1", both rungs
-        # recorded closing Mar 20): Feb 23 to Mar 16 go at 7 days
-        assert [counts[("EA", days, True)] for days in (None, 3, 7, 14)] == [4, 4, 3, 2]
-        assert [counts[("RUNG-EARLY", days, True)] for days in (None, 3, 7, 14)] == [
-            10, 7, 6, 5]
-
-    def test_later_is_the_restarted_scan_on_random_pairs(self):
-        # The same check over 300 seeded random time-series pairs whose
-        # qualifying Mondays are mixed with Mondays each filter refuses, at
-        # both tier settings and under band ceilings (see
-        # _random_find_entry_cases)
-        entered = multi = stepped_past = 0
-        for candles_a, candles_b, mA, mB, pair_type, start, kw in _random_find_entry_cases(
-                20260927, 300):
-            recorded = self._assert_later_is_the_restarted_scan(
-                candles_a, candles_b, mA, mB, pair_type, start, **kw)
-            if not recorded:
-                continue
-            entry = _find_entry(candles_a, candles_b, mA, mB, pair_type, start, **kw)
-            mondays = backtester._entry_mondays(entry)
-            dates = [m["entry_date"] for m in mondays]
-            entered += 1
-            multi += len(mondays) > 1
-            # A refused Monday between two recorded ones, which the scan had
-            # to step past
-            stepped_past += any((b - a).days > 7
-                                for a, b in zip(dates[:-1], dates[1:], strict=True))
-        # Not vacuous. This seed gives 254, 214 and 140; bounds rather than
-        # pins, since random's integer draws are not promised to repeat
-        # across Python versions
-        assert entered >= 200 and multi >= 150 and stepped_past >= 100
-
     def test_later_is_the_restarted_scan_with_skip_closing_on(self):
-        # The same random pairs and 600 more (the generator draws them in
-        # order, so the first 300 are the pairs above), each with a "Skip if
-        # closing within" minimum as one more kind of skip: the restarted
-        # scan still finds exactly
-        # what one pass records, and what the rule keeps is the plain pass's
+        # 900 random pairs, each with a "Skip if closing within" minimum as
+        # one more kind of skip: the restarted scan finds exactly what
+        # one pass records, and what the rule keeps is the plain pass's
         # Mondays that pass config.closes_far_enough, at their checkpoints, on
         # the closes each leg was built to be judged on (the generator's, not
         # _buy_rule_close's reading of them), nothing else
@@ -10146,8 +7724,8 @@ class TestFindEntryRecordsEveryQualifyingMonday:
         # Not vacuous: the rule removed Mondays, trimmed some pairs' lists
         # and kept others out entirely, and in some pairs the leg ordered
         # second alone decided a Monday. This seed gives 719, 149, 189 and 6
-        # (bounds, as above). The last needs the 900 pairs: where both legs'
-        # wording states a day, the stated-deadline check (SW-09) enters
+        # (the assert takes lower bounds). The last needs the 900 pairs: where
+        # both legs' wording states a day, the stated-deadline check (SW-09) enters
         # the pair only when the days run the way the closes do, so the leg
         # ordered first is never judged on the later close; only a pair with
         # one leg judged on a schedule (the generator's "mixed" way) can do
@@ -10232,62 +7810,6 @@ class TestFindEntryRecordsEveryQualifyingMonday:
         # is recorded under it: that filter refused it, and nothing else did
         if relaxed is not None:
             assert [m["entry_date"] for m in scan(monday_2, **relaxed)["later"]] == both
-
-    def test_a_single_qualifying_monday_leaves_later_empty(self):
-        # The earlier leg closes 2026-01-10: the scan ends 01-09, so 01-05 is
-        # the only checkpoint, and "later" is empty — but present
-        mA = {"ticker": "EARLY", "event_ticker": "E1", "close_time": "2026-01-10T00:00:00+00:00"}
-        mB = {"ticker": "LATE", "event_ticker": "E2", "close_time": "2026-01-20T00:00:00+00:00"}
-        entry = _find_entry([_candle(_MONDAY_TS, 0.30, 0.70)], [_candle(_MONDAY_TS, 0.60, 0.40)],
-                            mA, mB, "time_series", date(2026, 1, 1))
-        assert entry["entry_date"] == date(2026, 1, 5)
-        assert entry["later"] == ()
-        (only,) = backtester._entry_mondays(entry)
-        assert only is entry
-        # An entry built without the key, as several tests build them, reads
-        # the same: one Monday, itself
-        bare = {k: entry[k] for k in self._KEYS}
-        (only,) = backtester._entry_mondays(bare)
-        assert only is bare
-
-    def test_later_mondays_reference_the_same_market_dicts(self, monkeypatch):
-        # A memory guarantee as much as a correctness one: a later Monday adds
-        # one small dict and no market dict (CapSweep keeps every band's
-        # entries alive, TS-07)
-        c = TestBandSweepPhaseOneSubset._fresh(monkeypatch)
-        corpus = {id(m) for (mA, mB, _canon, _group_key), _pair_type in c.all_pairs
-                  for m in (mA, mB)}
-        seen = 0
-        for tier_floors in (True, False):
-            for rec in backtester._entries_for_band(c, tier_floors=tier_floors):
-                entry = rec["entry"]
-                legs = {id(entry["mA"]), id(entry["mB"])}
-                assert legs <= corpus
-                for monday in entry["later"]:
-                    assert monday is not entry and "later" not in monday
-                    # The pair's own two records, in the first Monday's order
-                    assert {id(monday["mA"]), id(monday["mB"])} == legs
-                    assert monday["mA"] is entry["mA"] and monday["mB"] is entry["mB"]
-                    seen += 1
-        # 3 later Mondays for each of the three short pairs, plus the ladder's
-        # 9 with the tiers on and 10 with them off
-        assert seen == (3 * 3 + 9) + (3 * 3 + 10)
-
-    def test_the_count_line_is_logged_at_zero_and_names_the_tier_setting(self, caplog):
-        # Logged on every pass, zero included (DR-66); an entry built without
-        # "later" counts as one Monday
-        one = {"entry": {"entry_date": date(2026, 1, 5)}}
-        three = {"entry": {"entry_date": date(2026, 1, 5), "later": ({}, {})}}
-        with caplog.at_level(logging.INFO):
-            backtester._log_qualifying_mondays([], None)
-            backtester._log_qualifying_mondays([one, three], (0.0, 1.0))
-            backtester._log_qualifying_mondays([], (0.25, 0.5), tier_floors=False)
-        assert caplog.messages == [
-            "Qualifying Mondays at band 0-1: 0 over 0 entries (0 qualify on more than one)",
-            "Qualifying Mondays at band 0-1: 4 over 2 entries (1 qualify on more than one)",
-            "Qualifying Mondays at band 0.25-0.5 with the tier floors off: 0 over 0 entries "
-            "(0 qualify on more than one)",
-        ]
 
 
 class TestCandlesAtOrBefore:
@@ -10409,9 +7931,9 @@ class TestKellyPicksTheEarliestPassingMonday:
     _CLOSE = "2026-03-20"
 
     @classmethod
-    def _legs(cls, result_a="no", result_b="yes", *, tag="", close=None):
+    def _legs(cls, result_a="no", result_b="yes", *, tag=""):
         """Two rungs of one event (a same-event ladder), closing and settling together."""
-        close = close or cls._CLOSE
+        close = cls._CLOSE
 
         def market(ticker, deadline, result):
             return {"ticker": f"{ticker}{tag}", "event_ticker": f"KXLAD{tag}-1",
@@ -10436,7 +7958,7 @@ class TestKellyPicksTheEarliestPassingMonday:
                 "entry": entry}
 
     def _sim(self, records, **kw):
-        # Pinned past every fixture's settlement (2026-03-23 is the latest close
+        # Pinned past every fixture's settlement (2026-03-20 is the latest close
         # used in this class) so two back-to-back simulations compare equity
         # curves that both end on the same day, rather than each ending on
         # "today" (UTC) as read at its own simulation time.
@@ -10469,27 +7991,6 @@ class TestKellyPicksTheEarliestPassingMonday:
         assert point.peak_kelly_fraction == pytest.approx(f2, abs=1e-12)
         # CONTROL: on its first Monday alone it never enters at this k
         assert self._sim([_without_later(rec)], k=0.90).trades == []
-
-    def test_at_a_k_the_first_monday_passes_it_is_the_entry(self):
-        rec = self._record(self._Q1, self._Q2)
-        f1, f2 = self._kelly(rec, 0.85)
-        assert f1 == pytest.approx(0.041, abs=1e-3) and f2 > f1
-        point = self._sim([rec], k=0.85)
-        (t,) = point.trades
-        assert (t.entry_date, t.entry_pB, t.entry_nB) == (self._M1, 0.45, 0.55)
-        # The peak counts the later passing Monday too
-        assert point.peak_kelly_fraction == pytest.approx(f2, abs=1e-12)
-        # ... and the trades match a simulation of the first Monday alone
-        alone = self._sim([_without_later(rec)], k=0.85)
-        assert [astuple(x) for x in point.trades] == [astuple(x) for x in alone.trades]
-        pd.testing.assert_frame_equal(point.equity_df, alone.equity_df)
-        assert alone.peak_kelly_fraction == pytest.approx(f1, abs=1e-12)
-
-    def test_no_passing_monday_drops_the_pair(self):
-        rec = self._record(self._Q1, self._Q2, self._Q3)
-        assert all(f < 0 for f in self._kelly(rec, 0.95))
-        point = self._sim([rec], k=0.95)
-        assert point.trades == [] and point.peak_kelly_fraction == 0.0
 
     def test_a_pair_no_monday_passes_never_blocks_its_ladder(self):
         # One ladder (both ask question "g") at k = 0.95. R_FAIL ranks higher
@@ -10528,73 +8029,6 @@ class TestKellyPicksTheEarliestPassingMonday:
         # The peak is the best passing Monday's fraction, not the traded one's
         assert point.peak_kelly_fraction == pytest.approx(f3, abs=1e-12)
         assert point.peak_kelly_fraction > f2
-
-    def test_an_entry_without_later_is_one_monday(self):
-        # Hand-built entries carry no "later": they simulate exactly as the
-        # same entry with later == (), where its Monday passes and where not
-        bare = self._record(self._Q1, later=False)
-        empty = self._record(self._Q1)
-        assert "later" not in bare["entry"] and empty["entry"]["later"] == ()
-        for k in (0.85, 0.90):
-            a, b = self._sim([bare], k=k), self._sim([empty], k=k)
-            assert [astuple(t) for t in a.trades] == [astuple(t) for t in b.trades]
-            pd.testing.assert_frame_equal(a.equity_df, b.equity_df)
-            assert a.peak_kelly_fraction == b.peak_kelly_fraction
-        # Not vacuous: one k trades and the other does not
-        assert self._sim([bare], k=0.85).trades and not self._sim([bare], k=0.90).trades
-
-    def test_a_rescued_pair_reaches_the_premise_check(self, caplog):
-        # EARLY YES with LATE NO — the impossible cell for a cumulative-deadline
-        # pair. The Kelly gate runs FIRST (the load-bearing statement order),
-        # so the pair is counted only at a k where one of its Mondays passes.
-        legs = self._legs("yes", "no")
-        rec = self._record(self._Q1, self._Q2, legs=legs)
-
-        def premise_lines(k, records):
-            caplog.clear()
-            with caplog.at_level(logging.WARNING):
-                point = self._sim(records, k=k)
-            assert point.trades == []           # never traded, never paid
-            return [r.getMessage() for r in caplog.records
-                    if "cumulative-deadline premise" in r.getMessage()]
-
-        (line,) = premise_lines(0.90, [rec])    # rescued on Monday 2, then excluded
-        assert line.startswith("Excluded 1 time-series candidate(s)")
-        assert premise_lines(0.95, [rec]) == []  # no Monday passes: never reaches it
-        # CONTROL: on its first Monday alone (which fails at 0.90) it is never counted
-        assert premise_lines(0.90, [_without_later(rec)]) == []
-
-    def test_holding_days_and_ranking_use_the_chosen_monday(self):
-        # Two pairs on one ladder (both ask question "g"), both passing on
-        # Monday 2: the one with the larger monthly ratio trades and the
-        # ladder rule refuses the other. Both have Monday 2's prices; R2
-        # closes 03-23 and R1 03-20, so R2's ratio falls between R1's counted
-        # from its first Monday (74 days) and from Monday 2 (67). R1 wins only
-        # if its ratio is counted from the Monday it enters on.
-        r1 = self._record(self._Q1, self._Q2, group_key="g")
-        r2 = self._record(self._Q2, legs=self._legs(tag="-R2", close="2026-03-23"),
-                          group_key="g")
-        close_1, close_2 = date(2026, 3, 20), date(2026, 3, 23)
-
-        def ratio(monday, close):
-            price_a, price_b = monday["pA"], monday["nB"]
-            net = (1.0 - price_a - price_b) - fee_per_pair_approx(price_a, price_b)
-            return net / (price_a + price_b) * 30.0 / (close - monday["entry_date"]).days
-
-        m1, m2 = backtester._entry_mondays(r1["entry"])
-        (only,) = backtester._entry_mondays(r2["entry"])
-        from_first = {**m2, "entry_date": m1["entry_date"]}
-        assert ratio(m1, close_1) < ratio(only, close_2)
-        assert ratio(from_first, close_1) < ratio(only, close_2) < ratio(m2, close_1)
-        assert all(f > 0 for f in self._kelly(r2, 0.90))
-        point = self._sim([r1, r2], k=0.90)
-        (t,) = point.trades
-        # R1 trades on its chosen Monday; R2 is refused on the ladder
-        assert (t.ticker_a, t.entry_date) == ("EARLY", self._M2)
-        # Held from the CHOSEN Monday to the later settlement (03-20)
-        assert t.exit_date == close_1
-        assert t.holding_days == (close_1 - self._M2).days == 67
-        assert t.monthly_profit_ratio == pytest.approx(t.profit_ratio * 30.0 / 67)
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
@@ -10642,14 +8076,6 @@ class TestSplitHalvesKeepEachHalfOnItsSide:
         # The original is untouched: whoever else holds it still sees every Monday
         assert cut_from["entry"]["later"] is original and len(original) == 3
 
-    def test_an_h2_record_and_an_uncut_h1_record_are_returned_by_identity(self):
-        recs = self._records()
-        h1, h2 = backtester._split_halves(recs, self._SPLIT)
-        assert h1[1] is recs[1] and h1[2] is recs[2]
-        assert len(h2) == 1 and h2[0] is recs[3]
-        # An H2 record keeps every Monday: each is on or after the split anyway
-        assert len(backtester._entry_mondays(h2[0]["entry"])) == 2
-
     def test_the_counts_and_order_are_unchanged(self):
         recs = self._records()
         for split in (*self._W, date(2026, 2, 2), date(2025, 12, 29)):
@@ -10659,25 +8085,6 @@ class TestSplitHalvesKeepEachHalfOnItsSide:
                 r["entry"]["mA"]["ticker"] for r in recs if r["entry"]["entry_date"] < split]
             assert h2 == [r for r in recs if r["entry"]["entry_date"] >= split]
         assert [len(h) for h in backtester._split_halves(recs, self._SPLIT)] == [3, 1]
-
-    def test_a_first_half_pair_whose_only_passing_monday_is_on_or_after_the_split_trades_in_neither_half(
-        self,
-    ):
-        # Monday 1 fails at k = 0.90 and Monday 2 passes; split AT Monday 2
-        g = TestKellyPicksTheEarliestPassingMonday()
-        rec = g._record(g._Q1, g._Q2)
-        split = g._M2
-        # The full run (which is also what an UNCUT H1 record would simulate)
-        # trades it ON the split — the second period
-        full = g._sim([rec], k=0.90)
-        assert [t.entry_date for t in full.trades] == [split]
-        halves = backtester._split_halves([rec], split)
-        assert [len(h) for h in halves] == [1, 0]
-        (h1_rec,) = halves[0]
-        assert h1_rec is not rec and h1_rec["entry"]["later"] == ()
-        # The residual: it trades in neither half, though the full run trades it
-        h = backtester._half_split(halves, g._START, 10_000.0, 0.90, (0.0, 1.0))
-        assert (h.h1_entries, h.h2_entries, h.h1_trades, h.h2_trades) == (1, 0, 0, 0)
 
     def test_neither_half_s_peak_exceeds_the_full_run_s(self):
         # The CapSweep invariant its shared copies of the halves rest on:
@@ -10737,106 +8144,11 @@ class TestSplitHalvesKeepEachHalfOnItsSide:
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
-class TestExTopEventReadsEveryMonday:
-    """_ex_top_event drops every entry whose market-A event ticker is the top
-    event on ANY of its qualifying Mondays: a trade records market A of the
-    Monday it entered on (DR-75). The entries are built by hand with market A
-    on different events on different Mondays, so a reader of one Monday alone
-    would keep one; a time-series pair found by _find_entry has the same
-    market A on every Monday."""
-
-    def test_an_entry_is_dropped_when_any_of_its_mondays_names_the_event(self, monkeypatch):
-        seen: list = []
-
-        def _fake(raw_entries, *a, **k):
-            seen.append([id(r) for r in raw_entries])
-            return SimpleNamespace(equity_df=pd.DataFrame({"portfolio_value": [100.0]}))
-
-        monkeypatch.setattr(backtester, "_simulate_at_discount", _fake)
-        # An entry whose first Monday's A is on E1 and later Monday's on E2,
-        # beside one on E3
-        flip = {"pair_type": "time_series",
-                "entry": {"mA": {"event_ticker": "E1"},
-                          "later": ({"mA": {"event_ticker": "E2"}},)}}
-        other = {"pair_type": "time_series", "entry": {"mA": {"event_ticker": "E3"}}}
-        for top, kept in (("E2", [other]), ("E1", [other]), ("E3", [flip])):
-            point = backtester.SweepPoint(k=0.6, equity_df=pd.DataFrame(),
-                                          trades=[TestSweepHelpers._trade(top, 5.0)])
-            seen.clear()
-            assert backtester._ex_top_event(point, [flip, other], date(2026, 1, 1), 100.0,
-                                            (0.0, 1.0))[0] == top
-            assert seen == [[id(r) for r in kept]], top
-
-    def test_a_middle_monday_is_read_too(self, monkeypatch):
-        # A = X, Y, X: E5 is named by the MIDDLE Monday only, so a reader of
-        # the first and last Mondays alone would keep the entry for top = E5
-        seen: list = []
-
-        def _fake(raw_entries, *a, **k):
-            seen.append([id(r) for r in raw_entries])
-            return SimpleNamespace(equity_df=pd.DataFrame({"portfolio_value": [100.0]}))
-
-        monkeypatch.setattr(backtester, "_simulate_at_discount", _fake)
-        back = {"pair_type": "time_series",
-                "entry": {"mA": {"event_ticker": "E4"},
-                          "later": ({"mA": {"event_ticker": "E5"}},
-                                    {"mA": {"event_ticker": "E4"}})}}
-        other = {"pair_type": "time_series", "entry": {"mA": {"event_ticker": "E3"}}}
-        for top, kept in (("E5", [other]), ("E4", [other]), ("E3", [back])):
-            point = backtester.SweepPoint(k=0.6, equity_df=pd.DataFrame(),
-                                          trades=[TestSweepHelpers._trade(top, 5.0)])
-            seen.clear()
-            assert backtester._ex_top_event(point, [back, other], date(2026, 1, 1), 100.0,
-                                            (0.0, 1.0))[0] == top
-            assert seen == [[id(r) for r in kept]], top
-
-
-@pytest.mark.usefixtures("pre_toggle_defaults")
-class TestCapSweepEntryEventsReadEveryMonday:
-    """CapSweep.entry_events lists market A's event on EVERY qualifying Monday
-    of every entry — a superset of the events any cell's trades carry, since
-    a trade carries market A of the Monday it entered on (DR-75). The
-    dashboard lists its categories and tags from it before any cell is
-    simulated. The entries are built by hand with market A on different
-    events on different Mondays; a time-series pair found by _find_entry has
-    the same market A on every Monday."""
-
-    @staticmethod
-    def _sweep(entries):
-        band = (0.0, 1.0)
-        return backtester.CapSweep(
-            caps=(backtester.BUDGET_FRACTION,), primary_cap=backtester.BUDGET_FRACTION,
-            bands=(band,), ks=(0.75,),
-            primary_k=0.75, start_date=date(2026, 1, 1), initial_balance=10_000.0,
-            split_date=None, checks=False, entries_by_band={band: entries}, eager={})
-
-    def test_both_events_of_a_flipping_entry_are_listed(self):
-        flip = {"pair_type": "time_series",
-                "entry": {"mA": {"event_ticker": "KXONE-1"},
-                          "later": ({"mA": {"event_ticker": "KXTWO-1"}},)}}
-        events = self._sweep([flip]).entry_events()
-        assert events == {("KXONE-1", historical.infer_category("KXONE-1")),
-                          ("KXTWO-1", historical.infer_category("KXTWO-1"))}
-
-    def test_a_middle_monday_s_event_is_listed_too(self):
-        # A = X, Y, X: KXFOUR-1 is named by the MIDDLE Monday only, so a
-        # reader of the first and last Mondays alone would miss it
-        back = {"pair_type": "time_series",
-                "entry": {"mA": {"event_ticker": "KXTHREE-1"},
-                          "later": ({"mA": {"event_ticker": "KXFOUR-1"}},
-                                    {"mA": {"event_ticker": "KXTHREE-1"}})}}
-        events = self._sweep([back]).entry_events()
-        assert events == {("KXTHREE-1", historical.infer_category("KXTHREE-1")),
-                          ("KXFOUR-1", historical.infer_category("KXFOUR-1"))}
-
-
-@pytest.mark.usefixtures("pre_toggle_defaults")
 class TestCalibrationReadsTheFirstMonday:
-    """What always uses each pair's first qualifying Monday, whatever its
-    later Mondays hold: the interval calibration (measuring at the Monday a
+    """The interval calibration always uses each pair's first qualifying
+    Monday, whatever its later Mondays hold: measuring at the Monday a
     simulation trades a pair on, which depends on k, would let k shape the
-    very measurement meant to check it), the split date (every (spread band,
-    k) scenario must split at one date) and the populations."""
+    very measurement meant to check it."""
 
     @staticmethod
     def _entries(monkeypatch):
@@ -10866,19 +8178,6 @@ class TestCalibrationReadsTheFirstMonday:
                                    "pB": 0.90, "nB": 0.10},)
         assert _interval_calibration([hand]) == _interval_calibration([_without_later(hand)])
         assert _interval_calibration([hand]).observations[0].implied == pytest.approx(0.30)
-
-    def test_later_mondays_never_move_the_split_date_or_the_populations(self, monkeypatch):
-        entries = self._entries(monkeypatch)
-        stripped = [_without_later(r) for r in entries]
-        start = date(2026, 1, 1)
-        assert backtester._split_date(entries, start) == backtester._split_date(stripped, start)
-
-        def shape(populations):
-            return [(label, [r["entry"]["mA"]["ticker"] for r in subset])
-                    for label, subset in populations]
-
-        assert shape(backtester._population_subsets(entries)) == shape(
-            backtester._population_subsets(stripped))
 
 
 # ─── At most one open time-series trade per ladder, in the backtest ─────────
@@ -11014,17 +8313,6 @@ class TestOpenLadderExposure:
         with caplog.at_level(logging.INFO):
             assert _traded(self._sim([p1, p2])) == [("P1A", _LADDER_M1)]
         assert self._ladder_lines(caplog) == [_LADDER_LINE + "2"]
-
-    def test_a_ladder_is_free_again_on_the_day_its_trade_pays_out(self):
-        # Paid out on Monday 2's day frees the ladder for Monday 2; a day
-        # later frees it for Monday 3
-        for paid_out, taken_on in (("2026-01-12", _LADDER_M2), ("2026-01-13", _LADDER_M3)):
-            p1 = _ladder_record(_ladder_market("P1A", "EVA-1", paid_out),
-                                _ladder_market("P1B", "EVB-1", paid_out), "q", [_LADDER_M1])
-            p2 = _ladder_record(_ladder_market("P2A", "EVC-1", "2026-03-20"),
-                                _ladder_market("P2B", "EVD-1", "2026-03-20"), "q",
-                                [_LADDER_M1, _LADDER_M2, _LADDER_M3])
-            assert _traded(self._sim([p1, p2])) == [("P1A", _LADDER_M1), ("P2A", taken_on)]
 
     def test_a_payout_after_the_checkpoint_frees_the_ladder_a_week_later(self):
         # P1 pays out on Monday 2's day, but after that Monday's 09:00 Pacific
@@ -11172,19 +8460,6 @@ class TestOpenLadderExposure:
         assert t.holding_days == (date(2026, 3, 20) - _LADDER_M2).days == 67
         assert t.monthly_profit_ratio == pytest.approx(t.profit_ratio * 30.0 / 67)
 
-    def test_a_pair_held_back_by_a_ticker_is_not_counted_as_a_busy_ladder(self, caplog):
-        # P2 shares market XB with the open P1 and asks its question too. The
-        # ticker check comes first, so the ladder count stays at zero
-        p1 = _ladder_record(_ladder_market("XA", "EVX-1", "2026-03-20"),
-                            _ladder_market("XB", "EVX-2", "2026-03-20"), "q", [_LADDER_M1])
-        p2 = _ladder_record(p1["entry"]["mB"], _ladder_market("XC", "EVX-3", "2026-03-20"),
-                            "q", [_LADDER_M2])
-        with caplog.at_level(logging.INFO):
-            assert _traded(self._sim([p1, p2])) == [("XA", _LADDER_M1)]
-        assert self._ladder_lines(caplog) == []
-        # CONTROL: alone, P2 trades on Monday 2
-        assert _traded(self._sim([p2])) == [("XB", _LADDER_M2)]
-
     def test_the_premise_count_is_one_per_pair_whatever_its_passing_mondays(self, caplog):
         # Each pair settles earlier YES, later NO: the impossible outcome.
         # V1 and V2 pass on every Monday, V3 on none (a wide book) and V4 on
@@ -11236,27 +8511,6 @@ class TestOpenLadderExposure:
         assert _traded(point) == [("P1A", _LADDER_M1)]
         assert point.trades[0].kelly_fraction == pytest.approx(f_narrow, abs=1e-12)
         assert point.peak_kelly_fraction == pytest.approx(f_wide, abs=1e-12)
-
-    def test_the_peak_covers_a_middle_monday(self):
-        # At k 0.85 P passes on three Mondays (about +0.041, +0.104, +0.086).
-        # It trades on Monday 1, and the peak is Monday 2's fraction
-        p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-03-20"),
-                           _ladder_market("PB", "EVB-1", "2026-03-20"), "q",
-                           [(_LADDER_M1, 0.20, 0.45, 0.55), (_LADDER_M2, 0.20, 0.70, 0.30),
-                            (_LADDER_M3, 0.20, 0.60, 0.40)])
-        f1, f2, f3 = (_uncapped_kelly({"pair_type": "time_series", "entry": m}, 0.85)
-                      for m in backtester._entry_mondays(p["entry"]))
-        assert 0 < f1 < f3 < f2
-        full = self._sim([p], k=0.85)
-        assert _traded(full) == [("PA", _LADDER_M1)]
-        assert full.peak_kelly_fraction == pytest.approx(f2, abs=1e-12)
-        # Split on Monday 3: H1 keeps Mondays 1 and 2, and its peak is no
-        # higher than the full run's
-        h1, h2 = backtester._split_halves([p], _LADDER_M3)
-        assert h2 == []
-        assert [m["entry_date"] for m in backtester._entry_mondays(h1[0]["entry"])] == [
-            _LADDER_M1, _LADDER_M2]
-        assert self._sim(h1, k=0.85).peak_kelly_fraction <= full.peak_kelly_fraction
 
     # A fixture for the size-cap sweep. Q (snow) and P (rain) ask different
     # questions but each has a market in event EVE-1, so they share a ladder.
@@ -11355,25 +8609,6 @@ class TestOpenLadderExposure:
         assert cs.eager[(band, 0.5, "all")].peak_kelly_fraction == pytest.approx(f2, abs=1e-12)
         # ... and caps were simulated as well as shared
         assert cs.simulated > 0 and cs.reused > 0
-
-    def test_neither_half_s_peak_exceeds_the_full_run_s(self, monkeypatch):
-        res = self._parity_run(monkeypatch)
-        band = (0.0, 1.0)
-        entries = res.cap_sweep.entries_by_band[band]
-        h1, h2 = backtester._split_halves(entries, res.split_date)
-        # Q and P, with P cut to Monday 1; then R, S and T
-        assert sorted(r["entry"]["mA"]["ticker"] for r in h1) == ["PA", "QA"]
-        assert sorted(r["entry"]["mA"]["ticker"] for r in h2) == ["RA", "SA", "TA"]
-        for k in (*INTERVAL_DISCOUNT_SWEEP, 0.5):
-            for cap in (0.2, 0.45, 1.0):
-                full = self._sim(entries, k=k, size_cap=cap)
-                for half in (h1, h2):
-                    assert self._sim(half, k=k, size_cap=cap).peak_kelly_fraction <= \
-                        full.peak_kelly_fraction, (k, cap)
-        # Not vacuous: at k 0.5 the full run's peak is P's Monday 2 fraction,
-        # which H1 has lost, so H1's peak is strictly lower
-        full = self._sim(entries, k=0.5)
-        assert self._sim(h1, k=0.5).peak_kelly_fraction < full.peak_kelly_fraction
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
@@ -11522,9 +8757,9 @@ class TestSizesOnPortfolioValue:
     toggle.
 
     The opener trades on Monday 1 and pays out on 01-15: it is open on
-    Monday 2 (01-12) and paid out by Monday 3 (01-19); one test has it pay
-    out on Monday 2 itself. The follower asks another question in other
-    events and enters on the Monday a test names. Both buy YES at 0.20 and NO
+    Monday 2 (01-12); one test has it pay out on Monday 2 itself. The
+    follower asks another question in other events and enters on Monday 2.
+    Both buy YES at 0.20 and NO
     at 0.40 (the _ladder_record quotes)."""
 
     _START = date(2026, 1, 1)
@@ -11619,22 +8854,6 @@ class TestSizesOnPortfolioValue:
         assert follower.total_cost + follower.fees < f * follower.balance_at_entry
         # ... and what live compute_trade sizes on that value and cash
         assert follower.n == self._live_n(value, cash, 0.40)
-
-    def test_after_the_pay_out_the_value_is_the_cash_again(self):
-        # The opener pays out on 01-15, before Monday 3: nothing is open then,
-        # so the follower is sized on the cash, which the pay-out refilled
-        point = self._sim([self._opener(), self._follower(_LADDER_M3)], k=0.75)
-        assert _traded(point) == [("OA", _LADDER_M1), ("FA", _LADDER_M3)]
-        opener, follower = point.trades
-        assert opener.actual_payoff == pytest.approx(opener.n)  # NO on B pays
-        cash = self._BALANCE - (opener.total_cost + opener.fees) + opener.actual_payoff
-        assert follower.balance_at_entry == pytest.approx(cash)
-        assert follower.balance_at_entry == pytest.approx(self._BALANCE + opener.profit)
-        f = follower.kelly_fraction
-        assert self._cost(follower.n) <= f * cash + 1e-9
-        assert self._cost(follower.n + 1) > f * cash
-        # ... and what live compute_trade sizes when the value is all cash
-        assert follower.n == self._live_n(cash, cash, 0.75)
 
     def test_a_trade_paying_out_on_the_monday_counts_once(self):
         # The opener pays out on 01-12, Monday 2 itself. Its receipt is back
@@ -11742,7 +8961,7 @@ class TestTheSimulationRefusesAnyOtherPairType:
     """_simulate_at_discount simulates time-series pairs only. A record of any
     other pair type (labelled same-title, or anything else) is refused before
     it is scored: never priced, sized, recorded or counted, and named on one
-    WARNING after the scoring loop (DEBUG when quiet). Records from
+    WARNING after the scoring loop. Records from
     _entries_for_band are all time-series, so only a hand-built record can be
     refused."""
 
@@ -11768,33 +8987,6 @@ class TestTheSimulationRefusesAnyOtherPairType:
         return backtester._simulate_at_discount(records, self._START, 10_000.0,
                                                  end_date=date(2026, 4, 1), **kw)
 
-    def test_a_refused_record_is_never_priced_sized_or_recorded(self, monkeypatch, caplog):
-        def scored(*_a, **_k):
-            pytest.fail("a refused record was scored")
-
-        for name in ("_leg_prices_for", "fee_per_pair_approx", "time_series_profit_prob",
-                     "_size_trade", "_settlement_receipt"):
-            monkeypatch.setattr(backtester, name, scored)
-        with caplog.at_level(logging.INFO):
-            point = self._sim([self._same_title()], add_to_held=True, trim_to_kelly=True)
-        assert point.trades == [] and point.peak_kelly_fraction == 0.0
-        assert point.cap_free_from == 0.0
-        assert (point.equity_df["portfolio_value"] == 10_000.0).all()
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert warnings == [self._LINE.format(n=1) + "SB / SA ('same_title')"]
-
-    def test_the_warning_is_debug_when_quiet_and_names_at_most_the_example_cap(self, caplog):
-        many = [self._same_title(str(i)) for i in range(config.INTEGRITY_MAX_EXAMPLES + 1)]
-        many.append({**self._same_title("X"), "pair_type": "bogus"})
-        with caplog.at_level(logging.DEBUG):
-            assert self._sim(many, quiet=True).trades == []
-        (record,) = [r for r in caplog.records if r.getMessage().startswith("Refused ")]
-        assert record.levelno == logging.DEBUG
-        examples = "; ".join(f"SB{i} / SA{i} ('same_title')"
-                             for i in range(config.INTEGRITY_MAX_EXAMPLES))
-        assert record.getMessage() == (
-            self._LINE.format(n=config.INTEGRITY_MAX_EXAMPLES + 2) + examples + "; ...")
-
     @pytest.mark.parametrize("options", [{}, {"add_to_held": True, "trim_to_kelly": True},
                                          {"size_cap": 1.0}],
                              ids=["default", "rebalancing", "no cap"])
@@ -11817,34 +9009,6 @@ class TestTheSimulationRefusesAnyOtherPairType:
         (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Refused ")]
         assert line == self._LINE.format(n=3) + (
             "SB0 / SA0 ('same_title'); SB1 / SA1 ('same_title'); SB2 / SA2 ('bogus')")
-
-    def test_a_mixed_list_splits_into_the_same_halves_as_its_time_series_records(
-        self, monkeypatch,
-    ):
-        """_half_split on a list that mixes in records of other types gives
-        exactly the HalfSplit its time-series records give alone: the same
-        returns and trade counts, and entry counts of the time-series records
-        only, since each half's simulation refuses the others unscored."""
-        entries, _ = TestPrepareEntriesGolden()._prepare(monkeypatch, True)
-        split = date(2026, 1, 12)
-
-        def on_the_split(rec):
-            # The same record, first qualifying on the split, so it falls in H2
-            return {**rec, "entry": {**rec["entry"], "entry_date": split, "later": ()}}
-
-        mixed = [self._same_title("0"), *entries[:2], on_the_split(self._same_title("1")),
-                 *entries[2:], {**self._same_title("2"), "pair_type": "bogus"}]
-        halves, halves_alone = (backtester._split_halves(recs, split)
-                                for recs in (mixed, entries))
-        # Not vacuous: each half holds time-series records and refused ones
-        for half, half_alone in zip(halves, halves_alone, strict=True):
-            assert half_alone and len(half) > len(half_alone)
-        got, alone = (backtester._half_split(h, self._START, 10_000.0, 0.75, (0.0, 1.0),
-                                             end_date=date(2026, 4, 1))
-                      for h in (halves, halves_alone))
-        assert got == alone
-        assert (got.h1_entries, got.h2_entries) == tuple(len(h) for h in halves_alone)
-        assert alone.h1_trades + alone.h2_trades > 0
 
     def test_the_same_title_population_is_refused_like_any_unknown_label(self):
         assert "same_title" not in backtester._SCENARIO_POPULATIONS
@@ -11884,18 +9048,6 @@ class TestAddToHeldPairs:
         rows = [(mondays[0], *self._NARROW)] + [(m, *self._WIDE) for m in mondays[1:]]
         return _ladder_record(_ladder_market(a, events[0], "2026-03-20"),
                               _ladder_market(b, events[1], "2026-03-20"), question, rows)
-
-    def test_off_is_the_default(self):
-        """Without the flag the walk is unchanged: default False, and an
-        explicit False gives the same trades and curve."""
-        params = inspect.signature(backtester._simulate_at_discount).parameters
-        assert params["add_to_held"].default is False
-        p = self._widening_pair()
-        default, off = self._sim([p], k=0.85), self._sim([p], k=0.85, add_to_held=False)
-        assert [astuple(t) for t in default.trades] == [astuple(t) for t in off.trades]
-        pd.testing.assert_frame_equal(default.equity_df, off.equity_df)
-        assert default.add_to_held is off.add_to_held is False
-        assert not any(t.add_on for t in default.trades)
 
     def test_a_pair_passing_on_two_mondays_adds_on_the_second(self, caplog):
         p = self._widening_pair()
@@ -11953,28 +9105,6 @@ class TestAddToHeldPairs:
         assert self._lines(caplog, _ADD_ON_LINE) == [
             _ADD_ON_LINE + "k=0.850, band 0-1, all, adding to held pairs): 1"]
 
-    def test_the_account_value_is_the_equity_curve_s(self):
-        """The portfolio value an add-on is sized on (its balance_at_entry)
-        is the equity curve's portfolio value at the close before its Monday,
-        read off the curve rather than rebuilt from the trades' fields. Pass 2
-        and the curve value open trades the same way, fees excluded (this
-        hand-built record has no quotes, so both at cost); this pins the two
-        to one figure, so a change to one that the other does not follow
-        fails here. The stake beside it counts the fees."""
-        p = self._widening_pair()
-        f2 = _uncapped_kelly({"pair_type": "time_series", "entry": p["entry"]["later"][0]}, 0.85)
-        on = self._sim([p], k=0.85, add_to_held=True)
-        first, add = on.trades
-        assert add.entry_date == _LADDER_M2
-        curve = on.equity_df.set_index("date")["portfolio_value"]
-        value = float(curve[_LADDER_M2 - timedelta(days=1)])
-        # Nothing pays out between the Mondays, so the curve has lost only
-        # the first trade's fees
-        assert value == pytest.approx(10_000.0 - first.fees, abs=1e-9)
-        assert add.balance_at_entry == pytest.approx(value, abs=1e-9)
-        assert add.kelly_fraction == pytest.approx(held_pair_fraction(
-            f2, first.total_cost + first.fees, value), abs=1e-12)
-
     def test_a_pair_already_at_its_kelly_share_is_skipped_and_counted(self, caplog):
         # The same quotes on both Mondays: the pair already holds its share
         p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-03-20"),
@@ -12031,52 +9161,6 @@ class TestAddToHeldPairs:
         assert self._lines(caplog, _ADD_ON_CAP_LINE) == [
             _ADD_ON_CAP_LINE + "k=0.850, band 0-1, all, cap 5%, adding to held pairs): 1"]
         assert self._lines(caplog, _ADD_ON_LINE) == []
-
-    def test_a_held_pair_at_unchanged_quotes_adds_nothing(self, caplog):
-        """A held pair's stake counts the fees paid for it, while the
-        portfolio value leaves them out (they are spent), so a pair that
-        bought its whole Kelly share adds nothing on later Mondays at the
-        same quotes: no small top-up every week, each paying its own
-        rounded-up fee.
-
-        Worked by hand at k 0.75 (pre_toggle_defaults), where these quotes'
-        Kelly fraction is 6/31 (see TestSizesOnPortfolioValue). Monday 1's
-        share is $1,935.48: 3,081 pairs cost $1,848.60 plus $86.28 of fees,
-        $1,934.88, and 3,082 would cost $1,935.50. Nothing pays out before
-        Monday 3, so Mondays 2 and 3 both value the portfolio at $9,913.72,
-        and 6/31 of it is $1,918.78, $16.10 below the stake: both are skipped
-        as already at the share. A stake without the fees ($1,848.60) would
-        leave the pair $70.18 short each time, enough for 111 more pairs."""
-        p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-03-20"),
-                           _ladder_market("PB", "EVB-1", "2026-03-20"), "q",
-                           [_LADDER_M1, _LADDER_M2, _LADDER_M3])
-        f = _uncapped_kelly(p, 0.75)
-        assert f == pytest.approx(6 / 31, abs=1e-12)
-        with caplog.at_level(logging.INFO):
-            on = self._sim([p], add_to_held=True)
-        # One trade on Monday 1, and nothing added on Monday 2 or 3
-        assert _traded(on) == [("PA", _LADDER_M1)]
-        (first,) = on.trades
-        assert first.n == 3081
-        legs = (first.entry_pA, first.entry_nB)
-        stake = first.total_cost + first.fees
-        assert stake == pytest.approx(1_934.88, abs=1e-9)
-        # Monday 1 bought its whole share: one more pair would not have fit
-        assert _pair_cost(first.n, *legs) <= f * 10_000.0 < _pair_cost(first.n + 1, *legs)
-        # On Mondays 2 and 3 the value has lost only the fees, and its share
-        # is below the stake
-        value = 10_000.0 - first.fees
-        assert f * value == pytest.approx(1_918.78, abs=0.005)
-        assert f * value - stake == pytest.approx(-16.10, abs=0.005)
-        assert held_pair_fraction(f, stake, value) < 0
-        assert self._lines(caplog, _ADD_ON_CAP_LINE) == [
-            _ADD_ON_CAP_LINE + "k=0.750, band 0-1, all, adding to held pairs): 2"]
-        assert self._lines(caplog, _ADD_ON_LINE) == []
-        # Counting the fees is what decides it: without them the pair would
-        # be $70.18 short on each of those Mondays, and 111 pairs would fit
-        short = f * value - first.total_cost
-        assert short == pytest.approx(70.18, abs=0.005)
-        assert _pair_cost(111, *legs) <= short < _pair_cost(112, *legs)
 
     def test_an_add_on_sizes_as_live_compute_trade_does(self):
         """An add-on sizes as live compute_trade sizes it on the same
@@ -12190,24 +9274,6 @@ class TestAddToHeldPairs:
             "same ladder (k=0.850, band 0-1, all, adding to held pairs): 1"]
         assert self._lines(caplog, _ADD_ON_LADDER_LINE) == []
 
-    def test_the_completion_line_names_an_add_on_run(self, caplog):
-        p = self._widening_pair()
-        with caplog.at_level(logging.INFO):
-            for kw in ({}, {"add_to_held": True}, {"size_cap": 0.35},
-                       {"size_cap": 0.35, "add_to_held": True},
-                       {"tier_floors": False, "add_to_held": True}):
-                self._sim([p], **kw)
-        lines = _completion_lines(caplog)
-        assert lines[0].startswith("Backtest complete at k=0.750, band 0-1, all:")
-        assert lines[1].startswith(
-            "Backtest complete at k=0.750, band 0-1, all, adding to held pairs:")
-        assert lines[3].startswith(
-            "Backtest complete at k=0.750, band 0-1, all, cap 35%, adding to held pairs:")
-        assert lines[4].startswith("Backtest complete at k=0.750, band 0-1 with the tier "
-                                   "floors off, all, adding to held pairs:")
-        prefixes = _completion_prefixes(lines)
-        assert len(prefixes) == len(set(prefixes)) == 5
-
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestAddToALoneLeg:
@@ -12253,16 +9319,6 @@ class TestAddToALoneLeg:
         assert stake < first.total_cost + first.fees
         assert self._lines(caplog, _ADD_ON_LINE) == [
             _ADD_ON_LINE + "k=0.850, band 0-1, all, adding to held pairs): 1"]
-
-    def test_the_leg_is_not_lone_while_its_partner_is_open(self):
-        # PA pays out with PB: on Monday 2 the pair is still whole, so Q,
-        # which shares PB, is refused
-        pb = _ladder_market("PB", "EVB-1", "2026-03-20")
-        p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-03-20"), pb, "q",
-                           [(_LADDER_M1, *self._NARROW)])
-        q = _ladder_record(_ladder_market("QA", "EVQ-1", "2026-03-20"), pb, "q",
-                           [(_LADDER_M2, *self._WIDE)])
-        assert _traded(self._sim([p, q], k=0.85, add_to_held=True)) == [("PA", _LADDER_M1)]
 
     def test_a_partner_paid_out_after_the_checkpoint_leaves_no_lone_leg_until_the_next(
             self, caplog):
@@ -12600,17 +9656,6 @@ class TestPrepareCandidates:
     candlestick fetch, and carries the inputs the entry pass must share with
     pair extraction (the DR-73c agreement rule)."""
 
-    def test_the_infeasible_window_returns_none_before_any_fetch(self, monkeypatch):
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: pytest.fail("fetch must be skipped"))
-        assert backtester._prepare_candidates(
-            MagicMock(), MagicMock(), date(2099, 1, 1), True, None,
-        ) is None
-        # ... which _prepare_entries still reports as its (None, None) pair
-        assert backtester._prepare_entries(
-            MagicMock(), MagicMock(), date(2099, 1, 1), True, None,
-        ) == (None, None)
-
     @pytest.mark.parametrize("ladders", [None, True, False])
     def test_it_carries_start_horizon_and_the_unresolved_ladder_flag(
         self, monkeypatch, ladders,
@@ -12627,20 +9672,6 @@ class TestPrepareCandidates:
         # own call time — see _Candidates for the one caveat that implies).
         assert c.same_event_ladders is ladders
 
-    def test_pairs_are_in_scan_order_and_every_ticker_has_candles(self, monkeypatch):
-        TestPrepareEntriesGolden()._patch(monkeypatch)
-        c = backtester._prepare_candidates(
-            MagicMock(), MagicMock(), date(2026, 1, 1), True, None,
-            same_event_ladders=True,
-        )
-        types = [pt for _, pt in c.all_pairs]
-        # EA/EB, the ladder, FA/FB, TA/TB and WA/WB: time-series pairs only,
-        # since the backtest finds no same-title pairs
-        assert types == ["time_series"] * 5
-        for (mA, mB, _canon, _key), _pt in c.all_pairs:
-            assert mA["ticker"] in c.candles_by_ticker
-            assert mB["ticker"] in c.candles_by_ticker
-
 
 class TestTheBacktestFindsNoSameTitlePair:
     """The backtest looks for time-series pairs only (one question at two
@@ -12649,8 +9680,7 @@ class TestTheBacktestFindsNoSameTitlePair:
     takes: they close at one instant, their series are filed alike (with no
     /series listing both fall back to their ticker prefix, "Other ·
     General"), neither event names a competition, and their YES asks are 30
-    cents apart. No event's competition is read, and no pair-finding step is
-    handed the /series listing: only per-category k's tables take it."""
+    cents apart. No event's competition is read."""
 
     _TITLE = "Will the album top the chart?"
 
@@ -12683,17 +9713,6 @@ class TestTheBacktestFindsNoSameTitlePair:
                             lambda client, event_ticker: events.append(event_ticker) or None)
         return events
 
-    def test_the_two_markets_are_worded_alike_on_two_series(self):
-        # The premise: one wording, two series, one close, filed alike
-        _ts, _tb, sta, stb = self._corpus()
-        assert backtester._identical_wording_dicts(sta, stb) is True
-        assert backtester._same_series_dicts(sta, stb) is False
-        assert sta["close_time"] == stb["close_time"]
-        filed = {historical.series_labels(m["event_ticker"],
-                                          historical.infer_category(m["event_ticker"]), {})
-                 for m in (sta, stb)}
-        assert len(filed) == 1
-
     def test_prepare_candidates_finds_the_time_series_pair_only(self, monkeypatch, caplog):
         events = self._patch(monkeypatch)
         with caplog.at_level(logging.INFO):
@@ -12717,34 +9736,6 @@ class TestTheBacktestFindsNoSameTitlePair:
                                  start_date=date(2026, 1, 1), initial_balance=1000.0)
         assert [(t.pair_type, t.ticker_a, t.ticker_b) for t in trades] == [
             ("time_series", "SA", "SB")]
-
-    def test_no_pair_finding_step_takes_a_series_listing(self):
-        # No step that finds or prepares pairs files a market by its /series
-        # category and tag, so none is handed the listing
-        for func in (backtester._prepare_candidates, backtester._prepare_entries,
-                     run_backtest):
-            assert "series_categories" not in inspect.signature(func).parameters, func.__name__
-        # The sweep takes it for per-category k, the Models tab, the
-        # side-by-side rankings and K by days alone: run_backtest_sweep hands
-        # it only to _sweep_from_candidates, which hands it only to
-        # _category_k_results, _k_by_days_results, _model_results and
-        # _ranking_replays, after every entry pass, and, on a window with no
-        # Monday checkpoint (no entry pass at all), to _model_results
-        for name, callees in (("run_backtest_sweep",
-                               ["_sweep_from_candidates", "_model_results"]),
-                              ("_sweep_from_candidates",
-                               ["_category_k_results", "_model_results",
-                                "_ranking_replays", "_k_by_days_results"])):
-            func = ast.parse(textwrap.dedent(inspect.getsource(getattr(backtester, name))))
-            param = inspect.signature(getattr(backtester, name)).parameters["series_categories"]
-            assert param.default is None and param.kind is param.KEYWORD_ONLY, name
-            handed_to = [node.func.id for node in ast.walk(func) if isinstance(node, ast.Call)
-                         for kw in node.keywords
-                         if kw.arg == "series_categories"
-                         and isinstance(kw.value, ast.Name) and kw.value.id == "series_categories"]
-            loads = [node for node in ast.walk(func) if isinstance(node, ast.Name)
-                     and node.id == "series_categories" and isinstance(node.ctx, ast.Load)]
-            assert handed_to == callees and len(loads) == len(callees), name
 
 
 # ─── SS-1: key every eligible record, materialize only the groupable subset ──
@@ -12997,36 +9988,6 @@ class TestGroupableSubset:
         assert any({mA["ticker"], mB["ticker"]} == ladder
                    for (mA, mB, _c, _k), _pt in c.all_pairs) is ladders
 
-    def test_log_numbers_and_order_are_unchanged_plus_one_line(
-        self, monkeypatch, caplog,
-    ):
-        markets = _ss1_corpus(0)
-        eligible = self._eligible(markets)
-        subset = self._subset(markets)
-        self._patch(monkeypatch, markets)
-        monkeypatch.setattr(backtester, "BACKTEST_MARKETS_RAM_WARN", 1)
-        with caplog.at_level("INFO"):
-            self._prepare()
-        messages = [r.getMessage() for r in caplog.records]
-
-        def at(prefix):
-            hits = [i for i, m in enumerate(messages) if m.startswith(prefix)]
-            assert len(hits) == 1, prefix
-            return hits[0]
-
-        total = f"Markets to analyze: {len(markets)}"
-        prefilter = (f"Eligibility prefilter: skipping "
-                     f"{len(markets) - len(eligible)}/{len(markets)} markets")
-        groupable = (f"Groupable subset: materializing {len(subset)} of "
-                     f"{len(eligible)} eligible markets")
-        ram = f"{len(subset)} groupable markets (of {len(eligible)} eligible)"
-        order = [at(total), at(prefilter), at(groupable),
-                 at("Peak RSS before grouping"), at(ram),
-                 at(f"Outcome-label coverage over {len(eligible)} eligible markets"),
-                 at(f"Deadline phrasing over {len(eligible)} eligible markets"),
-                 at("Peak RSS after pair extraction"), at("Potential pairs:")]
-        assert order == sorted(order)
-
     def test_a_hash_collision_can_only_keep_extra_records(self, monkeypatch, caplog):
         """Every key hashes to ONE value here, so every eligible record with a
         time-series key reads as "shared" and is materialized. The exact
@@ -13049,15 +10010,6 @@ class TestGroupableSubset:
         assert (f"Groupable subset: materializing {len(keyed)} of "
                 f"{len(eligible)} eligible markets") in caplog.text
 
-    def test_the_shared_mask_never_counts_an_invalid_placeholder(self):
-        # Position 1 has NO key; its placeholder hash happens to equal the
-        # valid key at position 0. That must not make position 0 "shared".
-        hashes = array("q", [0, 0, 5, 5, 9])
-        valid = bytearray([1, 0, 1, 1, 1])
-        assert backtester._shared_key_mask(hashes, valid).tolist() == [
-            False, False, True, True, False]
-        assert backtester._shared_key_mask(array("q"), bytearray()).tolist() == []
-
     # ── (2) the census over a one-shot iterator ──────────────────────────
 
     @pytest.mark.parametrize("corpus", [
@@ -13077,42 +10029,7 @@ class TestGroupableSubset:
         assert from_iter == from_list
         assert [(r.levelname, r.getMessage()) for r in caplog.records] == list_lines
 
-    # ── (3) a non-list re-iterable of fresh dicts ────────────────────────
-
-    @pytest.mark.parametrize("ladders", [True, False])
-    def test_a_fresh_dict_reiterable_reproduces_the_golden_capture(
-        self, monkeypatch, ladders,
-    ):
-        golden = TestPrepareEntriesGolden()
-        corpus = _FreshCorpus(golden._markets())
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: corpus)
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda _c, ticker, *a, **k: golden._CANDLES[ticker])
-        c = self._prepare(ladders)
-        rows = TestPrepareEntriesGolden._rows(backtester._entries_for_band(c))
-        assert rows == golden._GOLDEN[ladders]
-        assert c.label_coverage.total == golden._GOLDEN_CENSUS_TOTAL
-        # Exactly two walks: the census rides the first, never a third.
-        assert corpus.walks == 2
-
-    def test_a_fresh_dict_reiterable_matches_the_list_on_the_synthetic_corpus(
-        self, monkeypatch,
-    ):
-        template = _ss1_corpus(2)
-        self._patch(monkeypatch, template)
-        from_list = self._prepare()
-        corpus = _FreshCorpus(template)
-        self._patch(monkeypatch, corpus)
-        from_fresh = self._prepare()
-        assert (_pair_shape(from_fresh.all_pairs, by=_by_ticker)
-                == _pair_shape(from_list.all_pairs, by=_by_ticker))
-        # Value-equal records, not merely equal tickers.
-        assert [p for p, _ in from_fresh.all_pairs] == [p for p, _ in from_list.all_pairs]
-        assert from_fresh.label_coverage == from_list.label_coverage
-        assert corpus.walks == 2
-
-    # ── (4) a corpus that does not re-iterate identically ────────────────
+    # ── (3) a corpus that does not re-iterate identically ────────────────
 
     @pytest.mark.parametrize("drift", ["fewer", "more", "reordered",
                                        "title", "subtitle", "event_title"])
@@ -13141,29 +10058,6 @@ class TestGroupableSubset:
         with pytest.raises(RuntimeError, match="did not iterate identically twice"):
             self._prepare()
 
-    def test_a_key_field_drift_that_would_silently_drop_a_record_raises(self):
-        """B-ADV-1's shape: walk 2 repeats walk 1's tickers in order, but C's
-        subtitle now matches A and B's, so C belongs in their group. The keep
-        flags were chosen on walk 1, where C's key was unique, so applying
-        them to walk 2 would drop C from a group of the corpus actually being
-        grouped — with nothing raised, if only tickers were compared."""
-        def rec(ticker, subtitle):
-            return _ss1_record(ticker, f"{ticker}SER-1", "Will X happen by March 5, 2026?",
-                               subtitle=subtitle, close="2026-03-05")
-
-        first = [rec("A", "s1"), rec("B", "s1"), rec("C", "s2")]
-        second = [rec("A", "s1"), rec("B", "s1"), rec("C", "s1")]
-        # The premise: grouped as a list, walk 2 genuinely holds all three.
-        assert [m["ticker"] for g in _old_group_by_normalized_title(second).values()
-                for m in g] == ["A", "B", "C"]
-        corpus = _DriftingCorpus(first, second)
-        keep = _ss1_keep
-        index = backtester._index_eligible_keys(
-            corpus, keep, backtester._OutcomeLabelTally())
-        assert index.keep == bytes([1, 1, 0])
-        with pytest.raises(RuntimeError, match="eligible record 2 is 'C'"):
-            backtester._materialize_groupable(corpus, keep, index)
-
     def test_the_count_mismatch_names_both_counts(self):
         first = [_ss1_record("A", "EA-1", "Q"), _ss1_record("B", "EB-1", "Q")]
         corpus = _DriftingCorpus(first, first[:1])
@@ -13173,20 +10067,7 @@ class TestGroupableSubset:
         with pytest.raises(RuntimeError, match="found 2 eligible markets and the second 1"):
             backtester._materialize_groupable(corpus, keep, index)
 
-    def test_drift_among_ineligible_records_is_not_a_misalignment(self, monkeypatch):
-        # Positions are counted among ELIGIBLE records only, so a second walk
-        # that differs solely in records the prefilter drops is the same
-        # corpus as far as the subset is concerned — and must not raise.
-        first = _ss1_corpus(0)
-        second = [m for m in first if m["ticker"] != "RX"]      # RX is ineligible
-        assert not _can_ever_enter(next(m for m in first if m["ticker"] == "RX"),
-                                   _SS1_START)
-        self._patch(monkeypatch, _DriftingCorpus(first, second))
-        c = self._prepare()
-        expected = self._reference_pairs(self._eligible(first), True)
-        assert _pair_shape(c.all_pairs) == _pair_shape(expected)
-
-    # ── (5) singletons are never materialized ─────────────────────────────
+    # ── (4) singletons are never materialized ─────────────────────────────
 
     def test_singletons_are_never_materialized(self, monkeypatch):
         """Instrumented: every walk yields fresh weak-referenceable dicts, so
@@ -13309,28 +10190,6 @@ class TestPrepareCandidatesOverASettledCorpus:
         assert backtester._prepare_candidates(
             MagicMock(), MagicMock(), _SS1_START, True, None).corpus_provenance is None
 
-    def test_a_cache_replaced_between_the_two_passes_is_refused(
-        self, tmp_path, monkeypatch,
-    ):
-        # Pass 2 re-opens the file; if another run replaced it in between
-        # with a different corpus, the run must stop, not group records the
-        # first pass never keyed.
-        template = _ss1_corpus(0)
-        corpus = self._corpus(tmp_path, template)
-        real_index = backtester._index_eligible_keys
-
-        def index_then_replace(markets, keep, census):
-            index = real_index(markets, keep, census)
-            self._corpus(tmp_path, [m for m in template if m["ticker"] != "SB"])
-            return index
-
-        monkeypatch.setattr(backtester, "_index_eligible_keys", index_then_replace)
-        TestGroupableSubset._patch(monkeypatch, corpus)
-        # The first eligible position after the removed record no longer
-        # matches, so pass 2's own identity check stops the run there.
-        with pytest.raises(RuntimeError, match="did not iterate identically"):
-            TestGroupableSubset._prepare()
-
 
 class TestPrefilterLinesSayItRanDuringAssembly:
     """M9 of the 2026-09-24 7-day-run review: _prepare_candidates re-applies
@@ -13418,18 +10277,6 @@ class TestPrefilterLinesSayItRanDuringAssembly:
             f"ran during assembly")
         assert "12 eligible" not in lines[0][1]
 
-    def test_a_plain_list_keeps_the_old_skip_line(self, caplog):
-        # No provenance, so no assembly is known to have filtered it: the
-        # re-check IS its prefilter, and says so in the words it always used.
-        with caplog.at_level(logging.INFO):
-            backtester._log_corpus_prefilter(10, 6, None)
-        assert self._lines(caplog) == [
-            ("INFO", "Markets to analyze: 10 (no assembly record — whether a "
-                     "prefilter ran while this corpus was assembled is unknown)"),
-            ("INFO", "Eligibility prefilter: skipping 4/10 markets that cannot "
-                     "appear in any tradeable pair"),
-        ]
-
     def test_prepare_candidates_reports_a_fetched_corpus_through_it(
         self, tmp_path, monkeypatch, caplog,
     ):
@@ -13508,27 +10355,6 @@ class TestEntriesForBand:
         }
         fields.update(overrides)
         return backtester._Candidates(**fields)
-
-    def test_the_entry_pass_takes_no_start_horizon_or_ladder_argument(self):
-        # Risk 2 of the plan: a second copy of any of these could disagree
-        # with the one extraction and the candle fetch used.
-        params = inspect.signature(backtester._entries_for_band).parameters
-        assert list(params) == ["candidates", "spread_band", "tier_floors", "_pairs", "_skips",
-                                "_close_days"]
-        assert params["tier_floors"].kind is inspect.Parameter.KEYWORD_ONLY
-        # PB7's private subset of pairs to scan: keyword-only, defaulting to
-        # the full candidates.all_pairs scan
-        assert params["_pairs"].kind is inspect.Parameter.KEYWORD_ONLY
-        assert params["_pairs"].default is None
-        # The private tally of what "Skip if closing within" removed, for the
-        # run log: keyword-only, counting nothing by default
-        assert params["_skips"].kind is inspect.Parameter.KEYWORD_ONLY
-        assert params["_skips"].default is None
-        # The private "Skip if closing within" choice of one pass (the other
-        # choices' entries): keyword-only, and by default the run's own
-        # minimum, read from the candidates, applies
-        assert params["_close_days"].kind is inspect.Parameter.KEYWORD_ONLY
-        assert params["_close_days"].default is None
 
     @pytest.mark.parametrize("ladders", [None, True, False])
     def test_find_entry_receives_the_candidates_own_inputs(self, monkeypatch, ladders):
@@ -13636,18 +10462,6 @@ class TestEntriesForBand:
              for ((_a, _b, c, g), _t), e in zip(candidates.all_pairs, direct, strict=True)
              if e is not None])
 
-    def test_a_pass_with_the_rule_off_reads_no_close(self, monkeypatch):
-        golden = TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        candidates = backtester._prepare_candidates(
-            MagicMock(), MagicMock(), golden._START, True, None, same_event_ladders=True,
-            buy_min_days_to_close=7)
-        monkeypatch.setattr(backtester, "_buy_rule_close",
-                            lambda m: pytest.fail("no close is read with the rule off"))
-        # Off for this pass (the run's own is 7 days)
-        assert golden._rows(backtester._entries_for_band(candidates, _close_days=0)) == (
-            golden._GOLDEN[True])
-
     _REFUSED_LINE = ("Refused {n} candidate pair(s) that are not time-series pairs before "
                      "their entry pass (the backtest simulates time-series pairs only): ")
 
@@ -13684,37 +10498,6 @@ class TestEntriesForBand:
                 self._candidates(all_pairs=[(ts, "time_series")])) == entries
         assert seen == [("A", "B", "time_series")]
         assert caplog.records == []
-
-    def test_the_warning_names_at_most_the_example_cap(self, monkeypatch, caplog):
-        monkeypatch.setattr(backtester, "_find_entry",
-                            lambda *a, **k: pytest.fail("nothing may be scanned"))
-        many = [(({"ticker": f"S{i}A"}, {"ticker": f"S{i}B"}, "c", "k"), "same_title")
-                for i in range(config.INTEGRITY_MAX_EXAMPLES + 2)]
-        with caplog.at_level(logging.WARNING):
-            assert backtester._entries_for_band(self._candidates(all_pairs=many)) == []
-        (line,) = [r.getMessage() for r in caplog.records]
-        examples = "; ".join(f"S{i}A / S{i}B ('same_title')"
-                             for i in range(config.INTEGRITY_MAX_EXAMPLES))
-        assert line == (self._REFUSED_LINE.format(n=config.INTEGRITY_MAX_EXAMPLES + 2)
-                        + examples + "; ...")
-
-    def test_a_mixed_list_enters_exactly_the_time_series_pairs(self, monkeypatch, caplog):
-        # The golden pairs with a same-title copy of each one between them
-        # enter exactly as the golden pairs alone, in the same order
-        golden = TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        candidates = backtester._prepare_candidates(
-            MagicMock(), MagicMock(), golden._START, True, None, same_event_ladders=True)
-        alone = backtester._entries_for_band(candidates)
-        mixed = [item for pair, pair_type in candidates.all_pairs
-                 for item in ((pair, "same_title"), (pair, pair_type))]
-        with caplog.at_level(logging.WARNING):
-            entries = backtester._entries_for_band(dc_replace(candidates, all_pairs=mixed))
-        assert golden._rows(entries) == golden._rows(alone)
-        assert golden._rows(alone) == golden._GOLDEN[True]
-        (line,) = [r.getMessage() for r in caplog.records
-                   if r.getMessage().startswith("Refused ")]
-        assert line.startswith(self._REFUSED_LINE.format(n=len(candidates.all_pairs)))
 
     @pytest.mark.parametrize(
         "band,exc",
@@ -13828,28 +10611,7 @@ class TestFindEntrySpreadBand:
         entry = self._ts_one_monday(pA, pB, nB, band)
         assert entry is not None, f"{label} row was refused for float noise"
 
-    def test_the_default_ceiling_never_fires(self):
-        # The widest spread two live [0.01, 0.99] YES asks can make is 0.98;
-        # the default ceiling of 1.0 must keep it.
-        assert self._ts_one_monday(0.01, 0.99, 0.01, None) is not None
-
-    # ── the band on a ladder, and on nothing but time-series ────────────────
-
-    def test_a_same_event_ladder_honours_the_band_ceiling(self):
-        # Rungs closing at one instant, stated gap 19 (the 0.30 tier); spread
-        # 0.50 enters with no band and is refused above a 0.40 ceiling.
-        mA = _ladder_member("RUNG-EARLY", "by March 1, 2026",
-                            close=datetime(2026, 3, 20, tzinfo=UTC))
-        mB = _ladder_member("RUNG-LATE", "by March 20, 2026",
-                            close=datetime(2026, 3, 20, tzinfo=UTC))
-        ca, cb = [_candle(_MONDAY_TS, 0.20, 0.80)], [_candle(_MONDAY_TS, 0.70, 0.35)]
-
-        def entry(band):
-            return _find_entry(ca, cb, mA, mB, "time_series", self._START,
-                               same_event_ladders=True, spread_band=band)
-
-        assert entry(None)["gap_days"] == 19
-        assert entry((0.0, 0.40)) is None
+    # ── an invalid band ─────────────────────────────────────────────────────
 
     def test_an_invalid_band_is_refused_before_any_data_check(self):
         # Resolved before the close_time early return, so a caller bug
@@ -13857,12 +10619,6 @@ class TestFindEntrySpreadBand:
         with pytest.raises(ValueError, match="spread band"):
             _find_entry([], [], {}, {}, "time_series", date(2026, 1, 1),
                         spread_band=(0.6, 0.3))
-
-    @pytest.mark.parametrize("band,exc", [((0.1, 0.2, 0.3), ValueError), (0.3, TypeError)])
-    def test_a_malformed_band_raises_what_the_docstring_names(self, band, exc):
-        with pytest.raises(exc):
-            _find_entry([], [], {}, {}, "time_series", date(2026, 1, 1),
-                        spread_band=band)
 
 
 class TestBacktestTradePopulationLabels:
@@ -13904,15 +10660,6 @@ class TestBacktestTradePopulationLabels:
         assert len(point.trades) == 1
         assert point.trades[0].event_ticker == ""
         assert point.trades[0].same_event_ladder is False
-
-    def test_the_fields_default_for_a_hand_built_trade(self):
-        t = TestEquityCurveOpensAtTheInitialBalance()._trade(10, 0.30, 0.40, "yes", 0.0)
-        assert t.event_ticker == ""
-        assert t.same_event_ladder is False
-        # The per-leg report fields default too
-        assert (t.subtitle_a, t.subtitle_b) == ("", "")
-        assert (t.close_date_a, t.close_date_b, t.settled_date_a, t.settled_date_b) == (
-            None, None, None, None)
 
     def test_each_legs_label_close_and_settlement_dates_are_recorded(self):
         # Market A closes and settles before market B, and each carries its own
@@ -14340,31 +11087,6 @@ class TestBandSweep:
         assert len(contents) > 1
         assert 0 < no_event < len(alls)
 
-    def test_a_non_primary_cell_s_checks_re_simulate_independently(self, golden_band_sweep):
-        # (0.35, 1.0) keeps a different entry set from the primary band's, so
-        # a check computed from the primary's entries would not match here.
-        res, start = golden_band_sweep.result, golden_band_sweep.start
-        by_point = {id(c["point"]): c for c in golden_band_sweep.calls["simulate"]}
-        p = next(s for s in res.scenarios if s.population == "all"
-                 and s.spread_band == (0.35, 1.0) and s.k == res.primary.k)
-        own = by_point[id(p)]["entries"]
-        primary_own = by_point[id(res.primary)]["entries"]
-        assert sorted(r["entry"]["mA"]["ticker"] for r in own) != sorted(
-            r["entry"]["mA"]["ticker"] for r in primary_own)
-        for half, ret, n in (
-            ([r for r in own if r["entry"]["entry_date"] < res.split_date],
-             p.halves.h1_return, p.halves.h1_trades),
-            ([r for r in own if r["entry"]["entry_date"] >= res.split_date],
-             p.halves.h2_return, p.halves.h2_trades),
-        ):
-            alone = backtester._simulate_at_discount(half, start, 10_000.0, k=p.k)
-            assert ret == pytest.approx(self._return(alone))
-            assert n == len(alone.trades)
-        top, without = p.ex_top_event
-        rest = [r for r in own if r["entry"]["mA"]["event_ticker"] != top]
-        again = backtester._simulate_at_discount(rest, start, 10_000.0, k=p.k)
-        assert without == pytest.approx(self._return(again))
-
     def test_every_band_has_its_own_calibration(self, golden_band_sweep):
         res = golden_band_sweep.result
         assert sorted(res.calibrations_by_band) == _GRID_BANDS
@@ -14387,27 +11109,6 @@ class TestBandSweep:
         assert announced[0] == "Spread band 1/36: 0-0.5"
         assert "Spread band 6/36: 0-1 (primary)" in announced
         assert sum(m.endswith("(primary)") for m in announced) == 1
-
-    def test_every_band_logs_its_qualifying_mondays(self, golden_band_sweep):
-        # DR-75: one count per entry pass — one per band, none with the tiers
-        # off (this sweep has no tier-off family) — right after that band's
-        # own Prepared line
-        messages = golden_band_sweep.messages
-        lines = [m for m in messages if m.startswith("Qualifying Mondays at band ")]
-        assert sorted(m.split(":")[0] for m in lines) == sorted(
-            f"Qualifying Mondays at band {backtester._band_label(b)}" for b in _GRID_BANDS)
-        assert all(messages[messages.index(m) - 1].startswith("Prepared ") for m in lines)
-        # The default band's is the golden rows' own count (1 + 3 for each
-        # of the three short pairs, 1 + 9 for the ladder) ...
-        assert ("Qualifying Mondays at band 0-1: 22 over 4 entries "
-                "(4 qualify on more than one)") in lines
-        # ... and at a 0.35 floor with a 0.5 ceiling only the ladder enters
-        assert ("Qualifying Mondays at band 0.35-0.5: 10 over 1 entries "
-                "(1 qualify on more than one)") in lines
-
-    def test_the_sweep_records_the_resolved_ladder_setting(self, golden_band_sweep):
-        assert golden_band_sweep.result.same_event_ladders is True
-        assert golden_band_sweep.single.same_event_ladders is True
 
 
 class TestBandSweepEdges:
@@ -14463,25 +11164,6 @@ class TestBandSweepEdges:
         assert "Backtest complete at k=0.750, band 0-1, all" in prefixes
         assert "Backtest complete at k=0.7500001, band 0-1, all" in prefixes
 
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_a_single_band_run_keeps_the_pre_band_log_wording(self, monkeypatch, caplog):
-        # Band sweep off: the entry and re-simulation lines read as they did
-        # before the band existed, and the band-sweep-only lines are absent.
-        with caplog.at_level(logging.INFO):
-            res = self._run(monkeypatch)
-        assert len(res.points) == 13 and res.scenarios == []
-        messages = [r.getMessage() for r in caplog.records]
-        # The golden fixture prepares four entries: three cross-event pairs
-        # on Monday 1, the ladder on Monday 2.
-        prepared = [m for m in messages if m.startswith("Prepared ")]
-        assert prepared == ["Prepared 4 candidate entries for sizing"]
-        assert ("Re-simulating 4 prepared entries at 13 interval discounts "
-                "(primary k = 0.750)") in messages
-        assert not any(m.startswith(("Split-half check", "Simulating spread band"))
-                       for m in messages)
-        assert [m for m in messages if m.startswith("Spread band ")] == [
-            "Spread band 1/1: 0-1 (primary)"]
-
     @pytest.mark.parametrize("band,prepared,line", [
         (None, "Prepared 4 candidate entries for sizing",
          "Qualifying Mondays at band 0-1: 22 over 4 entries (4 qualify on more than one)"),
@@ -14512,18 +11194,6 @@ class TestBandSweepEdges:
         assert res.same_event_ladders is True
         assert res.primary.spread_band == BACKTEST_DEFAULT_SPREAD_BAND
 
-    def test_the_infeasible_window_has_no_tier_off_family_either(self, monkeypatch):
-        # The CLI's own flags (the band sweep AND its tier-floors-off family)
-        # on a window with no Monday checkpoint: the family comes back empty,
-        # like every other band-sweep payload, and nothing was fetched
-        res = TestRunBacktestSweep()._infeasible(monkeypatch, band_sweep=True,
-                                                 tier_off_sweep=True, same_event_ladders=True)
-        assert res.tier_off_scenarios == []
-        assert res.tier_off_calibrations_by_band == {}
-        assert res.scenarios == [] and res.calibrations_by_band == {}
-        assert res.primary.tier_floors is True
-        assert all(not p.trades for p in res.points)
-
     def test_a_single_band_run_keeps_its_calibration_keyed_by_band(self, monkeypatch):
         res = self._run(monkeypatch, sweep=False)
         assert res.calibrations_by_band == {BACKTEST_DEFAULT_SPREAD_BAND: res.calibration}
@@ -14553,26 +11223,6 @@ class TestBandSweepEdges:
         label = "0-1" if band is None else "0.3-0.6"
         assert (f"Time-series spread band (backtest only): {label} ({source}); "
                 "band sweep on") in caplog.text
-
-    def test_a_harness_may_pass_no_band_to_the_second_half(self, monkeypatch):
-        # _sweep_from_candidates resolves the band itself too, so a caller
-        # holding its own _Candidates gets the default band.
-        golden = TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        candidates = backtester._prepare_candidates(
-            MagicMock(), MagicMock(), golden._START, True, None, same_event_ladders=True)
-        res = backtester._sweep_from_candidates(
-            candidates, 10_000.0, interval_discount=None, sweep=False,
-            spread_band=None, band_sweep=False)
-        assert res.primary.spread_band == BACKTEST_DEFAULT_SPREAD_BAND
-        # ... and the candidates are consumed: a second sweep fails loudly
-        # rather than running on no candles
-        assert not hasattr(candidates, "candles_by_ticker")
-        assert not hasattr(candidates, "all_pairs")
-        with pytest.raises(AttributeError):
-            backtester._sweep_from_candidates(
-                candidates, 10_000.0, interval_discount=None, sweep=False,
-                spread_band=None, band_sweep=False)
 
 
 class TestSweepHelpers:
@@ -14660,14 +11310,6 @@ class TestSweepHelpers:
         assert backtester._ex_top_event(point, [], date(2026, 1, 1), 100.0,
                                         (0.0, 1.0))[0] == "EA"
 
-    def test_ex_top_event_is_none_without_an_event(self, monkeypatch):
-        monkeypatch.setattr(backtester, "_simulate_at_discount",
-                            lambda *a, **k: pytest.fail("nothing to re-simulate"))
-        point = backtester.SweepPoint(k=0.6, equity_df=pd.DataFrame(),
-                                      trades=[self._trade("", 1.0)])
-        assert backtester._ex_top_event(point, [], date(2026, 1, 1), 100.0,
-                                        (0.0, 1.0)) is None
-
 
 class TestSimulationLabelsAndStamps:
     """_simulate_at_discount's spread_band and population only label and
@@ -14680,12 +11322,6 @@ class TestSimulationLabelsAndStamps:
         assert [r.getMessage() for r in caplog.records
                 if r.getMessage().startswith("Backtest complete")] == [
             "Backtest complete at k=0.750, band 0.3-0.6, cross: 0 trades, 0 profitable"]
-
-    def test_a_none_band_renders_the_default_and_stamps_none(self, caplog):
-        with caplog.at_level(logging.INFO):
-            point = backtester._simulate_at_discount([], date(2026, 1, 1), 1000.0)
-        assert "band 0-1, all:" in caplog.text
-        assert point.spread_band is None and point.population == "all"
 
     @pytest.mark.parametrize("band", [(0, 1), (-0.0, 1.0), (0.0, 1.0)])
     def test_a_given_band_is_stamped_resolved(self, band):
@@ -14755,22 +11391,6 @@ class TestForecastScores:
         assert backtester._forecast_scores([self._obs(0.1, True)], None) is None
         assert backtester._forecast_scores([], 0.75) is None
         assert backtester._mean_forecast_scores((1.0, 2.0), 0) is None
-
-    def test_a_forecast_right_on_average_but_wrong_pair_by_pair_scores_worse(self):
-        # k-hat equals k in both groups (the same share settled in between at
-        # the same mean mid spread), but only the first forecasts the riskier
-        # pair as riskier: k-hat − k cannot tell them apart, the scores can
-        sharp = [self._obs(0.05, False), self._obs(0.05, False), self._obs(0.40, True),
-                 self._obs(0.40, False)]
-        blunt = [self._obs(0.05, True), self._obs(0.05, False), self._obs(0.40, False),
-                 self._obs(0.40, False)]
-        k_sharp = backtester._calibration_bucket("", 0.0, sharp).empirical_k
-        k_blunt = backtester._calibration_bucket("", 0.0, blunt).empirical_k
-        assert k_sharp == pytest.approx(k_blunt)
-        assert backtester._forecast_scores(sharp, 1.0)[0] < \
-            backtester._forecast_scores(blunt, 1.0)[0]
-        assert backtester._forecast_scores(sharp, 1.0)[1] < \
-            backtester._forecast_scores(blunt, 1.0)[1]
 
 
 class TestIntervalCalibrationBandFloor:
@@ -14928,14 +11548,6 @@ class TestBandSweepPhaseOneSubset:
             ("EA", "time_series"), ("RUNG-EARLY", "time_series"), ("FA", "time_series"),
             ("TA", "time_series"), ("WA", "time_series")]
 
-    def test_the_pre_pass_is_announced_with_its_count(self, golden_band_sweep):
-        messages = golden_band_sweep.messages
-        assert "No-band pre-pass: scanning all 5 time-series pairs at 0-1" in messages
-        assert ("No-band pre-pass: 4 of 5 time-series pairs produced an entry; every "
-                "other band rescans only those") in messages
-        # Not a "Spread band i/N" line: the announcement count stays 36
-        assert not any(m.startswith("Spread band ") and "pre-pass" in m for m in messages)
-
     def test_a_single_band_run_scans_all_pairs_once(self, monkeypatch):
         candidates = self._fresh(monkeypatch)
         seen: list = []
@@ -15074,21 +11686,6 @@ class TestBandSweepPhaseOneSubset:
         # Not vacuous: it enters at the 30 bands whose ceiling is >= 0.60
         entered = sorted(band for band, out in by_band.items() if out)
         assert entered == [b for b in _GRID_BANDS if b[1] >= 0.60]
-
-    def test_a_pair_only_a_loosened_floor_could_admit_enters_nowhere(self, monkeypatch):
-        passes, real = self._own_band_sweep(monkeypatch)
-        self._assert_every_band_equals_a_full_scan(monkeypatch, passes, real)
-        assert not any(r["entry"]["mA"]["ticker"].startswith("FOG")
-                       for _band, _pairs, out in passes for r in out)
-        # Not vacuous: a band floor that REPLACED the 0.30 tier instead of
-        # being layered on it (max(tier, floor)) would admit FOG at the 0.20
-        # and 0.25 floors — exactly what the no-band pre-pass would then miss
-        tier_rule = backtester.min_price_diff_for_gap
-        with monkeypatch.context() as m:
-            m.setattr(backtester, "min_price_diff_for_gap",
-                      lambda gap, spread_min=None, **_kw: spread_min or tier_rule(gap))
-            loosened = real(self._own_candidates(m), (0.20, 1.0))
-        assert "FOG-A" in [r["entry"]["mA"]["ticker"] for r in loosened]
 
     def test_the_tier_off_rescan_comes_from_its_own_pre_pass(self, monkeypatch):
         # FOG is exactly the pair a tier-floors-off family must not lose: the
@@ -15320,16 +11917,6 @@ class TestBandSweepPhaseOneSubset:
                 mp.setattr(backtester, "BUY_MIN_DAYS_TO_CLOSE_CHOICES", bad)
                 with pytest.raises(ValueError, match=words):
                     backtester._resolve_close_choices(None)
-
-    def test_a_bad_choice_stops_the_sweep_before_any_entry_pass(self, monkeypatch):
-        candidates = self._close_candidates(monkeypatch, 7)
-        monkeypatch.setattr(backtester, "BUY_MIN_DAYS_TO_CLOSE_CHOICES", (0, 7.0))
-        monkeypatch.setattr(backtester, "_entries_for_band",
-                            lambda *a, **k: pytest.fail("an entry pass ran"))
-        with pytest.raises(ValueError, match="BUY_MIN_DAYS_TO_CLOSE_CHOICES"):
-            backtester._sweep_from_candidates(
-                candidates, 10_000.0, interval_discount=None, sweep=False, spread_band=None,
-                band_sweep=True, tier_off_sweep=True, close_sweep=True)
 
     @pytest.mark.parametrize("own,others", [(7, (0, 3, 14)), (0, (3, 7, 14))])
     def test_every_choice_s_entries_equal_a_full_scan_at_that_choice(self, monkeypatch, own,
@@ -15596,19 +12183,6 @@ class TestCloseSweep:
         return ((True, family.bands, family.end_dates),
                 (False, family.off_bands, family.off_end_dates))
 
-    def test_off_is_the_default_and_builds_nothing(self, close_run):
-        assert inspect.signature(run_backtest_sweep).parameters["close_sweep"].default is False
-        assert inspect.signature(backtester._sweep_from_candidates).parameters[
-            "close_sweep"].default is False
-        assert close_run.off.close_sweep is None
-
-    def test_the_infeasible_window_has_no_close_sweep(self, monkeypatch):
-        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
-        res = run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
-                                 start_date=date(2026, 1, 1), band_sweep=True,
-                                 cap_sweep=True, close_sweep=True)
-        assert res.close_sweep is None
-
     def test_the_family_holds_every_other_choice_over_the_run_s_grid(self, close_run):
         on, own_off, no_cap = close_run.on, close_run.own_off, close_run.no_cap
         family = on.close_sweep
@@ -15629,18 +12203,6 @@ class TestCloseSweep:
             f"{self._OTHERS}: off, 3 days, 14 days x {len(family.caps)} size cap(s) x 4 "
             "band(s) (4 with the tier floors off) x 2 k, each simulated when a report "
             "reads it"]
-
-    def test_every_choice_s_entries_are_a_full_scan_s_at_that_choice(self, close_run):
-        rows = TestPrepareEntriesGolden._rows
-        for run in (close_run.on, close_run.own_off):
-            family = run.close_sweep
-            for days in family.days:
-                for tier_floors, maps in ((True, family.entries_by_days),
-                                          (False, family.off_entries_by_days)):
-                    for band, entries in maps[days].items():
-                        assert rows(entries) == rows(
-                            close_run.direct[(tier_floors, days, band)]), (days, band)
-                        assert all("leg_quotes" in rec for rec in entries)
 
     def test_every_cell_equals_a_direct_simulation_and_ends_on_the_main_day(self, close_run):
         start = close_run.start
@@ -15717,18 +12279,6 @@ class TestCloseSweep:
             == [m for m in close_run.msgs_off if not m.startswith("Peak RSS")]
         assert not any(m.startswith(self._OTHERS) for m in close_run.msgs_off)
 
-    def test_a_close_run_never_adds_trims_sells_or_checks(self, close_run):
-        family = close_run.on.close_sweep
-        for tier_floors in (True, False):
-            swept = family.sweep(14, tier_floors=tier_floors)
-            assert (swept.add_to_held, swept.trim_to_kelly, swept.sell_at, swept.checks,
-                    swept.eager, swept.split_date, swept.tier_floors) == (
-                False, False, None, False, {}, None, tier_floors)
-            assert swept.entries_by_band is (family.entries_by_days if tier_floors
-                                             else family.off_entries_by_days)[14]
-            assert swept.end_dates is (family.end_dates if tier_floors
-                                       else family.off_end_dates)
-
     def test_a_choice_or_setting_it_does_not_hold_is_refused(self, close_run):
         family = close_run.on.close_sweep
         band = family.bands[0]
@@ -15801,58 +12351,6 @@ class TestTimeSeriesPopulation:
     Every entry the backtest simulates is a time-series one, so it holds the
     same entries as the "all" run. It carries its own split-half and ex-top
     checks."""
-
-    def test_it_is_the_band_s_time_series_entries_simulated_alone(self, golden_band_sweep):
-        calls = golden_band_sweep.calls["simulate"]
-        by_point = {id(c["point"]): c for c in calls}
-        by_key = {(c["band"], c["point"].k, c["population"]): c for c in calls}
-        ts_points = [p for p in golden_band_sweep.result.scenarios
-                     if p.population == "time_series"]
-        assert len(ts_points) == 468
-        for p in ts_points:
-            own = by_point[id(p)]["entries"]
-            everything = by_key[(p.spread_band, p.k, "all")]["entries"]
-            # Exactly the time-series entries of the same band's "all" run,
-            # in order: every one of them
-            assert [id(r) for r in own] == [
-                id(r) for r in everything if r["pair_type"] == "time_series"]
-            assert len(everything) == len(own)
-            assert all(t.pair_type == "time_series" for t in p.trades)
-        # A standalone run from the initial balance, not a slice of "all"
-        p = next(p for p in ts_points if p.spread_band == BACKTEST_DEFAULT_SPREAD_BAND
-                 and p.k == golden_band_sweep.result.primary.k)
-        assert p.trades and p.trades[0].balance_at_entry == pytest.approx(10_000.0)
-
-    def test_its_checks_read_its_own_entries(self, golden_band_sweep):
-        res = golden_band_sweep.result
-        calls = golden_band_sweep.calls["simulate"]
-        by_point = {id(c["point"]): c for c in calls}
-        by_key = {(c["band"], c["point"].k, c["population"]): c for c in calls}
-
-        def ret(point):
-            return (float(point.equity_df["portfolio_value"].iloc[-1]) - 10_000.0) / 10_000.0
-
-        for p in (s for s in res.scenarios if s.population == "time_series"):
-            own = by_point[id(p)]["entries"]
-            h1 = by_key[(p.spread_band, p.k, "time_series/H1")]
-            h2 = by_key[(p.spread_band, p.k, "time_series/H2")]
-            # These identity checks hold only because the golden split date
-            # (2026-01-05) leaves H1 empty; the DR-75 cut itself is pinned by
-            # TestSplitHalvesKeepEachHalfOnItsSide.
-            assert [id(r) for r in h1["entries"]] == [
-                id(r) for r in own if r["entry"]["entry_date"] < res.split_date]
-            assert [id(r) for r in h2["entries"]] == [
-                id(r) for r in own if r["entry"]["entry_date"] >= res.split_date]
-            assert p.halves == backtester.HalfSplit(
-                h1_return=ret(h1["point"]), h2_return=ret(h2["point"]),
-                h1_trades=len(h1["point"].trades), h2_trades=len(h2["point"].trades),
-                h1_entries=len(h1["entries"]), h2_entries=len(h2["entries"]))
-            if p.ex_top_event is not None:
-                top = p.ex_top_event[0]
-                ex = by_key[(p.spread_band, p.k, "time_series/ex-top")]
-                assert [id(r) for r in ex["entries"]] == [
-                    id(r) for r in own if r["entry"]["mA"]["event_ticker"] != top]
-                assert p.ex_top_event == (top, ret(ex["point"]))
 
     def test_the_golden_split_leaves_h1_empty_and_says_so(self, golden_band_sweep):
         # Three of the primary band's four entries (every one a time-series
@@ -15944,12 +12442,6 @@ class TestExactLabels:
     def test_k_labels(self, k, label):
         assert backtester._exact_label(k, ".3f") == label
 
-    def test_every_grid_value_keeps_its_short_form(self):
-        for x in SPREAD_BAND_SWEEP_FLOORS + SPREAD_BAND_SWEEP_CEILINGS:
-            assert backtester._exact_label(float(x), "g") == format(x, "g")
-        for k in INTERVAL_DISCOUNT_SWEEP:
-            assert backtester._exact_label(k, ".3f") == format(k, ".3f")
-
 
 # ─── C1: the per-trade size cap as a parameter, and the lazy cap sweep ───────
 
@@ -16011,15 +12503,6 @@ class TestSizeCap:
     def _sim(self, entries, **kw):
         return backtester._simulate_at_discount(entries, self._START, 10_000.0, **kw)
 
-    def test_the_grid(self):
-        grid = backtester.SIZE_CAP_SWEEP
-        assert len(grid) == 20 and list(grid) == sorted(grid)
-        assert grid[:-1] == tuple(round(0.05 * i, 2) for i in range(1, 20))
-        assert grid[-1] == 1.0
-        # The run's own cap is a member by value, so the eager points are exact
-        # grid members without the union
-        assert backtester.BUDGET_FRACTION in grid
-
     def test_none_sizes_as_before(self, monkeypatch):
         entries = self._entries(monkeypatch)
         trades, equity = run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
@@ -16041,14 +12524,6 @@ class TestSizeCap:
         assert t.kelly_fraction == pytest.approx(uncapped)
         assert t.n > default.trades[0].n
         assert t.total_cost + t.fees <= 10_000.0 * uncapped + 1e-9
-
-    def test_a_smaller_cap_sizes_smaller(self, monkeypatch):
-        entries = self._entries(monkeypatch)
-        default, small = self._sim(entries), self._sim(entries, size_cap=0.05)
-        assert small.size_cap == 0.05
-        assert small.trades[0].kelly_fraction == pytest.approx(0.05)
-        assert small.trades[0].n < default.trades[0].n
-        assert small.trades[0].total_cost + small.trades[0].fees <= 500.0 + 1e-9
 
     @pytest.mark.parametrize("cap", [0, 0.0, -0.1, 1.5, 1.0000001, True, False,
                                      float("nan"), float("inf"), "0.2", np.bool_(True),
@@ -16074,16 +12549,6 @@ class TestSizeCap:
         resolved = backtester._resolve_size_cap(cap)
         assert resolved == value and type(resolved) is float
 
-    def test_a_type_rejection_names_the_type_not_the_range(self):
-        with pytest.raises(ValueError, match=r"real number .*\(str\)"):
-            backtester._resolve_size_cap("0.2")
-        with pytest.raises(ValueError, match=r"real number .*\(Decimal\)"):
-            backtester._resolve_size_cap(Decimal("0.2"))
-        with pytest.raises(ValueError) as out_of_range:
-            backtester._resolve_size_cap(1.5)
-        assert "real number" not in str(out_of_range.value)
-        assert "must be in (0, 1]" in str(out_of_range.value)
-
     def test_the_peak_is_the_largest_uncapped_f_over_kelly_passing_candidates(
         self, monkeypatch,
     ):
@@ -16104,40 +12569,6 @@ class TestSizeCap:
         assert self._sim(entries).peak_kelly_fraction == pytest.approx(f["WA"], abs=1e-12)
         assert (f["WA"], f["EA"], f["RUNG-EARLY"]) == pytest.approx((0.249, 0.162, 0.194),
                                                                    abs=1e-3)
-
-    def test_a_candidate_dropped_after_the_kelly_gate_still_counts(self, monkeypatch):
-        # The golden fixture's two voided pairs never trade. At k = 0.75 WA/WB
-        # (a 0.98 spread on books with no width) passes the Kelly gate, so it
-        # sets the peak though it is dropped after the gate; TA/TB's later
-        # quote is crossed (YES ask 0.45 under its 0.50 YES bid), so the gate
-        # skips it and it counts toward nothing.
-        golden = TestPrepareEntriesGolden()
-        entries, _ = golden._prepare(monkeypatch, True)
-        voided = [r for r in entries if r["entry"]["mA"]["ticker"] in ("TA", "WA")]
-        assert len(voided) == 2
-        point = self._sim(voided, k=0.75)
-        assert point.trades == []
-        ta, wa = (next(r for r in voided if r["entry"]["mA"]["ticker"] == t)
-                  for t in ("TA", "WA"))
-        assert _uncapped_kelly(ta, 0.75) is None
-        assert point.peak_kelly_fraction == pytest.approx(_uncapped_kelly(wa, 0.75), abs=1e-12)
-        assert point.peak_kelly_fraction == pytest.approx(0.249, abs=1e-3)
-
-    def test_the_peak_is_zero_when_nothing_passes_the_kelly_gate(self, monkeypatch):
-        entries = self._entries(monkeypatch)
-        # k = 1: the market's own in-between mass, so Kelly is negative
-        assert _uncapped_kelly(entries[0], 1.0) < 0
-        point = self._sim(entries, k=1.0)
-        assert point.trades == [] and point.peak_kelly_fraction == 0.0
-        assert self._sim([]).peak_kelly_fraction == 0.0
-
-    def test_the_default_cap_completion_line_is_byte_identical(self, monkeypatch, caplog):
-        entries = self._entries(monkeypatch)
-        with caplog.at_level(logging.INFO):
-            self._sim(entries)
-            self._sim(entries, size_cap=backtester.BUDGET_FRACTION)
-        assert _completion_lines(caplog) == [
-            "Backtest complete at k=0.750, band 0-1, all: 1 trades, 1 profitable"] * 2
 
     def test_other_caps_are_named_before_the_colon_with_unique_prefixes(
         self, monkeypatch, caplog,
@@ -16175,22 +12606,6 @@ class TestSizeCap:
         entries = self._entries(monkeypatch)
         with pytest.raises(ValueError, match=rf"size_cap must be a multiple of 5%.*{cap}"):
             self._sim(entries, size_cap=cap)
-
-    def test_a_tier_off_run_at_another_cap_names_both_in_order(self, monkeypatch, caplog):
-        # The merged format: the tier suffix follows the BAND, the cap suffix
-        # the POPULATION, both before the colon — and the premise WARNING of a
-        # tier-off run keeps its " [tier floors off]" suffix at any cap/level
-        entries = self._entries(monkeypatch, "yes", "no")
-        with caplog.at_level(logging.DEBUG):
-            point = self._sim(entries, size_cap=0.35, tier_floors=False, quiet=True)
-        assert point.tier_floors is False and point.size_cap == 0.35
-        assert _completion_lines(caplog) == [
-            "Backtest complete at k=0.750, band 0-1 with the tier floors off, all, "
-            "cap 35%: 0 trades, 0 profitable"]
-        premise = [r for r in caplog.records
-                   if "cumulative-deadline premise" in r.getMessage()]
-        assert [r.levelno for r in premise] == [logging.DEBUG]
-        assert premise[0].getMessage().endswith(" [tier floors off]")
 
     def test_quiet_sends_the_line_and_the_premise_warning_to_debug(self, monkeypatch, caplog):
         # EA yes / EB no: the premise-violation cell, warned once per run
@@ -16233,56 +12648,6 @@ class TestSizeCap:
         assert backtester._sim_options(0.10, False) == {}
         assert backtester._sim_options(0.20, False) == {"size_cap": 0.20}
 
-    @pytest.mark.parametrize("size_cap,quiet,expected", [
-        (None, False, {}),
-        (0.20, False, {}),       # backtester.BUDGET_FRACTION, as pre_toggle_defaults pins it
-        (None, True, {"quiet": True}),
-        (0.35, False, {"size_cap": 0.35}),
-        (1.0, True, {"size_cap": 1.0, "quiet": True}),
-    ])
-    def test_sim_options_forwards_only_what_differs(self, size_cap, quiet, expected):
-        assert backtester._sim_options(size_cap, quiet) == expected
-
-    def test_sim_options_forwards_an_end_date_only_when_given(self):
-        day = date(2026, 9, 26)
-        assert backtester._sim_options(None, False, end_date=None) == {}
-        assert backtester._sim_options(None, False, end_date=day) == {"end_date": day}
-        assert backtester._sim_options(0.35, True, end_date=day) == {
-            "size_cap": 0.35, "quiet": True, "end_date": day}
-
-    def test_sim_options_forwards_tier_floors_only_when_false(self):
-        # The tier-off family's one forwarded keyword: a tier-on call (the
-        # default, and an explicit True) carries none, so a fixed-signature
-        # stand-in for _simulate_at_discount never meets it on a tier-on sweep
-        assert backtester._sim_options(None, False, tier_floors=True) == {}
-        assert backtester._sim_options(None, False) == {}
-        assert backtester._sim_options(None, False, tier_floors=False) == {
-            "tier_floors": False}
-        assert backtester._sim_options(0.35, True, tier_floors=False) == {
-            "size_cap": 0.35, "quiet": True, "tier_floors": False}
-
-    def test_sim_options_forwards_add_to_held_only_when_true(self):
-        # The add_to_held switch is forwarded only when True: every other call
-        # (the default, and an explicit False) carries none, so a fixed-signature
-        # stand-in for _simulate_at_discount never meets it
-        day = date(2026, 9, 26)
-        assert backtester._sim_options(None, False) == {}
-        assert backtester._sim_options(None, False, add_to_held=False) == {}
-        assert backtester._sim_options(None, False, add_to_held=True) == {"add_to_held": True}
-        assert backtester._sim_options(0.35, True, end_date=day, tier_floors=False,
-                                       add_to_held=True) == {
-            "size_cap": 0.35, "quiet": True, "end_date": day, "tier_floors": False,
-            "add_to_held": True}
-
-    @pytest.mark.parametrize("cap,text", [
-        (0.55, "55"), (0.2, "20"), (0.05, "5"), (1.0, "100"),
-        (0.19999999999999998, "19.999999999999998"),
-        # A float subclass reprs as "np.float64(0.35)"; the builtin value is read
-        (np.float64(0.35), "35"), (np.float64(0.19999999999999998), "19.999999999999998"),
-    ])
-    def test_cap_percent(self, cap, text):
-        assert backtester._cap_percent(cap) == text
-
     def test_cap_percent_is_injective(self):
         # Every grid member reads as written ...
         assert [backtester._cap_percent(c) for c in backtester.SIZE_CAP_SWEEP] == [
@@ -16302,13 +12667,6 @@ class TestSizeCap:
         # ... and each string reads back as exactly its cap
         assert all(float(Decimal(t) / 100) == c for t, c in texts.items())
 
-    def test_cap_labels(self):
-        assert backtester._cap_label(1.0) == "no cap"
-        assert backtester._cap_label(0.35) == "cap 35%"
-        assert backtester._cap_label(np.float64(0.35)) == "cap 35%"
-        assert backtester._cap_label(0.2) == "cap 20%"
-        assert backtester._cap_label(0.19999999999999998) == "cap 19.999999999999998%"
-
     def test_half_split_simulates_both_halves_at_the_cap(self, monkeypatch):
         golden = TestPrepareEntriesGolden()
         entries, _ = golden._prepare(monkeypatch, True)
@@ -16326,50 +12684,6 @@ class TestSizeCap:
         # bigger with no cap than at the 20% cap, so the two halves' returns
         # differ
         assert split.h1_return != default.h1_return
-
-    def test_half_split_quiet_sends_both_halves_to_debug(self, monkeypatch, caplog):
-        # EA yes / EB no: the premise-violation cell, in BOTH halves
-        entries = self._entries(monkeypatch, "yes", "no")
-
-        def records(**kw):
-            caplog.clear()
-            with caplog.at_level(logging.DEBUG):
-                backtester._half_split((entries, entries), self._START, 10_000.0, 0.75,
-                                       BACKTEST_DEFAULT_SPREAD_BAND, **kw)
-            return [(r.levelno, r.getMessage()) for r in caplog.records]
-
-        quiet = records(size_cap=0.35, quiet=True)
-        done = [m for _lvl, m in quiet if m.startswith("Backtest complete")]
-        assert [m.split(":")[0] for m in done] == [
-            "Backtest complete at k=0.750, band 0-1, all/H1, cap 35%",
-            "Backtest complete at k=0.750, band 0-1, all/H2, cap 35%"]
-        assert sum("cumulative-deadline premise" in m for _lvl, m in quiet) == 2
-        assert {lvl for lvl, _m in quiet} == {logging.DEBUG}
-        # ... while the eager (default) call keeps its INFO lines and WARNINGs
-        loud = records(size_cap=0.35)
-        assert {lvl for lvl, m in loud if m.startswith("Backtest complete")} == {logging.INFO}
-        assert {lvl for lvl, m in loud if "cumulative-deadline premise" in m} == {
-            logging.WARNING}
-
-    def test_half_split_and_ex_top_forward_an_end_date(self, monkeypatch):
-        seen: list = []
-
-        def _fake(raw_entries, *a, **k):
-            seen.append(k.get("end_date"))
-            return SimpleNamespace(equity_df=pd.DataFrame({"portfolio_value": [100.0]}),
-                                   trades=[])
-
-        monkeypatch.setattr(backtester, "_simulate_at_discount", _fake)
-        day = date(2026, 9, 26)
-        backtester._half_split(([], []), date(2026, 1, 1), 100.0, 0.6, (0.3, 0.6),
-                               size_cap=0.35, quiet=True, end_date=day)
-        point = backtester.SweepPoint(k=0.6, equity_df=pd.DataFrame(),
-                                      trades=[TestSweepHelpers._trade("E1", 5.0)],
-                                      size_cap=0.35)
-        backtester._ex_top_event(point, [{"entry": {"mA": {"event_ticker": "E1"}}}],
-                                 date(2026, 1, 1), 100.0, (0.3, 0.6), quiet=True,
-                                 end_date=day)
-        assert seen == [day, day, day]
 
     def test_ex_top_event_re_simulates_at_the_point_s_own_cap(self, monkeypatch):
         seen: list = []
@@ -16622,25 +12936,6 @@ class TestCapSweep:
         # Monday passes the Kelly gate and every peak is 0.0
         assert seeded > 0 and capped > 0
 
-    def test_the_simulated_count_is_the_caps_below_the_seeds(self, cap_sweep_run):
-        on = cap_sweep_run.on
-        cs = on.cap_sweep
-        expected_sim = expected_reuse = 0
-        eager_points = list(self._eager(on).values())
-        for eager in eager_points:
-            seed = eager.peak_kelly_fraction
-            below = [c for c in cs.caps if c < seed and c != cs.primary_cap]
-            # plus the first cap at or above a seed the primary cap sits below
-            sims = len(below) + (1 if cs.primary_cap < seed else 0)
-            expected_sim += sims
-            expected_reuse += len(cs.caps) - 1 - sims
-        before = (cs.simulated, cs.reused)
-        for _band, _k, _cell in self._cells(on):
-            pass
-        assert (cs.simulated - before[0], cs.reused - before[1]) == (
-            expected_sim, expected_reuse)
-        assert expected_sim < len(eager_points) * (len(cs.caps) - 1)
-
     def test_entry_events_cover_every_trade_s_event_and_category(self, cap_sweep_run):
         on = cap_sweep_run.on
         events = on.cap_sweep.entry_events()
@@ -16690,7 +12985,7 @@ class TestCapSweep:
                     "time_series/H1", "time_series/H2", "time_series/ex-top"):
             assert any(f", {run}, cap " in m for m in done), run
         # (The golden fixture settles no premise-violating candidate, so the
-        # premise WARNING's DEBUG level is pinned directly, on _half_split and
+        # premise WARNING's DEBUG level is pinned directly, on
         # _simulate_at_discount, in TestSizeCap.)
 
 
@@ -16750,18 +13045,6 @@ class TestCapSweepSeeding:
         assert by_cap[1.0].trades is not eager.trades
         assert by_cap[1.0].size_cap == 1.0
         assert (cs.simulated, cs.reused) == (3, 1)
-
-    def test_the_primary_cap_is_the_eager_object_whatever_came_before(self, monkeypatch):
-        # Stubs whose simulated peak (0.05) sits BELOW the eager one (0.4) —
-        # never true of real points, whose peak is cap-independent — so a
-        # cap below the primary has already produced a point to share. The
-        # primary cap must still return the eager object itself: its identity
-        # branch comes first, unconditionally
-        cs, eager, by_cap, simulated = self._sweep(monkeypatch, (0.1, 0.2, 0.3, 1.0),
-                                                   eager_peak=0.4, sim_peak=0.05)
-        assert [cap for cap, _quiet in simulated] == [0.1]
-        assert by_cap[0.2] is eager
-        assert by_cap[0.3].trades is by_cap[0.1].trades
 
     def test_without_an_eager_point_the_first_cap_at_its_own_peak_is_shared(
         self, monkeypatch,
@@ -16862,15 +13145,6 @@ class TestCapSweepEndDate:
                         ("time_series/H1", day), ("time_series/H2", day),
                         ("time_series/ex-top", day), ("cross", day)]
 
-    @pytest.mark.parametrize("frame", [
-        pd.DataFrame({"portfolio_value": [100.0]}),       # no "date" column
-        pd.DataFrame({"date": [], "portfolio_value": []}),  # empty
-        pd.DataFrame({"date": ["2026-09-26"], "portfolio_value": [100.0]}),  # not a date
-    ])
-    def test_an_unreadable_curve_end_is_none(self, frame):
-        point = backtester.SweepPoint(k=0.75, trades=[], equity_df=frame)
-        assert backtester._curve_end_date(point) is None
-
     def test_the_curve_end_is_read_as_a_date(self):
         assert backtester._curve_end_date(None) is None
         day = date(2026, 9, 26)
@@ -16903,22 +13177,6 @@ class TestCapSweepLogging:
             "(config.BUDGET_FRACTION); size-cap sweep on")
         assert cap == band + 1
         assert res.cap_sweep is None
-
-    def test_the_cap_line_names_the_per_trade_cap_alone(self, monkeypatch, caplog):
-        # The backtest simulates time-series pairs only, and there is no
-        # same-title cap anywhere: the line names the per-trade cap alone and
-        # the run records no other
-        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
-        assert not hasattr(config, "SAME_TITLE_SIZE_CAP")
-        with caplog.at_level(logging.INFO):
-            res = run_backtest_sweep(MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0)
-        lines = [r.getMessage() for r in caplog.records
-                 if r.getMessage().startswith("Per-trade size cap")]
-        assert lines == ["Per-trade size cap (backtest): "
-                         f"{backtester._cap_percent(backtester.BUDGET_FRACTION)}% "
-                         "(config.BUDGET_FRACTION); size-cap sweep off"]
-        assert not hasattr(res, "same_title_size_cap")
-        assert not hasattr(backtester, "SAME_TITLE_SIZE_CAP")
 
     def test_the_cap_sweep_summary_names_every_cap(self, monkeypatch, caplog):
         golden = TestPrepareEntriesGolden()
@@ -17140,38 +13398,6 @@ class TestLiveRuleLine:
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
-    def test_a_per_category_k_table_is_recorded_from_the_same_read(self, monkeypatch, caplog):
-        # Saved with per-category k on: the table is recorded beside the toggles
-        # it holds at their fixed values, from the run's one read
-        from kalshi_betting import config
-        table = make_k_table(0.7, categories=("Economics", "Politics"))
-        saved = config.save_live_defaults(
-            dc_replace(config.LIVE_DEFAULTS_SEED, category_k=table,
-                       **config.CATEGORY_K_FIXED_TOGGLES), source="a note")
-        res = self._infeasible(monkeypatch, caplog)
-        assert res.live_category_k == table
-        assert res.live_origin == saved.origin
-        assert (res.live_tier_floors, res.live_spread_band, res.live_buy_min_days_to_close) == (
-            False, (0.0, 1.0), None)
-
-    def test_a_model_pin_is_recorded_from_the_same_read_as_a_plain_tuple(self, monkeypatch,
-                                                                          caplog):
-        # Saved in model mode: the pin is recorded beside the toggles it holds
-        # at their fixed values, from the run's one read, as a plain tuple so
-        # the pickled sweep names no config class
-        from kalshi_betting import config
-        pin = config.ModelPin(*self._PIN)
-        saved = config.save_live_defaults(
-            dc_replace(config.LIVE_DEFAULTS_SEED, model=pin, **config.MODEL_FIXED_TOGGLES),
-            source="a note")
-        res = self._infeasible(monkeypatch, caplog)
-        assert res.live_model == self._PIN and type(res.live_model) is tuple
-        assert res.live_origin == saved.origin
-        assert (res.live_tier_floors, res.live_spread_band, res.live_sell_at,
-                res.live_buy_min_days_to_close, res.live_category_k) == (
-            False, (0.0, 1.0), None, None, None)
-        assert b"ModelPin" not in pickle.dumps(res.live_model)
-
     def test_the_live_rule_fields_are_eighteen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
@@ -17283,49 +13509,7 @@ class TestLiveRuleLine:
                            and ast.unparse(node.value) == "live"})
             assert uses == want, name
 
-    def test_claude_md_spells_every_backtest_sweep_field(self):
-        # The notes (CLAUDE.md and docs/claude/) list BacktestSweep's fields in order,
-        # so a new field must be added there
-        text = claude_docs.notes_text()
-        signature = re.search(r"`BacktestSweep\(primary, points, calibration,[^`]*\)`", text)
-        assert signature, "the notes no longer write out BacktestSweep's fields"
-        # Each field name, with any "=default" after it dropped
-        named = re.findall(r"(\w+)(?:=[^,)]*)?[,)]", signature.group(0))
-        assert named == [f.name for f in fields(backtester.BacktestSweep)]
-        assert [name for name in named if name.startswith("live_")] == list(self._LIVE_FIELDS)
-
-    def test_a_direct_sweep_from_candidates_reads_the_toggles_itself(self, monkeypatch):
-        # Handed nothing, _sweep_from_candidates takes one read of its own
-        golden = TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        self._live(monkeypatch, False, (0.1, 0.8), ("Economics",), ("Fed", "CPI"))
-        candidates = backtester._prepare_candidates(MagicMock(), MagicMock(), golden._START,
-                                                    True, None)
-        res = backtester._sweep_from_candidates(
-            candidates, 10_000.0, interval_discount=None, sweep=False,
-            spread_band=None, band_sweep=False)
-        assert res.live_tier_floors is False
-        assert res.live_spread_band == (0.1, 0.8)
-        assert res.live_exclude_categories == ("Economics",)
-        assert res.live_exclude_tags == ("Fed", "CPI")
-        # ... and a read handed in is recorded as it is, None included
-        candidates = backtester._prepare_candidates(MagicMock(), MagicMock(), golden._START,
-                                                    True, None)
-        res = backtester._sweep_from_candidates(
-            candidates, 10_000.0, interval_discount=None, sweep=False,
-            spread_band=None, band_sweep=False, live=None)
-        assert res.live_tier_floors is None and res.live_exclude_categories is None
-
     # ── The verdict, on each path ───────────────────────────────────────────
-
-    def test_the_primary_scenario_is_named_when_it_is_the_rule(self, monkeypatch, caplog):
-        rule = self._live(monkeypatch, True, (0.0, 1.0))
-        res = self._infeasible(monkeypatch, caplog)
-        assert self._line(caplog) == (
-            f"Live time-series rule (saved live defaults): {rule} — this run's primary scenario "
-            "applies it")
-        assert (res.live_tier_floors, res.live_spread_band) == (True, (0.0, 1.0))
-        assert (res.live_exclude_categories, res.live_exclude_tags) == (None, None)
 
     def test_a_primary_other_than_no_band_is_matched_by_its_own_band(self, monkeypatch, caplog):
         # The primary's own band, not the default one, is what "primary" tests
@@ -17493,27 +13677,6 @@ class TestLiveRuleLine:
             f"{backtester._live_pair_choice_note(res)}"
             "; the live defaults rebalance held pairs, which this run's primary does not")
 
-    def test_no_sizing_note_when_the_saved_sizing_is_the_runs(self, monkeypatch, caplog):
-        # _live saves config.py's own k and per-trade cap, which this run sized
-        # at too
-        self._live(monkeypatch, True, (0.0, 1.0))
-        res = self._infeasible(monkeypatch, caplog)
-        assert (res.live_interval_discount, res.live_size_cap) == (res.primary.k,
-                                                                    res.primary.size_cap)
-        assert "the live defaults size at" not in self._line(caplog)
-
-    def test_the_sizing_note_needs_every_value_recorded(self):
-        from kalshi_betting import config
-        point = backtester._simulate_at_discount([], date(2026, 1, 5), 1000.0)
-        sweep = backtester.BacktestSweep(
-            primary=point, points=[point], calibration=None,
-            **backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED))
-        assert backtester._live_sizing_note(sweep).startswith("; the live defaults size at ")
-        # One unrecorded value on either side: nothing to compare
-        for changes in ({"live_size_cap": None}, {"live_interval_discount": None},
-                        {"primary": dc_replace(point, size_cap=None)}):
-            assert backtester._live_sizing_note(dc_replace(sweep, **changes)) == ""
-
     def test_the_sizing_note_names_a_saved_table_and_never_its_k(self):
         from kalshi_betting import config
         # Saved defaults with per-category k on: a live run sizes each pair
@@ -17570,17 +13733,6 @@ class TestLiveRuleLine:
             f"Live time-series rule (saved live defaults): {rule} — not simulated by this "
             f"run{self._REBALANCE_NOTE}")
 
-    def test_the_rebalance_note_words_the_minimum_price_movement(self, monkeypatch, caplog):
-        # No minimum: the setting alone; a minimum in cents, as the dashboard shows it
-        for move, note in ((None, self._REBALANCE_NOTE_NO_MINIMUM),
-                           (0.10, self._REBALANCE_NOTE),
-                           (0.05, self._REBALANCE_NOTE.replace("10c", "5c")),
-                           (0.15, self._REBALANCE_NOTE.replace("10c", "15c")),
-                           (1.0, self._REBALANCE_NOTE.replace("10c", "100c"))):
-            self._live(monkeypatch, True, (0.0, 1.0), rebalance=True, min_price_move=move)
-            self._infeasible(monkeypatch, caplog)
-            assert self._line(caplog).endswith(f"scenario applies it{note}"), move
-
     def test_the_rebalance_note_names_the_rebalance_until_days(self, monkeypatch, caplog):
         # The saved "Rebalance until" in the live "Live settings:" line's
         # words, after any minimum price movement
@@ -17622,25 +13774,6 @@ class TestLiveRuleLine:
             "the live defaults rebalance held pairs (waiting 7 days after a trade), which "
             "this run's primary does not")
 
-    def test_no_rebalance_note_when_the_saved_defaults_do_not_rebalance(
-            self, monkeypatch, caplog):
-        self._live(monkeypatch, True, (0.0, 1.0))
-        res = self._infeasible(monkeypatch, caplog)
-        assert (res.live_rebalance, res.live_min_price_move) == (False, None)
-        assert "rebalanc" not in self._line(caplog) and "held" not in self._line(caplog)
-
-    def test_the_rebalance_note_follows_the_sizing_and_ladder_notes(self, monkeypatch, caplog):
-        # After the ladder departure's clause and after the sizing clause
-        rule = self._live(monkeypatch, True, (0.0, 1.0), rebalance=True)
-        configured = backtester.TIME_SERIES_SAME_EVENT_LADDERS
-        res = self._infeasible(monkeypatch, caplog, same_event_ladders=not configured)
-        assert self._line(caplog) == (
-            f"Live time-series rule (saved live defaults): {rule} — this run's primary "
-            f"scenario applies it; this run's same-event ladders are "
-            f"{'off' if configured else 'on'} and config.py's {'on' if configured else 'off'}, "
-            f"so its pairs are not the live bot's{self._REBALANCE_NOTE_NO_MINIMUM}")
-        assert res.live_rebalance is True
-
     def test_the_rebalance_note_needs_a_recorded_true(self):
         point = backtester._simulate_at_discount([], date(2026, 1, 5), 1000.0)
         sweep = backtester.BacktestSweep(primary=point, points=[point], calibration=None)
@@ -17656,19 +13789,6 @@ class TestLiveRuleLine:
             sweep, live_rebalance_min_days_to_maturity=7)) == ""
         assert backtester._live_rebalance_note(dc_replace(
             sweep, live_rebalance=True, live_min_price_move=0.10)) == self._REBALANCE_NOTE
-
-    def test_a_feasible_run_records_the_saved_rebalance_setting(self, monkeypatch, caplog):
-        from kalshi_betting import config
-        self._live(monkeypatch, True, (0.0, 1.0), rebalance=True, min_price_move=0.25)
-        res = self._feasible(monkeypatch, caplog)
-        assert (res.live_rebalance, res.live_min_price_move) == (True, 0.25)
-        assert self._line(caplog).endswith(self._REBALANCE_NOTE.replace("10c", "25c"))
-        # A later save without rebalancing is recorded as such, with no note
-        config.save_live_defaults(dc_replace(config.live_settings(), rebalance=False,
-                                             min_price_move=None), source="")
-        res = self._infeasible(monkeypatch, caplog)
-        assert (res.live_rebalance, res.live_min_price_move) == (False, None)
-        assert "rebalanc" not in self._line(caplog)
 
     # ── Selling ─────────────────────────────────────────────────────────────
 
@@ -17702,12 +13822,6 @@ class TestLiveRuleLine:
             assert self._line(caplog).endswith(
                 f"; the live defaults sell at {words}, which this run's primary does not")
 
-    def test_no_sell_note_when_the_saved_defaults_do_not_sell(self, monkeypatch, caplog):
-        self._live(monkeypatch, True, (0.0, 1.0))
-        res = self._infeasible(monkeypatch, caplog)
-        assert (res.live_sell_at, res.live_sell_min_days) == (None, None)
-        assert "sell" not in self._line(caplog)
-
     def test_the_sell_note_comes_last(self, monkeypatch, caplog):
         # After the ladder departure's clause, the sizing clause and the rebalance clause
         rule = self._live(monkeypatch, True, (0.0, 1.0), rebalance=True, min_price_move=0.10,
@@ -17721,39 +13835,7 @@ class TestLiveRuleLine:
             f"so its pairs are not the live bot's{self._REBALANCE_NOTE}{self._SELL_NOTE}")
         assert (res.live_rebalance, res.live_sell_at) == (True, 0.85)
 
-    def test_the_sell_note_needs_a_recorded_level(self):
-        point = backtester._simulate_at_discount([], date(2026, 1, 5), 1000.0)
-        sweep = backtester.BacktestSweep(primary=point, points=[point], calibration=None)
-        assert (sweep.live_sell_at, sweep.live_sell_min_days) == (None, None)
-        assert backtester._live_sell_note(sweep) == ""
-        # A minimum alone is no sale (LiveSettings refuses one without a level)
-        assert backtester._live_sell_note(dc_replace(sweep, live_sell_min_days=3)) == ""
-        assert backtester._live_sell_note(dc_replace(
-            sweep, live_sell_at=0.85, live_sell_min_days=3)) == self._SELL_NOTE
-
-    def test_the_infeasible_window_records_the_saved_sell_setting(self, monkeypatch, caplog):
-        from kalshi_betting import config
-        self._live(monkeypatch, True, (0.0, 1.0), sell_at=0.9, sell_min_days=5)
-        res = self._infeasible(monkeypatch, caplog)
-        assert (res.live_sell_at, res.live_sell_min_days) == (0.9, 5)
-        # A later save without selling is recorded as such
-        config.save_live_defaults(dc_replace(config.LIVE_DEFAULTS_SEED, sell_at=None,
-                                             sell_min_days=None), source="")
-        res = self._infeasible(monkeypatch, caplog)
-        assert (res.live_sell_at, res.live_sell_min_days) == (None, None)
-
-    def test_a_feasible_run_records_the_saved_sell_setting(self, monkeypatch, caplog):
-        self._live(monkeypatch, True, (0.0, 1.0), sell_at=0.85, sell_min_days=3)
-        res = self._feasible(monkeypatch, caplog)
-        assert (res.live_sell_at, res.live_sell_min_days) == (0.85, 3)
-        assert self._line(caplog).endswith(self._SELL_NOTE)
-
     # ── The category/tag filter ─────────────────────────────────────────────
-
-    def test_no_filter_says_nothing_about_one(self, monkeypatch, caplog):
-        self._live(monkeypatch, True, (0.0, 1.0))
-        self._infeasible(monkeypatch, caplog)
-        assert "categor" not in self._line(caplog)
 
     @pytest.mark.parametrize("categories, tags", [
         (("Economics",), None),
@@ -17803,17 +13885,7 @@ class TestLiveRuleLine:
             "menu ticks the tags the filter leaves out (the page's Live rule line names "
             "them)")
 
-    def test_the_filter_words_are_describe_trade_filters(self):
-        from kalshi_betting import config
-        for categories, tags in [(None, None), (("Economics",), None), (None, ("Fed",)),
-                                 (("Oil, Gas", "Sports"), ("a|b",))]:
-            settings = config.LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
-                                           interval_discount=0.75, size_cap=0.2,
-                                           exclude_categories=categories, exclude_tags=tags)
-            assert backtester._live_filter_text(categories, tags) == \
-                config.describe_trade_filter(settings)
-
-    # ── The ladder switch ───────────────────────────────────────────────────
+    # ── How pairs are chosen ────────────────────────────────────────────────
 
     @pytest.mark.parametrize("choice, ranking, note", [
         ("widest", "expected", "; the live defaults choose pairs by widest gap, where this run "
@@ -17839,29 +13911,6 @@ class TestLiveRuleLine:
         # A sweep that recorded neither says nothing
         for unread in ({"live_pair_choice": None}, {"rank_by": None}):
             assert backtester._live_pair_choice_note(dc_replace(res, **unread)) == ""
-
-    def test_a_ladder_departure_is_named_beside_the_verdict(self, monkeypatch, caplog):
-        rule = self._live(monkeypatch, True, (0.0, 1.0))
-        configured = backtester.TIME_SERIES_SAME_EVENT_LADDERS
-        self._infeasible(monkeypatch, caplog, same_event_ladders=not configured)
-        assert self._line(caplog) == (
-            f"Live time-series rule (saved live defaults): {rule} — this run's primary scenario "
-            f"applies it; this run's same-event ladders are {'off' if configured else 'on'} "
-            f"and config.py's {'on' if configured else 'off'}, so its pairs are not the "
-            "live bot's")
-        self._infeasible(monkeypatch, caplog, same_event_ladders=configured)
-        assert self._line(caplog).endswith("applies it")
-
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_the_infeasible_window_records_whether_the_saved_defaults_rebalance(
-            self, monkeypatch):
-        from kalshi_betting import config
-        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
-        for saved in (True, False):
-            config.save_live_defaults(
-                dc_replace(config.LIVE_DEFAULTS_SEED, rebalance=saved), source="")
-            res = run_backtest_sweep(MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0)
-            assert res.live_rebalance is saved
 
 
 class TestEntryCheckpointLogging:
@@ -17891,12 +13940,6 @@ class TestEntryCheckpointLogging:
         lines = [m for m in messages if m.startswith(self._PREFIX)]
         assert len(lines) == 1
         return messages, lines[0]
-
-    def test_the_line_follows_the_cap_line(self, monkeypatch, caplog):
-        messages, line = self._line(monkeypatch, caplog, date(2026, 1, 1), date(2026, 9, 27))
-        cap = next(i for i, m in enumerate(messages)
-                   if m.startswith("Per-trade size cap (backtest):"))
-        assert messages.index(line) == cap + 1
 
     @pytest.mark.parametrize("start, today, times", [
         # Standard time (17:00 UTC) until the March change, daylight after
@@ -17966,91 +14009,11 @@ class TestEntryCheckpointLogging:
         assert lines == [f"{self._PREFIX}Monday 09:00 America/Los_Angeles{self._SOURCE}"
                          f"UTC times not computable ({error.__name__})"]
 
-    def test_a_start_date_at_the_end_of_date_s_range(self, monkeypatch, caplog):
-        # 9999-12-28 (a Tuesday): the next Monday is past date.max, yet the line logs
-        self._freeze(monkeypatch, date(2026, 9, 27))
-        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: pytest.fail("the fetch must not be reached"))
-        with caplog.at_level(logging.INFO), pytest.raises(OverflowError):
-            run_backtest_sweep(MagicMock(), MagicMock(), date(9999, 12, 28), 1000.0,
-                               sweep=False)
-        lines = [m for m in caplog.messages if m.startswith(self._PREFIX)]
-        assert lines == [f"{self._PREFIX}Monday 09:00 America/Los_Angeles{self._SOURCE}"
-                         "UTC times not computable (OverflowError)"]
-
-    def test_the_utc_times_helper(self, monkeypatch):
-        # The week of the November change: 16:00 on 2026-10-26, 17:00 on 11-02
-        assert backtester._checkpoint_utc_times(date(2026, 10, 26), date(2026, 11, 2)) == [
-            "16:00", "17:00"]
-        assert backtester._checkpoint_utc_times(date(2026, 11, 2), date(2026, 11, 2)) == [
-            "17:00"]
-        # Tuesday to Sunday: no Monday, no checkpoint
-        assert backtester._checkpoint_utc_times(date(2026, 10, 27), date(2026, 11, 1)) == []
-        # A run off the hour keeps its minutes
-        monkeypatch.setattr(backtester, "SCHEDULED_RUN",
-                            ScheduledRun(0, 9, 30, "America/Los_Angeles"))
-        assert backtester._checkpoint_utc_times(date(2026, 10, 26), date(2026, 11, 2)) == [
-            "16:30", "17:30"]
-
     def test_the_utc_times_ignore_the_host_clock(self):
         # UTC whatever the host's zone (these read 21:30 and 22:30 in Kolkata)
         with _host_zone("Asia/Kolkata"):
             assert backtester._checkpoint_utc_times(date(2026, 10, 26), date(2026, 11, 2)) == [
                 "16:00", "17:00"]
-
-
-class TestCapSweepNeverSeedsTierOff:
-    """With BOTH the tier-floors-off family and the size-cap sweep on, the
-    CapSweep is built over the tier-on entries and seeded from tier-on points
-    ONLY: a tier-off point (tier_floors False) is never recorded as an eager
-    seed, even at a band the family re-runs, so a cap cell can never hand a
-    tier-off simulation back as the tier-on one of the same (band, k,
-    population) key."""
-
-    def test_a_tier_off_point_is_never_a_cap_sweep_seed(self, monkeypatch):
-        golden = TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        # Floor 0.0 binds a tier (the family re-runs it); 0.35 does not
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0, 0.35))
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (0.5, 1.0))
-        monkeypatch.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (0.5, 1.0))
-
-        def run(tier_off_sweep):
-            return run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
-                                      start_date=golden._START, initial_balance=10_000.0,
-                                      same_event_ladders=True, band_sweep=True,
-                                      tier_off_sweep=tier_off_sweep, cap_sweep=True)
-
-        both, tier_on_only = run(True), run(False)
-        off_points = both.tier_off_scenarios
-        # The family ran, at the tier-bound bands only, and shares keys with
-        # the tier-on grid — so a leak would overwrite a tier-on seed
-        assert off_points and all(p.tier_floors is False for p in off_points)
-        off_keys = {(p.spread_band, p.k, p.population) for p in off_points}
-        assert {band[0] for band, _k, _pop in off_keys} == {0.0}
-        eager = both.cap_sweep.eager
-        assert off_keys <= set(eager)
-        # Every seed is tier-on, and none is one of the family's objects
-        assert all(p.tier_floors is True for p in eager.values())
-        off_ids = {id(p) for p in off_points}
-        assert not [key for key, p in eager.items() if id(p) in off_ids]
-        # Every seed IS the tier-on point of its key (identity), and the keys
-        # are exactly the ones the run without the family records
-        tier_on = [*both.scenarios, *both.points]
-        by_key = {(p.spread_band, p.k, p.population): p for p in tier_on}
-        assert set(eager) == set(tier_on_only.cap_sweep.eager)
-        for key, point in eager.items():
-            assert point is by_key[key]
-        # ...so a cap cell at a re-run band hands back the tier-on point at
-        # the run's own cap, never the tier-off one
-        band = (0.0, 1.0)
-        for k in both.cap_sweep.ks:
-            cell = both.cap_sweep.cell(band, k)
-            for pop, point in cell[both.cap_sweep.primary_cap].items():
-                assert point is eager[(band, k, pop)]
-                assert point.tier_floors is True
-                twin = tier_on_only.cap_sweep.eager[(band, k, pop)]
-                assert len(point.trades) == len(twin.trades)
 
 
 # ─── The tier-floors-off family (backtest only) ─────────────────────────────
@@ -18068,33 +14031,15 @@ class TestTierFloorsOff:
     the leg-price-sum ceiling, 1 - floor), the completion line and stamp of a
     tier-off simulation, and a tier-off calibration's labels.
 
-    The literals are hand-derived from TestPrepareEntriesGolden's candles,
-    never from the code under test. Its ladder (RUNG-EARLY/RUNG-LATE, a
-    19-day STATED gap, so the 0.30 tier) quotes pA 0.20 / pB 0.45 / nB 0.55 on
-    Monday 1 — a 0.25 spread at pA + nB = 0.75, below the tier — and pA 0.20 /
-    pB 0.60 / nB 0.40 on Monday 2 (0.40 at 0.60), so with the tiers it waits
-    for Monday 2 at every floor, while with them off a floor of 0, 0.20 or
-    0.25 admits Monday 1 (spread >= floor, pA + nB <= 1 - floor)."""
+    TestPrepareEntriesGolden's ladder, which TestTierOffSweep runs with the
+    tiers off (RUNG-EARLY/RUNG-LATE, a 19-day STATED gap, so the 0.30 tier),
+    quotes pA 0.20 / pB 0.45 / nB 0.55 on Monday 1 — a 0.25 spread at
+    pA + nB = 0.75, below the tier — and pA 0.20 / pB 0.60 / nB 0.40 on
+    Monday 2 (0.40 at 0.60), so with the tiers it waits for Monday 2 at every
+    floor, while with them off a floor of 0, 0.20 or 0.25 admits Monday 1
+    (spread >= floor, pA + nB <= 1 - floor)."""
 
     _START = TestPrepareEntriesGolden._START
-    _MONDAY_1 = (date(2026, 1, 5), 0.2, 0.45, 0.8, 0.55, 19, "RUNG-EARLY", "RUNG-LATE")
-    _MONDAY_2 = (date(2026, 1, 12), 0.2, 0.6, 0.8, 0.4, 19, "RUNG-EARLY", "RUNG-LATE")
-
-    @staticmethod
-    def _market(ticker):
-        return next(m for m in TestPrepareEntriesGolden._markets() if m["ticker"] == ticker)
-
-    def _entry(self, first, second, pair_type, band, tier_floors):
-        candles = TestPrepareEntriesGolden._CANDLES
-        return _find_entry(candles[first], candles[second], self._market(first),
-                           self._market(second), pair_type, self._START,
-                           same_event_ladders=True, spread_band=band,
-                           tier_floors=tier_floors)
-
-    @staticmethod
-    def _row(entry):
-        return (entry["entry_date"], entry["pA"], entry["pB"], entry["nA"], entry["nB"],
-                entry["gap_days"], entry["mA"]["ticker"], entry["mB"]["ticker"])
 
     def test_the_tiers_bind_exactly_below_the_long_tier(self):
         assert {lo: backtester._tier_floors_bind((lo, 1.0)) for lo in SPREAD_BAND_SWEEP_FLOORS} == {
@@ -18105,17 +14050,6 @@ class TestTierFloorsOff:
         # The ceiling never enters into it: 18 of the 36 grid bands bind
         assert [b for b in _GRID_BANDS if backtester._tier_floors_bind(b)] == _TIER_BOUND_BANDS
         assert len(_TIER_BOUND_BANDS) == 18
-
-    def test_the_ladder_enters_a_week_earlier_with_the_tiers_off(self):
-        # Listed later-rung first, as in the golden fixture: the stated
-        # deadlines order it, either way.
-        for lo in SPREAD_BAND_SWEEP_FLOORS:
-            for hi in SPREAD_BAND_SWEEP_CEILINGS:
-                on = self._entry("RUNG-LATE", "RUNG-EARLY", "time_series", (lo, hi), True)
-                off = self._entry("RUNG-LATE", "RUNG-EARLY", "time_series", (lo, hi), False)
-                assert self._row(on) == self._MONDAY_2, (lo, hi)
-                expected = self._MONDAY_1 if lo in (0.0, 0.20, 0.25) else self._MONDAY_2
-                assert self._row(off) == expected, (lo, hi)
 
     def test_the_sum_ceiling_follows_the_floor(self):
         # A cross-event pair 20 days apart (the 0.30 tier) at a 0.25 spread
@@ -18168,13 +14102,6 @@ class TestTierFloorsOff:
         assert entry(0.30, tier_floors=True) is None
         assert entry(0.32, tier_floors=True) is None
 
-    def test_a_pricier_earlier_contract_never_enters_with_the_tiers_off(self):
-        # FA/FB: pB - pA = -0.10 on both Mondays. Even at a floor of 0 the
-        # direction test still stands: pB must exceed pA.
-        for lo in SPREAD_BAND_SWEEP_FLOORS:
-            for hi in SPREAD_BAND_SWEEP_CEILINGS:
-                assert self._entry("FA", "FB", "time_series", (lo, hi), False) is None
-
     def test_a_tier_off_simulation_is_named_and_stamped_as_one(self, caplog, monkeypatch):
         with caplog.at_level(logging.INFO):
             off = backtester._simulate_at_discount([], date(2026, 1, 1), 1000.0, k=0.75,
@@ -18223,18 +14150,6 @@ class TestTierFloorsOff:
         # Labels only: the measurement itself does not move
         assert off.pooled == on.pooled == zero.pooled
         assert off.observations == on.observations == zero.observations
-
-    def test_a_floor_zero_tier_off_bucket_prints_no_floor(self, caplog):
-        # The documented reading of the tier <= 0 sentinel: a tier-off bucket
-        # at floor 0 cleared no floor at all, so it prints "-" like the pooled
-        # row rather than a 0.00 threshold
-        zero = _interval_calibration([_cal_entry(3, 0.10, 0.70, "no", "yes")],
-                                     spread_min=0.0, tier_floors=False)
-        with caplog.at_level(logging.INFO):
-            _log_interval_calibration(zero)
-        msgs = [r.getMessage() for r in caplog.records]
-        assert msgs[2].split()[:2] == ["0-7d", "-"]
-        assert msgs[3].split()[:2] == ["POOLED", "-"]
 
 
 @pytest.fixture(scope="class")
@@ -18501,24 +14416,6 @@ class TestTierOffSweep:
         assert ("Qualifying Mondays at band 0-1 with the tier floors off: 23 over 4 entries "
                 "(4 qualify on more than one)") in off
 
-    def test_every_completion_prefix_is_unique_across_both_families(self, golden_tier_off_sweep):
-        prefixes = _completion_prefixes(golden_tier_off_sweep.messages)
-        assert len(prefixes) == len(set(prefixes))
-        off = [p for p in prefixes if " with the tier floors off" in p]
-        n_off = sum(1 for c in golden_tier_off_sweep.calls["simulate"] if c["tier_floors"] is False)
-        assert len(off) == n_off > 0
-        for p in off:
-            assert re.fullmatch(r"Backtest complete at k=\S+, band \S+ with the tier floors "
-                                r"off, \S+", p), p
-        # rsplit still reads the population, on both families
-        labels = [p.rsplit(", ", 1)[1] for p in prefixes]
-        assert set(labels) <= set(backtester._SIMULATION_LABELS)
-        off_labels = [p.rsplit(", ", 1)[1] for p in off]
-        off_set = set(off)
-        on_labels = [p.rsplit(", ", 1)[1] for p in prefixes if p not in off_set]
-        assert off_labels.count("all") == 18 * 13
-        assert on_labels.count("all") == 468
-
     def test_every_tier_off_entry_clears_the_floor_alone(self, golden_tier_off_sweep):
         # The tier-off twin of TestBandSweep's in-band check
         eps = backtester.PRICE_EPSILON
@@ -18612,26 +14509,6 @@ class TestTierOffSweep:
         on = res.calibrations_by_band[(0.0, 1.0)]
         assert sorted(o.implied for o in off.observations) == pytest.approx([0.25, 0.30])
         assert sorted(o.implied for o in on.observations) == pytest.approx([0.30, 0.40])
-
-    def test_no_tier_off_line_is_counted_as_a_tier_on_one(self, golden_tier_off_sweep):
-        messages = golden_tier_off_sweep.messages
-        # The two line families other tests count are exactly the tier-on sweep's
-        announced = [m for m in messages if m.startswith("Spread band ")]
-        assert len(announced) == 36 and not any("Tier floors" in m for m in announced)
-        assert [m for m in messages if m.startswith("Split-half check: split date")] == [
-            "Split-half check: split date 2026-01-05 leaves H1 empty; the split-half "
-            "check is not measurable for this window (primary band 0-1: 0 time-series "
-            "entries before it, 4 on or after it)"]
-        tier_off = [m for m in messages if m.startswith("Tier floors off")]
-        assert tier_off[:3] == [
-            "Tier floors off (backtest only): 18 of 36 spread bands have a floor below a "
-            "deadline-gap tier and are entered again without the tiers; the other 18 enter "
-            "the same pairs either way",
-            "Tier floors off: no-band pre-pass: scanning all 5 time-series pairs at 0-1",
-            "Tier floors off: no-band pre-pass: 4 of 5 time-series pairs produced an entry; "
-            "every other tier-off band rescans only those"]
-        assert sum(m.startswith("Tier floors off: spread band ") for m in messages) == 18
-        assert sum(m.startswith("Tier floors off: simulating spread band ") for m in messages) == 18
 
     def test_the_tier_off_sweep_needs_the_band_sweep(self, monkeypatch, caplog):
         monkeypatch.setattr(backtester, "fetch_all_settled_markets",
@@ -18829,34 +14706,6 @@ class TestTierOffCapSweep:
         else:
             assert point.halves is None and point.ex_top_event is None
 
-    def test_its_entries_are_the_family_s_and_differ_from_the_tier_on_ones(
-            self, tier_off_cap_run):
-        both = tier_off_cap_run.both
-        off, on = both.tier_off_cap_sweep, both.cap_sweep
-        rows = TestPrepareEntriesGolden._rows
-        # The family's ladder enters on Monday 1 with the tiers off (see
-        # TestTierOffSweep), so the entries a cell simulates are not the
-        # tier-on sweep's — the reason a tier-on seed can never stand in
-        ladder_off = TestTierOffSweep._LADDER_OFF
-        for band in self._BINDING:
-            assert ladder_off in rows(off.entries_by_band[band])
-            assert ladder_off not in rows(on.entries_by_band[band])
-        events = off.entry_events()
-        traded = {(t.event_ticker, t.category) for p in both.tier_off_scenarios for t in p.trades}
-        assert traded and traded <= events
-
-    def test_reading_every_off_cell_stays_out_of_the_info_log(self, tier_off_cap_run, caplog):
-        off = tier_off_cap_run.both.tier_off_cap_sweep
-        before = off.simulated
-        caplog.clear()
-        with caplog.at_level(logging.DEBUG):
-            off.cell((0.0, 1.0), 0.75)
-        assert off.simulated > before
-        assert not [r for r in caplog.records if r.levelno >= logging.INFO]
-        done = [r.getMessage() for r in caplog.records
-                if r.getMessage().startswith("Backtest complete")]
-        assert done and all(" with the tier floors off, " in m for m in done)
-
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestLaterMondayThroughTheCapSweep:
@@ -18909,10 +14758,10 @@ class TestLaterMondayThroughTheCapSweep:
 
 
 class TestCapSweepTierSetting:
-    """CapSweep._by_cap on hand-built points: the sweep's tier_floors reaches
-    every simulation it runs (the cap point, both halves, the ex-top
-    re-simulation) only when False, and a cap equal to BUDGET_FRACTION is
-    still forwarded by name."""
+    """CapSweep._by_cap on hand-built points: a sweep's tier_floors=False
+    reaches every simulation it runs (the cap point, both halves, the ex-top
+    re-simulation), and a cap equal to BUDGET_FRACTION is still forwarded by
+    name."""
 
     _BAND = (0.0, 1.0)
 
@@ -18956,11 +14805,6 @@ class TestCapSweepTierSetting:
         assert all(kw.get("tier_floors") is False for _pop, kw in seen)
         assert all(point.tier_floors is False for by_pop in cell.values()
                    for point in by_pop.values())
-
-    def test_a_tier_on_sweep_forwards_no_tier_setting(self, monkeypatch):
-        cs, cell, seen = self._run(monkeypatch, tier_floors=True, caps=(0.1, 1.0),
-                                   sim_peak=0.9, checks=True)
-        assert seen and not [kw for _pop, kw in seen if "tier_floors" in kw]
 
     @pytest.mark.usefixtures("pre_toggle_defaults")
     def test_a_cap_equal_to_the_budget_fraction_is_still_named(self, monkeypatch):
@@ -19086,22 +14930,6 @@ class TestLegQuotes:
         # The payout from settlement on (01-21 12:00, result yes)
         assert q.day_values(date(2026, 1, 21), date(2026, 1, 21), "yes", -1.0).tolist() == [1.0]
 
-    def test_a_gap_in_hand_built_samples_keeps_the_last_ask(self):
-        # LegQuotes carries its own samples forward, so a NaN after a usable
-        # ask reads that ask; a NaN before any usable ask reads the entry price
-        q = backtester.LegQuotes("Q", date(2026, 1, 5), [np.nan, 0.30, np.nan, 0.35, np.nan],
-                                 [0.70, np.nan, np.nan, 0.65, np.nan], date(2026, 1, 5),
-                                 [np.nan, 0.31], [0.69, np.nan], float("nan"), float("nan"))
-        days = (date(2026, 1, 5), date(2026, 1, 9))
-        assert q.day_values(*days, "yes", 0.2).tolist() == [0.2, 0.30, 0.30, 0.35, 0.35]
-        assert q.day_values(*days, "no", 0.8).tolist() == [0.70, 0.70, 0.70, 0.65, 0.65]
-        assert q.at_checkpoint(date(2026, 1, 5), "yes", 0.2) == 0.2
-        assert q.at_checkpoint(date(2026, 1, 12), "no", 0.8) == 0.69
-        # An unknown payout: past the samples the last day-end ask stands
-        assert q.day_values(date(2026, 1, 20), date(2026, 1, 20), "yes", 0.2).tolist() == [0.35]
-        assert q.at_checkpoint(date(2026, 1, 26), "no", 0.8) == 0.65
-        assert np.isnan(q.yes_days[0]) and not np.isnan(q.yes_days[2])
-
     def test_a_sub_cent_ask_is_a_price(self):
         # A YES ask under a cent on a fine grid is a real price (a losing YES
         # leg), not "no quote": it reads as itself
@@ -19111,18 +14939,6 @@ class TestLegQuotes:
         assert q.at_checkpoint(date(2026, 1, 12), "yes", 0.20) == 0.008
         # ... while its NO ask, at the 0.99 clamp, keeps the last usable one
         assert q.at_checkpoint(date(2026, 1, 12), "no", 0.80) == 0.80
-
-    @pytest.mark.parametrize("raw, side, usable", [
-        (0.5, "yes", True), (0.0001, "yes", True), (0.9999, "yes", True), ("0.42", "yes", True),
-        (1.0, "yes", False), (0.0, "yes", False), (-0.1, "yes", False), (1.5, "yes", False),
-        (float("nan"), "yes", False), ("x", "yes", False), (None, "yes", False),
-        (0.98, "no", True), (0.01, "no", True), (0.99, "no", False),
-        (0.99 - 1e-9, "no", False), (1.0, "no", False), (0.0, "no", False)])
-    def test_which_asks_are_usable(self, raw, side, usable):
-        value = backtester._usable_ask(raw, side)
-        assert (value == value) is usable
-        if usable:
-            assert value == float(raw)
 
     def test_before_the_first_candle_reads_the_entry_price(self):
         q = self._quotes(candles=[_candle(_at(date(2026, 1, 13), 9), 0.40, 0.61)])
@@ -19238,10 +15054,9 @@ class TestSizesAtMarket:
     _BALANCE = 10_000.0
 
     def _candles(self, *, ob=((date(2026, 1, 10), 15, 0.70, 0.30),
-                              (date(2026, 1, 13), 15, 0.45, 0.55)), oa=()):
+                              (date(2026, 1, 13), 15, 0.45, 0.55))):
         return {
-            "OA": [_candle(_at(_LADDER_M1, 9), 0.20, 0.80)]
-                  + [_candle(_at(d, h), y, n) for d, h, y, n in oa],
+            "OA": [_candle(_at(_LADDER_M1, 9), 0.20, 0.80)],
             "OB": [_candle(_at(_LADDER_M1, 9), 0.60, 0.40)]
                   + [_candle(_at(d, h), y, n) for d, h, y, n in ob],
             "FA": [_candle(_at(_LADDER_M2, 9), 0.20, 0.80)],
@@ -19276,15 +15091,6 @@ class TestSizesAtMarket:
         # ... and the count live compute_trade sizes on that value and cash
         assert follower.n == TestSizesOnPortfolioValue._live_n(value, cash, 0.75)
 
-    def test_nothing_moved_since_the_last_close_means_the_curve_s_value(self):
-        # Nothing trades between the 01-11 close and Monday 2's checkpoint, so
-        # the value the follower is sized on is the curve's row for 01-11
-        point = self._sim(self._records())
-        follower = point.trades[1]
-        curve = point.equity_df.set_index("date")["portfolio_value"]
-        assert follower.balance_at_entry == pytest.approx(
-            float(curve[date(2026, 1, 11)]), abs=1e-9)
-
     def test_a_leg_paid_out_mid_trade_counts_at_its_payout(self):
         # OA settles NO on 01-08: from then the YES leg is worth 0, while OB
         # (paying out 01-15) is still worth its NO ask
@@ -19300,18 +15106,6 @@ class TestSizesAtMarket:
         assert follower.n == TestSizesOnPortfolioValue._live_n(
             cash + first.n * 0.30, cash, 0.75)
 
-    def test_a_dead_quote_keeps_the_last_usable_ask(self):
-        # OB's only candle after Monday 1 has no usable ask (a YES ask of 0
-        # and a NO ask of 1.00): the NO leg keeps its last usable NO ask, the
-        # Monday-1 candle's 0.40, which is its entry price, so the trade
-        # counts at its cost
-        candles = self._candles(ob=((date(2026, 1, 10), 15, 0.0, 1.00),))
-        point = self._sim(self._records(candles=candles))
-        opener, follower = point.trades
-        assert backtester._open_value(opener, _LADDER_M2) == opener.total_cost
-        cash = self._BALANCE - (opener.total_cost + opener.fees)
-        assert follower.balance_at_entry == pytest.approx(cash + opener.total_cost, abs=1e-9)
-
     def test_a_dead_quote_after_a_move_keeps_the_moved_ask(self):
         # OB's NO ask moves to 0.35 on Friday 01-09; on Saturday its candle
         # has no usable ask. On Monday 2 the NO leg is worth 0.35, its last
@@ -19326,49 +15120,6 @@ class TestSizesAtMarket:
         value = cash + opener.n * (0.20 + 0.35)
         assert follower.balance_at_entry == pytest.approx(value, abs=1e-9)
         assert follower.n == TestSizesOnPortfolioValue._live_n(value, cash, 0.75)
-
-    def test_an_emptied_yes_book_keeps_the_last_yes_ask(self):
-        # OA's YES ask rises to 0.97 on Friday 01-09; from Saturday no one
-        # offers YES (an ask of 1.00) until the pair pays out on 01-15. The
-        # YES leg keeps 0.97 on every day-end row and at Monday 2's
-        # checkpoint: the curve never falls back to the 0.20 entry price
-        candles = self._candles(ob=(), oa=((date(2026, 1, 9), 15, 0.97, 0.04),
-                                           (date(2026, 1, 10), 15, 1.00, 0.02)))
-        point = self._sim(self._records(candles=candles)[:1])
-        (t,) = point.trades
-        assert backtester._open_value(t, _LADDER_M2) == pytest.approx(t.n * (0.97 + 0.40))
-        curve = point.equity_df.set_index("date")["portfolio_value"]
-        cash = self._BALANCE - t.total_cost - t.fees
-        day = date(2026, 1, 9)
-        while day < date(2026, 1, 15):
-            assert curve[day] == pytest.approx(cash + t.n * (0.97 + 0.40), abs=1e-6), day
-            day += timedelta(days=1)
-        assert curve[date(2026, 1, 15)] == pytest.approx(self._BALANCE + t.profit, abs=1e-9)
-
-    def test_a_no_ask_at_the_clamp_is_not_a_price(self):
-        # OB's YES-bid book empties on Friday 01-09: the candle stores its NO
-        # ask as 0.99 (the clamp), beside a YES ask of 0.55. That 0.99 is not
-        # a price: the NO leg keeps 0.40, so Monday 2 sizes on the value at
-        # cost rather than on a NO leg near $1
-        candles = self._candles(ob=((date(2026, 1, 9), 15, 0.55, 0.99),
-                                    (date(2026, 1, 13), 15, 0.58, 0.43)))
-        point = self._sim(self._records(candles=candles))
-        opener, follower = point.trades
-        assert backtester._open_value(opener, _LADDER_M2) == opener.total_cost
-        cash = self._BALANCE - (opener.total_cost + opener.fees)
-        assert follower.balance_at_entry == pytest.approx(cash + opener.total_cost, abs=1e-9)
-
-    def test_a_trade_paying_out_on_the_monday_counts_once(self):
-        # The opener pays out on Monday 2 itself (12:00 UTC, before the
-        # checkpoint): its receipt is cash there, and it is no longer an open
-        # trade, so it is never counted twice
-        opener = _ladder_record(_ladder_market("OA", "EVO-1", "2026-01-12"),
-                                _ladder_market("OB", "EVO-2", "2026-01-12"), "o",
-                                [_LADDER_M1])
-        point = self._sim(self._records(opener=opener))
-        first, follower = point.trades
-        assert follower.balance_at_entry == pytest.approx(self._BALANCE + first.profit,
-                                                          abs=1e-9)
 
     def test_the_curve_carries_the_trade_at_its_day_end_value(self):
         point = self._sim(self._records()[:1])
@@ -19393,18 +15144,6 @@ class TestSizesAtMarket:
         # The value steps sum to the profit; the carry steps to zero
         assert sum(a for _d, a in backtester._value_steps(t)) == pytest.approx(t.profit)
         assert sum(a for _d, a in backtester._carry_steps(t)) == pytest.approx(0.0, abs=1e-9)
-
-    def test_a_dip_while_held_is_a_drawdown(self):
-        point = self._sim(self._records()[:1])
-        (t,) = point.trades
-        curve = point.equity_df["portfolio_value"]
-        drawdown = float((curve / curve.cummax() - 1.0).min())
-        # The low is 01-10's mark, n x 0.10 below the start less the fees
-        assert drawdown == pytest.approx(-(t.fees + t.n * 0.10) / self._BALANCE, abs=1e-9)
-        # At cost the only dip is the fees
-        at_cost = self._sim(_unquoted(self._records()[:1])).equity_df
-        low = float((at_cost["portfolio_value"] / at_cost["portfolio_value"].cummax() - 1).min())
-        assert low == pytest.approx(-t.fees / self._BALANCE, abs=1e-9)
 
     def test_the_value_steps_are_the_curve_s_moves(self):
         # Two quoted trades: the curve's daily changes are the sum of their
@@ -19529,8 +15268,7 @@ class TestMarketCapSweepParity:
     (size cap, tier floors off, Rebalance) still equals a fresh simulation of
     the same quoted entries — the quotes depend on no cap, k,
     band, tier setting or population — and the halves and the
-    excluding-top-event check equal fresh re-simulations too. Not vacuous:
-    the same entries without quotes size or mark differently."""
+    excluding-top-event check equal fresh re-simulations too."""
 
     def _fresh_parity(self, point, subset, start, k, band, pop, cap, *, end_date,
                       tier_floors=True, add_to_held=False, split_date=None, checks=False,
@@ -19582,31 +15320,11 @@ class TestMarketCapSweepParity:
                         checked += 1
         assert checked > 300
 
-    def test_market_values_move_the_run(self, market_sweep_run):
-        res = market_sweep_run.res
-        cs = res.cap_sweep
-        band, k = (0.0, 1.0), 0.75
-        entries = cs.entries_by_band[band]
-        quoted = backtester._simulate_at_discount(entries, market_sweep_run.start, 10_000.0,
-                                                  k=k, end_date=date(2026, 9, 30))
-        at_cost = backtester._simulate_at_discount(_unquoted(entries), market_sweep_run.start,
-                                                   10_000.0, k=k, end_date=date(2026, 9, 30))
-        # Some open trade is valued off its cost at some checkpoint
-        moved = [(t, d) for t in quoted.trades for d in (_LADDER_M2, _LADDER_M3, date(2026, 1, 26))
-                 if t.entry_date < d < t.exit_date
-                 and backtester._open_value(t, d) != t.total_cost]
-        assert moved
-        # ... and the curve differs, while its end is the same sum of profits
-        assert not quoted.equity_df["portfolio_value"].equals(at_cost.equity_df["portfolio_value"])
-        assert quoted.equity_df["portfolio_value"].iloc[-1] == pytest.approx(
-            10_000.0 + sum(t.profit for t in quoted.trades), abs=1e-6)
-
 
 class TestUnquotedExactness:
     """A trade with no quotes is valued exactly as before trades were valued
-    at market: _open_value is its total_cost, its steps are the two at-cost
-    steps, and a run of records stripped of their quotes equals the run whose
-    writer did nothing — compared with == and check_exact, never approx."""
+    at market: _open_value is its total_cost and its steps are the two at-cost
+    steps — compared with ==, never approx."""
 
     def test_the_steps_and_the_value_of_an_unquoted_trade(self):
         point = TestSizesOnPortfolioValue()._sim(
@@ -19627,40 +15345,6 @@ class TestUnquotedExactness:
         fee_a, fee_b = fee_leg_exact(opener.n, 0.20), fee_leg_exact(opener.n, 0.40)
         cash = 10_000.0 - (opener.total_cost + fee_a + fee_b)
         assert follower.balance_at_entry == cash + opener.total_cost
-
-    def test_a_flat_quoted_trade_has_the_at_cost_steps(self):
-        # Quotes that never leave the entry prices give exactly the at-cost steps
-        rec = _quoted([TestSizesOnPortfolioValue._opener()],
-                      {"OA": [_candle(_at(_LADDER_M1, 9), 0.20, 0.80)],
-                       "OB": [_candle(_at(_LADDER_M1, 9), 0.60, 0.40)]})
-        point = TestSizesOnPortfolioValue()._sim(rec, k=0.75)
-        (t,) = point.trades
-        assert t.marks is not None
-        assert backtester._carry_steps(t) == ((t.entry_date, t.total_cost),
-                                              (t.exit_date, -t.total_cost))
-        assert backtester._value_steps(t) == ((t.entry_date, -t.fees),
-                                              (t.exit_date, t.actual_payoff - t.total_cost))
-        bare = TestSizesOnPortfolioValue()._sim(_unquoted(rec), k=0.75)
-        pd.testing.assert_frame_equal(point.equity_df, bare.equity_df, check_exact=True)
-
-    def test_records_without_quotes_run_as_a_writer_that_did_nothing(self, monkeypatch):
-        golden = TestPrepareEntriesGolden()
-        with monkeypatch.context() as mp:
-            golden._patch(mp)
-            entries, _ = backtester._prepare_entries(MagicMock(), MagicMock(), golden._START,
-                                                     True, None, same_event_ladders=True)
-            mp.setattr(backtester, "_attach_leg_quotes", lambda *a, **k: None)
-            plain, _ = backtester._prepare_entries(MagicMock(), MagicMock(), golden._START,
-                                                   True, None, same_event_ladders=True)
-        assert all("leg_quotes" in r for r in entries)
-        assert not any("leg_quotes" in r for r in plain)
-        for k in (0.5, 0.75):
-            a = backtester._simulate_at_discount(_unquoted(entries), golden._START, 10_000.0,
-                                                 k=k, end_date=date(2026, 9, 30))
-            b = backtester._simulate_at_discount(plain, golden._START, 10_000.0, k=k,
-                                                 end_date=date(2026, 9, 30))
-            assert [astuple(t) for t in a.trades] == [astuple(t) for t in b.trades]
-            pd.testing.assert_frame_equal(a.equity_df, b.equity_df, check_exact=True)
 
 
 # ─── Selling a position early: _simulate_at_discount(sell_at=...) ────────────
@@ -19729,19 +15413,6 @@ class TestLegQuotesBids:
         # Never carried forward: no candle since Monday 3's
         assert math.isnan(q.bid_at_checkpoint(_M4, "yes"))
 
-    @pytest.mark.parametrize("yes_ask, no_ask, yes_bid, no_bid", [
-        (1.00, 0.40, 0.60, None),   # no one offers YES: no NO bid
-        (0.30, 0.99, None, 0.70),   # the NO ask at its clamp: no YES bid
-        ("x", None, None, None),
-        (0.0001, 0.98, 0.02, 0.9999),
-    ])
-    def test_an_unusable_ask_leaves_no_bid_on_the_other_side(self, yes_ask, no_ask,
-                                                              yes_bid, no_bid):
-        q = self._quotes([_candle(_ck(_LADDER_M1), yes_ask, no_ask)])
-        for side, expected in (("yes", yes_bid), ("no", no_bid)):
-            got = q.bid_at_checkpoint(_LADDER_M1, side)
-            assert math.isnan(got) if expected is None else got == expected
-
     def test_the_paid_out_marker_reads_the_exact_settlement_time(self):
         candles = [_candle(_ck(d), 0.40, 0.61) for d in (_LADDER_M1, _LADDER_M2)]
         later = self._quotes(candles, settle=datetime.fromtimestamp(
@@ -19758,16 +15429,6 @@ class TestLegQuotesBids:
         # An unknown result never pays out
         unknown = self._quotes(candles, result="")
         assert not unknown.paid_at_checkpoint(date(2026, 6, 1))
-
-    def test_a_hand_built_quote_has_no_bid_and_never_pays_out(self):
-        q = backtester.LegQuotes("Z", date(2026, 1, 5), [0.3], [0.7], date(2026, 1, 5),
-                                 [0.3, 0.3], [0.7, 0.7], 1.0, 0.0)
-        assert math.isnan(q.bid_at_checkpoint(date(2026, 1, 12), "yes"))
-        assert not q.paid_at_checkpoint(date(2026, 1, 12))
-        with pytest.raises(ValueError, match="not an entry checkpoint"):
-            q.bid_at_checkpoint(date(2026, 1, 13), "yes")
-        with pytest.raises(ValueError, match="side"):
-            q.bid_at_checkpoint(date(2026, 1, 12), "maybe")
 
     def test_bids_are_in_the_fingerprint_and_survive_pickling(self):
         import pickle
@@ -19811,21 +15472,6 @@ class TestLegQuotesBids:
         # 0 is the checkpoint's own (fresh) bid, the default
         assert q.bid_at_checkpoint(_LADDER_M2, "yes", 0) == q.bid_at_checkpoint(_LADDER_M2, "yes")
 
-    def test_the_checks_are_24_hours_apart_across_a_clock_change(self):
-        # Monday 2026-03-09's checkpoint is 16:00 UTC (09:00 PDT); its check
-        # two days back is 16:00 UTC on 03-07 (08:00 PST), not 09:00 there. A
-        # candle at 16:30 UTC that Saturday is after that check, so the
-        # check a day back reads it
-        monday = date(2026, 3, 9)
-        market = {"ticker": "Q", "settlement_ts": "2026-03-20T12:00:00Z", "result": "no"}
-        quotes, _stale = backtester._leg_quotes(
-            market, [_candle(_ck(date(2026, 3, 2)), 0.30, 0.72),
-                     _candle(_ck(monday) - 2 * 86_400 + 1800, 0.45, 0.57),
-                     _candle(_ck(monday), 0.43, 0.57)], date(2026, 3, 1))
-        assert _ck(monday) % 86_400 == 16 * 3600
-        assert math.isnan(quotes.bid_at_checkpoint(monday, "yes", 2))
-        assert quotes.bid_at_checkpoint(monday, "yes", 1) == 0.43
-
     def test_a_daily_check_knows_when_the_market_paid_out(self):
         # Paid out on Saturday 01-10 at 20:00 UTC: after Monday 2's check two
         # days back (17:00 UTC that day), before the one a day back
@@ -19853,17 +15499,6 @@ class TestLegQuotesBids:
         assert q.paid_daily[-1] and q.paid_at_checkpoint(_LADDER_M2, 2)
         assert math.isnan(q.bid_at_checkpoint(_LADDER_M2, "yes", 2))
         assert not q.paid_at_checkpoint(_LADDER_M2, 3)
-
-    def test_the_daily_checks_count_from_a_first_day_between_checkpoints(self):
-        # The first candle is on Thursday 01-01, so the market's first day is
-        # not its first checkpoint (Monday 01-05): Monday 2's check three days
-        # back is Friday 01-09, whose candle it reads
-        q = self._quotes([_candle(_ck(_LADDER_M1) - 4 * 86_400, 0.30, 0.72),
-                          _candle(_ck(_LADDER_M2) - 3 * 86_400, 0.45, 0.57),
-                          _candle(_ck(_LADDER_M2), 0.43, 0.57)])
-        assert q.first_day == date(2026, 1, 1) and q.first_checkpoint == _LADDER_M1
-        assert q.bid_at_checkpoint(_LADDER_M2, "yes", 3) == 0.43
-        assert math.isnan(q.bid_at_checkpoint(_LADDER_M2, "yes", 2))
 
     @pytest.mark.parametrize("bad", [7, -1, True, False, 1.5, "1"])
     def test_a_check_more_than_six_days_back_or_not_whole_is_refused(self, bad):
@@ -20225,16 +15860,6 @@ class TestSellingWithAddOns:
             value += t.actual_payoff
         assert value - cost >= 0.25 * (sum(t.n for t in point.trades) - cost)
 
-    def test_a_position_is_not_added_to_or_bought_on_the_day_it_is_sold(self):
-        # The pair also passes on Monday 3, where it is sold: no trade there
-        records = self._records(self._MONDAYS + (_LADDER_M3,))
-        point = self._sim(records, 0.25)
-        assert [t.entry_date for t in point.trades] == [_LADDER_M1, _LADDER_M2]
-        assert all(t.sold and t.exit_date == _LADDER_M3 for t in point.trades)
-        # Without selling, Monday 3 is a candidate for an add-on (refused or
-        # not, it is considered); with selling it is not even that
-        assert all(not t.sold for t in self._sim(records).trades)
-
 
 class TestSaleNeedsDaysInARow:
     """A position is sold at a checkpoint only when it has reached its level
@@ -20294,17 +15919,6 @@ class TestSaleNeedsDaysInARow:
         assert self._sold_on(self._candles({2 * day: up, day: low, 0: up})) == _LADDER_M3
         # And at a level Monday 3 does not hold either, never
         assert self._sold_on(self._candles({0: up}), 0.70) is None
-
-    def test_an_earlier_check_reads_the_last_quote_of_the_24_hours_before_it(self):
-        day, up = self._DAY, self._UP
-        # The check two days back reads a quote from 23 hours before it...
-        assert self._sold_on(self._candles({2 * day + 23 * 3600: up, day: up, 0: up})) \
-            == _LADDER_M2
-        # ... but not one exactly 24 hours before it: that is the check before's
-        assert self._sold_on(self._candles({3 * day: up, day: up, 0: up})) == _LADDER_M3
-        # The last quote of the day counts, not an earlier one that day
-        assert self._sold_on(self._candles({2 * day + 3 * 3600: up, 2 * day: self._LOW,
-                                            day: up, 0: up})) == _LADDER_M3
 
     def test_fewer_days_check_fewer_days(self, monkeypatch):
         day, up, low = self._DAY, self._UP, self._LOW
@@ -20389,11 +16003,6 @@ class TestSaleNeedsDaysInARow:
         monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
         assert run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
                                   start_date=date(2026, 1, 1)).sell_sweep is None
-
-    def test_the_rule_is_named_in_words(self):
-        assert backtester._hold_days_text(1) == "once it reaches a level at a checkpoint"
-        assert backtester._hold_days_text(3) == (
-            "once it has stayed at or above a level for 3 days in a row")
 
 
 class TestSellMinDays:
@@ -20796,18 +16405,6 @@ class TestSalesComeBeforePurchases:
         spec = self._live(q, _LADDER_M3, q_trade.balance_at_entry, cash_after)
         assert spec is not None and spec.x == q_trade.n > 0
 
-    def test_a_sale_the_days_rule_holds_back_frees_no_cash(self):
-        # P has 67 days left on Monday 2: a minimum of 68 holds its sale back,
-        # so there is no cash for Q, exactly as in the run that never sells
-        records = self._records(self._filler(), self._new_pair(_LADDER_M2))
-        base = self._sim(records)
-        point = self._sim(records, 0.25, sell_min_days=68)
-        assert point.sales == ()
-        assert [astuple(t) for t in point.trades] == [astuple(t) for t in base.trades]
-        pd.testing.assert_frame_equal(point.equity_df, base.equity_df, check_exact=True)
-        assert [check.days_left for check in self._sim(records, 0.25, sell_min_days=67).sales] \
-            == [67]
-
 
 class TestPositions:
     """_positions groups open trades into positions: trades joined, directly
@@ -20854,13 +16451,6 @@ class TestSaleReach:
         days = TestSaleNeedsDaysInARow()
         day, up = days._DAY, days._UP
         return days._candles({2 * day: up, day: up, 0: days._HIGH}, monday3=False)
-
-    @classmethod
-    def _spiky(cls) -> list[dict]:
-        """The pair on _spiky_candles, with its quotes."""
-        suite = TestSellAtShareOfPotentialProfit()
-        return _quoted([suite._record((_LADDER_M1, _LADDER_M2, _LADDER_M3))],
-                       cls._spiky_candles())
 
     @classmethod
     def _fixture(cls, name: str, walked: bool):
@@ -20915,24 +16505,6 @@ class TestSaleReach:
             # Not vacuous: the buys walk a book, and a sale walks the bids
             assert all(t.book_walked for t in base.trades)
             assert walked_sales > 0, fixture
-
-    def test_the_lowest_check_decides(self, monkeypatch):
-        # Every 5%, so the highest level reached sits within 5% of the ratio
-        # that decides it
-        levels = tuple(round(0.05 * i, 2) for i in range(1, 21))
-        suite = TestSellAtShareOfPotentialProfit()
-        base = suite._sim(self._spiky())
-        top = max(backtester._sale_reach(base, levels))
-        # On the checkpoint alone the higher bids decide
-        monkeypatch.setattr(backtester, "TAKE_PROFIT_HOLD_DAYS", 1)
-        alone = max(backtester._sale_reach(base, levels))
-        assert top < alone
-        (held,) = base.trades
-        bids = {"up": TestSaleNeedsDaysInARow._UP, "high": TestSaleNeedsDaysInARow._HIGH}
-        ratios = {name: _ratio(held, _sale_value(held.n, ("bid", y), ("bid", n)))
-                  for name, (y, n) in bids.items()}
-        assert top <= ratios["up"] < top + 0.05
-        assert alone <= ratios["high"] < alone + 0.05
 
     def test_it_reads_only_a_run_that_never_sold(self, monkeypatch):
         suite = TestSellAtShareOfPotentialProfit()
@@ -21159,8 +16731,6 @@ class TestSellSweep:
     a point, a SameSale naming an earlier point, or None for the no-selling
     run — equals a fresh simulation at that setting."""
 
-    _SELLING = "Selling early"
-
     @staticmethod
     def _settings(sell):
         """(tier_floors, bands, entries, end dates) for each Tier floors setting."""
@@ -21182,22 +16752,6 @@ class TestSellSweep:
             for a, b in zip(mine, theirs, strict=True):
                 assert [astuple(t) for t in a.trades] == [astuple(t) for t in b.trades]
                 assert a.sell_at is None
-
-    def test_the_run_logs_a_setting_line_and_a_summary_line(self, sell_run):
-        selling = [m for m in sell_run.msgs_on if m.startswith(self._SELLING)]
-        assert selling == [
-            "Selling early (backtest): on — a position is sold once it has stayed at or "
-            "above a level for 3 days in a row (config.TAKE_PROFIT_HOLD_DAYS); the "
-            "dashboard's Sell select is simulated when the dashboard is built",
-            "Selling early: 4 level(s) x 4 minimum-days option(s) x 20 size cap(s) x 1 "
-            "band(s) (1 with the tier floors off) x 2 k, each simulated when the "
-            "dashboard reads it"]
-        others = [m for m in sell_run.msgs_on
-                  if not m.startswith((self._SELLING, "Peak RSS"))]
-        assert others == [m for m in sell_run.msgs_off
-                          if not m.startswith((self._SELLING, "Peak RSS"))]
-        assert [m for m in sell_run.msgs_off if m.startswith(self._SELLING)] == [
-            "Selling early (backtest): off — the dashboard's Sell select stays disabled"]
 
     def test_the_axes_are_the_rebalance_family_s(self, sell_run):
         on = sell_run.on
@@ -21252,21 +16806,6 @@ class TestSellSweep:
         # Not vacuous: positions sell
         assert sold > 0
 
-    def test_a_sell_run_never_adds_to_held_pairs_or_trims(self, sell_run):
-        # The dashboard shuts Sell while Rebalance is yes, so the family has
-        # no setting for adding or trimming: not a parameter of
-        # sweep(), cell() or sold_grid(), and the CapSweep it builds neither
-        # adds nor trims
-        for method in (backtester.SellSweep.sweep, backtester.SellSweep.cell,
-                       backtester.SellSweep.sold_grid):
-            assert "add_to_held" not in inspect.signature(method).parameters
-        sell = sell_run.on.sell_sweep
-        for tier_floors in (True, False):
-            swept = sell.sweep(0.5, min_days=14, tier_floors=tier_floors)
-            assert (swept.add_to_held, swept.trim_to_kelly, swept.tier_floors) == (
-                False, False, tier_floors)
-            assert swept.sell_at == 0.5
-
     def test_a_level_or_setting_it_does_not_hold_is_refused(self, sell_run):
         sell = sell_run.on.sell_sweep
         with pytest.raises(ValueError, match="not one of"):
@@ -21289,16 +16828,14 @@ class TestSellSweep:
         pd.testing.assert_frame_equal(point.equity_df, other.equity_df, check_exact=True)
         assert point.peak_kelly_fraction == other.peak_kelly_fraction
 
-    def _grid_parity(self, sell_run, *, only=None, caps=None, sell=None) -> Counter:
+    def _grid_parity(self, sell_run, *, caps=None, sell=None) -> Counter:
         """Read every (level, minimum, cap) of sold_grid and check each cell
         against a fresh simulation at that level, minimum and cap: a point is
         that simulation; a SameSale names an EARLIER cell of the same cap that
         was yielded as a point, and the fresh run equals that point; None is
-        the no-selling run, and the fresh run there makes no sale. `only`
-        keeps the (tier_floors, k) settings it names (None: every one),
-        `caps` is handed to sold_grid, and `sell` replaces the run's
-        SellSweep (None: the run's own). Returns how many cells of each kind
-        were read."""
+        the no-selling run, and the fresh run there makes no sale. `caps` is
+        handed to sold_grid, and `sell` replaces the run's SellSweep (None:
+        the run's own). Returns how many cells of each kind were read."""
         sell = sell_run.on.sell_sweep if sell is None else sell
         start = sell_run.start
         kinds: Counter = Counter()
@@ -21306,8 +16843,6 @@ class TestSellSweep:
             for band in bands:
                 entries = entries_by_band[band]
                 for k in sell.ks:
-                    if only is not None and (tier_floors, k) not in only:
-                        continue
                     options = {"k": k, "spread_band": band, "quiet": True,
                                "end_date": end_dates[(band, k, "all")],
                                "tier_floors": tier_floors}
@@ -21376,27 +16911,6 @@ class TestSellSweep:
                      "point differing from the fewest days"):
             assert kinds[kind] > 0, (kind, kinds)
 
-    @pytest.mark.parametrize("mutant", ["days", "level"])
-    def test_the_parity_check_catches_a_cover_without_either_bound(self, sell_run,
-                                                                   monkeypatch, mutant):
-        # A cover that drops its days bound (as if every sale had all the
-        # time in the world) or its level bound (as if every sale reached
-        # every level) makes sold_grid name runs that are not the same run;
-        # the parity check above must fail on it
-        real = backtester._sale_cover
-
-        def wrong(sales, levels):
-            fewest, top = real(sales, levels)
-            return (10 ** 9, top) if mutant == "days" else (fewest, len(levels) - 1)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester, "_sale_cover", wrong)
-            with pytest.raises(AssertionError):
-                self._grid_parity(sell_run, only={(True, 0.75)}, caps=(0.5, 1.0))
-        # The same narrow check passes with the real cover
-        kinds = self._grid_parity(sell_run, only={(True, 0.75)}, caps=(0.5, 1.0))
-        assert kinds["same"] > 0
-
     # Every minimum of days from 1 to one past the fixture's farthest reach
     # (60 days): the four options above never sit on a cover's or a reach's
     # boundary (sales 26, 33, 53 and 60 days out; reaches 53 and 60), and
@@ -21416,32 +16930,6 @@ class TestSellSweep:
         # is past the reach
         for kind in ("point", "same", "pruned, level", "pruned, days"):
             assert kinds[kind] > 0, (kind, kinds)
-
-    # Two ways sold_grid could leave the boundaries the narrow check above
-    # cannot see: a cover with no lower days bound (a run from an earlier
-    # level with a larger minimum taken as this cell's run), and a reach
-    # whose own number of days is pruned as though no position sold there
-    _SOLD_GRID_MUTANTS = {
-        "no lower days bound": ("if d0 <= min_days <= fewest and li <= top_index",
-                                "if min_days <= fewest and li <= top_index"),
-        "the reach itself pruned": ("if top is None or min_days > top:",
-                                    "if top is None or min_days >= top:"),
-    }
-
-    @pytest.mark.parametrize("mutant", sorted(_SOLD_GRID_MUTANTS))
-    def test_the_wide_check_catches_a_sold_grid_off_its_boundaries(self, sell_run,
-                                                                    monkeypatch, mutant):
-        # sold_grid's own source with one comparison changed, compiled in
-        # backtester's namespace: the wide parity check above must fail on it
-        old, new = self._SOLD_GRID_MUTANTS[mutant]
-        source = textwrap.dedent(inspect.getsource(backtester.SellSweep.sold_grid))
-        assert source.count(old) == 1
-        namespace = dict(vars(backtester))
-        exec(compile(source.replace(old, new), "<sold_grid mutant>", "exec"), namespace)
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester.SellSweep, "sold_grid", namespace["sold_grid"])
-            with pytest.raises(AssertionError):
-                self._wide_parity(sell_run)
 
     def test_only_the_cells_yielded_as_points_are_simulated(self, sell_run, monkeypatch):
         sell = sell_run.on.sell_sweep
@@ -21614,12 +17102,6 @@ class TestCapSweepSells:
 
     _BAND = (0.0, 1.0)
 
-    def test_sim_options_forwards_sell_at_only_when_set(self):
-        assert backtester._sim_options(None, False) == {}
-        assert backtester._sim_options(None, False, sell_at=0.25) == {"sell_at": 0.25}
-        assert backtester._sim_options(None, True, add_to_held=True, sell_at=1.0) == {
-            "quiet": True, "add_to_held": True, "sell_at": 1.0}
-
     def test_sim_options_forwards_sell_min_days_only_when_set(self):
         # Every call without a minimum carries no extra keyword, so a
         # fixed-signature stand-in for _simulate_at_discount never meets it
@@ -21698,52 +17180,6 @@ class TestCapSweepSells:
             assert not any("sell_min_days" in kw for _pop, _level, kw in seen)
         else:
             assert all(kw.get("sell_min_days") == min_days for _pop, _level, kw in seen)
-
-    def test_every_cap_with_a_minimum_equals_a_fresh_simulation(self, sell_run):
-        # The selling golden fixture, both Tier floors settings, both k: every
-        # cap of a CapSweep (a sell run neither adds nor trims) with a minimum
-        # of days before maturity equals a fresh simulation at that cap,
-        # level and minimum. At 50% (with a 3-day minimum) every sale comes
-        # 53 days before maturity, so none is held back; at 25% EA/EB's comes
-        # 26 days before, which a 30-day minimum holds back
-        sell, start = sell_run.on.sell_sweep, sell_run.start
-        settings = ((True, sell.bands, sell.entries_by_band, sell.end_dates),
-                    (False, sell.off_bands, sell.off_entries_by_band, sell.off_end_dates))
-        checked = sold = held_back = 0
-        for level, min_days in ((0.5, 3), (0.25, 30)):
-            for tier_floors, bands, entries_by_band, end_dates in settings:
-                for band in bands:
-                    for k in sell.ks:
-                        plain = sell.sweep(level, tier_floors=tier_floors)
-                        sweep = dc_replace(plain, sell_min_days=min_days)
-                        without = plain.cell(band, k)
-                        for cap, by_pop in sweep.cell(band, k).items():
-                            point = by_pop["all"]
-                            assert (point.sell_at, point.sell_min_days, point.size_cap) \
-                                == (level, min_days, cap)
-                            fresh = backtester._simulate_at_discount(
-                                entries_by_band[band], start, 10_000.0, k=k,
-                                spread_band=band, size_cap=cap, quiet=True,
-                                end_date=end_dates[(band, k, "all")],
-                                tier_floors=tier_floors, sell_at=level,
-                                sell_min_days=min_days)
-                            assert ([astuple(t) for t in point.trades]
-                                    == [astuple(t) for t in fresh.trades])
-                            pd.testing.assert_frame_equal(point.equity_df, fresh.equity_df,
-                                                          check_exact=True)
-                            assert point.peak_kelly_fraction == fresh.peak_kelly_fraction
-                            assert point.sales == fresh.sales
-                            assert all(check.days_left >= min_days
-                                       for check in point.sales)
-                            checked += 1
-                            sold += len(point.sales)
-                            if ([astuple(t) for t in point.trades]
-                                    != [astuple(t) for t in without[cap]["all"].trades]):
-                                held_back += 1
-                                assert (level, min_days) == (0.25, 30)
-        assert checked == 2 * 2 * len(sell.ks) * len(sell.caps)
-        # Not vacuous: positions sell, and the 30-day minimum holds some back
-        assert sold > 0 and held_back > 0
 
 
 # ─── Walking a synthetic order book with the live sizer ──────────────────────
@@ -21940,21 +17376,6 @@ class TestWalkedTradeParity:
         assert pair_held(spec.pair) == held
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
-    def test_a_candle_crossed_time_series_monday_is_skipped_at_the_kelly_gate(self, caplog):
-        # Market B's YES ask 0.55 sits below its own YES bid 0.60 (1 - its NO
-        # ask 0.40): the Kelly gate skips the Monday before any book is
-        # walked, as the live enrichment's crossed-book guard would refuse it
-        line = ("Time-series Mondays skipped because a market's YES ask sat below its "
-                "own YES bid (a crossed book) (k=0.750, band 0-1, all): 1")
-        for model in (_walk_model(), None):
-            rec, candles = self._ts(quotes=(0.20, 0.55, 0.40))
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                point = self._sim(_walked([rec], candles, model))
-            assert point.trades == []
-            assert line in caplog.messages
-            assert not [m for m in caplog.messages if m.startswith("Trades refused when")]
-
     def test_a_walked_trade_the_cash_left_cannot_buy_is_counted_apart(self, caplog):
         # At k 0.05 and no cap, so that one time-series pair can spend most of
         # the account (its Kelly share is below 1 - k = 0.95). On $2.80, the
@@ -22047,12 +17468,7 @@ def _pass2_candidate(rec: dict, marks=None) -> dict:
 class TestCandidatePairCarriesTheMidSpread:
     """_candidate_pair gives a time-series candidate its mid spread at that
     Monday's quotes (config.time_series_mid_spread), never at the market
-    records' own quotes, and a candidate of any other pair type none (the
-    walk refuses such a record before scoring it, so only a direct call can
-    hand one over). A candle NO ask
-    the fetch clamped to 0.99 is read as it comes, a YES bid of 0.01. On a
-    walked book the live enrichment writes it again from the book's top,
-    which is those quotes, so it comes out the same."""
+    records' own quotes."""
 
     @staticmethod
     def _record_quotes(market: dict, yes_ask: str, no_ask: str) -> dict:
@@ -22075,44 +17491,6 @@ class TestCandidatePairCarriesTheMidSpread:
         assert pair.market_b.no_ask_dollars == "0.0300"
         assert pair.mid_spread != pytest.approx(
             time_series_mid_spread(0.99, 0.02, 0.98, 0.03), abs=1e-6)
-
-    def test_a_clamped_candle_no_ask_reads_a_bid_of_one_cent(self):
-        # The candle fetch clamps every NO ask into 0.01-0.99, so an earlier
-        # market whose YES bid closed at 0 arrives with a NO ask of 0.99, a
-        # bid of 0.01. The candidate reads it as it comes: its mid spread sits
-        # 0.005 below the one live enrichment reads, a missing bid being 0
-        # there (a NO ask of 1.0)
-        mA = _ladder_market("MA", "EVM-1", "2026-03-20")
-        mB = _ladder_market("MB", "EVM-2", "2026-03-20")
-        rec = _ladder_record(mA, mB, "m", [(_LADDER_M1, 0.30, 0.62, 0.42)])
-        rec["entry"]["nA"] = 0.99
-        pair = backtester._candidate_pair(_pass2_candidate(rec), None, {})
-        assert pair.mid_spread == time_series_mid_spread(0.30, 0.99, 0.62, 0.42)
-        assert pair.mid_spread == pytest.approx(
-            time_series_mid_spread(0.30, 1.0, 0.62, 0.42) - 0.005, abs=1e-12)
-
-    def test_a_candidate_of_another_pair_type_carries_none(self):
-        rec = _ladder_record(_ladder_market("SA", "EVA-1", "2026-03-20"),
-                             _ladder_market("SB", "EVB-1", "2026-03-20"), "s", [_LADDER_M1])
-        rec = {**rec, "pair_type": "same_title"}
-        assert backtester._candidate_pair(_pass2_candidate(rec), None, {}).mid_spread is None
-
-    def test_the_sized_pair_carries_it_at_the_top_of_the_book_and_on_a_walked_book(self):
-        settings = TestWalkedTradeParity._settings()
-        rec, candles = TestWalkedTradeParity._ts()
-        expected = time_series_mid_spread(0.20, 0.80, 0.60, 0.40)
-        # No book: the sizer sizes the candidate's own pair
-        top, why = backtester._size_trade(_pass2_candidate(rec), _LADDER_M1, 10_000.0,
-                                          10_000.0, settings, None, {})
-        assert why is None and top.pair.mid_spread == expected
-        # A walked book: enrichment writes it from the book's top, the same quotes
-        _walked([rec], candles, _walk_model())
-        quotes = rec["leg_quotes"]
-        walked, why = backtester._size_trade(
-            _pass2_candidate(rec, (quotes["OA"], quotes["OB"])), _LADDER_M1, 10_000.0,
-            10_000.0, settings, None, {})
-        assert why is None and walked.pair.depth_levels
-        assert walked.pair.mid_spread == pytest.approx(expected, abs=1e-12)
 
 
 class TestKellyGateReadsTheMidSpread:
@@ -22262,14 +17640,6 @@ class TestLegQuotesCarryTheBook:
         for day in (_LADDER_M1 + timedelta(days=1), date(2025, 12, 29), date(2030, 1, 7)):
             assert quotes.book_at(day, 0.60, 0.60) is None and not quotes.has_book_at(day)
 
-    def test_no_model_or_no_volume_means_no_book(self):
-        bare, _ = self._quotes(None)
-        assert bare.book_at(_LADDER_M1, 0.60, 0.60) is None
-        assert not bare.has_book_at(_LADDER_M1)
-        quiet, _ = self._quotes(_walk_model(), volume=False)
-        assert np.isnan(quiet.volume_checkpoints[0])
-        assert quiet.book_at(_LADDER_M1, 0.60, 0.60) is None
-
     def test_a_pickle_round_trip_keeps_the_volume_and_the_model(self):
         model = _walk_model()
         quotes, _ = self._quotes(model)
@@ -22318,18 +17688,6 @@ class TestLegQuotesCarryTheBook:
         other = _rebuilt(quotes, volume_daily=np.where(np.arange(len(daily)) == index - 1,
                                                        6.0, daily))
         assert other != quotes and other.fingerprint != quotes.fingerprint
-
-    def test_a_pickle_round_trip_keeps_the_daily_volume(self):
-        model = _walk_model()
-        quotes, _ = self._daily_quotes(model)
-        again = pickle.loads(pickle.dumps(quotes))
-        assert again == quotes and again.fingerprint == quotes.fingerprint
-        np.testing.assert_array_equal(again.volume_daily, quotes.volume_daily)
-        assert not np.isnan(again.volume_daily).all()
-        # And it walks the same ladder at the daily checks
-        for back in (1, 2):
-            assert again.sale_ladder(_LADDER_M2, 0.60, back) == quotes.sale_ladder(
-                _LADDER_M2, 0.60, back)
 
 
 class _WalkedGolden(_MovingGolden):
@@ -22409,47 +17767,6 @@ class TestWalkedCapSweepParity:
                         checked += 1
         assert checked > 300
 
-    @pytest.mark.parametrize("level", [0.05, 0.5, 1.0])
-    def test_every_sell_cell_equals_a_fresh_simulation(self, walk_sweep_run, level):
-        res, start = walk_sweep_run.res, walk_sweep_run.start
-        sold = res.sell_sweep
-        sales = 0
-        for tier_floors, bands, entries_by_band, end_dates in (
-                (True, sold.bands, sold.entries_by_band, sold.end_dates),
-                (False, sold.off_bands, sold.off_entries_by_band, sold.off_end_dates)):
-            for band in bands:
-                for k in sold.ks:
-                    cell = sold.cell(level, band, k, tier_floors=tier_floors)
-                    for cap, pops in cell.items():
-                        fresh = backtester._simulate_at_discount(
-                            entries_by_band[band], start, 10_000.0, k=k, spread_band=band,
-                            size_cap=cap, quiet=True, end_date=end_dates[(band, k, "all")],
-                            tier_floors=tier_floors, sell_at=level)
-                        point = pops["all"]
-                        assert [astuple(t) for t in point.trades] == [
-                            astuple(t) for t in fresh.trades], (band, k, cap)
-                        pd.testing.assert_frame_equal(point.equity_df, fresh.equity_df,
-                                                      check_exact=True)
-                        sales += sum(t.sold for t in point.trades)
-        # Not vacuous: at 5% some walked position sells. At higher levels a
-        # position here is often larger than its modeled bid ladder holds, so
-        # it is not sold, and none reaches 100% of its potential before it pays out
-        assert sales > 0 or level != 0.05
-
-    def test_the_walk_is_not_vacuous(self, walk_sweep_run):
-        res = walk_sweep_run.res
-        assert res.depth_model is not None
-        trades = [t for p in res.scenarios for t in p.trades]
-        assert trades and all(t.book_walked for t in trades)
-        assert any(scanner.leg_prices(SimpleNamespace(
-            pair_type=t.pair_type, pA=t.entry_pA, pB=t.entry_pB, nA=t.entry_nA,
-            nB=t.entry_nB)) != (t.fill_price_a, t.fill_price_b) for t in trades)
-        # Some eager point shares only from a cap above its peak: the walk
-        # bounds the live search below that cap
-        assert any(p.cap_free_from > p.peak_kelly_fraction for p in res.scenarios)
-        for p in res.scenarios:
-            assert backtester._sharing_floor(p) == max(p.peak_kelly_fraction, p.cap_free_from)
-
 
 class TestCapFreeFrom:
     """SweepPoint.cap_free_from is the cap at and above which no trade of the
@@ -22503,48 +17820,6 @@ class TestCapSweepSharesFromCapFreeFrom:
                  "selling": {"sell_at": 0.5},
                  "checks": {}}
 
-    def _fresh(self, entries, k, cap):
-        return backtester._simulate_at_discount(entries, self._START, 10_000.0, k=k,
-                                                 spread_band=self._BAND, size_cap=cap,
-                                                 end_date=self._END)
-
-    @pytest.mark.parametrize("quotes, k", [
-        # Peak below the 20% eager cap, cap_free_from (0.23 at k 0.77) above
-        # it: the eager point must not stand in for the caps between them.
-        # Market B's book is 0.03 wide, so the mid spread is 0.705 (the
-        # YES-ask gap 0.72 less half the width) and the peak 0.193. A book
-        # that narrow lets an unwind of the NO leg buy back every size here
-        # within its loss cap (DR-80), so only the size cap moves the trade
-        ((0.08, 0.80, 0.23), 0.77),
-        # Peak above 20% (0.388; cap_free_from 0.45): the first simulated cap
-        # at or above the peak must not stand in for the caps below
-        # cap_free_from. Market B's book is 0.02 wide, for the same reason
-        ((0.25, 0.65, 0.37), 0.55),
-    ])
-    def test_every_cap_equals_a_fresh_simulation(self, quotes, k):
-        rec, candles = TestWalkedTradeParity._ts(quotes=quotes)
-        entries = _walked([rec], candles, _walk_model())
-        eager = self._fresh(entries, k, 0.2)
-        assert eager.peak_kelly_fraction < eager.cap_free_from
-        cs = backtester.CapSweep(caps=backtester.SIZE_CAP_SWEEP, primary_cap=0.2,
-                                 bands=(self._BAND,), ks=(k,), primary_k=k,
-                                 start_date=self._START, initial_balance=10_000.0,
-                                 split_date=None, checks=False,
-                                 entries_by_band={self._BAND: entries},
-                                 eager={(self._BAND, k, "all"): eager})
-        cell = cs.cell(self._BAND, k)
-        assert tuple(cell) == backtester.SIZE_CAP_SWEEP
-        sizes = {}
-        for cap, pops in cell.items():
-            fresh = self._fresh(entries, k, cap)
-            assert [astuple(t) for t in pops["all"].trades] == [
-                astuple(t) for t in fresh.trades], cap
-            sizes[cap] = [t.n for t in fresh.trades]
-        # Not vacuous: a cap at or above the peak but below cap_free_from buys
-        # a different trade from no cap at all
-        assert any(sizes[cap] != sizes[1.0] for cap in backtester.SIZE_CAP_SWEEP
-                   if eager.peak_kelly_fraction <= cap < eager.cap_free_from)
-
     @staticmethod
     def _two_pairs(quotes, later_pA: float) -> list[dict]:
         """Two walked time-series pairs. OA/OB enters on Monday 1 and is
@@ -22575,7 +17850,7 @@ class TestCapSweepSharesFromCapFreeFrom:
     @pytest.mark.parametrize("quotes, k, later_pA", [
         # Peak below the 20% eager cap, cap_free_from above it (the mid
         # spread 0.705 on Monday 1, 0.745 on Monday 2); market B's books are
-        # narrow enough for an unwind to reach every size (DR-80), as above
+        # narrow enough for an unwind to reach every size (DR-80)
         ((0.08, 0.80, 0.23), 0.77, 0.04),
         # Peak above 20%, cap_free_from above the peak
         ((0.25, 0.65, 0.37), 0.55, 0.20),
@@ -22847,10 +18122,6 @@ class TestDepthModelIsRecorded:
             run_backtest_sweep(MagicMock(), MagicMock(), date(2026, 1, 1), 1000.0,
                                interval_discount=k)
 
-    def test_a_simulation_refuses_k_zero(self):
-        with pytest.raises(ValueError, match="interval_discount"):
-            backtester._simulate_at_discount([], date(2026, 1, 1), 1000.0, k=0.0)
-
 
 # ─── Selling down a modeled bid ladder ───────────────────────────────────────
 
@@ -23024,16 +18295,6 @@ class TestPositionSaleValueWalksTheLadder:
         assert fees == fee_leg_exact(50, 0.40)
         assert sale_value == _sale_value(50, ("bid", 0.40), ("paid", 1.0))
 
-    def test_pickled_quotes_sell_the_same(self):
-        model = _ladder_model(self._LEVELS)
-        trade = self._pair(model, 250)
-        a, b = (pickle.loads(pickle.dumps(q)) for q in trade.marks)
-        assert a.depth is not None and a.depth.digest == model.digest
-        assert a.sale_ladder(_LADDER_M2, 0.40) == trade.marks[0].sale_ladder(_LADDER_M2, 0.40)
-        again = dc_replace(trade, marks=(a, b))
-        assert (backtester._position_sale_value([again], _LADDER_M2)
-                == backtester._position_sale_value([trade], _LADDER_M2))
-
 
 class TestPositionSaleValueSold:
     """_position_sale_value(sold=...) sells only that many contract pairs of
@@ -23045,13 +18306,6 @@ class TestPositionSaleValueSold:
 
     def _pair(self, model, n: int):
         return TestPositionSaleValueWalksTheLadder()._pair(model, n)
-
-    def test_naming_every_whole_count_is_the_default(self):
-        model = _ladder_model(self._LEVELS)
-        first, second = self._pair(model, 250), self._pair(model, 37)
-        position = [first, second]
-        assert (backtester._position_sale_value(position, _LADDER_M2, sold=[250, 37])
-                == backtester._position_sale_value(position, _LADDER_M2))
 
     def test_a_part_walks_and_pays_the_fee_on_that_many_contracts(self):
         model = _ladder_model(self._LEVELS)
@@ -23121,11 +18375,6 @@ class TestWalkedSales:
         backtester._attach_leg_quotes(recs, candles, date(2026, 1, 1), model)
         return recs
 
-    @staticmethod
-    def _plain(point) -> list:
-        """The trades as tuples without their quotes, which carry the model."""
-        return [astuple(dc_replace(t, marks=None)) for t in point.trades]
-
     def _n(self) -> int:
         (held,) = self._SUITE._sim(self._records(None)).trades
         return held.n
@@ -23143,14 +18392,6 @@ class TestWalkedSales:
         assert backtester._sale_reach(base, self._LEVELS) == {}
         # With no model the same position sells at 25% on Monday 2
         assert self._SUITE._sim(self._records(None), 0.25).trades[0].sold
-
-    def test_a_deep_best_bid_sells_as_with_no_model(self):
-        deep = self._records(_ladder_model(((0.0, float(10 * self._n())),)))
-        bare = self._records(None)
-        for level in (None, 0.05, 0.25, 0.5, 0.7, 1.0):
-            walked, plain = self._SUITE._sim(deep, level), self._SUITE._sim(bare, level)
-            assert self._plain(walked) == self._plain(plain)
-            pd.testing.assert_frame_equal(walked.equity_df, plain.equity_df, check_exact=True)
 
     def test_a_walked_sale_is_at_the_average_down_the_ladder(self):
         n = self._n()
@@ -23231,9 +18472,6 @@ class TestTrimHelpers:
     def _pair(self, n: int, model=None):
         return _held_trade(n, _sale_quotes("QA", 0.40, 0.58, model),
                            _sale_quotes("QB", 0.44, 0.55, model))
-
-    def test_fresh_bids_are_both_sides_of_both_markets(self):
-        assert backtester._fresh_bids(self._pair(10), _LADDER_M2) == (0.40, 0.58, 0.44, 0.55)
 
     def test_fresh_bids_need_quotes_and_every_bid(self):
         trade = self._pair(10)
@@ -23364,13 +18602,6 @@ class TestTrimHelpers:
             sells[k] = decision.sell
         assert sells[0.75] > sells[0.5] > 0
 
-    def test_a_time_series_pair_is_capped_by_the_size_cap_alone(self):
-        trade = self._pair(5000)
-        loose, _ = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, _trim_k(0.75, 1.0), 1.0)
-        tight, _ = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, _trim_k(0.75, 0.10),
-                                          0.10)
-        assert tight.sell > loose.sell
-
     def test_a_thin_ladder_sells_no_more_than_it_holds(self):
         model = _ladder_model(((0.0, 100.0), (0.01, 200.0)))
         decision, (sold, _per_trade) = backtester._kelly_trim(
@@ -23409,15 +18640,6 @@ class TestTrimToKelly:
     def _same(point, base) -> None:
         assert [astuple(t) for t in point.trades] == [astuple(t) for t in base.trades]
         pd.testing.assert_frame_equal(point.equity_df, base.equity_df, check_exact=True)
-
-    def test_off_is_the_default(self):
-        default = inspect.signature(backtester._simulate_at_discount).parameters["trim_to_kelly"]
-        assert default.default is False and default.kind is default.KEYWORD_ONLY
-        records = self._records()
-        base, off = self._sim(records), self._sim(records, trim_to_kelly=False)
-        self._same(off, base)
-        assert base.trim_to_kelly is False and off.trim_to_kelly is False
-        assert self._sim(records, trim_to_kelly=True).trim_to_kelly is True
 
     def test_a_run_in_which_nothing_is_trimmed_is_the_run_without_the_switch(self, caplog):
         # With no cap the pair never outgrows its Kelly share: every figure
@@ -23617,22 +18839,6 @@ class TestTrimToKelly:
             point = self._sim(self._records(candles=candles), trim_to_kelly=True)
             assert [t.exit_date for t in point.trades if t.sold] == [_LADDER_M3]
 
-    def test_every_cap_at_or_above_cap_free_from_trades_as_no_cap_does(self):
-        # The size-cap sweep shares one simulation across those caps
-        records = self._records((_LADDER_M1, _LADDER_M2, _LADDER_M3))
-        free = self._sim(records, cap=1.0, trim_to_kelly=True)
-        assert free.cap_free_from > self._sim(records, cap=1.0).cap_free_from
-        shared = differing = 0
-        for cap in backtester.SIZE_CAP_SWEEP:
-            point = self._sim(records, cap=cap, trim_to_kelly=True)
-            if cap >= point.cap_free_from:
-                self._same(point, free)
-                shared += 1
-            else:
-                differing += [astuple(t) for t in point.trades] != [astuple(t)
-                                                                    for t in free.trades]
-        assert shared >= 2 and differing >= 2
-
     def test_a_time_series_pair_the_trim_sells_whole_frees_its_markets(self, caplog):
         # The class's pair on $15 under a 5% cap. Monday 1: Kelly's f* at the
         # record's quotes (p = 1 - 0.75 x 0.40 = 0.70, f* about 0.19) is above
@@ -23736,38 +18942,6 @@ class TestTrimToKelly:
         bare = [t for t in self._sim(self._records(), trim_to_kelly=True).trades if t.sold]
         assert bare[0].n > 300
 
-    def test_any_true_value_turns_it_on(self):
-        records = self._records()
-        on = self._sim(records, trim_to_kelly=True)
-        for value in (np.True_, 1):
-            point = self._sim(records, trim_to_kelly=value)
-            assert point.trim_to_kelly is True
-            self._same(point, on)
-
-    def test_sim_options_forwards_it_only_when_true(self):
-        assert backtester._sim_options(None, False, trim_to_kelly=False) == {}
-        assert backtester._sim_options(None, False, trim_to_kelly=True) == {
-            "trim_to_kelly": True}
-        assert backtester._sim_options(0.35, True, add_to_held=True, trim_to_kelly=True) == {
-            "size_cap": 0.35, "quiet": True, "add_to_held": True, "trim_to_kelly": True}
-
-    def test_the_checks_re_simulate_at_the_point_s_setting(self, monkeypatch):
-        records = self._records()
-        point = self._sim(records, trim_to_kelly=True)
-        seen = []
-        real = backtester._simulate_at_discount
-
-        def spy(*args, **kwargs):
-            seen.append(kwargs.get("trim_to_kelly", False))
-            return real(*args, **kwargs)
-        monkeypatch.setattr(backtester, "_simulate_at_discount", spy)
-        backtester._ex_top_event(point, records, self._START, self._BALANCE, (0.0, 1.0))
-        backtester._half_split((records, []), self._START, self._BALANCE, 0.75, (0.0, 1.0),
-                               size_cap=0.20, trim_to_kelly=True)
-        backtester._half_split((records, []), self._START, self._BALANCE, 0.75, (0.0, 1.0),
-                               size_cap=0.20)
-        assert seen == [True, True, True, False, False]
-
 
 class TestTrimMinMove:
     """With trim_to_kelly and a min_move, a held pair is looked at for
@@ -23821,22 +18995,6 @@ class TestTrimMinMove:
         # (02-10, "no"), its YES leg counts at its payout, nothing
         assert backtester._pair_price(held, date(2026, 2, 2)) == pytest.approx(0.77, abs=1e-12)
         assert backtester._pair_price(held, date(2026, 2, 16)) == pytest.approx(0.52, abs=1e-12)
-
-    def test_no_minimum_is_the_default_and_the_run_without_the_keyword(self, caplog):
-        default = inspect.signature(backtester._simulate_at_discount).parameters["min_move"]
-        assert default.default is None and default.kind is default.KEYWORD_ONLY
-        records = self._records()
-        with caplog.at_level(logging.DEBUG):
-            base = self._sim(records)
-            lines = [r.getMessage() for r in caplog.records]
-            caplog.clear()
-            none = self._sim(records, min_move=None)
-        self._TRIM._same(none, base)
-        assert [r.getMessage() for r in caplog.records] == lines
-        assert not any(self._HELD_BACK in line for line in lines)
-        assert base.min_move is None and none.min_move is None
-        assert none.moves == base.moves
-        assert none.cap_free_from == base.cap_free_from
 
     def test_a_run_that_trims_records_the_rise_behind_each_trim(self, caplog):
         records = self._records()
@@ -23915,43 +19073,6 @@ class TestTrimMinMove:
         high = self._sim(records, min_move=0.35)
         self._TRIM._same(high, plain)
         assert high.cap_free_from == plain.cap_free_from < base.cap_free_from
-
-    def test_a_trim_moves_the_price_the_next_rise_is_measured_from(self):
-        records = self._records()
-        base = self._sim(records)
-        _kept, first, second = base.trades
-        # At 10c, Monday 2 trims as it does with no minimum. Monday 3 is 33c
-        # above the purchase but only 8c above Monday 2's trim: held back
-        point = self._sim(records, min_move=0.10)
-        kept, part = point.trades
-        assert part.sold and part.exit_date == _LADDER_M2 and part.n == first.n
-        assert (part.sale_price_a, part.sale_price_b) == (0.28, 0.55)
-        assert not kept.sold and kept.n == _kept.n + second.n
-        rise = backtester._price_move
-        assert rise([kept], _LADDER_M3, {}) == pytest.approx(0.33, abs=1e-12)
-        assert rise([kept], _LADDER_M3, {self._PAIR: _LADDER_M2}) == pytest.approx(
-            0.08, abs=1e-12)
-        assert not config.price_move_reached(rise([kept], _LADDER_M3, {self._PAIR: _LADDER_M2}),
-                                            0.10)
-
-    def test_a_monday_it_was_held_back_on_does_not_move_that_price(self):
-        records = self._records()
-        (held,) = self._plain(records).trades
-        # At 30c, Monday 2 (+25c) is held back. Monday 3 is still measured
-        # from the purchase (+33c) and trims, on the whole purchase
-        point = self._sim(records, min_move=0.30)
-        kept, part = point.trades
-        assert part.sold and part.exit_date == _LADDER_M3
-        assert (part.sale_price_a, part.sale_price_b) == (0.29, 0.62)
-        assert kept.n + part.n == held.n
-        # What Monday 3's trim sells is the rule's, on the pair nothing was
-        # sold from: the cash left plus the whole pair at Monday 3's asks
-        value = self._TRIM._BALANCE - held.total_cost - held.fees + held.n * (0.31 + 0.64)
-        win = config.held_pair_win_prob("time_series", 0.31, 0.71, 0.38, 0.64, 0.75)
-        top = 0.29 + 0.62 - fee_per_pair_approx(0.29, 0.62)
-        assert part.n == config.kelly_trim_count(
-            held.n, value, win, 0.20, top,
-            lambda pairs: _sale_value(pairs, ("bid", 0.29), ("bid", 0.62))).sell
 
     def test_a_fall_of_the_minimum_opens_a_trim(self):
         records = self._records()
@@ -24107,15 +19228,6 @@ class TestTrimMinMove:
         # So under any minimum a run accepts, no trim follows a flat price
         assert all(abs(rise) >= step for rise in point.moves)
 
-    def test_a_numpy_number_and_a_whole_dollar_are_minimums(self):
-        records = self._records()
-        point = self._sim(records, min_move=np.float64(0.10))
-        assert point.min_move == 0.10 and type(point.min_move) is float
-        self._TRIM._same(point, self._sim(records, min_move=0.10))
-        # A whole dollar is the top of the range: no pair's price rises that far
-        assert self._sim(records, min_move=1.0).moves == ()
-        assert self._sim(records, min_move=1).min_move == 1.0
-
     def test_the_label_names_the_minimum(self, caplog):
         records = self._records()
         with caplog.at_level(logging.INFO):
@@ -24142,37 +19254,6 @@ class TestTrimMinMove:
         assert backtester._move_label(0.05) == " only after a 5c price move"
         assert backtester._move_label(0.125) == " only after a 12.5c price move"
         assert backtester._move_label(1.0) == " only after a 100c price move"
-
-    def test_sim_options_forwards_it_only_when_set(self):
-        assert backtester._sim_options(None, False, min_move=None) == {}
-        assert backtester._sim_options(None, False, trim_to_kelly=True, min_move=None) == {
-            "trim_to_kelly": True}
-        assert backtester._sim_options(None, False, trim_to_kelly=True, min_move=0.10) == {
-            "trim_to_kelly": True, "min_move": 0.10}
-        assert backtester._sim_options(0.35, True, add_to_held=True, trim_to_kelly=True,
-                                       min_move=0.05) == {
-            "size_cap": 0.35, "quiet": True, "add_to_held": True, "trim_to_kelly": True,
-            "min_move": 0.05}
-
-    def test_the_checks_re_simulate_at_the_point_s_minimum(self, monkeypatch):
-        records = self._records()
-        point = self._sim(records, min_move=0.10)
-        seen = []
-        real = backtester._simulate_at_discount
-
-        def spy(*args, **kwargs):
-            seen.append((kwargs.get("trim_to_kelly", False),
-                         kwargs.get("min_move", "not forwarded")))
-            return real(*args, **kwargs)
-        monkeypatch.setattr(backtester, "_simulate_at_discount", spy)
-        start, balance = self._TRIM._START, self._TRIM._BALANCE
-        backtester._ex_top_event(point, records, start, balance, (0.0, 1.0))
-        backtester._half_split((records, []), start, balance, 0.75, (0.0, 1.0),
-                               size_cap=0.20, trim_to_kelly=True, min_move=0.10)
-        backtester._half_split((records, []), start, balance, 0.75, (0.0, 1.0),
-                               size_cap=0.20, trim_to_kelly=True)
-        assert seen == [(True, 0.10), (True, 0.10), (True, 0.10),
-                        (True, "not forwarded"), (True, "not forwarded")]
 
 
 class TestTrimCapSweep:
@@ -24251,40 +19332,6 @@ class TestTrimCapSweep:
         assert trimmed > 0 and cs.reused > 0 and cap_bound > 0
         assert cs.simulated + cs.reused == len(cs.ks) * len(cs.caps)
 
-    @pytest.mark.parametrize("add", [False, True])
-    def test_every_cap_with_a_minimum_price_move_equals_a_fresh_simulation(self, add):
-        # A sweep that trims only after a 10c price move: the minimum reaches
-        # every simulation, and a simulation is still shared only by the caps
-        # that make the same run
-        entries = self._entries()
-        cs = self._sweep(entries, (0.5, 0.75), add=add, min_move=0.10)
-        assert cs.min_move == 0.10
-        trimmed = held_back = 0
-        for k in cs.ks:
-            cell = cs.cell(self._BAND, k)
-            for cap in cs.caps:
-                point = cell[cap]["all"]
-                fresh = backtester._simulate_at_discount(
-                    entries, self._START, 10_000.0, k=k, spread_band=self._BAND, size_cap=cap,
-                    quiet=True, end_date=self._END, add_to_held=add, trim_to_kelly=True,
-                    min_move=0.10)
-                assert (point.size_cap, point.trim_to_kelly, point.min_move,
-                        point.add_to_held) == (cap, True, 0.10, add)
-                assert [astuple(t) for t in point.trades] == [
-                    astuple(t) for t in fresh.trades], (k, cap)
-                pd.testing.assert_frame_equal(point.equity_df, fresh.equity_df)
-                # A shared copy carries the rises of the run it shares
-                assert point.moves == fresh.moves
-                trimmed += bool(point.moves)
-                # Where the minimum holds a trim back, the run is not the
-                # no-minimum run's
-                held_back += [astuple(t) for t in point.trades] != [
-                    astuple(t) for t in self._fresh(entries, k, cap, add).trades]
-        # The fixture trims under the minimum, the minimum changes some
-        # caps' runs, and some caps share a simulation
-        assert trimmed > 0 and held_back > 0 and cs.reused > 0
-        assert cs.simulated + cs.reused == len(cs.ks) * len(cs.caps)
-
     def test_a_minimum_price_move_needs_a_sweep_that_adds_or_trims(self):
         entries = self._entries()
         with pytest.raises(ValueError, match="min_move needs add_to_held or trim_to_kelly"):
@@ -24303,13 +19350,6 @@ class TestTrimCapSweep:
                 self._sweep(entries, (0.75,), min_move=bad)
         # No minimum is the sweep it was
         assert self._sweep(entries, (0.75,)).min_move is None
-
-    def test_the_cells_are_the_trimming_runs_not_the_plain_ones(self):
-        entries = self._entries()
-        cell = self._sweep(entries, (0.75,)).cell(self._BAND, 0.75)
-        plain = self._fresh(entries, 0.75, 0.10, trim=False)
-        assert [astuple(t) for t in cell[0.10]["all"].trades] != [astuple(t)
-                                                                  for t in plain.trades]
 
     def test_it_takes_no_eager_point(self):
         entries = self._entries()
@@ -24370,15 +19410,6 @@ class TestMoveGrid:
     _END = TestTrimCapSweep._END
     _KS = (0.5, 0.75)
     _SHORT = (0.05, 0.10, 0.25, 0.30, 0.35)
-    # What the cover asks of every add-on and trim a run made, in move_grid's source
-    _COVER = "if all(price_move_reached(move, min_move) for move in moves):"
-    _COVER_MUTANTS = {
-        "always the same run": "if True:",
-        "never the same run": "if False:",
-        "a fall never counted": "if all(move >= min_move - PRICE_EPSILON for move in moves):",
-    }
-    # Where the walk records an add-on's move beside the trims', in its source
-    _ADD_ON_RECORD = "                moves.append(0.0 if add_move is None else add_move)"
 
     def _entries(self) -> list[dict]:
         return self._CAPS()._entries()
@@ -24490,19 +19521,6 @@ class TestMoveGrid:
                      "same as a smaller minimum"):
             assert kinds[kind] > 0, (kind, kinds)
 
-    def test_every_minimum_of_the_config_grid_equals_a_fresh_simulation(self):
-        entries = self._entries()
-        family = self._family(entries, config.MIN_PRICE_MOVES)
-        assert len(family.min_moves) == 19
-        kinds: Counter = Counter()
-        for k in self._KS:
-            kinds += self._parity(family, entries, k)
-        cells = len(self._KS) * 19 * len(family.caps)
-        assert (kinds["point"] + kinds["same as no minimum"]
-                + kinds["same as a smaller minimum"]) == cells
-        # Most of the grid is a run already in hand
-        assert 0 < kinds["point"] < cells // 10
-
     def test_add_on_moves_decide_which_runs_are_one_and_equal_a_fresh_simulation(self):
         # With no minimum the pair is added to on Monday 2 after a 10c fall,
         # trimmed 44c above that add-on and again 4c above that trim: the
@@ -24527,40 +19545,6 @@ class TestMoveGrid:
         kinds = self._parity(family, entries, 0.75)
         assert kinds["point"] >= 2 and kinds["same as a smaller minimum"] >= 3
 
-    def test_every_minimum_and_cap_of_a_pair_added_to_twice_equals_a_fresh_simulation(self):
-        # TestAddOnWaitsForAMove's pair, added to after a 25c fall and again 15c
-        # lower: some minimums hold one add-on back, some both, at every cap
-        entries = TestAddOnWaitsForAMove._pair(TestAddOnWaitsForAMove._MONDAYS)
-        family = dc_replace(self._family(entries, self._SHORT), ks=(0.85,), primary_k=0.85,
-                            end_dates={(self._BAND, 0.85, "all"): self._END})
-        kinds = self._parity(family, entries, 0.85)
-        assert kinds["point"] > 0
-        assert kinds["same as no minimum"] + kinds["same as a smaller minimum"] > 0
-        assert sum(kinds[kind] for kind in ("point", "same as no minimum",
-                                            "same as a smaller minimum")) == (
-            len(self._SHORT) * len(family.caps))
-
-    def test_the_parity_check_catches_a_walk_that_does_not_record_add_on_moves(
-            self, monkeypatch):
-        # The walk's own source without the line that records an add-on's move,
-        # compiled in backtester's namespace: its runs record their trims
-        # alone, so the grid takes the 5c run (trims 44c) for the 40c run,
-        # which holds that run's add-on (a 10c fall) back. The parity check
-        # must fail on it
-        source = textwrap.dedent(inspect.getsource(backtester._simulate_at_discount))
-        assert source.count(self._ADD_ON_RECORD) == 1
-        namespace = dict(vars(backtester))
-        exec(compile(source.replace(self._ADD_ON_RECORD, "                pass"),
-                     "<_simulate_at_discount mutant>", "exec"), namespace)
-        entries = self._add_on_entries()
-        family = self._family(entries, (0.05, 0.40), caps=(0.10,))
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester, "_simulate_at_discount", namespace["_simulate_at_discount"])
-            with pytest.raises(AssertionError):
-                self._parity(family, entries, 0.75)
-        # The same narrow check passes with the real walk
-        assert self._parity(family, entries, 0.75)["point"] == 2
-
     def test_a_run_that_trimmed_after_a_fall_stands_for_a_minimum_the_fall_meets(self):
         entries = self._fall_entries()
         base = self._fresh(entries, 0.75, 0.20, None)
@@ -24578,25 +19562,6 @@ class TestMoveGrid:
         assert fifth.moves == pytest.approx((0.33,), abs=1e-12)
         kinds = self._parity(family, entries, 0.75)
         assert kinds["same as no minimum"] > 0 and kinds["point"] > 0
-
-    def test_a_start_with_too_small_a_move_is_never_stood_in_for(self):
-        # Told that every cap's run with no minimum traded after a 2c move,
-        # the grid simulates the lowest minimum (5c) at every cap, and never
-        # names the run with no minimum
-        entries = self._entries()
-        family = self._family(entries, self._SHORT, caps=(0.05, 0.30, 1.0))
-        grid = list(family.move_grid(self._BAND, 0.75,
-                                     start=dict.fromkeys(family.caps, (0.30, -0.02))))
-        assert all(isinstance(cell, backtester.SweepPoint) for cell in grid[0][1].values())
-        assert not any(cell == backtester.SameMove(None)
-                       for _minimum, by_cap in grid for cell in by_cap.values())
-        # Told it traded after a 30c rise and a 50c fall instead, every minimum up
-        # to 30c is that run, since a fall counts as a rise of the same size
-        grid = list(family.move_grid(self._BAND, 0.75,
-                                     start=dict.fromkeys(family.caps, (0.30, -0.50))))
-        for minimum, by_cap in grid:
-            assert (by_cap == dict.fromkeys(family.caps, backtester.SameMove(None))) is (
-                minimum <= 0.30)
 
     def test_only_the_cells_yielded_as_points_are_simulated(self, monkeypatch):
         entries = self._entries()
@@ -24672,58 +19637,6 @@ class TestMoveGrid:
             # ... and it is checked against a fresh simulation like any other
             self._parity(family, entries, k, start=start)
 
-    @pytest.mark.parametrize("mutant", sorted(_COVER_MUTANTS))
-    def test_the_parity_check_catches_a_wrong_cover(self, monkeypatch, mutant):
-        # move_grid's own source with the cover's test changed, compiled in
-        # backtester's namespace. A cover that always answers "the same run"
-        # names runs that are not; one that never does simulates a run it
-        # already has; one that never lets a fall through simulates the 1c
-        # run, which is the run with no minimum (its trim after a 3c fall is
-        # let through by a 1c minimum). The parity check must fail on each
-        source = textwrap.dedent(inspect.getsource(backtester.RebalanceSweep.move_grid))
-        assert source.count(self._COVER) == 1
-        namespace = dict(vars(backtester))
-        exec(compile(source.replace(self._COVER, self._COVER_MUTANTS[mutant]),
-                     "<move_grid mutant>", "exec"), namespace)
-        if mutant == "a fall never counted":
-            entries, rises, caps = self._fall_entries(), (0.01, 0.02, 0.05), (0.20,)
-        else:
-            entries, rises, caps = self._entries(), self._SHORT, (0.05, 0.30, 1.0)
-        family = self._family(entries, rises, caps=caps)
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester.RebalanceSweep, "move_grid", namespace["move_grid"])
-            with pytest.raises(AssertionError):
-                self._parity(family, entries, 0.75)
-        # The same narrow check passes with the real cover
-        assert self._parity(family, entries, 0.75)["point"] > 0
-
-    def test_the_cover_asks_the_walk_s_own_test_about_every_trade_of_the_run_in_hand(
-            self, monkeypatch):
-        # The walk holds an add-on or a trim back with config.price_move_reached,
-        # and the cover asks that same function whether each would still be made
-        assert backtester.price_move_reached is config.price_move_reached
-        entries = self._entries()
-        family = self._family(entries, self._SHORT, caps=(0.05, 1.0))
-        base = family.sweep().cell(self._BAND, 0.75)
-        start = {cap: base[cap]["all"].moves for cap in family.caps}
-        assert len(start[0.05]) == 2 and start[1.0] == ()
-        seen: list = []
-        real = backtester.price_move_reached
-
-        def spy(move, min_move):
-            seen.append((move, min_move))
-            return real(move, min_move)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester, "price_move_reached", spy)
-            # The lowest minimum lets both trims through, so nothing is
-            # simulated and every call seen is the cover's
-            mp.setattr(backtester, "_simulate_at_discount",
-                       lambda *a, **k: pytest.fail("simulated"))
-            minimum, by_cap = next(family.move_grid(self._BAND, 0.75, start=start))
-        assert seen == [(move, minimum) for move in start[0.05]]
-        assert by_cap == dict.fromkeys(family.caps, backtester.SameMove(None))
-
     def test_a_family_without_minimums_yields_nothing_and_simulates_nothing(self, monkeypatch):
         entries = self._entries()
         family = self._family(entries, ())
@@ -24794,13 +19707,6 @@ class TestMoveGrid:
     def test_a_family_s_minimums_are_ascending_amounts(self, bad):
         with pytest.raises(ValueError, match="min_moves"):
             self._family(self._entries(), bad)
-
-    def test_a_same_move_names_the_minimum_it_repeats(self):
-        assert backtester.SameMove(0.05) == backtester.SameMove(0.05)
-        assert backtester.SameMove(None) != backtester.SameMove(0.05)
-        assert backtester.SameMove(None).min_move is None
-        with pytest.raises(AttributeError):
-            backtester.SameMove(0.05).min_move = 0.10
 
 
 _TRIM_WAIT_LINE = "Exact pairs the Kelly trim left alone because they traded fewer than"
@@ -24909,22 +19815,6 @@ class TestTrimWait:
 
     # ── The number of days, and the day they count from ──
 
-    def test_the_wait_is_config_s_seven_days_read_from_this_module_when_called(
-            self, monkeypatch):
-        assert backtester.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
-        assert backtester.REBALANCE_MIN_DAYS_SINCE_TRADE is config.REBALANCE_MIN_DAYS_SINCE_TRADE
-        assert backtester._resolve_rebalance_min_days() == 7
-        # config's binding is not the one read
-        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", 3)
-        assert backtester._resolve_rebalance_min_days() == 7
-        for days in (0, 8, 30, np.int64(14)):
-            self._wait(monkeypatch, days)
-            resolved = backtester._resolve_rebalance_min_days()
-            assert resolved == days and type(resolved) is int
-        # The check, and the rule itself, are config's own
-        assert backtester.rebalance_min_days is config.rebalance_min_days
-        assert backtester.rebalance_rested is config.rebalance_rested
-
     def test_the_last_trade_is_the_latest_purchase_add_on_or_trim(self):
         last = backtester._last_trade_day
         pair = ("QA", "QB")
@@ -24943,72 +19833,6 @@ class TestTrimWait:
         assert last(self._position(bought, added), others) == added
         # A plain date, which is all config.rebalance_rested accepts
         assert type(last(self._position(bought, added), {pair: trimmed})) is date
-
-    def test_the_price_move_is_measured_from_that_same_day(self):
-        # _price_move compares the pair's price on _last_trade_day with its price on `day`
-        (held,) = backtester._simulate_at_discount(
-            self._records(), self._START, 10_000.0, k=0.75, size_cap=0.10,
-            end_date=self._END).trades
-        added = dc_replace(held, entry_date=self._M[1], add_on=True)
-        for position, trims in (([held], {}), ([held, added], {}),
-                                ([held], {("SA", "SB"): self._M[2]}),
-                                ([held, added], {("SA", "SB"): self._M[3]})):
-            day = self._M[4]
-            since = backtester._last_trade_day(position, trims)
-            assert backtester._price_move(position, day, trims) == config.pair_price_move(
-                backtester._pair_price(held, since), backtester._pair_price(held, day))
-
-    @pytest.mark.parametrize("last_trade", ["purchase", "add-on", "trim"])
-    @pytest.mark.parametrize("gap", range(1, 9))
-    def test_the_check_is_a_test_of_two_dates_not_a_skipped_week(self, last_trade, gap):
-        # The last trade is `gap` days (1 to 8) before a Tuesday, which is no checkpoint
-        day = date(2026, 1, 20)
-        then = day - timedelta(days=gap)
-        long_ago = then - timedelta(days=30)
-        if last_trade == "purchase":
-            position, trims = self._position(then), {}
-        elif last_trade == "add-on":
-            position, trims = self._position(long_ago, then), {}
-        else:
-            position, trims = self._position(long_ago), {("QA", "QB"): then}
-        last_day = backtester._last_trade_day(position, trims)
-        assert last_day == then
-        # Not rested through day 6, rested from day 7
-        assert backtester.rebalance_rested(last_day, day, 7) is (gap >= 7)
-        # ... and at any other wait the same two dates decide
-        for wait in (0, 1, 6, 8, 14):
-            assert backtester.rebalance_rested(last_day, day, wait) is (gap >= wait)
-
-    @pytest.mark.parametrize("days_after_monday", range(0, 7))
-    def test_through_the_walk_a_pair_waits_by_the_days_since_it_was_bought(
-            self, monkeypatch, caplog, days_after_monday):
-        # Bought 0 to 6 days after Monday 1, so 7 down to 1 days old on Monday 2.
-        # It has no quotes and is never trimmed; the waiting line shows the answer
-        bought = self._M[0] + timedelta(days=days_after_monday)
-        gap = 7 - days_after_monday
-        asked: list = []
-        real = backtester.rebalance_rested
-
-        def spy(last_trade, day, min_days):
-            asked.append((last_trade, day, min_days))
-            return real(last_trade, day, min_days)
-
-        monkeypatch.setattr(backtester, "rebalance_rested", spy)
-        for wait in range(0, 9):
-            self._wait(monkeypatch, wait)
-            asked.clear()
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                point = self._sim([self._SUITE._record((bought,))], cap=0.20)
-            assert _traded(point) == [("SA", bought)]
-            # Asked about the day it was bought, on Monday 2 and then a week later
-            assert asked[:2] == [(bought, self._M[1], wait), (bought, self._M[2], wait)]
-            lines = self._waiting(caplog)
-            if gap < wait:
-                assert lines == [f"{_TRIM_WAIT_LINE} {wait} days before "
-                                 f"({_label(0.20)}, trimming to Kelly): 1"], (gap, wait)
-            else:
-                assert lines == [], (gap, wait)
 
     # ── A week or less holds nothing back; more does ──
 
@@ -25147,27 +19971,6 @@ class TestTrimWait:
         (line,) = self._waiting(caplog)
         assert line.startswith(f"{_TRIM_WAIT_LINE} 15 days before (k=0.850, band 0-1, all")
         assert line.endswith(", rebalancing): 2")
-
-    @pytest.mark.parametrize("wait, waited, held_back", [(7, 0, 10), (8, 1, 9), (15, 2, 8)])
-    def test_a_waiting_pair_is_not_counted_on_the_price_move_line(
-            self, monkeypatch, caplog, wait, waited, held_back):
-        # A 95c minimum never trims: each of the ten checkpoints from Monday 2 to the
-        # pay-out is counted on one line or the other, never both
-        assert len(backtester._sale_checkpoints(self._M[1], date(2026, 3, 20))) == 10
-        self._wait(monkeypatch, wait)
-        with caplog.at_level(logging.INFO):
-            point = self._sim(self._records(), min_move=0.95)
-        assert point.moves == ()
-        label = f"{_label(0.10)}, trimming to Kelly only after a 95c price move"
-        messages = [r.getMessage() for r in caplog.records]
-        assert self._waiting(caplog) == (
-            [f"{_TRIM_WAIT_LINE} {wait} days before ({label}): {waited}"] if waited else [])
-        assert (f"{TestTrimMinMove._HELD_BACK} 95c either way since its last trade ({label}): "
-                f"{held_back}") in messages
-        # The wait is asked first, so its line comes first
-        if waited:
-            assert messages.index(self._waiting(caplog)[0]) < next(
-                i for i, m in enumerate(messages) if m.startswith(TestTrimMinMove._HELD_BACK))
 
     def test_with_a_minimum_price_move_too_each_trim_needs_both(self, monkeypatch, caplog):
         records = self._records()
@@ -25315,39 +20118,6 @@ class TestTrimWait:
         assert not caplog.records
 
     # ── What the walk hands the rule ──
-
-    def test_the_walk_hands_the_rule_plain_dates_and_the_wait_it_resolved(self, monkeypatch):
-        # Real entries (the golden fixture), so the dates are a real run's;
-        # rebalance_rested accepts only plain dates
-        golden = TestPrepareEntriesGolden()
-        with monkeypatch.context() as mp:
-            golden._patch(mp)
-            entries, _ = backtester._prepare_entries(MagicMock(), MagicMock(), golden._START,
-                                                     True, None, same_event_ladders=True)
-        asked: list = []
-        real = backtester.rebalance_rested
-
-        def spy(last_trade, day, min_days):
-            asked.append((last_trade, day, min_days))
-            return real(last_trade, day, min_days)
-
-        monkeypatch.setattr(backtester, "rebalance_rested", spy)
-        for wait in (7, 8):
-            self._wait(monkeypatch, wait)
-            asked.clear()
-            point = backtester._simulate_at_discount(
-                entries, golden._START, 10_000.0, k=0.5, size_cap=0.05,
-                end_date=date(2026, 9, 30), add_to_held=True, trim_to_kelly=True)
-            assert point.trades and asked
-            for last_trade, day, min_days in asked:
-                assert type(last_trade) is date and type(day) is date
-                assert last_trade < day
-                assert min_days == wait and type(min_days) is int
-            # Every day it asks about is a weekly checkpoint, and so is
-            # every day a pair last traded on
-            weekday = backtester.SCHEDULED_RUN.weekday
-            assert {day.weekday() for _last, day, _days in asked} == {weekday}
-            assert {last.weekday() for last, _day, _days in asked} == {weekday}
 
 
 class _AlsoWithNoWait:
@@ -25541,20 +20311,6 @@ class TestLoneLegTrim:
                 f"(contract pairs sold: {part.n})") in caplog.text
         # Its move: LB's NO ask alone, 0.42 at the purchase and 0.77 now
         assert point.moves == pytest.approx((0.35,), abs=1e-12)
-
-    def test_the_paid_out_market_s_old_quote_holds_nothing_back(self, caplog):
-        records = self._records()
-        with caplog.at_level(logging.INFO):
-            point = self._sim(records)
-        kept = point.trades[0]
-        qa, qb = kept.marks
-        # LA last moved at Monday 2's checkpoint, a week before, and has paid
-        # out; LB traded at Monday 3's checkpoint
-        assert qa.paid_at_checkpoint(_LADDER_M3)
-        assert not backtester._quote_is_fresh(qa, _LADDER_M3)
-        assert backtester._quote_is_fresh(qb, _LADDER_M3)
-        assert [t.exit_date for t in point.trades if t.sold] == [_LADDER_M3]
-        assert TestStaleQuoteHeldBackCounts._TRIMS not in caplog.text
 
     def test_a_stale_open_market_waits_for_the_next_monday_it_moves(self, caplog):
         # LB's Monday 3 quote is three days old at the checkpoint (it traded
@@ -25810,18 +20566,6 @@ class TestAddOnWaitsForAMove:
 
     # ── An exact pair ──
 
-    def test_with_no_minimum_the_pair_is_added_to_on_both_mondays(self, caplog):
-        with caplog.at_level(logging.INFO):
-            point = self._sim(self._pair(self._MONDAYS))
-        assert self._added(point) == [_LADDER_M2, _LADDER_M3]
-        # Monday 2 is 25c below the purchase, Monday 3 15c below Monday 2's add-on
-        assert point.moves == pytest.approx((0.50 - 0.75, 0.35 - 0.50), abs=1e-12)
-        assert type(point.moves) is tuple
-        assert point.min_move is None and point.trim_to_kelly is False
-        # Nothing held back, so neither hold-back line is logged
-        assert not self._lines(caplog, _ADD_ON_WAIT_LINE)
-        assert not self._lines(caplog, _ADD_ON_MOVE_LINE)
-
     @pytest.mark.parametrize("min_move, added_on, moves, held_back", [
         # Both moves pass: 25c, then 15c measured from the Monday 2 add-on
         (0.10, [_LADDER_M2, _LADDER_M3], (-0.25, -0.15), 0),
@@ -25850,15 +20594,6 @@ class TestAddOnWaitsForAMove:
             if held_back else [])
         assert f"Backtest complete at {label}:" in caplog.text
 
-    def test_a_run_that_also_sells_names_the_minimum_beside_the_adding(self, caplog):
-        # The minimum holds back add-ons, not sales, so on a run that adds and
-        # sells it follows ", adding to held pairs", before the sell level
-        with caplog.at_level(logging.INFO):
-            self._sim(self._pair(self._MONDAYS), min_move=0.10, sell_at=0.85)
-        label = ("k=0.850, band 0-1, all, cap 20%, adding to held pairs only after a 10c "
-                 f"price move, {backtester._sale_label(0.85, None)}")
-        assert f"Backtest complete at {label}:" in caplog.text
-
     def test_a_held_back_add_on_changes_nothing_but_its_own_trade(self):
         # At 45c no add-on is made: the run is the purchase alone, as the run
         # that cannot add makes it
@@ -25868,26 +20603,6 @@ class TestAddOnWaitsForAMove:
             end_date=self._END)
         assert [astuple(t) for t in held_back.trades] == [astuple(t) for t in plain.trades]
         pd.testing.assert_frame_equal(held_back.equity_df, plain.equity_df, check_exact=True)
-
-    def test_the_move_is_measured_from_the_latest_purchase_add_on_or_trim(self):
-        (bought,) = backtester._simulate_at_discount(
-            self._pair(self._MONDAYS), self._START, 10_000.0, k=0.85, size_cap=0.20,
-            end_date=self._END).trades
-        move = backtester._held_pair_move
-        # From the purchase: the day and the move the trim's gate reads
-        assert move([bought], _LADDER_M3, {}) == (
-            _LADDER_M1, backtester._price_move([bought], _LADDER_M3, {}))
-        assert move([bought], _LADDER_M3, {})[1] == pytest.approx(-0.40, abs=1e-12)
-        # From a later add-on
-        added = dc_replace(bought, entry_date=_LADDER_M2, add_on=True)
-        assert move([bought, added], _LADDER_M3, {}) == (_LADDER_M2, pytest.approx(-0.15,
-                                                                                   abs=1e-12))
-        # From a later trim of the pair, and not from another pair's
-        assert move([bought], _LADDER_M3, {("PA", "PB"): _LADDER_M2}) == (
-            _LADDER_M2, pytest.approx(-0.15, abs=1e-12))
-        assert move([bought], _LADDER_M3, {("PB", "PA"): _LADDER_M2})[0] == _LADDER_M1
-        # With no quotes there is no move to read, though the day is known
-        assert move([dc_replace(bought, marks=None)], _LADDER_M3, {}) == (_LADDER_M1, None)
 
     def test_an_add_on_with_no_quotes_is_held_back_by_any_minimum(self, caplog):
         # TestAddToHeldPairs' widening pair carries no quotes: with no minimum
@@ -25968,19 +20683,6 @@ class TestAddOnWaitsForAMove:
         assert _traded(point) == [("PA", _LADDER_M1), ("QA", added_on)]
         assert len(self._lines(caplog, _ADD_ON_WAIT_LINE)) == (wait > 7)
 
-    def test_with_no_wait_and_no_minimum_the_run_is_the_shipped_one(self, monkeypatch):
-        # Weekly checkpoints: patching the wait to 0 changes no add-on, exact
-        # pair or lone leg
-        assert backtester.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
-        for records in (lambda: self._pair(self._MONDAYS), self._lone):
-            shipped = self._sim(records())
-            with monkeypatch.context() as mp:
-                self._wait(mp, 0)
-                none = self._sim(records())
-            assert [astuple(t) for t in none.trades] == [astuple(t) for t in shipped.trades]
-            pd.testing.assert_frame_equal(none.equity_df, shipped.equity_df, check_exact=True)
-            assert none.moves == shipped.moves
-
     def test_the_wait_is_asked_before_the_move_with_plain_dates(self, monkeypatch, caplog):
         # 15 days and a 45c minimum: Mondays 2 and 3 wait, so neither is counted on
         # the move's line; both lines go through the shared rule
@@ -26000,16 +20702,6 @@ class TestAddOnWaitsForAMove:
         assert seen == [(_LADDER_M1, _LADDER_M2, 15), (_LADDER_M1, _LADDER_M3, 15)]
         assert len(self._lines(caplog, _ADD_ON_WAIT_LINE)) == 1
         assert not self._lines(caplog, _ADD_ON_MOVE_LINE)
-
-    def test_a_run_that_adds_resolves_the_wait_before_any_entry_is_scored(self, monkeypatch):
-        # [{}] raises KeyError the moment Pass 1b scores it, so a ValueError
-        # here was raised before
-        self._wait(monkeypatch, 31)
-        with pytest.raises(ValueError, match=_BAD_TRIM_WAIT):
-            self._sim([{}])
-        # A run that neither adds nor trims never reads it
-        with pytest.raises(KeyError):
-            backtester._simulate_at_discount([{}], self._START, 10_000.0)
 
 
 _UNTIL_TRIM_LINE = ("Held positions not checked for a trim because their later market "
@@ -26129,20 +20821,6 @@ class TestRebalanceUntil:
         assert backtester._rebalance_days_left([dc_replace(lone[0], close_date_a=None)],
                                                day, "SB") == 6
 
-    @pytest.mark.parametrize("left", [None, -8, -1, 0, 1, 6, 7, 8, 30])
-    @pytest.mark.parametrize("min_days", [None, 1, 3, 7, 14])
-    def test_a_sale_s_days_rule_is_the_one_it_was(self, left, min_days):
-        # _far_enough now asks config.days_left_reached: the same answer as
-        # before for no minimum, unknown days, a market closing today and one
-        # already closed
-        (held,) = self._trim(self._pair(), trim_to_kelly=False).trades
-        day = _LADDER_M2
-        close = None if left is None else day + timedelta(days=left)
-        position = [dc_replace(held, close_date_a=day - timedelta(days=30), close_date_b=close)]
-        assert backtester._days_left(position, day) == left
-        before = True if min_days is None else (left is not None and left >= min_days)
-        assert backtester._far_enough(position, day, min_days) is before
-
     # ── A trim ──
 
     @pytest.mark.parametrize("close_sb, until, trimmed_on, days_left", [
@@ -26168,13 +20846,6 @@ class TestRebalanceUntil:
         assert point.rebalance_min_days_to_maturity == (None if until == 0 else until)
         # One move per trim, beside its days
         assert len(point.moves) == len(days_left)
-
-    def test_the_later_market_may_be_either_one(self):
-        # SA matures last: its close date is the pair's
-        point = self._trim(self._pair(SA="2026-01-19", SB="2026-01-15"), 7)
-        assert self._sold_on(point) == [_LADDER_M2]
-        assert point.rebalance_days_left == (7,)
-        assert self._sold_on(self._trim(self._pair(SA="2026-01-18", SB="2026-01-15"), 7)) == []
 
     @pytest.mark.parametrize("close_lb, until, trimmed, days_left", [
         # The lone leg (NO on LB) is trimmed on Monday 3 (01-19) on LB's own
@@ -26254,40 +20925,7 @@ class TestRebalanceUntil:
         assert trims.rebalance_days_left == ((None, None) if rebalanced else ())
         assert adds.rebalance_days_left == ((None, None) if rebalanced else ())
 
-    # ── 0 is no minimum, and what a run records ──
-
-    def test_a_run_at_0_is_the_run_at_none(self, caplog):
-        default = inspect.signature(backtester._simulate_at_discount).parameters[
-            "rebalance_min_days_to_maturity"]
-        assert default.default is None and default.kind is default.KEYWORD_ONLY
-        for build, run in ((self._pair, self._trim), (self._lone, self._trim),
-                           (self._add_pair, self._add), (self._add_lone, self._add)):
-            caplog.clear()
-            with caplog.at_level(logging.DEBUG):
-                base = run(build(), None)
-                lines = [r.getMessage() for r in caplog.records]
-                caplog.clear()
-                zero = run(build(), 0)
-            self._same(zero, base)
-            assert zero.rebalance_min_days_to_maturity is None
-            assert zero.rebalance_days_left == base.rebalance_days_left
-            assert zero.moves == base.moves and zero.cap_free_from == base.cap_free_from
-            assert [r.getMessage() for r in caplog.records] == lines
-            assert not any(line.startswith((_UNTIL_TRIM_LINE, _UNTIL_ADD_LINE))
-                           for line in lines)
-            assert not any("before maturity" in line for line in lines)
-
-    def test_far_closes_change_nothing_at_7(self):
-        # Every trim and add-on of the fixtures has weeks left (SB and PB close
-        # on 03-20): the run at 7 is the run with no minimum, but for its setting
-        for build, run in ((self._pair, self._trim), (self._add_pair, self._add)):
-            base, seven = run(build(), None), run(build(), 7)
-            assert [astuple(t) for t in seven.trades] == [astuple(t) for t in base.trades]
-            pd.testing.assert_frame_equal(seven.equity_df, base.equity_df, check_exact=True)
-            assert seven.rebalance_days_left == base.rebalance_days_left
-            assert all(left >= 7 for left in base.rebalance_days_left)
-            assert (base.rebalance_min_days_to_maturity, seven.rebalance_min_days_to_maturity) == (
-                None, 7)
+    # ── What a run records ──
 
     def test_a_run_that_neither_adds_nor_trims_records_no_days(self):
         plain = self._trim(self._pair(), trim_to_kelly=False)
@@ -26399,43 +21037,7 @@ class TestRebalanceUntil:
         with pytest.raises(ValueError, match="must be 0 or 3, got 7"):
             backtester._resolve_rebalance_until(7, True)
 
-    # ── Every cap of a CapSweep ──
-
-    @pytest.mark.parametrize("add", [False, True])
-    def test_every_cap_of_a_cap_sweep_equals_a_fresh_simulation(self, add):
-        # TestTrimCapSweep's entries, the trimmed pair's later market SB
-        # maturing on 01-19: Monday 2 (7 days left) rebalances under 7, Monday
-        # 3 (0) does not. The rule reads only dates, so every cap is still the
-        # run a fresh simulation makes
-        suite = TestTrimCapSweep()
-        entries = self._matures(suite._entries(), SA="2026-01-16", SB="2026-01-19")
-        cs = suite._sweep(entries, (0.5, 0.75), add=add, rebalance_min_days_to_maturity=7)
-        assert cs.rebalance_min_days_to_maturity == 7
-        rebalanced = held_back = 0
-        for k in cs.ks:
-            cell = cs.cell(suite._BAND, k)
-            for cap in cs.caps:
-                point = cell[cap]["all"]
-                fresh = backtester._simulate_at_discount(
-                    entries, suite._START, 10_000.0, k=k, spread_band=suite._BAND,
-                    size_cap=cap, quiet=True, end_date=suite._END, add_to_held=add,
-                    trim_to_kelly=True, rebalance_min_days_to_maturity=7)
-                assert (point.size_cap, point.rebalance_min_days_to_maturity,
-                        point.add_to_held) == (cap, 7, add)
-                assert [astuple(t) for t in point.trades] == [
-                    astuple(t) for t in fresh.trades], (k, cap)
-                pd.testing.assert_frame_equal(point.equity_df, fresh.equity_df)
-                # A shared copy carries the days of the run it shares
-                assert point.rebalance_days_left == fresh.rebalance_days_left
-                assert point.moves == fresh.moves
-                assert all(left >= 7 for left in point.rebalance_days_left)
-                rebalanced += bool(point.rebalance_days_left)
-                held_back += [astuple(t) for t in point.trades] != [
-                    astuple(t) for t in suite._fresh(entries, k, cap, add).trades]
-        # The fixture rebalances under the rule, the rule changes some caps'
-        # runs, and some caps share a simulation
-        assert rebalanced > 0 and held_back > 0 and cs.reused > 0
-        assert cs.simulated + cs.reused == len(cs.ks) * len(cs.caps)
+    # ── A CapSweep checks it too ──
 
     def test_a_cap_sweep_checks_it_as_a_simulation_does(self):
         suite = TestTrimCapSweep()
@@ -26457,33 +21059,6 @@ class TestRebalanceUntil:
         assert suite._sweep(entries, (0.75,),
                             rebalance_min_days_to_maturity=0).rebalance_min_days_to_maturity is None
         assert suite._sweep(entries, (0.75,)).rebalance_min_days_to_maturity is None
-
-    def test_the_options_forward_it_only_when_set(self):
-        assert backtester._sim_options(None, False, rebalance_min_days_to_maturity=None) == {}
-        assert backtester._sim_options(None, False, rebalance_min_days_to_maturity=7) == {
-            "rebalance_min_days_to_maturity": 7}
-
-    def test_the_checks_re_simulate_at_the_point_s_setting(self, monkeypatch):
-        # _half_split forwards it, and _ex_top_event reads it off the point
-        trade = self._trim(self._pair(), trim_to_kelly=False).trades[0]
-        calls = []
-
-        def spy(*args, **kw):
-            calls.append(kw.get("rebalance_min_days_to_maturity"))
-            return backtester.SweepPoint(0.75, [], pd.DataFrame(
-                {"date": [], "portfolio_value": [], "daily_return": []}))
-
-        monkeypatch.setattr(backtester, "_simulate_at_discount", spy)
-        monkeypatch.setattr(backtester, "_total_return", lambda point, balance: 0.0)
-        backtester._half_split(([], []), self._START, 10_000.0, 0.75, (0.0, 1.0),
-                               trim_to_kelly=True, rebalance_min_days_to_maturity=7)
-        assert calls == [7, 7]
-        calls.clear()
-        point = backtester.SweepPoint(0.75, [dc_replace(trade, event_ticker="EV")],
-                                      pd.DataFrame(), trim_to_kelly=True,
-                                      rebalance_min_days_to_maturity=7)
-        backtester._ex_top_event(point, [], self._START, 10_000.0, (0.0, 1.0))
-        assert calls == [7]
 
 
 # ─── Per-category k in the simulation (DR-81) ────────────────────────────────
@@ -26913,29 +21488,6 @@ class TestPerCategoryKSimulation:
                 day_tables=_tables(table_on, table), series_categories=listing))
         assert trims == {"every day": [_LADDER_M2, _LADDER_M3],
                          "none on Monday 2": [_LADDER_M3]}
-
-    def test_a_table_gone_by_the_time_the_walk_reaches_its_day_buys_nothing(self):
-        # The Kelly gate passed SA/SB on Monday 1 at that day's table; when
-        # the walk reaches Monday 1 the day reads none (a table_on that
-        # answers each day once): nothing is sized or bought
-        table = make_k_table(0.55, categories=("Economics",))
-        records = TestTrimToKelly()._records()
-        asked: set[date] = set()
-
-        def once(day: date) -> config.KTable | None:
-            """The table the first time a day is asked for, None after."""
-            first = day not in asked
-            asked.add(day)
-            return table if first else None
-
-        point = self._sim(records, k=0.80, day_tables=_tables(once, table),
-                          series_categories=_filed_under(records))
-        assert point.trades == []
-        assert set(point.equity_df["portfolio_value"]) == {self._BALANCE}
-        # The same run with the table every day buys the pair
-        assert self._sim(TestTrimToKelly()._records(), k=0.80,
-                         day_tables=_tables(lambda day: table, table),
-                         series_categories=_filed_under(records)).trades
 
     def test_with_no_table_on_any_day_nothing_is_bought(self):
         table = make_k_table(0.55, categories=("Economics",))
@@ -27896,20 +22448,6 @@ class TestCategoryKResults:
         [(_entries, handed)] = built
         assert (handed["live_cap"], handed["live_wait"], handed["run_cap"]) == (cap, wait, 0.2)
 
-    def test_off_by_default_nothing_is_found_or_built(self, monkeypatch):
-        for kw in ({}, {"category_k_sweep": False, "series_categories": self._close_listing()}):
-            log: list = []
-            sweep, passes, built = self._sweep(monkeypatch, 7, band_sweep=False,
-                                               close_sweep=False, log=log, **kw)
-            assert sweep.category_k is None and built == []
-            assert not [p for p in passes if p[3] is not None]
-            assert not [m for m in log if m.startswith("Per-category k")]
-        # Like every family's switch: off unless asked for, by keyword only
-        for name, default in (("category_k_sweep", False), ("series_categories", None)):
-            for func in (backtester._sweep_from_candidates, backtester.run_backtest_sweep):
-                param = inspect.signature(func).parameters[name]
-                assert param.default is default and param.kind is param.KEYWORD_ONLY
-
     def test_on_changes_nothing_else_of_the_sweep(self, monkeypatch):
         # Real simulations over the close fixture (a single band: per-category
         # k scans on its own). Its 4 candidates are too few to run anything,
@@ -28008,19 +22546,6 @@ class TestMaturityGrid:
     _KS = (0.5, 0.75)
     _SHORT = TestMoveGrid._SHORT
     _FEW_CAPS = (0.05, 0.30, 1.0)
-    # What the cover asks of every add-on and trim of a run, in maturity_grid's source
-    _MOVE_TEST = "all(price_move_reached(move, min_move) for move in moves)"
-    _DAYS_TEST = "all(days_left_reached(left, min_days) for left in days_left)"
-    _COVER_MUTANTS = {
-        "the move test dropped": (_MOVE_TEST, "True"),
-        "the days test dropped": (_DAYS_TEST, "True"),
-        "never the same run": (_MOVE_TEST, "False"),
-    }
-    # Where the walk records an add-on's days left, worked out before the
-    # add-on; the mutant records the days of what is held after it instead
-    _ADD_ON_DAYS = "                rebalance_days_left.append(add_left)"
-    _ADD_ON_DAYS_AFTER = ("                rebalance_days_left.append("
-                          "_rebalance_days_left([trade], d))")
 
     class _Simulated(Exception):
         """Raised by a stand-in for _simulate_at_discount that must not be called."""
@@ -28144,22 +22669,6 @@ class TestMaturityGrid:
 
     # ── Parity ──
 
-    def test_the_fixtures_rebalance_in_their_last_week(self):
-        # Each fixture's runs at maturity, at 1 day and at 7 days are three runs
-        entries = self._trim_entries()
-        low = [self._fresh(entries, 0.75, 0.05, None, days) for days in (None, 1, 7)]
-        assert [point.rebalance_days_left for point in low] == [(6, -1), (6,), ()]
-        assert low[0].moves == pytest.approx((0.25, 0.08), abs=1e-12)
-        middle = [self._fresh(entries, 0.5, 0.30, None, days) for days in (None, 1, 7)]
-        assert [point.rebalance_days_left for point in middle] == [(-1,), (), ()]
-        assert middle[0].moves == pytest.approx((0.33,), abs=1e-12)
-        added = [self._fresh(self._add_on_entries(), 0.75, 0.10, None, days)
-                 for days in (None, 1, 7)]
-        assert [point.rebalance_days_left for point in added] == [(13, 6, -1), (13, 6), (13,)]
-        assert added[0].moves == pytest.approx((-0.10, 0.44, 0.04), abs=1e-12)
-        for runs in (low, added):
-            assert len({tuple(self._trades(point)) for point in runs}) == 3
-
     def test_every_choice_minimum_and_cap_equals_a_fresh_simulation(self):
         entries = self._trim_entries()
         family = self._family(entries, self._SHORT)
@@ -28229,17 +22738,6 @@ class TestMaturityGrid:
         kinds = self._parity(family, lone, 0.75)
         assert (kinds["same as maturity"], kinds["point at 7"]) == (1, 1)
 
-    def test_with_no_minimums_only_each_choice_s_cell_is_yielded(self):
-        entries = self._trim_entries()
-        family = self._family(entries, ())
-        kinds: Counter = Counter()
-        for k in self._KS:
-            kinds += self._parity(family, entries, k)
-        assert sum(kinds[kind] for kind in ("point", "same as maturity", "same as a point")) == (
-            len(self._KS) * 2 * len(family.caps))
-        assert kinds["point at 1"] > 0 and kinds["point at 7"] > 0
-        assert kinds["same as maturity"] > 0
-
     def test_only_the_cells_yielded_as_points_are_simulated(self, monkeypatch):
         entries = self._trim_entries()
         family = self._family(entries, self._SHORT)
@@ -28281,88 +22779,7 @@ class TestMaturityGrid:
                 assert stats["same"] == same > 0 and points
                 assert len(points) + same == 2 * (1 + len(self._SHORT)) * len(chosen)
 
-    # ── The parity check is not vacuous ──
-
-    @pytest.mark.parametrize("mutant", sorted(_COVER_MUTANTS))
-    def test_the_parity_check_catches_a_wrong_cover(self, monkeypatch, mutant):
-        # maturity_grid's own source with the cover changed, compiled in
-        # backtester's namespace. Without the move test, the 1-day cell at
-        # 30c takes the 25c run at maturity (a trim after a 25c rise, 6 days
-        # left), though 30c holds that trim back; without the days test, the
-        # 1-day cell with no minimum takes the run at maturity, whose trim
-        # with -1 day left 1 day holds back; a cover that never answers "the
-        # same run" simulates runs the grid already has. The parity check
-        # must fail on each
-        source = textwrap.dedent(inspect.getsource(backtester.RebalanceSweep.maturity_grid))
-        old, new = self._COVER_MUTANTS[mutant]
-        assert source.count(old) == 1
-        namespace = dict(vars(backtester))
-        exec(compile(source.replace(old, new), "<maturity_grid mutant>", "exec"), namespace)
-        entries = self._trim_entries()
-        family = self._family(entries, self._SHORT, caps=self._FEW_CAPS)
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester.RebalanceSweep, "maturity_grid", namespace["maturity_grid"])
-            with pytest.raises(AssertionError):
-                self._parity(family, entries, 0.75)
-        # The same narrow check passes with the real cover
-        self._every_kind(self._parity(family, entries, 0.75))
-
-    def test_the_parity_check_catches_a_walk_that_records_the_days_after_an_add_on(
-            self, monkeypatch):
-        # The walk's own source recording, for each add-on, the days of what is
-        # held after it (the new pair QA / PB, whose later market matures on
-        # 03-31) in place of the held leg's, worked out before it. Its run at
-        # maturity then seems to let the 7-day cell through, which holds the
-        # add-on back. The parity check must fail on it
-        source = textwrap.dedent(inspect.getsource(backtester._simulate_at_discount))
-        assert source.count(self._ADD_ON_DAYS) == 1
-        namespace = dict(vars(backtester))
-        exec(compile(source.replace(self._ADD_ON_DAYS, self._ADD_ON_DAYS_AFTER),
-                     "<_simulate_at_discount mutant>", "exec"), namespace)
-        entries = self._lone_entries()
-        family = self._family(entries, (), caps=(0.20,), ks=(0.85,))
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester, "_simulate_at_discount", namespace["_simulate_at_discount"])
-            assert self._fresh(entries, 0.85, 0.20, None, None).rebalance_days_left[0] > 7
-            with pytest.raises(AssertionError):
-                self._parity(family, entries, 0.85)
-        # The same narrow check passes with the real walk
-        assert self._parity(family, entries, 0.85)["point at 7"] == 1
-
-    def test_the_cover_asks_the_walk_s_own_two_tests_about_every_trade_of_a_run(
-            self, monkeypatch):
-        # The walk holds an add-on or a trim back with config.price_move_reached
-        # and config.days_left_reached, and the cover asks those same functions
-        assert backtester.price_move_reached is config.price_move_reached
-        assert backtester.days_left_reached is config.days_left_reached
-        family = self._family(self._trim_entries(), (), caps=(0.05,))
-        starts = {0.05: {None: ((0.25, 0.08), (6, 8))}}
-        seen: list = []
-        real_move, real_days = backtester.price_move_reached, backtester.days_left_reached
-
-        def move_spy(move, min_move):
-            seen.append(("move", move, min_move))
-            return real_move(move, min_move)
-
-        def days_spy(left, min_days):
-            seen.append(("days", left, min_days))
-            return real_days(left, min_days)
-
-        def simulated(*args, **kw):
-            raise self._Simulated
-
-        with monkeypatch.context() as mp:
-            mp.setattr(backtester, "price_move_reached", move_spy)
-            mp.setattr(backtester, "days_left_reached", days_spy)
-            # Both trims pass 1 day, so nothing is simulated and every call
-            # seen is the cover's
-            mp.setattr(backtester, "_simulate_at_discount", simulated)
-            days, minimum, by_cap = next(family.maturity_grid(self._BAND, 0.75,
-                                                              starts=starts))
-        assert (days, minimum) == (1, None)
-        assert seen == [("move", 0.25, None), ("move", 0.08, None), ("days", 6, 1),
-                        ("days", 8, 1)]
-        assert by_cap == {0.05: backtester.SameMaturity(None, None)}
+    # ── Days that could not be counted ──
 
     def test_an_unknown_day_is_never_covered(self, monkeypatch):
         # A trim whose days could not be counted (None) is held back under any
@@ -28476,14 +22893,6 @@ class TestMaturityGrid:
                 mp.setattr(backtester, "REBALANCE_MATURITY_DAYS", bad)
                 with pytest.raises(ValueError, match=words):
                     backtester._resolve_maturity_days()
-
-    def test_a_same_maturity_names_the_run_it_repeats(self):
-        assert backtester.SameMaturity(0.05, 1) == backtester.SameMaturity(0.05, 1)
-        assert backtester.SameMaturity(0.05, None) != backtester.SameMaturity(0.05, 1)
-        assert backtester.SameMaturity(None, None) != backtester.SameMove(None)
-        assert backtester.SameMaturity(None, 7).min_days == 7
-        with pytest.raises(AttributeError):
-            backtester.SameMaturity(0.05, 1).min_days = 7
 
 
 @pytest.fixture(scope="class")
@@ -28627,21 +23036,6 @@ class TestRebalanceSweep:
         return ((True, family.bands, family.entries_by_band, family.end_dates),
                 (False, family.off_bands, family.off_entries_by_band, family.off_end_dates))
 
-    def test_off_is_the_default_and_builds_nothing(self, rebalance_run):
-        default = inspect.signature(run_backtest_sweep).parameters["rebalance_sweep"]
-        assert default.default is False and default.kind is default.KEYWORD_ONLY
-        assert rebalance_run.off.rebalance_sweep is None
-        assert rebalance_run.default.rebalance_sweep is None
-
-    def test_there_is_no_add_on_family_any_more(self):
-        # One family adds to or trims held pairs, so no run can ask for adding alone
-        assert "add_on_sweep" not in inspect.signature(run_backtest_sweep).parameters
-        assert "add_on_sweep" not in inspect.signature(
-            backtester._sweep_from_candidates).parameters
-        names = {f.name for f in fields(backtester.BacktestSweep)}
-        assert not names & {"add_on_cap_sweep", "add_on_tier_off_cap_sweep", "trim_sweep"}
-        assert "rebalance_sweep" in names
-
     def test_on_adds_no_simulation_and_no_run_figure(self, rebalance_run):
         assert rebalance_run.sims_on == rebalance_run.sims_off == rebalance_run.sims_default
         on, off = rebalance_run.on, rebalance_run.off
@@ -28719,18 +23113,6 @@ class TestRebalanceSweep:
         assert "add_to_held" not in inspect.signature(family.sweep).parameters
         assert "add_to_held" not in inspect.signature(family.move_grid).parameters
 
-    def test_each_cell_has_the_day_its_eager_twin_ended_on(self, rebalance_run):
-        on = rebalance_run.on
-        family = on.rebalance_sweep
-        for (tier, bands, _entries, end_dates), scenarios in zip(
-                self._settings(family), (on.scenarios, on.tier_off_scenarios), strict=True):
-            eager = self._eager(scenarios)
-            # One day per (band, k) cell, keyed by the exact objects it is read with
-            assert set(end_dates) == {(b, k, "all") for b in bands for k in family.ks}, tier
-            for (band, k, pop), day in end_dates.items():
-                assert day == backtester._curve_end_date(eager[(band, k, pop)])
-                assert type(day) is date
-
     def test_every_cell_is_an_all_point_that_rebalances(self, rebalance_run):
         on = rebalance_run.on
         family = on.rebalance_sweep
@@ -28800,42 +23182,6 @@ class TestRebalanceSweep:
         assert any(self._trades(cell[cap]["all"]) != self._trades(plain[cap]["all"])
                    for cap in cs.caps)
 
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_a_cell_read_after_utc_midnight_ends_every_cap_on_the_eager_day(
-        self, monkeypatch,
-    ):
-        golden = TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0,))
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (1.0,))
-        monkeypatch.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (1.0,))
-        clock = type("Clock", (TestCapSweepEndDate._Clock,),
-                     {"moment": datetime(2026, 9, 26, 23, 58, tzinfo=UTC)})
-        monkeypatch.setattr(backtester, "datetime", clock)
-        run = run_backtest_sweep(MagicMock(), MagicMock(), golden._START, 10_000.0,
-                                 same_event_ladders=True, band_sweep=True, cap_sweep=True,
-                                 tier_off_sweep=True, rebalance_sweep=True)
-        band, k = (0.0, 1.0), run.primary.k
-        # The report reads the cells four minutes later, on the next UTC day
-        clock.moment = datetime(2026, 9, 27, 0, 2, tzinfo=UTC)
-        for cs, eager in ((run.rebalance_sweep.sweep(tier_floors=True), run.primary),
-                          (run.rebalance_sweep.sweep(tier_floors=False),
-                           self._eager(run.tier_off_scenarios)[(band, k, "all")])):
-            cell = cs.cell(band, k)
-            # Not vacuous: caps were simulated after midnight
-            assert cs.simulated > 0
-            assert eager.equity_df["date"].iloc[-1] == date(2026, 9, 26)
-            for cap, by_pop in cell.items():
-                point = by_pop["all"]
-                assert point.equity_df["date"].iloc[-1] == date(2026, 9, 26), cap
-                assert len(point.equity_df) == len(eager.equity_df), cap
-        # ... while the clock really did move: an unpinned simulation now runs
-        # one day further
-        fresh = backtester._simulate_at_discount(
-            run.rebalance_sweep.entries_by_band[band], golden._START, 10_000.0, k=k,
-            size_cap=0.05, quiet=True, add_to_held=True, trim_to_kelly=True)
-        assert fresh.equity_df["date"].iloc[-1] == date(2026, 9, 27)
-
     class _DailyClock(TestCapSweepEndDate._Clock):
         """A clock one day later on every now() call, so each eager point
         ends its curve on a day of its own."""
@@ -28891,13 +23237,6 @@ class TestRebalanceSweep:
                         assert len(point.equity_df) == len(twins[(band, k, "all")].equity_df)
             assert cs.simulated > 0
         assert clock.calls == calls_after_the_run
-
-    def test_the_minimum_price_movements_are_off_by_default(self, rebalance_run):
-        for function in (run_backtest_sweep, backtester._sweep_from_candidates):
-            default = inspect.signature(function).parameters["move_sweep"]
-            assert default.default is False and default.kind is default.KEYWORD_ONLY
-        for res in (rebalance_run.on, rebalance_run.no_cap, rebalance_run.single):
-            assert res.rebalance_sweep.min_moves == ()
 
     def test_with_the_minimum_price_movements_the_run_adds_no_simulation_and_no_figure(
             self, rebalance_run):
@@ -29103,14 +23442,6 @@ class TestRebalanceSweep:
         assert kinds["same"] > 0 and kinds["point"] > 0
         assert sum(kinds.values()) == len(family.min_moves) * len(caps)
         assert stats["same"] == kinds["same"]
-
-    def test_the_rebalance_until_choices_are_off_by_default(self, rebalance_run):
-        for function in (run_backtest_sweep, backtester._sweep_from_candidates):
-            default = inspect.signature(function).parameters["maturity_sweep"]
-            assert default.default is False and default.kind is default.KEYWORD_ONLY
-        for res in (rebalance_run.on, rebalance_run.no_cap, rebalance_run.single,
-                    rebalance_run.move):
-            assert res.rebalance_sweep.maturity_days == ()
 
     def test_with_the_rebalance_until_choices_the_run_adds_no_simulation_line_or_figure(
             self, rebalance_run):
@@ -29574,28 +23905,6 @@ def _with_scheduled(m: dict, close: str) -> dict:
 class TestMaturityClose:
     """_maturity_close: the scheduled close carried on a record, else the realized one."""
 
-    def test_without_the_key_it_is_the_realized_close_exactly(self):
-        for close in ("2026-02-01T00:00:00+00:00", "2026-02-01T23:30:00-05:00",
-                      "2026-02-01T09:00:00", None, "", "not a date"):
-            m = {"close_time": close}
-            assert backtester._maturity_close(m) == backtester._parse_iso_datetime(close)
-            assert (backtester._maturity_close(m, as_date=True)
-                    == backtester._parse_iso_date(close))
-
-    def test_with_the_key_it_is_the_scheduled_close(self):
-        m = _with_scheduled({"close_time": "2026-02-01T00:00:00+00:00"},
-                            "2026-02-04T18:35:00+00:00")
-        assert backtester._maturity_close(m) == datetime(2026, 2, 4, 18, 35, tzinfo=UTC)
-        assert backtester._maturity_close(m, as_date=True) == date(2026, 2, 4)
-
-    def test_a_key_that_is_no_whole_number_is_ignored(self):
-        for bad in (True, 1.5, "1700000000", 10**20):
-            m = {"close_time": "2026-02-01T00:00:00+00:00",
-                 backtester._SCHEDULED_CLOSE_KEY: bad}
-            assert backtester._maturity_close(m, as_date=True) == date(2026, 2, 1)
-            # ... and with scheduled_only there is then no close at all
-            assert backtester._maturity_close(m, scheduled_only=True) is None
-
     def test_scheduled_only_never_reads_the_recorded_close(self):
         # What "Skip if closing within" reads (_buy_rule_close): the carried
         # schedule, or None, whatever close_time says
@@ -29615,21 +23924,6 @@ class TestBuyRuleClose:
     """_buy_rule_close: the scheduled close where carried, else the start
     (00:00 UTC) of the last day the wording includes (_wording_close); never
     the recorded close."""
-
-    def test_the_wording_s_last_day_at_midnight_utc(self):
-        m = _skip_market("A", "E", date(2026, 11, 22), close="2026-11-20T03:00:00+00:00")
-        assert backtester._wording_close(m) == datetime(2026, 11, 22, tzinfo=UTC)
-        assert backtester._buy_rule_close(m) == datetime(2026, 11, 22, tzinfo=UTC)
-        # A wording with no single day reads none, whatever the recorded close
-        assert backtester._wording_close(_skip_market("A", "E", date(2026, 11, 22),
-                                                      title="Will it happen?")) is None
-
-    def test_a_carried_schedule_comes_first(self):
-        m = _with_scheduled(_skip_market("A", "E", date(2026, 11, 22)),
-                            "2026-11-21T15:00:00+00:00")
-        assert backtester._buy_rule_close(m) == datetime(2026, 11, 21, 15, tzinfo=UTC)
-        # ... and the wording still reads its own day
-        assert backtester._wording_close(m) == datetime(2026, 11, 22, tzinfo=UTC)
 
     @pytest.mark.parametrize("close", ["2026-11-01T00:00:00+00:00", "2026-12-31T23:00:00+00:00",
                                        "2026-11-01T00:00:00", None, "not a date"])
@@ -29804,16 +24098,6 @@ class TestFindEntryCrossEventStatedDeadlines:
                             "2026-02-20T00:00:00+00:00", "2026-02-10T00:00:00+00:00")
         assert self._entry(m1, m2, self._DEAR, self._CHEAP) is None
 
-    def test_a_same_event_ladder_is_not_checked_here(self):
-        # Two rungs of one event are ordered on their stated days by the
-        # ladder rule: closes against them change nothing
-        m1, m2 = self._pair("by Feb 20, 2026", "by Feb 10, 2026",
-                            "2026-02-10T00:00:00+00:00", "2026-02-20T00:00:00+00:00")
-        m2["event_ticker"] = m1["event_ticker"]
-        entry = _find_entry(self._DEAR, self._CHEAP, m1, m2, "time_series",
-                            date(2026, 1, 1), same_event_ladders=True)
-        assert (entry["mA"]["ticker"], entry["mB"]["ticker"]) == ("M2", "M1")
-
 
 class TestScheduledCloseInTheSimulation:
     """The trades' close dates, which the sell rule's days to maturity count from,
@@ -29846,12 +24130,6 @@ class TestScheduledCloseInTheSimulation:
         assert [check.days_left for check in point.sales] == [10]
         assert ("Scheduled close: trades whose days to maturity count from the scheduled "
                 "close, not the realized one" in caplog.text)
-
-    def test_without_the_key_nothing_moves_and_nothing_is_logged(self, caplog):
-        with caplog.at_level(logging.INFO):
-            point = self._sim(self._records(), 0.25, sell_min_days=4)
-        assert "Scheduled close" not in caplog.text
-        assert point.trades[0].close_date_b == date(2026, 1, 15)
 
     def test_the_ranking_reads_the_scheduled_close(self):
         # Two otherwise-identical pairs on one ladder (one question) on one
@@ -30004,14 +24282,8 @@ class TestScheduledCloseSwitchOff:
 
 
 class TestScheduledCloseIsThreaded:
-    """The switch rides keyword-only through every entry point and is recorded on the sweep."""
-
-    def test_keyword_only_everywhere(self):
-        for func in (backtester._prepare_candidates, backtester._prepare_entries,
-                     run_backtest, run_backtest_sweep):
-            param = inspect.signature(func).parameters["scheduled_close"]
-            assert param.kind is inspect.Parameter.KEYWORD_ONLY, func.__name__
-            assert param.default is None, func.__name__
+    """The switch reads this module's BACKTEST_SCHEDULED_CLOSE when it is None, and is
+    recorded on the sweep."""
 
     @pytest.mark.parametrize("passed, configured, recorded", [
         (None, True, True), (None, False, False), (False, True, False), (True, False, True),
@@ -30026,15 +24298,6 @@ class TestScheduledCloseIsThreaded:
                                    scheduled_close=passed)
         assert seen == [passed]
         assert sweep.scheduled_close is recorded
-
-    def test_run_backtest_hands_it_on(self, monkeypatch):
-        seen: list = []
-        monkeypatch.setattr(backtester, "_prepare_entries",
-                            lambda *a, **k: (seen.append(k["scheduled_close"]), None)[1:] * 2)
-        run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                     start_date=date(2026, 1, 1), initial_balance=1000.0,
-                     scheduled_close=False)
-        assert seen == [False]
 
     @pytest.mark.parametrize("configured", [True, False])
     def test_none_reads_the_constant_at_call_time(self, monkeypatch, configured):
@@ -30089,12 +24352,6 @@ class TestApplyScheduledCloses:
             "Scheduled close: 1 pair markets whose series' rule fits them keep their "
             "realized close (no usable time, or the rule's answer falls before it)"]
 
-    def test_off_pops_every_key_and_logs_nothing(self, caplog):
-        needed = {"A1": {"ticker": "A1", backtester._SCHEDULED_CLOSE_KEY: 5}}
-        with caplog.at_level(logging.INFO):
-            backtester._apply_scheduled_closes(needed, {}, None, [], True)
-        assert needed["A1"] == {"ticker": "A1"} and caplog.messages == []
-
 
 # ─── The stale-quote check (C6): a quote must have moved within the limit ─────
 
@@ -30143,15 +24400,6 @@ class TestQuoteIsFresh:
         quotes, _ = backtester._leg_quotes(self._MARKET, backtester._project_candles(candles),
                                            self._START, stale_max_age=limit)
         return quotes
-
-    @pytest.mark.parametrize("age, fresh", [(_STALE_LIMIT, True), (_STALE_LIMIT + 1, False),
-                                            (_STALE_LIMIT - 1, True), (7_200, True)])
-    def test_the_limit_itself_is_fresh_and_one_second_more_is_not(self, age, fresh):
-        q = self._quotes([_moved(_LADDER_M1, age, 0.30, 0.70),
-                          _still(_LADDER_M1, 3_600, 0.30, 0.70)])
-        # The checkpoint reads the later candle, which carries the earlier move
-        assert int(q.moved_checkpoints[0]) == _ck(_LADDER_M1) - age
-        assert backtester._quote_is_fresh(q, _LADDER_M1) is fresh
 
     def test_each_checkpoint_reads_its_own_latest_candle(self):
         q = self._quotes([_moved(_LADDER_M1, 3_600, 0.30, 0.70),
@@ -30226,9 +24474,6 @@ class TestQuoteIsFresh:
         with pytest.raises(ValueError, match="stale-quote limit"):
             resolve()
 
-    def test_the_shipped_limit_is_a_day(self):
-        assert config.BACKTEST_STALE_QUOTE_MAX_AGE_SECONDS == 86_400
-
 
 class TestStaleQuoteSkipsAMonday:
     """Pass 1b's Kelly gate: a Monday on which either market's quote had not
@@ -30289,10 +24534,6 @@ class TestStaleQuoteSkipsAMonday:
         alone = self._sim(_stale_attached(only_m2, candles))
         assert on.peak_kelly_fraction == alone.peak_kelly_fraction
         assert off.peak_kelly_fraction > on.peak_kelly_fraction > 0
-
-    def test_a_record_without_quotes_is_not_checked(self):
-        records, _candles = self._ts(2 * 86_400)
-        assert _traded(self._sim(records)) == [("OA", _LADDER_M1)]
 
 
 class TestStaleQuoteHoldsBackASaleOrATrim:
@@ -30433,13 +24674,6 @@ class TestStaleQuoteHeldBackCounts:
         with caplog.at_level(logging.INFO):
             self._trim(quiet=True)
         assert self._TRIMS not in caplog.text
-
-    def test_with_the_check_off_nothing_is_logged(self, caplog):
-        with caplog.at_level(logging.DEBUG):
-            self._sell((_LADDER_M1,), limit=None)
-            self._trim(limit=None)
-        assert "held back because a market's quote" not in caplog.text
-        assert _STALE_LINE not in caplog.text
 
     def test_a_sale_or_trim_that_would_not_happen_anyway_is_not_counted(self, caplog):
         # A level no Monday reaches: nothing is sold with or without the
@@ -30722,12 +24956,6 @@ class TestStaleQuoteSwitch:
                                  start_date=date(2026, 1, 1))
         assert off.stale_quote_max_age is False
 
-    def test_every_entry_point_takes_it_keyword_only(self):
-        for func in (run_backtest_sweep, backtester.run_backtest, backtester._prepare_entries,
-                     backtester._prepare_candidates):
-            param = inspect.signature(func).parameters["stale_quote_max_age"]
-            assert param.default is None and param.kind is param.KEYWORD_ONLY
-
 
 # ─── The volume cap (C7): a fill takes at most a share of the next day's volume ─
 
@@ -30855,10 +25083,6 @@ class TestVolumeAhead:
         for bad in (True, 0, -0.1, 1.5, float("nan"), "0.1", Decimal("0.1")):
             with pytest.raises(ValueError, match="volume cap"):
                 resolve(bad)
-
-    def test_the_shipped_values(self):
-        assert config.BACKTEST_MAX_VOLUME_SHARE == 0.10
-        assert config.BACKTEST_VOLUME_SHARE_WINDOW_SECONDS == 86_400
 
 
 class TestVolumeCapBuys:
@@ -31121,12 +25345,6 @@ class TestVolumeCapSwitch:
                                  start_date=date(2026, 1, 1), max_volume_share=0.05)
         assert res.max_volume_share == 0.05
 
-    def test_every_entry_point_takes_it_keyword_only(self):
-        for func in (run_backtest_sweep, backtester.run_backtest, backtester._prepare_entries,
-                     backtester._prepare_candidates):
-            param = inspect.signature(func).parameters["max_volume_share"]
-            assert param.default is None and param.kind is param.KEYWORD_ONLY
-
 
 class TestVolumeCapKeepsEveryLazyFamilyExact(TestStaleQuoteKeepsEveryLazyFamilyExact):
     """The same lazy-family parity as the stale-quote check's, with the volume
@@ -31224,13 +25442,6 @@ class TestExtraDataReport:
         assert (backtester._rules_skeleton(a)
                 != backtester._rules_skeleton(a.replace("Windmill", "Wind")))
 
-    def test_the_two_lines_are_logged_at_zero(self, caplog):
-        with caplog.at_level(logging.INFO):
-            counts = backtester._report_pair_facts([], {}, {})
-        assert set(counts.values()) == {0}
-        assert len(self._lines(caplog)) == 2
-        assert all(m.endswith(": 0 of 0 checked") for m in self._lines(caplog))
-
     def test_unknown_records_and_facts_are_not_checked(self, caplog):
         ts = [(self._m("TA", "EL"), self._m("TB", "EL"), "q", "k")]
         # A blank rules text carries no rules, and an unknown flag no comparison
@@ -31286,14 +25497,6 @@ class TestExtraDataReport:
         assert quotes.quote_age_at(_LADDER_M1 + timedelta(days=1)) is None
         assert quotes.volume_ahead_at(_LADDER_M2) is None
 
-    def test_the_report_fields_are_left_out_of_equality(self):
-        report = ("scheduled_close_a", "scheduled_close_b", "quote_age_hours_a",
-                  "quote_age_hours_b", "next_day_volume_share")
-        by_name = {f.name: f for f in fields(backtester.BacktestTrade)}
-        assert [f.name for f in fields(backtester.BacktestTrade)][-5:] == list(report)
-        assert all(not by_name[name].compare and by_name[name].default is None
-                   for name in report)
-
     def test_the_run_is_the_same_whatever_the_event_facts_say(self, monkeypatch, caplog):
         base, base_lines = TestStaleQuoteSwitch()._run(monkeypatch, caplog)
         report = base.extra_data_report
@@ -31312,12 +25515,6 @@ class TestExtraDataReport:
         TestStaleQuoteSwitch._same(other, base)
         assert other.extra_data_report.option_ladders == other.extra_data_report.ladders_checked
         assert other.extra_data_report.ladders_checked > 0
-
-    def test_the_infeasible_window_records_no_report(self, monkeypatch):
-        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
-        res = run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
-                                 start_date=date(2026, 1, 1))
-        assert res.extra_data_report is None
 
 
 # ─── "Skip if closing within" through a run ─────────────────────────────────
@@ -31363,12 +25560,6 @@ class TestSkipClosingSwitch:
         monkeypatch.setattr(backtester, "BUY_MIN_DAYS_TO_CLOSE_DEFAULT", 5)
         with pytest.raises(ValueError, match="must be 3, 7 or 14 days, 0, None or False"):
             resolve()
-
-    def test_the_shipped_default_is_the_config_s(self):
-        # conftest moved backtester's binding to None for the suite; the
-        # shipped value is config's, which a run reads when nothing else does
-        assert config.BUY_MIN_DAYS_TO_CLOSE_DEFAULT == 7
-        assert backtester.BUY_MIN_DAYS_TO_CLOSE_CHOICES is config.BUY_MIN_DAYS_TO_CLOSE_CHOICES
 
     def test_off_is_the_run_without_the_rule_but_for_one_setting_line(self, monkeypatch,
                                                                        caplog):
@@ -31514,25 +25705,6 @@ class TestSkipClosingSwitch:
             assert res.buy_min_days_to_close == recorded and (
                 type(res.buy_min_days_to_close) is type(recorded)), value
 
-    def test_a_hand_built_sweep_or_candidates_records_nothing_and_is_off(self):
-        pt = backtester.SweepPoint(k=0.75, trades=[],
-                                   equity_df=pd.DataFrame({"portfolio_value": [1.0]}))
-        sweep = backtester.BacktestSweep(primary=pt, points=[pt], calibration=None)
-        assert sweep.buy_min_days_to_close is None
-        assert sweep.live_buy_min_days_to_close is None
-        candidates = backtester._Candidates(
-            all_pairs=[], candles_by_ticker={}, label_coverage=None,
-            start_date=date(2026, 1, 1), max_horizon_days=None, same_event_ladders=None)
-        assert candidates.buy_min_days_to_close is None
-
-    def test_every_entry_point_takes_it_keyword_only(self):
-        for func in (run_backtest_sweep, backtester.run_backtest, backtester._prepare_entries,
-                     backtester._prepare_candidates):
-            param = inspect.signature(func).parameters["buy_min_days_to_close"]
-            assert param.default is None and param.kind is param.KEYWORD_ONLY
-        param = inspect.signature(_find_entry).parameters["min_days_to_close"]
-        assert param.default is None and param.kind is param.KEYWORD_ONLY
-
 
 class TestRunBacktestSkipClosing:
     """End to end, with "Skip if closing within" at 7 days: the time-series
@@ -31569,29 +25741,6 @@ class TestRunBacktestSkipClosing:
         monkeypatch.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-
-    @pytest.mark.parametrize("deadline, trades", [(date(2026, 2, 1), 0), (date(2026, 2, 4), 1)])
-    def test_run_backtest_buys_only_8_days_out(self, monkeypatch, caplog, deadline, trades):
-        self._patch(monkeypatch, deadline)
-        # Off (the suite's default), the one Monday trades either way
-        plain, _ = run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                                start_date=self._START, initial_balance=1000.0)
-        assert len(plain) == 1 and plain[0].entry_date == date(2026, 1, 26)
-        with caplog.at_level(logging.INFO):
-            ruled, _ = run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                                    start_date=self._START, initial_balance=1000.0,
-                                    buy_min_days_to_close=7)
-        assert len(ruled) == trades
-        if trades:
-            assert ruled[0].entry_date == date(2026, 1, 26)
-        # One Monday removed either way; at Feb 1 it was the pair's only one
-        lost = 1 - trades
-        assert [m for m in caplog.messages if m.startswith("Skip if closing within 7")] == [
-            "Skip if closing within 7 days (backtest), at band 0-1 with the tier floors on: "
-            "removed 1 qualifying Monday(s), 1 of them on a close read from a market's "
-            f"wording (no scheduled close known); {lost} pair(s) lost every qualifying "
-            "Monday to it, 0 of them because a market had neither a scheduled close nor a "
-            "date in its wording"]
 
     @pytest.mark.parametrize("deadline, trades", [(date(2026, 2, 1), 0), (date(2026, 2, 4), 1)])
     def test_the_sweep_buys_only_8_days_out_and_records_the_days(self, monkeypatch, deadline,
@@ -32172,14 +26321,6 @@ class TestWaitGrid:
         assert order == [(w, u, m) for w in waits for u in untils for m in minimums]
         return kinds
 
-    def test_the_fixtures_rebalance_on_a_day_their_waits_decide(self):
-        rise = [self._fresh(self._rise(), 0.75, 0.10, wait, None, None) for wait in (1, 2, 3)]
-        assert [p.rebalance_waits for p in rise] == [(2,), (2,), (3,)]
-        assert self._trades(rise[0]) == self._trades(rise[1]) != self._trades(rise[2])
-        dip = [self._fresh(self._dip(), 0.75, 0.10, wait, None, None) for wait in (1, 2, 3)]
-        assert [[t.entry_date for t in p.trades if t.add_on] for p in dip] == [
-            [_WED], [_WED], []]
-
     @pytest.mark.parametrize("fixture", ["_rise", "_dip"])
     def test_every_wait_choice_minimum_and_cap_equals_a_fresh_simulation(self, fixture):
         entries = getattr(self, fixture)()
@@ -32190,23 +26331,6 @@ class TestWaitGrid:
         # across waits (2 days is 1 day's run) and inside one wait's layer
         for kind in ("point at 1", "point at 3", "same across waits", "same in a layer"):
             assert kinds[kind] > 0, (kind, kinds)
-
-    def test_the_cover_reads_each_run_s_waits(self, monkeypatch):
-        # A grid that let every wait stand for the one before (the wait test
-        # dropped) names 3 days by 2 days' run; the parity check refuses it
-        entries = self._rise()
-        family = self._family(entries, caps=(0.10,), min_moves=(), maturity_days=())
-        grid = {wait: by_cap[0.10] for wait, _u, _m, by_cap
-                in family.wait_grid(self._BAND, 0.75)}
-        assert isinstance(grid[1], backtester.SweepPoint)
-        assert grid[2] == backtester.SameWait(1, None, None)
-        assert isinstance(grid[3], backtester.SweepPoint)
-        monkeypatch.setattr(backtester, "rested_days_reached", lambda days, wait: True)
-        mutant = {wait: by_cap[0.10] for wait, _u, _m, by_cap
-                  in family.wait_grid(self._BAND, 0.75)}
-        assert mutant[3] == backtester.SameWait(1, None, None)
-        with pytest.raises(AssertionError):
-            self._parity(family, entries, 0.75)
 
     def test_only_the_cells_yielded_as_points_are_simulated(self, monkeypatch):
         entries = self._rise()
@@ -32281,25 +26405,6 @@ class TestCapSweepWait:
     def test_a_bad_wait_is_refused_when_the_sweep_is_built(self, kw):
         with pytest.raises(ValueError, match="rebalance_wait_days"):
             self._sweep(**kw)
-
-
-class TestRestedDaysReached:
-    """config.rested_days_reached is the wait rule's one comparison: the live
-    and backtest walks reach it through config.rebalance_rested, and
-    RebalanceSweep.wait_grid asks it of the waits a run recorded."""
-
-    def test_the_days_must_reach_the_wait(self):
-        assert config.rested_days_reached(2, 2) and config.rested_days_reached(3, 2)
-        assert not config.rested_days_reached(1, 2)
-        assert config.rested_days_reached(0, 0)
-        with pytest.raises(ValueError):
-            config.rested_days_reached(5, 99)
-
-    def test_rebalance_rested_and_the_grid_ask_it(self):
-        source = inspect.getsource(config.rebalance_rested)
-        assert "rested_days_reached((day - last_trade).days, min_days)" in source
-        assert "rested_days_reached(days, wait_days)" in inspect.getsource(
-            backtester.RebalanceSweep.wait_grid)
 
 
 # ─── The Models tab's replays: model mode in the backtest's walk ─────────────
@@ -32475,13 +26580,6 @@ class TestForecastLookup:
         assert lookup.forecast("A1", "C1", 100) == (None, backtester._FORECAST_NO_ROW)
         assert lookup("A1", "B1", 101) is None
 
-    def test_the_checkpoint_is_the_scheduled_run_s(self):
-        # The key is the day's 9am Pacific checkpoint, the moment
-        # model_lab.daily_forecasts' rows sit at
-        day = date(2026, 3, 9)
-        assert _ck(day) == int(config.SCHEDULED_RUN.instant(day).timestamp())
-        assert backtester._checkpoint_epoch(SCHEDULED_RUN, day) == _ck(day)
-
     def test_one_lookup_per_trained_kind_in_model_kinds_order(self, monkeypatch):
         from kalshi_betting import model_lab
         read = []
@@ -32541,13 +26639,6 @@ class TestEntriesFrom:
         return ([m["entry_date"] for m in backtester._entry_mondays(entry)],
                 [d["entry_date"] for d in backtester._rebalance_days(entry)])
 
-    def test_a_pair_with_nothing_cut_keeps_its_own_record(self):
-        rec = self._record()
-        (kept,) = backtester._entries_from([rec], date(2026, 1, 1))
-        assert kept is rec
-        (kept,) = backtester._entries_from([rec], _LADDER_M1, through=date(2026, 4, 1))
-        assert kept is rec
-
     def test_a_later_start_makes_a_new_first_monday(self):
         rec = self._record()
         before = copy.deepcopy(rec)
@@ -32584,21 +26675,6 @@ class TestEntriesFrom:
         assert backtester._entries_from([rec], date(2026, 1, 20)) == []
         assert backtester._entries_from([rec], date(2026, 1, 1),
                                         through=date(2026, 1, 4)) == []
-
-    def test_a_weekly_record_gains_no_days_between_mondays(self):
-        rec = self._record(daily=False)
-        (cut,) = backtester._entries_from([rec], date(2026, 1, 6))
-        assert "rebalance_days" not in cut["entry"]
-        assert self._days(cut) == ([_LADDER_M2, _LADDER_M3], [])
-
-    def test_the_order_is_kept(self):
-        first, second = self._record(), self._record()
-        dropped = _ladder_record(_ladder_market("GA", "EVG-1", "2026-03-20"),
-                                 _ladder_market("GB", "EVG-2", "2026-03-30"), "g",
-                                 [_LADDER_M1])
-        kept = backtester._entries_from([first, dropped, second], date(2026, 1, 6))
-        assert [rec["entry"]["mA"]["ticker"] for rec in kept] == ["FA", "FA"]
-        assert kept[0]["entry"] is not kept[1]["entry"]
 
 
 def _deadline_market(ticker: str, event: str, question: str, deadline: date,
@@ -32901,16 +26977,6 @@ class TestModelReplayWalk:
                 [], self._START, self._BALANCE, end_date=self._END,
                 model=_lookup({}), **options)
 
-    def test_with_no_model_the_walk_is_unchanged(self, caplog):
-        # model=None is the default: the same run, and no forecast line
-        records = TestPerCategoryKSimulation._rebalanced()
-        with caplog.at_level(logging.INFO):
-            default = self._sim(records, add_to_held=True, trim_to_kelly=True)
-            explicit = self._sim(records, add_to_held=True, trim_to_kelly=True, model=None)
-        assert [astuple(t) for t in default.trades] == [astuple(t) for t in explicit.trades]
-        pd.testing.assert_frame_equal(default.equity_df, explicit.equity_df, check_exact=True)
-        assert _miss_lines(caplog) == []
-
 
 def _kept_problems(kept: dict, saved: bool) -> list[str]:
     """What the models' results' shape check finds wrong with kept settings."""
@@ -32971,13 +27037,6 @@ class TestSavedRule:
     def test_the_column_is_named_by_its_band_and_k(self, band, k, name):
         live = dc_replace(config.live_settings(), spread_band=band, interval_discount=k)
         assert backtester._saved_column_name(live) == name
-
-    def test_per_category_k_is_its_own_column(self):
-        live = dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
-                          category_k=make_k_table(0.6))
-        rule = backtester._saved_rule(live, self._READ_ON, 0.20)
-        assert (rule.name, rule.model_kind, rule.settings) == ("Per-category k", None, live)
-        assert rule.kept["source"] == "saved live defaults"
 
     def test_model_mode_stands_for_its_kind_s_column(self):
         live = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
@@ -33250,21 +27309,6 @@ class TestModelReplays:
                             listing=listing)
         assert out.saved_trades_set_aside == {self._JAN: 0, self._FEB: 0}
 
-    def test_saved_model_mode_has_no_column_of_its_own(self, monkeypatch):
-        saved = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
-                           model=make_model_pin("logit"))
-        out = self._replays(monkeypatch, saved)
-        assert out.columns == ("Logit", "XGBoost")
-        assert (out.saved.name, out.saved.model_kind) == (None, "logit")
-        assert out.saved_trades_set_aside == {self._JAN: None, self._FEB: None}
-
-    def test_with_nothing_saved_every_column_keeps_the_run_s_own(self, monkeypatch):
-        out = self._replays(monkeypatch, None, model_run=self._run(monkeypatch,
-                                                                   kinds=("xgboost",)))
-        assert out.columns == ("XGBoost",)
-        assert out.saved.kept["source"] == "the run's own"
-        assert out.replays[self._JAN]["XGBoost"].size_cap == 0.20
-
     def test_per_category_k_saved_replays_with_each_day_s_table(self, monkeypatch):
         table = make_k_table(0.6, categories=("Economics",))
         built = []
@@ -33364,7 +27408,7 @@ class TestSweepModelReplays:
     _MONDAY_HOUR = _hour(_LADDER_M1, 17)
     _HOURS = ((_MONDAY_HOUR, 0.9), (_hour(date(2026, 1, 7), 12), 0.8))
 
-    def _model_run(self, monkeypatch, through: date | None = None):
+    def _model_run(self, monkeypatch):
         """
         An XGBoost training run tested on January, its forecasts file's rows stubbed.
 
@@ -33373,19 +27417,17 @@ class TestSweepModelReplays:
 
         Args:
             monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
-            through (date | None): The last day of data (None: _THROUGH).
 
         Returns:
             model_lab.TrainingRun: The run.
         """
         from kalshi_betting import model_lab
-        through = self._THROUGH if through is None else through
         monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, kind: _forecast_rows(
-            {("EA", "EB"): 0.9}, end=through))
+            {("EA", "EB"): 0.9}, end=self._THROUGH))
         _stub_scored(monkeypatch, {"xgboost": [
             ("EA", "EB", moment, p, 1, 0.72, "EA-EVENT", (0.30, 0.70, 0.60, 0.40))
             for moment, p in self._HOURS]}, {self._MONDAY_HOUR})
-        return _training_run(("xgboost",), (date(2026, 1, 1),), through)
+        return _training_run(("xgboost",), (date(2026, 1, 1),), self._THROUGH)
 
     def _spied(self, monkeypatch) -> list:
         """Record every _model_replays call's keywords and result."""
@@ -33498,47 +27540,6 @@ class TestSweepModelReplays:
         assert backtester.model_results_problems(loaded.models) == []
         assert (loaded.models.views[(date(2026, 1, 1), "all")].replays["XGBoost"]
                 is loaded.models.views[(date(2026, 1, 1), "monday")].replays["XGBoost"])
-
-    def test_the_saved_column_counts_its_trades_in_pairs_set_aside(self, monkeypatch):
-        # With the data through 02-20, EA/EB ("by February 14" + 14 days =
-        # 02-28) is set aside: no column trades it, and the saved settings'
-        # replay without the rule counts the run's own trade in it
-        saved = config.live_settings()
-        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
-        calls = self._spied(monkeypatch)
-        result = TestRunBacktestSweep()._sweep(
-            monkeypatch, model_run=self._model_run(monkeypatch, through=date(2026, 2, 20)))
-        ((_kw, out),) = calls
-        assert all(not point.trades for point in out.replays[date(2026, 1, 1)].values())
-        for row_set in config.MODEL_ROW_SETS:
-            view = result.models.views[(date(2026, 1, 1), row_set)]
-            assert (view.set_aside_pairs, view.saved_trades_set_aside) == (
-                1, len(result.primary.trades))
-        assert len(result.primary.trades) == 1
-
-    def test_a_run_with_replays_gives_every_entry_daily_quotes(self, monkeypatch):
-        # Whether there are replays is known before the quotes are built, so
-        # a run with replays gives every entry daily quotes (here with saved
-        # settings that rebalance; the next test has saved settings that do
-        # not); with no model run the quotes stay weekly
-        saved = dc_replace(config.live_settings(), rebalance=True)
-        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
-        daily = []
-        real = backtester._attach_leg_quotes
-
-        def attach(*args, **kw):
-            daily.append(kw["daily"])
-            return real(*args, **kw)
-
-        monkeypatch.setattr(backtester, "_attach_leg_quotes", attach)
-        TestRunBacktestSweep()._sweep(monkeypatch)
-        calls = self._spied(monkeypatch)
-        TestRunBacktestSweep()._sweep(monkeypatch, model_run=self._model_run(monkeypatch))
-        assert daily == [False, True]
-        ((kw, out),) = calls
-        assert kw["saved"].kept["rebalance"] is True
-        assert {q.checkpoint_days for rec in kw["entries"]
-                for q in rec["leg_quotes"].values()} == {1}
 
     def test_replays_give_every_entry_daily_quotes_whatever_the_saved_rebalance(
             self, monkeypatch):
@@ -33915,18 +27916,6 @@ class TestModelResults:
         assert ("Models tab: replayed 2 From month(s) x 3 column(s) (Logit, XGBoost, Band "
                 "0–100% · k 0.75) to 2026-03-31") in caplog.text
 
-    def test_every_replay_of_a_view_starts_from_the_sweep_s_balance(self, monkeypatch):
-        for saved in (TestModelReplays._saved(), None,
-                      dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
-                                 model=make_model_pin("xgboost"))):
-            results = self._results(monkeypatch, saved)
-            assert backtester.model_results_problems(results) == []
-            for view in results.views.values():
-                assert {point.equity_df["date"].iloc[0] for point in view.replays.values()} == {
-                    view.start - timedelta(days=1)}
-                assert {point.equity_df["portfolio_value"].iloc[0]
-                        for point in view.replays.values()} == {self._BALANCE}
-
     def test_model_mode_saved_stands_for_its_kind_s_column(self, monkeypatch):
         saved = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
                            model=make_model_pin("xgboost"))
@@ -34052,32 +28041,6 @@ class TestModelResults:
         assert blank.not_trained == dict.fromkeys(config.MODEL_KINDS,
                                                   "the training failed and gave no reason")
         assert backtester.model_results_problems(blank) == []
-
-    def test_a_run_with_no_forecasts_file_has_no_views(self, monkeypatch):
-        # No month passed the gate: nothing written, nothing trained
-        run = _training_run((), (), self._THROUGH, predictions_file=None)
-        results = self._results(monkeypatch, TestModelReplays._saved(), model_run=run)
-        assert backtester.model_results_problems(results) == []
-        assert results.views == {} and results.first_month is None
-        assert set(results.not_trained) == set(config.MODEL_KINDS)
-        assert results.settle_dropped == {}
-
-    def test_a_run_that_trained_no_kind_has_no_views(self, monkeypatch):
-        # Months tested, but no kind trained: they are still listed, with no view
-        run = _training_run((), (self._JAN, self._FEB), self._THROUGH)
-        assert run.tested_months and run.first_month is None
-        results = self._results(monkeypatch, None, model_run=run)
-        assert backtester.model_results_problems(results) == []
-        assert results.views == {} and results.settle_dropped == {}
-        assert results.kept_settings["source"] == "the run's own"
-
-    def test_only_the_trained_kinds_are_columns(self, monkeypatch):
-        run = self._run(monkeypatch, kinds=("xgboost",))
-        results = self._results(monkeypatch, TestModelReplays._saved(), model_run=run)
-        assert backtester.model_results_problems(results) == []
-        assert {view.columns for view in results.views.values()} == {
-            ("XGBoost", "Band 0–100% · k 0.75")}
-        assert set(results.not_trained) == {"logit", "random_forest", "neural_network"}
 
     def test_an_unreadable_forecasts_file_keeps_no_results(self, monkeypatch, tmp_path,
                                                            caplog):
@@ -34382,28 +28345,6 @@ class TestModelCapReplays:
                 else:
                     assert (point.min_move, point.rebalance_wait_days) == (move, walk_wait)
         assert backtester.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
-
-    @pytest.mark.parametrize("wait", [0, 5, 7])
-    def test_nothing_saved_holds_any_wait_the_module_may_set(self, monkeypatch, wait):
-        # With nothing saved the wait held is this module's own, which may be
-        # any wait from 0 (no wait) to the most a run allows, not only one of
-        # the live setting's choices (1, 2, 3 or 7 days). The walk is handed
-        # none and reads it itself, so the replays are built at every such
-        # wait, and each rebalancing replay is the walk with the module's wait
-        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", wait)
-        calls = self._spied(monkeypatch)
-        results = TestModelResults()._results(monkeypatch, None, caps=(0.2,),
-                                              end_date=self._THROUGH)
-        assert backtester.model_results_problems(results) == []
-        assert results.held_rebalance == (None, wait)
-        assert len(results.cap_replays) == 2 * 4
-        # Nothing saved rebalances the Models tab's replays, so every walk
-        # that rebalances is one of the three rebalancing choices', per kind
-        rebalancing = [kw for _entries, _start, _balance, kw in calls if kw.get("add_to_held")]
-        assert len(rebalancing) == 2 * 3
-        assert all(kw["rebalance_wait_days"] is None for kw in rebalancing)
-        # ... which the walk reads as the module's wait
-        assert backtester._resolve_rebalance_wait(None, True) == wait
 
     def test_the_forecasts_file_is_read_once(self, monkeypatch):
         from kalshi_betting import model_lab

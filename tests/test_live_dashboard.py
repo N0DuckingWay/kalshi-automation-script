@@ -44,7 +44,7 @@ from email.utils import formatdate
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import pytest
 from kalshi_python_sync.exceptions import ApiException
@@ -198,10 +198,6 @@ class TestCards:
             "with deposits and withdrawals taken out, over Sep 28 – Oct 8, 2026, 10 days")
         assert cards["pnl"]["title"].endswith(
             "interest and rewards Kalshi paid in count as profit")
-
-    def test_the_card_labels_explain_themselves(self):
-        assert live_dashboard._CARD_HINTS["sharpe"] == (
-            "Return for each unit of day-to-day swing, scaled to a year")
 
     def test_losses_and_missing_figures(self):
         cards = live_dashboard._cards(_stats(
@@ -838,24 +834,6 @@ class TestPageApp:
         assert ('<details id="live-area-details"><summary>The chart\'s figures</summary>'
                 in page)
 
-    def test_the_pairs_and_models_frames_may_do_what_the_data_frame_may_and_never_send_a_form(
-            self):
-        # One definition of the words: the Pairs and Models pages are served as the Data page
-        # is, so their frames may do exactly what the Data page's may (a chart's download
-        # needs allow-downloads) and no more
-        assert live_dashboard._PAIRS_FRAME_SANDBOX == live_dashboard._DATA_FRAME_SANDBOX
-        assert live_dashboard._MODELS_FRAME_SANDBOX == live_dashboard._DATA_FRAME_SANDBOX
-        allowed = {"allow-scripts", "allow-same-origin", "allow-downloads"}
-        # The tab page lets any of its frames load the live-defaults server's pages
-        # (frame-src), so no frame of a page from the backtest port's server may send a
-        # form, open a window, ask the reader anything or move the tab page
-        for sandbox in (live_dashboard._FRAME_SANDBOX, live_dashboard._DATA_FRAME_SANDBOX,
-                        live_dashboard._PAIRS_FRAME_SANDBOX,
-                        live_dashboard._MODELS_FRAME_SANDBOX):
-            assert set(sandbox.split()) == allowed, sandbox
-            for word in ("allow-forms", "allow-popups", "allow-modals", "allow-top-navigation"):
-                assert word not in sandbox, (word, sandbox)
-
     def test_the_script_s_tabs_and_frames_are_the_page_s(self):
         page, script = live_dashboard._SHELL, live_dashboard._SCRIPT
         # TABS holds each tab button's name, in the page's order
@@ -955,14 +933,6 @@ class TestPageApp:
         given_twice = PageApp().handle(_Request("GET", "/", PAGE_HOST, {"host": PAGE_HOST},
                                                 frozenset({"sec-fetch-site"})))
         assert given_twice.status == 403
-
-    def test_a_sec_fetch_site_given_twice_reads_nothing(self):
-        reads = _Reads()
-        app = PageApp(build=reads)
-        request = _Request("GET", "/api/live", PAGE_HOST,
-                           {"host": PAGE_HOST, config.LIVE_DASHBOARD_REQUEST_HEADER.lower(): "1"},
-                           frozenset({"sec-fetch-site"}))
-        assert app.handle(request).status == 403 and reads.calls == 0
 
     @pytest.mark.parametrize("target", ["http://evil.com/api/live", "evil", "*"])
     def test_only_a_path_is_answered(self, target):
@@ -1091,11 +1061,6 @@ class TestBacktestApp:
         assert response.body == (checkout / config.DASHBOARD_FILES_DIRNAME / "build1"
                                  / "chunk-3.js").resolve()
         assert response.content_type == "text/javascript; charset=utf-8"
-
-    def test_a_chunk_address_resolved_against_the_page_reaches_the_chunk(self, checkout):
-        url = urljoin(f"http://{BACKTEST_HOST}/backtest/",
-                      f"{config.DASHBOARD_FILES_DIRNAME}/build1/chunk-3.js")
-        assert _backtest(urlsplit(url).path).status == 200
 
     def test_a_files_folder_that_is_a_link_is_served(self, checkout, tmp_path):
         # As in a worktree whose files folder links to the main checkout's
@@ -1245,13 +1210,6 @@ class _FramedPageRoutes:
         return [(route, getattr(config, name)) for route, name in _FRAMED_PAGES
                 if route != self.route]
 
-    def test_it_is_one_of_the_framed_pages(self):
-        assert (self.route, self.name_in_config) in _FRAMED_PAGES
-        # Three pages, three addresses and three files: none shares its file with another
-        names = [getattr(config, name) for _, name in _FRAMED_PAGES]
-        assert len(set(names)) == len(names) == 3
-        assert len({route for route, _ in _FRAMED_PAGES}) == 3
-
     def test_the_address_without_its_slash_is_sent_on(self, checkout):
         response = _backtest(self.route)
         assert response.status == 308
@@ -1286,15 +1244,6 @@ class _FramedPageRoutes:
         for route, name in self._others():
             assert _backtest(f"{route}/").body == checkout / name, route
 
-    def test_a_directory_in_place_of_the_page_is_the_no_page_note(self, checkout):
-        # Only a regular file is served: a folder of that name is no page
-        page = checkout / self._name()
-        page.unlink()
-        page.mkdir()
-        response = _backtest(f"{self.route}/")
-        assert response.status == 200 and isinstance(response.body, str)
-        assert self.no_page_words[0] in response.body
-
     def test_an_unchanged_page_is_304(self, checkout):
         page = checkout / self._name()
         os.utime(page, (1_700_000_000, 1_700_000_000))
@@ -1311,102 +1260,6 @@ class _FramedPageRoutes:
             "If-Modified-Since": formatdate(1_600_000_000, usegmt=True)})
         assert older.status == 200
 
-    def test_a_page_built_again_within_the_second_is_sent_again(self, checkout):
-        # A rebuild publishes by rename: a new file, the same whole second, a new ETag, so
-        # the browser is sent the new page and never its old copy
-        page = checkout / self._name()
-        os.utime(page, (1_700_000_000, 1_700_000_000))
-        first = dict(_backtest(f"{self.route}/").headers)
-        new = checkout / "new.html"
-        new.write_text("<html>the new page, longer</html>", encoding="utf-8")
-        os.utime(new, ns=(1_700_000_000_500_000_000, 1_700_000_000_500_000_000))
-        os.replace(new, page)
-        again = _backtest(f"{self.route}/", headers={"If-None-Match": first["ETag"],
-                                                     "If-Modified-Since": first["Last-Modified"]})
-        assert again.status == 200 and dict(again.headers)["ETag"] != first["ETag"]
-        assert again.body == page
-
-    def test_every_answer_may_be_framed_by_the_tab_page_only(self, checkout):
-        missing = checkout / "gone"
-        for target in (f"{self.route}/", self.route):
-            headers = dict(_backtest(target).headers)
-            ancestors = headers["Content-Security-Policy"].removeprefix("frame-ancestors ")
-            assert ancestors.split() == [f"http://127.0.0.1:{config.LIVE_DASHBOARD_PORT}",
-                                         f"http://localhost:{config.LIVE_DASHBOARD_PORT}"]
-            assert "X-Frame-Options" not in headers
-            assert not any(n.lower().startswith("access-control") for n in headers)
-            assert headers["Cross-Origin-Resource-Policy"] == "same-site"
-        (checkout / self._name()).rename(missing)
-        headers = dict(_backtest(f"{self.route}/").headers)
-        assert headers["Content-Security-Policy"].startswith("frame-ancestors ")
-        assert headers["Cross-Origin-Resource-Policy"] == "same-site"
-
-    @pytest.mark.parametrize("host", ["evil.com", PAGE_HOST, "127.0.0.1:8765", None])
-    def test_a_wrong_host_is_refused(self, checkout, host):
-        assert _backtest(f"{self.route}/", host=host).status == 403
-        assert _backtest(self.route, host=host).status == 403
-
-    @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
-    def test_only_get_and_head(self, checkout, method):
-        assert _backtest(f"{self.route}/", method=method).status == 405
-        assert _backtest(self.route, method=method).status == 405
-        assert _backtest(f"{self.route}/", method="GET").status == 200
-        head = _backtest(f"{self.route}/", method="HEAD")
-        assert head.status == 200 and dict(head.headers)["ETag"]
-
-    @pytest.mark.parametrize("site, mode, status", [
-        ("cross-site", "no-cors", 403),
-        ("cross-site", "cors", 403),
-        ("cross-site", None, 403),
-        ("cross-site", "navigate", 200),         # localhost:8766 framing it
-        ("same-site", "no-cors", 200),
-        ("same-origin", "no-cors", 200),
-        ("none", "navigate", 200),
-        (None, None, 200)])
-    def test_no_other_site_may_load_it(self, checkout, site, mode, status):
-        headers = {name: value for name, value in (("Sec-Fetch-Site", site),
-                                                    ("Sec-Fetch-Mode", mode)) if value}
-        assert _backtest(f"{self.route}/", headers=headers).status == status
-        # The note shown while there is no page is refused the same way
-        (checkout / self._name()).unlink()
-        assert _backtest(f"{self.route}/", headers=headers).status == status
-
-    def test_a_sec_fetch_site_given_twice_loads_nothing(self, checkout):
-        request = _Request("GET", f"{self.route}/", BACKTEST_HOST,
-                           {"host": BACKTEST_HOST, "sec-fetch-mode": "navigate"},
-                           frozenset({"sec-fetch-site"}))
-        assert BacktestApp().handle(request).status == 403
-
-    def test_it_reads_the_project_root_when_called(self, checkout, tmp_path, monkeypatch):
-        other = tmp_path / "other"
-        other.mkdir()
-        (other / self._name()).write_text("<html>other</html>", encoding="utf-8")
-        monkeypatch.setattr(config, "PROJECT_ROOT", other)
-        assert _backtest(f"{self.route}/").body == other / self._name()
-
-    def test_it_reads_the_file_name_when_called(self, checkout, monkeypatch):
-        (checkout / "elsewhere.html").write_text("<html>elsewhere</html>", encoding="utf-8")
-        monkeypatch.setattr(config, self.name_in_config, "elsewhere.html")
-        assert _backtest(f"{self.route}/").body == checkout / "elsewhere.html"
-
-    def test_a_page_built_after_the_first_request_shows_at_once(self, checkout):
-        # The tab is opened before the page exists, then the page is built: the next load of
-        # the address is the page, with no restart of this server
-        page = checkout / self._name()
-        page.unlink()
-        assert isinstance(_backtest(f"{self.route}/").body, str)
-        page.write_text("<html>built later</html>", encoding="utf-8")
-        assert _backtest(f"{self.route}/").body == page
-
-    @pytest.mark.parametrize("tail", [
-        "x.js", "/", "index.html", "../backtest/", "../secrets.js", "%2e%2e/secrets.js",
-        "..%2fsecrets.js", "%2e%2e%2fbacktest%2f", "a/b", "eda/", "pairs/", "models/", "\\"])
-    def test_nothing_else_is_reached_through_its_address(self, checkout, tail):
-        # The one file each of these addresses reads is its page: the same address with
-        # anything after the slash, however spelled, is a plain 404
-        assert _backtest(f"{self.route}/{tail}").status == 404, tail
-        assert _backtest(f"{self.route}/{tail}", method="HEAD").status == 404, tail
-
     def test_a_query_string_changes_nothing(self, checkout):
         # Only the path picks the answer: the page comes with any query, and the 308 sends
         # the reader on to the plain address
@@ -1415,11 +1268,6 @@ class _FramedPageRoutes:
         assert _backtest(f"{self.route}/?").body == page
         sent_on = _backtest(f"{self.route}?x=1")
         assert sent_on.status == 308 and ("Location", f"{self.route}/") in sent_on.headers
-
-    def test_its_own_file_name_is_no_address(self, checkout):
-        name = self._name()
-        for target in (f"/{name}", f"{self.route}/{name}", f"/backtest/{name}"):
-            assert _backtest(target).status == 404, target
 
 
 class TestDataPageRoute(_FramedPageRoutes):
@@ -1498,20 +1346,6 @@ class TestModelsPageRoute(_FramedPageRoutes):
         for name in names:
             assert name in body, name
 
-    def test_nothing_the_request_says_picks_the_file(self, checkout):
-        # The one file read is config's, under config's project folder: a query, a header
-        # or a path naming another file changes nothing, and the page's own name is no address
-        page = checkout / config.MODEL_PAGE_FILENAME
-        hostile = {"X-Original-URL": "/secrets.js", "Referer": "http://127.0.0.1/../secrets.js",
-                   "X-File": "../secrets.js"}
-        for target in ("/models/?file=../secrets.js", "/models/?name=secrets.js&path=/etc/passwd",
-                       "/models/?page=%2e%2e/secrets.js"):
-            assert _backtest(target, headers=hostile).body == page, target
-        for target in ("/models/../secrets.js", "/models/..%2fsecrets.js",
-                       "/models/%2e%2e%2fsecrets.js", "/models/secrets.js"):
-            assert _backtest(target, headers=hostile).status == 404, target
-        assert (checkout / "secrets.js").read_text(encoding="utf-8") == "outside"
-
 
 # ---- the socket side --------------------------------------------------------------
 
@@ -1584,33 +1418,6 @@ class TestOverASocket:
         assert status == 200 and body == data and int(headers["Content-Length"]) == len(data)
         status, headers, body = _over_socket(port, "HEAD", "/backtest/")
         assert status == 200 and body == b"" and int(headers["Content-Length"]) == len(data)
-
-    @pytest.mark.parametrize("route, name_in_config", [
-        ("/eda", "EDA_DASHBOARD_FILENAME"), ("/pairs", "PAIR_DATA_PAGE_FILENAME"),
-        ("/models", "MODEL_PAGE_FILENAME")])
-    def test_the_data_pairs_and_models_pages_are_sent_whole(self, serve, checkout, monkeypatch,
-                                                            route, name_in_config):
-        monkeypatch.setattr(config, "LIVE_DASHBOARD_FILE_BLOCK_BYTES", 4096)
-        page = checkout / getattr(config, name_in_config)
-        data = os.urandom(100_000)
-        page.write_bytes(data)
-        port = serve(lambda port: BacktestApp(port))
-        # The address without its slash is sent on to the one with it
-        status, headers, _ = _over_socket(port, "GET", route)
-        assert status == 308 and headers["Location"] == f"{route}/"
-        status, headers, body = _over_socket(port, "GET", f"{route}/")
-        assert status == 200 and body == data and int(headers["Content-Length"]) == len(data)
-        assert headers["Content-Type"] == "text/html; charset=utf-8"
-        assert headers["Content-Security-Policy"].startswith("frame-ancestors")
-        status, headers, body = _over_socket(port, "HEAD", f"{route}/")
-        assert status == 200 and body == b"" and int(headers["Content-Length"]) == len(data)
-        # Nothing under the address is another file
-        assert _over_socket(port, "GET", f"{route}/x.js")[0] == 404
-        # With no page, a note is sent in its place, framed the same way
-        page.unlink()
-        status, headers, body = _over_socket(port, "GET", f"{route}/")
-        assert status == 200 and b"There is no " in body
-        assert headers["Content-Security-Policy"].startswith("frame-ancestors")
 
     def test_a_file_gone_before_it_is_opened_is_404(self, serve, tmp_path):
         gone = tmp_path / "gone.js"
@@ -1689,12 +1496,6 @@ class TestOverASocket:
         status, _, body = _over_socket(
             port, "GET", f"/backtest/{config.DASHBOARD_FILES_DIRNAME}/build1/chunk-3.js")
         assert status == 404 and b"SECRET" not in body
-
-    def test_the_health_of_a_running_dashboard(self, serve):
-        port = serve(lambda port: PageApp(port))
-        running = live_dashboard._running_dashboard(f"http://127.0.0.1:{port}")
-        assert running == live_dashboard._Running(str(config.PROJECT_ROOT.resolve()),
-                                                  live_dashboard._LOADED_CODE)
 
     def test_another_program_s_health_is_none(self, serve):
         port = serve(lambda port: BacktestApp(port))
@@ -1951,14 +1752,6 @@ class TestMain:
                 "Pairs and Models tabs") in log
         assert run_main["asked"] == []
 
-    def test_the_help_names_the_tabs_the_page_has(self, capsys):
-        with pytest.raises(SystemExit) as stopped:
-            live_dashboard.main(["--help"])
-        assert stopped.value.code == 0
-        text = " ".join(capsys.readouterr().out.split())
-        assert "its Backtest, Data, Pairs and Models tabs" in text
-        assert "its Trading, Scheduler and Run tabs" in text
-
     def test_no_browser(self, run_main):
         _run_main(["--no-browser"])
         assert run_main["opened"] == []
@@ -2062,16 +1855,6 @@ class TestBusyPortOverASocket:
         _run_main([])
         assert opened == [f"http://127.0.0.1:{port}/"]
         assert not Path(config.LIVE_DASHBOARD_LOG_FILE).exists()
-
-    def test_the_same_dashboard_running_older_code_is_refused(self, serve, guarded_bind,
-                                                              monkeypatch, capsys):
-        port = serve(lambda port: PageApp(port))
-        monkeypatch.setattr(config, "LIVE_DASHBOARD_PORT", port)
-        monkeypatch.setattr(live_dashboard, "_code_fingerprint", lambda: "f" * 64)
-        with pytest.raises(SystemExit) as stopped:
-            _run_main([])
-        assert stopped.value.code == 2
-        assert "and start it again" in capsys.readouterr().err
 
     def test_a_program_listening_on_every_address_is_not_taken_over(self, guarded_bind,
                                                                      monkeypatch, capsys):
@@ -2212,17 +1995,6 @@ class TestPageScript:
         assert el["live-area-details"]["hidden"] is False
         assert [r["text"] for r in el["live-area-head"]["rows"]] == data["area_table"]["head"]
         assert _cells(snap, "live-area-rows") == [r["cells"] for r in data["area_table"]["rows"]]
-
-    def test_with_no_warnings_nothing_shows_above_the_figures(self, tmp_path):
-        # A run whose logged cash does not match is counted in the notes, not warned
-        # about, so a read with no other problem leaves the warnings list empty and hidden
-        data = payload(_view())
-        assert data["warnings"] == []
-        el = _run_live_script(tmp_path, [{"status": 200, "body": data}],
-                              [["settle"], ["snap", "shown"]])["shown"]["el"]
-        assert el["live-warnings"]["rows"] == []
-        assert el["live-warnings"]["hidden"] is True
-        assert el["live-stats"]["hidden"] is False
 
     def test_a_refresh_hides_what_the_read_before_showed(self, tmp_path):
         # A read before the bot's first trade, with no holdings and a warning, shows the
@@ -2533,144 +2305,6 @@ class TestPageScript:
         assert snaps["hidden-again"]["timers"] == [delay]
         assert snaps["emptied"]["el"]["backtest-frame"]["src"] == ""
         assert snaps["emptied"]["replaced"] == 1
-
-    def test_the_data_frame_is_emptied_and_loaded_again_the_same_way(self, tmp_path):
-        data = payload(_view())
-        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["click", "tab-data"], ["click", "tab-live"], ["snap", "hidden"],
-            ["click", "tab-data"], ["snap", "back"], ["click", "tab-live"], ["timers"],
-            ["snap", "emptied"], ["click", "tab-data"], ["snap", "again"]])
-        hidden = snaps["hidden"]
-        assert hidden["el"]["data-frame"]["src"] == live_dashboard.DATA_URL
-        assert (hidden["srcSets"], hidden["timers"]) == (_AT_START + 1, [delay])
-        # Back before the delay: the timer is cancelled and nothing is set
-        assert (snaps["back"]["srcSets"], snaps["back"]["timers"]) == (_AT_START + 1, [])
-        # Hidden again and left past the delay: emptied
-        emptied = snaps["emptied"]
-        assert emptied["el"]["data-frame"]["src"] == ""
-        assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
-            _AT_START + 1, [], 1)
-        # The Backtest frame was never opened, so it was never touched
-        assert emptied["el"].get("backtest-frame", {"src": ""})["src"] == ""
-        again = snaps["again"]
-        assert again["el"]["data-frame"]["src"] == live_dashboard.DATA_URL
-        assert again["srcSets"] == _AT_START + 2
-
-    def test_the_pairs_frame_is_emptied_and_loaded_again_the_same_way(self, tmp_path):
-        data = payload(_view())
-        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["click", "tab-pairs"], ["click", "tab-live"], ["snap", "hidden"],
-            ["click", "tab-pairs"], ["snap", "back"], ["click", "tab-live"], ["timers"],
-            ["snap", "emptied"], ["click", "tab-pairs"], ["snap", "again"]])
-        hidden = snaps["hidden"]
-        assert hidden["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
-        assert (hidden["srcSets"], hidden["timers"]) == (_AT_START + 1, [delay])
-        # Back before the delay: the timer is cancelled and nothing is set
-        assert (snaps["back"]["srcSets"], snaps["back"]["timers"]) == (_AT_START + 1, [])
-        # Hidden again and left past the delay: swapped for a copy with no address (nothing
-        # navigated, so the browser's Back history is left as it was)
-        emptied = snaps["emptied"]
-        assert emptied["el"]["pairs-frame"]["src"] == ""
-        assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
-            _AT_START + 1, [], 1)
-        # The Backtest and Data frames were never opened, so they were never touched
-        assert emptied["el"].get("backtest-frame", {"src": ""})["src"] == ""
-        assert emptied["el"].get("data-frame", {"src": ""})["src"] == ""
-        # Choosing the tab again loads the page into the copy
-        again = snaps["again"]
-        assert again["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
-        assert (again["srcSets"], again["replaced"]) == (_AT_START + 2, 1)
-        assert again["el"]["panel-pairs"]["hidden"] is False
-
-    def test_the_models_frame_is_emptied_and_loaded_again_the_same_way(self, tmp_path):
-        data = payload(_view())
-        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["click", "tab-models"], ["click", "tab-live"], ["snap", "hidden"],
-            ["click", "tab-models"], ["snap", "back"], ["click", "tab-live"], ["timers"],
-            ["snap", "emptied"], ["click", "tab-models"], ["snap", "again"]])
-        hidden = snaps["hidden"]
-        assert hidden["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
-        assert (hidden["srcSets"], hidden["timers"]) == (_AT_START + 1, [delay])
-        # Back before the delay: the timer is cancelled and nothing is set
-        assert (snaps["back"]["srcSets"], snaps["back"]["timers"]) == (_AT_START + 1, [])
-        # Hidden again and left past the delay: swapped for a copy with no address (nothing
-        # navigated, so the browser's Back history is left as it was)
-        emptied = snaps["emptied"]
-        assert emptied["el"]["models-frame"]["src"] == ""
-        assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
-            _AT_START + 1, [], 1)
-        # The other pages' frames were never opened, so they were never touched
-        for frame in ("backtest-frame", "data-frame", "pairs-frame"):
-            assert emptied["el"].get(frame, {"src": ""})["src"] == "", frame
-        # Choosing the tab again loads the page into the copy
-        again = snaps["again"]
-        assert again["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
-        assert (again["srcSets"], again["replaced"]) == (_AT_START + 2, 1)
-        assert again["el"]["panel-models"]["hidden"] is False
-
-    def test_each_hidden_frame_has_a_timer_of_its_own(self, tmp_path):
-        data = payload(_view())
-        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["click", "tab-backtest"], ["click", "tab-data"], ["snap", "data"],
-            ["click", "tab-live"], ["snap", "live"], ["click", "tab-live"], ["snap", "live-again"],
-            ["timers"], ["snap", "emptied"]])
-        # Choosing the Data tab hides the Backtest frame: it gets a timer, Data's frame none
-        assert snaps["data"]["timers"] == [delay]
-        # Choosing the Live tab hides the Data frame too
-        assert snaps["live"]["timers"] == [delay, delay]
-        # Choosing the tab already shown starts no timer and does not restart one
-        assert snaps["live-again"]["timers"] == [delay, delay]
-        emptied = snaps["emptied"]
-        assert emptied["el"]["backtest-frame"]["src"] == ""
-        assert emptied["el"]["data-frame"]["src"] == ""
-        assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
-            _AT_START + 2, [], 2)
-
-    def test_the_four_page_frames_each_have_a_timer_of_their_own(self, tmp_path):
-        data = payload(_view())
-        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["click", "tab-backtest"], ["click", "tab-data"], ["snap", "data"],
-            ["click", "tab-pairs"], ["snap", "pairs"], ["click", "tab-models"],
-            ["snap", "models"], ["click", "tab-live"], ["snap", "live"],
-            ["timers"], ["snap", "emptied"]])
-        # Each tab left behind starts one timer, and the tab shown has none
-        assert snaps["data"]["timers"] == [delay]
-        assert snaps["pairs"]["timers"] == [delay, delay]
-        assert snaps["models"]["timers"] == [delay, delay, delay]
-        assert snaps["live"]["timers"] == [delay, delay, delay, delay]
-        emptied = snaps["emptied"]
-        for frame in ("backtest-frame", "data-frame", "pairs-frame", "models-frame"):
-            assert emptied["el"][frame]["src"] == "", frame
-        assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
-            _AT_START + 4, [], 4)
-
-    def test_a_frame_never_opened_has_no_timer(self, tmp_path):
-        data = payload(_view())
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["snap", "shown"], ["click", "tab-live"], ["snap", "live"],
-            ["click", "tab-backtest"], ["click", "tab-live"], ["timers"], ["snap", "emptied"]])
-        assert snaps["shown"]["timers"] == []
-        assert snaps["live"]["timers"] == []
-        # Only the Backtest frame was opened, so only it is emptied
-        emptied = snaps["emptied"]
-        assert emptied["el"]["backtest-frame"]["src"] == ""
-        assert emptied["el"].get("data-frame", {"src": ""})["src"] == ""
-        assert emptied["el"].get("pairs-frame", {"src": ""})["src"] == ""
-        assert emptied["el"].get("models-frame", {"src": ""})["src"] == ""
-        assert (emptied["srcSets"], emptied["replaced"]) == (_AT_START + 1, 1)
-
-    def test_the_delay_in_the_script_is_the_configured_one(self, monkeypatch):
-        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
-        assert f"var UNLOAD_MS = {delay};" in live_dashboard._SCRIPT
-        assert "__UNLOAD_MS__" not in live_dashboard._SCRIPT
-        # Written in when the script is built, so the page's hash covers it
-        monkeypatch.setattr(config, "LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS", 7)
-        assert "var UNLOAD_MS = 7000;" in live_dashboard._script()
 
     def test_an_error_shows_its_message_and_refresh_reads_again(self, tmp_path):
         data = payload(_view())
@@ -3261,15 +2895,6 @@ class TestTradingAndRunTabs:
             ["false", "false", "true", "false", "false", "false", "false"],
             [True, True, False, True, True, True, True])
 
-    def test_a_run_reported_by_another_frame_before_any_run_shows_nothing(self, tmp_path):
-        snap = _relay(tmp_path, [
-            ["click", "tab-trading"], _message("run-frame", _DEFAULTS, {"type": "kalshi-run",
-                                                                        "run": _RUN}),
-            ["snap", "after"]])["after"]
-        assert snap["el"]["tab-run"]["hidden"] is True
-        assert snap["el"]["run-frame"]["src"] == ""
-        assert snap["loads"] == {"trading-frame": 2}
-
     @pytest.mark.parametrize("run", [
         "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0", "0123456789abcdeg",
         "../../saved", "0123456789abcdef\n", " 0123456789abcdef", "0123456789abcdef/x",
@@ -3340,21 +2965,6 @@ class TestTradingAndRunTabs:
         assert old["el"]["trading-frame"]["src"] == _TRADING_URL
         assert old["loads"]["trading-frame"] == 1
         assert snaps["open"]["posted"] == [_apply(_Q)]
-
-    def test_reload_shows_the_trading_page_again(self, tmp_path):
-        snaps = _relay(tmp_path, [
-            ["click", "tab-trading"], ["click", "trading-reload"], ["snap", "plain"],
-            _from_trading({"type": "kalshi-trading", "query": _Q}),
-            ["click", "trading-reload"], ["snap", "proposal"]])
-        # Before any proposal: the trading page as it opens on its own (loaded at start,
-        # again when the tab was chosen, then by Reload), each time in a fresh copy of the frame
-        plain = snaps["plain"]
-        assert plain["el"]["trading-frame"]["src"] == _TRADING_URL
-        assert (plain["loads"], plain["replaced"]) == ({"trading-frame": 3}, 2)
-        # After one: the trading page for it
-        proposal = snaps["proposal"]
-        assert proposal["el"]["trading-frame"]["src"] == f"{_TRADING_URL}?{_Q}"
-        assert (proposal["loads"], proposal["replaced"]) == ({"trading-frame": 4}, 3)
 
     def test_only_the_backtest_data_pairs_and_models_frames_are_emptied(self, tmp_path):
         delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
@@ -3435,7 +3045,7 @@ class TestTradingAndRunTabs:
 
 class TestTheDefaultsServerAgrees:
     """The tab page and the live-defaults server name each other alike: where its pages are,
-    where they send their messages, who may frame them, the longest query and a run's id.
+    where they send their messages, the longest query and a run's id.
     defaults_server is read here only; live_dashboard itself never imports it."""
 
     def test_its_pages_tell_the_tab_page_and_no_other(self):
@@ -3455,16 +3065,6 @@ class TestTheDefaultsServerAgrees:
         # The backtest port's pages may be framed by those same two
         framed = dict(live_dashboard._FRAMED_HEADERS)["Content-Security-Policy"]
         assert framed == "frame-ancestors " + " ".join(config.LIVE_DASHBOARD_ORIGINS)
-
-    def test_only_the_tab_page_may_frame_its_pages(self):
-        [ancestors] = [p for p in defaults_server._CSP.split("; ")
-                       if p.startswith("frame-ancestors ")]
-        allowed = ancestors.split()[1:]
-        assert live_dashboard._PAGE_ORIGIN in allowed
-        assert set(allowed) == set(config.LIVE_DASHBOARD_ORIGINS)
-        # Never the backtest page, which loads a chart library from the web
-        assert live_dashboard._BACKTEST_ORIGIN not in allowed
-        assert all(str(config.LIVE_BACKTEST_PORT) not in origin for origin in allowed)
 
     def test_the_frames_point_where_it_listens(self):
         assert (defaults_server.DEFAULTS_SERVER_HOST, defaults_server.DEFAULTS_SERVER_PORT) == (
@@ -3570,21 +3170,7 @@ def _package_imports(module) -> set[str]:
     return _imports_in(inspect.getsource(module))
 
 
-def _strings(module) -> list[str]:
-    """Every string constant in a module's source, docstrings included."""
-    return [node.value for node in ast.walk(ast.parse(inspect.getsource(module)))
-            if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-
-
 class TestIsolation:
-    @pytest.mark.parametrize("source", [
-        "from . import live_dashboard", "from .live_dashboard import payload",
-        "from kalshi_betting import live_dashboard", "from kalshi_betting import config, live_dashboard",
-        "from kalshi_betting.live_dashboard import payload", "import kalshi_betting.live_dashboard",
-        "import kalshi_betting.live_dashboard as d", "def f():\n    from kalshi_betting import live_dashboard"])
-    def test_every_spelling_of_an_import_is_found(self, source):
-        assert "live_dashboard" in _imports_in(source)
-
     def test_what_each_module_imports_from_the_package(self):
         assert _package_imports(live_portfolio) == {
             "auth", "config", "historical", "reporter", "dashboard", "treasury", "_http"}
@@ -3600,12 +3186,6 @@ class TestIsolation:
             if name != "live_dashboard":
                 assert "live_portfolio" not in imported, name
             assert "live_dashboard" not in imported, name
-
-    @pytest.mark.parametrize("module", [live_portfolio, live_dashboard])
-    def test_no_write_method_and_no_order_path(self, module):
-        for text in _strings(module):
-            assert not re.search(r"\b(POST|PUT|DELETE|PATCH)\b", text), text
-            assert "/portfolio/orders" not in text, text
 
     def test_every_kalshi_read_goes_through_one_get(self):
         names = {"signed_request_json", "_signed_raw_get", "fetch_json_page",

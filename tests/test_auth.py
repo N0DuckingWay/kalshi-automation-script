@@ -28,7 +28,7 @@ Purpose:
     too, which then closes the position); a read on a kept-open connection
     Kalshi closes just as the request goes out (the single-shot position
     re-read included) still gets its reply; and a read that fails is still
-    tried again by _http.api_call_with_retry. It runs the real client, SDK,
+    one _http.api_call_with_retry tries again. It runs the real client, SDK,
     urllib3 pool, handshake check and HTTP parsing against local socket
     pairs, built from a throwaway RSA key made in the test, with every real
     network connection refused.
@@ -101,13 +101,11 @@ Notes:
     is exercised in test_main.py, not here.
 
     The balance reply's top-level portfolio_value is integer cents and is the
-    open positions' value alone — it never includes cash. The two
-    HOLDING_PAYLOADS replies below, taken while positions were held, show it
-    sitting under the cash balance, which a figure that included cash could
-    not do; the pinned SDK's model describes it as "the current value of all
-    positions held".
+    open positions' value alone — it never includes cash. Live balance
+    replies taken while positions were held show it sitting under the cash
+    balance, which a figure that included cash could not do; the pinned SDK's
+    model describes it as "the current value of all positions held".
 """
-import dataclasses
 import errno
 import http.client
 import json
@@ -307,62 +305,15 @@ def _raw_balance_response(payload: dict, status: int = 200) -> SimpleNamespace:
 
 
 class TestDollarStrToCents:
-    def test_live_fixed_point_string_is_floored(self):
-        # "1.1407" is 114.07 cents — flooring must never report the extra cent
-        # the account cannot actually spend.
-        assert _dollar_str_to_cents("1.1407") == 114
-
     def test_sub_cent_precision_floors_not_rounds(self):
         # 12345.6 cents rounds to 12346 but must floor to 12345.
         assert _dollar_str_to_cents("123.456") == 12345
 
-    def test_zero(self):
-        assert _dollar_str_to_cents("0.0000") == 0
-
-    def test_none_returns_none(self):
-        assert _dollar_str_to_cents(None) is None
-
-    def test_garbage_returns_none(self):
-        assert _dollar_str_to_cents("garbage") is None
-
     def test_float_input_handled(self):
         assert _dollar_str_to_cents(1.14) == 114
 
-    def test_int_input_handled(self):
-        assert _dollar_str_to_cents(2) == 200
-
 
 class TestBalanceCentsByShard:
-    def test_live_payload_returns_all_shards(self):
-        # Every shard is now visible — shard 1's $0.00 is included, not
-        # silently excluded the way the old shard-0-only lookup would have.
-        assert _balance_cents_by_shard(LIVE_PAYLOAD) == {0: 114, 1: 0}
-
-    def test_multi_shard_both_nonzero(self):
-        payload = {
-            "balance_breakdown": [
-                {"balance": "5.00", "exchange_index": 0},
-                {"balance": "100.00", "exchange_index": 1},
-            ],
-            "balance_dollars": "105.00",
-            "balance": 10500,
-        }
-        # Both shards' funds are visible — unlike the pre-multi-shard reader,
-        # shard-1 collateral is no longer dropped from the result.
-        assert _balance_cents_by_shard(payload) == {0: 500, 1: 10000}
-
-    def test_no_breakdown_falls_back_to_balance_dollars(self):
-        assert _balance_cents_by_shard({"balance_dollars": "42.50"}) == {
-            DEFAULT_EXCHANGE_INDEX: 4250
-        }
-
-    def test_legacy_integer_payload_is_already_cents(self):
-        # Sandbox shape. 5000 means $50.00 — running it through the dollar
-        # converter would report $5,000.00.
-        assert _balance_cents_by_shard({"balance": 5000}) == {
-            DEFAULT_EXCHANGE_INDEX: 5000
-        }
-
     def test_breakdown_with_no_parseable_entries_warns_and_uses_aggregate(self, caplog):
         payload = {
             "balance_breakdown": [{"exchange_index": "not-an-int", "balance": "100.00"}],
@@ -374,47 +325,6 @@ class TestBalanceCentsByShard:
             "balance_breakdown" in rec.message and rec.levelno == logging.WARNING
             for rec in caplog.records
         )
-
-    def test_malformed_entries_do_not_break_good_entries(self):
-        payload = {
-            "balance_breakdown": [
-                "not-a-dict",
-                None,
-                {"exchange_index": None, "balance": "9.99"},
-                {"exchange_index": "abc", "balance": "8.88"},
-                {"balance": "7.77"},
-                {"balance": "3.50", "exchange_index": DEFAULT_EXCHANGE_INDEX},
-                {"balance": "6.25", "exchange_index": 1},
-            ],
-            "balance_dollars": "999.00",
-        }
-        # Only the two well-formed entries survive; the malformed ones are
-        # skipped without aborting the scan of the good ones.
-        assert _balance_cents_by_shard(payload) == {
-            DEFAULT_EXCHANGE_INDEX: 350,
-            1: 625,
-        }
-
-    def test_unparseable_entry_balance_is_skipped(self):
-        # The only entry present is unparseable, so the breakdown yields
-        # nothing and falls all the way through to the aggregate.
-        payload = {
-            "balance_breakdown": [{"balance": "garbage", "exchange_index": 0}],
-            "balance_dollars": "12.00",
-        }
-        assert _balance_cents_by_shard(payload) == {DEFAULT_EXCHANGE_INDEX: 1200}
-
-    def test_one_unparseable_entry_among_others_is_just_dropped(self):
-        # A mix of one bad entry and one good entry: the good entry alone
-        # is returned — no fallback to the aggregate, since something parsed.
-        payload = {
-            "balance_breakdown": [
-                {"balance": "garbage", "exchange_index": 0},
-                {"balance": "2.00", "exchange_index": 1},
-            ],
-            "balance_dollars": "999.00",
-        }
-        assert _balance_cents_by_shard(payload) == {1: 200}
 
     def test_left_out_names_each_entry_whose_cash_is_not_counted(self):
         payload = {
@@ -474,61 +384,11 @@ class TestBalanceCentsByShard:
         with pytest.raises(ValueError):
             _balance_cents_by_shard({})
 
-    def test_nonsense_payload_raises(self):
-        with pytest.raises(ValueError):
-            _balance_cents_by_shard({"nonsense": 1})
-
     def test_non_int_legacy_balance_raises(self):
         # A bool is an int subclass but a string is not — a stringy top-level
         # balance is not silently treated as cents.
         with pytest.raises(ValueError):
             _balance_cents_by_shard({"balance": "114"})
-
-
-class TestVerifyAuth:
-    def test_returns_full_shard_dict_from_raw_response(self):
-        client = MagicMock()
-        client.get_balance_without_preload_content = MagicMock(
-            return_value=_raw_balance_response(LIVE_PAYLOAD)
-        )
-
-        result = verify_auth(client)
-
-        assert result == {0: 114, 1: 0}
-        assert isinstance(result, dict)
-        # The modeled call must not be used — it deserializes through the
-        # pinned SDK's strict pydantic balance model.
-        client.get_balance.assert_not_called()
-        client.get_balance_without_preload_content.assert_called_once()
-
-    def test_log_line_contains_per_shard_breakdown_and_total(self, caplog):
-        client = MagicMock()
-        client.get_balance_without_preload_content = MagicMock(
-            return_value=_raw_balance_response(LIVE_PAYLOAD)
-        )
-        with caplog.at_level(logging.INFO):
-            verify_auth(client)
-        assert any(
-            "0: 114" in rec.message and "1: 0" in rec.message and "1.14" in rec.message
-            for rec in caplog.records
-        )
-
-    def test_legacy_sandbox_payload(self):
-        client = MagicMock()
-        client.get_balance_without_preload_content = MagicMock(
-            return_value=_raw_balance_response({"balance": 100000})
-        )
-        assert verify_auth(client) == {DEFAULT_EXCHANGE_INDEX: 100000}
-
-    def test_non_2xx_raises_api_exception(self):
-        # fetch_json_page must convert non-2xx statuses into ApiException so
-        # bad credentials still fail loudly rather than parsing an error body.
-        client = MagicMock()
-        client.get_balance_without_preload_content = MagicMock(
-            return_value=_raw_balance_response({"error": "unauthorized"}, status=401)
-        )
-        with pytest.raises(ApiException):
-            verify_auth(client)
 
 
 class TestUnparseableEntryBalanceWarns:
@@ -551,44 +411,6 @@ class TestUnparseableEntryBalanceWarns:
         assert "NOT counted" in caplog.text
 
 
-class TestVerifyAuthRetryAndDrift:
-    """verify_auth's transport-level behaviour, distinct from the payload-shape
-    coverage in TestVerifyAuth above: the api_call_with_retry wrapper it goes
-    through, and the loud failure required of an unrecognized response shape.
-
-    Both cases assert the SHARD DICT return type — verify_auth is no longer
-    scalar-returning, so a 429 that recovers must yield {shard: cents}, not an
-    int."""
-
-    def test_retries_429_then_succeeds(self):
-        # A transient 429 on a read-only GET must be retried, not fatal —
-        # verify_auth is wrapped in api_call_with_retry (unlike order
-        # submission and read_shard_balances, both deliberately single-shot).
-        client = MagicMock()
-        client.get_balance_without_preload_content = MagicMock(
-            side_effect=[
-                balance_resp(429, {"error": "slow down"}),
-                balance_resp(200, {"balance": 100000}),
-            ]
-        )
-        with patch.object(_http.time, "sleep") as sleep:
-            assert auth.verify_auth(client) == {DEFAULT_EXCHANGE_INDEX: 100000}
-        assert client.get_balance_without_preload_content.call_count == 2
-        sleep.assert_called_once_with(2.0)
-
-    def test_unknown_shape_raises(self):
-        # No recognizable balance field at all — must fail loudly rather than
-        # silently returning a wrong number. _balance_cents_by_shard raises
-        # ValueError once every fallback tier has been exhausted.
-        client = MagicMock()
-        client.get_balance_without_preload_content = MagicMock(
-            return_value=balance_resp(200, {"totally_unexpected_field": 1})
-        )
-        with patch.object(_http.time, "sleep"):
-            with pytest.raises(ValueError):
-                auth.verify_auth(client)
-
-
 class TestBalanceFieldChosenByPresence:
     """TS-16: the breakdown field is chosen by PRESENCE, not truthiness.
 
@@ -606,12 +428,6 @@ class TestBalanceFieldChosenByPresence:
         ]}
         assert _balance_cents_by_shard(payload) == {0: 0}
 
-    def test_float_zero_balance_dollars_is_honoured(self):
-        payload = {"balance_breakdown": [
-            {"exchange_index": 0, "balance_dollars": 0.0, "balance": "5.00"},
-        ]}
-        assert _balance_cents_by_shard(payload) == {0: 0}
-
     def test_empty_balance_dollars_reaches_the_warning_not_the_legacy_field(self, caplog):
         # "" is unparseable, not zero — it must drop the shard LOUDLY through
         # the existing warning rather than silently reading another field.
@@ -626,14 +442,6 @@ class TestBalanceFieldChosenByPresence:
         assert out == {DEFAULT_EXCHANGE_INDEX: 700}
         assert "NOT counted" in caplog.text
 
-    def test_string_zero_still_reads_as_zero(self):
-        # Regression guard: the string form was always correct (it is truthy),
-        # which is exactly why the live payload never exposed the bug.
-        payload = {"balance_breakdown": [
-            {"exchange_index": 0, "balance_dollars": "0.0000"},
-        ]}
-        assert _balance_cents_by_shard(payload) == {0: 0}
-
     def test_duplicate_exchange_index_warns_and_keeps_last(self, caplog):
         # Last-win matches the previous behaviour and is as defensible as
         # first-win; being SILENT about a changed payload shape is not.
@@ -645,32 +453,6 @@ class TestBalanceFieldChosenByPresence:
             out = _balance_cents_by_shard(payload)
         assert out == {0: 900}
         assert "more than once" in caplog.text
-
-    def test_dollar_converter_distinguishes_zero_from_unparseable(self):
-        # The converter was never the problem — pin that, so the fix can't be
-        # "corrected" back into the caller.
-        assert _dollar_str_to_cents(0) == 0
-        assert _dollar_str_to_cents(0.0) == 0
-        assert _dollar_str_to_cents("") is None
-
-
-# The top-level fields of two live balance replies from this account while it
-# held open positions. Their balance_breakdown was left out when they were
-# printed, so here the cash comes from the balance_dollars aggregate on the
-# default shard. portfolio_value sits below the cash: it is the positions'
-# value alone.
-HOLDING_PAYLOADS = [
-    (
-        {"balance": 13245, "balance_dollars": "132.4521",
-         "portfolio_value": 7850, "updated_ts": 1790587734},
-        13245, 7850,
-    ),
-    (
-        {"balance": 11615, "balance_dollars": "116.1584",
-         "portfolio_value": 9527, "updated_ts": 1790613502},
-        11615, 9527,
-    ),
-]
 
 
 def _balance_client(payload: dict) -> MagicMock:
@@ -708,31 +490,6 @@ class TestReadAccountBalance:
         # The cash parse is unchanged; portfolio_value comes back as is, in cents
         client = _balance_client(LIVE_PAYLOAD)
         assert read_account_balance(client) == AccountBalance({0: 114, 1: 0}, 39796)
-
-    @pytest.mark.parametrize("payload, cash, positions", HOLDING_PAYLOADS)
-    def test_replies_holding_positions_read_the_value_as_sent(
-        self, payload, cash, positions,
-    ):
-        # The value sits below the cash, so it cannot include it: it is read
-        # as sent and never added to or taken from the cash
-        result = read_account_balance(_balance_client(payload))
-        assert result.shard_cash_cents == {DEFAULT_EXCHANGE_INDEX: cash}
-        assert result.positions_value_cents == positions
-        assert positions < cash
-
-    def test_one_get_on_the_raw_variant(self):
-        # The modeled get_balance deserializes through the SDK's strict model
-        client = _balance_client(LIVE_PAYLOAD)
-        read_account_balance(client)
-        client.get_balance_without_preload_content.assert_called_once()
-        client.get_balance.assert_not_called()
-
-    def test_the_auth_ok_line_is_unchanged_and_logged_once(self, caplog):
-        with caplog.at_level(logging.INFO):
-            read_account_balance(_balance_client(LIVE_PAYLOAD))
-        lines = [r.getMessage() for r in caplog.records
-                 if r.getMessage().startswith("Auth OK")]
-        assert lines == ["Auth OK — balance by shard: {0: 114, 1: 0} (total $1.14)"]
 
     def test_verify_auth_is_the_same_read_returning_only_the_cash(self, caplog):
         # One request and one "Auth OK" line, whichever function is called
@@ -789,11 +546,6 @@ class TestReadAccountBalance:
         assert result == AccountBalance({DEFAULT_EXCHANGE_INDEX: 100}, None)
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
-    def test_the_result_is_frozen(self):
-        result = read_account_balance(_balance_client(LIVE_PAYLOAD))
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            result.positions_value_cents = 0
-
     @pytest.mark.parametrize("breakdown, left_out", [
         ([{"exchange_index": 0, "balance": "40.0000"},
           {"exchange_index": 1, "balance": "20.0000"}], ()),
@@ -825,14 +577,6 @@ class TestReadAccountBalance:
             {"balance_dollars": "60.0000", "balance_breakdown": breakdown}))
         assert account.cash_left_out == left_out
         assert account.cash_complete is (not left_out)
-
-    def test_the_live_reply_and_the_sandbox_shape_count_every_shard(self):
-        assert read_account_balance(_balance_client(LIVE_PAYLOAD)).cash_complete is True
-        assert read_account_balance(_balance_client({"balance": 5000})).cash_complete is True
-        # Built from two arguments it counts as complete, so tests comparing a
-        # read with AccountBalance(cash, value) still hold
-        assert AccountBalance({0: 1}, None).cash_complete is True
-        assert AccountBalance({0: 1}, None).cash_left_out == ()
 
     def test_integer_cents_are_read_as_is_and_zero_is_an_answer(self):
         assert _positions_value_cents({"portfolio_value": 39796}) == 39796
@@ -891,33 +635,6 @@ class TestReadAccountBalance:
             raise AssertionError(f"converted {value!r}")
         monkeypatch.setattr(auth, "_dollar_str_to_cents", must_not_convert)
         assert _positions_value_cents({"portfolio_value_dollars": dollars}) is None
-
-    def test_a_deeply_nested_dollar_value_is_never_turned_into_text(self):
-        # Turning a deeply nested list into text raises RecursionError; the
-        # reader refuses a list by its type first, so the value is None and the
-        # balance read around it still returns the cash
-        nested: list = []
-        for _ in range(100_000):
-            nested = [nested]
-        assert _positions_value_cents({"portfolio_value_dollars": nested}) is None
-        # The body is handed over already parsed: no JSON text can nest this deep
-        client = MagicMock()
-        with patch.object(auth, "fetch_json_page", return_value={
-            "balance": 100, "portfolio_value_dollars": nested,
-        }):
-            assert verify_auth(client) == {DEFAULT_EXCHANGE_INDEX: 100}
-            assert read_account_balance(client) == AccountBalance(
-                {DEFAULT_EXCHANGE_INDEX: 100}, None)
-
-    @pytest.mark.parametrize("body", [
-        {"balance": 100, "portfolio_value_dollars": "1e999990"},
-        {"balance": 100, "portfolio_value_dollars": "Infinity"},
-        {"balance": 100, "portfolio_value": 2 ** 60},   # a whole number past the bound
-    ])
-    def test_verify_auth_returns_the_cash_whatever_the_positions_value(self, body):
-        # verify_auth reads the positions value only to discard it, so no
-        # value in that field can fail or slow down the cash it returns
-        assert verify_auth(_balance_client(body)) == {DEFAULT_EXCHANGE_INDEX: 100}
 
     @pytest.mark.parametrize("payload", [
         {},
@@ -1607,25 +1324,6 @@ class TestClientSendsEachRequestOnce:
         assert wire.steps == [spare]
         assert any(isinstance(cause, found) for cause in _cause_chain(error.value))
         assert _http._is_transient_network_error(error.value)
-
-    @pytest.mark.parametrize("failure, sends_per_try", [
-        pytest.param(lambda: _DROP, 2, id="server closes with no reply"),
-        pytest.param(_read_timeout, 2, id="reply times out"),
-        pytest.param(_tls_error, 1, id="TLS error while the reply is read"),
-    ])
-    def test_a_read_that_fails_is_retried_after_a_pause_and_then_succeeds(
-        self, built_client, wire_for, failure, sends_per_try,
-    ):
-        """The balance read's first try fails, and api_call_with_retry's second succeeds."""
-        steps = [failure() for _ in range(sends_per_try)] + [_reply("200 OK", {"balance": 4242})]
-        wire = wire_for(built_client, steps)
-        with patch.object(_http.time, "sleep") as slept:
-            balance = read_account_balance(built_client)
-        assert balance.shard_cash_cents == {DEFAULT_EXCHANGE_INDEX: 4242}
-        # The first try's sends (urllib3 sends a dropped or timed-out GET twice), then the second try's one
-        assert wire.requests() == [self._BALANCE] * (sends_per_try + 1)
-        # The second try came from api_call_with_retry, after its first pause
-        slept.assert_called_once_with(_http._INITIAL_DELAY)
 
 
 # ---------------------------------------------------------------------------

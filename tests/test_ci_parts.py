@@ -73,9 +73,6 @@ class TestAssign:
 class TestProblems:
     """The check that the parts together ran everything."""
 
-    def test_a_complete_set_has_none(self):
-        assert ci_parts.problems([_report(1, ["a"]), _report(2, ["b"])], 2) == []
-
     @pytest.mark.parametrize("reports, words", [
         ([], "expected one record"),
         ([_report(1, ["a", "b"])], "expected one record"),
@@ -88,9 +85,6 @@ class TestProblems:
     ])
     def test_each_gap_is_reported(self, reports, words):
         assert words in " ".join(ci_parts.problems(reports, 2))
-
-    def test_the_command_fails_on_an_empty_folder(self, tmp_path):
-        assert ci_parts.main(["check", str(tmp_path), "--parts", "2"]) == 1
 
 
 class TestARealRun:

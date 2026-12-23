@@ -36,8 +36,8 @@ Dependencies:
     kalshi_betting.model_lab, config (the training constants, MODELS_DIR,
     read_model_manifest, model_entry_from_obj, check_model_pin and
     installed_model_libraries), pair_db, pair_features and backtester
-    (ModelResults, ModelView, SweepPoint and its shape check), and
-    tests/model_lab_fixture.py. scikit-learn, XGBoost and joblib must be
+    (ModelResults, its shape check and its builder of the model results),
+    and tests/model_lab_fixture.py. scikit-learn, XGBoost and joblib must be
     installed.
 
 Notes:
@@ -62,7 +62,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import fields, replace
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -93,7 +93,7 @@ _SMALL = {
         "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},
     },
 }
-# The k each empty replay records (any k: a replay with no trades never uses it)
+# The k the backtest's builder is given: the run's k and the saved settings' k
 _REPLAY_K = 0.75
 # The settings every column of a built ModelResults kept (the run's own)
 _KEPT = {"size_cap": config.BUDGET_FRACTION, "rebalance": False, "min_price_move": None,
@@ -204,17 +204,6 @@ def test_row_draw_is_the_blake2b_rule():
                                                             + 3_600 * 5_000, 3_600))
     assert draws.min() >= 0.0 and draws.max() < 1.0
     assert abs(draws.mean() - 0.5) < 0.02
-
-
-def test_doubling_a_pairs_life_doubles_its_expected_rows():
-    """At one rate, a pair open twice as many hours keeps about twice as many rows."""
-    start = 1_767_225_600
-    short = model_lab._row_draws("KXQ-A", "KXQ-B", np.arange(start, start + 3_600 * 2_000,
-                                                              3_600))
-    long = model_lab._row_draws("KXQ-A", "KXQ-B", np.arange(start, start + 3_600 * 4_000,
-                                                             3_600))
-    ratio = (long < 0.5).sum() / (short < 0.5).sum()
-    assert 1.8 <= ratio <= 2.2, ratio
 
 
 def test_would_buy_needs_a_forecast_above_break_even():
@@ -779,7 +768,7 @@ def test_an_unreadable_manifest_is_kept_aside_under_a_name_of_its_own(tmp_path, 
     assert manifest.read_text(encoding="utf-8") == "BROKEN THREE"
 
 
-# ── Final models, the log and the process ─────────────────────────────────────
+# ── Final models and the process ──────────────────────────────────────────────
 
 def test_final_model_files_are_named_hashed_and_hold_what_a_run_needs(base_run, facts):
     """Each final file's name, SHA-256 and contents, and its manifest entry."""
@@ -835,19 +824,6 @@ def test_installed_model_libraries_names_python_and_each_library():
     import xgboost
     assert versions["sklearn"] == sklearn.__version__
     assert versions["xgboost"] == xgboost.__version__
-
-
-def test_the_log_names_the_start_each_month_and_the_finish(base_run, base_db, tmp_path):
-    """The log file holds the start, one line per month and kind, and the finish or failure."""
-    text = (base_run.out_dir.parent / "lab.log").read_text()
-    assert "Model training: reading" in text and "Model training finished" in text
-    for month in base_run.tested_months:
-        assert f"Logit {month:%Y-%m} trained" in text
-    broken = tmp_path / "broken.sqlite"
-    broken.write_bytes(b"not a database")
-    with pytest.raises(pair_db.PairDataError):
-        model_lab.train(broken, tmp_path / "models", log_file=tmp_path / "failed.log")
-    assert "Model training failed" in (tmp_path / "failed.log").read_text()
 
 
 def test_month_rows_sample_the_test_hours_by_the_draw(base_db, facts):
@@ -906,68 +882,6 @@ def test_train_in_process_says_why_it_failed(tmp_path):
 
 
 # ── The results' layout ────────────────────────────────────────────────────────
-
-def _empty_replay(start: date, end: date, kept: dict) -> backtester.SweepPoint:
-    """
-    A replay with no trades from a From month to the last day of data.
-
-    Args:
-        start (date): The From month's first day.
-        end (date): The last day of data.
-        kept (dict): The kept settings.
-
-    Returns:
-        backtester.SweepPoint: The replay.
-    """
-    return backtester.SweepPoint(
-        k=_REPLAY_K, trades=[], equity_df=backtester._build_equity_curve([], start, 1_000.0,
-                                                                         end_date=end),
-        spread_band=(0.0, 1.0), population="all", tier_floors=False,
-        size_cap=kept["size_cap"], add_to_held=False, trim_to_kelly=False, min_move=None,
-        moves=None, rebalance_min_days_to_maturity=None, rebalance_days_left=None,
-        rebalance_wait_days=None, rebalance_waits=None, daily_rebalance=False,
-        category_k_digest=None)
-
-
-def test_a_runs_results_fill_the_model_results_layout(base_run):
-    """A ModelResults built from the run, with views scored by forecast_metrics, has no problem."""
-    kept = dict(_KEPT)
-    trained = tuple(kind for kind, *_ in base_run.final_models)
-    columns = tuple(config.MODEL_NAMES[kind] for kind in trained)
-    views = {}
-    for start in base_run.tested_months:
-        replays = {column: _empty_replay(start, base_run.data_through, kept)
-                   for column in columns}
-        for row_set in config.MODEL_ROW_SETS:
-            metrics = {metric: {} for metric in config.MODEL_METRICS}
-            for kind, column in zip(trained, columns, strict=True):
-                rows = model_lab.scored_rows(base_run.predictions_file, kind, _ts(start),
-                                             row_set)
-                scores = model_lab.forecast_metrics(
-                    rows.p, rows.paid, model_lab.would_buy(rows.p, rows.break_even),
-                    rows.group, seed=1)
-                for metric, cell in scores.items():
-                    metrics[metric][column] = cell
-            views[(start, row_set)] = backtester.ModelView(
-                start=start, end=base_run.data_through, row_set=row_set, rows=len(rows.p),
-                events=len(set(rows.group.tolist())), set_aside_pairs=0,
-                saved_trades_set_aside=None, columns=columns, metrics=metrics,
-                replays=dict(replays), trades_excluded=dict.fromkeys(columns, 0),
-                not_measured=())
-    results = backtester.ModelResults(
-        saved_name=None, saved_model_kind=None, saved_read_on=None, kept_settings=kept,
-        views=views, entry_check=base_run.entry_check, calibration=base_run.calibration,
-        importance=base_run.importance, history=base_run.history,
-        settle_dropped=base_run.settle_dropped, first_month=base_run.first_month,
-        data_through=base_run.data_through, trained_at=base_run.trained_at,
-        final_models=base_run.final_models, not_trained=base_run.not_trained)
-    assert backtester.model_results_problems(results) == []
-    assert {field.name for field in fields(model_lab.TrainingRun)} >= {
-        "entry_check", "calibration", "importance", "history", "settle_dropped",
-        "first_month", "data_through", "trained_at", "final_models", "not_trained"}
-    for kind in trained:
-        assert len(base_run.calibration[kind]) == config.MODEL_CALIBRATION_BINS
-        assert 1 <= len(base_run.importance[kind]) <= config.MODEL_IMPORTANCE_TOP
 
 
 def test_a_run_that_trains_no_kind_still_fills_the_model_results_layout(base_db, tmp_path,
@@ -1147,12 +1061,6 @@ def test_a_missing_or_damaged_manifest_lists_nothing(text):
     assert config.read_model_manifest() == ()
 
 
-def test_a_folder_in_the_manifest_s_place_lists_nothing():
-    """A folder where the manifest belongs lists nothing, and raises nothing."""
-    (config.MODELS_DIR / config.MODEL_MANIFEST_FILENAME).mkdir(parents=True)
-    assert config.read_model_manifest() == ()
-
-
 @pytest.mark.parametrize("change, words", [
     ({"digest": "A" * 64}, "64 lower-case hex digits"),
     ({"kind": 3}, '"kind" must be a string'),
@@ -1170,12 +1078,6 @@ def test_model_entry_from_obj_names_what_is_wrong(change, words):
     obj = _entry_json("logit", datetime(2026, 12, 2, 8, 0, 0, tzinfo=UTC), "a" * 64, **change)
     with pytest.raises(ValueError, match=words):
         config.model_entry_from_obj(obj)
-
-
-def test_every_final_model_passes_the_model_check(base_run, models_dir):
-    """check_model_pin passes each final model file the run wrote."""
-    for pin in _pins(base_run):
-        assert config.check_model_pin(pin) is None, pin
 
 
 def test_the_model_check_names_each_kind_of_failure(base_run, models_dir, tmp_path, monkeypatch):

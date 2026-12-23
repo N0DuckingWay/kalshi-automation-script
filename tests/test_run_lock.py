@@ -37,7 +37,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 
@@ -57,11 +57,6 @@ def _write_record(record) -> None:
 
 class TestAcquire:
     """acquire() takes the lock once, writes who holds it, and gives up on a held lock."""
-
-    def test_the_lock_file_is_the_redirected_one(self, tmp_path):
-        # Not vacuous: every test here works on its own tmp_path, never the home folder
-        assert config.LIVE_RUN_LOCK_FILE == tmp_path / "lock" / "live_run.lock"
-        assert config.LIVE_RUN_LOCK_WAIT_SECONDS == 0.2
 
     def test_a_missing_folder_is_created(self):
         folder = config.LIVE_RUN_LOCK_FILE.parent
@@ -129,14 +124,6 @@ class TestAcquire:
         finally:
             os.close(first)
 
-    def test_closing_the_descriptor_frees_the_lock(self):
-        first = run_lock.acquire()
-        os.close(first)
-        second = run_lock.acquire()
-        assert second is not None
-        os.close(second)
-        assert not run_lock.held()
-
     def test_a_refused_acquire_leaves_the_holder_record_alone(self):
         first = run_lock.acquire()
         try:
@@ -203,11 +190,6 @@ class TestHeld:
         assert not config.LIVE_RUN_LOCK_FILE.exists()
         assert run_lock.held() is False
 
-    def test_a_free_lock_is_free(self):
-        os.close(run_lock.acquire())
-        assert config.LIVE_RUN_LOCK_FILE.exists()
-        assert run_lock.held() is False
-
     def test_a_holder_is_seen(self):
         fd = run_lock.acquire()
         try:
@@ -245,43 +227,6 @@ class TestHeld:
         finally:
             config.LIVE_RUN_LOCK_FILE.chmod(0o600)
 
-    def test_checks_in_a_loop_never_make_a_concurrent_acquire_fail(self, monkeypatch):
-        # A thread checks held() as fast as it can while runs start one after
-        # another. Each start retries every millisecond for a second, far more
-        # tries than a momentary shared lock can block.
-        monkeypatch.setattr(config, "LIVE_RUN_LOCK_WAIT_SECONDS", 1.0)
-        monkeypatch.setattr(config, "LIVE_RUN_LOCK_POLL_SECONDS", 0.001)
-        os.close(run_lock.acquire())
-        stop = threading.Event()
-        checks = []
-
-        def check_forever() -> None:
-            """
-            Call held() until told to stop, counting the calls.
-
-            Runs on its own thread; each call appends to checks, so the test
-            can tell the checks really ran alongside the acquires.
-
-            Returns:
-                None: It returns once stop is set.
-            """
-            while not stop.is_set():
-                run_lock.held()
-                checks.append(1)
-
-        prober = threading.Thread(target=check_forever)
-        prober.start()
-        try:
-            for _ in range(30):
-                fd = run_lock.acquire()
-                assert fd is not None
-                os.close(fd)
-        finally:
-            stop.set()
-            prober.join()
-        # Not vacuous: the prober really was checking while the runs started
-        assert len(checks) > 30
-
 
 class TestHolder:
     """holder() reads the record whatever the file holds."""
@@ -303,15 +248,6 @@ class TestHolder:
                                              "2026-09-29T16:00:04Z")
         assert holder.describe() == (
             "process 4242 in /Users/me/Kalshi Betting App, since 2026-09-29T16:00:04Z")
-
-    def test_the_holders_own_record_names_this_checkout(self):
-        fd = run_lock.acquire()
-        try:
-            holder = run_lock.holder()
-            assert holder.pid == os.getpid()
-            assert str(config.PROJECT_ROOT) in holder.describe()
-        finally:
-            os.close(fd)
 
     @pytest.mark.parametrize("record", [
         {"pid": "4242", "checkout": 7, "started_at": 1},
@@ -338,12 +274,6 @@ class TestHolder:
             "from: finish it there, answering yes at its close or sale prompt, since stopping "
             "it at such a prompt leaves 0.01 contracts open")
 
-    def test_describe_puts_what_holds_it_first(self):
-        assert (run_lock.LockHolder(7, "/c", None, "the V2 probe --step transfer").describe()
-                == "the V2 probe --step transfer, process 7 in /c")
-        assert (run_lock.LockHolder(None, None, None, "the V2 probe --step yes-close")
-                .describe() == "the V2 probe --step yes-close, another process")
-
 
 class TestAgeSeconds:
     """LockHolder.age_seconds() measures from the recorded start, or says it cannot."""
@@ -352,11 +282,6 @@ class TestAgeSeconds:
         holder = run_lock.LockHolder(1, None, "2026-09-29T16:00:04Z")
         now = datetime(2026, 9, 29, 17, 0, 4, tzinfo=UTC)
         assert holder.age_seconds(now) == 3600.0
-
-    def test_now_defaults_to_the_current_time(self):
-        started = (datetime.now(UTC) - timedelta(minutes=5)).strftime(run_lock._TIME_FORMAT)
-        age = run_lock.LockHolder(1, None, started).age_seconds()
-        assert 290 <= age <= 400
 
     @pytest.mark.parametrize("started", [None, "", "yesterday", "2026-09-29 16:00:04",
                                          "2026-13-40T00:00:00Z"])

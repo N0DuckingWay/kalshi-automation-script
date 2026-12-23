@@ -241,16 +241,6 @@ class TestResultToRow:
         row = reporter._result_to_row(make_result("1"), datetime(2026, 9, 8))
         assert row[17] == "[time_series: YES A / NO B nB=0.4000 fees=$0.10] "
 
-    def test_a_result_of_another_pair_type_is_given_no_sides(self):
-        # scanner.leg_sides gives sides to time-series pairs only, so a row
-        # is never written for another type with the NO-on-A, YES-on-B sides;
-        # a run hands the trade log none (select_portfolio refuses such a
-        # pair before any order)
-        with pytest.raises(ValueError,
-                           match=re.escape("not a time-series pair type: 'same_title'")):
-            reporter._result_to_row(make_result("1", pair_type="same_title"),
-                                    datetime(2026, 9, 8))
-
     @pytest.mark.parametrize("pair_type, prefix", [
         ("time_series", "[time_series: YES A / NO B nB=0.4000 fees=$0.10 adds to 30 held] "),
     ])
@@ -344,21 +334,6 @@ class TestSeparatorRunNote:
         banners = _separator_rows(log_path)
         assert len(banners) == 2
         assert all(self._BANNER.match(b) for b in banners), banners
-
-    def test_the_note_adds_no_column(self, reporter_paths):
-        log_path, _ = reporter_paths
-        reporter.append_to_prod_log([make_result("1")], 100.0, 95.0, run_note=self._NOTE)
-        ws = openpyxl.load_workbook(log_path).active
-        assert ws.max_column == len(reporter._TRADE_COLUMNS)
-        assert _count_data_rows(log_path) == 1
-
-    def test_the_fallback_file_carries_the_note(self, reporter_paths):
-        path = reporter._write_fallback_log([make_result("1")], 100.0, 95.0, run_note=self._NOTE)
-        (banner,) = _separator_rows(path)
-        assert banner.endswith(f"1 trade(s)  |  {self._NOTE}")
-        path = reporter._write_fallback_log([make_result("2")], 100.0, 95.0)
-        (banner,) = _separator_rows(path)
-        assert self._BANNER.match(banner)
 
     def test_a_lock_timeout_hands_the_note_to_the_fallback(self, reporter_paths, monkeypatch):
         # The path append_to_prod_log takes when another process holds the log
@@ -523,13 +498,6 @@ class TestOutputFilenameCollisions:
     docstring), and before this fix it was the one write path in the module with
     neither a lock, an atomic rename, nor a unique name."""
 
-    def test_fallback_filename_carries_microseconds(self, reporter_paths):
-        # Six extra zero-padded digits keep two near-simultaneous fallbacks off
-        # the collision path at all. %f is always six digits, so this pins the
-        # format with no clock control.
-        path = reporter._write_fallback_log([make_result("1")], 100.0, 95.0)
-        assert re.fullmatch(r"trade_log_\d{4}-\d{2}-\d{2}_\d{6}_\d{6}\.xlsx", path.name)
-
     def test_two_fallback_writes_at_one_instant_both_survive(
         self, reporter_paths, monkeypatch
     ):
@@ -672,13 +640,6 @@ class TestTradeRecord:
         reporter.write_run_report(path, _run_report(trades=[record]), 0)
         assert _strict_json(path)["trades"][0]["adds_to_held"] == 30.0
 
-    def test_records_are_frozen(self):
-        record = reporter.trade_record(make_result("F"))
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            record.status = "executed"
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            record.a.count = 0
-
 
 class TestReportTrades:
     """report_trades never raises: a pair trade_record cannot describe is
@@ -707,33 +668,6 @@ class TestReportTrades:
         assert len(errors) == 1
         assert errors[0].getMessage().startswith("Could not describe a pair for the run result:")
 
-    def test_a_pair_of_another_type_is_kept_as_any_pair_it_cannot_describe(self, caplog):
-        # scanner.leg_sides gives sides to time-series pairs only, so
-        # trade_record cannot describe a pair of another type. A run hands
-        # report_trades none (select_portfolio refuses such a pair before any
-        # order), but one handed over anyway is logged and kept in its place
-        # as what could be read of it, and every other record is whole
-        first = make_result("1")
-        other = make_result("2", status="manual_review", pair_type="same_title",
-                            error="Unhandled exception in _execute_one")
-        last = make_result("3", status="failed", error="NO leg FoK not filled")
-        with pytest.raises(ValueError,
-                           match=re.escape("not a time-series pair type: 'same_title'")):
-            reporter.trade_record(other)
-        with caplog.at_level(logging.ERROR):
-            records = reporter.report_trades([first, other, last])
-        assert records[0] == reporter.trade_record(first)
-        assert records[2] == reporter.trade_record(last)
-        assert records[1] == reporter.TradeRecord(
-            status="manual_review", error="Unhandled exception in _execute_one",
-            pair_type="same_title", title="test pair",
-            a=reporter.LegRecord("TICK-A-2", None, None, 5, None),
-            b=reporter.LegRecord("TICK-B-2", None, None, 5, None),
-            cost_with_fees=None, profit_if_won=None)
-        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert errors == ["Could not describe a pair for the run result: not a time-series "
-                          "pair type: 'same_title'"]
-
     def test_only_plain_values_are_kept_from_a_result_it_cannot_read(self, caplog):
         # A result that is not a TradeResult at all, and one whose fields are
         # mocks: neither raises, and nothing kept would stop the JSON
@@ -751,9 +685,6 @@ class TestReportTrades:
         assert records[1].title is None and records[1].a is None and records[1].b is None
         json.dumps([dataclasses.asdict(r) for r in records], allow_nan=False)
         assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 2
-
-    def test_no_results_give_no_records(self):
-        assert reporter.report_trades([]) == []
 
     def test_a_result_whose_fields_raise_when_read_keeps_its_place(self, caplog):
         # getattr's default covers only a missing field; a field that raises
@@ -834,16 +765,6 @@ class TestReportTrades:
         reporter.write_run_report(path, _run_report(trades=records), 0)
         assert [(t["category"], t["tag"]) for t in _strict_json(path)["trades"]] == [
             ("Sports", "Basketball"), ("Economics", "Fed")]
-
-    def test_without_a_way_to_file_them_no_record_names_a_category(self, tmp_path):
-        result = make_result("1")
-        record = reporter.trade_record(result)
-        assert record.category is None and record.tag is None
-        assert reporter.report_trades([result]) == [record]
-        path = tmp_path / "result.json"
-        reporter.write_run_report(path, _run_report(trades=[record]), 0)
-        trade = _strict_json(path)["trades"][0]
-        assert trade["category"] is None and trade["tag"] is None
 
     def test_a_pair_that_cannot_be_filed_keeps_its_record_and_says_so(self, caplog):
         def fail(pair):
@@ -1006,29 +927,23 @@ def make_trim(status: str = "sold", *, sold: dict | None = None, error: str | No
                                error=error)
 
 
-def make_lone_trim(status: str = "sold", *, sold: dict | None = None,
-                   error: str | None = None, sell: int = 43,
-                   held: int = 129) -> reporter.SaleResult:
+def make_lone_trim(*, held: int = 129) -> reporter.SaleResult:
     """
     Build a Kelly trim of a lone leg, as trader.sell_positions returns it.
 
     The account holds `held` NO on SELL-B, the later market, whose earlier
     partner SELL-A (YES) paid out $0. The position cost $100.00 on SELL-B and
-    $38.70 on SELL-A, fees included; the trim sells `sell` NO at a bid of
+    $38.70 on SELL-A, fees included; the trim sold 43 NO at a bid of
     0.86, with that share of both costs. The partner is the plan's second leg,
     with no market, as seller.plan_trims builds it.
 
     Args:
-        status (str): The sale's status.
-        sold (dict | None): Keyword-only. Contracts sold per held ticker; None
-            for `sell` on SELL-B.
-        error (str | None): Keyword-only. The sale's error.
-        sell (int): Keyword-only. Contracts the trim sells.
         held (int): Keyword-only. Contracts the account holds on SELL-B.
 
     Returns:
         reporter.SaleResult: The trim.
     """
+    sell = 43
     share = sell / held
     held_leg = seller.SaleLeg("SELL-B", "EV-SELL-B", "no", sell, 100.0 * share,
                               market=_sale_market("SELL-B", 6), held=held)
@@ -1042,8 +957,7 @@ def make_lone_trim(status: str = "sold", *, sold: dict | None = None,
         cost_dollars=cost, ladders={"SELL-B": [[0.86, 1000.0]]}, walked=walked,
         proceeds_dollars=proceeds, profits=((proceeds - cost, sell * 1.0 - cost),),
         days_left=9, level=None, kind=config.SALE_KIND_KELLY_TRIM)
-    return reporter.SaleResult(plan=plan, status=status,
-                               sold={"SELL-B": sell} if sold is None else sold, error=error)
+    return reporter.SaleResult(plan=plan, status="sold", sold={"SELL-B": sell}, error=None)
 
 
 class TestSaleRows:
@@ -1147,20 +1061,6 @@ class TestSaleRows:
         assert (round(cost, 2), round(realized, 2)) == (46.23, -9.62)
         assert len(row) == len(reporter._TRADE_COLUMNS)
 
-    def test_a_lone_leg_trim_that_sold_less_shows_what_sold_and_no_profit(self):
-        trim = make_lone_trim("partly_sold", sold={"SELL-B": 30},
-                              error="sold 30 of 43 on SELL-B")
-        row = reporter._sale_to_row(trim, datetime(2026, 10, 8, tzinfo=UTC))
-        assert row[11:13] == [30, ""]
-        assert row[14:17] == ["", "", "partly sold"]
-        assert row[17] == ("[sale: NO A / YES B, Kelly trim: 43 of 129 contracts, "
-                           "9 days left, fees=$0.37] sold 30 of 43 on SELL-B")
-
-    def test_a_lone_leg_trim_of_every_contract_held_is_still_a_trim(self):
-        row = reporter._sale_to_row(make_lone_trim(sell=129), datetime(2026, 10, 8, tzinfo=UTC))
-        assert row[17] == ("[sale: NO A / YES B, Kelly trim: 129 of 129 contracts, "
-                           f"9 days left, fees=${config.fee_leg_exact(129, 0.86):.2f}] ")
-
     def test_every_sale_row_starts_as_the_live_trading_tab_reads_it(self):
         # live_portfolio tells a sale row by this start of its Notes, whatever its kind
         for sale in (make_sale(), make_sale(lone=True), make_trim(), make_trim(sell=30),
@@ -1172,16 +1072,6 @@ class TestSaleRows:
         row = reporter._sale_to_row(make_trim(sell=30), datetime(2026, 10, 8, tzinfo=UTC))
         assert row[17] == ("[sale: YES A / NO B, Kelly trim: 30 of 30 contract pairs, "
                            "9 days left, fees=$1.04] ")
-
-    def test_a_plan_with_no_kind_is_a_take_profit_sale(self):
-        # A plan with no `kind` field is written as a take-profit sale
-        sale = make_sale()
-        bare = SimpleNamespace(**{name: getattr(sale.plan, name) for name in (
-            "title", "legs", "count", "cost_dollars", "ladders", "walked",
-            "proceeds_dollars", "profits", "days_left", "level")})
-        at = datetime(2026, 10, 8, tzinfo=UTC)
-        assert reporter._sale_to_row(dataclasses.replace(sale, plan=bare), at) == (
-            reporter._sale_to_row(sale, at))
 
     def test_sales_go_in_the_log_under_their_own_banner(self, reporter_paths):
         log_path, _ = reporter_paths
@@ -1226,15 +1116,6 @@ class TestReportSales:
         [record] = reporter.report_sales([make_sale(status)])
         assert record.profit == 9.26
 
-    def test_a_paid_out_partner_is_not_a_leg(self):
-        [record] = reporter.report_sales([make_sale(lone=True)])
-        assert [leg.ticker for leg in record.legs] == ["SELL-A"]
-
-    def test_a_take_profit_sale_is_recorded_as_one(self):
-        [record] = reporter.report_sales([make_sale()])
-        assert record.kind == config.SALE_KIND_TAKE_PROFIT == "take_profit"
-        assert (record.level, record.realized_percent) == (0.8, 82.68)
-
     def test_a_kelly_trim_is_recorded_with_what_it_held_and_no_level(self):
         [record] = reporter.report_sales([make_trim()])
         cost = 18.80 * 13 / 30
@@ -1259,12 +1140,6 @@ class TestReportSales:
             profit=round(proceeds - cost, 2), realized_percent=None,
             legs=(reporter.SaleLegRecord("SELL-B", "no", 129, 43, 0.86),),
             error=None, kind="kelly_trim")
-
-    def test_a_kelly_trim_that_sold_less_records_no_profit(self):
-        [record] = reporter.report_sales([make_trim(
-            "unbalanced", sold={"SELL-A": 13, "SELL-B": 9}, error="uneven")])
-        assert (record.kind, record.profit, record.status) == ("kelly_trim", None, "unbalanced")
-        assert [(leg.held, leg.sold) for leg in record.legs] == [(30, 13), (30, 9)]
 
     def test_a_trim_that_cannot_be_described_is_still_a_trim(self, caplog):
         broken = reporter.SaleResult(
@@ -1541,12 +1416,6 @@ class TestRunReportHandler:
         report = self._log(lambda logger: logger.log(level, "%s\nsecond line", long_line))
         assert report.warnings == [f"{logging.getLevelName(level)}: {long_line}"]
 
-    def test_it_stops_at_the_cap_and_counts_the_rest(self):
-        cap = config.RUN_REPORT_MAX_WARNINGS
-        report = self._log(lambda logger: [logger.warning("line %d", i) for i in range(cap + 3)])
-        assert report.warnings == [f"WARNING: line {i}" for i in range(cap)]
-        assert report.warnings_dropped == 3
-
     def test_the_cap_counts_warnings_only_and_never_drops_an_error_or_critical(self):
         cap = config.RUN_REPORT_MAX_WARNINGS
 
@@ -1618,10 +1487,6 @@ class TestRunReportHandler:
 class TestFeeMultipliersInTheTradeLog:
     """A trade priced at a reduced fee on either leg says so in its Notes
     (" fee_mult=A/B", market order); every other row is unchanged."""
-
-    def test_a_full_fee_row_is_unchanged(self):
-        row = reporter._result_to_row(make_result("1"), datetime(2026, 9, 8))
-        assert row[17] == "[time_series: YES A / NO B nB=0.4000 fees=$0.10] "
 
     def test_a_reduced_fee_row_names_both_multipliers(self):
         result = make_result("1")

@@ -145,18 +145,15 @@ Dependencies:
     SHIPPED_CACHE_DIR / SHIPPED_CANDLES_DIR.
 
 Notes:
-    Before DR-51 four tests in test_historical.py (TestFetchAllSettledMarkets'
-    min_settled_ts and cutoff-warning tests) reached the real
-    historical._load_or_build_event_titles through fetch_all_settled_markets
-    without redirecting its cache path — measured by wrapping the function on
-    the pre-DR-51 tree — so a suite run inside a checkout that held a real
-    accumulator parsed it whole on each of them (374 MB on 2026-09-24), even
-    though each asked for no ticker at all. DR-51's empty-request early return
-    already stops that read; this guard makes it impossible for any test,
-    because that function now also MIGRATES a legacy file and then deletes it,
-    which a test must never do to real data. Tests that seed the accumulator
-    still use test_historical.py's isolated_cache fixture, which patches the
-    same two names to the same tmp_path and returns the v2 path.
+    A test that runs historical.fetch_all_settled_markets reaches the real
+    historical._load_or_build_event_titles, and a checkout's real accumulator
+    can be large (374 MB on 2026-09-24). DR-51's empty-request early return
+    stops the read for a request with no ticker; _isolate_event_title_accumulator
+    makes it impossible for any test, because that function also MIGRATES a legacy
+    file and then deletes it, which a test must never do to real data. Tests
+    that seed the accumulator use test_historical.py's isolated_cache
+    fixture, which patches the same two names to the same tmp_path and
+    returns the v2 path.
 
     A test that needs a /series listing seeds historical._SERIES_CATEGORIES_CACHE
     (its tmp_path) itself, or hands the listing in. A test of a per-event

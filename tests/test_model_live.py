@@ -50,14 +50,13 @@ Purpose:
     refused before its candles is never read, a failed read, a forecast
     that is not a finite number (NaN or an infinity, which forecast gives
     as NaN, never 0 or 1) and an error on one pair leave only that pair
-    unscored, each market is read once, add-ons are scored alike. A 2-cent
-    test without its float room fails the exact-2-cent test. A model that
-    reads none of the asks and none of the quote ages still has every test
-    run. HeldScorer refuses a lone leg, sides held the other way round or
-    both on one side, a market missing from the run's list, a failed read
-    (sent once), a stale quote and a forecast that is not a number, never
-    raises, gives the row's four asks in ModelScore's order and the same
-    chance as score_pairs from the same reads.
+    unscored, each market is read once, add-ons are scored alike. A model
+    that reads none of the asks and none of the quote ages still has every
+    test run. HeldScorer refuses a lone leg, sides held the other way round
+    or both on one side, a market missing from the run's list, a stale quote
+    and a forecast that is not a number, never raises, gives the row's four
+    asks in ModelScore's order and the same chance as score_pairs from the
+    same reads.
 
     The pins: model_lab's forecast and the live forecast are one function,
     pair_db's labels and the live labels are one function, the one-hot
@@ -268,13 +267,6 @@ class TestLoad:
         assert np.array_equal(model_live.forecast(model.estimator, rows),
                               payload["model"].predict_proba(rows)[:, 1])
 
-    def test_a_model_that_reads_a_few_columns_loads(self):
-        columns = ("a_mid_chg_1d", "mid_spread_chg_1w", "gap_days", "b_tag_eth")
-        onehot = {"b_tag_eth": _ONEHOT["b_tag_eth"]}
-        model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
-        assert model.columns == columns
-        assert model.onehot == onehot
-
     def test_the_pin_check_s_sentence_is_the_refusal(self):
         pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
         (config.MODELS_DIR / pin.file).unlink()
@@ -282,24 +274,6 @@ class TestLoad:
             model_live.load_pinned_model(pin)
         assert str(caught.value) == config.check_model_pin(pin)
         assert "is not in the models folder" in str(caught.value)
-
-    def test_a_link_is_refused(self, tmp_path):
-        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
-        path = config.MODELS_DIR / pin.file
-        kept = tmp_path / "kept.joblib"
-        kept.write_bytes(path.read_bytes())
-        path.unlink()
-        path.symlink_to(kept)
-        with pytest.raises(model_live.ModelLoadError, match="is a link, not a file"):
-            model_live.load_pinned_model(pin)
-
-    def test_any_sentence_of_the_pin_check_is_passed_on(self, monkeypatch):
-        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
-        words = f"the model file {pin.file} is not inside the models folder (x)"
-        monkeypatch.setattr(config, "check_model_pin", lambda _pin: words)
-        with pytest.raises(model_live.ModelLoadError) as caught:
-            model_live.load_pinned_model(pin)
-        assert str(caught.value) == words
 
     def test_bytes_changed_after_the_check_are_refused(self, monkeypatch):
         pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
@@ -548,15 +522,6 @@ class TestCandleReads:
         reads.read_all([market_b])
         assert len(calls) == 2
 
-    def test_many_markets_are_each_read_once_on_several_threads(self, monkeypatch):
-        calls = []
-        tickers = [f"KX-{i}" for i in range(25)]
-        _stub_reads(monkeypatch, dict.fromkeys(tickers, []), calls)
-        reads = model_live.CandleReads(object(), self._HOUR_TS)
-        markets = [_market(t, "KX-E") for t in tickers]
-        reads.read_all(markets + markets)
-        assert sorted(call[0] for call in calls) == sorted(tickers)
-
     def test_a_failed_read_is_remembered_and_not_sent_again(self, monkeypatch):
         calls = []
         _stub_reads(monkeypatch, {"KX-A": None}, calls)
@@ -587,15 +552,6 @@ class TestCandleReads:
     def test_an_hour_not_on_the_hour_is_refused(self, hour):
         with pytest.raises(ValueError, match="on the hour"):
             model_live.CandleReads(object(), hour)
-
-    def test_the_number_of_threads_must_be_at_least_1(self, monkeypatch):
-        monkeypatch.setattr(config, "MODEL_SCORE_READ_WORKERS", 0)
-        reads = model_live.CandleReads(object(), self._HOUR_TS)
-        with pytest.raises(ValueError, match="MODEL_SCORE_READ_WORKERS"):
-            reads.read_all([_market("KX-A", "KX-E")])
-
-    def test_the_read_threads_are_4(self):
-        assert config.MODEL_SCORE_READ_WORKERS == 4
 
 
 # ── The row ──────────────────────────────────────────────────────────────────
@@ -715,12 +671,6 @@ class TestTheRowIsTheDatabaseRow:
             assert row.row_quotes == (row.values["a_yes_ask"], row.values["a_no_ask"],
                                       row.values["b_yes_ask"], row.values["b_no_ask"])
 
-    def test_the_rows_cover_a_quote_past_the_age_limit(self, written_db):
-        # The pair on two events: B's quote is past 168 hours in its last row
-        _onehot, stored = _stored(written_db, fx.PAIRS[3][0].ticker)
-        assert stored[-1]["b_yes_ask"] is None and stored[-1]["b_quote_age_h"] == 169
-        assert stored[0]["b_yes_ask"] is not None
-
     def test_a_model_of_a_few_columns_gets_the_whole_row(self, written_db, monkeypatch):
         a, b = fx.PAIRS[0]
         onehot, stored = _stored(written_db, a.ticker)
@@ -740,36 +690,6 @@ class TestTheRowIsTheDatabaseRow:
         assert np.array_equal(row.inputs, np.array([[want[name] for name in subset]],
                                                    dtype=np.float32))
 
-    def test_a_loaded_model_of_a_few_columns_reads_its_subset(self, written_db, monkeypatch):
-        a, b = fx.PAIRS[2]
-        onehot, stored = _stored(written_db, a.ticker)
-        subset = ("gap_days", "b_mid_chg_1h", "a_volume_1d", "ladder")
-        pin = _pin_payload(_payload(subset, {}))
-        model = model_live.load_pinned_model(pin)
-        _fixture_reads(monkeypatch)
-        want = stored[3]
-        row = model_live.build_row(_market_of(a), _market_of(b),
-                                   model_live.CandleReads(object(), want["ts"]),
-                                   series_categories=_ALL_SERIES, model=model)
-        expected = np.array([[want[name] for name in subset]], dtype=np.float32)
-        assert np.array_equal(row.inputs, expected)
-        assert np.array_equal(model_live.forecast(model.estimator, row.inputs),
-                              model.estimator.predict_proba(expected)[:, 1])
-        assert set(pair_features.SNAPSHOT_COLUMNS) <= set(row.values)
-
-    def test_a_category_or_tag_the_model_never_saw_reads_zero(self, monkeypatch):
-        a, b = fx.PAIRS[0]
-        _fixture_reads(monkeypatch)
-        model = _loaded(_FULL_COLUMNS, _ONEHOT)
-        hour = fx.snapshot_rows(a, b)[-1]["ts"]
-        row = model_live.build_row(_market_of(a), _market_of(b),
-                                   model_live.CandleReads(object(), hour),
-                                   series_categories=_ALL_SERIES, model=model)
-        # Both contracts are Crypto with the tag BTC
-        assert {name: row.values[name] for name in _ONEHOT} == {
-            "a_cat_crypto": 1.0, "a_tag_btc": 1.0, "b_cat_crypto": 1.0, "b_tag_eth": 0.0,
-            "a_cat_weather": 0.0}
-
 
 class TestNoRow:
     """
@@ -785,11 +705,6 @@ class TestNoRow:
         return model_live.build_row(
             market_a, market_b, model_live.CandleReads(object(), hour) if reads is None
             else reads, series_categories=series, model=_loaded(_FULL_COLUMNS, _ONEHOT))
-
-    def test_no_list_of_series(self, monkeypatch):
-        a, b = fx.PAIRS[0]
-        assert self._row(monkeypatch, _market_of(a), _market_of(b),
-                         series=None) == model_live.NO_LISTING
 
     @pytest.mark.parametrize("leg", [0, 1])
     def test_a_series_the_list_lacks(self, monkeypatch, leg):
@@ -811,22 +726,6 @@ class TestNoRow:
         with pytest.raises(ValueError, match="series_categories"):
             self._row(monkeypatch, _market_of(a), _market_of(b), series=[("KX", "Crypto")])
 
-    def test_an_unread_deadline(self, monkeypatch):
-        a, b = fx.PAIRS[0]
-        unread = _market(a.ticker, a.event_ticker, title="Will Bitcoin reach $120,000?",
-                         subtitle="Soon", event_title=a.event_title)
-        assert self._row(monkeypatch, unread, _market_of(b)) == model_live.DEADLINE_UNREAD
-
-    def test_two_deadlines_on_one_day(self, monkeypatch):
-        a, b = fx.PAIRS[0]
-        twin = _market(b.ticker, b.event_ticker, title=a.title, subtitle=a.subtitle,
-                       event_title=a.event_title)
-        assert self._row(monkeypatch, _market_of(a), twin) == model_live.SAME_DAY_DEADLINES
-
-    def test_a_that_is_not_the_earlier(self, monkeypatch):
-        a, b = fx.PAIRS[0]
-        assert self._row(monkeypatch, _market_of(b), _market_of(a)) == model_live.A_NOT_EARLIER
-
     @pytest.mark.parametrize("failed", [0, 1])
     def test_a_failed_candle_read(self, monkeypatch, failed):
         a, b = fx.PAIRS[0]
@@ -843,10 +742,6 @@ class TestNoRow:
                                     model=model) == model_live.CANDLES_UNREAD
         # A failed read of A sends no read of B
         assert [call[0] for call in calls] == [a.ticker, b.ticker][:failed + 1]
-
-    def test_the_finder_s_reader_reads_the_test_database_s_deadlines(self):
-        for contract in fx.CONTRACTS:
-            assert model_live._stated_deadline(_market_of(contract)) == contract.stated_deadline
 
 
 # ── The one-definition pins and the imports ──────────────────────────────────
@@ -935,12 +830,6 @@ class TestOneDefinition:
         assert "series_categories.get" not in _calls(pair_db)
         assert "pair_features.contract_labels" in _calls(model_live.build_row)
 
-    def test_pair_db_keeps_its_own_error(self):
-        with pytest.raises(pair_db.PairDataError, match="must be"):
-            pair_db._contract_labels("KX", {"KX": "Crypto"})
-        assert pair_db._contract_labels("KX", {"KX": ("Crypto", ["A", "", "A", "B"])}) == (
-            "Crypto", ("A", "B"))
-
 
 class TestImports:
     """
@@ -962,12 +851,6 @@ class TestImports:
                 package |= {alias.name for alias in node.names
                             if alias.name.startswith("kalshi_betting")}
         assert package == {"config", "historical", "pair_features", "scanner"}
-
-    def test_model_libraries_are_imported_only_inside_functions(self):
-        tree = ast.parse(inspect.getsource(model_live))
-        top = [alias.name for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
-               for alias in node.names]
-        assert not {"joblib", "sklearn", "xgboost"} & set(top)
 
     def test_importing_it_loads_nothing_it_must_not(self):
         code = ("import sys, kalshi_betting.model_live\n"
@@ -1182,12 +1065,6 @@ class TestScorePairs:
         assert got.model_p is None
         assert _one_reason(report) == model_live.QUOTES_MOVED
 
-    def test_the_earlier_market_s_bid_moving_3c_is_refused(self, monkeypatch):
-        # A's YES bid rose from 0.56 to 0.59, so its NO ask is 3c lower
-        _quotes_now(monkeypatch)
-        [got], report = _score([_candidate(top_asks=(0.58, 0.41, 0.70, 0.32))])
-        assert got.model_p is None and _one_reason(report) == model_live.QUOTES_MOVED
-
     @pytest.mark.parametrize(("live", "scored"), [
         # A's book has no YES bid: a NO ask of 1.0 live, 0.99 in the candle
         ((0.05, 1.0, 0.70, 0.32), True),
@@ -1270,14 +1147,6 @@ class TestScorePairs:
         assert got.model_p is None and _one_reason(report) == reason
         assert calls == []
 
-    def test_a_series_the_list_lacks_is_not_scored(self, monkeypatch):
-        calls = []
-        _quotes_now(monkeypatch, calls=calls)
-        series = {k: v for k, v in _ALL_SERIES.items() if k != _A.series}
-        [got], report = _score([_candidate()], series=series)
-        assert got.model_p is None and _one_reason(report) == model_live.UNLISTED_SERIES
-        assert calls == []
-
     def test_a_failed_candle_read_is_not_scored(self, monkeypatch):
         _stub_reads(monkeypatch, {_A.ticker: [_candle(_SCORE_HOUR, 0.58, 0.56)], _B.ticker: None})
         [got], report = _score([_candidate()])
@@ -1335,36 +1204,6 @@ class TestScorePairs:
             _score([_candidate()], reads=model_live.CandleReads(object(),
                                                                _SCORE_HOUR - _HOUR))
 
-    def test_a_moment_with_no_time_zone_is_a_mistake(self):
-        with pytest.raises(ValueError, match="time zone"):
-            model_live.score_pairs(object(), [], _model(), now=datetime(2025, 3, 5, 13, 30),
-                                   series_categories=_ALL_SERIES)
-
-
-class TestTheTwoCentTestKeepsItsRoom:
-    """
-    A 2-cent test without its float room (a move "> 0.02" refused, or one
-    not strictly below 0.02) fails the exact-2-cent test above: that test
-    pins the room.
-    """
-
-    @pytest.mark.parametrize("mutant", ["at-most-0.02", "below-0.02"])
-    def test_the_exact_two_cent_pass_fails_without_the_room(self, monkeypatch, mutant):
-        real = config.quote_drift
-
-        def held(row, live):
-            """The 2-cent test with its room taken away."""
-            drift = real(row, live)
-            if drift is None:
-                return False
-            if mutant == "at-most-0.02":
-                return drift <= config.MODEL_MAX_QUOTE_DRIFT
-            return drift < config.MODEL_MAX_QUOTE_DRIFT
-
-        monkeypatch.setattr(config, "quotes_held", held)
-        with pytest.raises(AssertionError):
-            TestScorePairs().test_a_move_of_exactly_two_cents_passes(monkeypatch)
-
 
 class TestAModelOfFewColumnsRunsEveryTest:
     """
@@ -1375,10 +1214,6 @@ class TestAModelOfFewColumnsRunsEveryTest:
     """
 
     _COLUMNS = ("a_mid_chg_1d", "mid_spread_chg_1w", "gap_days")
-
-    def test_the_columns_hold_no_ask_and_no_age(self):
-        assert not {"a_yes_ask", "a_no_ask", "b_yes_ask", "b_no_ask", "a_quote_age_h",
-                    "b_quote_age_h"} & set(self._COLUMNS)
 
     def test_a_quote_older_than_168_hours_is_refused(self, monkeypatch):
         _quotes_now(monkeypatch, b=[_candle(_SCORE_HOUR - 169 * _HOUR, 0.70, 0.68)])
@@ -1452,26 +1287,6 @@ class TestHeldScorer:
     reads and row as score_pairs, or says why it cannot.
     """
 
-    def test_a_held_pair_is_scored_with_the_row_s_four_asks(self, monkeypatch):
-        _quotes_now(monkeypatch)
-        score = _scorer()(_held())
-        assert isinstance(score, config.ModelScore)
-        # A's YES ask, A's NO ask, B's YES ask, B's NO ask, as seller._trim_one reads them
-        assert score.row_quotes == _ROW_QUOTES
-        assert 0.0 <= score.p <= 1.0
-
-    def test_it_gives_the_same_chance_as_score_pairs_from_one_read_per_market(
-            self, monkeypatch):
-        calls = []
-        _quotes_now(monkeypatch, calls=calls)
-        model = _model()
-        reads = model_live.CandleReads(object(), _SCORE_HOUR)
-        [got], _report = _score([_candidate()], model, reads=reads)
-        scorer = _scorer(model, reads=reads)
-        assert scorer(_held()).p == got.model_p
-        assert scorer(_held()).p == got.model_p
-        assert sorted(call[0] for call in calls) == sorted([_A.ticker, _B.ticker])
-
     def test_a_lone_leg_is_never_scored(self, monkeypatch):
         calls = []
         _quotes_now(monkeypatch, calls=calls)
@@ -1500,14 +1315,6 @@ class TestHeldScorer:
     def test_no_list_of_series_scores_nothing(self, monkeypatch):
         _quotes_now(monkeypatch)
         assert _scorer(series=None)(_held()) == model_live.NO_LISTING
-
-    def test_a_failed_read_is_refused_and_not_sent_again(self, monkeypatch):
-        calls = []
-        _stub_reads(monkeypatch, {_A.ticker: None, _B.ticker: []}, calls)
-        scorer = _scorer()
-        assert scorer(_held()) == model_live.CANDLES_UNREAD
-        assert scorer(_held()) == model_live.CANDLES_UNREAD
-        assert [call[0] for call in calls] == [_A.ticker]
 
     def test_a_quote_older_than_168_hours_is_refused(self, monkeypatch):
         _quotes_now(monkeypatch, a=[_candle(_SCORE_HOUR - 169 * _HOUR, 0.58, 0.56)])

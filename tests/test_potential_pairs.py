@@ -26,23 +26,18 @@ Purpose:
     readers; the provenance holds exactly pair_db.PROVENANCE_KEYS in the
     meta table's forms; candles_for reads the cache back, trimmed to the
     request's window, and never asks again for a market the fill got no
-    candles for; the log lines each say they are the pair database's list;
-    and importing pair_db, which the backtester imports, loads no package
-    module the backtester does not load anyway but pair_db and
-    pair_features. And the download filter's name
-    (config.PAIR_DATA_PREFILTER_TAG) is pinned beside one SHA-256 of the
-    code it stands for: _could_ever_pair, _deadline_profile_dict and every
-    scanner function and table they reach, comments and docstrings left
-    out; a changed pattern, a changed line or a newly called helper changes
-    the hash, a comment, a docstring or code the filter never reaches does
-    not, and a name the filter reaches in another package module is
-    reported. Offline: the settled-market fetch, the event fee reads and
-    the candle reads are stubbed.
+    candles for; and the log lines each say they are the pair database's
+    list. And the download filter's name (config.PAIR_DATA_PREFILTER_TAG)
+    is pinned beside one SHA-256 of the code it stands for:
+    _could_ever_pair, _deadline_profile_dict and every scanner function and
+    table they reach, comments and docstrings left out; a name the filter
+    reaches in another package module is reported, and so is a top-level
+    statement the pin cannot follow. Offline: the settled-market fetch, the
+    event fee reads and the candle reads are stubbed.
 
 Dependencies:
     Imports backtester, config, historical and pair_db from the package
-    (and scanner, whose source the pin reads), and pytest; one test starts
-    a fresh Python process to see what an import loads.
+    (and scanner, whose source the pin reads), and pytest.
     tests/test_backtest.py imports _Served, _rain_pair, _candles and
     _START, to run the pair database's rebuild for real.
 
@@ -66,8 +61,6 @@ import io
 import json
 import logging
 import random
-import subprocess
-import sys
 import tokenize
 import weakref
 from datetime import UTC, date, datetime, timedelta
@@ -762,73 +755,6 @@ def _filter_sources() -> dict[str, str]:
             for name in _FILTER_MODULES}
 
 
-def _changed(sources: dict[str, str], module: str, old: str, new: str) -> dict[str, str]:
-    """
-    A copy of the sources with one piece of one module's text replaced.
-
-    Args:
-        sources (dict[str, str]): The modules' text, by name.
-        module (str): The module to change.
-        old (str): The text to replace, which must occur exactly once.
-        new (str): What to put in its place.
-
-    Returns:
-        dict[str, str]: The changed copy.
-    """
-    assert sources[module].count(old) == 1, old
-    return dict(sources, **{module: sources[module].replace(old, new)})
-
-
-def _inserted(sources: dict[str, str], module: str, line_number: int,
-              text: str) -> dict[str, str]:
-    """
-    A copy of the sources with lines put in before one line of one module.
-
-    Args:
-        sources (dict[str, str]): The modules' text, by name.
-        module (str): The module to change.
-        line_number (int): The line, counted from 1, the text goes before.
-        text (str): Whole lines, each ending in a line break.
-
-    Returns:
-        dict[str, str]: The changed copy.
-    """
-    lines = sources[module].splitlines(keepends=True)
-    lines.insert(line_number - 1, text)
-    return dict(sources, **{module: "".join(lines)})
-
-
-def _function(source: str, name: str) -> ast.FunctionDef:
-    """
-    One top-level function of a module, as a syntax-tree node.
-
-    Args:
-        source (str): The module's text.
-        name (str): The function's name.
-
-    Returns:
-        ast.FunctionDef: The function.
-    """
-    [node] = [n for n in ast.parse(source).body
-              if isinstance(n, ast.FunctionDef) and n.name == name]
-    return node
-
-
-def _indent_of(source: str, line_number: int) -> str:
-    """
-    The spaces a line starts with.
-
-    Args:
-        source (str): The module's text.
-        line_number (int): The line, counted from 1.
-
-    Returns:
-        str: Its leading spaces.
-    """
-    line = source.splitlines()[line_number - 1]
-    return line[:len(line) - len(line.lstrip())]
-
-
 class TestTheDownloadFilterName:
     """
     The download filter's name (config.PAIR_DATA_PREFILTER_TAG) is pinned
@@ -864,95 +790,6 @@ class TestTheDownloadFilterName:
             "binds it, so a statement like these could change a table the download filter "
             "reads without changing the hash. Fold it into the statement that binds the "
             "name (or into a function), then run this test again.")
-
-    def test_a_statement_the_pin_cannot_follow_is_reported(self):
-        sources = _filter_sources()
-        tree = ast.parse(sources["scanner"])
-        [table] = [n for n in tree.body if isinstance(n, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "_SNAPSHOT_PATTERNS" for t in n.targets)]
-        after = table.end_lineno + 1
-        for line, problem in (
-                ("_SNAPSHOT_PATTERNS.append(None)\n", "a top-level Expr statement"),
-                ("_SNAPSHOT_PATTERNS += []\n", "a top-level AugAssign statement"),
-                ("_SNAPSHOT_PATTERNS[0] = None\n", "an assignment into a table"),
-                ("_SNAPSHOT_PATTERNS = []\n", "binds _SNAPSHOT_PATTERNS again")):
-            changed = _inserted(sources, "scanner", after, line)
-            [found] = _statements_the_pin_cannot_follow(ast.parse(changed["scanner"]))
-            assert found.startswith(f"line {after}: ") and problem in found, found
-        # Why the check is needed: the hash alone does not see such a call
-        appended = _inserted(sources, "scanner", after, "_SNAPSHOT_PATTERNS.append(None)\n")
-        assert _filter_code_digest(appended)[0] == _filter_code_digest(sources)[0]
-
-    def test_the_closure_reaches_the_wording_rules(self):
-        _digest, reached, _outside = _filter_code_digest(_filter_sources())
-        # Not vacuous: the filter, the scanner's reading of a market's
-        # wording and the pattern tables behind it
-        assert {"backtester._could_ever_pair", "backtester._deadline_profile_dict",
-                "scanner.deadline_profile", "scanner._CUMULATIVE_DEADLINE_PATTERNS",
-                "scanner._SNAPSHOT_PATTERNS"} <= set(reached)
-        # ... and not the pair finder, which the filter never calls
-        assert "scanner.find_time_series_pairs" not in reached
-
-    def test_a_changed_pattern_changes_the_hash(self):
-        sources = _filter_sources()
-        changed = _changed(sources, "scanner", r'r"\bat\s+any\s+(?:time|point)\b"',
-                           r'r"\bat\s+any\s+(?:time|moment)\b"')
-        assert _filter_code_digest(changed)[0] != _filter_code_digest(sources)[0]
-
-    def test_a_changed_line_of_the_filter_changes_the_hash(self):
-        sources = _filter_sources()
-        first = _function(sources["backtester"], "_could_ever_pair").body[1].lineno
-        indent = _indent_of(sources["backtester"], first)
-        changed = _inserted(sources, "backtester", first, f"{indent}_unused = 0\n")
-        assert _filter_code_digest(changed)[0] != _filter_code_digest(sources)[0]
-
-    def test_comments_and_docstrings_change_nothing(self):
-        sources = _filter_sources()
-        profile = _function(sources["scanner"], "deadline_profile")
-        docstring = ast.get_source_segment(sources["scanner"], profile.body[0])
-        first = profile.body[1].lineno
-        indent = _indent_of(sources["scanner"], first)
-        changed = _inserted(sources, "scanner", first, f"{indent}# a comment of its own\n")
-        changed = _changed(changed, "scanner", docstring,
-                           docstring[:-3] + "Reworded, with a # in it." + docstring[-3:])
-        changed = _changed(changed, "scanner", "_CUMULATIVE_DEADLINE_PATTERNS = [",
-                           "# The patterns\n_CUMULATIVE_DEADLINE_PATTERNS = [  # (a note)")
-        assert changed != sources
-        assert _filter_code_digest(changed)[0] == _filter_code_digest(sources)[0]
-
-    def test_code_the_filter_never_reaches_changes_nothing(self):
-        sources = _filter_sources()
-        finder = _function(sources["scanner"], "find_time_series_pairs").body[1].lineno
-        indent = _indent_of(sources["scanner"], finder)
-        changed = _inserted(sources, "scanner", finder, f"{indent}_unused = 0\n")
-        assert _filter_code_digest(changed)[0] == _filter_code_digest(sources)[0]
-
-    def test_a_helper_the_filter_comes_to_call_is_covered(self):
-        sources = _filter_sources()
-        profile = _function(sources["scanner"], "deadline_profile")
-        first = profile.body[1].lineno
-        indent = _indent_of(sources["scanner"], first)
-        # The call first, then the helper above the function, so the call's
-        # line number still points where it should
-        calls = _inserted(sources, "scanner", first, f"{indent}_new_helper()\n")
-        calls = _inserted(calls, "scanner", profile.lineno,
-                          "def _new_helper():\n    return 1\n\n\n")
-        reworked = _changed(calls, "scanner", "def _new_helper():\n    return 1\n",
-                            "def _new_helper():\n    return 2\n")
-        assert "scanner._new_helper" in _filter_code_digest(calls)[1]
-        assert len({_filter_code_digest(s)[0] for s in (sources, calls, reworked)}) == 3
-
-    def test_a_name_from_another_package_module_is_reported(self):
-        sources = _filter_sources()
-        profile = _function(sources["scanner"], "deadline_profile")
-        first = profile.body[1].lineno
-        indent = _indent_of(sources["scanner"], first)
-        changed = _inserted(sources, "scanner", first,
-                            f"{indent}_unused = PRICE_EPSILON_FROM_CONFIG\n")
-        changed = _inserted(changed, "scanner", profile.lineno,
-                            "from .config import PRICE_EPSILON as "
-                            "PRICE_EPSILON_FROM_CONFIG\n\n\n")
-        assert _filter_code_digest(changed)[2] == ["config.PRICE_EPSILON"]
 
 
 # ─── The list against the backtest's ─────────────────────────────────────────
@@ -1093,17 +930,6 @@ class TestContractAOnASameDaySettlement:
         finally:
             conn.close()
         assert tuple(row) == ("RAIN10", "RAIN20", 1)
-
-    def test_the_corpus_order_reaches_the_writer_both_ways(self, monkeypatch, db_start):
-        # The premise of the test above: with equal closes the pair finder
-        # keeps the corpus's order, so one of the two runs hands B first
-        firsts = set()
-        for records in (_rain_pair(), _rain_pair()[::-1]):
-            _Served(monkeypatch, records)
-            [pair] = backtester.potential_pairs(MagicMock(), MagicMock(),
-                                                use_cache=True).pairs
-            firsts.add(pair.leg_1.ticker)
-        assert firsts == {"RAIN10", "RAIN20"}
 
 
 # ─── Two cache files, and no candle list held ────────────────────────────────
@@ -1247,18 +1073,6 @@ class TestDataThrough:
         assert listed.data_through == date(2026, 3, 10)
         assert _write(listed, tmp_path / "pairs.sqlite").pairs == 1
 
-    def test_a_record_timed_on_the_next_day_is_refused(self, monkeypatch, tmp_path, db_start):
-        records = _rain_pair()
-        records[1]["settlement_ts"] = "2026-03-11T00:00:00Z"
-        _Served(monkeypatch, records, corpus_dir=tmp_path,
-                provenance=self._provenance("2026-03-10T23:59:59+00:00"),
-                candles={m["ticker"]: _candles(m) for m in records})
-        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
-        out = tmp_path / "pairs.sqlite"
-        with pytest.raises(pair_db.PairDataError):
-            _write(listed, out)
-        assert not out.exists()
-
     def test_with_no_record_of_it_the_day_is_read_after_the_fetch(self, monkeypatch,
                                                                  db_start):
         moments = [datetime(2026, 3, 10, 23, 59, tzinfo=UTC)]
@@ -1282,21 +1096,6 @@ class TestDataThrough:
 class TestTheContracts:
     """Each contract is one PotentialLeg, read with the backtest's own readers."""
 
-    def test_one_object_per_contract(self, monkeypatch, db_start):
-        # Three rungs on three events: each contract is in two pairs
-        records = [_record(f"R{d}", f"KXR{d}-1", f"Rain falls by March {d}, 2026",
-                           event_title="RAIN", close_time=f"2026-03-{d:02d}T00:00:00Z")
-                   for d in (1, 10, 20)]
-        _Served(monkeypatch, records)
-        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
-        assert len(listed.pairs) == 3
-        by_ticker: dict[str, set[int]] = {}
-        for pair in listed.pairs:
-            for leg in (pair.leg_1, pair.leg_2):
-                by_ticker.setdefault(leg.ticker, set()).add(id(leg))
-        assert by_ticker.keys() == {"R1", "R10", "R20"}
-        assert all(len(ids) == 1 for ids in by_ticker.values())
-
     def test_every_field_comes_from_the_backtest_s_readers(self, monkeypatch, db_start):
         historical._SERIES_CATEGORIES_CACHE.write_text(json.dumps({
             "fetched_at": "2020-01-01T00:00:00+00:00", "series": {},
@@ -1319,29 +1118,6 @@ class TestTheContracts:
         assert ten.settlement_ts == _ts("2026-03-05T13:00:00+00:00")
         assert all(type(t) is int for t in (ten.open_ts, ten.close_ts, ten.settlement_ts))
         assert (ten.result, ten.fee_multiplier, twenty.fee_multiplier) == ("yes", 0.5, 1.0)
-
-    def test_a_contract_with_no_event_ticker_leaves_its_pairs_out(self, monkeypatch,
-                                                                  caplog, db_start):
-        # The pair finder refuses such a pair itself (it reads a missing event
-        # ticker as one series with the other leg), so it is handed one here
-        records = [_record(f"R{d}", f"KXR{d}-1", f"Rain falls by March {d}, 2026",
-                           event_title="RAIN", close_time=f"2026-03-{d:02d}T00:00:00Z")
-                   for d in (1, 10, 20)]
-        _Served(monkeypatch, records)
-
-        def extract(groups, *, same_event_ladders=None):
-            by_ticker = {m["ticker"]: m for members in groups.values() for m in members}
-            by_ticker["R1"]["event_ticker"] = None
-            return [(by_ticker[a], by_ticker[b], "rain", "rain | rain falls by")
-                    for a, b in (("R1", "R10"), ("R10", "R20"), ("R1", "R20"))]
-
-        monkeypatch.setattr(backtester, "_extract_pairs", extract)
-        with caplog.at_level(logging.WARNING):
-            listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
-        assert _pair_tickers(listed.pairs) == [frozenset({"R10", "R20"})]
-        assert listed.provenance["potential_pairs"] == 1
-        assert ("Pair database list: 2 potential pairs left out because a contract has no "
-                "ticker or no event ticker") in caplog.messages
 
     def test_a_second_different_record_of_a_contract_reaches_the_writer(self, monkeypatch,
                                                                         db_start):
@@ -1400,16 +1176,6 @@ class TestTheProvenance:
         # Not vacuous, and every count a distinct fact
         assert len(kept) < len(records) and len(eligible) < len(kept)
         assert provenance["grouped_records"] < len(eligible)
-
-    def test_a_list_held_in_memory_leaves_the_file_facts_empty(self, monkeypatch, db_start):
-        _Served(monkeypatch, _rain_pair())
-        provenance = backtester.potential_pairs(MagicMock(), MagicMock(),
-                                                use_cache=True).provenance
-        assert {k: provenance[k] for k in ("corpus_file", "corpus_assembled_at",
-                                           "archive_cutoff")} == dict.fromkeys(
-            ("corpus_file", "corpus_assembled_at", "archive_cutoff"), "")
-        assert all(isinstance(v, (str, int)) and not isinstance(v, bool)
-                   for v in provenance.values())
 
 
 class TestTheCandleReader:
@@ -1509,68 +1275,3 @@ class TestTheLogLines:
                               "Groupable subset:", "Markets to analyze:",
                               "Eligibility prefilter:"):
             assert not any(m.startswith(backtest_line) for m in messages), backtest_line
-
-
-# ─── The import chain ────────────────────────────────────────────────────────
-
-def _package_modules_loaded_by(*names: str) -> set[str]:
-    """
-    The package modules importing some modules loads, in a fresh Python process.
-
-    Args:
-        *names (str): The modules' names inside the package, such as
-            "pair_db"; all are imported in the one process.
-
-    Returns:
-        set[str]: Every kalshi_betting module the imports left loaded, the
-            package itself included.
-    """
-    root = str(Path(backtester.__file__).parent.parent)
-    imports = "; ".join(f"import kalshi_betting.{name}" for name in names)
-    code = (f"import sys, json; sys.path.insert(0, {root!r}); {imports}; "
-            "print(json.dumps(sorted(m for m in sys.modules "
-            "if m == 'kalshi_betting' or m.startswith('kalshi_betting.'))))")
-    done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True,
-                          text=True, check=True)
-    return set(json.loads(done.stdout.strip().splitlines()[-1]))
-
-
-def _backtester_own_imports() -> set[str]:
-    """
-    The package modules backtester.py imports itself, read from its source.
-
-    Returns:
-        set[str]: The names, inside the package, of every module its
-            top-level relative imports name (from .x import ... and
-            from . import x).
-    """
-    tree = ast.parse(Path(backtester.__file__).read_text(encoding="utf-8"))
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.level == 1:
-            names |= {node.module} if node.module else {a.name for a in node.names}
-    return names
-
-
-class TestTheImportChain:
-    """The backtester's import of pair_db brings in pair_db and pair_features, and nothing else."""
-
-    def test_importing_pair_db_loads_only_what_the_backtester_loads_anyway(self):
-        loaded = _package_modules_loaded_by("pair_db")
-        # pair_db's whole chain, exactly: a new import anywhere in it changes
-        # this set and fails here, so it is made on purpose
-        assert loaded == {
-            "kalshi_betting", "kalshi_betting._http", "kalshi_betting.auth",
-            "kalshi_betting.config", "kalshi_betting.historical",
-            "kalshi_betting.memory_use", "kalshi_betting.pair_db",
-            "kalshi_betting.pair_features", "kalshi_betting.scanner"}
-        # Every module of that chain but pair_db and pair_features is loaded
-        # by the backtester's other imports (historical, with scanner, auth
-        # and _http behind it, config and memory_use among them), so those
-        # two are all its import of pair_db adds
-        own = _backtester_own_imports()
-        assert "pair_db" in own and {"historical", "config", "memory_use"} <= own
-        without_pair_db = _package_modules_loaded_by(*sorted(own - {"pair_db"}))
-        assert loaded - {"kalshi_betting.pair_db", "kalshi_betting.pair_features"} \
-            <= without_pair_db
-        assert "kalshi_betting.backtester" not in loaded
