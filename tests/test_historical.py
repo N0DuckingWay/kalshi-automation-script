@@ -4,7 +4,10 @@ import gzip
 import json
 import logging
 import math
+import os
 import random
+import subprocess
+import sys
 import threading
 import weakref
 import zlib
@@ -2893,7 +2896,7 @@ class TestJsonCacheDurability:
         # sidecar. The real path is still absent, so this is a plain miss —
         # the partial tmp must never be read as if it were the cache.
         path = tmp_path / "cache.json"
-        path.with_name(path.name + ".tmp").write_text('[{"ticker": "T1"')
+        historical._temporary_path(path).write_text('[{"ticker": "T1"')
         assert historical._load_json_cache(path) is None
 
     def test_serializer_failure_leaves_no_partial_file(self, tmp_path):
@@ -2928,6 +2931,231 @@ class TestJsonCacheDurability:
 
         assert not path.exists()
         assert historical._load_json_cache(path) is None
+
+
+def _ended_process() -> int:
+    """The number of a process that has just ended, so no file of it is in use."""
+    finished = subprocess.Popen([sys.executable, "-c", ""])
+    finished.wait()
+    return finished.pid
+
+
+class TestTemporaryNames:
+    """Every cache writer writes to a temporary file that carries its own
+    process's number, so a backtest and a data pull that save the same file at
+    the same time never write into each other's copy."""
+
+    META = {"kind": "live_settled_day", "include_mve": False, "complete": True}
+
+    def test_the_name_carries_the_process_number_and_is_hidden(self, tmp_path):
+        path = tmp_path / "live_days" / "2026-06-10.json.gz"
+        assert historical._temporary_path(path) == (
+            tmp_path / "live_days" / f".2026-06-10.json.gz.{os.getpid()}.tmp")
+
+    @pytest.mark.parametrize("save", [
+        lambda path: historical._save_json_cache(path, {"a": 1}),
+        lambda path: historical._save_gz_json_cache(path, {"a": 1}),
+        lambda path: historical._day_store_save(path, {}, []),
+    ], ids=["json", "gzipped json", "whole day"])
+    def test_a_whole_file_save_is_written_there_first(self, tmp_path, monkeypatch, save):
+        path = tmp_path / "saved.json.gz"
+        renamed = []
+        real_replace = Path.replace
+
+        def recording(self, target):
+            renamed.append((self.name, Path(target).name))
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", recording)
+        save(path)
+        assert renamed == [(f".saved.json.gz.{os.getpid()}.tmp", "saved.json.gz")]
+        assert [p.name for p in tmp_path.iterdir()] == ["saved.json.gz"]
+
+    def test_a_streamed_file_is_written_there_first(self, tmp_path):
+        path = tmp_path / "saved.json.gz"
+        with historical._DayStreamWriter(path, self.META) as writer:
+            assert [p.name for p in tmp_path.iterdir()] == [
+                f".saved.json.gz.{os.getpid()}.tmp"]
+            writer.commit()
+        assert [p.name for p in tmp_path.iterdir()] == ["saved.json.gz"]
+
+    def test_two_programs_streaming_the_same_file_both_finish(self, tmp_path, monkeypatch):
+        # Under one shared temporary name the second to open it would empty the
+        # first one's copy, and the first to finish would rename it away.
+        path = tmp_path / "saved.json.gz"
+        ours = historical._DayStreamWriter(path, self.META)
+        monkeypatch.setattr(historical.os, "getpid", lambda: 4242)
+        theirs = historical._DayStreamWriter(path, self.META)
+        ours.write_records([{"ticker": "A"}])
+        theirs.write_records([{"ticker": "A"}, {"ticker": "B"}])
+        ours.commit()
+        assert historical._day_store_load(path, self.META) == [{"ticker": "A"}]
+        theirs.commit()
+        assert historical._day_store_load(path, self.META) == [{"ticker": "A"},
+                                                               {"ticker": "B"}]
+        assert [p.name for p in tmp_path.iterdir()] == ["saved.json.gz"]
+
+
+class TestCompletedDaySavedTwice:
+    """A backtest and a data pull can download the same finished day at the
+    same time. The first good file stays: a backtest reads a day's file twice
+    and stops when the two readings differ."""
+
+    DAY = "2026-06-10"
+    META = {"kind": "live_settled_day", "include_mve": False, "complete": True}
+
+    def _download(self, monkeypatch, tmp_path, tickers, while_downloading=None):
+        """Download DAY through the real worker from a stand-in serving `tickers`."""
+        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
+        live = _FakeLive([_mk_raw_market(t, f"{self.DAY}T01:00:00Z", f"{self.DAY}T12:00:00Z")
+                          for t in tickers])
+
+        class _Interrupted:
+            def get_markets_without_preload_content(self, **kw):
+                if while_downloading is not None:
+                    while_downloading()
+                return live.get_markets_without_preload_content(**kw)
+
+        day_lo = _day_lo(self.DAY)
+        count = historical._fetch_and_store_live_window(
+            _Interrupted(), day_lo, historical._FetchProgress("test"), self.META)
+        return count, historical._day_store_path("live_days", day_lo)
+
+    @staticmethod
+    def _write(path, meta, tickers):
+        """Save the day as another program would: under its own process number."""
+        with pytest.MonkeyPatch.context() as other:
+            other.setattr(historical.os, "getpid", lambda: 4242)
+            with historical._DayStreamWriter(path, meta) as writer:
+                writer.write_records([{"ticker": t} for t in tickers])
+                writer.commit()
+
+    def test_a_good_file_saved_meanwhile_is_kept(self, tmp_path, monkeypatch, caplog):
+        path = tmp_path / "live_days" / f"{self.DAY}.json.gz"
+        with caplog.at_level(logging.INFO):
+            count, saved = self._download(
+                monkeypatch, tmp_path, ["LATE"],
+                while_downloading=lambda: self._write(path, self.META, ["FIRST"]))
+        assert saved == path and count == 1
+        assert historical._day_store_load(path, self.META) == [{"ticker": "FIRST"}]
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+        assert any(self.DAY in r.getMessage() and "its file is kept" in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.parametrize("damage", ["cut short", "other combo setting"])
+    def test_an_unusable_file_is_replaced(self, tmp_path, monkeypatch, damage):
+        path = tmp_path / "live_days" / f"{self.DAY}.json.gz"
+
+        def write():
+            meta = self.META if damage == "cut short" else {**self.META, "include_mve": True}
+            self._write(path, meta, ["BAD"])
+            if damage == "cut short":
+                path.write_bytes(path.read_bytes()[:-12])
+
+        _, saved = self._download(monkeypatch, tmp_path, ["GOOD"], while_downloading=write)
+        assert [m["ticker"] for m in historical._day_store_load(saved, self.META)] == ["GOOD"]
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+    def test_a_disk_without_links_still_saves(self, tmp_path, monkeypatch):
+        def no_links(*_args, **_kwargs):
+            raise OSError("links are not supported here")
+
+        monkeypatch.setattr(historical.os, "link", no_links)
+        _, saved = self._download(monkeypatch, tmp_path, ["GOOD"])
+        assert [m["ticker"] for m in historical._day_store_load(saved, self.META)] == ["GOOD"]
+        assert [p.name for p in saved.parent.iterdir()] == [saved.name]
+
+
+class TestOldTemporaryFiles:
+    """A run killed while it saves leaves its temporary copy behind. Only such
+    files go: over a day old, named as this module names them, and not of a
+    process that still runs."""
+
+    @pytest.fixture(autouse=True)
+    def _cache(self, tmp_path, monkeypatch):
+        self.cache = tmp_path / "cache"
+        monkeypatch.setattr(historical, "CACHE_DIR", self.cache)
+        monkeypatch.setattr(historical, "_CANDLES_DIR", self.cache / "candlesticks_v3")
+        self.ended = _ended_process()
+
+    def _leave(self, name, *, hours_old=25.0):
+        path = self.cache / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"half a file")
+        written = datetime.now(UTC).timestamp() - hours_old * 3600
+        os.utime(path, (written, written))
+        return path
+
+    def test_old_files_of_ended_runs_go_from_every_folder(self, caplog):
+        left = [self._leave(name) for name in (
+            f".settled_markets_2026-06-05_binary.jsonl.gz.{self.ended}.tmp",
+            f".event_titles_v2.json.{self.ended}.tmp",
+            f"live_days/.2026-06-10.json.gz.{self.ended}.tmp",
+            f"archive_days/.2026-06-01.json.gz.{self.ended}.tmp",
+            f"candlesticks_v3/.KXA-1.json.gz.{self.ended}.tmp",
+            # As a version before the process number was in the name left them
+            "settled_markets_2026-06-05_binary.jsonl.gz.tmp",
+            "live_days/2026-06-09.json.gz.tmp",
+        )]
+        with caplog.at_level(logging.INFO):
+            assert historical.remove_old_temporary_files() == len(left)
+        assert [p for p in left if p.exists()] == []
+        assert any("Removed 7 temporary file(s)" in r.getMessage() for r in caplog.records)
+
+    def test_everything_else_stays(self, caplog):
+        kept = [
+            self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp", hours_old=23.0),
+            # Still being written: this very process, and one that is not ours
+            self._leave(f"live_days/.2026-06-11.json.gz.{os.getpid()}.tmp"),
+            self._leave(f"live_days/.2026-06-12.json.gz.{os.getppid()}.tmp"),
+            # Finished files, however old
+            self._leave("live_days/2026-06-10.json.gz"),
+            self._leave("settled_markets_2026-06-05_binary.jsonl.gz"),
+            # Not a name this module writes
+            self._leave("notes.tmp"),
+            self._leave("live_days/.2026-06-10.json.gz.notanumber.tmp"),
+            self._leave(f"live_days/.2026-06-10.json.gz.0{self.ended}.tmp"),
+            # Another module's folder
+            self._leave(f"live_marks/.KXA-1.json.{self.ended}.tmp"),
+        ]
+        with caplog.at_level(logging.INFO):
+            assert historical.remove_old_temporary_files() == 0
+        assert [p for p in kept if not p.exists()] == []
+        assert caplog.records == []
+
+    def test_the_candle_folder_can_be_left_out(self):
+        candle = self._leave(f"candlesticks_v3/.KXA-1.json.gz.{self.ended}.tmp")
+        day = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
+        assert historical.remove_old_temporary_files(candles=False) == 1
+        assert candle.exists() and not day.exists()
+
+    def test_no_cache_folder_is_nothing_to_do(self):
+        assert historical.remove_old_temporary_files() == 0
+        assert not self.cache.exists()
+
+    def test_a_file_that_cannot_be_deleted_stops_nothing(self, monkeypatch):
+        stuck = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
+        other = self._leave(f"archive_days/.2026-06-01.json.gz.{self.ended}.tmp")
+        real_unlink = os.unlink
+
+        def refusing(path, *args, **kwargs):
+            if Path(path) == stuck:
+                raise PermissionError("no")
+            real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(historical.os, "unlink", refusing)
+        assert historical.remove_old_temporary_files() == 1
+        assert stuck.exists() and not other.exists()
+
+    def test_a_backtest_s_market_fetch_removes_them(self, tmp_path, monkeypatch):
+        archive_markets, live_markets = TestShardedFetch()._fixture_markets()
+        _install_sharded_fakes(monkeypatch, tmp_path, _FakeArchive(archive_markets),
+                               TestShardedFetch.CUTOFF)
+        left = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
+        historical.fetch_all_settled_markets(
+            MagicMock(), _FakeLive(live_markets), start_date=date(2026, 6, 5),
+            use_cache=False)
+        assert not left.exists()
 
 
 def _write_candle_cache(candles_dir: Path, ticker: str, doc) -> Path:

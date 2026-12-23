@@ -3088,6 +3088,12 @@ SETTLED_FETCH_MAX_WORKERS = 8
 # a few tens of MB.
 SETTLED_FETCH_CHUNK_RECORDS = 50_000
 
+# How old a temporary file in backtest_cache/ must be before a backtest or a
+# data pull deletes it (historical.remove_old_temporary_files), in seconds.
+# Such a file is left when a run is killed while it saves; a file that is
+# still being written changes all the time, so a day is far more than enough.
+CACHE_TEMP_FILE_MAX_AGE_SECONDS = 24 * 60 * 60
+
 # Number of worker threads used by the backtester's per-ticker candlestick
 # fetch (backtester._fetch_candles_parallel). Currently 8. Each fetch is an
 # independent read-only GET routed through api_call_with_retry, so a 429

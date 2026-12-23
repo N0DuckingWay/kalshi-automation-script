@@ -174,10 +174,13 @@ Notes:
     cache is invalidated by installing or removing it.
 """
 import base64
+import contextlib
 import gzip
 import json
 import logging
 import math
+import os
+import re
 import tempfile
 import threading
 import time
@@ -197,6 +200,7 @@ from .auth import build_client
 from .config import (
     ARCHIVE_FIRST_CREATED_DATE,
     ARCHIVE_MAX_BARREN_PAGES,
+    CACHE_TEMP_FILE_MAX_AGE_SECONDS,
     CANDLE_NO_ASK_CEILING,
     CANDLESTICK_CACHE_FIELDS_VERSION,
     CANDLESTICK_MAX_CANDLES_PER_REQUEST,
@@ -246,6 +250,9 @@ CACHE_DIR = PROJECT_ROOT / "backtest_cache"
 _CANDLES_DIR = CACHE_DIR / "candlesticks_v3"
 # A candle file's name is "<ticker>" plus this (eda.py lists the folder by it)
 _CANDLE_FILE_SUFFIX = ".json.gz"
+# The folders under CACHE_DIR that hold settled markets one file per UTC day
+# (_day_store_path)
+_SETTLED_DAY_FOLDERS = ("archive_days", "live_days")
 # Maps event_ticker → event_title, populated lazily by _load_or_build_event_titles
 # so the backtester can construct the same (event_title + market_title) grouping
 # key the live scanner uses. The "_v2" file holds GENUINE answers only; the
@@ -1336,6 +1343,111 @@ def _load_json_cache(path: Path):
         return None
 
 
+# A temporary file's name as _temporary_path writes it: ".<name>.<process number>.tmp"
+_TEMPORARY_NAME = re.compile(r"\..+\.(?P<pid>[1-9][0-9]*)\.tmp")
+# A settled-market temporary file named without a process number, as an older
+# version of the bot wrote it: "settled_markets_<...>.jsonl.gz.tmp" or
+# "<day>.json.gz.tmp". Other modules write "<name>.tmp" files of their own in
+# the cache folder, so no other name without a number counts as one of these.
+_NUMBERLESS_TEMPORARY_NAME = re.compile(
+    r"(?:settled_markets_.+\.jsonl\.gz|\d{4}-\d{2}-\d{2}\.json\.gz)\.tmp")
+
+
+def _temporary_path(path: Path) -> Path:
+    """
+    Name the temporary file a cache file is written to before it is renamed into place.
+
+    Every cache writer in this module uses it. The name carries this
+    process's number, so two programs that save the same file at the same
+    time (a backtest and a data pull, say) never write into each other's
+    copy, and remove_old_temporary_files can tell a file a stopped run left
+    behind from one still being written. Within one process the name is only
+    as unique as the path is, so two threads must never save the same path.
+
+    Args:
+        path (Path): Where the finished file goes.
+
+    Returns:
+        Path: ".<path's name>.<process number>.tmp", in the same folder.
+    """
+    return path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+
+def _process_has_ended(pid: int) -> bool:
+    """
+    Tell whether no process with this number runs on this computer now.
+
+    Asks the system with signal 0, which only checks that a process exists.
+
+    Args:
+        pid (int): A process number above 0.
+
+    Returns:
+        bool: True only when the system says there is no such process. Any
+            other answer (another user's process, a number too large to be
+            one) counts as running.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
+def remove_old_temporary_files(*, candles: bool = True) -> int:
+    """
+    Delete the temporary files that stopped runs left in the cache folders.
+
+    A run that is killed while it saves a file leaves its temporary copy
+    behind, and the next run writes one under another name, so nothing else
+    removes it. fetch_all_settled_markets calls this at its start, and so
+    does each data pull. Only a file more than
+    CACHE_TEMP_FILE_MAX_AGE_SECONDS old goes, only one named as this module
+    names them, and never one whose process still runs (a computer that slept
+    for a day can hold a write that is not finished). A file that cannot be
+    checked or deleted is left alone.
+
+    Args:
+        candles (bool): Whether to look in the candle folder too. The data
+            pull passes False: it writes no candles, and that folder holds
+            over 100,000 files.
+
+    Returns:
+        int: How many files were deleted.
+    """
+    folders = [CACHE_DIR, *(CACHE_DIR / name for name in _SETTLED_DAY_FOLDERS)]
+    if candles:
+        folders.append(_CANDLES_DIR)
+    newest_removed = time.time() - CACHE_TEMP_FILE_MAX_AGE_SECONDS
+    removed = 0
+    for folder in folders:
+        try:
+            with os.scandir(folder) as entries:
+                found = [entry for entry in entries if entry.name.endswith(".tmp")]
+        except OSError:
+            # The folder is not there yet, or cannot be listed
+            continue
+        for entry in found:
+            numbered = _TEMPORARY_NAME.fullmatch(entry.name)
+            if numbered is None and _NUMBERLESS_TEMPORARY_NAME.fullmatch(entry.name) is None:
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_mtime > newest_removed:
+                    continue
+                if numbered is not None and not _process_has_ended(int(numbered["pid"])):
+                    continue
+                os.unlink(entry.path)
+            except OSError:
+                continue
+            removed += 1
+    if removed:
+        logging.info("Removed %d temporary file(s) that stopped runs left in %s",
+                     removed, CACHE_DIR.name)
+    return removed
+
+
 def _save_json_cache(path: Path, data) -> None:
     """
     Atomically serialize data to JSON at path, creating parent directories as needed.
@@ -1350,16 +1462,13 @@ def _save_json_cache(path: Path, data) -> None:
         data: JSON-serializable data structure (list, dict, etc.) to write.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic tmp+replace, same idiom as _day_store_save. The tmp name is derived
-    # from the destination, so it is unique because cache paths themselves are
-    # unique (the one event-title accumulator per run, for example) — the same
-    # path-uniqueness invariant that keeps the parallel candlestick fetch's
-    # per-ticker gz files (_save_gz_json_cache) safe. Never introduce a fetch whose cache path is shared across
-    # workers. (The assembled settled-market cache no longer comes through
-    # here: since SS-1 it is streamed by _DayStreamWriter, same idiom.)
-    # live_portfolio keeps one file per finalized market under
+    # Written under a temporary name, then renamed whole over the old file. The
+    # name is made from the destination and the process number, so two threads
+    # of one process must never save the same path: every fetch that saves from
+    # several threads gives each one a path of its own (one file per ticker,
+    # for example). live_portfolio keeps one file per finalized market under
     # config.LIVE_MARKS_CACHE_DIR through this too; treasury its yields.
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = _temporary_path(path)
     tmp.write_text(json.dumps(data, default=str))
     tmp.replace(path)
 
@@ -1406,7 +1515,7 @@ def _save_gz_json_cache(path: Path, data) -> None:
         data: JSON-serializable data to write.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = _temporary_path(path)
     with gzip.open(tmp, "wb") as fh:
         fh.write(json.dumps(data, default=str).encode("utf-8"))
     tmp.replace(path)
@@ -2876,7 +2985,7 @@ def _day_store_save(path: Path, meta: dict, markets: list[dict]) -> None:
         markets (list[dict]): Compact market dicts (see _market_to_dict).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = _temporary_path(path)
     payload = {"meta": meta, "markets": markets}
     with gzip.open(tmp, "wb", compresslevel=1) as fh:
         fh.write(_slice_dumps(payload))
@@ -2901,17 +3010,18 @@ class _DayStreamWriter:
     given differs from a day slice's.
 
     Atomicity contract is identical to _day_store_save: everything is written
-    to `<path>.tmp` and only renamed into place by commit(), so the visible
-    file is either absent or complete — a later run can never trust a slice
-    that was cut short by a crash, an OOM kill, or a cancelled worker.
+    to a temporary file of this process's own (_temporary_path) and only put
+    in place by commit() or commit_unless_saved(), so the visible file is
+    either absent or complete — a later run can never trust a slice that was
+    cut short by a crash, an OOM kill, or a cancelled worker.
 
     Record ORDER is preserved exactly as written, which is load-bearing: the
     server returns each window newest-settled first, and the caller's ticker
     dedup at merge time is first-wins over newest-day-first assembly. Reordering
     or interleaving batches would silently change which duplicate wins.
 
-    Usable as a context manager; leaving the block without a successful
-    commit() aborts, so an exception mid-fetch removes the temp file.
+    Usable as a context manager; leaving the block without publishing the
+    file aborts, so an exception mid-fetch removes the temp file.
     """
 
     def __init__(self, path: Path, meta: dict):
@@ -2930,7 +3040,7 @@ class _DayStreamWriter:
             OSError: If the destination directory or temp file cannot be opened.
         """
         self._path = path
-        self._tmp = path.with_name(path.name + ".tmp")
+        self._tmp = _temporary_path(path)
         self._committed = False
         self._records = 0
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2999,6 +3109,43 @@ class _DayStreamWriter:
         self._committed = True
         return self._records
 
+    def commit_unless_saved(self, saved: Callable[[], bool]) -> bool:
+        """
+        Close the temp file and publish it, unless a usable file is already there.
+
+        For a completed day, which a backtest and a data pull can download at
+        the same time. The first usable file stays: a backtest reads a day's
+        file more than once and stops, or falls back to an older cache, when
+        the records change in between. The link fails when a file has the
+        name already, so the check and the publishing are one step.
+
+        Args:
+            saved (Callable[[], bool]): Tells whether the file at the final
+                path is one a later run would accept. Asked only when there
+                is a file there (or links do not work on this disk).
+
+        Returns:
+            bool: True when this file was published; False when the one
+                already there was kept, and this one is dropped.
+
+        Raises:
+            OSError: If the final flush or the rename fails; the slice is then
+                left unpublished (the day refetches next run).
+        """
+        self._fh.close()
+        try:
+            os.link(self._tmp, self._path)
+        except OSError:
+            if saved():
+                self.abort()
+                return False
+            self._tmp.replace(self._path)
+        else:
+            with contextlib.suppress(OSError):
+                self._tmp.unlink()
+        self._committed = True
+        return True
+
     def abort(self) -> None:
         """
         Close and delete the temp file, leaving no visible slice behind.
@@ -3025,7 +3172,7 @@ class _DayStreamWriter:
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         """
-        Abort unless commit() already published the slice.
+        Abort unless the slice was already published.
 
         Args:
             exc_type: Exception class, or None on a clean exit.
@@ -4029,7 +4176,8 @@ def _fetch_and_store_live_window(
         expect_meta (dict): Reuse-gating keys to stamp into the slice file.
 
     Returns:
-        int: Number of records persisted for this day.
+        int: Number of records downloaded for this day. They are saved unless
+            another program saved the day first, whose file is then kept.
 
     Raises:
         _ShardedFetchUnsupported: Propagated from _fetch_live_window when the
@@ -4038,15 +4186,16 @@ def _fetch_and_store_live_window(
     # Fully-elapsed days are immutable, so persisting here lets later runs and
     # interrupted-run resumes skip the day entirely. Streamed in chunks; the
     # file becomes visible only once the whole window completed.
-    with _DayStreamWriter(
-        _day_store_path("live_days", day_lo),
-        _day_store_meta(day_lo, expect_meta),
-    ) as writer:
+    path = _day_store_path("live_days", day_lo)
+    with _DayStreamWriter(path, _day_store_meta(day_lo, expect_meta)) as writer:
         count = _fetch_live_window(
             live_client, day_lo, day_lo + _DAY_SECONDS, progress,
             emit=writer.write_records,
         )
-        writer.commit()
+        if not writer.commit_unless_saved(
+                lambda: _day_store_load(path, expect_meta, _discard_all) is not None):
+            logging.info("Another program saved the settled markets of %s while they were "
+                         "being downloaded here: its file is kept", path.name[:10])
     return int(count)
 
 
@@ -6050,6 +6199,9 @@ def fetch_all_settled_markets(
             "prefilter and prefilter_tag must be provided together — the tag "
             "keys the assembled cache to the predicate that produced it"
         )
+
+    # What runs that were stopped while saving left behind
+    remove_old_temporary_files()
 
     # A prefiltered result is a strict subset, so it gets its own cache file;
     # otherwise a filtered cache could be served to an unfiltered caller (or a
