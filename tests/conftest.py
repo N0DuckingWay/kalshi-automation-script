@@ -434,10 +434,10 @@ def apply_pre_toggle_defaults(mp) -> None:
     Tier floors on, no spread band, k 0.75, a 20% per-trade cap, no category
     or tag filter, no rebalancing (no adding to held pairs, no trimming), a
     7-day wait after a trade, no selling, no "Skip if closing within", no
-    per-category k, no model mode and the "Widest gap" pair choice. A file
-    saved from these values holds the six required toggles,
+    per-category k, no K by days, no model mode and the "Widest gap" pair
+    choice. A file saved from these values holds the six required toggles,
     "rebalance_wait_days": 7 and "buy_min_days_to_close": null, since the
-    writer leaves the other eight optional ones out while they are at their
+    writer leaves the other nine optional ones out while they are at their
     defaults and always writes those two (a file that leaves either out
     reads it as 7 days). Patches
     config's constants, read at call time, AND the by-value copies backtester

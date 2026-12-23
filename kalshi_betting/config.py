@@ -1316,7 +1316,8 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # ranking (backtester.RankingReplays, or why there is none); and
 # BacktestSweep.k_by_days (backtester.KByDaysResults, or why there is none)
 # with what goes with it: SweepPoint.k_by_days, BacktestTrade.lone_gap_days
-# and ModelView.not_measured. A v13 file's
+# and ModelView.not_measured; and live_pair_choice and live_k_by_days, the
+# saved live defaults' two settings, as recorded. A v13 file's
 # sweep lacks them, and its lazy families would simulate under this code's
 # default ranking beside results made under the old one, so it is refused.
 # (v13 added BacktestSweep.live_model, the saved

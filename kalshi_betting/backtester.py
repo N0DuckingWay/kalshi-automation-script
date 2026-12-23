@@ -5631,8 +5631,9 @@ class ModelResults:
     Attributes:
         saved_name (str | None): The saved live settings' column name (its
             header): "Band 20–80% · k 0.75" (their spread band and
-            k) or "Per-category k" (each pair sized at the k of its Kalshi
-            category). Never one of config.MODEL_NAMES' names. None when no
+            k), "Per-category k" (each pair sized at the k of its Kalshi
+            category) or "K by days" (at the k of the days between its
+            deadlines). Never one of config.MODEL_NAMES' names. None when no
             live settings were saved, or when they trade in model mode (a
             model's forecast in place of k), which gives them no column of
             their own.
@@ -21065,16 +21066,16 @@ class _SavedRule:
     The saved live settings as the Models tab's replays read them; never kept on a sweep.
 
     Built by _saved_rule from the one read of the saved live defaults a run
-    makes. Three cases: settings at a k or with per-category k have a
-    column of their own (name and settings set); settings in model mode
+    makes. Three cases: settings at a k, with per-category k or with K by
+    days have a column of their own (name and settings set); settings in model mode
     stand for that kind's column (model_kind set); with none usable saved,
     every column runs with the run's own values (name, model_kind, settings
     and read_on all None).
 
     Attributes:
         name (str | None): Their column's name (ModelResults.saved_name):
-            "Band <floor>–<ceiling>% · k <k>" for settings at one k, or
-            "Per-category k"; None otherwise.
+            "Band <floor>–<ceiling>% · k <k>" for settings at one k,
+            "Per-category k" or "K by days"; None otherwise.
         model_kind (str | None): The kind they trade in model mode
             (ModelResults.saved_model_kind); None otherwise.
         read_on (date | None): The Pacific calendar day they were read
