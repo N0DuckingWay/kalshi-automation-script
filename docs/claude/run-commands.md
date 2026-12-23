@@ -640,12 +640,15 @@ python3 -m kalshi_betting.model_lab
 python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 
 # Test whether the models forecast better when long-lived pairs do not dominate their training
-# rows (config.MODEL_ROW_WEIGHTS; scripts/model_weight_test.py). Only while no backtest runs:
-# it trains 37 models for each month from January to November 2026, two months at a time
-# (--workers), with up to about 1.5 GB of memory each. It reads the two files and writes only
-# to model_weight_test/ in the repo root (gitignored; about 1 GB): its copy of the database, the
-# kept forecasts, every purchase (purchases.csv), the scores and the report (report.md).
-# settings.json there names your own settings: keep it and purchases.csv out of anything public.
+# rows (config.MODEL_ROW_WEIGHTS; scripts/model_weight_test.py). Run it only when no backtest is
+# running, since both are heavy; it does not check for one. It trains 37 models for each month
+# from January to November 2026, two months at a time (--workers), with up to about 1.5 GB of
+# memory each. It reads the two files and writes only to model_weight_test/ in the repo root
+# (gitignored; about 1 GB): its copy of the database, the kept forecasts, every purchase
+# (purchases.csv), the scores and the report (report.md).
+# Keep three files there out of anything public: settings.json names your own settings,
+# purchases.csv lists every purchase, and events.csv lists only the events your exclusions leave
+# in, which hints at what they are.
 # No request to Kalshi, no order, and no saved model or setting changes. A stopped run carries
 # on with the months it had not finished; the last run's purchases, scores and report are removed
 # when a new run starts. Exits 0 when it finished, whatever the answer, and 1 when it could not

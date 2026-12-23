@@ -12,8 +12,9 @@ Purpose:
     the earlier deadline, and NO on contract B; it pays $1 unless the event
     happens between the two deadlines.
 
-    Run it from the top of the repository, only while no backtest is
-    running (both are heavy), with the bot's own two files:
+    Run it from the top of the repository, with the bot's own two files, and
+    only when no backtest is running: both are heavy, and it does not check
+    for one.
 
         caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test \
             --db <pair_data.sqlite> --settings <live_defaults.json>
@@ -33,10 +34,12 @@ Dependencies:
 
 Notes:
     - The folder it writes to is ignored by git. settings.json there names
-      the user's own settings, and purchases.csv lists every purchase: keep
-      both out of anything public. report.md holds the scores and says which
-      kind of k is in use (one k, K by days or a k for each category), never
-      its values or any other setting.
+      the user's own settings, purchases.csv lists every purchase, and
+      events.csv lists only the events the saved exclusions leave in, which
+      hints at what they are: keep all three out of anything public.
+      report.md holds the scores and says which kind of k is in use (one k,
+      K by days or a k for each category), never its values or any other
+      setting.
     - Each tested month's forecasts are kept, so a run that was stopped
       carries on with the months it had not finished, and changing only how
       purchases are scored needs no new training.
@@ -873,10 +876,12 @@ def pick_purchases(rows: Rows, chance: np.ndarray, allowed: np.ndarray) -> np.nd
 
     Returns:
         np.ndarray: int64: the rows bought, in order of time, best first
-            within an hour.
+            within an hour; empty when nothing may be bought.
     """
     # The models' own rule for whether a forecast beats a price
     may_buy = np.flatnonzero(allowed & model_lab.would_buy(chance, rows.break_even))
+    if not len(may_buy):
+        return may_buy
     order = may_buy[np.lexsort((rows.ts[may_buy], rows.event[may_buy]))]
     rank = best_first(rows, chance)
     bought: list[int] = []
@@ -925,7 +930,9 @@ class Events:
         self.numbers = np.unique(rows.event[allowed])
         size = len(self.numbers)
         if size < 2:
-            raise WeightTestError("the settings leave fewer than two events to test on")
+            raise WeightTestError("fewer than two events could be bought on in these months, once "
+                                  "your excluded categories and tags were left out. Comparing "
+                                  "versions needs at least two.")
         # The bot's fixed training seed, so the same data gives the same ranges
         self.counts = np.random.default_rng(config.MODEL_SEED).multinomial(
             size, np.full(size, 1.0 / size), size=DRAWS).astype(np.float64)
@@ -1585,13 +1592,25 @@ def verdict_lines(verdict: Verdict) -> list[str]:
     """
     List why each choice passed or not, and how the ones that passed compare.
 
+    When several passed, it also says why the one named was taken: a simpler
+    version can be taken over one that scored higher (pick_winner's rule).
+
     Args:
         verdict (Verdict): The answer.
 
     Returns:
         list[str]: A Markdown list's lines, with an empty one after it.
     """
+    rule = []
+    if verdict.between:
+        beat_all = all(told.better for (one, _), told in verdict.between.items()
+                       if one == verdict.winner)
+        rule = ["- **Several versions passed:** one is taken for its score only if it clearly "
+                "beats every other that passed. If none does, the simplest of them is taken. "
+                + (f"Here {LABELS[verdict.winner]} does." if beat_all else
+                   f"Here none does, so it is {LABELS[verdict.winner]}.")]
     return [*(f"- **{LABELS[choice]}:** {reason}." for choice, reason in verdict.reasons.items()),
+            *rule,
             *(f"- **{LABELS[one]} against {LABELS[other]}:** {told.value:+.4f} "
               f"({shown_range(told, '+.4f')})." for (one, other), told in verdict.between.items()),
             ""]
@@ -1632,7 +1651,11 @@ def meaning_lines() -> list[str]:
         "version.",
         f"- **Cash replay:** each run starts with ${START_CASH:,.0f} and follows its own "
         "purchases. It has no rebalancing and assumes enough contracts were for sale, so it will "
-        "not match the backtest page. It never decides.", ""]
+        "not match the backtest page. It never decides.",
+        "- **–:** there is no such figure. The column is not for that version, or nothing was "
+        "bought (for an average, by one of its seeds). A range is also missing when the purchases "
+        "are on too few events to say how far the score could move, or when the two forecasts "
+        "compared are the same. A version whose score has no range cannot win.", ""]
 
 
 def results_lines(results: Results) -> list[str]:
@@ -1651,11 +1674,10 @@ def results_lines(results: Results) -> list[str]:
         [LABELS[choice], shown(told.value, "+.1%"), shown_range(told, "+.1%")]
         for choice, told in decides.profit_gains.items()))
     lines += [f"### {name}, each seed", ""] + table(
-        ["Version", "Seed", "Purchases", "Events", "Paid", "Average forecast", "Profit per $1",
-         "Log loss"],
+        ["Version", "Seed", "Purchases", "Events", "Paid", "Average forecast", "Profit per $1"],
         ([LABELS[choice], str(number), f"{one['purchases']:,}", f"{one['events']:,}",
           shown(one["share_paid"], ".1%"), shown(one["average_forecast"], ".1%"),
-          shown(one["profit_per_dollar"], "+.1%"), shown(one["log_loss"], ".4f")]
+          shown(one["profit_per_dollar"], "+.1%")]
          for choice, seeds in decides.seeds.items() for number, one in enumerate(seeds, 1)))
     lines += [f"### {name}, cash replay", ""] + table(
         ["Version", "Average end", "Lowest seed", "Highest seed"], (

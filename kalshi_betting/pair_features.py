@@ -44,7 +44,9 @@ Dependencies:
     (write_pair_data) for every column's computation and the filing rule
     (contract_labels); model_lab.py imports
     it for the column names (SNAPSHOT_COLUMNS and PAIR_INPUT_COLUMNS), the
-    list of columns a model may read and the one-hot name check;
+    list of columns a model may read, the one-hot name check and the moment
+    contract A's stated deadline ends (deadline_end_ts), for how much each
+    training row counts;
     model_live.py imports it to build a live pair's model row (every
     hourly column, the two pair facts, the one-hot values and the filing
     rule, contract_labels), and to check a model file's columns;

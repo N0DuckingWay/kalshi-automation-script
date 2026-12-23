@@ -229,6 +229,15 @@ def test_would_buy_needs_a_forecast_above_break_even():
     assert model_lab.would_buy(p, break_even).tolist() == [True, False, False, False]
 
 
+def test_each_pairs_two_deadlines_are_its_own_contracts(base_db, facts):
+    """Contract A's stated deadline is read from A's own row and B's from B's, never one for both."""
+    stated = dict(_rows(base_db, "SELECT ticker, stated_deadline FROM contracts"))
+    for tickers, days in ((facts.ticker_a, facts.deadline_a), (facts.ticker_b, facts.deadline_b)):
+        assert [date.fromordinal(int(day)).isoformat() for day in days] == [
+            stated[ticker] for ticker in tickers]
+    assert (facts.deadline_a < facts.deadline_b).all()
+
+
 # ── How much each training row counts ─────────────────────────────────────────
 
 # Every choice that weights rows, in the order config lists them
@@ -332,10 +341,20 @@ def test_hour_adds_nothing_to_a_month_s_key(base_db, base_run, facts):
 
 
 def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypatch):
-    """With "hour" no fit or importance is handed a weight, and no file names a weighting."""
+    """With "hour" neither the model's fit nor its calibration is handed a weight, and no file
+    names a weighting."""
     import joblib
+    from sklearn.calibration import CalibratedClassifierCV
+    real, calibrations = CalibratedClassifierCV.fit, []
+
+    def calibrate(self, inputs, outcomes, *more, **keywords):
+        """Note anything passed beside the rows and their outcomes, then calibrate as usual."""
+        calibrations.append((more, keywords))
+        return real(self, inputs, outcomes, *more, **keywords)
+
+    monkeypatch.setattr(CalibratedClassifierCV, "fit", calibrate)
     seen = _recorded_fits(month_sets["hour"], monkeypatch)
-    assert seen == [{}]
+    assert seen == [{}] and calibrations == [((), {})]
     for path in base_run.out_dir.rglob("*.joblib"):
         assert "row_weights" not in joblib.load(path)
 
@@ -501,20 +520,24 @@ def test_an_events_pairs_share_one_pairs_say(facts):
         model_lab._row_weights(others, pair, ts, _weighted_constants("pair_event")), alone)
 
 
-def test_the_cap_keeps_rows_by_planned_life_alone_and_none_twice(base_db, facts):
-    """"pair_capped" keeps a row learned from when its draw is below cap / planned hours."""
-    constants = _weighted_constants("pair_capped", pair_row_cap=4)
+@pytest.mark.parametrize("cap", [4, 150])
+def test_the_cap_keeps_rows_by_planned_life_alone_and_none_twice(base_db, facts, cap):
+    """"pair_capped" keeps a row learned from when its draw is below cap / planned hours, and
+    counts it as 1, also when the cap is above its pair's planned hours."""
+    constants = _weighted_constants("pair_capped", pair_row_cap=cap)
     conn = pair_db.open_read_only(base_db)
     try:
         plan = model_lab._plan(facts, date(2026, 8, 1), constants)
         chosen = model_lab._choose_rows(conn, facts, plan, constants, None)
         votes = model_lab._choose_rows(conn, facts, plan,
                                        replace(constants, row_weights="pair_planned"), None)
-        learned = 0
+        learned, lives, start = 0, set(), 0
         for index in map(int, plan.pairs):
             ts, _ = model_lab._pair_rows(conn, int(facts.pair_id[index]),
                                          end_ts=_ts(plan.cutoff))
             assert len(set(ts.tolist())) == len(ts) == len(chosen.kept[index])
+            weights = chosen.weights[start:start + int(chosen.kept[index].sum())]
+            start += len(weights)
             if plan.held_groups[facts.group[index]]:
                 np.testing.assert_array_equal(chosen.kept[index], votes.kept[index])
                 continue
@@ -522,9 +545,13 @@ def test_the_cap_keeps_rows_by_planned_life_alone_and_none_twice(base_db, facts)
                        - facts.first_ts[index]) / 3_600
             draws = model_lab._row_draws(facts.ticker_a[index], facts.ticker_b[index], ts)
             np.testing.assert_array_equal(chosen.kept[index],
-                                          draws < min(1.0, 4 / max(24.0, planned)))
-            learned += int(chosen.kept[index].sum())
-        assert learned > 0
+                                          draws < min(1.0, cap / max(24.0, planned)))
+            np.testing.assert_array_equal(weights, 1.0)
+            learned += len(weights)
+            lives.add(planned > cap)
+        assert learned > 0 and start == len(chosen.weights)
+        # Every life is above a cap of 4; some are below one of 150
+        assert lives == ({True} if cap == 4 else {True, False})
     finally:
         conn.close()
 

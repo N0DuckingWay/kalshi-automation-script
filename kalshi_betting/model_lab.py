@@ -66,9 +66,10 @@ Dependencies:
     kinds and names, the outcomes, the file-name pattern, the schedule's
     clock, the library versions and the manifest entry's form), pair_db (its
     read-only reader, open_read_only, and the meta key of the input
-    columns), pair_features (the column names and the one-hot name check),
-    model_live (forecast, the one rule for reading a model's forecast,
-    shared with live model scoring) and memory_use (the run's peak memory);
+    columns), pair_features (the column names, the one-hot name check and
+    the moment a stated deadline ends, deadline_end_ts), model_live
+    (forecast, the one rule for reading a model's forecast, shared with live
+    model scoring) and memory_use (the run's peak memory);
     besides those, numpy and the
     standard library. scikit-learn, XGBoost and joblib are imported inside
     the functions that need them, so importing this module stays light. It
