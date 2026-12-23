@@ -81,7 +81,7 @@ from . import claude_docs
 # Modules, never their Test* classes, which pytest would collect twice here
 from . import test_backtester as _tb
 from . import test_scanner as _ts
-from .conftest import apply_pre_toggle_defaults, make_k_table
+from .conftest import apply_pre_toggle_defaults, make_k_by_days, make_k_table, make_model_pin
 
 
 def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.20,
@@ -4999,6 +4999,11 @@ class TestLiveSettingsOrigin:
         assert dataclasses.replace(s, size_cap=0.35).origin == _SAVED_ORIGIN
         assert dataclasses.replace(s, exclude_categories=("Sports",)).origin == _SAVED_ORIGIN
 
+    def test_only_the_origin_and_the_backtest_s_k_by_days_are_no_toggles(self):
+        # The two fields equality leaves out: LIVE_TOGGLE_FIELDS is every other one
+        assert [f.name for f in dataclasses.fields(LiveSettings) if not f.compare] == [
+            "k_by_days", "origin"]
+
     def test_the_toggle_fields_are_the_sixteen(self):
         assert config.LIVE_TOGGLE_FIELDS == (
             "tier_floors", "spread_band", "interval_discount", "size_cap",
@@ -5042,7 +5047,7 @@ class TestLiveSettingsOrigin:
         assert [name for names, _ in config._RETIREMENTS for name in names] == list(
             config._RETIRED_TOGGLES)
         assert [f.name for f in dataclasses.fields(LiveSettings)] == [
-            *config.LIVE_TOGGLE_FIELDS, "origin"]
+            *config.LIVE_TOGGLE_FIELDS, "k_by_days", "origin"]
 
     def test_every_toggle_count_the_package_states_is_the_number_of_toggles(self):
         # Wherever a module's comments, docstrings or messages count the toggles
@@ -9033,3 +9038,298 @@ class TestFeeMultipliers:
         assert config.unconfirmed_fee_multipliers_text([0.5, 0.0]) == (
             "Fee multipliers listed but not confirmed (charged in full): 1 markets "
             "(multipliers: 0 x 1)")
+
+
+# ─── K by days: one measured k for each group of days between the deadlines ───
+
+def _days_settings(table: config.KByDays | None = None, **changes) -> LiveSettings:
+    """
+    Build settings with K by days on, under the rules make_k_by_days measures by default.
+
+    Args:
+        table (config.KByDays | None): The table; None (default) is make_k_by_days().
+        **changes: LiveSettings fields to change.
+
+    Returns:
+        LiveSettings: _settings() with "Highest expected return" and the
+            table on.
+    """
+    return dataclasses.replace(_settings(), **{
+        "pair_choice": "expected",
+        "k_by_days": make_k_by_days() if table is None else table, **changes})
+
+
+class TestKByDays:
+    """The table of one k per group of days: what it may hold, and how a pair's k is read from it."""
+
+    _OWN = config.KDaysGroup(pairs=80, events=30, measured=0.45, k=0.45, source="own")
+    _ALL = config.KDaysGroup(pairs=80, events=30, measured=0.6, k=0.6, source="own")
+    _FEW = config.KDaysGroup(pairs=0, events=0, measured=None, k=0.6, source="all")
+
+    def _table(self, **changes) -> config.KByDays:
+        """One group with its own k and two empty ones, with fields replaced."""
+        fields = {"groups": (self._OWN, self._FEW, self._FEW), "overall": self._ALL,
+                  "min_pairs": 50, "rules": make_k_by_days().rules, "built_from": "test"}
+        return config.KByDays(**{**fields, **changes})
+
+    def test_the_groups_cover_every_pair_the_bot_can_buy_once(self):
+        assert config.DEADLINE_GAP_GROUPS == ((0, 7), (8, 15), (16, 30))
+        days = [day for first, last in config.DEADLINE_GAP_GROUPS for day in range(first, last + 1)]
+        assert days == list(range(config.MAX_DEADLINE_GAP_DAYS + 1))
+        # No group straddles the two price tiers
+        assert config.SHORT_DEADLINE_GAP_DAYS in {last for _, last in config.DEADLINE_GAP_GROUPS}
+
+    def test_the_numbers_the_plan_sets(self):
+        assert (config.K_BY_DAYS_MIN_GROUP_PAIRS, config.K_BY_DAYS_MIN_PAIRS,
+                config.K_BY_DAYS_SETTLE_DAYS) == (50, 100, 14)
+        assert config.K_BY_DAYS_SETTLE_DAYS == config.MODEL_LABEL_SETTLE_DAYS
+
+    @pytest.mark.parametrize("days, k", [(0, 0.45), (7, 0.45), (8, 0.9), (15, 0.9), (16, 0.6),
+                                         (30, 0.6), (31, None), (-1, None), (None, None),
+                                         (7.0, None), (True, None)])
+    def test_a_pair_s_k_is_that_of_its_group_of_days(self, days, k):
+        settings = _days_settings()
+        assert config.pair_interval_discount(settings, None, 0.25, gap_days=days) == k
+        # A held pair's chance is read at the same k, and is none without one
+        asks = (0.30, 0.70, 0.55, 0.45)
+        assert config.held_pair_kelly_prob(
+            "time_series", *asks, settings=settings, category=None, model_p=None,
+            gap_days=days) == (None if k is None
+                               else config.held_pair_win_prob("time_series", *asks, k))
+        # The line names that k and where it came from, or nothing to name
+        assert config.pair_k_text(settings, None, 0.25, gap_days=days) == {
+            None: None,
+            0.45: "k 0.45 (0-7 days between deadlines: the group's own k)",
+            0.9: "k 0.90 (8-15 days between deadlines: the group's own k)",
+            0.6: "k 0.60 (16-30 days between deadlines: the k of all pairs, as the group has "
+                 "too few or none that lost)"}[k]
+
+    def test_the_set_k_and_the_mid_spread_play_no_part_while_it_is_on(self):
+        for set_k in (0.5, 1.0):
+            settings = _days_settings(interval_discount=set_k)
+            for spread in (0.05, 0.25, 0.9, None):
+                assert config.pair_interval_discount(settings, "Sports", spread, gap_days=3) == 0.45
+
+    def test_a_model_s_chance_is_refused_while_it_is_on(self):
+        with pytest.raises(ValueError, match="while model mode is off"):
+            config.pair_interval_discount(_days_settings(), None, 0.25, model_p=0.8, gap_days=3)
+
+    def test_the_largest_share_reads_the_smallest_k(self):
+        # The bound on one pair, and so how deep a book is read
+        settings = _days_settings(size_cap=1.0, interval_discount=1.0)
+        assert config.max_kelly_fraction("time_series", settings) == 0.55
+        assert config.max_kelly_fraction("time_series", _days_settings(size_cap=0.2)) == 0.2
+        low = make_k_by_days((None, 0.9, 0.3))
+        assert low.smallest_k == 0.3
+        assert config.max_kelly_fraction("time_series", _days_settings(low, size_cap=1.0)) == 0.7
+
+    def test_every_k_at_1_warns_naming_the_table(self):
+        one = _days_settings(make_k_by_days((1.0, 1.0, None), overall=1.0))
+        [text] = [w for w in config.live_rule_warnings(one) if "1.00" in w]
+        assert text == ("every k in the K by days table is 1.00: time-series Kelly cannot be "
+                        "positive, so no time-series trade can size")
+        # A set k of 1 alone warns of nothing while the table can size a pair
+        assert not any("cannot be positive" in w for w in config.live_rule_warnings(
+            _days_settings(interval_discount=1.0)))
+
+    @pytest.mark.parametrize("changes, words", [
+        ({"pair_choice": "widest"}, "K by days needs pair_choice 'expected', got 'widest'"),
+        ({"k_by_days": "0.45"}, "k_by_days must be a K by days table or None, got '0.45'"),
+        ({"spread_band": (0.2, 0.8)},
+         "K by days was measured under other rules: spread band none, not 0.2-0.8"),
+        ({"tier_floors": False}, "K by days was measured under other rules: tier floors on, not off"),
+        ({"buy_min_days_to_close": 7},
+         "K by days was measured under other rules: skip if closing within off, not 7 days"),
+        ({"exclude_categories": ("Sports",), "exclude_tags": ("Tennis",)},
+         "K by days was measured under other rules: exclude categories none, not Sports; "
+         "exclude tags none, not Tennis"),
+    ], ids=["widest", "not-a-table", "band", "floors", "closing", "excluded"])
+    def test_settings_it_does_not_go_with_are_refused(self, changes, words):
+        with pytest.raises(ValueError) as err:
+            _days_settings(**changes)
+        assert str(err.value) == words
+
+    @pytest.mark.parametrize("changes", [
+        {"size_cap": 0.5}, {"interval_discount": 0.4}, {"rebalance": True},
+        {"rebalance": True, "min_price_move": 0.05, "rebalance_min_days_to_maturity": 7},
+        {"rebalance_wait_days": 3}, {"sell_at": 0.9, "sell_min_days": 3}])
+    def test_settings_that_move_no_pair_in_or_out_are_free(self, changes):
+        assert _days_settings(**changes).k_by_days == make_k_by_days()
+
+    def test_one_source_of_k_at_a_time(self):
+        for fixed, source, words in (
+                (config.CATEGORY_K_FIXED_TOGGLES, {"category_k": make_k_table()}, "per-category k"),
+                (config.MODEL_FIXED_TOGGLES, {"model": make_model_pin()}, "a trained model")):
+            with pytest.raises(ValueError, match=f"^K by days and {words} each give a pair its k"):
+                _days_settings(**fixed, **source)
+
+    def test_excluded_names_match_in_any_order_and_case(self):
+        table = make_k_by_days(exclude_categories=("Sports", "Politics"), exclude_tags=("Soccer",))
+        settings = _days_settings(table, exclude_categories=("politics", "SPORTS"),
+                                  exclude_tags=("soccer",))
+        assert table.rules.broken_by(settings) == []
+        with pytest.raises(ValueError, match="exclude tags Soccer, not none"):
+            _days_settings(table, exclude_categories=("Politics", "Sports"))
+
+    def test_the_rule_on_one_event_s_deadlines_never_stops_a_run(self):
+        # It is a constant of config.py, not a setting, so only saving checks it
+        off = make_k_by_days(same_event_ladders=False)
+        assert off.rules.same_event_ladders is False
+        assert _days_settings(off).k_by_days is off
+
+    def test_it_is_no_live_setting(self):
+        assert "k_by_days" not in config.LIVE_TOGGLE_FIELDS
+        assert config.live_settings().k_by_days is None
+
+    @pytest.mark.parametrize("changes, words", [
+        ({"groups": (_OWN, _FEW)}, "groups must hold 3 groups"),
+        ({"groups": (_OWN, _FEW, None)}, "groups must hold 3 groups"),
+        ({"overall": _FEW}, "overall must be measured on pairs of which at least one lost"),
+        ({"overall": None}, "overall must be measured on pairs of which at least one lost"),
+        ({"min_pairs": 81}, "0-7 days: a group of 80 pairs with measured 0.45 (at least 81 pairs "
+                            "and one that lost use their own k) must be all, got 'own'"),
+        ({"min_pairs": 0}, "min_pairs must be a whole number, 1 or more"),
+        ({"min_pairs": True}, "min_pairs must be a whole number, 1 or more"),
+        ({"groups": (_OWN, _FEW, dataclasses.replace(_FEW, k=0.5))},
+         "16-30 days: its k must be the k of all pairs 0.6, got 0.5"),
+        ({"overall": dataclasses.replace(_ALL, pairs=81)},
+         "the groups' pairs must add up to the 81 pairs of all"),
+        ({"overall": dataclasses.replace(_ALL, events=29)},
+         "the 29 events of all pairs do not fit the groups'"),
+        ({"overall": dataclasses.replace(_ALL, events=31)},
+         "the 31 events of all pairs do not fit the groups'"),
+        ({"rules": None}, "rules must be the rules it was measured under"),
+        ({"built_from": " "}, "built_from must be one printable line"),
+        ({"built_from": "a\nb"}, "built_from must be one printable line"),
+    ])
+    def test_a_table_that_breaks_a_rule_is_refused(self, changes, words):
+        self._table()
+        with pytest.raises(ValueError, match=re.escape(words)):
+            self._table(**changes)
+
+    def test_a_large_group_with_no_losing_pair_uses_the_k_of_all_pairs(self):
+        none_lost = config.KDaysGroup(pairs=60, events=20, measured=0.0, k=0.6, source="all")
+        overall = dataclasses.replace(self._ALL, pairs=140, events=50)
+        table = self._table(groups=(self._OWN, none_lost, self._FEW), overall=overall)
+        assert table.lookup(10).k == 0.6
+        # ... never a k of 0, which would price its pairs as sure to win
+        with pytest.raises(ValueError, match="k must be above 0"):
+            dataclasses.replace(none_lost, k=0.0, source="own")
+
+    @pytest.mark.parametrize("changes, words", [
+        ({"pairs": -1}, "pairs must be a whole number, 0 or more"),
+        ({"pairs": 80.0}, "pairs must be a whole number, 0 or more"),
+        ({"pairs": True}, "pairs must be a whole number, 0 or more"),
+        ({"events": 0}, "events must be from 1 to the 80 pairs"),
+        ({"events": 81}, "events must be from 1 to the 80 pairs"),
+        ({"measured": None}, "measured must be None exactly when there are no pairs"),
+        ({"pairs": 0, "events": 0}, "measured must be None exactly when there are no pairs"),
+        ({"measured": float("nan")}, "measured must be a finite number"),
+        ({"k": 1.5, "measured": 1.5}, "k must be a finite number from 0 to 1"),
+        ({"k": 0.5}, "an own k must be the measured one held at 1 at most"),
+        ({"source": "band"}, "source must be one of own, all"),
+        ({"source": ["own"]}, "source must be one of own, all"),
+    ])
+    def test_a_group_that_breaks_a_rule_is_refused(self, changes, words):
+        with pytest.raises(ValueError, match=re.escape(words)):
+            dataclasses.replace(self._OWN, **changes)
+
+    def test_a_measured_k_above_1_is_held_at_1(self):
+        assert dataclasses.replace(self._OWN, measured=1.4, k=1.0).k == 1.0
+
+    def test_two_tables_with_the_same_values_are_equal_with_one_name(self):
+        assert make_k_by_days() == make_k_by_days()
+        assert make_k_by_days().digest == make_k_by_days().digest
+        assert re.fullmatch(r"[0-9a-f]{16}", make_k_by_days().digest)
+        assert make_k_by_days((0.46, 0.9, None)).digest != make_k_by_days().digest
+        assert repr(make_k_by_days()) == (f"KByDays({make_k_by_days().digest}, 0-7 days 0.45, "
+                                          "8-15 days 0.90, 16-30 days 0.60)")
+
+    def test_a_table_too_long_to_read_back_is_refused(self):
+        with pytest.raises(ValueError, match="over the 32768-byte limit"):
+            make_k_by_days(built_from="x" * config.K_BY_DAYS_MAX_BYTES)
+
+
+class TestKByDaysFile:
+    """The K by days values as JSON, and the file a backtest leaves them in."""
+
+    _TABLES = {
+        "plain": lambda: make_k_by_days(),
+        "every rule set": lambda: make_k_by_days(
+            (0.2, 1.0, 0.7), tier_floors=False, spread_band=(0.2, 0.8), buy_min_days_to_close=14,
+            exclude_categories=("Politics", "Sports"), exclude_tags=("Sports/Soccer", "Fed"),
+            same_event_ladders=False),
+    }
+
+    @staticmethod
+    def _changed(change) -> str:
+        """The plain table's JSON text after `change` edits its object in place."""
+        obj = config.k_by_days_to_json(make_k_by_days())
+        change(obj)
+        return json.dumps(obj)
+
+    @pytest.mark.parametrize("name", _TABLES)
+    def test_a_table_reads_back_equal(self, name):
+        table = self._TABLES[name]()
+        text = config.k_by_days_text(table)
+        back = config.load_k_by_days_json(text)
+        assert back == table and back.digest == table.digest
+        assert config.k_by_days_text(back) == text
+        config.K_BY_DAYS_FILE.write_text(text, encoding="utf-8")
+        assert config.read_k_by_days_file() == table
+
+    def test_the_name_git_leaves_out_and_the_test_isolation(self, tmp_path):
+        assert config.K_BY_DAYS_FILENAME == "k_by_days.json"
+        ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(
+            encoding="utf-8").splitlines()
+        assert "/k_by_days.json" in ignored and "/.k_by_days.json.*.tmp" in ignored
+        assert config.K_BY_DAYS_FILE == tmp_path / config.K_BY_DAYS_FILENAME
+        assert config.read_k_by_days_file() is None
+
+    @pytest.mark.parametrize("change, words", [
+        (lambda o: o.update(format="k-by-days-v2"), "\"format\" must be 'k-by-days-v1'"),
+        (lambda o: o.pop("rules"), 'the K by days table lacks "rules"'),
+        (lambda o: o.update(extra=1), "the K by days table holds an unknown key 'extra'"),
+        (lambda o: o.update(rules=[]), '"rules" must be an object'),
+        (lambda o: o["rules"].pop("exclude_tags"), '"rules" lacks "exclude_tags"'),
+        (lambda o: o["rules"].update(tier_floors=1), "tier_floors must be True or False"),
+        (lambda o: o["rules"].update(same_event_ladders=1), "same_event_ladders must be"),
+        (lambda o: o.update(min_pairs=50.0), '"min_pairs" must be a whole number'),
+        (lambda o: o["groups"].pop(), '"groups" must be a list of 3'),
+        (lambda o: o["groups"].reverse(), "0-7 days is missing or not in its place"),
+        (lambda o: o["groups"][1].update(days=[8, 14]), "8-15 days is missing or not in its place"),
+        (lambda o: o["groups"].__setitem__(0, 3), "0-7 days is missing or not in its place"),
+        (lambda o: o["groups"][0].pop("events"), '0-7 days lacks "events"'),
+        (lambda o: o["groups"][0].update(pairs=200.0), '0-7 days: "pairs" must be a whole number'),
+        (lambda o: o["groups"][0].update(k=True), '0-7 days: "k" must be a number'),
+        (lambda o: o["groups"][0].update(k=None), '0-7 days: "k" must be a number'),
+        (lambda o: o["groups"][0].update(k=0.5), "0-7 days: an own k must be the measured one"),
+        (lambda o: o.update(all=None), "all pairs must be an object"),
+    ])
+    def test_a_damaged_table_is_refused(self, change, words):
+        with pytest.raises(ValueError, match=re.escape(words)):
+            config.load_k_by_days_json(self._changed(change))
+
+    @pytest.mark.parametrize("text, words", [
+        ("{", "Expecting property name"), ("[]", "must be an object"), ("", "Expecting value"),
+        ('{"a":1,"a":2}', "given twice"), ('{"a":NaN}', "NaN"),
+        ("[" * 200_000, "limit"), (None, "must be given as JSON text"),
+        (" " * 32_769, "over the 32768-byte limit"), ("\ud800", "not valid Unicode")])
+    def test_text_that_is_no_table_is_refused(self, text, words):
+        with pytest.raises(ValueError, match=re.escape(words)):
+            config.load_k_by_days_json(text)
+
+    def test_a_file_that_cannot_be_used_is_refused_naming_it(self):
+        path = config.K_BY_DAYS_FILE
+        for data, words in ((b"{", "Expecting property name"), (b"\xff\xfe{}", "0xff"),
+                            (b" " * (config.K_BY_DAYS_MAX_BYTES + 1),
+                             "the K by days table's text is over the 32768-byte limit "
+                             "(K_BY_DAYS_MAX_BYTES)")):
+            path.write_bytes(data)
+            with pytest.raises(ValueError, match=re.escape(words)) as err:
+                config.read_k_by_days_file()
+            assert str(err.value).startswith(f"{path}: ")
+        path.unlink()
+        path.mkdir()
+        with pytest.raises(ValueError, match="not a regular file"):
+            config.read_k_by_days_file()

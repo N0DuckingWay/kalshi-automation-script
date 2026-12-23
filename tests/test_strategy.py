@@ -3165,6 +3165,11 @@ class TestRepricedCostFitsTheBudget:
         assert len(needed) >= 3, needed
 
 
+# The days a backtest trim reads a pair's k at, as _kelly_trim writes them
+_TRIM_DAYS = ("first.lone_gap_days if lone and settings.k_by_days is not None "
+              "else first.deadline_gap_days")
+
+
 class TestTimeSeriesKellyParity:
     """The three sizers — strategy._kelly_p / compute_trade, dashboard._kelly_fraction
     and the backtester (run_backtest -> _simulate_at_discount) — must all price
@@ -3253,7 +3258,7 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(strategy, "compute_trade", "pair_mid_spread")
         for module, func in ((scanner, "_enrich_pair"), (backtester, "_candidate_pair"),
                              (backtester, "_simulate_at_discount"),
-                             (backtester, "_interval_calibration"),
+                             (backtester, "_calibration_observation"),
                              (dashboard, "_kelly_fraction"), (dashboard, "_entry_mid_spread")):
             assert _function_calls(module, func, "time_series_mid_spread"), (module, func)
         # The scatter forecasts at the entry quotes' mid spread, never at the fills
@@ -3292,7 +3297,7 @@ class TestTimeSeriesKellyParity:
                     if (name, func.name) == ("backtester", "_in_between_forecast"):
                         # The forecast scores' one forecast takes its spread
                         # as its first parameter: an observation's implied
-                        # mid spread, which _interval_calibration works out
+                        # mid spread, which _calibration_observation works out
                         # with time_series_mid_spread (pinned below)
                         assert spread_name == func.args.args[0].arg == "implied"
                         continue
@@ -3353,8 +3358,8 @@ class TestTimeSeriesKellyParity:
             # scored hour's four asks as the pair database holds them (the
             # NO asks as the candles store them, as the Kelly gate reads them)
             ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
-            ("backtester", "_interval_calibration"): [["entry['pA']", "entry['nA']",
-                                                        "entry['pB']", "entry['nB']"]],
+            ("backtester", "_calibration_observation"): [["entry['pA']", "entry['nA']",
+                                                           "entry['pB']", "entry['nB']"]],
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
             ("dashboard", "_entry_mid_spread"): [["t.entry_pA", "t.entry_nA", "t.entry_pB",
                                                   "t.entry_nB"]],
@@ -3408,10 +3413,13 @@ class TestTimeSeriesKellyParity:
             ("strategy", "_no_k_text"): ["known_gap_days(pair)"],
             ("strategy", "_log_no_size"): ["known_gap_days(pair)"],
             ("seller", "_trim_one"): ["gap_days", "gap_days"],
-            ("backtester", "_kelly_trim"): ["first.deadline_gap_days"],
+            # A lone later leg's own days, which only K by days reads: None
+            # where a live run could not count them either
+            ("backtester", "_kelly_trim"): [_TRIM_DAYS],
             ("backtester", "_simulate_at_discount"): ["entry['gap_days']"],
             ("backtester", "_category_k_results"): ["o.gap_days"],
-            ("backtester", "_saved_forecasts"): ["days", "days"],
+            ("backtester", "_k_by_days_results"): ["o.gap_days"],
+            ("backtester", "_saved_forecasts"): ["days", "days", "days"],
             ("config", "held_pair_kelly_prob"): ["gap_days"],
             # A k by category and band, a model's chance: neither reads them
             ("config", "_k_cell_rises"): ["None", "None"],
@@ -4002,9 +4010,16 @@ class TestTimeSeriesKellyParity:
         readers = {name for name, node in functions.items()
                    if name != "_maturity_close" and _calls_to(node, "_maturity_close")}
         # _buy_rule_close ("Skip if closing within") reads the scheduled
-        # close only, never the realized one: see the pin below
+        # close only, never the realized one: see the pin below. K by days
+        # reads it for the days a lone later leg has left (_lone_gap_days),
+        # and, the scheduled close alone, for whether a pair's days were set
+        # in advance and when its result counts
         assert readers == {"_find_entry", "_simulate_at_discount", "_apply_scheduled_closes",
-                           "_buy_rule_close"}
+                           "_buy_rule_close", "_lone_gap_days", "_close_set_ahead",
+                           "_k_days_counts_on"}
+        for name in ("_close_set_ahead", "_k_days_counts_on"):
+            for call in _calls_to(functions[name], "_maturity_close"):
+                assert "scheduled_only=True" in ast.unparse(call), name
         # ... and neither does the pair database's list, which orders a pair
         # on its stated deadlines and ends its rows at the first of the
         # recorded closes and settlements
@@ -6042,7 +6057,7 @@ class TestTimeSeriesKellyParity:
         # replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "model_p"), ("gap_days", "first.deadline_gap_days")]
+            ("model_p", "model_p"), ("gap_days", _TRIM_DAYS)]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -6630,20 +6645,28 @@ class TestTimeSeriesKellyParity:
             "rebalance": "bool(add_to_held or trim_to_kelly)"}
         assert _bound_from(func, built) == ["settings"]
         # Every other settings object it makes is a copy of that one: with a
-        # day's per-category k table in it (settings_on), with no cap
-        # for cap_free_from (at the table with the smallest k on a run given
-        # tables), and, in a model replay, with the pin of the model whose
-        # forecasts it reads (model mode on). None is ever built with
-        # category_k=None (the option off), or from settings built anywhere else
+        # day's per-category k table or K by days values in it
+        # (settings_on), with no cap for cap_free_from (at the table with the
+        # smallest k on a run given tables), with the rules K by days was
+        # measured under (its entries were found and filtered under them), and, in
+        # a model replay, with the pin of the model whose forecasts it reads
+        # (model mode on). None is ever built with category_k=None (the
+        # option off), or from settings built anywhere else
         copies = sorted(ast.unparse(call) for call in _calls_to(func, "replace")
                         if call.args and "settings" in ast.unparse(call.args[0]))
         assert copies == ["replace(settings, category_k=table)",
+                          "replace(settings, k_by_days=table)",
                           "replace(settings, model=model.pin)",
+                          "replace(settings, pair_choice=PAIR_CHOICE_EXPECTED, "
+                          "buy_min_days_to_close=measured.buy_min_days_to_close, "
+                          "exclude_categories=measured.exclude_categories, "
+                          "exclude_tags=measured.exclude_tags)",
                           "replace(settings, size_cap=1.0)",
-                          "replace(settings, size_cap=1.0, category_k=lowest)"]
+                          "replace(settings, size_cap=1.0, category_k=lowest)",
+                          "replace(settings, size_cap=1.0, k_by_days=lowest)"]
         assert [_bound_from(func, call) for call in _calls_to(func, "replace")
                 if call.args and ast.unparse(call.args[0]) == "settings"
-                and "size_cap=1.0" in ast.unparse(call)] == [["uncapped"], ["uncapped"]]
+                and "size_cap=1.0" in ast.unparse(call)] == [["uncapped"]] * 3
         # The cap a simulation shares from reads the live bound on the search
         assert _function_calls(backtester, "_simulate_at_discount", "max_kelly_fraction")
         # Both of CapSweep's sharing branches (the eager seed and a simulated
@@ -7301,18 +7324,20 @@ class TestTimeSeriesKellyParity:
         # ... the two for the Models tab and the side-by-side rankings, each
         # inside the branch those replays open: model mode's entries
         # (per-category k's fixed rules), which saved settings with a table
-        # trade too, and the saved settings' own, each scanned only when no
-        # list already holds them
+        # trade too, and which K by days is measured on when the saved
+        # settings trade a model, and the saved settings' own, each scanned only
+        # when no list already holds them
         by_test = {ast.unparse(n.test): _calls_to(n, "_entries_for_band") for n in sweep.body
                    if isinstance(n, ast.If) and _calls_to(n, "_entries_for_band")}
         assert by_test["replays_wanted or table_wanted"] == [model_scan]
         [table] = [n for n in ast.walk(sweep) if isinstance(n, ast.Assign)
                    and [ast.unparse(t) for t in n.targets] == ["table_wanted"]]
         assert ast.unparse(table.value) == (
-            "rankings_wanted and saved_rule.settings is not None "
-            "and (saved_rule.settings.category_k is not None)")
-        assert by_test["(replays_wanted or rankings_wanted) and saved_rule.settings is not None"
-                       ] == [saved_scan]
+            "(rankings_wanted or days_wanted) and saved_rule.settings is not None "
+            "and (saved_rule.settings.category_k is not None) "
+            "or (days_wanted and saved_rule.settings is None)")
+        assert by_test["(replays_wanted or rankings_wanted or days_wanted) "
+                       "and saved_rule.settings is not None"] == [saved_scan]
         assert ast.unparse(model_scan) == ("_entries_for_band(candidates, no_band, "
                                            "tier_floors=False, _close_days=0)")
         assert ast.unparse(saved_scan) == (

@@ -153,6 +153,9 @@ RANGE_TITLE = "90% range: {low} to {high}, from resampling whole events"
 NO_RANGE_TITLE = "No 90% range: too few events"
 PRECISION_MISSING = "{na}: the forecast never said buy in these hours"
 NO_FIGURE = "{na}: not enough rows"
+# What a column shows in a month it has no result for (backtester.ModelView.not_measured)
+NOT_MEASURED = "not measured"
+NOT_MEASURED_TITLE = "K by days had no values yet when this month began"
 
 # The notes under the table
 HOW_COUNTED = ("The forecast rows count the hours of the Rows menu. Each model's forecast comes "
@@ -166,6 +169,10 @@ HOW_COUNTED_SAVED = (" The saved settings' column is scored on the chance those 
                      "contracts' middle prices; with per-category k, the k of the pair's "
                      "category and spread band, or of its spread band alone when its series "
                      "has no category), not on a trained model.")
+# ... and when they use K by days
+HOW_COUNTED_DAYS = (" With K by days saved, each day uses the k measured only on pairs already "
+                    "settled by then, and every column leaves out the hours of pairs it gives "
+                    "no k.")
 MONEY_ROWS_FIXED = ("The money rows, Trades to Sortino ratio, come from each column's replay "
                     "from the From month on, so they do not change with Rows.")
 COUNTED = "Counted: {rows} from {events}."
@@ -963,7 +970,7 @@ def _view_at(ctx: _Build, start: date, row_set: str) -> Any:
     return ctx.results.views[(start, row_set)]
 
 
-def _money_figures(ctx: _Build, start: date) -> dict[str, dict]:
+def _money_figures(ctx: _Build, start: date) -> dict[str, dict | None]:
     """
     Work out each column's money figures for one From month.
 
@@ -975,14 +982,15 @@ def _money_figures(ctx: _Build, start: date) -> dict[str, dict]:
         start (date): The From month's first day.
 
     Returns:
-        dict[str, dict]: Column -> dashboard._point_kpis' figures for its replay.
+        dict[str, dict | None]: Column -> dashboard._point_kpis' figures for
+            its replay; None for a column the month has no result for.
     """
     if start not in ctx.money:
         view = _view_at(ctx, start, config.MODEL_ROW_SETS[0])
         # The backtest page's own figures (trades, win rate, return, end value,
         # max drawdown and the T-bill-net ratios), so they are defined once
-        ctx.money[start] = {column: dashboard._point_kpis(view.replays[column],
-                                                          risk_free=ctx.risk_free)
+        ctx.money[start] = {column: None if column in view.not_measured else
+                            dashboard._point_kpis(view.replays[column], risk_free=ctx.risk_free)
                             for column in view.columns}
     return ctx.money[start]
 
@@ -1024,6 +1032,16 @@ def _header_cell(results: Any, column: str, marked: str | None) -> str:
         sub = f'<span class="sub">{_esc(SAVED_TRADES_MODEL)}</span>'
     name = column + SAVED_MARK if column == marked else column
     return f'<th scope="col" class="num">{_esc(name)}{sub}</th>'
+
+
+def _not_measured_cell() -> str:
+    """
+    The cell of a column the month has no result for.
+
+    Returns:
+        str: HTML for the cell, with why on hover.
+    """
+    return f'<td class="num" title="{_esc(NOT_MEASURED_TITLE)}">{NOT_MEASURED}</td>'
 
 
 def _forecast_cell(row: _Row, cell: tuple, rows_counted: int) -> str:
@@ -1070,14 +1088,15 @@ def _money_cell(row: _Row, figures: dict) -> str:
     return f'<td class="num">{_esc(row.write(number))}</td>'
 
 
-def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict]) -> str:
+def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str:
     """
     The table of one view: the forecast rows, then the money rows.
 
     Args:
         ctx (_Build): What the build gives every section.
         view (backtester.ModelView): The view.
-        money (dict[str, dict]): Each column's money figures.
+        money (dict[str, dict | None]): Each column's money figures; None
+            for a column the month has no result for.
 
     Returns:
         str: HTML for the table, one column for each of the view's columns.
@@ -1087,12 +1106,14 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict]) -> str:
             + "".join(_header_cell(ctx.results, column, marked) for column in view.columns))
     lines = []
     for row in _FORECAST_ROWS:
-        cells = "".join(_forecast_cell(row, view.metrics[row.key][column], view.rows)
+        cells = "".join(_not_measured_cell() if column in view.not_measured
+                        else _forecast_cell(row, view.metrics[row.key][column], view.rows)
                         for column in view.columns)
         lines.append(f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
                      f"{cells}</tr>")
     for number, row in enumerate(_MONEY_ROWS):
-        cells = "".join(_money_cell(row, money[column]) for column in view.columns)
+        cells = "".join(_not_measured_cell() if column in view.not_measured
+                        else _money_cell(row, money[column]) for column in view.columns)
         css = ' class="money-start"' if number == 0 else ""
         lines.append(f'<tr{css}><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
                      f"{cells}</tr>")
@@ -1210,8 +1231,9 @@ def _view_notes(ctx: _Build, view: Any) -> str:
         counted = (COUNTED.format(rows=_noun(view.rows, "row"),
                                   events=_noun(view.events, "event")) + " " + COUNTED_WHY)
     rates = getattr(ctx.risk_free, "auctions", None)
-    how = HOW_COUNTED.format(saved=HOW_COUNTED_SAVED if ctx.results.saved_name is not None
-                             else "")
+    saved = ctx.results.saved_name
+    how = HOW_COUNTED.format(saved="" if saved is None else HOW_COUNTED_SAVED
+                             + (HOW_COUNTED_DAYS if saved == config.K_BY_DAYS_LABEL else ""))
     return "".join(_note(text) for text in (
         how, MONEY_ROWS_FIXED, counted, _settings_note(ctx.results),
         _saved_note(ctx.results, view.columns), TBILL_NET if rates else TBILL_NONE))
@@ -1268,11 +1290,13 @@ def _equity_lines(view: Any) -> list[tuple[str, list[str], list[float]]]:
 
     Returns:
         list[tuple[str, list[str], list[float]]]: For each column in the
-            view's order: its name, its dates as ISO text and its portfolio
-            values in dollars.
+            view's order that the month has a result for: its name, its
+            dates as ISO text and its portfolio values in dollars.
     """
     lines = []
     for column in view.columns:
+        if column in view.not_measured:
+            continue
         curve = view.replays[column].equity_df
         dates = [str(day)[:10] for day in curve["date"]]
         values = [float(value) for value in curve["portfolio_value"]]

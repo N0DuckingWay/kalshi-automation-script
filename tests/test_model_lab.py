@@ -952,7 +952,8 @@ def test_a_runs_results_fill_the_model_results_layout(base_run):
                 start=start, end=base_run.data_through, row_set=row_set, rows=len(rows.p),
                 events=len(set(rows.group.tolist())), set_aside_pairs=0,
                 saved_trades_set_aside=None, columns=columns, metrics=metrics,
-                replays=dict(replays), trades_excluded=dict.fromkeys(columns, 0))
+                replays=dict(replays), trades_excluded=dict.fromkeys(columns, 0),
+                not_measured=())
     results = backtester.ModelResults(
         saved_name=None, saved_model_kind=None, saved_read_on=None, kept_settings=kept,
         views=views, entry_check=base_run.entry_check, calibration=base_run.calibration,

@@ -8392,13 +8392,16 @@ class TestCalibrationObservationDates:
         assert backtester._record_event_ticker({"mA": {}}) == ""
         assert backtester._record_event_ticker({"mA": {"event_ticker": 12345}}) == ""
         assert backtester._record_event_ticker({"mA": {"event_ticker": None}}) == ""
-        # The calibration reads it only there: it never reads the key itself
-        source = textwrap.dedent(inspect.getsource(backtester._interval_calibration))
-        calls = {node.func.id for node in ast.walk(ast.parse(source))
-                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
-        assert "_record_event_ticker" in calls
-        assert "event_ticker" not in {node.value for node in ast.walk(ast.parse(source))
-                                      if isinstance(node, ast.Constant)}
+        # The calibration measures each pair in _calibration_observation, which
+        # reads it only there: neither function reads the key itself
+        for func, reader in ((backtester._interval_calibration, "_calibration_observation"),
+                             (backtester._calibration_observation, "_record_event_ticker")):
+            source = textwrap.dedent(inspect.getsource(func))
+            calls = {node.func.id for node in ast.walk(ast.parse(source))
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+            assert reader in calls
+            assert "event_ticker" not in {node.value for node in ast.walk(ast.parse(source))
+                                          if isinstance(node, ast.Constant)}
 
     def test_the_report_is_unchanged_but_for_the_two_dates(self, monkeypatch):
         # Carrying the dates changes no figure of the calibration report: no
@@ -12705,17 +12708,17 @@ class TestTheBacktestFindsNoSameTitlePair:
         for func in (backtester._prepare_candidates, backtester._prepare_entries,
                      run_backtest):
             assert "series_categories" not in inspect.signature(func).parameters, func.__name__
-        # The sweep takes it for per-category k, the Models tab and the
-        # side-by-side rankings alone: run_backtest_sweep hands it only to
-        # _sweep_from_candidates, which hands it only to _category_k_results,
-        # _model_results and _ranking_replays, after every entry pass, and,
-        # on a window with no Monday checkpoint (no entry pass at all), to
-        # _model_results
+        # The sweep takes it for per-category k, the Models tab, the
+        # side-by-side rankings and K by days alone: run_backtest_sweep hands
+        # it only to _sweep_from_candidates, which hands it only to
+        # _category_k_results, _k_by_days_results, _model_results and
+        # _ranking_replays, after every entry pass, and, on a window with no
+        # Monday checkpoint (no entry pass at all), to _model_results
         for name, callees in (("run_backtest_sweep",
                                ["_sweep_from_candidates", "_model_results"]),
                               ("_sweep_from_candidates",
                                ["_category_k_results", "_model_results",
-                                "_ranking_replays"])):
+                                "_ranking_replays", "_k_by_days_results"])):
             func = ast.parse(textwrap.dedent(inspect.getsource(getattr(backtester, name))))
             param = inspect.signature(getattr(backtester, name)).parameters["series_categories"]
             assert param.default is None and param.kind is param.KEYWORD_ONLY, name
@@ -17218,7 +17221,8 @@ class TestLiveRuleLine:
         # Models-tab replay's: the walk's own settings with the pin of the
         # trained model whose forecasts it reads (model.pin, from the
         # training run, never the saved file's), so a saved model-mode file
-        # fills live_model and nothing else
+        # fills live_model and nothing else. K by days' comparison names the
+        # model only to turn it off
         tree = ast.parse(inspect.getsource(backtester))
         built = [call for call in ast.walk(tree) if isinstance(call, ast.Call)
                  and getattr(call.func, "id", None) in ("LiveSettings", "replace")]
@@ -17229,6 +17233,9 @@ class TestLiveRuleLine:
             if "model" in [kw.arg for kw in call.keywords]:
                 pinned.append(ast.unparse(call))
             unpacked += [ast.unparse(kw.value) for kw in call.keywords if kw.arg is None]
+        [turned_off] = [text for text in pinned if "model=None" in text]
+        assert turned_off.startswith("replace(live, category_k=None, model=None, ")
+        pinned.remove(turned_off)
         assert pinned == ["replace(settings, model=model.pin)"]
         walk = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
                     and node.name == "_simulate_at_discount")
@@ -35255,3 +35262,86 @@ class TestRankingReplays:
         assert isinstance(loaded, backtester.RankingReplays)
         assert [len(p.trades) for p in loaded.runs.values()] == [
             len(p.trades) for p in result.ranking_replays.runs.values()]
+
+
+class TestSweepKByDays:
+    """run_backtest_sweep(measure_k_by_days=True) measures K by days on the
+    saved live rules' own pairs and keeps it on BacktestSweep.k_by_days, or a
+    line saying why it could not (_k_by_days_results, whose own tests are in
+    test_k_by_days.py)."""
+
+    @pytest.fixture
+    def handed(self, monkeypatch) -> list:
+        """What each call of _k_by_days_results was handed, its answer stubbed as "a reason"."""
+        seen = []
+
+        def stub(live, **kw):
+            seen.append((live, kw))
+            return "a reason"
+
+        monkeypatch.setattr(backtester, "_k_by_days_results", stub)
+        return seen
+
+    def _saved(self, monkeypatch, **changes) -> config.LiveSettings:
+        """Make the run read these saved settings (the run's own rules but for `changes`)."""
+        saved = dc_replace(config.live_settings(), **changes)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        return saved
+
+    def test_it_is_measured_only_when_asked_and_with_no_trained_model(self, monkeypatch, handed):
+        saved = self._saved(monkeypatch)
+        assert TestRunBacktestSweep()._sweep(monkeypatch).k_by_days is None and handed == []
+        listing = {"X": ("Politics", ())}
+        result = TestRunBacktestSweep()._sweep(monkeypatch, measure_k_by_days=True,
+                                               series_categories=listing)
+        assert (result.k_by_days, result.models) == ("a reason", None)
+        ((live, kw),) = handed
+        assert live is saved and kw["series_categories"] is listing
+        # The fixture's one pair, never an empty list read as "no pair found"
+        assert [rec["entry"]["mA"]["ticker"] for rec in kw["entries"]] == ["EA"]
+        assert all(rec["leg_quotes"] for rec in kw["entries"])
+
+    def test_it_changes_no_other_result(self, monkeypatch, handed):
+        self._saved(monkeypatch, rebalance=True)
+        plain = TestRunBacktestSweep()._sweep(monkeypatch)
+        TestSweepModelReplays._same_sweep(
+            plain, TestRunBacktestSweep()._sweep(monkeypatch, measure_k_by_days=True))
+        assert len(handed) == 1
+
+    @pytest.mark.parametrize("changes", [
+        {"spread_band": (0.10, 0.80)}, {"tier_floors": False}, {"buy_min_days_to_close": 7},
+        {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin()},
+        {**config.CATEGORY_K_FIXED_TOGGLES, "category_k": make_k_table()}])
+    def test_the_pairs_are_the_saved_rules_own(self, monkeypatch, handed, changes):
+        # Under a model or per-category k the saved rules are their fixed
+        # ones (tier floors off, any gap), and the pairs are found all the same
+        saved = self._saved(monkeypatch, **changes)
+        scans = []
+        real = backtester._entries_for_band
+
+        def spy(candidates, band, **kw):
+            found = real(candidates, band, **kw)
+            scans.append((band, kw.get("tier_floors"), kw.get("_close_days"), found))
+            return found
+
+        monkeypatch.setattr(backtester, "_entries_for_band", spy)
+        TestRunBacktestSweep()._sweep(monkeypatch, sweep=False, measure_k_by_days=True)
+        ((live, kw),) = handed
+        assert live is saved
+        [scan] = [s for s in scans if [r["canon"] for r in s[3]]
+                  == [r["canon"] for r in kw["entries"]] and s[0] == saved.spread_band
+                  and s[1] is saved.tier_floors
+                  and (s[2] or 0) == (saved.buy_min_days_to_close or 0)][-1:]
+        assert scan[3]
+
+    def test_nothing_saved_is_kept_as_a_reason(self, monkeypatch):
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: None)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, measure_k_by_days=True)
+        assert result.k_by_days == "no usable live settings were saved"
+
+    def test_a_window_with_no_monday_is_kept_as_a_reason(self, monkeypatch):
+        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+        result = run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                    start_date=date(2026, 1, 1), initial_balance=10_000.0,
+                                    sweep=False, measure_k_by_days=True)
+        assert result.k_by_days == "this run's dates hold no Monday the backtest could trade on"

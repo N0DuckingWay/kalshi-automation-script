@@ -341,6 +341,19 @@ PAID_OUT_CLOSE_MAX_DAYS = 1
 # land between the deadlines for the trade to dispute the market's number.
 MAX_DEADLINE_GAP_DAYS         = 30
 
+# The three groups of days between a pair's two deadlines, as inclusive
+# (first, last) day counts, that K by days measures one k for each of
+# (KByDays) and the backtest's k report counts its candidates in
+# (backtester._interval_calibration). The edges come from the constants above,
+# so no group straddles the two price tiers, and together the groups cover
+# every pair the bot can buy. The shorter tier is split at 7 days because the
+# measured k differs within it
+DEADLINE_GAP_GROUPS: tuple[tuple[int, int], ...] = (
+    (0, 7),
+    (8, SHORT_DEADLINE_GAP_DAYS),
+    (SHORT_DEADLINE_GAP_DAYS + 1, MAX_DEADLINE_GAP_DAYS),
+)
+
 # Whether the LIVE time-series finder may pair two rungs of ONE event's
 # cumulative deadline LADDER (DR-73; the backtester mirrors it in DR-73c).
 # Kalshi often lists a question's several deadlines as separate markets
@@ -987,6 +1000,29 @@ K_TABLE_MAX_BYTES = 32_768
 # of any other length is refused as no digest at all
 K_TABLE_DIGEST_HEX_DIGITS = 16
 
+# ── K by days ─────────────────────────────────────────────────────────────────
+# K by days is a table the backtest measures (KByDays): one k for each group of
+# days between a pair's two deadlines (DEADLINE_GAP_GROUPS), measured on pairs
+# that fit the saved live rules. While it is on, pair_interval_discount reads a
+# pair's k from it in place of the run's one k.
+# The fewest settled pairs a group needs to use its own measured k; a group
+# with fewer, or with no pair that lost yet, uses the k of all pairs together
+K_BY_DAYS_MIN_GROUP_PAIRS = 50
+# How many pairs must have settled before the backtest's day-by-day values
+# begin: no day before that has a k, so nothing is bought with K by days on
+K_BY_DAYS_MIN_PAIRS = 100
+# The days after a pair's later deadline before its result counts, as the
+# trained models wait (MODEL_LABEL_SETTLE_DAYS says why): an event that
+# happened settles at once, and one that did not only after its deadline
+K_BY_DAYS_SETTLE_DAYS = 14
+# Its name on every page, menu and log line
+K_BY_DAYS_LABEL = "K by days"
+# The format tag a K by days table's JSON carries (k_by_days_to_json)
+K_BY_DAYS_FORMAT = "k-by-days-v1"
+# The longest K by days table read, as JSON text, in bytes: its rules can name
+# hundreds of excluded tags. KByDays refuses a longer one
+K_BY_DAYS_MAX_BYTES = 32_768
+
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
 # The live defaults every live run starts from: one JSON record of the sixteen
@@ -1271,7 +1307,10 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # refused rather than misread. v14 adds what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
-# ranking (backtester.RankingReplays, or why there is none). A v13 file's
+# ranking (backtester.RankingReplays, or why there is none); and
+# BacktestSweep.k_by_days (backtester.KByDaysResults, or why there is none)
+# with what goes with it: SweepPoint.k_by_days, BacktestTrade.lone_gap_days
+# and ModelView.not_measured. A v13 file's
 # sweep lacks them, and its lazy families would simulate under this code's
 # default ranking beside results made under the old one, so it is refused.
 # (v13 added BacktestSweep.live_model, the saved
@@ -1492,6 +1531,16 @@ K_TABLE_FILENAME = "k_table.json"
 # page is written. Read at call time through this module's global, so tests
 # can point it elsewhere (tests/conftest.py points it at each test's tmp_path)
 K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
+
+# The backtest's latest K by days values, written beside the backtest page in
+# PROJECT_ROOT as their compact JSON (k_by_days_text), only when the backtest
+# measured them and ran its comparison with the set k. A full backtest run that
+# measured none removes an earlier run's file; a --dashboard-only rebuild never
+# removes it. No live run and no backtest reads it
+K_BY_DAYS_FILENAME = "k_by_days.json"
+# Where that file is looked for. Read at call time through this module's
+# global, so tests can point it elsewhere (tests/conftest.py)
+K_BY_DAYS_FILE = PROJECT_ROOT / K_BY_DAYS_FILENAME
 
 # The pair database: one SQLite file in PROJECT_ROOT that holds settled
 # potential time-series pairs (one question at two deadlines), with one row
@@ -5167,7 +5216,38 @@ def read_k_table_file() -> KTable | None:
             load_k_table_json refuses. The message starts with the file's
             path.
     """
-    path = K_TABLE_FILE
+    data = _read_table_bytes(K_TABLE_FILE, K_TABLE_MAX_BYTES, "the k table's text",
+                             "K_TABLE_MAX_BYTES")
+    if data is None:
+        return None
+    try:
+        # A UnicodeDecodeError is a ValueError too
+        return load_k_table_json(data.decode("utf-8"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{K_TABLE_FILE}: {exc}") from exc
+
+
+def _read_table_bytes(path: Path, most: int, text: str, limit_name: str) -> bytes | None:
+    """
+    Read one small table file the backtest wrote, or None when nothing is at the path.
+
+    The reading read_k_table_file's description promises, shared by every such
+    file: opened without waiting, only a regular file (a link to one is
+    followed), and never more than one byte past the limit.
+
+    Args:
+        path (Path): The file.
+        most (int): The most bytes it may hold.
+        text (str): What the file holds, for the refusal of a longer one.
+        limit_name (str): The limit's constant, for the same refusal.
+
+    Returns:
+        bytes | None: The file's bytes; None when nothing is at the path.
+
+    Raises:
+        ValueError: Something is at the path but cannot be used, or is over
+            the limit. The message starts with the path.
+    """
     try:
         # O_NONBLOCK: a FIFO at the path opens at once instead of waiting for a
         # writer, and is refused below; a regular file reads as usual
@@ -5188,7 +5268,7 @@ def read_k_table_file() -> KTable | None:
         with os.fdopen(fd, "rb") as handle:
             # The file object now owns the descriptor and closes it
             fd = None
-            data = handle.read(K_TABLE_MAX_BYTES + 1)
+            data = handle.read(most + 1)
     except OSError as exc:
         raise ValueError(f"{path}: cannot be read ({exc})") from exc
     finally:
@@ -5196,14 +5276,522 @@ def read_k_table_file() -> KTable | None:
             os.close(fd)
     # Checked on the bytes, before decoding: a file cut off in the middle of a
     # character must be refused for its length, not for its spelling
-    if len(data) > K_TABLE_MAX_BYTES:
-        raise ValueError(f"{path}: the k table's text is over the {K_TABLE_MAX_BYTES}-byte "
-                         "limit (K_TABLE_MAX_BYTES)")
+    if len(data) > most:
+        raise ValueError(f"{path}: {text} is over the {most}-byte limit ({limit_name})")
+    return data
+
+
+# ── K by days: the table and its rules ────────────────────────────────────────
+
+# Where a group's k comes from (KDaysGroup.source): the group's own measured k,
+# or the k of all pairs together
+_K_DAYS_SOURCES = ("own", "all")
+
+
+def gap_group_label(days: tuple[int, int]) -> str:
+    """
+    Write a group of days between two deadlines the one way every page and log line does.
+
+    Args:
+        days (tuple[int, int]): The group's first and last day count (DEADLINE_GAP_GROUPS).
+
+    Returns:
+        str: E.g. "0-7 days".
+    """
+    return f"{days[0]}-{days[1]} days"
+
+
+@dataclass(frozen=True)
+class KDaysGroup:
+    """
+    One measured k of a K by days table: a group of days, or all pairs together.
+
+    Checked and normalised on construction, so equal ones compare and hash
+    alike however their numbers were given. How a group's k follows from its
+    pairs is checked by KByDays, which knows the fewest pairs a group needs.
+
+    Attributes:
+        pairs (int): How many settled pairs it was measured on, 0 or more.
+        events (int): How many events those pairs came from: 1 to `pairs`, or
+            0 with no pairs. Few events behind many pairs means the pairs
+            tend to win or lose together, so the k is less certain.
+        measured (float | None): The measured k before the 0-1 limit: the
+            share of the pairs that lost, divided by their average mid
+            spread. None exactly when there are no pairs.
+        k (float): The k used, above 0 and at most 1.
+        source (str): "own" (its own measured k) or "all" (the k of all pairs
+            together).
+
+    Raises:
+        ValueError: If a field breaks a rule above, naming it.
+    """
+    pairs: int
+    events: int
+    measured: float | None
+    k: float
+    source: str
+
+    def __post_init__(self) -> None:
+        """
+        Check every field and normalise it in place (the object is frozen).
+
+        Raises:
+            ValueError: If a field breaks a rule of the class's description.
+        """
+        for name in ("pairs", "events"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value < 0:
+                raise ValueError(f"{name} must be a whole number, 0 or more, got {value!r}")
+            object.__setattr__(self, name, int(value))
+        if not min(1, self.pairs) <= self.events <= self.pairs:
+            raise ValueError(f"events must be from 1 to the {self.pairs} pairs, or 0 with none, "
+                             f"got {self.events}")
+        if (self.measured is None) != (self.pairs == 0):
+            raise ValueError("measured must be None exactly when there are no pairs, got pairs "
+                             f"{self.pairs} with measured {self.measured!r}")
+        if self.measured is not None:
+            object.__setattr__(self, "measured", _table_number(self.measured, "measured"))
+        object.__setattr__(self, "k", _table_number(self.k, "k", at_most=1.0))
+        if self.k <= 0.0:
+            # At a k of 0 every pair would be priced as one that cannot lose
+            raise ValueError(f"k must be above 0, got {self.k!r}")
+        if not isinstance(self.source, str) or self.source not in _K_DAYS_SOURCES:
+            raise ValueError(f"source must be one of {', '.join(_K_DAYS_SOURCES)}, "
+                             f"got {self.source!r}")
+        if self.source == "own" and (not self.measured or self.k != min(1.0, self.measured)):
+            raise ValueError("an own k must be the measured one held at 1 at most, "
+                             f"got k {self.k!r} with measured {self.measured!r}")
+
+
+@dataclass(frozen=True)
+class KDaysRules:
+    """
+    The rules the pairs behind a K by days table fit: which pairs could be bought.
+
+    A k holds only for the kind of pair it was measured on, so LiveSettings
+    refuses the table under any other value of the first five, which are
+    LiveSettings toggles of the same names. The sixth is a constant of this
+    file, checked only when a table is saved, so that changing it stops no
+    scheduled run. The size cap, rebalancing and the run's own k move no pair
+    in or out, so they are not rules here.
+
+    Attributes:
+        tier_floors (bool): Whether the smallest gaps by days apart applied.
+        spread_band (tuple[float, float]): The smallest and largest gap.
+        buy_min_days_to_close (int | None): "Skip if closing within"; None is off.
+        exclude_categories (tuple[str, ...] | None): Categories left out.
+        exclude_tags (tuple[str, ...] | None): Tags left out.
+        same_event_ladders (bool): Whether two deadlines on one event could
+            pair (TIME_SERIES_SAME_EVENT_LADDERS).
+
+    Raises:
+        ValueError: If a value is not one LiveSettings takes.
+    """
+    tier_floors: bool
+    spread_band: tuple[float, float]
+    buy_min_days_to_close: int | None
+    exclude_categories: tuple[str, ...] | None
+    exclude_tags: tuple[str, ...] | None
+    same_event_ladders: bool
+
+    def __post_init__(self) -> None:
+        """
+        Check the values as LiveSettings checks a run's, and store them as it does.
+
+        Raises:
+            ValueError: If LiveSettings refuses one, or same_event_ladders is not a bool.
+        """
+        # The settings' own checks and normal forms, so a rule and the setting
+        # it is compared with are always written the same way; k and the cap
+        # are no rules here, so any valid pair of them does
+        checked = LiveSettings(interval_discount=1.0, size_cap=1.0,
+                               **{name: getattr(self, name) for name in _K_DAYS_RULE_TOGGLES})
+        for name in _K_DAYS_RULE_TOGGLES:
+            object.__setattr__(self, name, getattr(checked, name))
+        if type(self.same_event_ladders) is not bool:
+            raise ValueError("same_event_ladders must be True or False, "
+                             f"got {self.same_event_ladders!r}")
+
+    def broken_by(self, settings: "LiveSettings") -> list[str]:
+        """
+        Name every rule a run's settings do not share with these.
+
+        Args:
+            settings (LiveSettings): The run's settings.
+
+        Returns:
+            list[str]: One phrase per difference, e.g. "spread band 0.2-0.8,
+                not 0-1" (the rule's value, then the settings'); empty when
+                every pair the settings could buy is of the measured kind.
+                Excluded names count as the same in any order and any case,
+                as the filter reads them.
+        """
+        out = []
+        for name in _K_DAYS_RULE_TOGGLES:
+            mine, theirs = getattr(self, name), getattr(settings, name)
+            if name in ("exclude_categories", "exclude_tags"):
+                same = _folded_names(mine) == _folded_names(theirs)
+            else:
+                same = mine == theirs
+            if not same:
+                label = next(label for label, field_name, _ in _LIVE_SETTING_FIELDS
+                             if field_name == name)
+                out.append(f"{label} {live_setting_text(name, mine)}, "
+                           f"not {live_setting_text(name, theirs)}")
+        return out
+
+
+# The live toggles that decide which pairs can be bought, in the order KDaysRules
+# holds them
+_K_DAYS_RULE_TOGGLES = ("tier_floors", "spread_band", "buy_min_days_to_close",
+                        "exclude_categories", "exclude_tags")
+
+
+def _folded_names(names: tuple[str, ...] | None) -> frozenset[str]:
+    """
+    The excluded names as the trade filter compares them: in any order, ignoring case.
+
+    Args:
+        names (tuple[str, ...] | None): Excluded categories or tags; None for none.
+
+    Returns:
+        frozenset[str]: The names, case-folded.
+    """
+    return frozenset(name.casefold() for name in names or ())
+
+
+@dataclass(frozen=True, repr=False)
+class KByDays:
+    """
+    K by days: one k for each group of days between a pair's two deadlines, measured by the backtest.
+
+    The backtest builds it (backtester._k_by_days_table) from settled pairs
+    that fit the saved live rules, and pair_interval_discount reads a pair's k
+    from it. Every rule below is checked on construction, so a table that
+    exists is a sound one: a damaged file is refused when it is read.
+
+    Attributes:
+        groups (tuple[KDaysGroup, ...]): One per DEADLINE_GAP_GROUPS, in its
+            order. A group uses its own k with at least min_pairs pairs and
+            one that lost; otherwise the k of all pairs.
+        overall (KDaysGroup): All pairs together, always "own": at least one
+            of them lost. Its pairs are the groups' added up.
+        min_pairs (int): The fewest pairs a group needed for its own k when
+            the table was built (K_BY_DAYS_MIN_GROUP_PAIRS then).
+        rules (KDaysRules): The rules the pairs were found under.
+        built_from (str): One printable line saying which pairs it was built from.
+
+    Raises:
+        ValueError: If a rule above does not hold, or its compact JSON
+            (k_by_days_text) is over K_BY_DAYS_MAX_BYTES.
+    """
+    groups: tuple[KDaysGroup, ...]
+    overall: KDaysGroup
+    min_pairs: int
+    rules: KDaysRules
+    built_from: str
+
+    def __post_init__(self) -> None:
+        """
+        Check the whole table (the object is frozen).
+
+        Raises:
+            ValueError: If a rule of the class's description does not hold.
+        """
+        overall = self.overall
+        if not isinstance(overall, KDaysGroup) or overall.source != "own":
+            raise ValueError("overall must be measured on pairs of which at least one lost, "
+                             f"got {overall!r}")
+        if (isinstance(self.min_pairs, bool) or not isinstance(self.min_pairs, numbers.Integral)
+                or self.min_pairs < 1):
+            raise ValueError(f"min_pairs must be a whole number, 1 or more, got {self.min_pairs!r}")
+        object.__setattr__(self, "min_pairs", int(self.min_pairs))
+        groups = self.groups
+        if (not isinstance(groups, (tuple, list)) or len(groups) != len(DEADLINE_GAP_GROUPS)
+                or not all(isinstance(group, KDaysGroup) for group in groups)):
+            raise ValueError(f"groups must hold {len(DEADLINE_GAP_GROUPS)} groups, got {groups!r}")
+        object.__setattr__(self, "groups", tuple(groups))
+        for days, group in zip(DEADLINE_GAP_GROUPS, self.groups, strict=True):
+            own = group.pairs >= self.min_pairs and bool(group.measured)
+            if group.source != ("own" if own else "all"):
+                raise ValueError(f"{gap_group_label(days)}: a group of {group.pairs} pairs with "
+                                 f"measured {group.measured!r} (at least {self.min_pairs} pairs "
+                                 "and one that lost use their own k) must be "
+                                 f"{'own' if own else 'all'}, got {group.source!r}")
+            if not own and group.k != overall.k:
+                raise ValueError(f"{gap_group_label(days)}: its k must be the k of all pairs "
+                                 f"{overall.k!r}, got {group.k!r}")
+        if sum(group.pairs for group in self.groups) != overall.pairs:
+            raise ValueError(f"the groups' pairs must add up to the {overall.pairs} pairs of all")
+        if not (max(group.events for group in self.groups) <= overall.events
+                <= sum(group.events for group in self.groups)):
+            raise ValueError(f"the {overall.events} events of all pairs do not fit the groups'")
+        if not isinstance(self.rules, KDaysRules):
+            raise ValueError(f"rules must be the rules it was measured under, got {self.rules!r}")
+        if not isinstance(self.built_from, str) or not self.built_from.strip() \
+                or not self.built_from.isprintable():
+            raise ValueError(f"built_from must be one printable line, got {self.built_from!r}")
+        # The size last, once the table is known to be sound
+        size = len(k_by_days_text(self))
+        if size > K_BY_DAYS_MAX_BYTES:
+            raise ValueError(f"the K by days table's JSON is {size} bytes, over the "
+                             f"{K_BY_DAYS_MAX_BYTES}-byte limit (K_BY_DAYS_MAX_BYTES)")
+
+    def __repr__(self) -> str:
+        """
+        Write the table as its name and three values, for log lines and error messages.
+
+        Returns:
+            str: E.g. "KByDays(0123456789abcdef, 0-7 days 0.45, ...)".
+        """
+        return f"KByDays({self.digest}, {k_by_days_values_text(self)})"
+
+    def lookup(self, gap_days: int | None) -> KDaysGroup | None:
+        """
+        The group a pair's days between deadlines fall in.
+
+        Args:
+            gap_days (int | None): Whole days between the pair's two
+                deadlines (scanner.known_gap_days); None when they cannot be read.
+
+        Returns:
+            KDaysGroup | None: The group; None for days that cannot be read
+                (None, or anything but an int), below 0, or above every group.
+        """
+        if type(gap_days) is not int:
+            return None
+        return next((group for (first, last), group
+                     in zip(DEADLINE_GAP_GROUPS, self.groups, strict=True)
+                     if first <= gap_days <= last), None)
+
+    @property
+    def smallest_k(self) -> float:
+        """
+        The smallest k any pair can be given: the one that allows the largest bet.
+
+        Returns:
+            float: Above 0, at most 1.
+        """
+        return min(group.k for group in self.groups)
+
+    @property
+    def digest(self) -> str:
+        """
+        A short name for exactly this table: the start of the SHA-256 of its compact JSON.
+
+        Returns:
+            str: K_TABLE_DIGEST_HEX_DIGITS lower-case hex digits.
+        """
+        return hashlib.sha256(
+            k_by_days_text(self).encode("ascii")).hexdigest()[:K_TABLE_DIGEST_HEX_DIGITS]
+
+
+def k_by_days_values_text(table: KByDays) -> str:
+    """
+    Write a K by days table's three values on one line, for log lines, messages and menus.
+
+    Args:
+        table (KByDays): The table.
+
+    Returns:
+        str: E.g. "0-7 days 0.45, 8-15 days 0.90, 16-30 days 0.90".
+    """
+    return ", ".join(f"{gap_group_label(days)} {group.k:.2f}"
+                     for days, group in zip(DEADLINE_GAP_GROUPS, table.groups, strict=True))
+
+
+# The keys of a K by days table's JSON object, of one group in it and of its
+# rules; k_by_days_from_json takes exactly these. A group also names its days,
+# so a table measured in other groups is refused rather than misread
+_K_BY_DAYS_KEYS = ("format", "built_from", "min_pairs", "rules", "all", "groups")
+_K_DAYS_GROUP_KEYS = ("pairs", "events", "measured", "k", "source")
+_K_DAYS_RULE_KEYS = (*_K_DAYS_RULE_TOGGLES, "same_event_ladders")
+
+
+def k_by_days_to_json(table: KByDays) -> dict:
+    """
+    A K by days table as a plain JSON object, which k_by_days_from_json reads back.
+
+    Args:
+        table (KByDays): The table.
+
+    Returns:
+        dict: Its format tag, what it was built from, the fewest pairs, the
+            rules, the k of all pairs and the groups with their days.
+    """
+    def group_json(group: KDaysGroup) -> dict:
+        """
+        One measured k as a JSON object.
+
+        Args:
+            group (KDaysGroup): The group, or all pairs together.
+
+        Returns:
+            dict: Its five values.
+        """
+        return {name: getattr(group, name) for name in _K_DAYS_GROUP_KEYS}
+
+    return {
+        "format": K_BY_DAYS_FORMAT,
+        "built_from": table.built_from,
+        "min_pairs": table.min_pairs,
+        # JSON has no tuples
+        "rules": {name: list(value) if isinstance(value, tuple) else value
+                  for name in _K_DAYS_RULE_KEYS
+                  for value in (getattr(table.rules, name),)},
+        "all": group_json(table.overall),
+        "groups": [{"days": list(days), **group_json(group)}
+                   for days, group in zip(DEADLINE_GAP_GROUPS, table.groups, strict=True)],
+    }
+
+
+def k_by_days_text(table: KByDays) -> str:
+    """
+    A K by days table's one compact JSON text: what its file holds and its digest is taken of.
+
+    Args:
+        table (KByDays): The table.
+
+    Returns:
+        str: ASCII JSON with sorted keys and no spaces.
+    """
+    return json.dumps(k_by_days_to_json(table), sort_keys=True, separators=(",", ":"),
+                      allow_nan=False)
+
+
+def _k_days_group_from_json(value, where: str) -> KDaysGroup:
+    """
+    Read one measured k of a K by days table from its JSON object.
+
+    Args:
+        value: The object, without a group's "days".
+        where (str): Which one it is, for the message.
+
+    Returns:
+        KDaysGroup: The group.
+
+    Raises:
+        ValueError: If a key is missing, unknown or of the wrong kind, or
+            KDaysGroup refuses it. The message starts with `where`.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object, got {_json_kind(value)}")
+    _exact_keys(value, _K_DAYS_GROUP_KEYS, where)
+    # type() refuses a JSON true or false, which Python counts as a number
+    for name in ("pairs", "events"):
+        if type(value[name]) is not int:
+            raise ValueError(f'{where}: "{name}" must be a whole number, got {value[name]!r}')
+    for name in ("measured", "k"):
+        if type(value[name]) not in (int, float) and not (name == "measured"
+                                                          and value[name] is None):
+            raise ValueError(f'{where}: "{name}" must be a number, got {value[name]!r}')
+    try:
+        return KDaysGroup(**value)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+
+
+def k_by_days_from_json(obj) -> KByDays:
+    """
+    Read a K by days table from its JSON object, refusing anything k_by_days_to_json would not write.
+
+    Args:
+        obj: What json.loads gave.
+
+    Returns:
+        KByDays: The table.
+
+    Raises:
+        ValueError: If it is not an object of exactly the right keys and
+            kinds, its format or its groups' days are not this version's, or
+            a value breaks a rule of KByDays, KDaysGroup or KDaysRules.
+    """
+    if not isinstance(obj, dict):
+        raise ValueError(f"a K by days table must be an object, got {_json_kind(obj)}")
+    _exact_keys(obj, _K_BY_DAYS_KEYS, "the K by days table")
+    if obj["format"] != K_BY_DAYS_FORMAT:
+        raise ValueError(f'the K by days table\'s "format" must be {K_BY_DAYS_FORMAT!r}, '
+                         f'got {obj["format"]!r}')
+    if type(obj["min_pairs"]) is not int:
+        raise ValueError('the K by days table\'s "min_pairs" must be a whole number, '
+                         f'got {obj["min_pairs"]!r}')
+    rules, groups = obj["rules"], obj["groups"]
+    if not isinstance(rules, dict):
+        raise ValueError(f'the K by days table\'s "rules" must be an object, '
+                         f'got {_json_kind(rules)}')
+    _exact_keys(rules, _K_DAYS_RULE_KEYS, 'the K by days table\'s "rules"')
+    if not isinstance(groups, list) or len(groups) != len(DEADLINE_GAP_GROUPS):
+        raise ValueError(f'the K by days table\'s "groups" must be a list of '
+                         f"{len(DEADLINE_GAP_GROUPS)}, got {_json_kind(groups)}")
+    read = []
+    for days, group in zip(DEADLINE_GAP_GROUPS, groups, strict=True):
+        where = gap_group_label(days)
+        if not isinstance(group, dict) or group.get("days") != list(days):
+            raise ValueError(f'the K by days table\'s "groups" must be those of '
+                             f"{', '.join(map(gap_group_label, DEADLINE_GAP_GROUPS))}, "
+                             f"in that order; {where} is missing or not in its place")
+        read.append(_k_days_group_from_json(
+            {name: value for name, value in group.items() if name != "days"}, where))
+    return KByDays(groups=tuple(read), overall=_k_days_group_from_json(obj["all"], "all pairs"),
+                   min_pairs=obj["min_pairs"], rules=KDaysRules(**rules),
+                   built_from=obj["built_from"])
+
+
+def load_k_by_days_json(text: str) -> KByDays:
+    """
+    Read a K by days table from JSON text, as strictly as load_k_table_json reads the other table.
+
+    Args:
+        text (str): The JSON text.
+
+    Returns:
+        KByDays: The table.
+
+    Raises:
+        ValueError: If the text is not one, is over K_BY_DAYS_MAX_BYTES, is
+            not JSON, gives a key twice, holds NaN or Infinity, or is
+            anything k_by_days_from_json refuses.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"a K by days table must be given as JSON text, got {type(text).__name__}")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"the K by days table's text is not valid Unicode ({exc})") from exc
+    if size > K_BY_DAYS_MAX_BYTES:
+        raise ValueError(f"the K by days table's text is {size} bytes, over the "
+                         f"{K_BY_DAYS_MAX_BYTES}-byte limit (K_BY_DAYS_MAX_BYTES)")
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_table_constant)
+    except RecursionError as exc:
+        raise ValueError("the K by days table's text is nested too deeply to read") from exc
+    return k_by_days_from_json(obj)
+
+
+def read_k_by_days_file() -> KByDays | None:
+    """
+    Read the backtest's latest K by days values (K_BY_DAYS_FILE), or None when there are none.
+
+    The backtest page writes them beside itself (dashboard._write_k_by_days).
+    Read as strictly as the per-category k table's file (read_k_table_file).
+
+    Returns:
+        KByDays | None: The table; None when nothing is at the path.
+
+    Raises:
+        ValueError: Something is at the path but cannot be used
+            (_read_table_bytes), or load_k_by_days_json refuses it. The
+            message starts with the file's path.
+    """
+    data = _read_table_bytes(K_BY_DAYS_FILE, K_BY_DAYS_MAX_BYTES, "the K by days table's text",
+                             "K_BY_DAYS_MAX_BYTES")
+    if data is None:
+        return None
     try:
         # A UnicodeDecodeError is a ValueError too
-        return load_k_table_json(data.decode("utf-8"))
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"{path}: {exc}") from exc
+        return load_k_by_days_json(data.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{K_BY_DAYS_FILE}: {exc}") from exc
 
 
 # ── Model mode: the pinned model and its chance of paying ─────────────────────
@@ -6103,6 +6691,18 @@ class LiveSettings:
             return (expected_monthly_return). It moves purchases only: no
             sale and no trim reads it, and no other toggle holds it fixed.
             A saved file that leaves it out reads it as "widest".
+        k_by_days (KByDays | None): K by days: a table of one measured k for
+            each group of days between a pair's two deadlines, which each
+            time-series pair is sized, added to and trimmed at in place of k
+            (pair_interval_discount); None (default) is off. It is refused
+            beside per-category k or a model (one source of a pair's k at a
+            time), without pair_choice "expected" (the widest pair of a
+            question is often one its long group's k refuses), and under
+            other values of the settings its pairs were measured with
+            (KDaysRules.broken_by); every other toggle stays free, and k is
+            kept but unused. Only the backtest sets it: it is no live toggle
+            (LIVE_TOGGLE_FIELDS), so no saved file, page or flag gives it,
+            and it is not compared.
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -6115,7 +6715,8 @@ class LiveSettings:
             (_check_category_names); if a tied tag has a blank half or
             names "any" as its tag (_check_tied_tags); or if per-category k
             or model mode is on while a toggle it holds fixed has another
-            value.
+            value; or if K by days is on beside another source of k, with
+            the widest gap, or under rules it was not measured with.
     """
     tier_floors: bool
     spread_band: tuple[float, float]
@@ -6133,6 +6734,7 @@ class LiveSettings:
     category_k: KTable | None = None
     model: ModelPin | None = None
     pair_choice: str = PAIR_CHOICE_WIDEST
+    k_by_days: KByDays | None = field(default=None, compare=False)
     origin: str = field(default=LIVE_DEFAULTS_FROM_CONFIG, compare=False)
 
     def __post_init__(self) -> None:
@@ -6256,6 +6858,25 @@ class LiveSettings:
         if not isinstance(self.pair_choice, str) or self.pair_choice not in PAIR_CHOICES:
             raise ValueError(f"pair_choice must be {' or '.join(map(repr, PAIR_CHOICES))}, "
                              f"got {self.pair_choice!r}")
+        if self.k_by_days is not None:
+            # type() refuses a test double built to pass for a table
+            if type(self.k_by_days) is not KByDays:
+                raise ValueError("k_by_days must be a K by days table or None, "
+                                 f"got {self.k_by_days!r}")
+            other = ("per-category k" if self.category_k is not None
+                     else "a trained model" if self.model is not None else None)
+            if other is not None:
+                raise ValueError(f"K by days and {other} each give a pair its k, so only one "
+                                 "of them can be on")
+            if self.pair_choice != PAIR_CHOICE_EXPECTED:
+                raise ValueError(f"K by days needs pair_choice {PAIR_CHOICE_EXPECTED!r}, "
+                                 f"got {self.pair_choice!r}")
+            # A measured k holds only for the kind of pair it was measured on
+            # (read after the checks above, so each value is in its normal form)
+            broken = self.k_by_days.rules.broken_by(self)
+            if broken:
+                raise ValueError("K by days was measured under other rules: "
+                                 + "; ".join(broken))
         # One printable line: no newline, control, zero-width or text-direction
         # character, so it prints on one log line and cannot pass for other
         # text. Printable is not HTML-safe: a web page must still escape it
@@ -6264,7 +6885,8 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The sixteen toggles by field name: every LiveSettings field except origin
+# The sixteen toggles by field name: every LiveSettings field except origin and
+# k_by_days, the two that are not compared
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 
 
@@ -7701,7 +8323,10 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         k its model score gives it (model_interval_discount), which is
         always above 0 but has no smallest value known before the pairs are
         scored, so the bound reads k as 0 and the run's cap alone bounds
-        the share (f* < 1 for every pair, as above).
+        the share (f* < 1 for every pair, as above). With K by days on
+        (settings.k_by_days) it reads the smallest of the table's k values
+        (KByDays.smallest_k), for the same reason and with the same three
+        effects as per-category k's smallest.
     any other type (anything but the exact string "time_series"): 0. The
         bot trades time-series pairs only, so no other type is ever sized
         (pair_size_cap caps one at 0 too).
@@ -7724,14 +8349,15 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         # The bot trades time-series pairs only: no other type is ever sized
         return 0.0
     # The lowest k any pair of the run is sized at: the run's own, with
-    # per-category k on the smallest its table gives any pair, and in model
+    # per-category k or K by days on the smallest its table gives any pair, and in model
     # mode 0, since a model's k is above 0 but its smallest value is not
     # known before the pairs are scored
     if settings.model is not None:
         k = 0.0
     else:
-        k = (settings.interval_discount if settings.category_k is None
-             else settings.category_k.smallest_k)
+        # LiveSettings lets at most one of the two tables be on
+        table = settings.k_by_days if settings.category_k is None else settings.category_k
+        k = settings.interval_discount if table is None else table.smallest_k
     return min(pair_size_cap(pair_type, settings.size_cap), round(1.0 - k, 12))
 
 
@@ -7996,8 +8622,12 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     """
     Return the k one time-series pair is sized and trimmed at under the run's settings; None if none.
 
-    The run's k (settings.interval_discount) while per-category k and model
-    mode are off. With per-category k on, the k the run's table gives the
+    The run's k (settings.interval_discount) while per-category k, K by days
+    and model mode are off, whatever the days between the deadlines. With K
+    by days on (settings.k_by_days), the k of the group those days fall in
+    (KByDays.lookup): the group's own, or that of all pairs together; None
+    when the days cannot be read or are above every group. With
+    per-category k on, the k the run's table gives the
     pair's category in the band of its mid spread (KTable.lookup): the
     cell's own k-hat, its band's k, or the overall k; None when the pair has
     no category or no usable mid spread. In model mode (settings.model), the
@@ -8049,15 +8679,15 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
             deadlines, counted as scanner.pair_gap_days counts a pair to buy
             (scanner.known_gap_days and held_pair_gap_days; in the backtest,
             the days _find_entry recorded), or None when they cannot be
-            read. The run's k, a table's and a model's are each read without
-            them, so None changes no k. It has no default, so every caller
+            read. Only K by days reads them: with it off they are not looked
+            at, so None changes no k. It has no default, so every caller
             says what the days are, or that there are none to give.
 
     Returns:
         float | None: The k: in [0, 1] as the run's k (in (0, 1]) or a
             table's cell; in model mode above 0 with no upper limit. None
             with per-category k on and no category or no band for the pair,
-            and in model mode with no score or no usable mid spread.
+            with K by days on and days it has no group for, and in model mode with no score or no usable mid spread.
 
     Raises:
         ValueError: If model_p is not None while model mode is off: a score
@@ -8069,10 +8699,15 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     if model_p is not None:
         raise ValueError(f"a model's chance (model_p {model_p!r}) was given while model "
                          "mode is off")
-    if settings.category_k is None:
+    if settings.category_k is not None:
+        cell = settings.category_k.lookup(category, mid_spread)
+        return None if cell is None else cell.k
+    if settings.k_by_days is None:
+        # The run's one k, before the days are looked at: with K by days off,
+        # days that cannot be read change nothing
         return settings.interval_discount
-    cell = settings.category_k.lookup(category, mid_spread)
-    return None if cell is None else cell.k
+    group = settings.k_by_days.lookup(gap_days)
+    return None if group is None else group.k
 
 
 def model_chance_text(model_p, mid_spread) -> str | None:
@@ -8109,7 +8744,7 @@ def pair_k_text(settings: LiveSettings, category: str | None,
                 mid_spread: float | None, model_p=None, *,
                 gap_days: int | None) -> str | None:
     """
-    Word the k per-category k or model mode gives a pair, and where that k came from, for a log line.
+    Word the k per-category k, K by days or model mode gives a pair, and its source, for a log line.
 
     The one wording of a pair's k and its source, so the lines that name it
     never word it differently: the sizer's line for a new pair no size fits
@@ -8128,6 +8763,8 @@ def pair_k_text(settings: LiveSettings, category: str | None,
         for a category whose cell holds too few candidates or one the table
         has no row for;
       - the overall k: every candidate, for a band that holds none.
+    With K by days on it names the group of days the pair falls in, whose k
+    is the group's own or that of all pairs together.
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -8138,17 +8775,19 @@ def pair_k_text(settings: LiveSettings, category: str | None,
             to pair_interval_discount; None when the pair has no score.
         gap_days (int | None): The days between the pair's deadlines, as
             handed to pair_interval_discount; None when they cannot be read.
-            No wording here depends on them. No default, as there.
+            Only K by days' words read them. No default, as there.
 
     Returns:
         str | None: With per-category k on, e.g. "k 0.62 ('Politics' in
             band 0.2-0.4: the cell's own k)", the k to two decimals; None
             when the table gives the pair no k (pair_interval_discount's
-            None). In model mode, e.g. "model Logit 1a2b3c4d: p 0.830 (k
+            None). With K by days on, e.g. "k 0.62 (0-7 days between
+            deadlines: the group's own k)", and None for no k likewise. In
+            model mode, e.g. "model Logit 1a2b3c4d: p 0.830 (k
             1.42 at mid spread 0.120)" (model_chance_text's words), or
             "model Logit 1a2b3c4d: no score" when model_p is None, or "...:
             no usable score (p ... at mid spread ...)" when the score or the
-            mid spread gives no k. None while both are off, so a line of a
+            mid spread gives no k. None while all three are off, so a line of a
             run at its one k names no k and no source.
     """
     if settings.model is not None:
@@ -8161,6 +8800,14 @@ def pair_k_text(settings: LiveSettings, category: str | None,
         if chance is None:
             return f"{label}: no usable score (p {model_p!r} at mid spread {mid_spread!r})"
         return f"{label}: {chance}"
+    if settings.k_by_days is not None:
+        group = settings.k_by_days.lookup(gap_days)
+        if group is None:
+            return None
+        days = next(days for days in DEADLINE_GAP_GROUPS if days[0] <= gap_days <= days[1])
+        source = ("the group's own k" if group.source == "own"
+                  else "the k of all pairs, as the group has too few or none that lost")
+        return f"k {group.k:.2f} ({gap_group_label(days)} between deadlines: {source})"
     if settings.category_k is None:
         return None
     table = settings.category_k
@@ -9282,7 +9929,8 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
           sizes. With per-category k on, that bound reads the smallest k the
           table gives any pair (KTable.smallest_k) instead of the run's own,
           so it is 0 only when every k the table gives is 1, and the
-          sentence says that instead of naming the run's own k.
+          sentence says that instead of naming the run's own k. K by days'
+          table (KByDays.smallest_k) is read and named the same way.
 
     Rebalancing (rebalance) adds no sentence. Kelly sizes an add-on on the
     held pair's whole position, which stays within max_kelly_fraction of the
@@ -9341,6 +9989,9 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
             # table gives any pair, not the run's own, so a bound of 0 means
             # every k the table gives is 1: the sentence names the table
             out.append("every k in the per-category k table is 1.00: time-series Kelly "
+                       "cannot be positive, so no time-series trade can size")
+        elif settings.k_by_days is not None:
+            out.append("every k in the K by days table is 1.00: time-series Kelly "
                        "cannot be positive, so no time-series trade can size")
         else:
             out.append(f"k = {settings.interval_discount!r}: time-series Kelly cannot be "

@@ -2979,6 +2979,8 @@ def main() -> None:
             rank_by=args.rank_by or RANK_BY_DEFAULT,
             # The saved live settings replayed under both rankings (simulated now)
             compare_rankings=True,
+            # K by days measured under them and compared with their k (simulated now)
+            measure_k_by_days=True,
         )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models page's results (models) unless --no-models
     # What the dashboard is handed, saved before the page is built, so
     # --dashboard-only can rebuild the page (or finish a build that stopped)

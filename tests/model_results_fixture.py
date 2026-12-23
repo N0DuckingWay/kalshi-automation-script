@@ -680,7 +680,7 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
                 saved_trades_set_aside=(_SAVED_TRADES_SET_ASIDE[month] if saved_name
                                         else None),
                 columns=columns, metrics=_metrics(columns, slots, month, row_set),
-                replays=dict(replays), trades_excluded=dict(excluded))
+                replays=dict(replays), trades_excluded=dict(excluded), not_measured=())
     return views
 
 

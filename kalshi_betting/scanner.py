@@ -4799,6 +4799,27 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any, int 
     return "time_series", market_a, market_b, None
 
 
+def closed_on_its_deadline(closed: datetime, deadline: date) -> bool:
+    """
+    Say whether a contract that has paid out closed when its wording said it would.
+
+    A contract can close before its deadline, when the event happens first.
+    Its closing time then says nothing about how far its deadline is from
+    another contract's. The one test, for a live trim (held_pair_gap_days)
+    and the backtest's (backtester._lone_gap_days) alike.
+
+    Args:
+        closed (datetime): When it closed; read in UTC when it has a time zone.
+        deadline (date): The last day its wording includes.
+
+    Returns:
+        bool: True when the two are at most config.PAID_OUT_CLOSE_MAX_DAYS
+            calendar days apart.
+    """
+    closed_on = (closed if closed.utcoffset() is None else closed.astimezone(UTC)).date()
+    return abs((closed_on - deadline).days) <= PAID_OUT_CLOSE_MAX_DAYS
+
+
 def held_pair_gap_days(market_a: Any, market_b: Any, stated_days: int | None, *,
                        paid_out: Any = None) -> int | None:
     """
@@ -4837,8 +4858,7 @@ def held_pair_gap_days(market_a: Any, market_b: Any, stated_days: int | None, *,
         deadline = _stated(paid_out, _market_deadline_profile(paid_out))
         if not isinstance(closed, datetime) or deadline is None:
             return None
-        closed_on = (closed if closed.utcoffset() is None else closed.astimezone(UTC)).date()
-        if abs((closed_on - deadline).days) > PAID_OUT_CLOSE_MAX_DAYS:
+        if not closed_on_its_deadline(closed, deadline):
             return None
     # The one count of a pair's days, handed what it reads of a pair
     return known_gap_days(SimpleNamespace(market_a=market_a, market_b=market_b,

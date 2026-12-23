@@ -119,7 +119,12 @@ from kalshi_betting.treasury import (
 from . import dashboard_chunks_golden, dashboard_golden
 from . import model_results_fixture as _mfx
 from . import test_backtester as _tb
-from .conftest import make_k_table, make_model_pin, save_config_live_defaults
+from .conftest import (
+    make_k_by_days,
+    make_k_table,
+    make_model_pin,
+    save_config_live_defaults,
+)
 
 _XSS_TITLE = "<script>alert(1)</script>Will BTC exceed $80k by December 2026 or later?"
 
@@ -30334,3 +30339,138 @@ class TestPairRankingOnThePage:
         # Building the page later must show the settings the run used
         source = inspect.getsource(dashboard._section_ranking_replays)
         assert "live_defaults" not in source and "LIVE_DEFAULTS" not in source
+
+
+class TestKByDaysOnThePage:
+    """The K by days section: the measured values, how each forecast missed
+    and the two runs, or why there are none (BacktestSweep.k_by_days), and the
+    file of values written beside the page."""
+
+    @staticmethod
+    def _results(**changes) -> backtester.KByDaysResults:
+        """Made-up results: three values, two runs (three trades and one), three scores."""
+        def point(count: int, days: bool) -> SweepPoint:
+            trades = _kc_trades(5, count=count)
+            return SweepPoint(k=0.75, trades=trades, spread_band=_KC_B0, k_by_days=days,
+                              equity_df=backtester._build_equity_curve(trades, _FLT_START, 1000.0))
+
+        given = {"table": make_k_by_days((0.45, 0.9, None)), "set_k": 0.75,
+                 "start": date(2026, 2, 2), "end": date(2026, 4, 1), "pairs": 410, "lost": 82,
+                 "left_out": 40, "left_out_lost": 10, "excluded": 0,
+                 "runs": {"set": point(1, False), "days": point(3, True)}, "scored": 200,
+                 "score_sums": {"set": (40.0, 120.0), "one": (36.0, 110.0), "days": (30.0, 100.0)}}
+        return backtester.KByDaysResults(**{**given, **changes})
+
+    @staticmethod
+    def _section(results) -> str:
+        """The section for a sweep holding these results."""
+        return dashboard._section_k_by_days(dataclasses.replace(_kc_sweep(), k_by_days=results))
+
+    @staticmethod
+    def _rows(section: str, table_id: str) -> list[list[str]]:
+        """One table's cells, row by row."""
+        table = section.split(f"<table id='{table_id}'", 1)[1].split("</table>", 1)[0]
+        return [re.findall(r"<t[hd][^>]*>([^<]*)</t[hd]>", row)
+                for row in re.findall(r"<tr.*?</tr>", table)]
+
+    def test_the_values_the_scores_and_the_runs(self):
+        results = self._results()
+        section = self._section(results)
+        assert self._rows(section, "kdays-table") == [
+            ["Days between deadlines", "k", "Settled pairs", "Events", "k comes from"],
+            ["0-7", "0.450", "200", "90", "These pairs"],
+            ["8-15", "0.900", "200", "90", "These pairs"],
+            ["16-30", "0.600", "10", "4", "All pairs"],
+            ["All pairs together", "0.600", "410", "136", "All pairs"]]
+        assert self._rows(section, "kdays-scores") == [
+            ["Forecast", "Brier score", "Log loss"],
+            ["Your set k = 0.75", "0.2000", "0.6000"],
+            ["One measured k for all pairs", "0.1800", "0.5500"],
+            ["K by days", "0.1500", "0.5000"]]
+        runs = self._rows(section, "kdays-runs")
+        assert runs[0] == ["Your live settings with", "Your set k = 0.75", "K by days"]
+        assert runs[1] == ["Trades", "1", "3"]
+        kpis = [dashboard._point_kpis(results.runs[key]) for key in ("set", "days")]
+        assert ["Final balance", *(f"${k['final_balance']:,.2f}" for k in kpis)] in runs
+
+    def test_what_was_left_out_is_counted_beside_what_was_kept(self):
+        section = html.unescape(self._section(self._results(excluded=1_234)))
+        assert ("40 settled pairs across two events left out, because a contract's close was not "
+                "a date set in advance, so an early ending could put the pair in the wrong group. "
+                "25.0% of them lost, against 20.0% of the 410 used. 1,234 more were left out by "
+                "your excluded categories or tags.") in section
+        assert "fewer than 50 settled pairs" in section and "14 days after" in section
+        assert "over the same 200 later pairs (Feb 2, 2026 to Apr 1, 2026)" in section
+        none = html.unescape(self._section(self._results(left_out=0, left_out_lost=0)))
+        assert "No pair across two events was left out." in none and "%" in none
+
+    def test_a_reason_or_nothing(self):
+        section = self._section("only 3 <pairs> settled")
+        assert dashboard._K_BY_DAYS_TITLE in section and "<table" not in section
+        assert "Not measured in this backtest: only 3 &lt;pairs&gt; settled." in section
+        assert self._section(None) == "" == dashboard._section_k_by_days(None)
+
+    def test_the_section_reads_no_setting_saved_now(self):
+        source = inspect.getsource(dashboard._section_k_by_days)
+        for name in ("live_defaults", "LIVE_DEFAULTS", "K_BY_DAYS_FILE", "read_k_by_days"):
+            assert name not in source
+
+    def test_the_page_and_the_file_beside_it(self, monkeypatch, tmp_path):
+        sweep = dataclasses.replace(_kc_sweep(), k_by_days=self._results())
+        page = _kt_page(monkeypatch, tmp_path, sweep)
+        assert page.count(dashboard._section_k_by_days(sweep)) == 1
+        path = tmp_path / config.K_BY_DAYS_FILENAME
+        assert path.read_text(encoding="utf-8") == config.k_by_days_text(sweep.k_by_days.table)
+        assert config.load_k_by_days_json(path.read_text(encoding="utf-8")) == (
+            sweep.k_by_days.table)
+        assert not list(tmp_path.glob(".k_by_days*"))
+
+    @pytest.mark.parametrize("results", [None, "only 3 pairs settled"])
+    @pytest.mark.parametrize("full_run", [False, True])
+    def test_only_a_full_run_that_measured_nothing_removes_an_earlier_file(
+            self, monkeypatch, tmp_path, results, full_run):
+        path = tmp_path / config.K_BY_DAYS_FILENAME
+        path.write_text("an earlier run's", encoding="utf-8")
+        _kt_page(monkeypatch, tmp_path, dataclasses.replace(_kc_sweep(), k_by_days=results),
+                 remove_stale_k_table=full_run)
+        assert path.exists() is (not full_run)
+
+    def test_a_file_that_cannot_be_written_costs_only_the_file(self, monkeypatch, tmp_path,
+                                                               caplog):
+        path = tmp_path / config.K_BY_DAYS_FILENAME
+        path.write_text("an earlier run's", encoding="utf-8")
+
+        def refuse(src, dst):
+            """Fail the way a full disk does."""
+            raise OSError("no space left")
+
+        monkeypatch.setattr(dashboard.os, "replace", refuse)
+        with caplog.at_level(logging.WARNING):
+            dashboard._write_k_by_days(tmp_path / "page.html", make_k_by_days())
+        # The earlier values are not the page's, so they go too
+        assert list(tmp_path.iterdir()) == []
+        assert [r.getMessage() for r in caplog.records] == [
+            f"Could not replace {config.K_BY_DAYS_FILENAME} beside the dashboard, which holds K "
+            "by days values this page does not show"]
+
+    def test_the_kelly_chart_of_a_run_sized_with_it_prices_each_trade_at_its_own_k(
+            self, monkeypatch, tmp_path):
+        seen = []
+        real = dashboard._section_risk
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs["own_k"])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(dashboard, "_section_risk", spy)
+        plain = _kc_sweep()
+        for trade in plain.primary.trades:
+            trade.interval_discount = 0.75
+        for point in (plain.primary, dataclasses.replace(plain.primary, k_by_days=True)):
+            _kt_page(monkeypatch, tmp_path, dataclasses.replace(plain, primary=point))
+        assert seen == [False, True]
+        trades = _kc_trades(5, count=2)
+        for trade, k in zip(trades, (0.3, 0.9), strict=True):
+            trade.interval_discount = k
+        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
+        assert real(trades, curve, 1000.0, 0.75, own_k=True) != real(trades, curve, 1000.0, 0.75)

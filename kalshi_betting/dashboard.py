@@ -903,10 +903,14 @@ from .config import (
     DASHBOARD_FILENAME,
     DASHBOARD_FILES_DIRNAME,
     DASHBOARD_SAVE_HEADROOM_BYTES,
+    DEADLINE_GAP_GROUPS,
     DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES,
     DEFAULTS_SERVER_MAX_FILTER_NAMES,
     DEFAULTS_SERVER_MAX_REQUEST_BYTES,
     FLAT_RETURN_TOLERANCE,
+    K_BY_DAYS_FILENAME,
+    K_BY_DAYS_LABEL,
+    K_BY_DAYS_SETTLE_DAYS,
     K_TABLE_FILENAME,
     K_TABLE_MAX_BYTES,
     KHAT_CONFIDENCE_LEVEL,
@@ -928,11 +932,14 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TRADING_DAYS_PER_YEAR,
     TRADING_QUERY_MAX_BYTES,
+    KByDays,
     KCell,
     KTable,
     describe_time_series_rule,
     fee_per_pair_approx,
     filter_name_refusal,
+    gap_group_label,
+    k_by_days_text,
     k_table_text,
     live_setting_text,
     split_tag,
@@ -4864,6 +4871,60 @@ def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False
             + f"<p style='{_CATEGORY_K_NOTE}'>{facts}</p>" + outcome + footer)
 
 
+def _replays_table_html(table_id: str, corner: str, runs: list[tuple[str, SweepPoint]], *,
+                        risk_free: RiskFreeRates | None) -> str:
+    """
+    Build a table that sets replays of the live settings side by side, one column each.
+
+    Every figure is worked out from a replay's own trades and curve
+    (_point_kpis). Shared by the pair rankings' section and K by days'.
+
+    Args:
+        table_id (str): The table's id on the page.
+        corner (str): The heading over the row names.
+        runs (list[tuple[str, SweepPoint]]): Each column's heading and replay.
+        risk_free (RiskFreeRates | None): Keyword-only. The rates the Sharpe
+            row subtracts, on each replay's own open capital; None subtracts
+            nothing.
+
+    Returns:
+        str: The table's HTML.
+    """
+    def shown(value: float | None, spec: str, before: str = "") -> str:
+        """
+        Format one figure, or a dash when the replay cannot give it.
+
+        Args:
+            value (float | None): The figure.
+            spec (str): Its format spec.
+            before (str): What goes in front of it, such as "$".
+
+        Returns:
+            str: The cell's text.
+        """
+        return "—" if value is None else f"{before}{value:{spec}}"
+
+    columns = [_point_kpis(point, risk_free=risk_free) for _name, point in runs]
+    rows = (("Trades", "trades", ",d", ""), ("Win rate", "win_rate", ".1%", ""),
+            ("Average return per trade", "mean_per_trade", "+.1%", ""),
+            ("Total return", "total_return", "+.1%", ""),
+            ("Final balance", "final_balance", ",.2f", "$"),
+            ("Max drawdown", "max_drawdown", ".1%", ""), ("Sharpe ratio", "sharpe", ".2f", ""))
+    head = ("<tr style='background:#E3F2FD;font-weight:bold;'>"
+            f"<th style='{_CATEGORY_K_TH}text-align:left;'>{corner}</th>"
+            + "".join(f"<th style='{_CATEGORY_K_TH}'>{html.escape(name)}</th>"
+                      for name, _point in runs) + "</tr>")
+    body = "".join(
+        "<tr style='border-bottom:1px solid #E0E0E0'>"
+        f"<td style='{_CATEGORY_K_TD}text-align:left;'>{label}</td>"
+        + "".join(f"<td style='{_CATEGORY_K_TD}'>{shown(column[key], spec, before)}</td>"
+                  for column in columns) + "</tr>"
+        for label, key, spec, before in rows)
+    return (f"<table id='{table_id}' style='font-family:sans-serif;font-size:13px;"
+            "border-collapse:collapse;margin:8px 0 8px;width:auto;'>"
+            + head + body + "</table>")
+
+
 # The side-by-side rankings' section title
 _RANKING_TITLE = "Your Live Settings Under Each Pair Ranking"
 
@@ -4900,37 +4961,10 @@ def _section_ranking_replays(sweep: BacktestSweep | None, *,
         return title + (f"<p style='{_CATEGORY_K_NOTE}'>Not compared in this backtest: "
                         f"{html.escape(replays)}.</p>")
 
-    def shown(value: float | None, spec: str, before: str = "") -> str:
-        """
-        Format one figure, or a dash when the replay cannot give it.
-
-        Args:
-            value (float | None): The figure.
-            spec (str): Its format spec.
-            before (str): What goes in front of it, such as "$".
-
-        Returns:
-            str: The cell's text.
-        """
-        return "—" if value is None else f"{before}{value:{spec}}"
-
-    columns = [_point_kpis(replays.runs[choice], risk_free=risk_free)
-               for choice in RANK_BY_CHOICES]
-    rows = (("Trades", "trades", ",d", ""), ("Win rate", "win_rate", ".1%", ""),
-            ("Average return per trade", "mean_per_trade", "+.1%", ""),
-            ("Total return", "total_return", "+.1%", ""),
-            ("Final balance", "final_balance", ",.2f", "$"),
-            ("Max drawdown", "max_drawdown", ".1%", ""), ("Sharpe ratio", "sharpe", ".2f", ""))
-    head = ("<tr style='background:#E3F2FD;font-weight:bold;'>"
-            f"<th style='{_CATEGORY_K_TH}text-align:left;'>Pairs bought in order of</th>"
-            + "".join(f"<th style='{_CATEGORY_K_TH}'>{RANK_BY_LABELS[choice].capitalize()}</th>"
-                      for choice in RANK_BY_CHOICES) + "</tr>")
-    body = "".join(
-        "<tr style='border-bottom:1px solid #E0E0E0'>"
-        f"<td style='{_CATEGORY_K_TD}text-align:left;'>{label}</td>"
-        + "".join(f"<td style='{_CATEGORY_K_TD}'>{shown(column[key], spec, before)}</td>"
-                  for column in columns) + "</tr>"
-        for label, key, spec, before in rows)
+    table = _replays_table_html(
+        "ranking-table", "Pairs bought in order of",
+        [(RANK_BY_LABELS[choice].capitalize(), replays.runs[choice])
+         for choice in RANK_BY_CHOICES], risk_free=risk_free)
     left_out = ("" if not replays.pairs_excluded else
                 f" {replays.pairs_excluded:,} more were left out by your excluded categories "
                 "or tags.")
@@ -4939,10 +4973,142 @@ def _section_ranking_replays(sweep: BacktestSweep | None, *,
             f"on the same {replays.pairs:,} candidate {'pair' if replays.pairs == 1 else 'pairs'}."
             f"{left_out} Both orders compare what a pair earns per 30 days. The filter bar does "
             "not move this table.")
-    return (title + f"<p style='{_CATEGORY_K_NOTE}'>{note}</p>"
-            + "<table id='ranking-table' style='font-family:sans-serif;font-size:13px;"
-              "border-collapse:collapse;margin:8px 0 8px;width:auto;'>"
-            + head + body + "</table>")
+    return title + f"<p style='{_CATEGORY_K_NOTE}'>{note}</p>" + table
+
+
+# The K by days section's title
+_K_BY_DAYS_TITLE = "K by Days Between Deadlines"
+
+
+def _section_k_by_days(sweep: BacktestSweep | None, *,
+                       risk_free: RiskFreeRates | None = None) -> str:
+    """
+    Build the K by days section: the measured values, and how they did beside the set k.
+
+    K by days gives a pair the k measured on settled pairs whose two
+    deadlines were about as far apart. The section shows what the run kept
+    (backtester.KByDaysResults): the values and the pairs behind each, the
+    forecast error of three ways to set k over the same later pairs, and the
+    saved live settings run with their own k and with K by days. It reads no
+    setting saved now, and the filter bar does not move it.
+
+    Args:
+        sweep (BacktestSweep | None): The run's sweep payload, or None.
+        risk_free (RiskFreeRates | None): Keyword-only. The rates the Sharpe
+            row subtracts. None (default) subtracts nothing.
+
+    Returns:
+        str: The section's HTML; the title and the reason when the run could
+            not measure it; "" when there is no sweep or the run was not
+            asked to.
+    """
+    results = None if sweep is None else sweep.k_by_days
+    if results is None:
+        return ""
+    title = _SECTION_STYLE.format(title=_K_BY_DAYS_TITLE)
+
+    def note(text: str) -> str:
+        """
+        One grey line of the section.
+
+        Args:
+            text (str): Plain text.
+
+        Returns:
+            str: Its HTML.
+        """
+        return f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(text)}</p>"
+
+    if isinstance(results, str):
+        return title + note(f"Not measured in this backtest: {results}.")
+
+    def pairs(count: int, which: str = "") -> str:
+        """
+        Write a number of pairs in words.
+
+        Args:
+            count (int): How many.
+            which (str): A word before "pairs", such as "settled "; "" for none.
+
+        Returns:
+            str: E.g. "1 settled pair" or "1,204 pairs".
+        """
+        return f"{count:,} {which}pair{'' if count == 1 else 's'}"
+
+    def table(table_id: str, heads: tuple[str, ...], rows: list[tuple[str, ...]]) -> str:
+        """
+        One small table whose first column is text and whose others are figures.
+
+        Args:
+            table_id (str): Its id on the page.
+            heads (tuple[str, ...]): The column headings.
+            rows (list[tuple[str, ...]]): The rows' cells, as plain text.
+
+        Returns:
+            str: Its HTML.
+        """
+        left = "text-align:left;"
+        return (f"<table id='{table_id}' style='font-family:sans-serif;font-size:13px;"
+                "border-collapse:collapse;margin:8px 0 8px;width:auto;'>"
+                "<tr style='background:#E3F2FD;font-weight:bold;'>"
+                + "".join(f"<th style='{_CATEGORY_K_TH}{'' if place else left}'>"
+                          f"{html.escape(head)}</th>" for place, head in enumerate(heads))
+                + "</tr>"
+                + "".join("<tr style='border-bottom:1px solid #E0E0E0'>"
+                          + "".join(f"<td style='{_CATEGORY_K_TD}{'' if place else left}'>"
+                                    f"{html.escape(cell)}</td>"
+                                    for place, cell in enumerate(row)) + "</tr>"
+                          for row in rows) + "</table>")
+
+    values = results.table
+    source = {"own": "These pairs", "all": "All pairs"}
+    measured = table(
+        "kdays-table", ("Days between deadlines", "k", "Settled pairs", "Events", "k comes from"),
+        [(gap_group_label(days).removesuffix(" days"), f"{group.k:.3f}", f"{group.pairs:,}",
+          f"{group.events:,}", source[group.source])
+         for days, group in zip(DEADLINE_GAP_GROUPS, values.groups, strict=True)]
+        + [("All pairs together", f"{values.overall.k:.3f}", f"{values.overall.pairs:,}",
+            f"{values.overall.events:,}", source["all"])])
+    set_k = _k_label(results.set_k)
+    names = {"set": f"Your set {set_k}", "one": "One measured k for all pairs",
+             "days": K_BY_DAYS_LABEL}
+    scores = table("kdays-scores", ("Forecast", "Brier score", "Log loss"),
+                   [(names[key], *_forecast_score_texts(results.scores(key)))
+                    for key in ("set", "one", "days")])
+    runs = _replays_table_html("kdays-runs", "Your live settings with",
+                               [(names[key], results.runs[key]) for key in ("set", "days")],
+                               risk_free=risk_free)
+    days = f"{_fmt_day(results.start)} to {_fmt_day(results.end)}"
+    left_out = ("No pair across two events was left out." if not results.left_out else
+                f"{pairs(results.left_out, 'settled ')} across two events left out, because a "
+                "contract's close was not a date set in advance, so an early ending could put "
+                f"the pair in the wrong group. {results.left_out_lost / results.left_out:.1%} "
+                f"of them lost, against {results.lost / results.pairs:.1%} of the "
+                f"{results.pairs:,} used.")
+    excluded = ("" if not results.excluded else
+                f" {results.excluded:,} more were left out by your excluded categories or tags.")
+    return (title
+            + note("K by days gives a pair the k measured on settled pairs whose two deadlines "
+                   "were about as far apart, in place of one k for every pair. Each k is the "
+                   "share of those pairs that lost, divided by their average mid spread (the gap "
+                   "between the two contracts' middle prices), held at 1 at most. A lower k buys "
+                   "more, and at 1 nothing is bought.")
+            + measured
+            + note(f"Measured on pairs your live settings, as saved when this backtest ran, "
+                   f"would buy. A group with fewer than {values.min_pairs:,} settled pairs, or "
+                   "none that lost, uses the k of all pairs. A pair counts "
+                   f"{K_BY_DAYS_SETTLE_DAYS} days after its later deadline. {left_out}{excluded}")
+            + note(f"How far each forecast missed, over the same "
+                   f"{pairs(results.scored, 'later ')} ({days}); lower is better. The measured "
+                   "k's knew only results in by the day each pair was priced, never the values "
+                   "above.")
+            + scores
+            + note(f"Your live settings run twice on the same pairs, {days}: from the first day "
+                   "K by days had values, both buying by highest expected return. Only the k "
+                   "differs.")
+            + runs
+            + note("Recommendation only: live runs never read this page. The filter bar does not "
+                   "move it."))
 
 
 # ─── Section 5: Scenario Explorer ────────────────────────────────────────────
@@ -8293,7 +8459,8 @@ def _capital_deployed(trades: list[BacktestTrade], equity_df: pd.DataFrame) -> l
 
 
 def _section_risk(trades: list[BacktestTrade], equity_df: pd.DataFrame,
-                  initial_balance: float, k: float | None = None) -> str:
+                  initial_balance: float, k: float | None = None, *,
+                  own_k: bool = False) -> str:
     """
     Build the "Risk Metrics" HTML section.
 
@@ -8310,6 +8477,9 @@ def _section_risk(trades: list[BacktestTrade], equity_df: pd.DataFrame,
             resolves to config.TIME_SERIES_INTERVAL_PROB_DISCOUNT — correct for
             every run that did not pass --interval-discount, and wrong for one
             that did, which is why the caller threads it.
+        own_k (bool): Keyword-only. Price each trade at the k it was sized
+            at instead (a run with K by days, where no one k prices every
+            trade). False (default) reads k.
 
     Returns:
         str: Self-contained HTML section string. With no trades it shows a
@@ -8317,7 +8487,7 @@ def _section_risk(trades: list[BacktestTrade], equity_df: pd.DataFrame,
             page's filter script (_filterable_body).
     """
     # Kelly vs actual sizing scatter, at the discount the trades were sized at
-    kelly_fracs, actual_fracs = _kelly_points(trades, k)
+    kelly_fracs, actual_fracs = _kelly_points(trades, k, own_k=own_k)
 
     fig_kelly = go.Figure(go.Scatter(
         x=kelly_fracs, y=actual_fracs, mode="markers",
@@ -17171,6 +17341,43 @@ def _write_k_table(out_path: Path, table: KTable | None) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _write_k_by_days(out_path: Path, table: KByDays | None) -> None:
+    """
+    Write K by days' measured values beside the published page, or remove an earlier run's; never raises.
+
+    The file (config.K_BY_DAYS_FILENAME in the page's folder, PROJECT_ROOT)
+    holds the values as config.k_by_days_text writes them, which
+    config.read_k_by_days_file reads back. It is written beside itself and
+    renamed into place, so a reader never meets half a file. No live run
+    reads it. When it cannot be written, one WARNING says so and an earlier
+    run's file is removed where it can be, so no file beside the page holds
+    values other than the ones the page shows.
+
+    Args:
+        out_path (Path): The published page; the file goes in its folder.
+        table (KByDays | None): The values the page's section shows, or None
+            to remove the file an earlier run wrote.
+    """
+    path = out_path.parent / K_BY_DAYS_FILENAME
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        if table is None:
+            path.unlink(missing_ok=True)
+            return
+        # The values' one compact text, whose digest names them
+        tmp.write_text(k_by_days_text(table), encoding="utf-8", newline="")
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        logging.warning("Could not %s %s beside the dashboard, which holds K by days values this "
+                        "page does not show", "remove" if table is None else "replace", path.name,
+                        exc_info=True)
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def _unmark_build(folder: Path | None) -> None:
     """
     Remove a published build's mark (_BUILD_WRITING), never raising.
@@ -24078,7 +24285,8 @@ def generate_dashboard(
         remove_stale_k_table (bool): Whether to remove the per-category k
             table file (config.K_TABLE_FILENAME) an earlier run left beside
             the page when this sweep holds no four runs to write in its
-            place. backtest.py's full run passes True, so a run that did not
+            place, and K by days' file (config.K_BY_DAYS_FILENAME) when this
+            sweep holds no measured values. backtest.py's full run passes True, so a run that did not
             run the option leaves no other run's table beside its page; its
             --dashboard-only rebuild passes False, so a rebuild never removes
             one. False (default) never removes it. A sweep that holds the
@@ -24567,6 +24775,9 @@ def generate_dashboard(
         # The saved live settings under each pair ranking; nothing at all when
         # the run was not asked for them. Static, like the one above
         lambda: _section_ranking_replays(sweep, risk_free=risk_free),
+        # K by days' values and how they did beside the set k; nothing at all
+        # when the run was not asked for them. Static, like the one above
+        lambda: _section_k_by_days(sweep, risk_free=risk_free),
         # Also takes the sweep whole — it reads .scenarios and
         # .calibrations_by_band, neither of which _section_interval_discount
         # renders, and passing pieces could let the two sections (and the
@@ -24581,7 +24792,9 @@ def generate_dashboard(
         lambda: _section_diagnostics(trades),
         # k must be the discount these trades were sized at, or the Kelly
         # scatter plots the config model against override-sized trades
-        lambda: _section_risk(trades, equity_df, initial_balance, k=k_used),
+        # (a run sized with K by days has no one k that prices every trade)
+        lambda: _section_risk(trades, equity_df, initial_balance, k=k_used,
+                              own_k=sweep is not None and sweep.primary.k_by_days),
         # The run's trades, on whose open capital the strategy row is charged
         lambda: _section_benchmark(equity_df, start_date, initial_balance,
                                    risk_free=risk_free, trades=trades),
@@ -24658,5 +24871,12 @@ def generate_dashboard(
         _write_k_table(out_path, catk.table)
     elif remove_stale_k_table:
         _write_k_table(out_path, None)
+    # K by days' values the same way: written when the run measured them, and
+    # an earlier run's removed only by a full run that did not
+    measured = None if sweep is None else sweep.k_by_days
+    if measured is not None and not isinstance(measured, str):
+        _write_k_by_days(out_path, measured.table)
+    elif remove_stale_k_table:
+        _write_k_by_days(out_path, None)
     logging.info("Dashboard written: %s", out_path)
     return out_path

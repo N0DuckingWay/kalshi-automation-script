@@ -54,7 +54,8 @@ from . import model_results_fixture as fx
 # The two field lists, in order: whatever reads the results reads them by
 # these names
 VIEW_FIELDS = ("start", "end", "row_set", "rows", "events", "set_aside_pairs",
-               "saved_trades_set_aside", "columns", "metrics", "replays", "trades_excluded")
+               "saved_trades_set_aside", "columns", "metrics", "replays", "trades_excluded",
+               "not_measured")
 RESULTS_FIELDS = ("saved_name", "saved_model_kind", "saved_read_on", "kept_settings", "views",
                   "entry_check", "calibration", "importance", "history", "settle_dropped",
                   "first_month", "data_through", "trained_at", "final_models", "not_trained",

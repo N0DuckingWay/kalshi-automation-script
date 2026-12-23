@@ -42,7 +42,8 @@ Purpose:
     per-category k table file the defaults server reads
     (config.K_TABLE_FILE, k_table.json) at each test's own tmp_path, so no
     test reads the table a real backtest wrote into the checkout, or leaves
-    one for the next test; and one points the
+    one for the next test; one does the same for its K by days values
+    (config.K_BY_DAYS_FILE, k_by_days.json); and one points the
     live-run lock (config.LIVE_RUN_LOCK_FILE) at each test's own tmp_path and
     shortens its waits, so no test takes or waits on the machine's real lock
     in the home folder, and points the defaults server's run folders
@@ -121,6 +122,8 @@ Dependencies:
     _V2_UNCHECKED_BASELINES), config (the toggle
     constants, the order-write rate and burst, LIVE_DEFAULTS_FILE,
     K_TABLE_FILE and K_TABLE_FILENAME (the backtest's table file),
+    K_BY_DAYS_FILE and K_BY_DAYS_FILENAME (its K by days values), KByDays,
+    KDaysGroup and KDaysRules (the values make_k_by_days builds),
     live_settings and save_live_defaults, KCell and KTable (the per-category
     k table make_k_table builds), ModelPin (the pin make_model_pin builds),
     the live-run lock's
@@ -609,6 +612,22 @@ def _isolate_k_table_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_k_by_days_file(tmp_path, monkeypatch):
+    """
+    Point the backtest's K by days file at this test's tmp_path.
+
+    config.read_k_by_days_file looks at config.K_BY_DAYS_FILE when it is
+    called, so no test reads the k_by_days.json a real backtest wrote into
+    the checkout, and a test that writes one never leaves it for the next.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the real path afterwards.
+    """
+    monkeypatch.setattr(config, "K_BY_DAYS_FILE", tmp_path / config.K_BY_DAYS_FILENAME)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_runs(tmp_path, monkeypatch):
     """
     Point the live-run lock and the defaults server's run folders at this test's tmp_path.
@@ -746,6 +765,42 @@ def make_k_table(k: float = 0.8, *, categories: tuple[str, ...] = ("Politics",),
         cells=tuple((name, (cell(40),) * config.CATEGORY_K_BAND_COUNT) for name in categories),
         bands=(cell(100),) * config.CATEGORY_K_BAND_COUNT, overall=cell(500), min_count=12.0,
         built_from=built_from)
+
+
+def make_k_by_days(ks: tuple[float | None, ...] = (0.45, 0.9, None), *, overall: float = 0.6,
+                   built_from: str = "test values", **rules) -> config.KByDays:
+    """
+    Build a valid K by days table, for tests.
+
+    A group with its own k measured it on 200 pairs from 90 events; one given
+    None holds 10 pairs, too few, and uses the k of all pairs.
+
+    Args:
+        ks (tuple[float | None, ...]): One k per config.DEADLINE_GAP_GROUPS,
+            above 0 and at most 1; None for a group with too few pairs.
+        overall (float): Keyword-only. The k of all pairs together.
+        built_from (str): Keyword-only. The line saying what it was measured on.
+        **rules: Any config.KDaysRules field to change; the defaults are the
+            values apply_pre_toggle_defaults pins (tier floors on, any gap,
+            nothing excluded, "Skip if closing within" off).
+
+    Returns:
+        config.KByDays: The table.
+    """
+    groups = tuple(config.KDaysGroup(pairs=10, events=4, measured=0.3, k=overall, source="all")
+                   if k is None else
+                   config.KDaysGroup(pairs=200, events=90, measured=k, k=k, source="own")
+                   for k in ks)
+    pairs = sum(group.pairs for group in groups)
+    return config.KByDays(
+        groups=groups,
+        overall=config.KDaysGroup(pairs=pairs, events=pairs // 3, measured=overall, k=overall,
+                                  source="own"),
+        min_pairs=50, built_from=built_from,
+        rules=config.KDaysRules(**{
+            "tier_floors": True, "spread_band": (0.0, 1.0), "buy_min_days_to_close": None,
+            "exclude_categories": None, "exclude_tags": None, "same_event_ladders": True,
+            **rules}))
 
 
 def make_model_pin(kind: str = "xgboost", prefix: str = "1a2b3c4d") -> config.ModelPin:

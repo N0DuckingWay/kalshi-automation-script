@@ -467,6 +467,7 @@ class TestRankByArgument:
         # Whatever this run ranks by, and with no trained model too
         _run(monkeypatch, *argv)
         assert cli["sweep_kwargs"]["compare_rankings"] is True
+        assert cli["sweep_kwargs"]["measure_k_by_days"] is True
 
     @pytest.mark.parametrize("bad", ["widest", "Expected", ""])
     def test_any_other_word_is_refused(self, cli, monkeypatch, bad):

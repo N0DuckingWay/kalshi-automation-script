@@ -6074,7 +6074,9 @@ class TestIsolation:
         # the pair that day in a Models-tab replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in theirs.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "model_p"), ("gap_days", "first.deadline_gap_days")]
+            ("model_p", "model_p"),
+            ("gap_days", "first.lone_gap_days if lone and settings.k_by_days is not None "
+                         "else first.deadline_gap_days")]
         # The rule's own arguments, in its order
         (decided,) = _calls_of("_trim_one", "kelly_trim_count")
         assert [ast.unparse(arg) for arg in decided.args] == [

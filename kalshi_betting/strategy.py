@@ -717,7 +717,8 @@ def _no_k_text(pair: CandidatePair, settings: LiveSettings) -> str:
     never word it differently. compute_trade has already refused a pair
     with no usable mid spread. With per-category k on, the table then had a
     band to read, and only a pair with no category gets no k there: the
-    line names the category and the mid spread. In model mode only a pair
+    line names the category and the mid spread. With K by days on, the line
+    says why the days between the deadlines give no k. In model mode only a pair
     with no score (or a score that is not a usable chance) gets no k: the
     line names the model and says so, in config.pair_k_text's words.
 
@@ -735,6 +736,11 @@ def _no_k_text(pair: CandidatePair, settings: LiveSettings) -> str:
         # trim's line words it
         return pair_k_text(settings, getattr(pair, "category", None), pair_mid_spread(pair),
                            model_p=getattr(pair, "model_p", None), gap_days=known_gap_days(pair))
+    if settings.k_by_days is not None:
+        # Cross-module: the days its k was looked up at, as pair_k counts them
+        gap = known_gap_days(pair)
+        return ("the days between its deadlines cannot be read" if gap is None
+                else f"{gap} days between its deadlines, more than K by days covers")
     category = getattr(pair, "category", None)
     named = repr(category) if isinstance(category, str) else "none"
     # Read by type, as compute_trade reads it; never None here (see above),
