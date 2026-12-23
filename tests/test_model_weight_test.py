@@ -65,8 +65,9 @@ _START = int(datetime(2026, 6, 1, tzinfo=UTC).timestamp())
 _HOUR = 3_600
 
 
-# How far two forecasts of one model may differ through rounding alone
-_ROUNDING = 1e-6
+# How far two forecasts of one model may differ through rounding alone, with room to
+# spare: the most seen is about 0.000001
+_ROUNDING = 1e-5
 # Settings that refuse nothing: any gap, no closing limit, nothing excluded
 # (K by days also needs the "Highest expected return" pair choice)
 _OPEN = config.LiveSettings(tier_floors=False, spread_band=(0.0, 1.0), interval_discount=0.5,

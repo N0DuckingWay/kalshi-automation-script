@@ -1876,7 +1876,9 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 # Any value but "hour" gives every model a new key, so each is trained again,
 # and needs scikit-learn 1.7 or later: before that its neural network takes no
 # weights. pyproject.toml allows 1.6, since "hour" passes none.
-# scripts/model_weight_test.py compares them on past purchases
+# scripts/model_weight_test.py compares them on past purchases. The Models page
+# says every row counts equally whatever is set here (model_page.NOTES_WALK), so
+# that sentence has to change with this value
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
