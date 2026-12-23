@@ -332,6 +332,26 @@ class TestTrims:
             monkeypatch, case, self._settings(None, 0.85))
         assert self._live(monkeypatch, case, on) == [case.backtest(5_000, settings=on)[0].sell]
 
+    @pytest.mark.parametrize("late, k", [(2, 0.85), (5, 0.75)])
+    def test_two_open_events_count_the_days_between_their_closes(self, monkeypatch, late, k):
+        """
+        An open pair across two events is trimmed even when a close is days off its worded deadline.
+
+        Only a contract that has already paid out has its close checked against
+        its wording, since only that close can have come early. Here the first
+        contract, still open, closes `late` days after the deadline it states.
+        """
+        case = _reworded(self._case(), 10, across=True)
+        for listed in (case.world.markets, case.world.known):
+            listed[_ts._A] = dataclasses.replace(
+                listed[_ts._A], close_time=_ts._A_CLOSE + timedelta(days=late))
+        case.trade = dataclasses.replace(case.trade, deadline_gap_days=10 - late,
+                                         lone_gap_days=None)
+        on = self._settings(make_k_by_days(_TRIM_KS))
+        sold = self._live(monkeypatch, case, on)
+        assert sold == self._live(monkeypatch, case, self._settings(None, k)) != []
+        assert sold == [case.backtest(5_000, settings=on)[0].sell]
+
     @pytest.mark.parametrize("across", [False, True])
     def test_over_30_days_is_left_alone_with_a_reason(self, monkeypatch, caplog, across):
         caplog.set_level(logging.INFO)
@@ -477,6 +497,22 @@ class TestRunFlags:
         # With K by days off for that run, the same flag is fine
         seen = _tm._main_with(monkeypatch, ["--mode", "prod", *flags, "--no-k-by-days"])
         assert seen["code"] == config.EXIT_OK and seen["settings"].k_by_days is None
+
+    @pytest.mark.parametrize("saved, flags, named", [
+        # Turning K by days on needs the other pair choice
+        ("widest", lambda table: [TestRunFlags._TEXT(table)], "--k-by-days"),
+        # Off or not, and at either pair choice, a cap of 107% is no setting
+        ("expected", lambda table: ["--no-k-by-days", "--size-cap", "107"],
+         "--size-cap, --no-k-by-days"),
+        ("widest", lambda table: ["--pair-choice", "expected", "--size-cap", "107"],
+         "--size-cap, --pair-choice")])
+    def test_a_refused_run_names_the_flags_it_was_given(self, monkeypatch, capsys, saved, flags,
+                                                        named):
+        # So whoever typed them can see which ones to look at
+        _tm._save_live_defaults(pair_choice=saved)
+        self._refused(_tm._main_with(
+            monkeypatch, ["--mode", "prod", *flags(make_k_by_days())]))
+        assert f"invalid live setting for this run ({named}): " in capsys.readouterr().err
 
     @pytest.mark.parametrize("text, words", [
         ("", "--k-by-days: "), ("[]", "--k-by-days: "), ("0.45", "--k-by-days: "),

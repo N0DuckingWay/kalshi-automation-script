@@ -24,7 +24,7 @@ Notes:
 import logging
 import random
 from dataclasses import astuple, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -311,6 +311,10 @@ class TestTheValues:
         table = self._table((3, 60, 45, 0.40), (10, 60, 6, 0.40))
         assert (table.groups[0].k, table.groups[0].measured) == (1.0, pytest.approx(1.875))
         assert table.groups[1].k == pytest.approx(0.25)
+        # The k of all pairs together is held the same way, and what was
+        # measured is kept beside it as it came out
+        both = self._table((3, 60, 45, 0.40)).overall
+        assert (both.k, both.measured) == (1.0, pytest.approx(1.875))
 
     def test_no_losing_pair_measures_nothing(self):
         assert self._table((3, 400, 0, 0.40), (10, 400, 0, 0.40)) is None
@@ -520,6 +524,10 @@ class TestALoneLegsDays:
         for closed, on_time in ((-2, False), (-1, True), (0, True), (1, True), (2, False)):
             moment = datetime(2026, 3, 10, 23, tzinfo=UTC) + timedelta(days=closed)
             assert scanner.closed_on_its_deadline(moment, date(2026, 3, 10)) is on_time
+        # A time in another zone is read by its day in UTC: 8 PM five hours
+        # behind UTC on March 8 is already March 9 there, a day early
+        moment = datetime(2026, 3, 8, 20, tzinfo=timezone(timedelta(hours=-5)))
+        assert scanner.closed_on_its_deadline(moment, date(2026, 3, 10)) is True
 
     def test_a_trade_records_them_only_with_k_by_days_on(self):
         entries = [_pair("P", START, 12, False, across=True)]

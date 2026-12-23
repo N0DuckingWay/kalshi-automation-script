@@ -35070,6 +35070,20 @@ class TestRankingReplays:
         for point in self._replays(live).runs.values():
             assert (point.size_cap, point.k) == (0.05, 0.6)
 
+    def test_saved_k_by_days_is_set_aside_and_the_set_k_named(self):
+        # K by days works with one of the two rankings only, so both replays
+        # trade at the set k, and the page must not call them K by days
+        off = dc_replace(config.live_settings(), interval_discount=0.6)
+        plain = self._replays(off)
+        found = self._replays(dc_replace(off, pair_choice=config.PAIR_CHOICE_EXPECTED,
+                                         k_by_days=make_k_by_days()))
+        assert found.rule == plain.rule == "Band 0–100% · k 0.60"
+        for choice, point in found.runs.items():
+            assert [astuple(t) for t in point.trades] == [
+                astuple(t) for t in plain.runs[choice].trades]
+            assert {t.interval_discount for t in point.trades} == {0.6}
+            assert point.k_by_days is False
+
     def test_nothing_saved_is_said(self, caplog):
         with caplog.at_level(logging.INFO):
             assert self._replays(None) == "no usable live settings were saved"

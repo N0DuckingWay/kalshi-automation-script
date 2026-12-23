@@ -26594,6 +26594,48 @@ class TestMixedSelection:
         assert TestTradingSync._query(raw)["k_by_days"] == "off"
         assert "K by days" not in _note(snaps["next"])
 
+    @pytest.mark.parametrize("case", ["closing-rule", "largest-gap", "unnamed"])
+    def test_one_changed_rule_is_enough_to_switch_k_by_days_off(self, monkeypatch, tmp_path,
+                                                                case):
+        """
+        Each rule K by days was measured with is compared on its own.
+
+        "closing-rule" changes "Skip if closing within" alone, "largest-gap"
+        the spread band's upper end alone. "unnamed" picks a tier-floors
+        setting the Trading tab's own proposal does not name: whether that is
+        a change cannot be told, so K by days goes off rather than on under
+        settings it may not have been measured with.
+        """
+        config.save_live_defaults(_proposed(), source="")
+        if case == "closing-rule":
+            page = _cl_page(monkeypatch, tmp_path, _cl_sweep())
+            changes, pick, moved = ({"buy_min_days_to_close": 7}, ("flt-close", 3),
+                                    {"buy_min_days_to_close"})
+        else:
+            page = TestTradingSync()._kc(monkeypatch, tmp_path, _kc_sweep_tiers())
+            low, high = TestFilterPage._data(page)["bands"][1]["value"]
+            changes, pick, moved = {
+                # A band the page does not list, with the same lower end as one it does
+                "largest-gap": ({"spread_band": (low, round(high + 0.1, 2))}, ("flt-band", 1),
+                                {"spread_max"}),
+                "unnamed": ({}, ("flt-tier", "off"), {"tier_floors"})}[case]
+        proposal = self._days_proposal(TestFilterPage._data(page), **changes)
+        query = defaults_server._settings_query(proposal)
+        if case == "unnamed":
+            query = "&".join(field for field in query.split("&")
+                             if not field.startswith("tier_floors="))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(query), *TestUntilScript._choose(*pick), ["snap", "picked"]],
+            strict=True, framed=True)
+        before = TestTradingSync._query(query)
+        after = TestTradingSync._query(_told(snaps["picked"])[-1])
+        assert before["k_by_days"] != "off" and after["k_by_days"] == "off"
+        # No other setting it was measured with moved, so this one did it alone
+        assert {name for name in ("tier_floors", "spread_min", "spread_max",
+                                  "buy_min_days_to_close")
+                if before.get(name) != after[name]} == moved
+        assert TestFilterPage._data(page)["text"]["sync_days_off"] in _note(snaps["picked"])
+
     def test_an_excluded_name_switches_k_by_days_off_unless_it_was_measured_so(
             self, monkeypatch, tmp_path):
         # Values measured with one category excluded: the same exclusion shown
@@ -26619,6 +26661,36 @@ class TestMixedSelection:
         assert set(read.exclude_categories) == {"Politics", "Sports"} and not read.exclude_tags
         assert data["text"]["sync_days_off"] in _note(snaps["more"])
 
+    def test_the_same_excluded_names_in_other_letters_keep_k_by_days(self, monkeypatch,
+                                                                     tmp_path):
+        """
+        Excluding "Sports" is the same rule as excluding "sports", so K by days stays on.
+
+        The reader excludes the other category too, which the Trading tab
+        cannot follow (nothing would be left to trade), then lets it back in.
+        What the bar tells now spells the first one as this page lists it.
+        """
+        series = {"KXQ0": ("Sports", ("Golf",)), "KXQ1": ("Health", ("Flu",))}
+        saved = config.save_live_defaults(_proposed(), source="")
+        cats, _ = _mix_axes(series)
+        page = _mix_page(monkeypatch, tmp_path, _counted_trades(series), series=series)
+        data = TestFilterPage._data(page)
+        proposal = self._days_proposal(
+            data, exclude_categories=("sports",), interval_discount=data["ks"][0]["value"],
+            size_cap=data["caps"][0]["value"], tier_floors=False)
+        health = _tick_category(cats.index("Health"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            health, ["settle"], ["snap", "both"], health, ["settle"], ["snap", "back"]],
+            strict=True, framed=True)
+        assert _told(snaps["both"]) == []
+        assert _note(snaps["both"]) == data["text"]["sync_all_excluded"]
+        [raw] = _told(snaps["back"])
+        assert "exclude_category=Sports" in raw
+        read = self._days_read(raw, saved, proposal.k_by_days)
+        assert read == dataclasses.replace(proposal, exclude_categories=read.exclude_categories)
+        assert data["text"]["sync_days_off"] not in _note(snaps["back"])
+
     def test_picking_per_category_k_switches_k_by_days_off_and_says_so(
             self, monkeypatch, tmp_path):
         sweep = _ck_offering()
@@ -26634,6 +26706,29 @@ class TestMixedSelection:
         query = TestTradingSync._query(_told(snaps["yes"])[-1])
         assert query["k_by_days"] == "off"
         assert query["category_k"] == sweep.category_k.table.digest
+        assert data["text"]["sync_days_off"] in _note(snaps["yes"])
+
+    def test_picking_a_model_switches_k_by_days_off_and_says_so(self, monkeypatch, tmp_path):
+        """
+        A trained model takes the place of K by days even where no measured rule changes.
+
+        The values here were measured on the very settings model mode holds
+        (no tier floors, any gap, no closing rule), so only the model itself
+        can be the reason they go.
+        """
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        proposal = self._days_proposal(
+            data, interval_discount=data["ks"][0]["value"], size_cap=data["caps"][0]["value"],
+            **{name: config.MODEL_FIXED_TOGGLES[name]
+               for name in ("tier_floors", "spread_band", "buy_min_days_to_close")})
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["settle"], ["snap", "yes"]],
+            strict=True, framed=True)
+        query = TestTradingSync._query(_told(snaps["yes"])[-1])
+        assert query["model"] == data["model_digest"][data["model_kinds"][0]]
+        assert query["k_by_days"] == "off"
         assert data["text"]["sync_days_off"] in _note(snaps["yes"])
 
     def test_k_by_days_the_bar_never_heard_is_left_out(self, monkeypatch, tmp_path):

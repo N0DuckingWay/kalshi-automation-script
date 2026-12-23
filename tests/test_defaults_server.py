@@ -8399,6 +8399,39 @@ class TestKByDaysOnTheTradingTab:
         # The same change with K by days switched off beside it is taken
         assert self._open(_DAYS_BASE, **changes, k_by_days="off").status == 200
 
+    @pytest.mark.parametrize("kept", ["category_k", "model"])
+    def test_a_link_naming_it_beside_another_kept_source_of_k_says_what_to_pick(self, kept):
+        # The saved settings price pairs from a table or a model, which the
+        # link leaves out and so keeps: the refusal says to pick No there first
+        _two_models()
+        saved, held, words = {
+            "category_k": (_YES_SETTINGS, config.CATEGORY_K_FIXED_TOGGLES,
+                           f"{_PICK_NO} (this link sets "),
+            "model": (_MODEL_SETTINGS, config.MODEL_FIXED_TOGGLES, _PICK_NO_MODEL)}[kept]
+        _save(replace(saved, pair_choice="expected"))
+        values = make_k_by_days(**{name: held[name] for name in ("tier_floors", "spread_band")})
+        _days_file(values)
+        # Every other field is as the saved source of k needs it
+        response = self._open(replace(saved, pair_choice="expected"), **{kept: None},
+                              k_by_days=values.digest)
+        assert response.status == 400
+        assert f"{words}k_by_days {values.digest})" in html.unescape(response.body)
+
+    def test_values_only_a_save_can_refuse_are_not_offered_either(self, monkeypatch):
+        # Whether two deadlines on one event may pair is a rule of the code, not
+        # a setting of the page, so it is compared only when values are saved:
+        # the menu tries that save first, and offers no Yes it would refuse
+        _save(self._READY)
+        _days_file(_NEW_DAYS)
+        assert [value for value, _, _ in self._menu(_parse(_get(_app(), "/confirm").body))] == [
+            "off", _NEW_DAYS.digest]
+        monkeypatch.setattr(config, "TIME_SERIES_SAME_EVENT_LADDERS", False)
+        page = _parse(_get(_app(), "/confirm").body)
+        assert self._menu(page) == [("off", "No", True)]
+        [note] = self._notes(page)
+        assert note.startswith("K by days: Yes is not offered: the live defaults could not be "
+                               "saved with it (") and "pairs within one event" in note
+
     def test_a_link_that_leaves_it_out_and_breaks_nothing_keeps_it(self):
         _save(_DAYS_BASE)
         query = _yes_query(_DAYS_BASE, k_by_days=None, size_cap="0.2")
@@ -8487,6 +8520,10 @@ class TestKByDaysOnTheTradingTab:
         prints = {defaults_server._fingerprint(replace(saved, k_by_days=values))
                   for values in (None, saved.k_by_days, _NEW_DAYS)}
         assert len(prints) == 3
+        # ... and so is one with the other pair choice alone
+        off = replace(saved, k_by_days=None)
+        assert defaults_server._fingerprint(off) != defaults_server._fingerprint(
+            replace(off, pair_choice="widest"))
 
 
 class TestCategoryKConfirmation:
