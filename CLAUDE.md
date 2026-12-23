@@ -31,7 +31,7 @@ Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-ca
 | `ci-and-packaging.md` | CI, packaging, every test file and fixture, `conftest.py`'s autouse fixtures, the golden dashboard digests, the tests that read these notes |
 | `writing-for-people.md` | How to write code comments, docstrings, commit messages, pull requests and GitHub replies that someone who has not read the code can follow: the rules, plain meanings for the project's terms, before-and-after examples |
 | `module-map/live-modules.md` | Module Map rows for `__init__`, `config`, `auth`, `_http`, `scanner`, `strategy`, `trader`, `reporter`, `seller`, `main`, `scheduler`, `run_lock` |
-| `module-map/backtest-modules.md` | Module Map rows for `historical`, `treasury`, `depth_model`, `eda`, `pair_page`, `model_page`, `glossary`, `market_details`, `backtester`, `dashboard`, `backtest`, `pair_features`, `pair_db`, `model_lab` |
+| `module-map/backtest-modules.md` | Module Map rows for `historical`, `treasury`, `depth_model`, `eda`, `pair_page`, `model_page`, `glossary`, `market_details`, `backtester`, `dashboard`, `backtest`, `data_pull`, `pair_features`, `pair_db`, `model_lab` |
 | `module-map/tools-modules.md` | Module Map rows for `v2_probe`, `defaults_server`, `live_portfolio`, `live_dashboard` |
 | `module-map/dependencies.md` | The dependency order: which module imports which |
 | `key-patterns/live-defaults-and-dashboard.md` | The saved live defaults, trading from the defaults server, the Live trading tab, the 2026-09-27 decision record and its addendum |
@@ -41,7 +41,7 @@ Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-ca
 | `key-patterns/sizing.md` | Kelly's denominator (DR-62), sizing on portfolio value, budget fitting, `select_portfolio`, marginal fill pricing, reachable depth (TS-08) |
 | `known-gotchas/orders-and-v2.md` | Fee rounding, position deltas, `TradeResult.status`, the FoK price cap, order-book levels, the rollback, tick structure, V2 order semantics, the retired legacy order path |
 | `known-gotchas/kalshi-api-and-shards.md` | SDK response-model drift and the order book's keys, exchange shards, coverage, cross-shard sizing, per-leg order routing (`exchange_index`, never `-1`), the balance read, collateral transfers |
-| `known-gotchas/scheduler-and-credentials.md` | The scheduler's job guard (DR-59), the `KalshiClient` patch, `secrets.json`, the backtest's prod credentials, dev mode |
+| `known-gotchas/scheduler-and-credentials.md` | The scheduler's job guard (DR-59), the hourly data pull it can start (off), the `KalshiClient` patch, `secrets.json`, the backtest's prod credentials, dev mode |
 | `known-gotchas/time-series-pairing.md` | The inverted strategy, the cumulative-deadline wording rule (DR-67 to DR-72), same-event ladders (DR-73), the outcome label (DR-01), one series (DR-02/54/55), the held-pair close bound with DR-74's figures, `yes_sub_title` and its drift, MVE event titles, `_DATE_PATTERNS` order |
 | `known-gotchas/ladders-and-held-pairs.md` | One open time-series trade per ladder (DR-76, live and backtest), adding to held pairs and lone legs (DR-77) |
 | `known-gotchas/forecast.md` | The mid-spread forecast (DR-78) |
@@ -51,7 +51,7 @@ Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-ca
 | `known-gotchas/backtest-sweeps.md` | Interval-discount calibration and `k̂`, the band × `k` sweep, the tier-floors-off family, the filter bar and scenario explorer, `BacktestSweep`'s fields, the size-cap sweep |
 | `known-gotchas/backtest-selling-and-rebalancing.md` | The Rebalance family and its selects, the backtest's take-profit rule, the Sell select's workers and chunk files, rebuilding from the saved sweep, the backtest Kelly trim and its wait, the live trim against it |
 | `known-gotchas/backtest-valuation.md` | The equity curve, open trades at market, the modeled order book, Sharpe and Sortino net of the T-bill |
-| `known-gotchas/backtest-data.md` | The settled-market fetch and its caches, memory, `min_settled_ts`, cache semantics, the UTC feasibility check, candles through today, hourly candles, the eligibility prefilter, event-title resolution |
+| `known-gotchas/backtest-data.md` | The settled-market fetch and its caches, today's open-day file and the hourly data pull, memory, `min_settled_ts`, cache semantics, the UTC feasibility check, candles through today, hourly candles, the eligibility prefilter, event-title resolution |
 | `known-gotchas/backtest-entries.md` | The backtest's weekly entry checkpoint (Monday 09:00 Pacific, not the live run times), the pair-extraction window, the earliest Kelly-passing Monday (DR-75) |
 
 Where the code's comments, README.md or older plans point at a section of this file, the section now lives here: "What This Is" is `overview.md`, "Module Map" is `module-map/`, "Run Commands" is `run-commands.md`, "CI and Packaging" is `ci-and-packaging.md`, "Key Patterns" is `key-patterns/`, "Known Gotchas" is `known-gotchas/` and "What NOT To Do" is `what-not-to-do.md`, all under `docs/claude/`. A tag such as DR-74, TS-08 or BS-14 names a recorded finding: `grep -rln "DR-74" docs/claude` finds its file.
@@ -118,6 +118,7 @@ Short forms, so every session has them. The full text, with the reasons and the 
 - Let the defaults server import only `config` and `run_lock`, start a process only in `_App._start_run` (a run) and `_App._start_scheduler` (the scheduler daemon), and never stop either.
 - Write `live_defaults.json` only through `config.save_live_defaults`; add no config.py fallback to `main._resolve_live_settings`.
 - Only a real-money prod run and the V2 probe take the live-run lock, each holding it until it ends (a scheduled run while the probe holds it exits 50); a lock file that cannot be made or opened is exit 1, never 50.
+- Let the hourly data pull (`data_pull.py`) send only GETs, all through its gate, from one thread, and load no trading module; the scheduler starts it last, after the run is recorded, and never waits for it.
 - Spawn the dashboard's Sell workers only under a `__main__` guard (never fork), and publish the page with its chunk folder.
 - Import `v2_probe` from nothing in the pipeline.
 - Add no test that calls the real Kalshi API.

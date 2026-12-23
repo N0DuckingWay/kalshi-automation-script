@@ -8,8 +8,9 @@ In this file:
 
 **Dependency order (no circular imports):**
 ```
-memory_use.py (standard library only) ─→ main.py, backtester.py, pair_db.py, model_lab.py, step_log.py, parallel.py
-config.py ─→ keep_awake.py ─→ backtest.py (keeps the Mac awake while a backtest or a page rebuild runs)
+memory_use.py (standard library only) ─→ main.py, backtester.py, pair_db.py, model_lab.py, step_log.py, parallel.py, data_pull.py
+config.py ─→ keep_awake.py ─→ backtest.py, data_pull.py (keeps the Mac awake while a backtest, a page rebuild or an hourly data pull runs)
+config.py, historical.py, run_lock.py, keep_awake.py, memory_use.py ─→ data_pull.py (the hourly data pull: a program of its own that scheduler.py starts as a process; imported by NOTHING, and imports no module that trades or backtests)
 config.py, memory_use.py ─→ step_log.py ─→ backtest.py, dashboard.py (each step's time, peak memory and free disk space in the backtest's log)
 config.py, memory_use.py ─→ parallel.py ─→ dashboard.py (its Rebalance, "Skip if closing within" and Sell menus, simulated in worker processes), backtest.py (how many workers to use, and the code the run started with), resume.py
 config.py, parallel.py ─→ resume.py ─→ dashboard.py (keeps and finds each finished cell of those menus), backtest.py (opens the folder and takes the T-bill rates from it)
@@ -19,7 +20,7 @@ config.py, historical.py, pair_features.py, scanner.py ─→ model_live.py ─�
 config.py, memory_use.py, model_live.py, pair_db.py, pair_features.py ─→ model_lab.py (model training, run by every full backtest run unless --no-models and as python3 -m kalshi_betting.model_lab: it opens the pair database read-only through pair_db.py, checks its input columns against pair_features.py, trains and tests four kinds of model and writes them, their manifest and the kept forecasts into config.MODELS_DIR; config.py's read_model_manifest and check_model_pin, standard library only, read what it writes; no live module imports model_lab.py)
 model_lab.py ─→ backtester.py (the Models page's results: a backtest handed a training run, which backtest.py hands it on every full run unless --no-models, reads its forecasts file through daily_forecasts and scored_rows, the one would-buy rule, would_buy, and the forecast scores, forecast_metrics, importing model_lab.py only inside _forecast_lookups, _model_views and _model_results; model_lab.py never imports backtester.py)
 config.py, _http.py (_http.py imports config.py only)
-  └─ run_lock.py (config only) ─→ main.py, scheduler.py, defaults_server.py, v2_probe.py
+  └─ run_lock.py (config only) ─→ main.py, scheduler.py, defaults_server.py, v2_probe.py, data_pull.py
   └─ auth.py, scanner.py
        └─ strategy.py
             └─ reporter.py

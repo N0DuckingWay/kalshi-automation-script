@@ -4,13 +4,13 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Suite-wide pytest fixtures and four helpers. Twenty-four autouse guards
+    Suite-wide pytest fixtures and four helpers. Twenty-five autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
     _isolate_live_defaults_for_the_session, _isolate_live_defaults,
-    _isolate_k_table_file, _isolate_live_runs, _isolate_data_pull,
-    _isolate_live_dashboard,
+    _isolate_k_table_file, _isolate_k_by_days_file, _isolate_live_runs,
+    _isolate_data_pull, _isolate_live_dashboard,
     _offline_market_details_for_the_session, _isolate_market_details,
     _stale_quote_check_off_for_the_session,
     _volume_cap_off_for_the_session,
