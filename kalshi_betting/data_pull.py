@@ -222,7 +222,8 @@ def _save_what_is_missing(client: Any) -> None:
         Exception: Whatever a download raises once its retries are spent, or
             a file that cannot be written.
     """
-    for day_lo in _finished_days(_now_ts()):
+    started = _now_ts()
+    for day_lo in _finished_days(started):
         name = f"{datetime.fromtimestamp(day_lo, tz=UTC):%Y-%m-%d}"
         # The same download, and the same file, as a backtest's own
         count = historical.save_finished_day(client, day_lo)
@@ -237,8 +238,9 @@ def _save_what_is_missing(client: Any) -> None:
         "download began at %s", today.markets, today.kept,
         "none settled yet" if today.newest_settled_ts is None
         else f"the newest settled at {_utc_text(today.newest_settled_ts)}", _utc_text(began))
-    # Files whose day is over: that day is downloaded again whole
-    removed = historical.remove_finished_open_days(began)
+    # The open-day files of the days saved above, from the same clock reading as
+    # those, so none goes before its day is saved
+    removed = historical.remove_finished_open_days(started)
     if removed:
         logging.info("Deleted %d file(s) of days that are over", removed)
 

@@ -18,6 +18,7 @@ Notes:
     folder at each test's own folder and keep its setting off, so a test that
     wants a pull asks for one with --ignore-setting.
 """
+import json
 import logging
 import os
 import signal
@@ -38,6 +39,7 @@ from .test_historical import (
     _freeze_clock,
     _ListedLive,
     _mk_raw_market,
+    _raw_resp,
     _read_slice_file,
     _write_jsonl,
 )
@@ -48,7 +50,11 @@ NOW = datetime(2026, 6, 10, 9, 30, tzinfo=UTC)
 class _Kalshi(_ListedLive):
     """The settled-market list behind a client with a transport, as the real
     client has one: every page asked for goes through rest_client.request, so
-    the pull's gate sees it. `sent` records each request that got through."""
+    the pull's gate sees it. `sent` records each request that got through.
+    With `cut_to` set, a reply ends after that many markets, as if there were
+    no more."""
+
+    cut_to = None
 
     def __init__(self, markets, clock, **kw):
         super().__init__(markets, clock, **kw)
@@ -61,7 +67,11 @@ class _Kalshi(_ListedLive):
 
     def get_markets_without_preload_content(self, **kw):
         self.rest_client.request("GET", "https://kalshi.invalid/markets")
-        return super().get_markets_without_preload_content(**kw)
+        reply = super().get_markets_without_preload_content(**kw)
+        if self.cut_to is None:
+            return reply
+        markets = json.loads(reply.data)["markets"][:self.cut_to]
+        return _raw_resp({"markets": markets, "cursor": None})
 
 
 def _markets():
@@ -187,6 +197,8 @@ class TestWhatAPullSaves:
         # Midnight passes while the finished days are saved: today's file is
         # for the new day, from a reading taken just before it is downloaded
         kalshi.clock["now"] = datetime(2026, 6, 9, 23, 59, 50, tzinfo=UTC)
+        kalshi._all.append(_mk_raw_market("FIRST", "2026-06-01T00:00:00Z",
+                                          "2026-06-10T00:00:05Z"))
         real = historical.save_finished_day
 
         def slow(client, day_lo):
@@ -196,6 +208,87 @@ class TestWhatAPullSaves:
         monkeypatch.setattr(historical, "save_finished_day", slow)
         assert _pull() == 0
         assert _open_file("2026-06-10").exists() and not _open_file("2026-06-09").exists()
+
+
+class TestAReplyThatHoldsTooLittle:
+    """An empty or short reply from Kalshi is taken for a bad one, not for
+    news: the pull fails, what was saved stays, and the next pull asks again."""
+
+    @pytest.fixture
+    def evening(self, kalshi):
+        """The last pull of 9 June: that day's 12 markets are in its open-day file."""
+        kalshi.clock["now"] = datetime(2026, 6, 9, 23, 30, tzinfo=UTC)
+        assert _pull() == 0
+        assert len(_read_slice_file(_open_file("2026-06-09"))) == 12
+        kalshi.clock["now"] = datetime(2026, 6, 10, 6, 5, tzinfo=UTC)
+        return kalshi
+
+    def test_todays_file_stays(self, kalshi, caplog):
+        kalshi.clock["now"] = datetime(2026, 6, 10, 8, 30, tzinfo=UTC)
+        _pull()
+        before = _open_file("2026-06-10").read_bytes()
+        kalshi.clock["now"], kalshi.cut_to = NOW, 0
+        assert _pull() == 1
+        assert _open_file("2026-06-10").read_bytes() == before
+        assert "holds 0 markets" in caplog.text and "held 5" in caplog.text
+        kalshi.cut_to = None
+        assert _pull() == 0
+        assert len(_read_slice_file(_open_file("2026-06-10"))) == 5
+
+    def test_a_finished_day_is_never_saved_empty(self, kalshi, caplog):
+        kalshi.cut_to = 0
+        assert _pull() == 1
+        assert not list(historical.CACHE_DIR.rglob("*.gz")) and "no market" in caplog.text
+        kalshi.cut_to = None
+        assert _pull() == 0
+        assert len(_read_slice_file(_day_file("2026-06-09"))) == 12
+
+    @pytest.mark.parametrize("gone, saved", [(1, True), (2, False)])
+    def test_a_finished_day_is_held_against_its_open_day_file(
+            self, evening, caplog, gone, saved):
+        # 11 of 12 is over nine tenths (config.DATA_PULL_MIN_KEPT_SHARE), 10 is under
+        whole = list(evening._all)
+        evening._all = [m for m in whole if m["ticker"] not in ("D09H04", "D09H06")[:gone]]
+        assert _pull() == (0 if saved else 1)
+        assert _day_file("2026-06-09").exists() is saved
+        # The open-day file has done its work once the day is saved
+        assert _open_file("2026-06-09").exists() is not saved
+        if not saved:
+            assert "holds 10 markets" in caplog.text and "held 12" in caplog.text
+            evening._all = whole
+            assert _pull() == 0
+            assert len(_read_slice_file(_day_file("2026-06-09"))) == 12
+            assert not _open_file("2026-06-09").exists()
+
+    def test_the_open_day_file_outlasts_a_pull_that_did_not_save_its_day(
+            self, evening, monkeypatch):
+        # The day comes due while the pull is already saving earlier ones
+        evening.clock["now"] = datetime(2026, 6, 10, 5, 59, 50, tzinfo=UTC)
+        real = historical.save_finished_day
+
+        def slow(client, day_lo):
+            evening.clock["now"] = datetime(2026, 6, 10, 6, 0, 20, tzinfo=UTC)
+            return real(client, day_lo)
+
+        monkeypatch.setattr(historical, "save_finished_day", slow)
+        assert _pull() == 0
+        assert not _day_file("2026-06-09").exists() and _open_file("2026-06-09").exists()
+        assert _pull() == 0
+        assert _day_file("2026-06-09").exists() and not _open_file("2026-06-09").exists()
+
+    def test_an_open_day_file_that_cannot_be_used_is_no_measure(self, evening):
+        _open_file("2026-06-09").write_bytes(b"half a file")
+        evening._all = [m for m in evening._all if m["ticker"] not in ("D09H04", "D09H06")]
+        assert _pull() == 0
+        assert len(_read_slice_file(_day_file("2026-06-09"))) == 10
+
+    def test_what_a_backtest_saves_for_itself_is_not_held_against_anything(self, evening):
+        evening.cut_to = 0
+        records = historical._fetch_live_phase(
+            evening, _day_lo("2026-06-09"), int(evening.clock["now"].timestamp()),
+            use_open_day=True)
+        historical._close_records(records)
+        assert _read_slice_file(_day_file("2026-06-09")) == []
 
 
 class TestWhenAPullDoesNothing:

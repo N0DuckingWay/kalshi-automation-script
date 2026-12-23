@@ -209,6 +209,8 @@ from .config import (
     CANDLESTICK_CACHE_FIELDS_VERSION,
     CANDLESTICK_MAX_CANDLES_PER_REQUEST,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
+    DATA_PULL_DAY_SETTLE_SECONDS,
+    DATA_PULL_MIN_KEPT_SHARE,
     DATA_PULL_OVERLAP_SECONDS,
     DATA_PULL_SEARCH_MARGIN_SECONDS,
     EVENT_COMPETITION_MAX_LOOKUPS,
@@ -3992,6 +3994,7 @@ def _fetch_live_window(
     win_hi: int | None,
     progress: _FetchProgress,
     emit: Callable[[list[dict]], None] | None = None,
+    dropped: Callable[[dict], None] | None = None,
 ) -> list[dict] | int:
     """
     Fetch settled binary markets from the live endpoint for one settled-time window.
@@ -4019,6 +4022,10 @@ def _fetch_live_window(
             the accumulated list — the original behavior, retained for direct
             callers; the sequential fallback (_fetch_live_sequential) is a
             separate walk that never calls this function.
+        dropped (Callable[[dict], None] | None): Told of each market left out
+            because it has no yes or no result (Kalshi voided it, say) or no
+            settlement time, as Kalshi sent it. Only _fetch_since_cut passes
+            one; the markets returned are the same either way.
 
     Returns:
         list[dict] | int: Compact market dicts with a binary result and a
@@ -4057,6 +4064,8 @@ def _fetch_live_window(
         for m in page:
             settle = _iso_epoch(m.get("settlement_ts"))
             if settle is None or m.get("result") not in ("yes", "no"):
+                if dropped is not None:
+                    dropped(m)
                 continue
             if first_page and win_hi is not None and settle > win_hi + 3600:
                 # This fires for ANY record on page 1 that's an hour past the
@@ -4177,6 +4186,7 @@ def _fetch_and_store_live_window(
     day_lo: int,
     progress: _FetchProgress,
     expect_meta: dict,
+    check: Callable[[int], None] | None = None,
 ) -> int:
     """
     Worker task: fetch one fully-elapsed live settled-day window and persist it.
@@ -4196,6 +4206,9 @@ def _fetch_and_store_live_window(
         day_lo (int): UTC-midnight lower bound of the settled-day window.
         progress (_FetchProgress): Shared page counter for log output.
         expect_meta (dict): Reuse-gating keys to stamp into the slice file.
+        check (Callable[[int], None] | None): Told how many records were
+            downloaded, before they are saved; when it raises, nothing is.
+            The data pull passes one (save_finished_day), a backtest none.
 
     Returns:
         int: Number of records downloaded for this day. They are saved unless
@@ -4204,6 +4217,7 @@ def _fetch_and_store_live_window(
     Raises:
         _ShardedFetchUnsupported: Propagated from _fetch_live_window when the
             server stops honoring max_settled_ts.
+        Exception: Whatever `check` raises.
     """
     # Fully-elapsed days are immutable, so persisting here lets later runs and
     # interrupted-run resumes skip the day entirely. Streamed in chunks; the
@@ -4214,6 +4228,8 @@ def _fetch_and_store_live_window(
             live_client, day_lo, day_lo + _DAY_SECONDS, progress,
             emit=writer.write_records,
         )
+        if check is not None:
+            check(count)
         if not writer.commit_unless_saved(
                 lambda: _day_store_load(path, expect_meta, _discard_all) is not None):
             logging.info("Another program saved the settled markets of %s while they were "
@@ -4444,7 +4460,9 @@ def save_finished_day(live_client, day_lo: int) -> int | None:
 
     Called by the hourly data pull (data_pull.py), for days that ended hours
     ago. The file is the one a backtest saves for itself, with the same
-    header, so a backtest uses it instead of downloading the day.
+    header, so a backtest uses it instead of downloading the day. A saved day
+    is never downloaded again, so a download that holds too little is not
+    saved.
 
     Args:
         live_client: KalshiClient from build_prod_live_client().
@@ -4457,14 +4475,24 @@ def save_finished_day(live_client, day_lo: int) -> int | None:
     Raises:
         _ShardedFetchUnsupported: If Kalshi's reply holds markets settled
             outside the day; nothing is saved.
+        RuntimeError: If the download holds no market, or clearly fewer than
+            the day's own open-day file (_refuse_a_short_download); nothing
+            is saved.
         Exception: Whatever the download raises once its retries are spent.
         OSError: If the file cannot be written.
     """
+    def check(count: int) -> None:
+        """Raise when the download holds too little to be the whole day."""
+        _refuse_a_short_download(day_lo, count)
+        if not count:
+            raise RuntimeError(f"Kalshi lists no market settled on {_day_name(day_lo)}, which "
+                               f"cannot be right for a whole day: nothing is saved")
+
     header = _live_day_meta()
     if _day_store_load(_day_store_path("live_days", day_lo), header, _discard_all) is not None:
         return None
     return _fetch_and_store_live_window(live_client, day_lo,
-                                        _FetchProgress("Finished day"), header)
+                                        _FetchProgress("Finished day"), header, check)
 
 
 # ─── Today's settled markets so far: the open-day file ────────────────────────
@@ -4590,7 +4618,47 @@ def _open_day_meta(day_lo: int) -> dict:
             read as a finished day.
     """
     return {"kind": "live_open_day", "include_mve": INCLUDE_MVE_MARKETS, "complete": False,
-            "day": datetime.fromtimestamp(day_lo, tz=UTC).date().isoformat()}
+            "day": _day_name(day_lo)}
+
+
+def _day_name(day_lo: int) -> str:
+    """
+    Args:
+        day_lo (int): The first second of a UTC day, epoch seconds.
+
+    Returns:
+        str: The day, e.g. "2026-06-10".
+    """
+    return datetime.fromtimestamp(day_lo, tz=UTC).date().isoformat()
+
+
+def _refuse_a_short_download(day_lo: int, count: int) -> None:
+    """
+    Stop a data pull from saving a download that holds clearly less than the day's open-day file.
+
+    Kalshi can answer with an empty or cut-short list. Saved, it would take
+    the place of good data and be trusted from then on. Only a data pull asks
+    this; a backtest uses what it downloaded.
+
+    Args:
+        day_lo (int): The day's first second, epoch seconds.
+        count (int): How many markets a download of the whole day holds.
+
+    Raises:
+        RuntimeError: If that is less than config.DATA_PULL_MIN_KEPT_SHARE of
+            the markets in the day's open-day file. No such file, or one that
+            cannot be used, refuses nothing.
+    """
+    try:
+        # Read to the end, one market at a time, so a damaged file is no measure
+        held = sum(1 for _ in _day_store_iter(_day_store_path("open_day", day_lo),
+                                              _open_day_meta(day_lo)))
+    except _SliceUnreadable:
+        return
+    if count < DATA_PULL_MIN_KEPT_SHARE * held:
+        raise RuntimeError(f"Kalshi's list of the markets settled on {_day_name(day_lo)} now "
+                           f"holds {count} markets, but the file saved earlier held {held}: "
+                           f"nothing is saved, and the next data pull asks again")
 
 
 def _read_open_day(day: _OpenDay, day_lo: int,
@@ -4677,8 +4745,9 @@ def _fetch_since_cut(day: _OpenDay, saved: _SavedOpenDay, live_client,
 
     Raises:
         _OpenDayMismatch: If the markets are not newest first, one the file
-            took from before the cut has settled again since, or one the file
-            holds from after the cut did not come back. Then file and reply
+            took from before the cut has settled again since, one the file
+            holds no longer has a yes or no result, or one the file holds
+            from after the cut did not come back. Then file and reply
             together might not equal a download of the whole day.
     """
     missing = set(saved.newer_tickers)
@@ -4702,8 +4771,14 @@ def _fetch_since_cut(day: _OpenDay, saved: _SavedOpenDay, live_client,
         day.read += len(fresh)
         _extend_kept(day.fresh, keep, fresh)
 
+    def left_out(market: dict) -> None:
+        """Check a market the download leaves out: the file may not hold it either."""
+        ticker = market.get("ticker")
+        if ticker in saved.older_tickers or ticker in saved.newer_tickers:
+            raise _OpenDayMismatch(f"{ticker} no longer has a yes or no result")
+
     _fetch_live_window(live_client, saved.cut_ts - DATA_PULL_SEARCH_MARGIN_SECONDS, None,
-                       progress, take)
+                       progress, take, left_out)
     if missing:
         raise _OpenDayMismatch(f"Kalshi no longer lists {len(missing)} of them, "
                                f"{min(missing)} for one")
@@ -4759,7 +4834,8 @@ class OpenDaySave:
     What one save of today's settled markets so far did (save_open_day).
 
     Attributes:
-        markets (int): How many markets the file now holds.
+        markets (int): How many markets the file now holds; 0 when none has
+            settled yet, and then there is no file.
         kept (int): How many of them came from the file it replaced.
         newest_settled_ts (float | None): When the newest of them settled,
             epoch seconds; None when there is none yet.
@@ -4775,7 +4851,8 @@ def save_open_day(live_client, now_ts: int) -> OpenDaySave:
 
     Called by each data pull (data_pull.py). The new file is written beside
     the old one and swapped in whole, so a stopped pull leaves the old file
-    and a reader never sees half of one.
+    and a reader never sees half of one. While no market has settled, as just
+    after midnight, no file is written: a reader would trust an empty one.
 
     Args:
         live_client: KalshiClient from build_prod_live_client().
@@ -4786,6 +4863,9 @@ def save_open_day(live_client, now_ts: int) -> OpenDaySave:
         OpenDaySave: What the file now holds.
 
     Raises:
+        RuntimeError: If the whole day was downloaded and holds clearly fewer
+            markets than the old file (_refuse_a_short_download); the old
+            file is left as it was.
         Exception: Whatever the download raises once its retries are spent;
             the old file is left as it was.
         OSError: If a file cannot be written.
@@ -4795,6 +4875,12 @@ def save_open_day(live_client, now_ts: int) -> OpenDaySave:
     try:
         _fill_open_day(day, live_client, day_lo, None,
                        _FetchProgress("Today's settled markets"), use_saved=True)
+        if day.older is None:
+            # A top-up holds everything the old file did; a download of the
+            # whole day has not been held against it yet
+            _refuse_a_short_download(day_lo, day.read)
+        if not day.read:
+            return OpenDaySave(markets=0, kept=0, newest_settled_ts=None)
         day.seal()
         header = {**_day_store_meta(day_lo, _open_day_meta(day_lo)), "through_ts": now_ts}
         newest: float | None = None
@@ -4811,11 +4897,12 @@ def save_open_day(live_client, now_ts: int) -> OpenDaySave:
 
 def remove_finished_open_days(now_ts: int) -> int:
     """
-    Delete the open-day files of days that are over.
+    Delete the open-day files that have done their work.
 
-    Called by each data pull. Once a day has ended, its markets are
-    downloaded again as a finished day (live_days/), so its open-day file is
-    never read again.
+    Called by each data pull, after it saved the finished days. A day's file
+    is kept until config.DATA_PULL_DAY_SETTLE_SECONDS after the day ended,
+    because save_finished_day holds its download of the day against it. After
+    that nothing reads the file.
 
     Args:
         now_ts (int): The current time, epoch seconds.
@@ -4832,7 +4919,7 @@ def remove_finished_open_days(now_ts: int) -> int:
             # Not a file this module names
             continue
         day_lo = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
-        if day_lo + _DAY_SECONDS > now_ts:
+        if day_lo + _DAY_SECONDS + DATA_PULL_DAY_SETTLE_SECONDS > now_ts:
             continue
         try:
             path.unlink()

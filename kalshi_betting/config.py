@@ -3023,6 +3023,13 @@ DATA_PULL_SEARCH_MARGIN_SECONDS = 5 * 60
 # every market that settled in it.
 DATA_PULL_DAY_SETTLE_SECONDS = 6 * 60 * 60
 
+# The smallest share of an earlier download's markets that a pull's new
+# download of the same day may hold. A settled market stays settled, so one
+# that holds clearly fewer is a bad reply from Kalshi, not news: the pull does
+# not save it and fails, and the next one asks again. Not 1, because Kalshi can
+# void a few settled markets.
+DATA_PULL_MIN_KEPT_SHARE = 0.9
+
 # How many finished days one pull looks back over for a day not saved yet. A
 # longer gap is left to the next backtest, which downloads what it needs.
 DATA_PULL_MAX_CATCH_UP_DAYS = 3
