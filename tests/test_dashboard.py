@@ -30160,3 +30160,97 @@ class TestModelScript:
         assert TestTradingSync._query(yes)["model"] == self._final_pin("logit").digest
         [no] = _told(snaps["no"])
         assert TestTradingSync._query(no)["model"] == "off"
+
+
+class TestPairRankingOnThePage:
+    """The page says what the backtest's pairs were ranked by, and shows the
+    saved live settings under each ranking (BacktestSweep.rank_by and
+    .ranking_replays); a sweep that records neither carries no trace of them."""
+
+    @staticmethod
+    def _replays(**changes) -> backtester.RankingReplays:
+        """Two replays: three trades ranked by expected return, one by win profit."""
+        def point(count: int, rank_by: str) -> SweepPoint:
+            trades = _kc_trades(5, count=count)
+            return SweepPoint(k=0.75, trades=trades, rank_by=rank_by, spread_band=_KC_B0,
+                              equity_df=backtester._build_equity_curve(trades, _FLT_START, 1000.0))
+
+        given = {"rule": "Band 0–100% · k 0.75", "start": date(2026, 1, 1),
+                 "end": date(2026, 4, 1), "pairs": 12, "pairs_excluded": 0,
+                 "runs": {config.RANK_BY_EXPECTED: point(3, config.RANK_BY_EXPECTED),
+                          config.RANK_BY_WIN_PROFIT: point(1, config.RANK_BY_WIN_PROFIT)}}
+        return backtester.RankingReplays(**{**given, **changes})
+
+    @pytest.mark.parametrize("choice, words", [
+        (config.RANK_BY_EXPECTED, "highest expected return"),
+        (config.RANK_BY_WIN_PROFIT, "highest profit if it wins")])
+    def test_the_header_names_the_ranking(self, choice, words):
+        plain = _kc_sweep()
+        line = dashboard._run_settings_html(dataclasses.replace(plain, rank_by=choice))
+        assert line.endswith(f" | pairs ranked by: {words}, per 30 days</p>")
+        # A sweep that records none reads as before, and nothing else moved
+        assert dashboard._run_settings_html(plain) == line.replace(
+            f" | pairs ranked by: {words}, per 30 days", "")
+
+    def test_the_table_shows_each_replay_s_own_figures(self):
+        replays = self._replays()
+        section = dashboard._section_ranking_replays(
+            dataclasses.replace(_kc_sweep(), ranking_replays=replays))
+        cells = [re.findall(r"<t[hd][^>]*>([^<]*)</t[hd]>", row)
+                 for row in re.findall(r"<tr.*?</tr>", section)]
+        assert cells[0] == ["Pairs bought in order of", "Highest expected return",
+                            "Highest profit if it wins"]
+        by_label = {label: figures for label, *figures in cells[1:]}
+        assert list(by_label) == ["Trades", "Win rate", "Average return per trade",
+                                  "Total return", "Final balance", "Max drawdown",
+                                  "Sharpe ratio"]
+        kpis = [dashboard._point_kpis(replays.runs[choice]) for choice in config.RANK_BY_CHOICES]
+        assert by_label["Trades"] == ["3", "1"]
+        assert by_label["Total return"] == [f"{k['total_return']:+.1%}" for k in kpis]
+        assert by_label["Final balance"] == [f"${k['final_balance']:,.2f}" for k in kpis]
+        assert by_label["Sharpe ratio"] == [f"{k['sharpe']:.2f}" for k in kpis]
+        assert ("(Band 0–100% · k 0.75), from Jan 1, 2026 to Apr 1, 2026, run once in each "
+                "order on the same 12 candidate pairs. Both orders") in section
+
+    def test_a_replay_with_no_trade_shows_dashes_not_zeros(self):
+        empty = SweepPoint(k=0.75, trades=[], equity_df=pd.DataFrame())
+        replays = self._replays(runs=dict.fromkeys(config.RANK_BY_CHOICES, empty), pairs=1,
+                                pairs_excluded=1_234)
+        section = dashboard._section_ranking_replays(
+            dataclasses.replace(_kc_sweep(), ranking_replays=replays))
+        assert section.count(">—</td>") == 12 and section.count(">0</td>") == 2
+        assert ("on the same 1 candidate pair. 1,234 more were left out by your excluded "
+                "categories or tags.") in section
+
+    def test_a_reason_is_shown_in_place_of_the_table(self):
+        section = dashboard._section_ranking_replays(dataclasses.replace(
+            _kc_sweep(), ranking_replays="no usable <live> settings were saved"))
+        assert dashboard._RANKING_TITLE in section and "<table" not in section
+        assert ("Not compared in this backtest: no usable &lt;live&gt; settings were saved."
+                in section)
+
+    def test_a_sweep_that_was_not_asked_has_no_section(self):
+        assert dashboard._section_ranking_replays(None) == ""
+        assert dashboard._section_ranking_replays(_kc_sweep()) == ""
+
+    def test_the_page_carries_both(self, monkeypatch, tmp_path):
+        TestGenerateDashboardHeaderNotice._offline(monkeypatch, tmp_path)
+
+        def page(sweep) -> str:
+            """Build the sweep's page and read it back."""
+            return _read_page(dashboard.generate_dashboard(
+                sweep.primary.trades, sweep.primary.equity_df, _FLT_START, 1000.0, sweep=sweep))
+
+        plain = _kc_sweep()
+        ranked = dataclasses.replace(plain, rank_by=config.RANK_BY_EXPECTED,
+                                     ranking_replays=self._replays())
+        section = dashboard._section_ranking_replays(ranked)
+        with_both, without = page(ranked), page(plain)
+        assert with_both.count(section) == 1
+        assert "pairs ranked by: highest expected return, per 30 days</p>" in with_both
+        assert "pairs ranked by" not in without and dashboard._RANKING_TITLE not in without
+
+    def test_the_page_never_reads_the_settings_saved_now(self):
+        # Building the page later must show the settings the run used
+        source = inspect.getsource(dashboard._section_ranking_replays)
+        assert "live_defaults" not in source and "LIVE_DEFAULTS" not in source

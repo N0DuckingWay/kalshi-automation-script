@@ -918,6 +918,8 @@ from .config import (
     MODEL_FIXED_TOGGLES,
     PRICE_EPSILON,
     PROJECT_ROOT,
+    RANK_BY_CHOICES,
+    RANK_BY_LABELS,
     RISK_FREE_BILL_TERM,
     RISK_FREE_RATE_FIELD,
     SHORT_DEADLINE_GAP_DAYS,
@@ -4860,6 +4862,87 @@ def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False
             + f"<p style='{_CATEGORY_K_NOTE}'>{facts}</p>" + outcome + footer)
 
 
+# The side-by-side rankings' section title
+_RANKING_TITLE = "Your Live Settings Under Each Pair Ranking"
+
+
+def _section_ranking_replays(sweep: BacktestSweep | None, *,
+                             risk_free: RiskFreeRates | None = None) -> str:
+    """
+    Build the table that compares the two pair rankings on the saved live settings.
+
+    A day can offer more pairs than the cash, or one question's one open
+    trade, allows, so what the pairs are bought in order of decides which are
+    bought. The backtest replays the live settings saved when it ran once in
+    each order, on the same pairs and days (backtester._ranking_replays), and
+    this section shows both results in two columns. Every figure is worked
+    out from a replay's own trades and curve (_point_kpis), never read from
+    the settings saved now. The filter bar does not move it.
+
+    Args:
+        sweep (BacktestSweep | None): The run's sweep payload, or None.
+        risk_free (RiskFreeRates | None): Keyword-only. The rates the Sharpe
+            row subtracts, on each replay's own open capital. None (default)
+            subtracts nothing.
+
+    Returns:
+        str: The section's HTML; the title and the reason when the run could
+            not make the replays; "" when there is no sweep or the run was
+            not asked for them.
+    """
+    replays = None if sweep is None else sweep.ranking_replays
+    if replays is None:
+        return ""
+    title = _SECTION_STYLE.format(title=_RANKING_TITLE)
+    if isinstance(replays, str):
+        return title + (f"<p style='{_CATEGORY_K_NOTE}'>Not compared in this backtest: "
+                        f"{html.escape(replays)}.</p>")
+
+    def shown(value: float | None, spec: str, before: str = "") -> str:
+        """
+        Format one figure, or a dash when the replay cannot give it.
+
+        Args:
+            value (float | None): The figure.
+            spec (str): Its format spec.
+            before (str): What goes in front of it, such as "$".
+
+        Returns:
+            str: The cell's text.
+        """
+        return "—" if value is None else f"{before}{value:{spec}}"
+
+    columns = [_point_kpis(replays.runs[choice], risk_free=risk_free)
+               for choice in RANK_BY_CHOICES]
+    rows = (("Trades", "trades", ",d", ""), ("Win rate", "win_rate", ".1%", ""),
+            ("Average return per trade", "mean_per_trade", "+.1%", ""),
+            ("Total return", "total_return", "+.1%", ""),
+            ("Final balance", "final_balance", ",.2f", "$"),
+            ("Max drawdown", "max_drawdown", ".1%", ""), ("Sharpe ratio", "sharpe", ".2f", ""))
+    head = ("<tr style='background:#E3F2FD;font-weight:bold;'>"
+            f"<th style='{_CATEGORY_K_TH}text-align:left;'>Pairs bought in order of</th>"
+            + "".join(f"<th style='{_CATEGORY_K_TH}'>{RANK_BY_LABELS[choice].capitalize()}</th>"
+                      for choice in RANK_BY_CHOICES) + "</tr>")
+    body = "".join(
+        "<tr style='border-bottom:1px solid #E0E0E0'>"
+        f"<td style='{_CATEGORY_K_TD}text-align:left;'>{label}</td>"
+        + "".join(f"<td style='{_CATEGORY_K_TD}'>{shown(column[key], spec, before)}</td>"
+                  for column in columns) + "</tr>"
+        for label, key, spec, before in rows)
+    left_out = ("" if not replays.pairs_excluded else
+                f" {replays.pairs_excluded:,} more were left out by your excluded categories "
+                "or tags.")
+    note = (f"Your live settings as saved when this backtest ran ({html.escape(replays.rule)}), "
+            f"from {_fmt_day(replays.start)} to {_fmt_day(replays.end)}, run once in each order "
+            f"on the same {replays.pairs:,} candidate {'pair' if replays.pairs == 1 else 'pairs'}."
+            f"{left_out} Both orders compare what a pair earns per 30 days. The filter bar does "
+            "not move this table.")
+    return (title + f"<p style='{_CATEGORY_K_NOTE}'>{note}</p>"
+            + "<table id='ranking-table' style='font-family:sans-serif;font-size:13px;"
+              "border-collapse:collapse;margin:8px 0 8px;width:auto;'>"
+            + head + body + "</table>")
+
+
 # ─── Section 5: Scenario Explorer ────────────────────────────────────────────
 
 # Above this many rows, a scenario's equity curve is embedded at one point per
@@ -5802,8 +5885,12 @@ def _run_settings_html(sweep: BacktestSweep | None, *,
             this checkout's config.TIME_SERIES_SAME_EVENT_LADDERS, which was
             on|off: not a replay of its live rule)", whenever both
             same_event_ladders and config_same_event_ladders are real bools.
+            Then " | pairs ranked by: <ranking>", what each day's pairs were
+            bought in order of (config.RANK_BY_LABELS), left out when the
+            sweep records none (BacktestSweep.rank_by None).
     """
     band = ladders = cap = cap_sweep = "not recorded"
+    ranked = ""
     if sweep is not None:
         if sweep.primary.spread_band is not None:
             band = _row_label(sweep.primary.spread_band)
@@ -5821,6 +5908,8 @@ def _run_settings_html(sweep: BacktestSweep | None, *,
                             "config.TIME_SERIES_SAME_EVENT_LADDERS, which was "
                             f"{'on' if config_ladders else 'off'}: not a replay of its "
                             "live rule)")
+        if sweep.rank_by is not None:
+            ranked = f" | pairs ranked by: {RANK_BY_LABELS[sweep.rank_by]}, per 30 days"
         cap = _cap_option(sweep.primary.size_cap)
         if sweep.cap_sweep is not None and cap_sweep_unused:
             cap_sweep = ("on, but it could not be used — the filter bar offers the "
@@ -5837,7 +5926,7 @@ def _run_settings_html(sweep: BacktestSweep | None, *,
     return (
         '<p style="color:#616161; font-size:14px;">'
         f"Primary spread band: {html.escape(band)} | same-event ladders: {ladders}"
-        f" | per-trade cap: {cap} (size-cap sweep {cap_sweep})</p>"
+        f" | per-trade cap: {cap} (size-cap sweep {cap_sweep}){ranked}</p>"
     )
 
 
@@ -24463,6 +24552,9 @@ def generate_dashboard(
             sweep,
             catk_offer=filter_data is not None and filter_data.get("catk_offer") is True,
             model=model_notes),
+        # The saved live settings under each pair ranking; nothing at all when
+        # the run was not asked for them. Static, like the one above
+        lambda: _section_ranking_replays(sweep, risk_free=risk_free),
         # Also takes the sweep whole — it reads .scenarios and
         # .calibrations_by_band, neither of which _section_interval_discount
         # renders, and passing pieces could let the two sections (and the

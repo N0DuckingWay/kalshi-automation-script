@@ -12702,15 +12702,17 @@ class TestTheBacktestFindsNoSameTitlePair:
         for func in (backtester._prepare_candidates, backtester._prepare_entries,
                      run_backtest):
             assert "series_categories" not in inspect.signature(func).parameters, func.__name__
-        # The sweep takes it for per-category k and the Models tab alone:
-        # run_backtest_sweep hands it only to _sweep_from_candidates, which
-        # hands it only to _category_k_results and _model_results, after every
-        # entry pass, and, on a window with no Monday checkpoint (no entry
-        # pass at all), to _model_results
+        # The sweep takes it for per-category k, the Models tab and the
+        # side-by-side rankings alone: run_backtest_sweep hands it only to
+        # _sweep_from_candidates, which hands it only to _category_k_results,
+        # _model_results and _ranking_replays, after every entry pass, and,
+        # on a window with no Monday checkpoint (no entry pass at all), to
+        # _model_results
         for name, callees in (("run_backtest_sweep",
                                ["_sweep_from_candidates", "_model_results"]),
                               ("_sweep_from_candidates",
-                               ["_category_k_results", "_model_results"])):
+                               ["_category_k_results", "_model_results",
+                                "_ranking_replays"])):
             func = ast.parse(textwrap.dedent(inspect.getsource(getattr(backtester, name))))
             param = inspect.signature(getattr(backtester, name)).parameters["series_categories"]
             assert param.default is None and param.kind is param.KEYWORD_ONLY, name
@@ -27614,7 +27616,7 @@ class TestCategoryKResults:
                 assert settings.category_k is table
 
     def test_a_sweep_holding_the_results_pickles_and_loads(self, monkeypatch):
-        # The saved sweep (BACKTEST_SWEEP_FORMAT v13) carries the results,
+        # The saved sweep (BACKTEST_SWEEP_FORMAT v14) carries the results,
         # the four runs included
         results, _table, _listing = self._rebalanced_results(monkeypatch)
         point = results.runs["no"]
@@ -27628,7 +27630,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v13"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v14"
 
     # ── In the sweep: the entries' three sources ──
 
@@ -32949,6 +32951,16 @@ class TestSavedEntriesFound:
     def _live(self, **changes):
         return dc_replace(config.live_settings(), **changes)
 
+    def test_entries_never_looked_for_are_not_no_pairs(self):
+        # Model mode's rules with no model run: the saved settings' replays
+        # need a scan (None), not the empty list a sweep would trade nothing on
+        live = self._live(tier_floors=False, spread_band=(0.0, 1.0))
+        found = {entries if entries is None else tuple(entries): backtester._saved_entries_found(
+            live, model_entries=entries, no_band=self._NO_BAND, own_close=None,
+            entries_by_band={}, tier_off_entries={}, close_entries={}, close_off_entries={})
+            for entries in (None, [], ["model"])}
+        assert found == {None: None, (): [], ("model",): ["model"]}
+
     def test_each_rule_finds_its_list(self):
         assert backtester._tier_floors_bind((0.2, 0.8))
         assert not backtester._tier_floors_bind((0.3, 0.8))
@@ -34565,3 +34577,297 @@ class TestRankBy:
                                     start_date=self._START, initial_balance=10_000.0,
                                     sweep=False, rank_by=choice)
         assert (result.rank_by, result.primary.rank_by) == (choice, choice)
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_a_window_with_no_monday_hands_the_choice_to_the_models(self, monkeypatch, choice):
+        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+        result = run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                    start_date=self._START, initial_balance=10_000.0,
+                                    sweep=False, rank_by=choice,
+                                    model_run=TestSweepModelReplays()._model_run(monkeypatch))
+        replays = [p for view in result.models.views.values() for p in view.replays.values()]
+        assert replays and {point.rank_by for point in replays} == {choice}
+        assert result.models.rank_by == choice
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_a_sweep_hands_the_choice_to_per_category_k(self, monkeypatch, choice):
+        asked = []
+        monkeypatch.setattr(backtester, "_category_k_results",
+                            lambda *a, **k: asked.append(k.get("rank_by", "not named")))
+        TestRunBacktestSweep()._sweep(monkeypatch, sweep=False, category_k_sweep=True,
+                                      series_categories=_K_LISTING, rank_by=choice)
+        assert asked == ["not named" if choice == config.RANK_BY_DEFAULT else choice]
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_a_size_cap_s_halves_rank_as_the_cap_does(self, choice):
+        # A cell with no eager point simulates each cap and its split-half
+        # check here; both pairs enter in the first half
+        band, split = (0.0, 1.0), _LADDER_M1 + timedelta(days=1)
+        sweep = backtester.CapSweep(
+            caps=(0.20,), primary_cap=0.20, bands=(band,), ks=(0.75,), primary_k=0.75,
+            start_date=self._START, initial_balance=10_000.0, split_date=split, checks=True,
+            entries_by_band={band: _rank_contest()}, eager={}, rank_by=choice)
+        point = sweep.cell(band, 0.75)[0.20]["all"]
+        assert [t.ticker_a for t in point.trades] == [_BY_CHOICE[choice]]
+        halves = backtester._split_halves(_rank_contest(), split)
+        by_choice = {named: backtester._half_split(
+            halves, self._START, 10_000.0, 0.75, band, size_cap=0.20, rank_by=named)
+            for named in config.RANK_BY_CHOICES}
+        assert point.halves.h1_return == by_choice[choice].h1_return
+        # ... which the other ranking's halves would not give
+        assert len({half.h1_return for half in by_choice.values()}) == 2
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestRankingReplays:
+    """run_backtest_sweep(compare_rankings=True) also replays the saved live
+    settings once under each ranking, on the same candidates over the same
+    days, and keeps both on BacktestSweep.ranking_replays, or a line saying
+    why it could not (_ranking_replays)."""
+
+    _START = date(2026, 1, 1)
+    _END = date(2026, 4, 1)
+    # The contest's series, listed, and one for the pairs of other events
+    _LISTING = {"RANK": ("Politics", ("Elections",))}
+
+    def _replays(self, live, entries=None, *, model_run=None, listing=None, start=None):
+        """_ranking_replays over the contest (or the entries given), at saved settings `live`."""
+        saved = backtester._saved_rule(live, date(2026, 3, 1), 0.20)
+        return backtester._ranking_replays(
+            live, saved=saved, entries=_rank_contest() if entries is None else entries,
+            model_run=model_run, start_date=start or self._START, initial_balance=10_000.0,
+            end_date=self._END, run_k=0.75, series_categories=listing)
+
+    def test_the_saved_settings_are_replayed_under_each_ranking(self, caplog):
+        live = config.live_settings()
+        with caplog.at_level(logging.INFO):
+            found = self._replays(live)
+        assert (found.rule, found.start, found.end) == ("Band 0–100% · k 0.75", self._START,
+                                                         self._END)
+        assert (found.pairs, found.pairs_excluded) == (2, 0)
+        assert tuple(found.runs) == config.RANK_BY_CHOICES
+        for choice, point in found.runs.items():
+            assert point.rank_by == choice
+            assert [t.ticker_a for t in point.trades] == [_BY_CHOICE[choice]]
+            # Exactly the saved settings' own replay under that ranking
+            alone = backtester._simulate_at_discount(
+                _rank_contest(), self._START, 10_000.0, end_date=self._END,
+                **backtester._saved_replay_options(live, None, rank_by=choice))
+            assert [astuple(t) for t in point.trades] == [astuple(t) for t in alone.trades]
+            pd.testing.assert_frame_equal(point.equity_df, alone.equity_df, check_exact=True)
+        assert ("Side-by-side rankings: the saved live settings (Band 0–100% · k 0.75) from "
+                "2026-01-01 to 2026-04-01 on 2 candidate pairs (0 left out by category or tag): "
+                "highest expected return: 1 trade, ") in caplog.text
+
+    def test_the_saved_settings_own_rules_are_used(self):
+        # A smaller size cap, another k: the replays follow the saved settings
+        live = dc_replace(config.live_settings(), size_cap=0.05, interval_discount=0.6)
+        for point in self._replays(live).runs.values():
+            assert (point.size_cap, point.k) == (0.05, 0.6)
+
+    def test_nothing_saved_is_said(self, caplog):
+        with caplog.at_level(logging.INFO):
+            assert self._replays(None) == "no usable live settings were saved"
+        assert "Side-by-side rankings: skipped: no usable live settings were saved" in caplog.text
+
+    @pytest.mark.parametrize("changes, kept", [
+        ({"exclude_categories": ("Politics",)}, 0),
+        ({"exclude_tags": ("Elections",)}, 0),
+        ({"exclude_tags": ("Politics · Elections",)}, 0),
+        ({"exclude_categories": ("Sports",)}, 2)])
+    def test_excluded_pairs_are_dropped_before_either_replay(self, changes, kept):
+        live = dc_replace(config.live_settings(), **changes)
+        found = self._replays(live, listing=self._LISTING)
+        assert (found.pairs, found.pairs_excluded) == (kept, 2 - kept)
+        assert {len(point.trades) for point in found.runs.values()} == {1 if kept else 0}
+
+    def test_an_excluded_pair_spends_no_cash(self):
+        # A pair of an excluded series that would be bought first, for the
+        # whole balance, leaves the replays' own trades as if it never existed
+        monday = _LADDER_M1
+        closes = (monday + timedelta(days=14)).isoformat()
+        rich = _ladder_record(_ladder_market("RICHA", "SPORT-1", closes, at="00:00:00"),
+                              _ladder_market("RICHB", "SPORT-1", closes, at="00:00:00"), "rich",
+                              [(monday, 0.05, 0.90, 0.10)])
+        live = dc_replace(config.live_settings(), exclude_categories=("Sports",), size_cap=1.0)
+        listing = {**self._LISTING, "SPORT": ("Sports", ("Soccer",))}
+        found = self._replays(live, [rich, *_rank_contest()], listing=listing)
+        plain = self._replays(live, listing=listing)
+        assert (found.pairs, found.pairs_excluded) == (2, 1)
+        for choice in config.RANK_BY_CHOICES:
+            assert ([astuple(t) for t in found.runs[choice].trades]
+                    == [astuple(t) for t in plain.runs[choice].trades])
+
+    def test_a_series_the_listing_lacks_is_dropped_only_while_something_is_excluded(self):
+        # As a live run treats a market whose category it cannot know
+        listing = {"OTHER": ("Economics", ())}
+        excluding = dc_replace(config.live_settings(), exclude_categories=("Sports",))
+        assert self._replays(excluding, listing=listing).pairs == 0
+        assert self._replays(config.live_settings(), listing=listing).pairs == 2
+
+    @pytest.mark.parametrize("listing", [None, {}])
+    def test_exclusions_with_no_listing_are_not_guessed(self, listing):
+        live = dc_replace(config.live_settings(), exclude_categories=("Sports",))
+        assert self._replays(live, listing=listing) == (
+            "the saved live settings exclude categories or tags, and Kalshi's category listing "
+            "could not be read")
+
+    def test_saved_per_category_k_reads_each_day_s_own_table(self, monkeypatch):
+        table = make_k_table()
+        live = self._table_live(table)
+        tables = SimpleNamespace(all_time=table)
+        monkeypatch.setattr(backtester, "_category_k_day_tables", lambda *a, **k: ((), tables))
+        asked = []
+
+        def replay(records, start, balance, end, options, *, series_categories):
+            """Record what each replay is handed."""
+            asked.append((len(records), start, end, options, series_categories))
+            return backtester.SweepPoint(0.75, [], pd.DataFrame(
+                {"portfolio_value": [balance, balance]}))
+
+        monkeypatch.setattr(backtester, "_saved_replay", replay)
+        found = self._replays(live, listing=self._LISTING)
+        assert found.rule == "Per-category k" and len(asked) == 2
+        for records, start, end, options, listing in asked:
+            assert (records, start, end, listing) == (2, self._START, self._END, self._LISTING)
+            assert options["day_tables"] is tables
+        assert [options.get("rank_by", config.RANK_BY_DEFAULT) for *_rest, options, _l in asked
+                ] == list(config.RANK_BY_CHOICES)
+
+    def test_saved_per_category_k_with_no_table_is_said(self, monkeypatch):
+        monkeypatch.setattr(backtester, "_category_k_day_tables",
+                            lambda *a, **k: ((), SimpleNamespace(all_time=None)))
+        live = self._table_live(make_k_table())
+        assert self._replays(live, listing=self._LISTING) == (
+            "no per-category k table could be built for the saved live settings")
+
+    def _model_live(self):
+        """Saved settings that trade on the XGBoost model."""
+        return dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                          model=make_model_pin("xgboost"))
+
+    def _table_live(self, table):
+        """Saved settings that trade on this per-category k table."""
+        return dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                          category_k=table)
+
+    def _forecasts(self, monkeypatch, p: float = 0.9, months=(date(2026, 1, 1),)):
+        """An XGBoost training run whose forecast is p for both of the contest's pairs."""
+        from kalshi_betting import model_lab
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, kind: _forecast_rows(
+            {("NEARA", "NEARB"): p, ("WIDEA", "WIDEB"): p}, end=self._END))
+        return _training_run(("xgboost",), months, self._END)
+
+    def test_a_saved_model_trades_on_that_day_s_forecasts(self, monkeypatch):
+        run = self._forecasts(monkeypatch)
+        found = self._replays(self._model_live(), model_run=run)
+        assert (found.rule, found.start) == ("XGBoost", self._START)
+        for choice, point in found.runs.items():
+            (trade,) = point.trades
+            assert (trade.ticker_a, point.rank_by) == (_BY_CHOICE[choice], choice)
+            assert _priced_at(trade) == pytest.approx(0.9, abs=1e-12)
+
+    def test_a_saved_model_starts_where_its_forecasts_do(self, monkeypatch):
+        # Tested from February on: the contest's one Monday, in January, is before that
+        run = self._forecasts(monkeypatch, months=(date(2026, 2, 1),))
+        found = self._replays(self._model_live(), model_run=run)
+        assert (found.start, found.pairs, found.pairs_excluded) == (date(2026, 2, 1), 0, 0)
+        for point in found.runs.values():
+            assert point.trades == []
+            assert point.equity_df["date"].iloc[0] == date(2026, 1, 31)
+
+    @pytest.mark.parametrize("run, why", [
+        (None, "the saved live settings trade on the XGBoost model, and this run trained none"),
+        ("training failed",
+         "the saved live settings trade on the XGBoost model, and this run trained none"),
+        ("logit", "the saved live settings trade on the XGBoost model, which this run did not "
+                  "train")])
+    def test_a_saved_model_this_run_did_not_train_is_said(self, monkeypatch, run, why):
+        if run == "logit":
+            run = _training_run(("logit",), (date(2026, 1, 1),), self._END)
+        assert self._replays(self._model_live(), model_run=run) == why
+
+    def test_forecasts_that_cannot_be_read_are_said(self, monkeypatch):
+        from kalshi_betting import model_lab
+
+        def broken(_file, _kind):
+            """A forecasts file that is gone."""
+            raise model_lab.ModelLabError("no such file")
+
+        run = self._forecasts(monkeypatch)
+        monkeypatch.setattr(model_lab, "daily_forecasts", broken)
+        assert self._replays(self._model_live(), model_run=run) == (
+            "the XGBoost model's forecasts could not be read (no such file)")
+
+    def _saved(self, monkeypatch, **changes):
+        """Save these settings, as a run's one read of them finds them."""
+        saved = dc_replace(config.live_settings(), **changes)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        return saved
+
+    def test_a_run_keeps_them_with_no_trained_model(self, monkeypatch):
+        # The saved settings are the run's own rule, so the replay under the
+        # run's own ranking is the run's own result
+        self._saved(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, compare_rankings=True)
+        assert result.models is None
+        own = result.ranking_replays.runs[result.rank_by]
+        assert result.primary.trades
+        assert [astuple(t) for t in own.trades] == [astuple(t) for t in result.primary.trades]
+        pd.testing.assert_frame_equal(own.equity_df, result.primary.equity_df, check_exact=True)
+
+    def test_they_change_no_other_result(self, monkeypatch):
+        self._saved(monkeypatch, rebalance=True)
+        plain = TestRunBacktestSweep()._sweep(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, compare_rankings=True)
+        assert plain.ranking_replays is None
+        # Saved settings that rebalance give the run daily quotes, as a
+        # model run does
+        TestSweepModelReplays._same_sweep(plain, result)
+        for point in result.ranking_replays.runs.values():
+            assert point.daily_rebalance is True
+
+    @pytest.mark.parametrize("changes, scans", [
+        ({}, 0), ({"spread_band": (0.10, 0.80)}, 1), ({"tier_floors": False}, 1),
+        ({"buy_min_days_to_close": 7}, 1)])
+    def test_the_entries_are_the_saved_rules_own(self, monkeypatch, caplog, changes, scans):
+        # Rules the run already scanned are not scanned again; others get
+        # one more scan of their own, whose entries carry quotes too
+        saved = self._saved(monkeypatch, **changes)
+        seen = []
+        real = backtester._ranking_replays
+
+        def spy(live, **kw):
+            seen.append((live, kw["entries"]))
+            return real(live, **kw)
+
+        monkeypatch.setattr(backtester, "_ranking_replays", spy)
+        with caplog.at_level(logging.INFO):
+            TestRunBacktestSweep()._sweep(monkeypatch, sweep=False, compare_rankings=True)
+        assert caplog.text.count("Saved live settings' replays: scanning every") == scans
+        ((live, entries),) = seen
+        assert live is saved
+        # The fixture's one pair, never an empty list read as "no pair found"
+        assert [rec["entry"]["mA"]["ticker"] for rec in entries] == ["EA"]
+        assert all(rec["leg_quotes"] for rec in entries)
+
+    def test_nothing_saved_is_kept_as_a_reason(self, monkeypatch):
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: None)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, compare_rankings=True)
+        assert result.ranking_replays == "no usable live settings were saved"
+
+    def test_a_window_with_no_monday_is_kept_as_a_reason(self, monkeypatch):
+        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+        result = run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                    start_date=self._START, initial_balance=10_000.0,
+                                    sweep=False, compare_rankings=True)
+        assert result.ranking_replays == (
+            "this run's dates hold no Monday the backtest could trade on")
+
+    def test_a_saved_run_keeps_them(self, monkeypatch):
+        self._saved(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, sweep=False, compare_rankings=True)
+        loaded = pickle.loads(pickle.dumps(result)).ranking_replays
+        assert isinstance(loaded, backtester.RankingReplays)
+        assert [len(p.trades) for p in loaded.runs.values()] == [
+            len(p.trades) for p in result.ranking_replays.runs.values()]

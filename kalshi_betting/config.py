@@ -570,6 +570,9 @@ RANK_BY_EXPECTED   = "expected"
 RANK_BY_WIN_PROFIT = "win-profit"
 RANK_BY_CHOICES    = (RANK_BY_EXPECTED, RANK_BY_WIN_PROFIT)
 RANK_BY_DEFAULT    = RANK_BY_EXPECTED
+# What a log line and the pages call each one
+RANK_BY_LABELS     = {RANK_BY_EXPECTED: "highest expected return",
+                      RANK_BY_WIN_PROFIT: "highest profit if it wins"}
 
 # The sell levels the backtest dashboard's Sell select offers, beside "no
 # selling": sell a whole position once its realized profit (what selling it at
@@ -1235,12 +1238,18 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v13 adds BacktestSweep.live_model, the saved
+# refused rather than misread. v14 adds what the pairs were ranked by
+# (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
+# and BacktestSweep.ranking_replays, the saved live settings under each
+# ranking (backtester.RankingReplays, or why there is none). A v13 file's
+# sweep lacks them, and its lazy families would simulate under this code's
+# default ranking beside results made under the old one, so it is refused.
+# (v13 added BacktestSweep.live_model, the saved
 # live defaults' model pin (model mode) as a plain (kind, file, digest)
 # tuple, or None with model mode off, and BacktestSweep.models, the models'
 # results (backtester.ModelResults, None unless the run was handed a
 # training run); a v12 file's sweep lacks both, so it is refused and the
-# next build simulates again. (v12 added
+# next build simulates again. v12 added
 # BacktestTrade.settled_ts, the exact
 # moment (Unix seconds) a trade's later market paid out; the walk pays the
 # trade out, and frees its two markets, at the first checkpoint at or after
@@ -1258,7 +1267,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v13"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v14"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past

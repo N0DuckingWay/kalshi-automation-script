@@ -1122,7 +1122,9 @@ def _settings_note(results: Any) -> str:
 
     Returns:
         str: Plain text: the size cap, the rebalancing, what is excluded, where
-            these settings came from and the first tested month.
+            these settings came from, what each day's pairs were bought in
+            order of (left out when the results do not record it) and the
+            first tested month.
     """
     kept = results.kept_settings
     cap = _real(kept["size_cap"])
@@ -1152,6 +1154,9 @@ def _settings_note(results: Any) -> str:
     sentences.append("Excluded: " + "; ".join(excluded) + "." if excluded
                      else "Nothing excluded.")
     sentences.append(f"Settings from: {SETTINGS_SOURCES.get(kept['source'], kept['source'])}.")
+    if results.rank_by is not None:
+        sentences.append(f"Pairs ranked by: {config.RANK_BY_LABELS[results.rank_by]}, "
+                         "per 30 days.")
     if _is_day(results.first_month):
         sentences.append(f"First tested month: {_month_text(results.first_month)}.")
     return " ".join(sentences)

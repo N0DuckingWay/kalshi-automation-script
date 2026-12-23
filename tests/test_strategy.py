@@ -2147,7 +2147,9 @@ def _series_listing_problems(source: str) -> list[str]:
       defined in backtester.py (a class through its __init__), of such a
       function bound by functools.partial (by keyword), of
       historical.listed_category, or of historical.series_labels from
-      _without_excluded alone (the Models tab's exclusion filter): the two
+      _without_excluded (the Models tab's exclusion filter) and
+      _live_tradeable_entries (live's own exclusion rule, applied to the
+      candidates before the side-by-side rankings) alone: the two
       historical functions it may reach. The only other use allowed is a
       test of it being missing or empty: not series_categories,
       series_categories is None or is not None.
@@ -2194,10 +2196,12 @@ def _series_listing_problems(source: str) -> list[str]:
                        if isinstance(node, ast.ImportFrom) and node.module == "historical"
                        for alias in node.names}
     filing_parameters = list(inspect.signature(historical.listed_category).parameters)
-    # The other filing rule the listing may reach, and the one function that
-    # may hand it there: the Models tab's exclusion filter
+    # The other filing rule the listing may reach, and the two functions that
+    # may hand it there: the Models tab's exclusion filter, which drops a
+    # finished replay's trades, and the side-by-side rankings' filter, which
+    # drops candidates before anything is simulated
     labels_parameters = list(inspect.signature(historical.series_labels).parameters)
-    labels_filer = "_without_excluded"
+    labels_filers = ("_without_excluded", "_live_tradeable_entries")
 
     def parameters(node: ast.AST) -> tuple[list[str], set[str]]:
         """A function's positional parameters (a class's __init__'s, after
@@ -2236,11 +2240,11 @@ def _series_listing_problems(source: str) -> list[str]:
                 bound = keyword if keyword in named else None
             return None if bound == listing else f"hands the listing to {callee} as {bound}"
         if callee in from_historical:
-            if callee == "series_labels" and enclosing(call) == labels_filer:
+            if callee == "series_labels" and enclosing(call) in labels_filers:
                 rule_parameters = labels_parameters
             elif callee == "series_labels":
                 return (f"hands the listing to historical's series_labels from "
-                        f"{enclosing(call)}, not {labels_filer}")
+                        f"{enclosing(call)}, not {' or '.join(labels_filers)}")
             elif callee == "listed_category":
                 rule_parameters = filing_parameters
             else:
@@ -4054,9 +4058,11 @@ class TestTimeSeriesKellyParity:
         # ... and nothing in the backtester names the same-title search, its
         # close gate, its sport and competition check or the listing's
         # loader; the series_labels filing that check read the /series
-        # listing through is named by one function alone, the Models tab's
+        # listing through is named by two functions alone: the Models tab's
         # exclusion filter (_without_excluded), which files each replayed
-        # trade as the Backtest tab's filter reads it
+        # trade as the Backtest tab's filter reads it, and the side-by-side
+        # rankings' (_live_tradeable_entries), which files both markets of
+        # each candidate as a live run does
         named = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -4080,14 +4086,15 @@ class TestTimeSeriesKellyParity:
                          if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                          and any(isinstance(n, ast.Name) and n.id == "series_labels"
                                  for n in ast.walk(node))}
-        assert naming_labels == {"_without_excluded"}
+        assert naming_labels == {"_without_excluded", "_live_tradeable_entries"}
         # Kalshi's /series listing (series_categories) is in the backtester
         # for two reasons: per-category k files each k-hat observation by
         # historical.listed_category, the rule live runs file a pair's
         # category by, so a backtest candidate counts in the table row a
         # live pair of its series reads; and the Models tab's replays drop
         # the trades the saved live defaults exclude, filing each by
-        # historical.series_labels (from _without_excluded alone). The
+        # historical.series_labels, as the side-by-side rankings drop the
+        # candidates they exclude (from those two functions alone). The
         # backtester never loads it (no name historical loads it through
         # appears here: it is handed in) and never reads it itself: every
         # use hands the whole listing on, under the same name, to a
@@ -7209,10 +7216,11 @@ class TestTimeSeriesKellyParity:
         # setting) and _sweep_from_candidates' branch for a run without a
         # band sweep, per-category k's own scan in _sweep_from_candidates
         # (its fixed rules: "off", the tier floors off, band 0-1), and the
-        # Models tab's two scans there (model mode's fixed rules, the same
-        # as per-category k's, and the saved settings' own rules), each when
-        # no family already holds its entries. Every other pass, the run's
-        # own included, leaves it out and applies the run's minimum
+        # two scans there for the Models tab and the side-by-side rankings
+        # (model mode's fixed rules, the same as per-category k's, and the
+        # saved settings' own rules), each when no family already holds its
+        # entries. Every other pass, the run's own included, leaves it out
+        # and applies the run's minimum
         functions = {node.name: node for node in ast.walk(ast.parse(inspect.getsource(backtester)))
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         naming: dict[str, list] = {}
@@ -7240,13 +7248,21 @@ class TestTimeSeriesKellyParity:
         [loop] = [n for n in branch.body if isinstance(n, ast.For)]
         assert (ast.unparse(loop.target), ast.unparse(loop.iter)) == ("days", "close_days")
         call, own_scan, model_scan, saved_scan = naming["_sweep_from_candidates"]
-        # ... the Models tab's two, inside the branch its replays open: model
-        # mode's entries (per-category k's fixed rules) and the saved
-        # settings' own, each scanned only when no list already holds them
-        [models_tab] = [n for n in sweep.body if isinstance(n, ast.If)
-                        and ast.unparse(n.test) == "replays_wanted"
-                        and _calls_to(n, "_entries_for_band")]
-        assert _calls_to(models_tab, "_entries_for_band") == [model_scan, saved_scan]
+        # ... the two for the Models tab and the side-by-side rankings, each
+        # inside the branch those replays open: model mode's entries
+        # (per-category k's fixed rules), which saved settings with a table
+        # trade too, and the saved settings' own, each scanned only when no
+        # list already holds them
+        by_test = {ast.unparse(n.test): _calls_to(n, "_entries_for_band") for n in sweep.body
+                   if isinstance(n, ast.If) and _calls_to(n, "_entries_for_band")}
+        assert by_test["replays_wanted or table_wanted"] == [model_scan]
+        [table] = [n for n in ast.walk(sweep) if isinstance(n, ast.Assign)
+                   and [ast.unparse(t) for t in n.targets] == ["table_wanted"]]
+        assert ast.unparse(table.value) == (
+            "rankings_wanted and saved_rule.settings is not None "
+            "and (saved_rule.settings.category_k is not None)")
+        assert by_test["(replays_wanted or rankings_wanted) and saved_rule.settings is not None"
+                       ] == [saved_scan]
         assert ast.unparse(model_scan) == ("_entries_for_band(candidates, no_band, "
                                            "tier_floors=False, _close_days=0)")
         assert ast.unparse(saved_scan) == (
