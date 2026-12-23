@@ -6243,6 +6243,33 @@ class TestBacktestReadsTheOpenDay:
         assert len({m["ticker"] for m in records}) == len(records)
         assert records == list(self._without_the_file(monkeypatch, tmp_path))
 
+    def test_a_market_saved_under_two_days_is_there_once_with_its_last_result(
+            self, tmp_path, monkeypatch):
+        # Two ways one market gets into two days' files: it settled exactly at
+        # midnight, or Kalshi settled it again after its first day was saved
+        calls = self._install(monkeypatch, tmp_path)
+        live = calls["live"]
+        again = _mk_raw_market("AGAIN", "2026-06-05T00:00:00Z", "2026-06-12T12:00:00Z")
+        midnight = _mk_raw_market("MIDNIGHT", "2026-06-05T00:00:00Z", f"{self.DAY}T00:00:00Z")
+
+        def lists(*markets):
+            live._all = sorted(
+                [m for m in live._all if m["ticker"] not in ("AGAIN", "MIDNIGHT")] + [*markets],
+                key=lambda m: historical._iso_epoch(m["settlement_ts"]), reverse=True)
+
+        lists(again, midnight)
+        calls["clock"]["now"] = datetime(2026, 6, 13, 7, tzinfo=UTC)
+        historical.save_finished_day(live, _day_lo("2026-06-12"))
+        lists(dict(again, settlement_ts=f"{self.DAY}T07:30:00Z", result="no"), midnight)
+        self._pull(calls)
+        saved = [{m["ticker"]: m["result"] for m in _read_slice_file(
+            historical._day_store_path(kind, _day_lo(day)))}
+            for kind, day in (("live_days", "2026-06-12"), ("open_day", self.DAY))]
+        assert [(day["AGAIN"], day["MIDNIGHT"]) for day in saved] == [("yes", "yes"), ("no", "yes")]
+        records = list(self._fetch(calls))
+        assert [m["result"] for m in records if m["ticker"] == "AGAIN"] == ["no"]
+        assert len({m["ticker"] for m in records}) == len(records)
+
     # ── a file that cannot be used ────────────────────────────────────────
 
     @pytest.mark.parametrize("damage", ["cut short", "combo setting", "yesterday's"])
