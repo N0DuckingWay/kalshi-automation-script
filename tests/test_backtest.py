@@ -439,6 +439,26 @@ def _option_help(monkeypatch, capsys, option: str, next_option: str) -> str:
     return listed.split(f" {option} ", 1)[1].split(f" {next_option} ", 1)[0]
 
 
+class TestRankByArgument:
+    """--rank-by names what every simulation ranks each day's pairs by."""
+
+    def test_default(self, cli, monkeypatch):
+        _run(monkeypatch)
+        assert cli["sweep_kwargs"]["rank_by"] == config.RANK_BY_DEFAULT
+
+    @pytest.mark.parametrize("choice", ["expected", "win-profit"])
+    def test_the_choice_is_passed_on(self, cli, monkeypatch, choice):
+        assert choice in config.RANK_BY_CHOICES
+        _run(monkeypatch, "--rank-by", choice)
+        assert cli["sweep_kwargs"]["rank_by"] == choice
+
+    @pytest.mark.parametrize("bad", ["widest", "Expected", ""])
+    def test_any_other_word_is_refused(self, cli, monkeypatch, bad):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--rank-by", bad)
+        assert exc.value.code == 2 and "sweep_kwargs" not in cli
+
+
 class TestIntervalDiscountArgument:
     """--interval-discount is optional, range-checked, and passed through."""
 
@@ -3925,7 +3945,7 @@ class TestDashboardOnly:
         ["--spread-max", "0.9"], ["--no-band-sweep"],
         ["--buy-min-days-to-close", "3"], ["--buy-min-days-to-close", "0"],
         ["--no-buy-min-days-to-close"], ["--no-pair-data"], ["--pair-data-only"],
-        ["--no-models"],
+        ["--no-models"], ["--rank-by", "expected"], ["--rank-by", "win-profit"],
     ])
     def test_a_flag_that_shapes_a_run_is_refused(self, rebuild, monkeypatch, capsys, argv):
         with pytest.raises(SystemExit) as exc:

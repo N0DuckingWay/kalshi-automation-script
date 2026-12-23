@@ -471,7 +471,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-resume
 # arguments — no fetch, no Kalshi request. The page's lazy cells (size caps, Sell, Rebalance)
 # are still simulated while it is built, so it takes as long as the run's own
 # dashboard step, less what a build of that run that stopped had finished. --workers applies. The flags that shape a run (--start-date, --balance,
-# --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
+# --no-cache, --max-horizon-days, --interval-discount, --no-sweep, --rank-by, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 # within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
 # It never trains the models: the Models page is drawn from the model results the saved run

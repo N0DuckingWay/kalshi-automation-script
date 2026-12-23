@@ -15026,16 +15026,20 @@ def _with_ids(grid, ids: list):
     return [_with_ids(part, ids) for part in grid] if isinstance(grid, list) else ids[grid]
 
 
-def _kept_inputs(page) -> list:
+def _kept_inputs(page, rank_by: str) -> list:
     """
     What shapes a cell's results besides the run, the code and the cell's own place.
 
     Two builds of one run differ here when they carry different menus (which
-    change the page's categories and the lists it already has) or read other
-    settings, and must then not share finished cells.
+    change the page's categories and the lists it already has), rank each
+    day's candidates differently or read other settings, and must then not
+    share finished cells.
 
     Args:
         page: A _ViewSetup or _SellTask.
+        rank_by (str): What the cells' simulations rank each day's candidates
+            by: the rank_by of the family they are read from (one of
+            config.RANK_BY_CHOICES).
 
     Returns:
         list: The values, in a form json can write (KeptWork.job).
@@ -15049,7 +15053,8 @@ def _kept_inputs(page) -> list:
         None if page.risk_free is None else [repr(page.risk_free.auctions),
                                              page.risk_free.source],
         list(page.caps), sorted(known), repr(page.scheduled_run), page.hold_days,
-        getattr(page, "rebalance_wait", None), sorted(page.confirmed_fee_multipliers)]
+        getattr(page, "rebalance_wait", None), sorted(page.confirmed_fee_multipliers),
+        rank_by]
 
 
 class _ViewWorkers:
@@ -15114,7 +15119,7 @@ class _ViewWorkers:
                       if binds for ki in range(len(source.ks))]
         self.has_rebalance = self._hand_out(
             "Rebalance", source, cells, _view_steps(source),
-            [family.min_moves, family.maturity_days, family.wait_days],
+            [family.min_moves, family.maturity_days, family.wait_days], family.rank_by,
             lambda _days, off, band: _rebalance_band(family, band, tier_floors=not off))
 
     def start_close(self, source: _GridSource) -> None:
@@ -15139,11 +15144,11 @@ class _ViewWorkers:
                 cells += [(days, True, bi, ki) for bi, binds in enumerate(source.tier_binds)
                           if binds for ki in range(len(source.ks))]
         self.has_close = self._hand_out(
-            '"Skip if closing within"', source, cells, (_CLOSE_STEP,), [],
+            '"Skip if closing within"', source, cells, (_CLOSE_STEP,), [], family.rank_by,
             lambda days, off, band: _close_band(family, days, band, tier_floors=not off))
 
     def _hand_out(self, name: str, source: _GridSource, cells: list, steps: tuple[str, ...],
-                  choices: list, narrow: Callable) -> bool:
+                  choices: list, rank_by: str, narrow: Callable) -> bool:
         """
         Save what a job's workers read, then start it.
 
@@ -15154,6 +15159,8 @@ class _ViewWorkers:
                 index) of each cell, in the order the walk visits them.
             steps (tuple[str, ...]): The steps each cell has.
             choices (list): The menus' values that shape those steps.
+            rank_by (str): What the family's simulations rank each day's
+                candidates by.
             narrow (Callable): (choice, tier floors off, band) -> that
                 band's data alone.
 
@@ -15185,7 +15192,7 @@ class _ViewWorkers:
                 folder.mkdir()
             else:
                 folder = self.kept.job("close" if steps == (_CLOSE_STEP,) else "rebalance",
-                                       [*_kept_inputs(shared), list(source.bands),
+                                       [*_kept_inputs(shared, rank_by), list(source.bands),
                                         list(source.ks), list(steps), choices])
                 # A cell that runs again finds its own lists there, and keeps them
                 _drop_damaged(folder)
@@ -16268,8 +16275,8 @@ def _build_sell_grid(
     # later build of this run would find it
     work, finished = folder, {}
     if kept is not None and tasks:
-        work = kept.job("sell", [*_kept_inputs(tasks[0]), list(walked.bands), list(walked.ks),
-                                 list(sell.levels), list(sell.min_days),
+        work = kept.job("sell", [*_kept_inputs(tasks[0], sell.rank_by), list(walked.bands),
+                                 list(walked.ks), list(sell.levels), list(sell.min_days),
                                  [[task.band_index, task.tier_floors, sorted(task.cells)]
                                   for task in tasks]])
         tasks = [dataclasses.replace(task, out_dir=work, record=work / f"task-{task.index}.pkl")

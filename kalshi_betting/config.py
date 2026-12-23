@@ -469,8 +469,8 @@ MAX_DEADLINE_GAP_DAYS         = 30
 # the same stated deadlines, so a ladder-enabled backtest measures the strategy
 # a ladder-enabled live run would trade — with one caveat: they pick the rung
 # differently (live: the largest pB - pA per group, before Kelly; backtest:
-# the Kelly-passing candidate with the largest entry_monthly_ratio whose
-# ladder is free, Monday by Monday). So the two paths can replay
+# the Kelly-passing candidate that ranks highest, by the run's ranking
+# (RANK_BY_CHOICES), whose ladder is free, Monday by Monday). So the two paths can replay
 # DIFFERENT rungs of the same ladder (on the 2026-09-22 snapshot, with the tier
 # floors on and no band, the live funnel narrows 87 eligible ladder candidates
 # to 24 emitted, so that contest decides 63 of them). backtest.py's
@@ -555,6 +555,21 @@ TIME_SERIES_INTERVAL_PROB_DISCOUNT = 0.80
 # total); the market fetch and candlestick fetch happen once regardless.
 INTERVAL_DISCOUNT_SWEEP = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65,
                            0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00)
+
+# What a backtest can rank a Monday's candidate pairs by, best first, while the
+# cash and the ladders last (backtest.py --rank-by), and the choice a run makes
+# when it is told nothing:
+#   - RANK_BY_EXPECTED: what the pair is expected to earn on the money it puts
+#     at risk, per 30 days (expected_monthly_return);
+#   - RANK_BY_WIN_PROFIT: what the pair earns if it wins, on what its contracts
+#     cost, per 30 days, which leaves out how likely it is to win.
+# The choice is handed to every simulation as an argument, never read from here
+# by one: the page's Rebalance, Sell and "Skip if closing within" menus are
+# simulated in processes of their own, which would not see a changed global.
+RANK_BY_EXPECTED   = "expected"
+RANK_BY_WIN_PROFIT = "win-profit"
+RANK_BY_CHOICES    = (RANK_BY_EXPECTED, RANK_BY_WIN_PROFIT)
+RANK_BY_DEFAULT    = RANK_BY_WIN_PROFIT
 
 # The sell levels the backtest dashboard's Sell select offers, beside "no
 # selling": sell a whole position once its realized profit (what selling it at
@@ -3919,7 +3934,7 @@ def fee_per_pair_approx(price_a: float, price_b: float, *,
         backtester._simulate_at_discount and dashboard._kelly_fraction; DR-62);
       - in the return trades are ranked by (TradeSpec.profit_ratio and its
         30-day form, select_portfolio's ranking key; the backtest's
-        profit_ratio_entry);
+        profit_ratio_entry, or the money at risk in expected_monthly_return);
       - in the Kelly trim's value of a held pair at its best bids, live
         (seller._trim_one) and in the backtest (backtester._kelly_trim).
 
@@ -4015,8 +4030,9 @@ def expected_monthly_return(profit_prob: float, price_sum: float, fee: float,
 
         (profit_prob / (price_sum + fee) - 1) * 30 / days to close
 
-    It is the score a run ranks its pairs by when it ranks by expected
-    return. It is above zero exactly when Kelly's share of the balance,
+    It is the score a backtest ranks a Monday's candidates by when it ranks by
+    expected return (RANK_BY_EXPECTED, in backtester._simulate_at_discount).
+    It is above zero exactly when Kelly's share of the balance,
     before any cap, is above zero: with b = (1 - price_sum - fee) /
     (price_sum + fee), that share is above zero when profit_prob * (b + 1) is
     above 1, and b + 1 is 1 / (price_sum + fee).

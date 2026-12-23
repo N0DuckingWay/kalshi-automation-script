@@ -608,6 +608,9 @@ from .config import (
     PAIR_DATA_PREFILTER_TAG,
     PAIR_DATA_START_DATE,
     PRICE_EPSILON,
+    RANK_BY_CHOICES,
+    RANK_BY_DEFAULT,
+    RANK_BY_EXPECTED,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_MIN_DAYS_SINCE_TRADE,
     REBALANCE_WAIT_DAYS_CHOICES,
@@ -643,6 +646,7 @@ from .config import (
     days_left_reached,
     days_to_maturity,
     describe_time_series_rule,
+    expected_monthly_return,
     fee_leg_exact,
     fee_per_pair_approx,
     held_pair_fraction,
@@ -893,6 +897,41 @@ def _cap_label(cap: float) -> str:
     return "no cap" if cap >= 1.0 else f"cap {_cap_percent(cap)}%"
 
 
+def _checked_rank_by(rank_by: Any) -> str:
+    """
+    Return a ranking choice, refusing anything but config's.
+
+    Args:
+        rank_by (Any): What a caller asks a simulation to rank by.
+
+    Returns:
+        str: The same choice.
+
+    Raises:
+        ValueError: If it is not one of config.RANK_BY_CHOICES.
+    """
+    if rank_by not in RANK_BY_CHOICES:
+        raise ValueError(f"rank_by must be one of {RANK_BY_CHOICES}, got {rank_by!r}")
+    return rank_by
+
+
+def _rank_option(rank_by: str) -> dict:
+    """
+    Name the ranking keyword a caller hands _simulate_at_discount, if it needs one.
+
+    Every call that simulates goes through here (or _sim_options, which calls
+    it), so a run asked for the ranking a simulation uses anyway carries no
+    extra keyword, and any other run's choice reaches every simulation of it.
+
+    Args:
+        rank_by (str): The run's ranking, one of config.RANK_BY_CHOICES.
+
+    Returns:
+        dict: {"rank_by": rank_by}, or {} at config.RANK_BY_DEFAULT.
+    """
+    return {} if rank_by == RANK_BY_DEFAULT else {"rank_by": rank_by}
+
+
 def _sim_options(size_cap: float | None, quiet: bool, *,
                  end_date: date | None = None,
                  tier_floors: bool = True,
@@ -902,7 +941,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
                  trim_to_kelly: bool = False,
                  min_move: float | None = None,
                  rebalance_min_days_to_maturity: int | None = None,
-                 rebalance_wait_days: int | None = None) -> dict:
+                 rebalance_wait_days: int | None = None,
+                 rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Build the keyword arguments a sweep helper forwards to _simulate_at_discount.
 
@@ -948,7 +988,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     only when it is set (a run that stops adding to and trimming a pair
     near its maturity), and rebalance_wait_days only when it is set (a run
     that waits other than this module's REBALANCE_MIN_DAYS_SINCE_TRADE after
-    a trade), so a call that sets none of them carries none of them.
+    a trade), and rank_by only when it is not config.RANK_BY_DEFAULT
+    (_rank_option), so a call that sets none of them carries none of them.
 
     Kalshi's /series listing never goes in here: each caller that forwards
     these keywords also names series_categories=None by hand beside them (a
@@ -1001,14 +1042,18 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
             it or trim it (the wait after a trade, see
             _simulate_at_discount); forwarded only when it is not None.
             Default None, not forwarded.
+        rank_by (str): Keyword-only. What the simulation ranks each day's
+            candidates by, one of config.RANK_BY_CHOICES (see
+            _simulate_at_discount); forwarded only when it is not
+            config.RANK_BY_DEFAULT, the default.
 
     Returns:
         dict: {} on a default call; otherwise "size_cap", "quiet",
             "end_date", "tier_floors" (always False when present),
             "add_to_held" (always True when present), "sell_at",
             "sell_min_days", "trim_to_kelly" (always True when present),
-            "min_move", "rebalance_min_days_to_maturity" and/or
-            "rebalance_wait_days".
+            "min_move", "rebalance_min_days_to_maturity",
+            "rebalance_wait_days" and/or "rank_by".
     """
     out: dict = {}
     if size_cap is not None and size_cap != BUDGET_FRACTION:
@@ -1034,6 +1079,7 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
         out["rebalance_min_days_to_maturity"] = rebalance_min_days_to_maturity
     if rebalance_wait_days is not None:
         out["rebalance_wait_days"] = rebalance_wait_days
+    out.update(_rank_option(rank_by))
     return out
 
 # ─── Data structures ──────────────────────────────────────────────────────────
@@ -1956,9 +2002,9 @@ class BacktestTrade:
             actually invested.
         monthly_profit_ratio (float): Realized profit_ratio scaled to 30 days:
             profit_ratio * 30 / holding_days. Reporting only — trades are
-            ranked on an expected ratio computed at entry, which never reads
-            how the markets settled (though its horizon ends at whichever
-            leg actually closed last).
+            ranked on a return worked out at entry (_simulate_at_discount's
+            rank_by), which never reads how the markets settled (though its
+            horizon ends at whichever leg actually closed last).
         kelly_fraction (float): Capped Kelly fraction used for sizing (on an
             add-on, the share of the portfolio value held_pair_fraction
             allowed); <= the size cap it was simulated under —
@@ -2489,6 +2535,11 @@ class SweepPoint:
             four runs (CategoryKResults.runs) have one: every point among a
             sweep's points, scenarios and families has None. Defaults to
             None.
+        rank_by (str): What the simulation ranked each day's candidates by
+            (_simulate_at_discount's rank_by, one of config.RANK_BY_CHOICES).
+            _band_sweep_cell's population runs, _half_split and
+            _ex_top_event re-simulate the point under this ranking. Defaults
+            to config.RANK_BY_DEFAULT, what a simulation told nothing uses.
     """
     k: float
     trades: list[BacktestTrade]
@@ -2515,6 +2566,7 @@ class SweepPoint:
     rebalance_waits: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
     daily_rebalance: bool = False
     category_k_digest: str | None = None
+    rank_by: str = RANK_BY_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -3351,6 +3403,12 @@ class CapSweep:
             (_simulate_at_discount's rebalance_wait_days: 1, 2, 3 or 7).
             Needs add_to_held or trim_to_kelly. Forwarded only when set.
             Default None (this module's REBALANCE_MIN_DAYS_SINCE_TRADE).
+        rank_by (str): What every simulation it runs, and its checks, rank
+            each day's candidates by (_simulate_at_discount's rank_by, one of
+            config.RANK_BY_CHOICES): the ranking its eager points were
+            simulated under, and a point of any other is refused. The
+            ranking never reads the cap, so sharing a run across caps holds
+            under either. Default config.RANK_BY_DEFAULT.
         end_dates (dict): (band, k, population) -> the day that population's
             curves end on, for a cell with no eager point (the eager map is
             empty for a sweep whose setting no eager run shares: one that
@@ -3404,6 +3462,8 @@ class CapSweep:
     # The wait after a trade before an add-on or a trim (None: this module's
     # REBALANCE_MIN_DAYS_SINCE_TRADE); only with add_to_held or trim_to_kelly
     rebalance_wait_days: int | None = None
+    # What every simulation ranks each day's candidates by
+    rank_by: str = RANK_BY_DEFAULT
 
     def _own_setting(self) -> str | None:
         """
@@ -3474,6 +3534,13 @@ class CapSweep:
             _resolve_sell_at(self.sell_at)
         # The days rule, checked the same way (it needs a sell level)
         _resolve_sell_min_days(self.sell_min_days, self.sell_at)
+        # The ranking, checked the same way, and against the run's own points:
+        # one table of size caps must never mix two rankings
+        _checked_rank_by(self.rank_by)
+        other = sorted({point.rank_by for point in self.eager.values()} - {self.rank_by})
+        if other:
+            raise ValueError(f"a CapSweep ranking by {self.rank_by!r} was handed points "
+                             f"ranked by {', '.join(map(repr, other))}")
         if self._own_setting() is not None and self.eager:
             raise ValueError(
                 "a CapSweep that adds to held pairs, sells early or trims to Kelly "
@@ -3583,7 +3650,8 @@ class CapSweep:
                                    min_move=self.min_move,
                                    rebalance_min_days_to_maturity=(
                                        self.rebalance_min_days_to_maturity),
-                                   rebalance_wait_days=self.rebalance_wait_days))
+                                   rebalance_wait_days=self.rebalance_wait_days,
+                                   rank_by=self.rank_by))
                 self.simulated += 1
                 if self.checks and population in _CHECKED_POPULATIONS:
                     point.halves = _half_split(
@@ -3595,7 +3663,8 @@ class CapSweep:
                         trim_to_kelly=self.trim_to_kelly,
                         min_move=self.min_move,
                         rebalance_min_days_to_maturity=self.rebalance_min_days_to_maturity,
-                        rebalance_wait_days=self.rebalance_wait_days)
+                        rebalance_wait_days=self.rebalance_wait_days,
+                        rank_by=self.rank_by)
                     point.ex_top_event = _ex_top_event(
                         point, subset, self.start_date, self.initial_balance, band,
                         population=population, tier_floors=self.tier_floors, quiet=True,
@@ -3835,6 +3904,11 @@ class SellSweep:
         end_dates (dict): (band, k, "all") -> the day the tier-on eager
             point's curve ended. Not in repr.
         off_end_dates (dict): The same for the tier-off family. Not in repr.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. It travels with the family to the worker
+            processes that simulate the page's menus. Default
+            config.RANK_BY_DEFAULT.
     """
     levels: tuple[float, ...]
     min_days: tuple[int, ...]
@@ -3850,6 +3924,7 @@ class SellSweep:
     off_entries_by_band: dict = field(repr=False)
     end_dates: dict = field(repr=False)
     off_end_dates: dict = field(repr=False)
+    rank_by: str = RANK_BY_DEFAULT
 
     def sweep(self, level: float | None, *, min_days: int | None = None,
               tier_floors: bool = True,
@@ -3904,7 +3979,7 @@ class SellSweep:
             entries_by_band=self.entries_by_band if tier_floors else self.off_entries_by_band,
             eager={}, tier_floors=tier_floors,
             end_dates=self.end_dates if tier_floors else self.off_end_dates,
-            sell_at=level, sell_min_days=min_days)
+            sell_at=level, sell_min_days=min_days, rank_by=self.rank_by)
 
     def cell(self, level: float, band: tuple[float, float], k: float, *,
              min_days: int | None = None,
@@ -4207,6 +4282,11 @@ class RebalanceSweep:
             a choice of config.REBALANCE_WAIT_DAYS_CHOICES. Empty (default)
             on a family built without them: sweep() then takes no wait and
             wait_grid() yields nothing.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. It travels with the family to the worker
+            processes that simulate the page's menus. Default
+            config.RANK_BY_DEFAULT.
     """
     caps: tuple[float, ...]
     primary_cap: float
@@ -4226,6 +4306,8 @@ class RebalanceSweep:
     maturity_days: tuple[int, ...] = ()
     # The waits after a trade besides base_wait (empty: none simulated)
     wait_days: tuple[int, ...] = ()
+    # What every simulation ranks each day's candidates by
+    rank_by: str = RANK_BY_DEFAULT
 
     @property
     def base_wait(self) -> int:
@@ -4367,7 +4449,7 @@ class RebalanceSweep:
             end_dates=self.end_dates if tier_floors else self.off_end_dates,
             trim_to_kelly=True, min_move=min_move,
             rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
-            rebalance_wait_days=rebalance_wait_days)
+            rebalance_wait_days=rebalance_wait_days, rank_by=self.rank_by)
 
     def move_grid(self, band: tuple[float, float], k: float, *, tier_floors: bool = True,
                   caps: Iterable[float] | None = None,
@@ -5003,6 +5085,11 @@ class CloseSweep:
         end_dates (dict): (band, k, "all") -> the day the run's own tier-on
             eager point's curve ended. Not in repr.
         off_end_dates (dict): The same for the tier-off family. Not in repr.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. It travels with the family to the worker
+            processes that simulate the page's menus. Default
+            config.RANK_BY_DEFAULT.
     """
     days: tuple[int, ...]
     own_days: int
@@ -5018,6 +5105,7 @@ class CloseSweep:
     off_entries_by_days: dict = field(repr=False)
     end_dates: dict = field(repr=False)
     off_end_dates: dict = field(repr=False)
+    rank_by: str = RANK_BY_DEFAULT
 
     def __post_init__(self) -> None:
         """
@@ -5095,7 +5183,7 @@ class CloseSweep:
             initial_balance=self.initial_balance, split_date=None, checks=False,
             entries_by_band=(self.entries_by_days if tier_floors
                              else self.off_entries_by_days)[days],
-            eager={}, tier_floors=tier_floors, end_dates=end_dates)
+            eager={}, tier_floors=tier_floors, end_dates=end_dates, rank_by=self.rank_by)
 
     def cell(self, days: int, band: tuple[float, float], k: float, *,
              tier_floors: bool = True) -> dict[float, dict[str, SweepPoint]]:
@@ -6938,6 +7026,11 @@ class BacktestSweep:
             mid spread, or results that break their layout: each one
             WARNING). A plain default, so a hand-built sweep may leave it
             out.
+        rank_by (str | None): What every simulation of the run ranked each
+            day's candidates by (run_backtest_sweep's rank_by, one of
+            config.RANK_BY_CHOICES): one choice for every point, family,
+            per-category k run and model replay here. None = not recorded (a
+            hand-built sweep). Both production constructions record it.
     """
     primary: SweepPoint
     points: list[SweepPoint]
@@ -7003,6 +7096,8 @@ class BacktestSweep:
     live_model: tuple[str, str, str] | None = None
     # The Models tab's results (None: no training run handed in)
     models: ModelResults | None = None
+    # What every simulation ranked each day's candidates by (None: not recorded)
+    rank_by: str | None = None
 
 
 def _settlement_receipt(n: int, outcome_a: str, outcome_b: str, pair_type: str) -> float:
@@ -16021,6 +16116,7 @@ def _simulate_at_discount(
     series_categories: Mapping | None = None,
     buy_min_days_to_close: int | None = None,
     model: Any = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> SweepPoint:
     """
     Choose, size and settle trades from prepared entries at one interval
@@ -16402,6 +16498,17 @@ def _simulate_at_discount(
             config.ModelPin the run's settings hold. Set, the completion
             line's label names "model <its name> <the first 8 digits of its
             fingerprint>" in place of the k.
+        rank_by (str): Keyword-only. What each day's candidates are ranked
+            by, best first, for the cash and the free ladders of that day:
+            config.RANK_BY_EXPECTED, the pair's expected return per 30 days
+            on the money it puts at risk (config.expected_monthly_return, at
+            the chance the Kelly check used that day), or
+            config.RANK_BY_WIN_PROFIT, its profit if it wins, on what its
+            contracts cost, per 30 days. Both read that day's top-of-the-book
+            prices and the days to the later market's close, and neither
+            reads the cap, so which pairs pass, their Kelly fractions and
+            the caps a run is shared across are the same under either.
+            Default config.RANK_BY_DEFAULT.
 
     Returns:
         SweepPoint: The trades and daily equity curve, stamped with the resolved
@@ -16418,12 +16525,12 @@ def _simulate_at_discount(
             add-on and trim it made (rebalance_waits), whether it
             rebalanced every day (daily_rebalance), and,
             given per-category k tables, the digest of the all-time one
-            (category_k_digest). Each trade records the k it was sized at
-            and its Kalshi category.
+            (category_k_digest), and what it ranked by (rank_by). Each trade
+            records the k it was sized at and its Kalshi category.
 
     Raises:
-        ValueError: For an unknown population, a bad spread band, a bad size
-            cap, a bad sell_at, a sell_min_days without sell_at or not a
+        ValueError: For an unknown population, an unknown rank_by, a bad
+            spread band, a bad size cap, a bad sell_at, a sell_min_days without sell_at or not a
             whole number of at least 1, a min_move without
             add_to_held or trim_to_kelly or not a number in (0, 1], a
             rebalance_min_days_to_maturity not an int of
@@ -16448,6 +16555,7 @@ def _simulate_at_discount(
         raise ValueError(
             f"population must be one of {_SIMULATION_LABELS}, got {population!r}"
         )
+    _checked_rank_by(rank_by)
     # The band the entries were found under; it goes into the live spread
     # rule (the settings below). config.time_series_spread_band owns the
     # default and the validation; resolving here (once, before the loop)
@@ -16709,10 +16817,10 @@ def _simulate_at_discount(
             fee_approx = fee_per_pair_approx(price_a, price_b, multiplier_a=mult_a,
                                              multiplier_b=mult_b)
             net_spread = (1.0 - price_a - price_b) - fee_approx
-            # REPORTED/RANKED return on the contracts' cost (feeds
-            # entry_monthly_ratio, the ranking key — see the note above
-            # expected_days) — the mirror of strategy.TradeSpec.profit_ratio,
-            # fee-less denominator and all.
+            # The return if the pair wins, on the contracts' cost: what a run
+            # ranking by win profit ranks on (rank_score, below), and the
+            # mirror of strategy.TradeSpec.profit_ratio, fee-less denominator
+            # and all.
             profit_ratio_entry = net_spread / (price_a + price_b) if net_spread > 0 else 0.0
             # Kelly's "b": the SAME numerator over the dollars actually at risk,
             # which include the fee — a losing pair loses cost + fees, not cost
@@ -16775,14 +16883,18 @@ def _simulate_at_discount(
             # value once the fee is counted on the losing side too (DR-62)
             kelly_f = (p - q / kelly_b_entry) if kelly_b_entry > 0 else -1.0
             if kelly_f > 0:
-                passing.append((monday, kelly_f, profit_ratio_entry, add_on_only, model_p))
+                # What either ranking reads of this day, scored once the days
+                # to the later close are known: the return if it wins, or the
+                # chance it pays, what the contracts cost and their fee
+                returns = (profit_ratio_entry, p, price_a + price_b, fee_approx)
+                passing.append((monday, kelly_f, returns, add_on_only, model_p))
         if not passing:
             # No qualifying Monday has positive expected value at its k
             continue
         # Any passing Monday may be the one traded (and any other passing day
         # the one added on)
         peak_kelly = max(peak_kelly,
-                         *(kelly_f for _m, kelly_f, _ratio, _only, _p in passing))
+                         *(kelly_f for _m, kelly_f, _returns, _only, _p in passing))
         # config.pair_size_cap: the one definition live sizing caps through
         size_cap_for_pair = pair_size_cap(pair_type, cap)
 
@@ -16866,17 +16978,26 @@ def _simulate_at_discount(
 
         # One candidate per passing Monday, priced and ranked on that Monday
         # (and on a daily walk, per other passing day)
-        for monday, kelly_f, profit_ratio_entry, add_on_only, model_p in passing:
+        for monday, kelly_f, returns, add_on_only, model_p in passing:
             entry_date = monday["entry_date"]
             holding_days = max(1, (exit_date - entry_date).days)
 
-            # Ranking metric: the expected return at this Monday's prices per
-            # 30 days to the later close. With no scheduled close carried, a
-            # paid-out market's close time is when it actually closed, which
-            # can be earlier than scheduled, so this can use something not
-            # known on that Monday.
+            # What this day's candidates are ranked by: a return at this
+            # Monday's prices per 30 days to the later close, the pair's
+            # expected return on the money at risk or, for a run ranking by
+            # win profit, its return if it wins. With no scheduled close
+            # carried, a paid-out market's close time is when it actually
+            # closed, which can be earlier than scheduled, so this can use
+            # something not known on that Monday.
             expected_days = max(1, (max(close_a_d, close_b_d) - entry_date).days)
-            entry_monthly_ratio = profit_ratio_entry * 30.0 / expected_days
+            profit_ratio_entry, p, contracts_cost, fee_approx = returns
+            if rank_by == RANK_BY_EXPECTED:
+                # The one definition of the score, at the chance the Kelly
+                # check above used that day
+                rank_score = expected_monthly_return(p, contracts_cost, fee_approx,
+                                                     expected_days)
+            else:
+                rank_score = profit_ratio_entry * 30.0 / expected_days
 
             # Whether this Monday can walk a synthetic book (both markets
             # have one there): decides cap_free_from after the walk
@@ -16896,7 +17017,7 @@ def _simulate_at_discount(
                 "outcome_a": outcome_a,
                 "outcome_b": outcome_b,
                 "kelly_f_capped": min(size_cap_for_pair, kelly_f),
-                "entry_monthly_ratio": entry_monthly_ratio,
+                "rank_score": rank_score,
                 "holding_days": holding_days,
                 "title_a": title_a,
                 "title_b": title_b,
@@ -16984,10 +17105,10 @@ def _simulate_at_discount(
         )
 
     # Chronological order for the cash simulation; within one entry date, take
-    # the best ENTRY-TIME expected return first (the sort is stable, so ties
-    # keep scan order). The ladder rule in Pass 2 decides which rung of a
-    # ladder trades
-    candidates.sort(key=lambda c: (c["entry_date"], -c["entry_monthly_ratio"]))
+    # the best score first (rank_by's, at that day's prices; the sort is
+    # stable, so ties keep scan order). The ladder rule in Pass 2 decides
+    # which rung of a ladder trades
+    candidates.sort(key=lambda c: (c["entry_date"], -c["rank_score"]))
 
     # ── Pass 2: chronological cash-constrained greedy selection ───────────────
     # Walk the candidates in date order with a running cash balance. Each date
@@ -18219,6 +18340,7 @@ def _simulate_at_discount(
         daily_rebalance=daily_walk,
         # The run given per-category k tables is named by its all-time table
         category_k_digest=None if day_tables is None else day_tables.all_time.digest,
+        rank_by=rank_by,
     )
 
 
@@ -19306,6 +19428,7 @@ def _category_k_results(
     live_wait: int | None,
     run_cap: float,
     single_k: float,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> CategoryKResults | None:
     """
     Build per-category k's tables from the backtest's own candidates, run its four runs and score its forecast.
@@ -19384,6 +19507,8 @@ def _category_k_results(
         single_k (float): The run's own k (its primary point's resolved k),
             in (0, 1]: stamped on each run's point and scored against the
             table.
+        rank_by (str): What the four runs rank each day's candidates by, the
+            run's own ranking; config.RANK_BY_DEFAULT by default.
 
     Returns:
         CategoryKResults | None: The results; their runs and score sums are
@@ -19482,7 +19607,7 @@ def _category_k_results(
             # A wait is refused on a run that does not rebalance
             rebalance_wait_days=live_wait if rebalance else None, day_tables=day_tables,
             series_categories=series_categories,
-            buy_min_days_to_close=fixed["buy_min_days_to_close"])
+            buy_min_days_to_close=fixed["buy_min_days_to_close"], **_rank_option(rank_by))
     results.runs = runs
 
     # The scored set: each candidate priced on a Monday that reads a
@@ -19981,6 +20106,7 @@ def _half_split(
     min_move: float | None = None,
     rebalance_min_days_to_maturity: int | None = None,
     rebalance_wait_days: int | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> HalfSplit:
     """
     Simulate each half of one scenario's entries alone and keep three numbers each.
@@ -20044,6 +20170,9 @@ def _half_split(
             held pair must go without a trade for both halves to add to it
             or trim it, as the scenario did; forwarded only when set.
             Default None.
+        rank_by (str): Keyword-only. What both halves rank each day's
+            candidates by, as the scenario did; forwarded only when it is not
+            config.RANK_BY_DEFAULT, the default.
 
     Returns:
         HalfSplit: Each half's total return, trade count and entry count. An
@@ -20063,7 +20192,7 @@ def _half_split(
                            sell_min_days=sell_min_days, trim_to_kelly=trim_to_kelly,
                            min_move=min_move,
                            rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
-                           rebalance_wait_days=rebalance_wait_days)
+                           rebalance_wait_days=rebalance_wait_days, rank_by=rank_by)
     h1 = _simulate_at_discount(first, start_date, initial_balance, k=k,
                                spread_band=band, population=f"{population}/H1",
                                series_categories=None, **options)
@@ -20110,7 +20239,8 @@ def _ex_top_event(
     (point.trim_to_kelly), after the point's minimum price move
     (point.min_move), until its "Rebalance until" days
     (point.rebalance_min_days_to_maturity) and after its wait after a trade
-    (point.rebalance_wait_days).
+    (point.rebalance_wait_days), and it ranks each day's candidates as the
+    point did (point.rank_by).
 
     Args:
         point (SweepPoint): The scenario's "all" or "time_series" point.
@@ -20156,7 +20286,8 @@ def _ex_top_event(
                                                    rebalance_min_days_to_maturity=(
                                                        point.rebalance_min_days_to_maturity),
                                                    rebalance_wait_days=(
-                                                       point.rebalance_wait_days)))
+                                                       point.rebalance_wait_days),
+                                                   rank_by=point.rank_by))
     return top, _total_return(without, initial_balance)
 
 
@@ -20353,7 +20484,8 @@ def _band_sweep_cell(
     own "All" row. Every other population gets a standalone simulation from
     the initial balance, never a slice of the "all" run, so its return,
     drawdown and Sharpe are defined. A population with no entry at this band
-    is skipped rather than simulated as an empty scenario.
+    is skipped rather than simulated as an empty scenario. Every simulation
+    here ranks each day's candidates as the "all" point did (point.rank_by).
 
     Args:
         point (SweepPoint): The cell's "all" point, already simulated.
@@ -20381,7 +20513,7 @@ def _band_sweep_cell(
     cell = [point]
     point.halves = _half_split(halves_by_population["all"], start_date,
                                initial_balance, point_k, band, population="all",
-                               tier_floors=tier_floors)
+                               tier_floors=tier_floors, rank_by=point.rank_by)
     point.ex_top_event = _ex_top_event(point, entries, start_date,
                                        initial_balance, band, population="all",
                                        tier_floors=tier_floors)
@@ -20394,12 +20526,13 @@ def _band_sweep_cell(
         pop_point = _simulate_at_discount(
             subset, start_date, initial_balance, k=point_k,
             spread_band=band, population=label, series_categories=None,
-            **_sim_options(None, False, tier_floors=tier_floors),
+            **_sim_options(None, False, tier_floors=tier_floors, rank_by=point.rank_by),
         )
         if label in _CHECKED_POPULATIONS:
             pop_point.halves = _half_split(
                 halves_by_population[label], start_date, initial_balance,
-                point_k, band, population=label, tier_floors=tier_floors)
+                point_k, band, population=label, tier_floors=tier_floors,
+                rank_by=point.rank_by)
             pop_point.ex_top_event = _ex_top_event(
                 pop_point, subset, start_date, initial_balance, band,
                 population=label, tier_floors=tier_floors)
@@ -20773,7 +20906,7 @@ def _saved_entries_found(
 
 def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
                         min_move: float | None, until: int | None,
-                        wait: int | None) -> dict:
+                        wait: int | None, rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Name the _simulate_at_discount keywords of one replay in model mode.
 
@@ -20801,6 +20934,9 @@ def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
             None for until maturity.
         wait (int | None): The whole days a held pair must go without a
             trade before a rebalance; None for the walk's own.
+        rank_by (str): What each day's candidates are ranked by, the run's
+            own ranking; named only when it is not config.RANK_BY_DEFAULT,
+            the default.
 
     Returns:
         dict: The keywords, without the entries, start, balance, end and model.
@@ -20813,10 +20949,12 @@ def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
             "min_move": min_move if rebalance else None,
             "rebalance_min_days_to_maturity": until if rebalance else None,
             "rebalance_wait_days": wait if rebalance else None,
-            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"]}
+            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"],
+            **_rank_option(rank_by)}
 
 
-def _model_replay_options(kept: dict, run_k: float) -> dict:
+def _model_replay_options(kept: dict, run_k: float, *,
+                          rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Name the _simulate_at_discount keywords every model column's replay runs with.
 
@@ -20827,6 +20965,8 @@ def _model_replay_options(kept: dict, run_k: float) -> dict:
     Args:
         kept (dict): _SavedRule.kept.
         run_k (float): The run's own k, in (0, 1].
+        rank_by (str): Keyword-only. The run's ranking, as
+            _model_mode_options takes it.
 
     Returns:
         dict: The keywords, without the entries, start, balance and end.
@@ -20834,10 +20974,11 @@ def _model_replay_options(kept: dict, run_k: float) -> dict:
     return _model_mode_options(
         run_k=run_k, size_cap=kept["size_cap"], rebalance=kept["rebalance"],
         min_move=kept["min_price_move"], until=kept["rebalance_min_days_to_maturity"],
-        wait=kept["rebalance_wait_days"])
+        wait=kept["rebalance_wait_days"], rank_by=rank_by)
 
 
-def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
+def _saved_replay_options(live: LiveSettings, day_tables: Any, *,
+                          rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Name the _simulate_at_discount keywords the saved settings' own column replays with.
 
@@ -20849,6 +20990,8 @@ def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
         live (LiveSettings): Saved settings not in model mode.
         day_tables (Any): With per-category k, the run's walk-forward tables
             (_DayTables); None otherwise.
+        rank_by (str): Keyword-only. What each day's candidates are ranked
+            by; named only when it is not config.RANK_BY_DEFAULT, the default.
 
     Returns:
         dict: The keywords, without the entries, start, balance and end.
@@ -20864,7 +21007,8 @@ def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
                "rebalance_min_days_to_maturity": (live.rebalance_min_days_to_maturity
                                                   if rebalance else None),
                "rebalance_wait_days": live.rebalance_wait_days if rebalance else None,
-               "buy_min_days_to_close": live.buy_min_days_to_close}
+               "buy_min_days_to_close": live.buy_min_days_to_close,
+               **_rank_option(rank_by)}
     if live.category_k is not None:
         options["day_tables"] = day_tables
     return options
@@ -21022,6 +21166,7 @@ def _model_replays(
     run_k: float,
     series_categories: Mapping | None,
     lookups: Mapping[str, _ForecastLookup] | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> _ModelReplays:
     """
     Replay every trained kind of model, and the saved settings, from each tested month to the last day of data.
@@ -21073,6 +21218,9 @@ def _model_replays(
             trained kind's forecasts (_forecast_lookups' dict), when the
             caller has read them already, so the forecasts file is read once
             per run; None (default) reads them here.
+        rank_by (str): Keyword-only. What every replay ranks each day's
+            candidates by, the run's own ranking; config.RANK_BY_DEFAULT by
+            default.
 
     Returns:
         _ModelReplays | None: Every From month's replays and counts; None,
@@ -21131,9 +21279,9 @@ def _model_replays(
     # nothing excluded, every trade kept)
     excluded = (saved.kept["exclude_categories"], saved.kept["exclude_tags"])
     keeps = trade_filter_for(*excluded) if any(excluded) else None
-    model_options = _model_replay_options(saved.kept, run_k)
+    model_options = _model_replay_options(saved.kept, run_k, rank_by=rank_by)
     saved_options = (None if saved.name is None
-                     else _saved_replay_options(saved.settings, day_tables))
+                     else _saved_replay_options(saved.settings, day_tables, rank_by=rank_by))
     columns = (*(MODEL_NAMES[kind] for kind in lookups),
                *(() if saved.name is None else (saved.name,)))
     replays: dict[date, dict[str, SweepPoint]] = {}
@@ -21196,6 +21344,7 @@ def _model_cap_replays(
     held_wait: int | None,
     run_k: float,
     series_categories: Mapping | None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> dict[tuple[str, float, str], SweepPoint]:
     """
     Replay every trained model at every size cap and rebalancing choice for the Backtest tab.
@@ -21266,6 +21415,8 @@ def _model_cap_replays(
             never reads it).
         series_categories (Mapping | None): Kalshi's /series listing, handed
             to each walk as the Models tab's model replays hand it.
+        rank_by (str): What each walk ranks each day's candidates by, the
+            run's own ranking; config.RANK_BY_DEFAULT by default.
 
     Returns:
         dict[tuple[str, float, str], SweepPoint]: (kind, cap as a builtin
@@ -21299,7 +21450,8 @@ def _model_cap_replays(
                     # Model mode's fixed rules, this cap and this choice, with
                     # the held movement and wait on the choices that rebalance
                     **_model_mode_options(run_k=run_k, size_cap=cap, rebalance=rebalance,
-                                          min_move=held_move, until=until, wait=held_wait))
+                                          min_move=held_move, until=until, wait=held_wait,
+                                          rank_by=rank_by))
                 simulated += 1
                 # The first point at or above the cap it shares from sizes as
                 # every larger cap
@@ -21616,6 +21768,7 @@ def _model_results(
     series_categories: Mapping | None,
     caps: tuple[float, ...] | None = None,
     end_date: date | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> ModelResults | None:
     """
     Build the models' results from a training run (or its failure) and the saved settings.
@@ -21667,6 +21820,9 @@ def _model_results(
         end_date (date | None): Keyword-only. The day those replays' curves
             end (the run's primary curve's last day); None reads today
             (UTC), as a walk does.
+        rank_by (str): Keyword-only. What every replay ranks each day's
+            candidates by, the run's own ranking; config.RANK_BY_DEFAULT by
+            default.
 
     Returns:
         ModelResults | None: The results; None when the forecasts file
@@ -21701,7 +21857,7 @@ def _model_results(
                 replayed = _model_replays(
                     model_run, entries=entries, saved=saved, saved_entries=saved_entries,
                     start_date=start_date, initial_balance=initial_balance, run_k=run_k,
-                    series_categories=series_categories, lookups=lookups)
+                    series_categories=series_categories, lookups=lookups, rank_by=rank_by)
                 if replayed is None:
                     return None
                 logging.info("Models tab: replayed %d From month(s) x %d column(s) (%s) to %s",
@@ -21740,7 +21896,7 @@ def _model_results(
                 lookups, entries, first_month=model_run.first_month, start_date=start_date,
                 initial_balance=initial_balance, end_date=end_date, caps=caps,
                 held_move=held_rebalance[0], held_wait=walk_wait, run_k=run_k,
-                series_categories=series_categories)
+                series_categories=series_categories, rank_by=rank_by)
         results = ModelResults(
             saved_name=saved.name, saved_model_kind=saved.model_kind,
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views=views,
@@ -21782,6 +21938,7 @@ def _sweep_from_candidates(
     series_categories: Mapping | None = None,
     model_run: Any = None,
     live_read_on: date | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> BacktestSweep:
     """
     Run every entry pass and every simulation of one backtest over one fetch.
@@ -22087,6 +22244,10 @@ def _sweep_from_candidates(
         live_read_on (date | None): Keyword-only. The Pacific calendar day
             live was read, when the caller read it; None (default) reads
             today's in Pacific time when the replays need it.
+        rank_by (str): Keyword-only. What every simulation ranks each day's
+            candidates by (run_backtest_sweep's rank_by), handed to every
+            family, per-category k's runs and the model replays too, and kept
+            on BacktestSweep.rank_by.
 
     Returns:
         BacktestSweep: primary, points (the primary band's k sweep),
@@ -22100,11 +22261,12 @@ def _sweep_from_candidates(
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
-            carried from candidates), close_sweep, category_k and models —
-            see BacktestSweep.
+            carried from candidates), close_sweep, category_k, models and
+            rank_by — see BacktestSweep.
 
     Raises:
-        ValueError: If tier_off_sweep is set without band_sweep (the tier-off
+        ValueError: If rank_by is not one of config.RANK_BY_CHOICES; if
+            tier_off_sweep is set without band_sweep (the tier-off
             family is a band-sweep family: its split date, rescans and cells
             are the band sweep's), checked first; if move_sweep is set
             without rebalance_sweep (the minimum price movements are part of
@@ -22122,6 +22284,9 @@ def _sweep_from_candidates(
             all_pairs and candles_by_ticker were deleted) — loud rather than
             a silent sweep with no pairs and therefore no entries.
     """
+    # The run's ranking, handed to every simulation below when it is not the
+    # one a simulation uses anyway
+    ranked = _rank_option(_checked_rank_by(rank_by))
     if tier_off_sweep and not band_sweep:
         raise ValueError("tier_off_sweep needs band_sweep: the tier-off family "
                          "re-runs the band sweep's binding bands")
@@ -22474,7 +22639,7 @@ def _sweep_from_candidates(
                  else f"{interval_discount:.2f}")
     primary = _simulate_at_discount(
         primary_entries, start_date, initial_balance, k=interval_discount,
-        spread_band=primary_band, population="all",
+        spread_band=primary_band, population="all", series_categories=None, **ranked,
     )
     # Read the RESOLVED discount back off the point rather than re-deriving it
     # from the sentinel: one resolution, so the grid membership below cannot
@@ -22574,7 +22739,7 @@ def _sweep_from_candidates(
                 logging.info("Sweeping interval discount %d/%d: k = %.2f", ki, len(grid), point_k)
                 point = _simulate_at_discount(
                     entries, start_date, initial_balance, k=point_k,
-                    spread_band=band, population="all",
+                    spread_band=band, population="all", series_categories=None, **ranked,
                 )
             if band == primary_band:
                 points.append(point)
@@ -22626,7 +22791,8 @@ def _sweep_from_candidates(
                      bi, len(tier_off_bands), _band_label(band), len(entries))
         for point_k in grid:
             point = _simulate_at_discount(entries, start_date, initial_balance, k=point_k,
-                                          spread_band=band, population="all", tier_floors=False)
+                                          spread_band=band, population="all", tier_floors=False,
+                                          series_categories=None, **ranked)
             if lazy_families:
                 lazy_off_end_dates[(band, point_k, "all")] = _curve_end_date(point)
             # Never recorded in eager: the tier-on CapSweep below re-simulates
@@ -22660,7 +22826,7 @@ def _sweep_from_candidates(
                           ks=tuple(grid), primary_k=effective_k, start_date=start_date,
                           initial_balance=initial_balance, split_date=split_date,
                           checks=band_sweep, entries_by_band=entries_by_band,
-                          eager=eager)
+                          eager=eager, rank_by=rank_by)
         logging.info("Size-cap sweep: %d caps (%s) x %d band(s) x %d k, simulated on "
                      "demand, one (band, k) cell at a time, when a report reads them",
                      len(caps),
@@ -22678,7 +22844,7 @@ def _sweep_from_candidates(
                               start_date=start_date, initial_balance=initial_balance,
                               split_date=split_date, checks=True,
                               entries_by_band=tier_off_entries, eager=off_eager,
-                              tier_floors=False)
+                              tier_floors=False, rank_by=rank_by)
         logging.info("Tier floors off: size-cap sweep: %d caps x %d binding band(s) x %d k, "
                      "simulated on demand, one (band, k) cell at a time, when a report "
                      "reads them", len(caps), len(tier_off_bands), len(grid))
@@ -22698,7 +22864,7 @@ def _sweep_from_candidates(
             off_bands=tuple(tier_off_bands), ks=tuple(grid), primary_k=effective_k,
             start_date=start_date, initial_balance=initial_balance,
             entries_by_band=entries_by_band, off_entries_by_band=tier_off_entries,
-            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates)
+            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates, rank_by=rank_by)
         logging.info("Selling early: %d level(s) x %d minimum-days option(s) x %d size cap(s) "
                      "x %d band(s) (%d with the tier floors off) x %d k, each simulated "
                      "when the dashboard reads it",
@@ -22722,7 +22888,7 @@ def _sweep_from_candidates(
             end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates,
             min_moves=_resolve_min_moves() if move_sweep else (),
             maturity_days=_resolve_maturity_days() if maturity_sweep else (),
-            wait_days=other_waits)
+            wait_days=other_waits, rank_by=rank_by)
         logging.info("Rebalancing: %d size cap(s) x %d band(s) (%d with the tier floors off) "
                      "x %d k, checked every day, each simulated when the dashboard reads it",
                      len(rebalance_caps), len(bands), len(tier_off_bands), len(grid))
@@ -22741,7 +22907,7 @@ def _sweep_from_candidates(
             off_bands=tuple(tier_off_bands), ks=tuple(grid), primary_k=effective_k,
             start_date=start_date, initial_balance=initial_balance,
             entries_by_days=close_entries, off_entries_by_days=close_off_entries,
-            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates)
+            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates, rank_by=rank_by)
         logging.info("Other \"Skip if closing within\" choices: %s x %d size cap(s) x %d "
                      "band(s) (%d with the tier floors off) x %d k, each simulated when a "
                      "report reads it",
@@ -22761,7 +22927,7 @@ def _sweep_from_candidates(
             end_date=_curve_end_date(primary), series_categories=series_categories,
             live_cap=live.size_cap if isinstance(live, LiveSettings) else None,
             live_wait=live.rebalance_wait_days if isinstance(live, LiveSettings) else None,
-            run_cap=primary.size_cap, single_k=effective_k)
+            run_cap=primary.size_cap, single_k=effective_k, **ranked)
 
     models = None
     if model_run is not None:
@@ -22780,7 +22946,7 @@ def _sweep_from_candidates(
             start_date=start_date, initial_balance=initial_balance, run_k=effective_k,
             series_categories=series_categories,
             caps=tuple(float(cap) for cap in (caps if cap_sweep else (primary.size_cap,))),
-            end_date=_curve_end_date(primary))
+            end_date=_curve_end_date(primary), **ranked)
 
     return BacktestSweep(
         primary=primary, points=points, calibration=calibration,
@@ -22826,6 +22992,8 @@ def _sweep_from_candidates(
         # The Models tab's results (None: no training run handed in, or
         # results that could not be built whole)
         models=models,
+        # What every simulation above ranked each day's candidates by
+        rank_by=rank_by,
     )
 
 
@@ -22859,6 +23027,7 @@ def run_backtest_sweep(
     category_k_sweep: bool = False,
     series_categories: Mapping | None = None,
     model_run: Any = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> BacktestSweep:
     """
     Replay the time-series pair strategy at one interval discount, or at a grid
@@ -23138,6 +23307,14 @@ def run_backtest_sweep(
             runs none of it and leaves models None. backtest.main hands it
             the training run of every full run (backtest._train_models),
             or the reason there is none, and None with --no-models.
+        rank_by (str): Keyword-only. What every simulation of the run ranks
+            each day's candidate pairs by, best first, one of
+            config.RANK_BY_CHOICES (_simulate_at_discount says what each
+            means; backtest.py's --rank-by). Default config.RANK_BY_DEFAULT.
+            It is handed on as an argument all the way down, and the
+            families simulated while the page is built carry it, since the
+            page's worker processes would not see a changed global. Kept on
+            BacktestSweep.rank_by.
 
     Returns:
         BacktestSweep: primary (the effective-discount, primary-band result),
@@ -23155,10 +23332,11 @@ def run_backtest_sweep(
             lazy sell_sweep, depth_model, the lazy rebalance_sweep, the
             run's settings (scheduled_close, stale_quote_max_age,
             max_volume_share, buy_min_days_to_close), the lazy close_sweep,
-            category_k and models — see BacktestSweep.
+            category_k, models and rank_by — see BacktestSweep.
 
     Raises:
-        ValueError: Before any fetch or log line, if tier_off_sweep is set
+        ValueError: Before any fetch or log line, if rank_by is not one of
+            config.RANK_BY_CHOICES, if tier_off_sweep is set
             without band_sweep, if move_sweep, maturity_sweep or wait_sweep
             is set without rebalance_sweep, if interval_discount is not a number in
             (0, 1], if this module's REBALANCE_MIN_DAYS_SINCE_TRADE
@@ -23217,6 +23395,8 @@ def run_backtest_sweep(
     # invalid band is a caller bug, and it must surface in milliseconds, not
     # after a multi-hour fetch. config owns the default and the rule.
     primary_band = time_series_spread_band(spread_band)
+    # ... and so is what every simulation ranks each day's candidates by
+    _checked_rank_by(rank_by)
     # The same for the tier-off family, a band-sweep family: without the band
     # sweep there is no grid, split date or rescan for it to re-run
     if tier_off_sweep and not band_sweep:
@@ -23478,7 +23658,7 @@ def run_backtest_sweep(
         # band and shapes its equity curve exactly as every other point does.
         empty = _simulate_at_discount(
             [], start_date, initial_balance, k=interval_discount,
-            spread_band=primary_band,
+            spread_band=primary_band, series_categories=None, **_rank_option(rank_by),
         )
         # The Models tab's results with no entry to replay (None: no
         # training run handed in): a training failure still names its reason
@@ -23492,7 +23672,7 @@ def run_backtest_sweep(
                 model_run, saved=saved_rule, entries=[],
                 saved_entries=None if saved_rule.name is None else [],
                 start_date=start_date, initial_balance=initial_balance, run_k=empty.k,
-                series_categories=series_categories)
+                series_categories=series_categories, **_rank_option(rank_by))
         # label_coverage is None on this path by construction — the fetch was
         # skipped, so nothing was censused. The dashboard renders that as "not
         # measured" rather than as healthy coverage, and it is what tells an
@@ -23520,6 +23700,7 @@ def run_backtest_sweep(
                                # ... and no candidate to build a per-category k table from
                                category_k=None,
                                models=models,
+                               rank_by=rank_by,
                                **_live_rule_fields(live))
     else:
         # Every entry pass and simulation. It deletes the candles and pair list
@@ -23540,6 +23721,8 @@ def run_backtest_sweep(
             # The training run the Models tab's replays read, and the day
             # the saved live defaults were read
             model_run=model_run, live_read_on=live_read_on,
+            # What every simulation ranks each day's candidates by
+            rank_by=rank_by,
         )
     # On every path, "none recorded" included, so the report never omits it
     logging.info("%s", _live_rule_line(result))

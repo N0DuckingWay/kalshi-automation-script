@@ -34360,3 +34360,207 @@ class TestModelCapReplays:
             assert empty.views == {} and empty.cap_replays is None
             assert empty.held_rebalance is None
         assert replayed == []
+
+
+# ─── What each day's candidates are ranked by ────────────────────────────────
+
+def _rank_contest(monday: date = _LADDER_M1) -> list[dict]:
+    """
+    Two pairs of one event's ladder on one Monday, of which only one can be traded.
+
+    At k 0.75 the two rankings disagree on them:
+      * WIDE (gap 70 cents, costs $0.30, closes in 56 days) earns 227.5% if
+        it wins, 122% per 30 days, and is expected to earn 49.6%, 26.6% per
+        30 days;
+      * NEAR (gap 40 cents, costs $0.60, closes in 14 days) earns 62% if it
+        wins, 133% per 30 days, and is expected to earn 11.5%, 24.6% per 30
+        days.
+    So a run ranking by win profit buys NEAR, one ranking by expected return WIDE.
+    """
+    def rung(name: str, days: int) -> dict:
+        closes = (monday + timedelta(days=days)).isoformat()
+        return _ladder_market(name, "RANK-1", closes, at="00:00:00")
+
+    return [_ladder_record(rung("NEARA", 14), rung("NEARB", 14), "rank",
+                           [(monday, 0.20, 0.60, 0.40)]),
+            _ladder_record(rung("WIDEA", 56), rung("WIDEB", 56), "rank",
+                           [(monday, 0.10, 0.80, 0.20)])]
+
+
+_BY_CHOICE = {"expected": "WIDEA", "win-profit": "NEARA"}
+_OTHER_RANKING = next(c for c in config.RANK_BY_CHOICES if c != config.RANK_BY_DEFAULT)
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestRankBy:
+    """What the backtest ranks each day's candidate pairs by (config.RANK_BY_CHOICES)
+    is the run's own argument: _simulate_at_discount ranks by it and stamps it
+    on its point, and run_backtest_sweep hands it to every simulation it runs
+    and to every family simulated later, while the page is built. The keyword is
+    left out of a call at the default, so a run told nothing calls as before."""
+
+    _START = date(2026, 1, 1)
+
+    def _sim(self, rank_by: str | None = None, **kw):
+        """The contest, simulated from 2026-01-01 to 2026-04-01 under one ranking (None: none named)."""
+        named = {} if rank_by is None else {"rank_by": rank_by}
+        return backtester._simulate_at_discount(_rank_contest(), self._START, 10_000.0,
+                                                end_date=date(2026, 4, 1), **named, **kw)
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_each_ranking_buys_the_pair_it_puts_first(self, choice):
+        point = self._sim(choice)
+        # The two share a ladder, so only the first ranked is bought
+        assert [t.ticker_a for t in point.trades] == [_BY_CHOICE[choice]]
+        assert point.rank_by == choice
+
+    def test_the_contest_s_figures(self):
+        # The percentages _rank_contest states, from the shared arithmetic
+        for (gap, cost, fee), days, win, expected in (
+                ((0.70, 0.30, 0.0175), 56, 1.21875, 0.26575),
+                ((0.40, 0.60, 0.028), 14, 1.32857, 0.24568)):
+            chance = config.time_series_profit_prob(gap, k=0.75)
+            assert (1 - cost - fee) / cost * 30 / days == pytest.approx(win, abs=1e-3)
+            assert config.expected_monthly_return(chance, cost, fee, days) == pytest.approx(
+                expected, abs=1e-3)
+
+    def test_a_run_told_nothing_uses_the_default(self):
+        point = self._sim()
+        assert point.rank_by == config.RANK_BY_DEFAULT
+        assert [t.ticker_a for t in point.trades] == [_BY_CHOICE[config.RANK_BY_DEFAULT]]
+
+    def test_the_ranking_changes_no_kelly_figure(self):
+        first, second = (self._sim(choice) for choice in config.RANK_BY_CHOICES)
+        assert first.peak_kelly_fraction == second.peak_kelly_fraction
+
+    def test_each_pair_alone_trades_the_same_under_either(self):
+        for record in _rank_contest():
+            alone = [backtester._simulate_at_discount([record], self._START, 10_000.0,
+                                                      end_date=date(2026, 4, 1), rank_by=choice)
+                     for choice in config.RANK_BY_CHOICES]
+            assert [astuple(t) for t in alone[0].trades] == [astuple(t) for t in alone[1].trades]
+            pd.testing.assert_frame_equal(alone[0].equity_df, alone[1].equity_df)
+
+    @pytest.mark.parametrize("bad", ["", "Expected", "widest", None, 1])
+    def test_an_unknown_ranking_is_refused(self, monkeypatch, bad):
+        with pytest.raises(ValueError, match="rank_by must be one of"):
+            backtester._simulate_at_discount([], self._START, 10_000.0, rank_by=bad)
+        # ... and by a sweep before it fetches anything
+        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
+                            lambda *a, **k: pytest.fail("fetched before the check"))
+        with pytest.raises(ValueError, match="rank_by must be one of"):
+            run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                               start_date=self._START, initial_balance=10_000.0, rank_by=bad)
+
+    def test_the_keyword_is_sent_only_when_it_is_not_the_default(self):
+        assert backtester._sim_options(None, False) == {}
+        assert backtester._sim_options(None, False, rank_by=config.RANK_BY_DEFAULT) == {}
+        assert backtester._sim_options(None, False, rank_by=_OTHER_RANKING) == {
+            "rank_by": _OTHER_RANKING}
+
+    def test_a_table_of_size_caps_never_mixes_two_rankings(self):
+        band = (0.0, 1.0)
+        axes = {"caps": (0.20,), "primary_cap": 0.20, "bands": (band,), "ks": (0.75,),
+                "primary_k": 0.75, "start_date": self._START, "initial_balance": 10_000.0,
+                "split_date": None, "checks": False, "entries_by_band": {band: _rank_contest()}}
+        eager = {(band, 0.75, "all"): self._sim(_OTHER_RANKING, k=0.75, spread_band=band)}
+        backtester.CapSweep(**axes, eager=eager, rank_by=_OTHER_RANKING)
+        with pytest.raises(ValueError, match="was handed points ranked by"):
+            backtester.CapSweep(**axes, eager=eager)
+        with pytest.raises(ValueError, match="rank_by must be one of"):
+            backtester.CapSweep(**axes, eager={}, rank_by="widest")
+
+    def _recorded(self, monkeypatch) -> list:
+        """Record the ranking every simulation from here on is asked for."""
+        asked = []
+        real = backtester._simulate_at_discount
+
+        def spy(*args, **kw):
+            asked.append(kw.get("rank_by", "not named"))
+            return real(*args, **kw)
+
+        monkeypatch.setattr(backtester, "_simulate_at_discount", spy)
+        return asked
+
+    @staticmethod
+    def _read_every_family(result) -> None:
+        """Simulate every kind of view the page shows of a sweep, as its build does.
+
+        One band and k of each family, with the tier floors on and off: every
+        menu's runs, on a cell whose entries can trade."""
+        for off in (False, True):
+            tiers = {"tier_floors": not off}
+            sweep = result.tier_off_cap_sweep if off else result.cap_sweep
+            band, k = sweep.bands[0], sweep.ks[-1]
+            sweep.cell(band, k)
+            family = result.rebalance_sweep
+            # The plain rebalancing runs at each minimum price movement, whose
+            # records say which "Rebalance until" runs are new
+            plain = {move: family.sweep(min_move=move, **tiers).cell(band, k)
+                     for move in (None, *family.min_moves)}
+            starts = {cap: {move: (cells[cap]["all"].moves, cells[cap]["all"].rebalance_days_left)
+                            for move, cells in plain.items()} for cap in family.caps}
+            list(family.move_grid(band, k, **tiers))
+            list(family.maturity_grid(band, k, starts=starts, **tiers))
+            list(family.wait_grid(band, k, **tiers))
+            for level in result.sell_sweep.levels:
+                result.sell_sweep.sweep(level, min_days=result.sell_sweep.min_days[0],
+                                        **tiers).cell(band, k)
+            list(result.sell_sweep.sold_grid(band, k, **tiers))
+            for days in result.close_sweep.days:
+                result.close_sweep.sweep(days, **tiers).cell(band, k)
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_the_choice_reaches_every_simulation_of_a_run(self, monkeypatch, choice):
+        saved = dc_replace(config.live_settings(), rebalance=True)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        asked = self._recorded(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(
+            monkeypatch, band_sweep=True, tier_off_sweep=True, cap_sweep=True, sell_sweep=True,
+            rebalance_sweep=True, move_sweep=True, maturity_sweep=True, wait_sweep=True,
+            close_sweep=True, rank_by=choice,
+            model_run=TestSweepModelReplays()._model_run(monkeypatch))
+        assert result.rank_by == choice
+        during = len(asked)
+        # The k sweep, the bands with their checks, the tier-off family, the
+        # Models tab's replays and the Backtest tab's
+        assert during > 60 and result.models.views and result.models.cap_replays
+        # A pickled family goes to a worker process with its ranking
+        for family in (result.sell_sweep, result.rebalance_sweep, result.close_sweep):
+            assert pickle.loads(pickle.dumps(family)).rank_by == choice
+        self._read_every_family(result)
+        assert len(asked) > during + 20
+        named = "not named" if choice == config.RANK_BY_DEFAULT else choice
+        assert set(asked) == {named}
+        points = [result.primary, *result.points, *result.scenarios, *result.tier_off_scenarios,
+                  *result.models.cap_replays.values(),
+                  *(p for view in result.models.views.values() for p in view.replays.values())]
+        assert {point.rank_by for point in points} == {choice}
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_the_choice_reaches_per_category_k_s_runs(self, monkeypatch, choice):
+        monkeypatch.setattr(backtester, "_interval_calibration", lambda *a, **k: SimpleNamespace(
+            observations=tuple(_k_run(120))))
+        asked = []
+
+        def simulate(entries, start, balance, **kw):
+            """Record the ranking asked for, and give the run a flat curve."""
+            asked.append(kw.get("rank_by", "not named"))
+            return backtester.SweepPoint(kw["k"], [], pd.DataFrame(
+                {"portfolio_value": [balance, balance]}), size_cap=kw["size_cap"])
+
+        monkeypatch.setattr(backtester, "_simulate_at_discount", simulate)
+        results = backtester._category_k_results(
+            [{"entry": "stand-in"}], start_date=self._START, initial_balance=10_000.0,
+            end_date=date(2027, 1, 1), series_categories=_K_LISTING, live_cap=None,
+            live_wait=None, run_cap=0.20, single_k=0.8, rank_by=choice)
+        assert len(results.runs) == 4
+        assert asked == ["not named" if choice == config.RANK_BY_DEFAULT else choice] * 4
+
+    @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
+    def test_a_window_with_no_monday_records_the_choice(self, monkeypatch, choice):
+        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+        result = run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                    start_date=self._START, initial_balance=10_000.0,
+                                    sweep=False, rank_by=choice)
+        assert (result.rank_by, result.primary.rank_by) == (choice, choice)
