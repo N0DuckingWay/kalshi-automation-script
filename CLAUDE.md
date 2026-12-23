@@ -257,11 +257,11 @@ candidate_pairs = enrich_with_orderbook_prices(
 ```
 Single-line calls to stdlib or well-known helpers (e.g. `logging.info(...)`, `sorted(...)`) don't need comments unless the arguments are surprising.
 
-**Update the README, the notes in `docs/claude/` and all relevant comments whenever a change affects behavior.** Specifically:
-- If you add, remove, or rename a module: update the Module Dependency Graph in `README.md`, the module's row in the `docs/claude/module-map/` file for its area, and `docs/claude/module-map/dependencies.md`.
+**Update the README, the guide in `docs/guide/`, the notes in `docs/claude/` and all relevant comments whenever a change affects behavior.** `README.md` is a short overview for people; the guide's pages hold its detail (strategy, setup, live trading, backtest, scheduler, architecture). Keep both free of secrets and of the real account's figures (balances, deposits, credits, holdings): use made-up example amounts. Specifically:
+- If you add, remove, or rename a module: update the Module Dependency Graph and module table in `docs/guide/architecture.md` (and README.md's short module table), the module's row in the `docs/claude/module-map/` file for its area, and `docs/claude/module-map/dependencies.md`.
 - If you change a constant in `config.py`: update the comment explaining the constant's purpose and rationale.
-- If you add a new CLI argument to `main.py` or `backtest.py`: update the Run Commands section in `README.md` and `docs/claude/run-commands.md` (and this file's short list only when every session needs the command).
-- If you change the data flow of the live or backtest pipeline: update the corresponding ASCII diagram in `README.md`.
+- If you add a new CLI argument to `main.py` or `backtest.py`: update the guide page for its area (`docs/guide/live-trading.md` or `docs/guide/backtest.md`; README.md's short Run commands only for a command most readers need) and `docs/claude/run-commands.md` (and this file's short list only when every session needs the command).
+- If you change the data flow of the live or backtest pipeline: update the corresponding ASCII diagram in `docs/guide/architecture.md`.
 - If you change function signatures or behavior: update the docstring in the same commit, not as a follow-up.
 
 **Record detail in `docs/claude/`, never in this file.** A new gotcha, decision record, measured figure or recorded residual goes into the `docs/claude/` file for its area, one paragraph per line, and a new file there goes into this file's index. Change this file only when a rule every session needs changes, and then change its short form here and its full text in `docs/claude/` in the same commit. Never name a notes file `CLAUDE.md` and never put one under `.claude/rules/` (either is loaded with every request, which is the cost this split removed), and never `@`-import one. `tests/test_claude_docs.py` fails when this file passes 40,000 bytes, when a file under `docs/claude/` is missing from the index, or when the index names a file that does not exist.
