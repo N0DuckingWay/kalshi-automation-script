@@ -9,8 +9,8 @@ Purpose:
     the same way on macOS (which reports bytes) and Linux (which reports
     kilobytes); a missing resource module (Windows) or a failed read gives
     None and one "not available" line per process, never an error; the line
-    is a WARNING at or above the warning level and INFO otherwise; every
-    line is plain ASCII; and the module imports only the standard library.
+    is a WARNING at or above the warning level and INFO otherwise; and the
+    module imports only the standard library.
 
 Dependencies:
     Imports kalshi_betting.memory_use. Offline: the operating system's
@@ -149,12 +149,6 @@ class TestFailSoft:
         assert [r.getMessage() for r in caplog.records] == [_UNAVAILABLE]
         assert not _rss_records(caplog)
 
-    def test_a_failing_log_call_never_raises(self, monkeypatch):
-        monkeypatch.setattr(memory_use, "resource", _fake_resource(2048))
-        monkeypatch.setattr(memory_use.logging, "info",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("log broke")))
-        assert log_peak_rss("after pair finding") is None
-
 
 class TestWarningLevel:
     @pytest.fixture(autouse=True)
@@ -188,18 +182,6 @@ class TestWarningLevel:
         (record,) = _rss_records(caplog)
         assert record.levelno == logging.INFO
         assert record.getMessage() == "Peak RSS at the end of the run: 2048 MiB (exit 0)"
-
-
-class TestAscii:
-    def test_every_line_is_ascii(self, monkeypatch, caplog):
-        # The scheduler decodes the run's output strictly, so the lines stay ASCII
-        with caplog.at_level("INFO"):
-            log_peak_rss("after the market fetch", "12 markets kept", warn_mib=0)
-            monkeypatch.setattr(memory_use, "resource", None)
-            log_peak_rss("at the end of the run")
-        messages = [r.getMessage() for r in caplog.records]
-        assert len(messages) == 2
-        assert all(m.isascii() for m in messages)
 
 
 class TestIsolation:

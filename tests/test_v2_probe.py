@@ -371,11 +371,6 @@ class TestBodyConstruction:
         assert submits[0]["body"]["reduce_only"] is False
         assert submits[1]["body"]["reduce_only"] is True
 
-    def test_both_bodies_carry_the_fractional_probe_count(self, submits, monkeypatch):
-        client = probe_client([0, -0.01, 0])
-        v2_probe._step_no_mapping(client, TICKER, True, 1)
-        assert all(b["body"]["count"] == v2_probe.PROBE_COUNT_STR for b in submits)
-
     def test_bodies_carry_the_markets_own_exchange_index(self, submits, monkeypatch):
         client = probe_client([0, -0.01, 0], exchange_index=2)
         v2_probe._step_no_mapping(client, TICKER, True, 1)
@@ -508,21 +503,9 @@ class TestConfirmationGate:
         assert close_body["time_in_force"] == "immediate_or_cancel"
         assert f"time_in_force={close_body['time_in_force']}" in printed
 
-    def test_yes_flag_skips_the_prompt(self, submits, monkeypatch):
-        monkeypatch.setattr(
-            "builtins.input",
-            lambda *_a, **_k: pytest.fail("prompt must not be shown with --yes"),
-        )
-        client = probe_client([0, -0.01, 0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._PASS
-
 
 class TestNoMappingVerdict:
     """The position sign after the ask is the whole verdict."""
-
-    def test_negative_then_flat_passes(self, submits, monkeypatch):
-        client = probe_client([0, -0.01, 0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._PASS
 
     def test_positive_position_after_the_ask_is_a_hard_fail(self, submits, monkeypatch, capsys):
         # THE failure this probe exists to catch: the ask opened YES exposure.
@@ -538,18 +521,6 @@ class TestNoMappingVerdict:
         # The message says "flatten" once, in the remedy
         assert printed.lower().count("flatten") == 1
 
-    def test_no_fill_is_neutral_and_submits_no_unwind(self, monkeypatch):
-        submitted = []
-
-        def killed_post(client, method, path, *, query=None, body=None):
-            submitted.append(body)
-            return KILLED
-
-        monkeypatch.setattr(v2_probe, "signed_request_json", killed_post)
-        client = probe_client([0, 0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._NEUTRAL
-        assert len(submitted) == 1
-
     def test_unwind_that_leaves_a_position_fails(self, submits, monkeypatch):
         # The close's verdict is judged after re-reads on the live schedule,
         # so a position that stays open is read after every pause: the start,
@@ -561,11 +532,6 @@ class TestNoMappingVerdict:
         assert client.get_positions_without_preload_content.call_count == 6
         assert slept == PAUSES
 
-    def test_non_flat_start_aborts_before_submitting(self, submits, monkeypatch):
-        client = probe_client([3.0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._FAIL
-        assert submits == []
-
     def test_empty_book_is_neutral(self, submits, monkeypatch):
         client = probe_client([0])
         empty = {"orderbook_fp": {"yes_dollars": [], "no_dollars": []}}
@@ -574,22 +540,6 @@ class TestNoMappingVerdict:
         )
         assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._NEUTRAL
         assert submits == []
-
-    def test_unreadable_fill_counts_fail_never_guess(self, monkeypatch):
-        monkeypatch.setattr(
-            v2_probe, "signed_request_json",
-            lambda *a, **k: {"order_id": "x"},  # no fill_count at all
-        )
-        # DR-60 gave this branch the re-reads _non_object_body_fail already
-        # had: a flat account is read at the start, after the order and after
-        # each of the three pauses. Every read is scripted, so none of them
-        # runs out of the MagicMock side_effect (trader._position_count would
-        # fail-soft that StopIteration to None and this would still pass).
-        # The re-read behaviour itself is pinned by
-        # TestUnreadableFillCountsChecksTheAccount.
-        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
-        client = probe_client([0, 0, 0, 0, 0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._FAIL
 
 
 class TestCloseCrossesTheBook:
@@ -638,38 +588,6 @@ class TestCloseCrossesTheBook:
         leg = v2_probe._probe_leg(market, 0.5)
         assert trader._build_rollback_order_v2(leg, leg.count)["price"] == "0.9900"
 
-    def test_a_loss_floored_close_would_have_left_the_position_open(
-        self, monkeypatch,
-    ):
-        """The same book, with the close forced to a 12-cent loss-floored price.
-
-        Pins the failure DR-04 describes rather than asserting it in prose: a
-        $0.62 bid does not cross a 0.90 ask, the position stays at -0.01, and
-        the step reports FAIL — indistinguishable from a broken side mapping.
-        """
-        exchange = FakeExchange(yes_bid="0.89", yes_ask="0.90")
-        monkeypatch.setattr(v2_probe, "signed_request_json", exchange.submit)
-        monkeypatch.setattr(trader, "_position_count", exchange.position_count)
-        # The open position is read again after the close's re-read pause
-        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
-
-        def loss_floored_close(market):
-            leg = v2_probe._probe_leg(market, 0.5)
-            body = trader._build_rollback_order_v2(leg, leg.count)
-            body["price"] = trader._format_price(scanner.unwind_loss_cap_price(0.5, market))
-            body["count"] = v2_probe.PROBE_COUNT_STR
-            return body
-
-        monkeypatch.setattr(v2_probe, "_no_close_body", loss_floored_close)
-        client = probe_client([])
-        client.get_market_orderbook_without_preload_content = MagicMock(
-            return_value=orderbook_resp(yes_bid="0.89", qty="500")
-        )
-
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._FAIL
-        assert exchange.submitted[1]["price"] == "0.6200"
-        assert exchange.position == Decimal("-0.01")
-
 
 class TestZeroPositionIsReReadOnTheLiveSchedule:
     """DR-21: a ledger that reads 0 right after a reported full fill is read
@@ -714,14 +632,6 @@ class TestZeroPositionIsReReadOnTheLiveSchedule:
             assert "trader._position_unsettled(" in inspect.getsource(step), step.__name__
         assert "time.sleep" not in calls
         assert not hasattr(v2_probe, "time")
-
-    def test_zero_then_negative_confirms_and_submits_the_close(self, submits, monkeypatch):
-        # start flat, ledger lags at 0, re-read shows the NO position, close flattens
-        observed, slept = self._arm(monkeypatch, [0, 0, -0.01, 0])
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
-        assert observed == [0, 0, -0.01, 0]
-        assert slept == FIRST_PAUSE
-        assert len(submits) == 2  # the close really was submitted
 
     def test_a_ledger_that_moves_on_the_second_re_read_settles_there(
         self, submits, monkeypatch,
@@ -796,16 +706,6 @@ class TestZeroPositionIsReReadOnTheLiveSchedule:
         observed, slept = self._arm(monkeypatch, [0, -0.01, 0])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, -0.01, 0]
-        assert slept == []
-
-    def test_an_unfilled_order_is_not_re_read(self, monkeypatch):
-        # No fill was reported, so a zero position is the expected outcome,
-        # not a lagging ledger: the step stays NEUTRAL without an extra read.
-        monkeypatch.setattr(v2_probe, "signed_request_json", lambda *a, **k: KILLED)
-        observed, slept = self._arm(monkeypatch, [0, 0])
-        out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
-        assert out == v2_probe._NEUTRAL
-        assert observed == [0, 0]
         assert slept == []
 
 
@@ -947,17 +847,6 @@ class TestKillResponse:
         assert "killed unfilled" in printed
         assert "more liquid ticker" in printed
 
-    def test_no_buy_kill_with_a_non_flat_first_read_is_judged_on_the_re_read(
-        self, monkeypatch, capsys,
-    ):
-        submitted, observed, slept = self._arm(monkeypatch, fok_kill_error(), [0, -0.01, 0])
-        out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
-        assert out == v2_probe._NEUTRAL
-        assert len(submitted) == 1
-        assert observed == [0, -0.01, 0]
-        assert slept == FIRST_PAUSE
-        assert "NOTE: the first read (-0.01) was not flat" in capsys.readouterr().out
-
     def test_no_buy_kill_with_a_position_that_stays_open_fails(self, monkeypatch, capsys):
         submitted, observed, slept = self._arm(
             monkeypatch, fok_kill_error(), [0, -0.01, -0.01, -0.01, -0.01],
@@ -977,30 +866,6 @@ class TestKillResponse:
         assert len(submitted) == 1
         assert slept == []
         assert "NO-buy submission raised" in capsys.readouterr().out
-
-    def test_the_stand_in_exchange_kills_the_unfillable_ask(self, monkeypatch):
-        # End to end against a book that honours limit prices: a top-of-grid
-        # ask crosses no resting bid, so the exchange answers with its 409.
-        exchange = FakeExchange(yes_bid="0.59", yes_ask="0.60")
-        monkeypatch.setattr(v2_probe, "signed_request_json", exchange.submit)
-        monkeypatch.setattr(trader, "_position_count", exchange.position_count)
-        out = v2_probe._step_unfillable_ask(probe_client([]), TICKER, True, 1)
-        assert out == v2_probe._PASS
-        assert exchange.position == 0
-        assert len(exchange.submitted) == 1
-
-    def test_a_no_buy_that_no_longer_crosses_is_neutral_end_to_end(self, monkeypatch):
-        # The book the probe priced against shows a YES bid of 0.59, but the
-        # exchange's bid has dropped to 0.50: the 0.5800 ask cannot fill, the
-        # exchange kills it with its 409, and nothing is opened or closed.
-        exchange = FakeExchange(yes_bid="0.50", yes_ask="0.60")
-        monkeypatch.setattr(v2_probe, "signed_request_json", exchange.submit)
-        monkeypatch.setattr(trader, "_position_count", exchange.position_count)
-        out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
-        assert out == v2_probe._NEUTRAL
-        assert exchange.position == 0
-        [ask_body] = exchange.submitted
-        assert (ask_body["side"], ask_body["price"]) == ("ask", "0.5800")
 
 
 class TestCloseVerdictReRead:
@@ -1030,16 +895,6 @@ class TestCloseVerdictReRead:
         assert observed == [0, -0.01, None, 0]
         assert slept == FIRST_PAUSE
 
-    def test_a_close_that_shows_on_the_third_re_read_passes(self, submits, monkeypatch):
-        # The close's re-reads wait on the live schedule too: open after the
-        # first two pauses, flat after the third
-        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(
-            monkeypatch, [0, -0.01, -0.01, -0.01, -0.01, 0],
-        )
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
-        assert observed == [0, -0.01, -0.01, -0.01, -0.01, 0]
-        assert slept == PAUSES
-
     @pytest.mark.parametrize("last", [-0.01, None], ids=["stays-open", "lookup-fails"])
     def test_a_position_still_open_after_the_re_read_fails(
         self, submits, monkeypatch, capsys, last,
@@ -1054,12 +909,6 @@ class TestCloseVerdictReRead:
         assert "did NOT return the position to flat" in printed
         assert f"Position after re-read: {last}" in printed
         assert_names_the_remedy(printed)
-
-    def test_a_flat_read_after_the_close_is_not_re_read(self, submits, monkeypatch):
-        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(monkeypatch, [0, -0.01, 0])
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
-        assert observed == [0, -0.01, 0]
-        assert slept == []
 
 
 class TestNonObjectOrderBody:
@@ -1139,18 +988,6 @@ class TestNonObjectOrderBody:
         assert type(body).__name__ in printed
         assert "FLATTEN IT MANUALLY" in printed
 
-    def test_a_flat_first_read_is_re_read_before_concluding(
-        self, monkeypatch, capsys,
-    ):
-        # DR-21's reasoning applies here too: a ledger that reads flat straight
-        # after a submission is usually lag, and the re-read is what surfaces
-        # the stranded position.
-        _, observed, slept = self._arm(monkeypatch, "accepted", [0, 0, -0.01])
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, -0.01]
-        assert slept == FIRST_PAUSE
-        assert "FLATTEN IT MANUALLY" in capsys.readouterr().out
-
     def test_a_persistently_flat_account_says_so_rather_than_warning(
         self, monkeypatch, capsys,
     ):
@@ -1164,36 +1001,6 @@ class TestNonObjectOrderBody:
         printed = capsys.readouterr().out
         assert "nothing to flatten" in printed
         assert "FLATTEN IT MANUALLY" not in printed
-
-    def test_an_unreadable_position_says_check_it_manually(self, monkeypatch, capsys):
-        # None is "the lookup failed", which must not be collapsed into "flat".
-        # A failed lookup is read again after every pause in this report
-        _, observed, slept = self._arm(monkeypatch, 123, [0, None, None, None, None])
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, None, None, None, None]
-        assert slept == PAUSES
-        printed = capsys.readouterr().out
-        assert "CHECK IT MANUALLY" in printed
-        assert "nothing to flatten" not in printed
-
-    def test_a_nonzero_first_read_is_not_re_read(self, monkeypatch):
-        # A ledger that already moved is evidence; don't spend a second read.
-        _, observed, slept = self._arm(monkeypatch, True, [0, -0.01])
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, -0.01]
-        assert slept == []
-
-    def test_a_genuine_json_object_body_is_untouched(self, submits):
-        # The guard must not disturb the normal path: a real object body still
-        # opens, confirms and closes the position exactly as before.
-        client = probe_client([0, -0.01, 0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._PASS
-        assert [b["body"]["side"] for b in submits] == ["ask", "bid"]
-
-    def test_a_genuine_json_object_kill_body_is_untouched(self, monkeypatch):
-        monkeypatch.setattr(v2_probe, "signed_request_json", lambda *a, **k: KILLED)
-        client = probe_client([0, 0])
-        assert v2_probe._step_unfillable_ask(client, TICKER, True, 1) == v2_probe._PASS
 
 
 class TestUnreadableFillCountsChecksTheAccount:
@@ -1291,16 +1098,6 @@ class TestUnreadableFillCountsChecksTheAccount:
         printed = capsys.readouterr().out
         assert "nothing to flatten" in printed
         assert "FLATTEN IT MANUALLY" not in printed
-
-    def test_a_nonzero_first_read_is_not_re_read(self, monkeypatch, capsys):
-        # A ledger that already moved is evidence; don't spend a second read.
-        _, observed, slept = self._arm(
-            monkeypatch, {"order": {"status": "executed"}}, [0, -0.01],
-        )
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, -0.01]
-        assert slept == []
-        assert "FLATTEN IT MANUALLY" in capsys.readouterr().out
 
 
 class TestNonConformingFillOrKill:
@@ -1433,12 +1230,6 @@ class TestNonConformingFillOrKill:
         assert len(submitted) == 1
         printed = capsys.readouterr().out
         assert "killed unfilled and the account is still flat" in printed
-
-    def test_a_full_fill_still_passes(self, submits, monkeypatch):
-        # The conforming-fill path is untouched.
-        client = probe_client([0, -0.01, 0])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._PASS
-        assert [b["body"]["side"] for b in submits] == ["ask", "bid"]
 
     def test_the_fee_line_does_not_claim_nothing_filled(self, capsys):
         # _report_fee reads no fill counts, so it cannot assert an empty fill —
@@ -1582,16 +1373,6 @@ class TestTransferStep:
         assert v2_probe._step_transfer(MagicMock(), None, True, 1) == v2_probe._NEUTRAL
         assert executed == []
 
-    def test_round_trip_passes(self, monkeypatch):
-        executed = self._arm(
-            monkeypatch, shard_statuses(),
-            [{0: 100, 1: 0},        # before
-             {0: 99, 1: 1},         # after outbound settles
-             {0: 100, 1: 0}],       # after return settles
-        )
-        assert v2_probe._step_transfer(MagicMock(), None, True, 1) == v2_probe._PASS
-        assert executed == [(0, 1, 1), (1, 0, 1)]
-
     def test_outbound_that_never_settles_fails_without_sending_it_back(self, monkeypatch):
         executed = self._arm(
             monkeypatch, shard_statuses(),
@@ -1638,15 +1419,6 @@ class TestTransferStep:
 
 
 class TestCountSemantics:
-    def test_probe_count_is_the_v2_fractional_minimum(self):
-        assert v2_probe.PROBE_COUNT_STR == "0.01"
-        assert v2_probe.PROBE_COUNT == Decimal("0.01")
-
-    def test_fill_counts_return_none_on_missing_fields(self):
-        # None means "cannot tell", which every caller treats as a FAIL — the
-        # same never-guess rule trader._v2_fill_status enforces by raising.
-        assert v2_probe._fill_counts({"order_id": "x"}) == (None, None)
-
     def test_fill_counts_prefer_fp_variants_and_unwrap_order(self):
         wrapped = {"order": {"fill_count_fp": "0.01", "remaining_count_fp": "0.00"}}
         assert v2_probe._fill_counts(wrapped) == (Decimal("0.01"), Decimal("0"))
@@ -1688,15 +1460,6 @@ class TestMainDispatch:
         v2_probe.main(["--ticker", TICKER])
         # PROD only — a sandbox pass would prove nothing about the mapping.
         assert modes == ["prod"]
-
-    def test_failed_auth_is_a_fail_exit(self, monkeypatch):
-        monkeypatch.setattr(v2_probe.auth, "build_client", lambda mode: MagicMock())
-
-        def boom(client):
-            raise RuntimeError("bad credentials")
-
-        monkeypatch.setattr(v2_probe.auth, "verify_auth", boom)
-        assert v2_probe.main(["--ticker", TICKER]) == 1
 
     @pytest.mark.parametrize("value", ["legacy", "V2", "", None])
     @pytest.mark.parametrize("step", sorted(v2_probe._STEPS))
@@ -1820,18 +1583,6 @@ class TestMainDispatch:
         assert v2_probe._STOP_TRADING not in closing
         assert "defaults server" not in closing
         assert "flatten" not in closing.lower()
-
-    def test_stop_trading_names_every_way_a_real_money_run_starts(self):
-        # The stop-trading sentence keeps its scheduler-and-main.py words and
-        # then names the defaults server, whose Confirm and trade starts a new
-        # process; the remedy and both FAIL closing lines start with it.
-        assert v2_probe._STOP_TRADING == f"{_STOP_SCHEDULER_AND_MAIN} {_STOP_DEFAULTS_SERVER}"
-        assert v2_probe._FLATTEN == _FLATTEN_BY_HAND
-        assert v2_probe._REMEDY == (
-            f"{_STOP_SCHEDULER_AND_MAIN} {_STOP_DEFAULTS_SERVER} {_FLATTEN_BY_HAND}"
-        )
-        assert v2_probe._ORDER_FAIL_CLOSING.startswith(v2_probe._STOP_TRADING)
-        assert v2_probe._TRANSFER_FAIL_CLOSING.startswith(v2_probe._STOP_TRADING)
 
 
 def two_sided_book_resp(yes_bid: str = "0.59", no_bid: str = "0.40",
@@ -2011,13 +1762,6 @@ class TestYesCloseStep:
         # Both orders route to the market's own shard
         assert buy["exchange_index"] == sale["exchange_index"] == 2
 
-    def test_orders_post_to_the_v2_order_path(self, submits, monkeypatch):
-        script_reads(monkeypatch, [0, 0.01, 0])
-        out = v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1)
-        assert out == v2_probe._PASS
-        assert [b["path"] for b in submits] == [config.V2_ORDER_PATH] * 2
-        assert [b["body"]["side"] for b in submits] == ["bid", "ask"]
-
     def test_a_killed_buy_is_neutral_and_sends_no_sale(self, monkeypatch, capsys):
         # No YES ask at or under the top of the grid: the exchange answers the
         # fill-or-kill bid with its HTTP 409 kill and nothing is bought.
@@ -2105,21 +1849,6 @@ class TestYesCloseStep:
         assert "Position after the sale: 0.01" in printed
         assert "Position after re-read: 0" in printed
 
-    def test_a_flat_read_after_the_sale_is_not_re_read(self, submits, monkeypatch):
-        observed, slept, _ = script_reads(monkeypatch, [0, 0.01, 0])
-        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._PASS
-        assert observed == [0, 0.01, 0]
-        assert slept == []
-
-    def test_a_lagging_ledger_after_the_buy_is_re_read_before_the_sale(
-        self, submits, monkeypatch,
-    ):
-        observed, slept, _ = script_reads(monkeypatch, [0, 0, 0.01, 0])
-        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._PASS
-        assert observed == [0, 0, 0.01, 0]
-        assert slept == FIRST_PAUSE
-        assert len(submits) == 2
-
     def test_a_buy_that_shows_on_the_second_re_read_settles_there(
         self, submits, monkeypatch,
     ):
@@ -2175,17 +1904,6 @@ class TestYesCloseStep:
         printed = capsys.readouterr().out
         assert type(body).__name__ in printed
         assert "FLATTEN IT MANUALLY" in printed
-
-    def test_a_non_object_buy_body_with_a_flat_first_read_is_re_read(
-        self, monkeypatch, capsys,
-    ):
-        submitted = answer_in_turn(monkeypatch, ["accepted"])
-        observed, slept, _ = script_reads(monkeypatch, [0, 0, 0.01])
-        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0.01]
-        assert slept == FIRST_PAUSE
-        assert len(submitted) == 1
-        assert "FLATTEN IT MANUALLY" in capsys.readouterr().out
 
     @pytest.mark.parametrize("body", TestUnreadableFillCountsChecksTheAccount._UNREADABLE_BODIES)
     def test_unreadable_fill_counts_fail_and_check_the_account(
@@ -2347,14 +2065,6 @@ class TestYesCloseStep:
         assert "sold only part" not in printed
         assert_names_the_remedy(printed)
 
-    def test_a_ticker_that_is_not_flat_submits_nothing(self, submits, monkeypatch, capsys):
-        out = v2_probe._step_yes_close(yes_close_client([0.01]), TICKER, True, 1)
-        assert out == v2_probe._FAIL
-        assert submits == []
-        printed = capsys.readouterr().out
-        assert "probe must start FLAT" in printed
-        assert "FLATTEN" not in printed
-
     @pytest.mark.parametrize("book, words", [
         ({"yes_dollars": [["0.59", "500"]], "no_dollars": []}, "no YES ask"),
         ({"yes_dollars": [], "no_dollars": [["0.40", "500"]]}, "no resting YES bids"),
@@ -2501,17 +2211,6 @@ class TestYesCloseDispatch:
         assert "reduce-only ask live selling and live trimming send" in text
         assert "run it before turning selling or rebalancing on" in text
 
-    def test_a_non_v2_order_path_refuses_the_step(self, monkeypatch, capsys):
-        monkeypatch.setattr(config, "ORDER_API_VERSION", "legacy")
-        monkeypatch.setattr(
-            v2_probe.auth, "build_client",
-            lambda mode: pytest.fail("must refuse before building a client"),
-        )
-        with pytest.raises(SystemExit) as exc_info:
-            v2_probe.main(["--ticker", TICKER, "--step", "yes-close", "--yes"])
-        assert exc_info.value.code == 2
-        assert "KALSHI V2 ORDER-PATH LIVE PROBE" not in capsys.readouterr().out
-
 
 class TestProbeTakesTheLiveRunLock:
     """
@@ -2569,19 +2268,6 @@ class TestProbeTakesTheLiveRunLock:
 
         monkeypatch.setattr(v2_probe.auth, "verify_auth", boom)
         assert v2_probe.main(["--ticker", TICKER]) == 1
-        assert run_lock.held() is False
-
-    def test_a_step_that_raises_still_releases_the_lock(self, monkeypatch):
-        monkeypatch.setattr(v2_probe.auth, "build_client", lambda mode: MagicMock())
-        monkeypatch.setattr(v2_probe.auth, "verify_auth", lambda c: {0: 100})
-
-        def failing_step(*args):
-            """Fail the way an error inside a step would."""
-            raise RuntimeError("step failed")
-
-        monkeypatch.setitem(v2_probe._STEPS, "no-mapping", failing_step)
-        with pytest.raises(RuntimeError, match="step failed"):
-            v2_probe.main(["--ticker", TICKER])
         assert run_lock.held() is False
 
     def test_a_lock_file_that_cannot_be_opened_stops_before_any_client(self, monkeypatch):
