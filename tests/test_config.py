@@ -1,4 +1,5 @@
-"""Tests for config.py fee helpers, the time-series probability model, the
+"""Tests for config.py fee helpers, the score pairs are ranked by
+(expected_monthly_return), the time-series probability model, the
 leg-side tuple, the deadline-gap tier (with the backtest's spread band and
 tier-floors switch), the live toggles (LiveSettings and its helpers), the
 per-category k table (its cells and bands, its JSON and its one loader of
@@ -57,6 +58,7 @@ from kalshi_betting.config import (
     DailyRuns,
     LiveSettings,
     ScheduledRun,
+    expected_monthly_return,
     fee_leg_exact,
     fee_per_pair_approx,
     held_pair_fraction,
@@ -211,6 +213,80 @@ class TestFeePairApprox:
         assert fee_per_pair_approx(price_a=0.30, price_b=0.40) == pytest.approx(
             fee_per_pair_approx(0.30, 0.40)
         )
+
+
+class TestExpectedMonthlyReturn:
+    """expected_monthly_return is what a pair is expected to earn on the money
+    it puts at risk, scaled to 30 days: chance it pays / (what its two
+    contracts cost + their fees) - 1, times 30, over the days until the later
+    contract closes, counted as at least 1."""
+
+    @pytest.mark.parametrize("gap, if_it_wins, expected", [
+        (0.30, 0.36, 0.02), (0.40, 0.58, 0.06), (0.60, 1.33, 0.18), (0.80, 3.48, 0.54)])
+    def test_worked_example(self, gap, if_it_wins, expected):
+        # The earlier contract's middle price is 8 cents and each market has 2
+        # cents between its buy and sell prices, at k 0.80. A 30-day pair's
+        # monthly figure is its figure per trade
+        yes_ask_a = 0.08 + 0.01
+        no_ask_b = 1.0 - (0.08 + gap) + 0.01
+        cost = yes_ask_a + no_ask_b
+        fee = fee_per_pair_approx(yes_ask_a, no_ask_b)
+        chance = time_series_profit_prob(gap, k=0.80)
+        score = expected_monthly_return(chance, cost, fee, 30)
+        assert round(score, 2) == expected
+        assert score == pytest.approx(chance / (cost + fee) - 1.0)
+        # The profit on the trade's cost if it wins, which is far larger and
+        # says nothing of how often it wins
+        assert round((1.0 - cost - fee) / cost, 2) == if_it_wins
+
+    def test_is_scaled_to_thirty_days(self):
+        month = expected_monthly_return(0.8, 0.70, 0.02, 30)
+        assert month == pytest.approx(0.8 / 0.72 - 1.0)
+        assert expected_monthly_return(0.8, 0.70, 0.02, 15) == pytest.approx(2 * month)
+        assert expected_monthly_return(0.8, 0.70, 0.02, 90) == pytest.approx(month / 3)
+
+    @pytest.mark.parametrize("days", [1, 0, -4])
+    def test_counts_at_least_one_day(self, days):
+        # A pair closing today, or whose close has just passed, reads as one
+        # day: never a division by zero, never a flipped sign
+        assert expected_monthly_return(0.8, 0.70, 0.02, days) == pytest.approx(
+            30 * (0.8 / 0.72 - 1.0))
+
+    def test_is_above_zero_exactly_when_the_kelly_share_is(self):
+        # The sizer's share before any cap is (b*p - (1 - p)) / b, with
+        # b = (1 - cost - fee) / (cost + fee). Random prices, chances and days
+        rng = random.Random(20261223)
+        signs = {True: 0, False: 0}
+        for _ in range(20_000):
+            price_a, price_b = rng.uniform(0.01, 0.98), rng.uniform(0.01, 0.98)
+            fee = fee_per_pair_approx(price_a, price_b)
+            cost = price_a + price_b
+            if cost + fee >= 1.0:
+                # Nothing is won even when it pays: the sizer refuses it first
+                continue
+            chance = rng.uniform(0.0, 1.0)
+            b = (1.0 - cost - fee) / (cost + fee)
+            kelly = (b * chance - (1.0 - chance)) / b
+            if abs(kelly) < 1e-9:
+                continue
+            score = expected_monthly_return(chance, cost, fee, rng.randint(1, 400))
+            assert (score > 0.0) == (kelly > 0.0), (price_a, price_b, chance)
+            signs[kelly > 0.0] += 1
+        # Both signs were really tried
+        assert min(signs.values()) > 1_000, signs
+
+    def test_a_higher_fee_lowers_it(self):
+        # Each contract's own fee multiplier reaches the score through the fee
+        full = fee_per_pair_approx(0.30, 0.40)
+        half = fee_per_pair_approx(0.30, 0.40, multiplier_a=0.5, multiplier_b=0.5)
+        assert half < full
+        assert (expected_monthly_return(0.8, 0.70, half, 30)
+                > expected_monthly_return(0.8, 0.70, full, 30))
+
+    def test_can_prefer_a_narrower_gap_that_pays_sooner(self):
+        wide = expected_monthly_return(0.60, 0.51, 0.02, 90)
+        narrow = expected_monthly_return(0.76, 0.71, 0.02, 7)
+        assert narrow > wide > 0.0
 
 
 def _two_midpoints(yes_ask_a, no_ask_a, yes_ask_b, no_ask_b):

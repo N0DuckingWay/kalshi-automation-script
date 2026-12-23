@@ -4001,6 +4001,45 @@ def fee_leg_exact(n: int, p: float, *, multiplier: float = 1.0) -> float:
     return math.ceil(round(rate * n * p * (1.0 - p) * 100, 6)) / 100
 
 
+def expected_monthly_return(profit_prob: float, price_sum: float, fee: float,
+                            days_to_close: int) -> float:
+    """
+    Return what a pair is expected to earn on the money it puts at risk, per 30 days.
+
+    A pair of contracts pays $1 when it wins and nothing when it loses, so a
+    pair bought many times over would pay back profit_prob dollars each on
+    average, for price_sum + fee dollars put in. The expected return is that
+    average payout over the money in, less 1; the monthly figure scales it to
+    30 days, so a pair that pays out sooner can beat a wider one that pays out
+    later:
+
+        (profit_prob / (price_sum + fee) - 1) * 30 / days to close
+
+    It is the score a run ranks its pairs by when it ranks by expected
+    return. It is above zero exactly when Kelly's share of the balance,
+    before any cap, is above zero: with b = (1 - price_sum - fee) /
+    (price_sum + fee), that share is above zero when profit_prob * (b + 1) is
+    above 1, and b + 1 is 1 / (price_sum + fee).
+
+    Args:
+        profit_prob (float): The chance the pair pays, the one it is sized
+            with (time_series_profit_prob at the pair's k). Range: [0, 1].
+        price_sum (float): What the two contracts cost together, in dollars.
+            Above 0.
+        fee (float): The fees per pair of contracts, in dollars, by the
+            estimate the sizers use (fee_per_pair_approx, at each contract's
+            own fee multiplier).
+        days_to_close (int): Whole days until the later contract closes;
+            fewer than 1 counts as 1.
+
+    Returns:
+        float: The expected return per 30 days, as a share of the money at
+            risk (0.06 is 6%); below zero for a pair expected to lose.
+    """
+    expected_return = profit_prob / (price_sum + fee) - 1.0
+    return expected_return * 30.0 / max(1, days_to_close)
+
+
 def kelly_budget(bankroll: float, fraction: float, cash: float | None = None) -> float:
     """
     Return what one trade may spend: a share of the portfolio value, never more than the cash.
