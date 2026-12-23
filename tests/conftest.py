@@ -663,10 +663,10 @@ def _isolate_data_pull(tmp_path, monkeypatch):
     Keep the hourly data pull off, and its files in this test's tmp_path.
 
     The setting is off in config.py, and set off here too, so a checkout
-    whose owner turned it on runs the same tests; the scheduler's own copy of
-    it is set by the same name there. The pull's lock, its log and the file
-    its errors go to are read when used, so no test takes the lock of a real
-    pull or writes into the checkout.
+    whose owner turned it on runs the same tests: the scheduler and the pull
+    both read it from config when they need it. The pull's lock, its log and
+    the file its errors go to are read when used too, so no test takes the
+    lock of a real pull or writes into the checkout.
 
     Args:
         tmp_path (Path): pytest's per-test temporary directory.
