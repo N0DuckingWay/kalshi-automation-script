@@ -40,7 +40,10 @@ Purpose:
     with per-category k on, the k the run's table gives the Kalshi category
     its earlier market's series is listed under (historical.listed_category),
     in the band of its quotes' mid spread, so with the mode on a pair whose
-    series Kalshi's listing lacks is not trimmed. In model mode
+    series Kalshi's listing lacks is not trimmed. With K by days on it is the
+    k the run's table gives the days between its two deadlines
+    (scanner.held_pair_gap_days), and a pair whose days cannot be read, or
+    are more than the table covers, is not trimmed. In model mode
     (LiveSettings.model) the chance is the pinned model's: plan_trims is
     handed a scorer for one held pair (model_score), asked once the pair's
     own wait has passed, and a pair is trimmed at the score's chance only
@@ -86,9 +89,11 @@ from typing import Any
 from .config import (
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
     CONTRACT_PAYOUT_DOLLARS,
+    K_BY_DAYS_LABEL,
     KELLY_TRIM_MAX_BID_DROP,
     MIN_ACTIVE_PRICE_DOLLARS,
     MODEL_MAX_QUOTE_DRIFT,
+    PAID_OUT_CLOSE_MAX_DAYS,
     PRICE_THEN_MAX_AGE_DAYS,
     SALE_KIND_KELLY_TRIM,
     SALE_KIND_TAKE_PROFIT,
@@ -111,6 +116,7 @@ from .config import (
     kelly_hold_fraction,
     kelly_trim_bids,
     kelly_trim_count,
+    no_days_group_text,
     pair_k_text,
     pair_price_move,
     pair_size_cap,
@@ -1279,17 +1285,23 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     (only a time-series pair has one, so a held same-title pair stops there),
     readable books (their fetch value goes into `fetched`), the minimum price
     move, a category with per-category k on, in model mode a usable score
-    whose row's asks the books still hold, and a readable chance of paying.
+    whose row's asks the books still hold, with K by days on days between its
+    deadlines that the table covers, and a readable chance of paying.
     Only bids within KELLY_TRIM_MAX_BID_DROP of each best bid are sold into.
 
     The chance of paying is read at the pair's own k
-    (config.held_pair_kelly_prob): the run's k while per-category k is off;
-    with it on, the k the run's table gives the category market A's series
+    (config.held_pair_kelly_prob): the run's k while per-category k and K by
+    days are off;
+    with per-category k on, the k the run's table gives the category market A's series
     is listed under (historical.listed_category; for a lone leg, market A
     is its paid-out partner) in the band of the quotes' mid spread. With it
-    on, a pair whose series the listing lacks has no k and is not trimmed,
-    and the check's line names the k and where it came from
-    (config.pair_k_text); with it off the line names no k.
+    on, a pair whose series the listing lacks has no k and is not trimmed.
+    With K by days on, it is the k the run's table gives the days between
+    the two deadlines (scanner.held_pair_gap_days, which reads none for a
+    lone leg whose partner closed away from its deadline); a pair with no
+    readable days, or more than the table covers, has no k and is not
+    trimmed. With either on, the check's line names the k and where it came
+    from (config.pair_k_text); with both off it names no k.
 
     In model mode (settings.model) the chance is the pinned model's. The
     scorer (model_score) is asked for the pair right after its own wait has
@@ -1311,8 +1323,8 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
         fills (FillTimes | None): When each market last traded; None only with no
             wait in days and no minimum price move.
         settings (LiveSettings): The run's settings: k (or with per-category k
-            on, its table; in model mode, the pinned model), the per-trade cap
-            and the minimum price move.
+            or K by days on, its table; in model mode, the pinned model), the
+            per-trade cap and the minimum price move.
         min_days (int): Days a position must go without a trade (_rebalance_min_days).
         now_date (date): Today on the bot's own clock (_day).
         utc_date (date): Today in UTC, for the days left before maturity.
@@ -1581,10 +1593,19 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     # from its deadline), which the pair's k is read with
     gap_days = held_pair_gap_days(market_a, market_b, stated_days,
                                   paid_out=None if partner is None else market_a)
+    if settings.k_by_days is not None and settings.k_by_days.lookup(gap_days) is None:
+        # K by days gives a pair whose days no group covers no k to trim it at
+        why = no_days_group_text(gap_days)
+        if gap_days is None and partner is not None:
+            why += (" (its partner may have closed more than "
+                    f"{PAID_OUT_CLOSE_MAX_DAYS} day away from the deadline it states)")
+        not_trimming(f"{why}, so with {K_BY_DAYS_LABEL} on it has no k to be trimmed at")
+        return None, None
     # Cross-module: the chance the pair pays at its own k, as a new trade of it
     # would be sized (each ask is 1 minus the other side's best bid; a paid-out
     # partner's are its settlement price): the run's k, with per-category k on
-    # its category's k in the band of these quotes' mid spread, or in model
+    # its category's k in the band of these quotes' mid spread, with K by days
+    # on the k of the days between its deadlines, or in model
     # mode the k at which the forecast is the model's chance
     win_prob = held_pair_kelly_prob(pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
                                     1.0 - no_bid_b, 1.0 - yes_bid_b,
@@ -1625,10 +1646,10 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     held_words = (f"{count_text(count)} contracts" if pair.lone
                   else f"{count_text(count)} each")
     each = "a contract" if pair.lone else "a pair"
-    # Cross-module: with per-category k on, the k the chance was read at and where
-    # it came from, in the sizer's words; in model mode the model, its chance and
-    # the k that gives it; None with both off, when the line names no k. The mid
-    # spread is that of the four quotes the chance was read from
+    # Cross-module: with per-category k or K by days on, the k the chance was read
+    # at and where it came from, in the sizer's words; in model mode the model,
+    # its chance and the k that gives it; None with all three off, when the line
+    # names no k. The mid spread is that of the four quotes the chance was read from
     k_text = pair_k_text(settings, category, time_series_mid_spread(
         1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b), model_p=model_p,
         gap_days=gap_days)
@@ -1729,8 +1750,8 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: trim and read nothing), min_price_move,
             rebalance_min_days_to_maturity, rebalance_wait_days, k (or with
-            per-category k on, its table; in model mode, the pinned model,
-            model) and the per-trade cap.
+            per-category k or K by days on, its table; in model mode, the
+            pinned model, model) and the per-trade cap.
         now (datetime): The run's moment, timezone-aware.
         cash_cents (float): The account's cash on every shard, in cents.
         positions_value_cents (float | None): Kalshi's value of the open positions, in

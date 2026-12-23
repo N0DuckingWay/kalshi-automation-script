@@ -72,6 +72,9 @@ Purpose:
     is read from, and a Kelly trim files each held pair the same way
     (seller.plan_trims); with it off, no pair carries a category
     (CandidatePair.category) and a held pair's category changes nothing.
+    With K by days on (LiveSettings.k_by_days) a pair's k is read instead
+    from the days between its two deadlines, which scanner counts, and no
+    category is read for it.
     The same listing's fee multipliers are read beside it
     (historical.load_series_fee_multipliers) and set on each market as
     _fee_multiplier (_attach_fee_multipliers), which prices that market's
@@ -209,6 +212,8 @@ from .config import (
     EXIT_SKIPPED_LOW_BALANCE,
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
+    K_BY_DAYS_LABEL,
+    K_BY_DAYS_MAX_BYTES,
     K_TABLE_MAX_BYTES,
     KEEP_AWAKE_COMMAND,
     LEAVE_OUT_UNBUYABLE_MARKETS,
@@ -246,6 +251,7 @@ from .config import (
     live_setting_label,
     live_setting_text,
     live_settings,
+    load_k_by_days_json,
     load_k_table_json,
     model_pin_from_json,
     order_api_version_error,
@@ -1878,6 +1884,8 @@ _LIVE_FLAGS = (
     ("buy_min_days_to_close", "--buy-min-days-to-close"),
     ("no_buy_min_days_to_close", "--no-buy-min-days-to-close"),
     ("pair_choice", "--pair-choice"),
+    ("k_by_days", "--k-by-days"),
+    ("no_k_by_days", "--no-k-by-days"),
     ("exclude_category", "--exclude-category"),
     ("no_exclude_category", "--no-exclude-category"),
     ("exclude_tag", "--exclude-tag"),
@@ -1932,6 +1940,13 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     (one of config.REBALANCE_WAIT_DAYS_CHOICES); it has no off and needs no
     switch either. --pair-choice sets the run's "Pair choice" (one of
     config.PAIR_CHOICES), beside any other setting.
+    --k-by-days JSON sets the run's K by days values, read by
+    config.load_k_by_days_json (refused text is exit 2, naming the problem):
+    the run then sizes, adds to and trims each pair at the k of the days
+    between its deadlines, and keeps its k but uses it nowhere. It needs the
+    pair choice "expected" and the settings its values were measured with
+    (config.KDaysRules), saved or given; a flag or a saved value that breaks
+    one is refused, naming it. --no-k-by-days turns it off.
     --category-k JSON sets the run's per-category k table, read by
     config.load_k_table_json (a refused table is exit 2, naming the problem):
     the run then sizes, adds to and trims each pair at its own k from it, and
@@ -2090,6 +2105,17 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     # "Pair choice": it has no off, so it needs no switch
     if getattr(args, "pair_choice", None) is not None:
         overrides["pair_choice"] = args.pair_choice
+    # K by days: --no-k-by-days turns it off for this run, --k-by-days sets
+    # this run's values (argparse keeps the two exclusive)
+    if getattr(args, "no_k_by_days", None):
+        overrides["k_by_days"] = None
+    if getattr(args, "k_by_days", None) is not None:
+        try:
+            # The one strict reader of the values' text, which the saved
+            # file's reader shares, so a flag meets the saved file's rules
+            overrides["k_by_days"] = load_k_by_days_json(args.k_by_days)
+        except ValueError as exc:
+            parser.error(f"--k-by-days: {exc}")   # exit 2, before any market data is read
     # --exclude-category / --exclude-tag (repeatable) set the filter;
     # --no-exclude-category / --no-exclude-tag clear the saved one (argparse
     # keeps each pair mutually exclusive)
@@ -2154,9 +2180,10 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     and, with Rebalance yes, when a lower size cap or a higher k would make
     it sell more of the held pairs, or a shorter wait after a trade sell them
     sooner (config.rebalance_change_warnings: the run's single k while
-    neither side has a per-category k table, and otherwise the k a held pair
-    is trimmed at, cell by cell, naming turning the table off for pairs whose
-    series has no Kalshi category; turning model mode on or off, or a change
+    neither side has a table of k, and otherwise the k a held pair
+    is trimmed at, by category and band of mid spread and by days between
+    deadlines, naming turning a table off for the pairs it gave no k;
+    turning model mode on or off, or a change
     of model, has a sentence of its own).
     Resolves neither object itself (TestLiveSettingsReachEverySite).
 
@@ -2186,7 +2213,7 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     if real_money:
         # With Rebalance yes, a lower cap or a higher k (the run's single k,
         # or the k a held pair is trimmed at in any cell of a per-category k
-        # table) can sell more of the held pairs, and a shorter wait after a
+        # or K by days) can sell more of the held pairs, and a shorter wait after a
         # trade can sell them sooner: warn before any trim is made
         for text in rebalance_change_warnings(reference, settings):
             logging.warning("Live settings: %s", text)
@@ -3504,6 +3531,24 @@ def _build_parser() -> argparse.ArgumentParser:
              "pair per question and event is bought, and no sale or trim changes "
              "(default: the saved live defaults; a saved file that leaves it out reads "
              f"{PAIR_CHOICE_WIDEST})",
+    )
+    # K by days: a k for each group of days between a pair's two deadlines
+    k_by_days = live.add_mutually_exclusive_group()
+    k_by_days.add_argument(
+        "--k-by-days", default=None, metavar="JSON",
+        help=f"Turn {K_BY_DAYS_LABEL} on for this run with these values (a k for each group "
+             "of days between a pair's two deadlines): each pair is sized, added to and "
+             "trimmed at its group's k, and the run's k (--interval-discount) is kept but "
+             "unused. Give their JSON text, as config.k_by_days_text writes it, in one "
+             f"argument of at most {K_BY_DAYS_MAX_BYTES} bytes (quote it in a shell). Text "
+             f"that is not such values is refused. Needs --pair-choice {PAIR_CHOICE_EXPECTED} "
+             "and the tier floors, spread band, \"Skip if closing within\" and excluded "
+             "names the values were measured with, saved or given, and no --category-k or "
+             "--model (default: the saved live defaults)",
+    )
+    k_by_days.add_argument(
+        "--no-k-by-days", action="store_true", default=None,
+        help=f"Turn {K_BY_DAYS_LABEL} off this run, whatever the saved live defaults say",
     )
     # Filed as the backtest dashboard files a trade (_filter_by_category)
     categories = live.add_mutually_exclusive_group()

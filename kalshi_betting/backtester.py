@@ -7159,6 +7159,12 @@ class BacktestSweep:
             config.PAIR_CHOICES; None when not recorded. Reporting only:
             this run weighed every pair of a question and ranked them by
             rank_by, whatever live runs do.
+        live_k_by_days (KByDays | None): Their K by days values (one k for
+            each group of days between a pair's deadlines); None = they had
+            none saved, or were not recorded. A live run that holds them
+            sizes each pair at its own k from them, never at
+            live_interval_discount. Reporting only: _live_sizing_note names
+            them.
         models (ModelResults | None): The Models tab's results: each trained
             kind of model and the saved live defaults replayed from each
             tested month to the last day of data, and their forecast scores
@@ -7252,6 +7258,8 @@ class BacktestSweep:
     live_model: tuple[str, str, str] | None = None
     # The saved live defaults' "Pair choice" (None: not recorded)
     live_pair_choice: str | None = None
+    # The saved live defaults' K by days values (None: off, or not recorded)
+    live_k_by_days: KByDays | None = None
     # The Models tab's results (None: no training run handed in)
     models: ModelResults | None = None
     # What every simulation ranked each day's candidates by (None: not recorded)
@@ -15154,7 +15162,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the seventeen
+    Both production BacktestSweep constructions spread this, so the eighteen
     fields (one per live toggle, and where the defaults were read) are
     recorded together from one read or not at all. The model pin
     (live_model) is recorded as a plain (kind, file, digest) tuple, so the
@@ -15164,7 +15172,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The seventeen live_* keywords from live; {} when live is None.
+        dict: The eighteen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -15180,7 +15188,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_category_k": live.category_k,
             "live_model": (None if live.model is None
                            else (live.model.kind, live.model.file, live.model.digest)),
-            "live_pair_choice": live.pair_choice}
+            "live_pair_choice": live.pair_choice, "live_k_by_days": live.k_by_days}
 
 
 # The label a recorded live rule is named with, in the log line and page header
@@ -15196,7 +15204,7 @@ _LIVE_RULE_NONE = ("none recorded — no usable live defaults were saved when th
 
 def _live_sizing_note(sweep: BacktestSweep) -> str:
     """
-    State how the saved defaults size (their k and cap, or their per-category table) when it differs from this run's primary.
+    State how the saved defaults size (their k and cap, or a k for each kind of pair) when it differs from this run's primary.
 
     A backtest's own points size at config.py's k and cap (this module's
     by-value bindings), not the saved defaults', so its primary scenario can
@@ -15206,21 +15214,28 @@ def _live_sizing_note(sweep: BacktestSweep) -> str:
     sizes each pair at its own k from that table and never at the saved k,
     so the note names the table by its digest (as the "Live settings:" line
     does) and says the saved k is unused, then the saved per-trade cap when
-    the primary capped at another.
+    the primary capped at another. K by days values, which give each pair the
+    k of the days between its deadlines, are named the same way.
 
     Args:
         sweep (BacktestSweep): The run's sweep.
 
     Returns:
         str: A "; ..." clause, or "" when a value is unrecorded or both
-            agree. Never "" when the saved defaults hold a table.
+            agree. Never "" when the saved defaults hold a table or K by
+            days values.
 
     Raises:
         Nothing. It only formats values the sweep already holds.
     """
+    source = None
     if sweep.live_category_k is not None:
-        note = (f"; live runs size each pair from the saved per-category table "
-                f"{sweep.live_category_k.digest}; its k is unused")
+        source = f"from the saved per-category table {sweep.live_category_k.digest}"
+    elif sweep.live_k_by_days is not None:
+        source = ("by the days between its deadlines, from the saved "
+                  f"{K_BY_DAYS_LABEL} values {sweep.live_k_by_days.digest}")
+    if source is not None:
+        note = f"; live runs size each pair {source}; its k is unused"
         caps = (sweep.live_size_cap, sweep.primary.size_cap)
         if None not in caps and caps[0] != caps[1]:
             note += (f", and the live defaults cap each trade at {_cap_text(caps[0], 'no cap')}, "
@@ -15463,7 +15478,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
     own Live rule line names the boxes), [; <ladder note>] when the run's
     ladder switch departs from config.py's, _live_sizing_note when the saved
     defaults size differently from this run's primary (always when they hold
-    a per-category k table, which it names), _live_pair_choice_note when
+    a per-category k table or K by days values, which it names),
+    _live_pair_choice_note when
     they choose pairs otherwise than this run ranked them, then
     _live_rebalance_note and _live_sell_note when they rebalance held pairs
     or sell. A rule this run did not simulate has no filter-bar clause or
@@ -23213,7 +23229,7 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the seventeen
+            cap_sweep, tier_off_cap_sweep, the eighteen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,

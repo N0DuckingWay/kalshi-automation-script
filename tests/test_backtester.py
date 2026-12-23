@@ -87,6 +87,7 @@ from kalshi_betting.strategy import compute_trade
 from . import claude_docs
 from .conftest import (
     apply_pre_toggle_defaults,
+    make_k_by_days,
     make_k_table,
     make_model_pin,
     save_config_live_defaults,
@@ -17017,13 +17018,13 @@ class TestLiveRuleLine:
         assert messages[-1].startswith(self._PREFIX)
         assert any(m.startswith("Size-cap sweep:") for m in messages[:-1])
 
-    # The seventeen fields a saved-defaults read records, all or none
+    # The eighteen fields a saved-defaults read records, all or none
     _LIVE_FIELDS = ("live_tier_floors", "live_spread_band", "live_exclude_categories", "live_exclude_tags",
                     "live_origin", "live_interval_discount", "live_size_cap",
                     "live_rebalance", "live_min_price_move",
                     "live_rebalance_min_days_to_maturity", "live_rebalance_wait_days",
                     "live_sell_at", "live_sell_min_days", "live_buy_min_days_to_close",
-                    "live_category_k", "live_model", "live_pair_choice")
+                    "live_category_k", "live_model", "live_pair_choice", "live_k_by_days")
     # A model pin a saved file may hold (model mode): a valid kind, file and digest
     _PIN = ("xgboost", "xgboost-20261216T093000Z-1a2b3c4d.joblib", "1a2b3c4d" + "e" * 56)
 
@@ -17080,8 +17081,10 @@ class TestLiveRuleLine:
             "when this run started, and live runs refuse to start without them")
         assert bool(res.calibrations_by_band) is feasible
 
-    def test_the_seventeen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
+    def test_the_eighteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
         from kalshi_betting import config
+        days = make_k_by_days(tier_floors=False, spread_band=(0.1, 0.8), buy_min_days_to_close=14,
+                              exclude_categories=("Economics",), exclude_tags=("Fed",))
         saved = config.save_live_defaults(
             config.LiveSettings(tier_floors=False, spread_band=(0.1, 0.8), interval_discount=0.6,
                                 size_cap=0.35,
@@ -17089,7 +17092,7 @@ class TestLiveRuleLine:
                                 rebalance=True, min_price_move=0.10,
                                 rebalance_min_days_to_maturity=7, sell_at=0.85, sell_min_days=3,
                                 buy_min_days_to_close=14, rebalance_wait_days=2,
-                                pair_choice="expected"),
+                                pair_choice="expected", k_by_days=days),
             source="a note")
         reads: list = []
         real = config.read_saved_live_defaults
@@ -17117,7 +17120,8 @@ class TestLiveRuleLine:
             "live_rebalance_min_days_to_maturity": 7,
             "live_sell_at": 0.85, "live_sell_min_days": 3,
             "live_buy_min_days_to_close": 14, "live_rebalance_wait_days": 2,
-            "live_category_k": None, "live_model": None, "live_pair_choice": "expected"}
+            "live_category_k": None, "live_model": None, "live_pair_choice": "expected",
+            "live_k_by_days": days}
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
@@ -17153,11 +17157,12 @@ class TestLiveRuleLine:
             False, (0.0, 1.0), None, None, None)
         assert b"ModelPin" not in pickle.dumps(res.live_model)
 
-    def test_the_live_rule_fields_are_seventeen_keys_or_none(self):
+    def test_the_live_rule_fields_are_eighteen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
         fields = backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED)
-        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 17
+        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 18
+        assert fields["live_k_by_days"] is None
         # One per live toggle, and where the defaults were read
         assert len(fields) == len(config.LIVE_TOGGLE_FIELDS) + 1
         # Each is a BacktestSweep field, so it can be passed straight to the sweep
@@ -34926,12 +34931,10 @@ class TestLivePicksWhatTheBacktestPicks:
         self._agree(monkeypatch, self._SOONER + self._RAIN,
                     [("SOON", "NEXT"), ("RAIN1", "RAIN2")])
 
-    @pytest.mark.parametrize("seed", range(12))
-    def test_random_markets_give_the_same_trades_one_an_event(self, monkeypatch, seed):
-        # Four questions at two to four deadlines each, on events of their own
-        # or two to an event, at random quotes one to six cents wide: both sides
-        # buy the same pairs in the same order, never two on one event and
-        # never one contract twice
+    @staticmethod
+    def _random_rungs(seed: int) -> list:
+        """Four questions at two to four deadlines each, on events of their own
+        or two to an event, at random quotes one to six cents wide."""
         rng = np.random.default_rng(seed)
         rungs = []
         for q in range(4):
@@ -34942,6 +34945,13 @@ class TestLivePicksWhatTheBacktestPicks:
                             _LADDER_M1 + timedelta(days=int(day)), int(ask) / 100,
                             (int(ask) - int(rng.integers(1, 7))) / 100)
                       for n, (day, ask) in enumerate(zip(days, asks, strict=True))]
+        return rungs
+
+    @pytest.mark.parametrize("seed", range(12))
+    def test_random_markets_give_the_same_trades_one_an_event(self, monkeypatch, seed):
+        # Both sides buy the same pairs in the same order, never two on one
+        # event and never one contract twice
+        rungs = self._random_rungs(seed)
         live = self._tickers(self._live(monkeypatch, _LADDER_M1, rungs,
                                         self._settings("expected")))
         assert self._backtest({_LADDER_M1: rungs})[_LADDER_M1] == live != []

@@ -429,7 +429,7 @@ def _isolate_event_title_accumulator(tmp_path, monkeypatch):
 
 def apply_pre_toggle_defaults(mp) -> None:
     """
-    Pin every binding of the sixteen live toggles to fixed values.
+    Pin every binding of the seventeen live toggles to fixed values.
 
     Tier floors on, no spread band, k 0.75, a 20% per-trade cap, no category
     or tag filter, no rebalancing (no adding to held pairs, no trimming), a
@@ -466,6 +466,7 @@ def apply_pre_toggle_defaults(mp) -> None:
     mp.setattr(config, "CATEGORY_K", None)
     mp.setattr(config, "MODEL", None)
     mp.setattr(config, "PAIR_CHOICE", config.PAIR_CHOICE_WIDEST)
+    mp.setattr(config, "K_BY_DAYS", None)
     mp.setattr(backtester, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.75)
     mp.setattr(backtester, "BUDGET_FRACTION", 0.20)
     mp.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 7)

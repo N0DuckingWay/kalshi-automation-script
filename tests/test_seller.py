@@ -1949,7 +1949,7 @@ def _k_table_trim_settings(*, cap: float = 1.0, run_k: float = 0.5,
     """
     The run's settings with per-category k on (_trim_k_table) and rebalancing on.
 
-    The eight toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
+    The nine toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
     are at their fixed values, so there is no minimum price move. The run's
     own k beside the table is run_k, which a trim never reads while the table
     is on: at 0.5 none of the table cases would sell anything.
@@ -2500,7 +2500,7 @@ def _model_trim_settings(*, cap: float = 1.0, run_k: float = 0.5,
     """
     The run's settings in model mode (make_model_pin's XGBoost pin) with rebalancing on.
 
-    The six toggles model mode holds fixed (config.MODEL_FIXED_TOGGLES) are
+    The seven toggles model mode holds fixed (config.MODEL_FIXED_TOGGLES) are
     at their fixed values. The run's own k beside the model is run_k, which a
     trim never reads in model mode.
 

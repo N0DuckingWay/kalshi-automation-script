@@ -310,7 +310,9 @@ Purpose:
     (_live_table_clause), and the three captions that
     say what live sizing reads (under the k-hat cards, in the Interval
     Discount section and in the k-hat breakdown) name that table, never
-    the saved k (_live_k_read).
+    the saved k (_live_k_read). Saved K by days values, which give each pair
+    the k of the days between its deadlines, are named in the same places
+    (_live_days_clause).
 
     The bar's Sell choice is "no selling" (the page as rendered) or one of the
     sell family's levels (backtester.SellSweep; config.TAKE_PROFIT_LEVELS,
@@ -2049,7 +2051,7 @@ def _section_performance(
     extra_kpis: list[tuple[str, str, str, str]] | None = None,
     kpi_notes: dict[str, tuple[str, str]] | None = None,
     risk_free: RiskFreeRates | None = None,
-    live_table: bool = False,
+    live_read: str | None = None,
     catk: bool = False,
 ) -> str:
     """
@@ -2082,10 +2084,9 @@ def _section_performance(
         risk_free (RiskFreeRates | None): Keyword-only. The rates the Sharpe
             and Sortino cards subtract (_performance_kpis). None (default)
             subtracts nothing.
-        live_table (bool): Keyword-only. True when the saved live defaults
-            hold a per-category k table: the extra cards' caption then says
-            live sizing reads each pair's k from that table, never the
-            saved k (_live_k_read). False (default) names the saved k.
+        live_read (str | None): Keyword-only. What live sizing reads for k
+            (_live_k_read), which the extra cards' caption names. None
+            (default) names the saved k.
         catk (bool): Keyword-only. True on a page with the filter bar, whose
             Per-category k menu the page script reads: the hidden single-k
             figures follow the performance cards (_catk_single_html) and,
@@ -2112,8 +2113,7 @@ def _section_performance(
                              note=notes[key][0] if key in notes else None,
                              note_title=notes[key][1] if key in notes else "")
                         for key, label, value, color in extra_kpis)
-        kpis += (_khat_cards_caption(_LIVE_TABLE_K_READ) if live_table
-                 else _KHAT_CARDS_CAPTION)
+        kpis += _KHAT_CARDS_CAPTION if live_read is None else _khat_cards_caption(live_read)
         if catk:
             # At "Yes" the cards still compare k-hat with one k: said here
             kpis += _catk_note_html("catk-cards-note")
@@ -2944,6 +2944,10 @@ _LIVE_K_READ = ("the saved live defaults' k (main.py --interval-discount overrid
 _LIVE_TABLE_K_READ = ("each pair's k from the per-category k table saved with the live "
                       "defaults, never their k (main.py --category-k / --no-category-k "
                       "overrides the table for one run)")
+# ... or, when they hold K by days values, the k of the days between its deadlines
+_LIVE_DAYS_K_READ = (f"each pair's k from the {K_BY_DAYS_LABEL} values saved with the live "
+                     "defaults, never their k (main.py --k-by-days / --no-k-by-days overrides "
+                     "the values for one run)")
 _LIVE_TIER_FLOORS_READ = ("the saved live defaults' tier floors (main.py --tier-floors / "
                           "--no-tier-floors overrides them for one run)")
 
@@ -2953,9 +2957,9 @@ def _live_k_read(sweep: BacktestSweep | None) -> str:
     Say what live sizing reads for k, as the page's "Recommendation only" captions name it.
 
     A live run sizes each pair at the saved live defaults' k, unless they
-    hold a per-category k table (the run's sweep records it as
-    live_category_k): then it reads each pair's k from that table and
-    never the saved k. The captions under the k-hat cards, in the Interval
+    hold a per-category k table or K by days values (the run's sweep records
+    them as live_category_k and live_k_by_days): then it reads each pair's k
+    from those and never the saved k. The captions under the k-hat cards, in the Interval
     Discount section and in the k-hat breakdown all end on this.
 
     Args:
@@ -2963,11 +2967,14 @@ def _live_k_read(sweep: BacktestSweep | None) -> str:
             table is known, so the saved k is named).
 
     Returns:
-        str: _LIVE_TABLE_K_READ when the saved defaults hold a table, else
+        str: _LIVE_TABLE_K_READ when the saved defaults hold a table,
+            _LIVE_DAYS_K_READ when they hold K by days values, else
             _LIVE_K_READ.
     """
     if sweep is not None and sweep.live_category_k is not None:
         return _LIVE_TABLE_K_READ
+    if sweep is not None and sweep.live_k_by_days is not None:
+        return _LIVE_DAYS_K_READ
     return _LIVE_K_READ
 
 
@@ -2977,8 +2984,9 @@ def _khat_cards_caption(live_read: str) -> str:
 
     Args:
         live_read (str): What live sizing reads for k (_live_k_read):
-            _LIVE_K_READ, or _LIVE_TABLE_K_READ when the saved live defaults
-            hold a per-category k table.
+            _LIVE_K_READ, _LIVE_TABLE_K_READ when the saved live defaults
+            hold a per-category k table, or _LIVE_DAYS_K_READ when they hold
+            K by days values.
 
     Returns:
         str: The caption's <p>, under the Portfolio Performance cards.
@@ -4217,7 +4225,7 @@ def _khat_customdata(stat: dict | None) -> list[str]:
 
 
 def _section_khat(payload: dict | None, k_used: float | None, *,
-                  live_table: bool = False, catk: bool = False,
+                  live_read: str = _LIVE_K_READ, catk: bool = False,
                   model: bool = False) -> str:
     """
     Build the "Empirical k̂ by Category, Tag and Spread Band" section.
@@ -4259,10 +4267,8 @@ def _section_khat(payload: dict | None, k_used: float | None, *,
             could not be built; the section then says so and draws nothing.
         k_used (float | None): The run's interval discount, drawn as the
             reference line; None draws none.
-        live_table (bool): Keyword-only. True when the saved live defaults
-            hold a per-category k table: the intro then says live sizing
-            reads each pair's k from that table, never the saved k
-            (_live_k_read). False (default) names the saved k.
+        live_read (str): Keyword-only. What live sizing reads for k
+            (_live_k_read), which the intro names. Default: the saved k.
         catk (bool): Keyword-only. True on a page with the filter bar: with
             the payload, a hidden note under the intro ("catk-khat-note",
             _catk_note_html), which the page script fills and shows only at
@@ -4297,7 +4303,7 @@ def _section_khat(payload: dict | None, k_used: float | None, *,
         "category, whose figure the cards do not show. A bar rests on its entries, but "
         "entries of one event (a ladder's rungs) settle together, so its event count is "
         "the better measure of how much evidence it holds. Recommendation only: live "
-        f"sizing reads {_LIVE_TABLE_K_READ if live_table else _LIVE_K_READ}.</p>"
+        f"sizing reads {live_read}.</p>"
     )
     notice_style = "font-family:sans-serif;font-size:14px;color:#616161;"
     if payload is None:
@@ -6548,6 +6554,37 @@ def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | No
     return clause
 
 
+def _live_days_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | None) -> str:
+    """
+    Say what this page shows of saved live defaults that size from K by days values.
+
+    Added to the live-rule line after backtester._live_sizing_note's note of
+    those values, in place of _live_sizing_bar_clause: a live run gives each
+    pair the k of the days between its deadlines, which no k of the bar does.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep; its live_k_by_days holds the
+            saved values.
+        shown (tuple[int | None, bool] | None): As _live_sizing_bar_clause
+            takes it: None when this page does not show the live rule at all.
+
+    Returns:
+        str: Where the line shows the rule, that every scenario sizes each
+            pair at one k; then, when the page has the K by days section,
+            whether the values this run measured are the saved ones. ""
+            when neither applies.
+    """
+    clause = ("" if shown is None else "; every scenario the filter bar shows sizes each pair "
+              "at one k, so it shows this rule's other settings but not its sizing")
+    results = sweep.k_by_days
+    if results is not None and not isinstance(results, str):
+        digest = results.table.digest
+        clause += (f"; the {_K_BY_DAYS_TITLE} section below shows the values this run measured, "
+                   + ("which are the saved ones" if digest == sweep.live_k_by_days.digest
+                      else f"{digest}, not the saved ones"))
+    return clause
+
+
 def _sell_choice_in_bar(sweep: BacktestSweep, bar: dict | None, band_index: int | None,
                         tier_on: bool) -> str | None:
     """
@@ -6902,7 +6939,8 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     shows the rule's other settings but not its sizing (so the "Skip if
     closing within" and rebalancing clauses after it name the bar's
     choices at its one k), and, on a page with the Per-category k Table
-    section, points there. When the saved defaults
+    section, points there. K by days values are named the same way
+    (_live_days_clause). When the saved defaults
     rebalance held pairs or sell, which no primary does,
     it says so too, in that order (backtester._live_rebalance_note and
     _live_sell_note) and, where the page shows the rule, how the filter bar
@@ -7008,6 +7046,9 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
         # way, so the bar's k and Size cap are never named; the bar's
         # Per-category k "Yes" does, where the page offers it
         sizing = f"{note}{_live_table_clause(sweep, shown, offered=offered)}"
+    elif sweep.live_k_by_days is not None:
+        # Sized by the days between each pair's deadlines: no k of the bar either
+        sizing = f"{note}{_live_days_clause(sweep, shown)}"
     else:
         sizing = f"{note}{_live_sizing_bar_clause(sweep, bar, shown)}" if note else ""
     # Rebalancing and selling, which no primary does: each said whenever the
@@ -9802,7 +9843,11 @@ _SYNC_BLOCKED_TEXT = {
 # live runs at Yes still cap each trade at and a save keeps, is named by
 # "sync_catk_cap" ({runs}: the runs' cap, in the same words as {value}); so,
 # while Rebalance is on there, is a wait after a trade other than theirs, by
-# "sync_catk_wait". A choice on the bar changes on the Trading tab only the
+# "sync_catk_wait". K by days, which gives a live pair the k of the days
+# between its deadlines, has no control on the bar: while the Trading tab has
+# it on, "sync_days_on" says so and which choices here switch it off there
+# (those its values were measured with), and "sync_days_off" that one just
+# did. A choice on the bar changes on the Trading tab only the
 # settings the reader chose, so it keeps these. "sync_unshown" goes first
 # when the proposal could not be drawn (a chunk file that cannot be
 # loaded): the bar still shows the scenario before it, and the reader's
@@ -9825,6 +9870,11 @@ _SYNC_APPLY_TEXT = {
                       "page's per-category k figures are at {runs})"),
     "sync_catk_wait": ("{field} {value} (live runs at Yes still wait that long; this page's "
                        "per-category k figures wait {runs})"),
+    "sync_days_on": (f"{K_BY_DAYS_LABEL} Yes (every figure the bar shows is at one k; changing "
+                     "Spread band, Tier floors, an Exclude menu or how soon a pair may close "
+                     "here switches it off on the Trading tab)"),
+    "sync_days_off": (f"This switched {K_BY_DAYS_LABEL} off on the Trading tab: its values "
+                      "hold only for the settings they were measured with."),
     "sync_fields": {"catk": "Per-category k", "band": "Spread band", "tier": "Tier floors",
                     "k": "k", "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",
@@ -20626,7 +20676,9 @@ _FILTER_JS = r"""
   // changed, never a setting the bar cannot show. UNSHOWN: the last proposal
   // could not be drawn, so the bar still shows the scenario before it (the
   // note says so, and every setting counts as picked: applyFailed)
-  var TRADING = null, PICKED = {}, PENDING = {}, UNSHOWN = false;
+  // DAYSOFF: the last choice told switched K by days off on the Trading tab
+  // (refreshSync), which the red note says until another choice or proposal
+  var TRADING = null, PICKED = {}, PENDING = {}, UNSHOWN = false, DAYSOFF = false;
   // TOLD: how many choices the bar has told the tab page (kalshi-bar's seq).
   // The tab page sends each proposal back with the number of the last choice
   // it had heard (kalshi-apply's seq), so one with a lower number was sent
@@ -20651,13 +20703,17 @@ _FILTER_JS = r"""
   // out when the bar knows no proposal that names it. The live pair choice
   // (pair_choice, setting "pair") has no control on this bar, so no reader
   // picks it here and it always goes as the Trading tab has it: a change made
-  // on the bar never drops one picked there and not yet saved
+  // on the bar never drops one picked there and not yet saved. K by days
+  // (k_by_days, setting "kdays") has none either and goes the same way, but
+  // for a choice that would break what its values were measured with
+  // (breaksDays), per-category k and a model, beside which it goes as off
   var SYNC_FIELDS = [['category_k', 'catk'], ['model', 'modelon'], ['tier_floors', 'tier'],
                      ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
                      ['rebalance_wait_days', 'wait'], ['sell_at', 'sell'], ['sell_min_days', 'days'],
-                     ['buy_min_days_to_close', 'close'], ['pair_choice', 'pair']];
+                     ['buy_min_days_to_close', 'close'], ['pair_choice', 'pair'],
+                     ['k_by_days', 'kdays']];
   // PICK: the menus' ticks as last asked for (pickKey), so a click that
   // leaves them as they were redraws nothing
   var PICK = '|';
@@ -21094,6 +21150,7 @@ _FILTER_JS = r"""
       out.buy_min_days_to_close = 'off';
       out.sell_at = 'off';
       out.sell_min_days = 'off';
+      out.k_by_days = 'off';
       if (out.k === undefined) { out.k = k; }
     }
     if (out.rebalance === 'off') {
@@ -21125,6 +21182,8 @@ _FILTER_JS = r"""
     // with it moves a value its runs held: per-category k goes as off, as
     // the bar shows it, since the server refuses a table beside such a value
     if (out.category_k !== 'off' && breaksHeld(out, names.length)) { out.category_k = 'off'; }
+    // The Trading tab's K by days, likewise
+    if (daysOn(TRADING) && breaksDays(out, names)) { out.k_by_days = 'off'; }
     var q = [];
     SYNC_FIELDS.forEach(function(f) {
       if (out[f[0]] !== undefined) { q.push([f[0], out[f[0]]]); }
@@ -21154,6 +21213,38 @@ _FILTER_JS = r"""
       || !is('min_price_move', ['off']) || !is('sell_at', ['off'])
       || !is('sell_min_days', ['off']);
   }
+  // Whether a proposal (parseQuery's fields, or null) has K by days on
+  function daysOn(q) {
+    return q !== null && !!q.k_by_days && q.k_by_days[0] !== 'off';
+  }
+  // Whether these fields and excluded names ([field, name] pairs) move a
+  // setting the Trading tab's K by days values were measured with
+  // (config.KDaysRules): the tier floors, the spread band, "Skip if closing
+  // within" (0 and off alike) and what is excluded, in any order and any
+  // letter case. The Trading tab's own settings are the measured ones, since
+  // it takes the values with no others. A field only one side names counts as
+  // moved, so in doubt K by days goes off rather than on under other settings
+  function breaksDays(out, names) {
+    function moved(name) {
+      var theirs = TRADING[name] ? TRADING[name][0] : undefined;
+      var mine = out[name] === undefined ? undefined : String(out[name]);
+      if (mine === undefined || theirs === undefined) { return mine !== theirs; }
+      if (mine === theirs) { return false; }
+      var a = queryNumber(mine === 'off' ? '0' : mine);
+      return a === null || a !== queryNumber(theirs === 'off' ? '0' : theirs);
+    }
+    function folded(pairs) {
+      var seen = {};
+      pairs.forEach(function(p) { seen[p[0] + '=' + p[1].toLowerCase()] = true; });
+      return Object.keys(seen).sort().join('&');
+    }
+    var theirs = [];
+    ['exclude_category', 'exclude_tag'].forEach(function(field) {
+      (TRADING[field] || []).forEach(function(name) { theirs.push([field, name]); });
+    });
+    return ['tier_floors', 'spread_min', 'spread_max', 'buy_min_days_to_close'].some(moved)
+      || folded(names) !== folded(theirs);
+  }
   // The query's [field, value] pairs at Per-category k "Yes", whatever the
   // reader picked: category_k as the digest of the table this page's runs
   // read (D.catk_digest); model mode off (the server refuses a table beside
@@ -21169,13 +21260,13 @@ _FILTER_JS = r"""
   // trading page needs both. It does not need the wait, which is then left
   // out, so the server keeps the saved one. The live pair choice, which a
   // table leaves free, goes as the Trading tab has it too, and is left out
-  // the same way
+  // the same way. K by days goes as off: a pair takes its k from one of the two
   function catkPairs() {
     var band = D.bands[D.catk_band].value, theirs = TRADING || {};
     var ui = untilAt(SHOWN[6], SHOWN[10]);
     var out = {category_k: D.catk_digest, model: 'off', tier_floors: 'off', spread_min: band[0],
                spread_max: band[1], buy_min_days_to_close: 'off', min_price_move: 'off',
-               sell_at: 'off', sell_min_days: 'off',
+               sell_at: 'off', sell_min_days: 'off', k_by_days: 'off',
                rebalance: rebalanceOn(SHOWN[6]) ? 'on' : 'off',
                rebalance_min_days_to_maturity: ui > 0 ? D.maturity[ui - 1].value : 0};
     out.k = theirs.k ? theirs.k[0] : D.ks[parseInt(SHOWN[1], 10)].value;
@@ -21328,12 +21419,15 @@ _FILTER_JS = r"""
       window.parent.postMessage(message, origin);
     });
   }
-  // The red note on the Trading tab's proposal (TRADING): that the bar
+  // The red note on the Trading tab's proposal (TRADING): that the last
+  // choice switched its K by days off (DAYSOFF, D.text.sync_days_off), that
+  // the bar
   // could not draw it (UNSHOWN, D.text.sync_unshown), then each of its
   // settings the bar cannot show (missing, as wanted words them, in
   // D.text.sync_not_here); '' for neither
   function proposalNote(missing) {
     var out = [];
+    if (DAYSOFF) { out.push(D.text.sync_days_off); }
     if (UNSHOWN) { out.push(D.text.sync_unshown); }
     if (missing.length) {
       out.push(fill(D.text.sync_not_here, {items: missing.join(D.text.sync_join)}));
@@ -21362,7 +21456,9 @@ _FILTER_JS = r"""
       told = syncQuery();
       TOLD += 1;
       tell({type: 'kalshi-bar', query: told, seq: TOLD});
+      var had = daysOn(TRADING);
       TRADING = parseQuery(told);
+      DAYSOFF = had && !daysOn(TRADING);
       PICKED = {};
       UNSHOWN = false;
       if (closeAt(SHOWN[11], SHOWN[13], SHOWN[14]) !== null) { keepShut(); }
@@ -23694,6 +23790,8 @@ _FILTER_JS = r"""
              wt: waitSel.value, s: sellSel.value, d: daysSel.value, x: closeSel.value,
              catk: catkVal(), mon: modelVal(), mk: modelKind(), ex: [], tags: [],
              missing: missing};
+    // K by days, which the bar has no control for, named whatever else it shows
+    if (daysOn(q)) { missing.push(T.sync_days_on); }
     // Per-category k: off is No; the digest of the table this page's runs
     // read is Yes, on a page that offers it; any other table (an earlier
     // backtest's), or any table on a page that does not offer Yes, is named
@@ -24047,6 +24145,7 @@ _FILTER_JS = r"""
           || typeof m.query !== 'string') { return; }
       // Sent before the bar's latest choice reached the tab page
       if (typeof m.seq === 'number' && m.seq < TOLD) { return; }
+      DAYSOFF = false;
       applyQuery(m.query);
     });
   }
@@ -24673,10 +24772,9 @@ def generate_dashboard(
                                        and walked.off_cap_sweep is None))
         # Built after the bar, whose option texts it names (filter_data None: no bar)
         live_rule = _live_rule_html(sweep, bar=filter_data)
-        # Whether the saved live defaults size from a per-category k table: the
-        # captions that say what live sizing reads then name that table, never
-        # the saved k
-        live_table = _live_k_read(sweep) == _LIVE_TABLE_K_READ
+        # What live sizing reads for k, for the captions that say so: the saved
+        # k, or the per-category k table or K by days values saved in its place
+        live_read = _live_k_read(sweep)
 
         # Directly under the Period line, which it qualifies: the corpus holds
         # nothing settled after its assembly even though the period runs to today.
@@ -24749,7 +24847,7 @@ def generate_dashboard(
         # script shows at Per-category k "Yes")
         lambda: _section_performance(equity_df, trades, start_date, initial_balance,
                                      extra_kpis=khat_cards, kpi_notes=khat_notes,
-                                     risk_free=risk_free, live_table=live_table,
+                                     risk_free=risk_free, live_read=live_read,
                                      catk=filter_data is not None),
         lambda: _section_decomposition(trades, series_categories),
         lambda: _section_calibration(trades),
@@ -24762,7 +24860,7 @@ def generate_dashboard(
         # The same k-hat, broken down by category, tag and spread band — read
         # off the filter's base block, so it follows the filter bar like the
         # trade sections do (None when the filter could not be built)
-        lambda: _section_khat(filter_data, k_used, live_table=live_table,
+        lambda: _section_khat(filter_data, k_used, live_read=live_read,
                               catk=filter_data is not None, model=model_notes),
         # The per-category k table the run built, and how its forecast
         # scored; nothing at all when the sweep holds no per-category k

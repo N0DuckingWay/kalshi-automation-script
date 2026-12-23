@@ -1440,7 +1440,7 @@ class TestComputeTradeQuiet:
     def test_ast_the_quiet_check_catches_its_mutants(self):
         source = inspect.getsource(strategy)
         not_tradeable = ("    if not pair.tradeable:\n"
-                         "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                         "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                          "                       portfolio_value_cents=portfolio_value_cents, "
                          "level=info)\n")
         assert source.count(not_tradeable) == 1
@@ -3412,6 +3412,7 @@ class TestTimeSeriesKellyParity:
             ("strategy", "pair_k"): ["known_gap_days(pair)"],
             ("strategy", "_no_k_text"): ["known_gap_days(pair)"],
             ("strategy", "_log_no_size"): ["known_gap_days(pair)"],
+            ("strategy", "_priced_at_text"): ["known_gap_days(pair)"],
             ("seller", "_trim_one"): ["gap_days", "gap_days"],
             # A lone later leg's own days, which only K by days reads: None
             # where a live run could not count them either
@@ -3421,9 +3422,9 @@ class TestTimeSeriesKellyParity:
             ("backtester", "_k_by_days_results"): ["o.gap_days"],
             ("backtester", "_saved_forecasts"): ["days", "days", "days"],
             ("config", "held_pair_kelly_prob"): ["gap_days"],
-            # A k by category and band, a model's chance: neither reads them
-            ("config", "_k_cell_rises"): ["None", "None"],
-            ("config", "rebalance_change_warnings"): ["None", "None"],
+            # The k before and after a change, once for each group of days
+            ("config", "_k_cell_rises"): ["gap_days", "gap_days"],
+            # A model's chance, which reads no days
             ("main", "_log_model_scores"): ["None"],
         }
         readers = ("pair_interval_discount", "held_pair_kelly_prob", "pair_k_text")
@@ -4468,12 +4469,14 @@ class TestTimeSeriesKellyParity:
     # With them, the reader of the backtest's per-category k table file
     # (k_table.json), whose table a save can copy into the saved defaults:
     # defaults_server._backtest_table, the Trading tab's one read of it, is
-    # its only caller, so no live run reads that file
+    # its only caller, so no live run reads that file. The backtest's K by days
+    # file (k_by_days.json) likewise: only defaults_server._backtest_days reads it
     _DEFAULTS_READERS = {
         "live_defaults": frozenset({("main", "_resolve_live_settings")}),
         "read_saved_live_defaults": frozenset({("scheduler", "_check_live_defaults"),
                                                ("defaults_server", "_current_defaults")}),
         "read_k_table_file": frozenset({("defaults_server", "_backtest_table")}),
+        "read_k_by_days_file": frozenset({("defaults_server", "_backtest_days")}),
     }
 
     # The writer of the saved live defaults and the functions that may call it,
@@ -4646,6 +4649,7 @@ class TestTimeSeriesKellyParity:
             "CATEGORY_K",
             "MODEL",
             "PAIR_CHOICE",
+            "K_BY_DAYS",
         } | self._SAVED_FILE_INTERNALS
         # Every toggle constant config.live_settings() builds the toggles from is
         # forbidden, one per toggle, so a toggle added there cannot slip past
@@ -5613,7 +5617,7 @@ class TestTimeSeriesKellyParity:
         assert source.count(budget) == 1
         refusal = ("    if min_payoff <= PRICE_EPSILON:\n"
                    "        _log_no_size(pair, settings, level=info)\n"
-                   "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                   "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                    "                       portfolio_value_cents=portfolio_value_cents, "
                    "level=info)\n")
         assert source.count(refusal) == 1
@@ -5635,7 +5639,7 @@ class TestTimeSeriesKellyParity:
         resolve = "    settings = live_settings() if settings is None else settings\n"
         assert source.count(resolve) == 1
         not_tradeable = ("    if not pair.tradeable:\n"
-                         "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                         "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                          "                       portfolio_value_cents=portfolio_value_cents, "
                          "level=info)\n"
                          "        return None\n")
@@ -5677,7 +5681,7 @@ class TestTimeSeriesKellyParity:
                 type_refusal, '    if pair.pair_type != "time_series":\n        return None\n'),
             "the type refusal on the add-on line": source.replace(
                 type_refusal, '    if pair.pair_type != "time_series":\n'
-                "        _log_no_add_on(pair, holds_kelly_share=False,\n"
+                "        _log_no_add_on(pair, settings, holds_kelly_share=False,\n"
                 "                       portfolio_value_cents=portfolio_value_cents)\n"
                 "        return None\n"),
             "the type refusal after the settings": source.replace(type_refusal, "").replace(
@@ -9552,7 +9556,7 @@ def _one_k(k: float, cap: float) -> LiveSettings:
     """
     A run's settings with per-category k off: one k for every pair.
 
-    The eight toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
+    The nine toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
     are at those values, as _k_table_on's are, so at the same size cap the
     two differ only in the table and the run's k.
 
@@ -9655,7 +9659,7 @@ class TestOneKSizesAsPinned:
 class TestATableOfOneKSizesAsThatK:
     """A per-category k table whose every k is 0.55 (each category's cells,
     each band's and the overall one) sizes every pair exactly as a run k of
-    0.55 does with the same other settings: the eight toggles the table holds
+    0.55 does with the same other settings: the nine toggles the table holds
     fixed (config.CATEGORY_K_FIXED_TOGGLES) at those values on both sides,
     and the same size cap. TradeSpec's own == compares the specs, so every
     field matches exactly: for a pair in the category the table lists and one
@@ -9998,7 +10002,7 @@ def _model_on(cap: float, run_k: float = 0.9) -> LiveSettings:
             sized at it would show.
 
     Returns:
-        LiveSettings: The settings, with the six toggles model mode holds at
+        LiveSettings: The settings, with the seven toggles model mode holds at
             their fixed values.
     """
     return LiveSettings(**config.MODEL_FIXED_TOGGLES, interval_discount=run_k,

@@ -8872,8 +8872,10 @@ class TestTradingSync:
         known = {"category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
-                 "sell_at", "sell_min_days", "buy_min_days_to_close", "pair_choice"}
+                 "sell_at", "sell_min_days", "buy_min_days_to_close", "pair_choice", "k_by_days"}
         assert set(query) <= known
+        # K by days has no menu on this page either: off, as the Trading tab had it
+        assert query.get("k_by_days", "off") == "off"
         # The pair choice has no menu on this page, so it goes only as the
         # Trading tab spelled it
         assert query.get("pair_choice", "widest") in config.PAIR_CHOICES
@@ -16093,7 +16095,7 @@ class TestCategoryKScript:
             query = TestTradingSync._query(told[0])
             # The table, every value the runs held, the Rebalance choices
             # shown, and k, the cap and the wait as the Trading tab has them
-            assert query == {"category_k": table.digest, "model": "off", **held,
+            assert query == {"category_k": table.digest, "model": "off", "k_by_days": "off", **held,
                              "k": repr(data["ks"][0]["value"]),
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
@@ -26419,8 +26421,8 @@ class TestMixedSelection:
         # Model mode's query, its fields in the trading page's own order
         values = {"category_k": "off", "model": pin.digest, "tier_floors": "off",
                   "spread_min": "0", "spread_max": "1", "k": "0.8", "size_cap": "0.1",
-                  "buy_min_days_to_close": "off", "pair_choice": "widest", "sell_at": "off",
-                  "sell_min_days": "off"}
+                  "buy_min_days_to_close": "off", "pair_choice": "widest", "k_by_days": "off",
+                  "sell_at": "off", "sell_min_days": "off"}
         fixed = "&".join(f"{name}={values[name]}" for name in defaults_server._FIELDS
                          if name in values)
         for query, own in (
@@ -26489,6 +26491,169 @@ class TestMixedSelection:
         read, _ = defaults_server._proposal(defaults_server._params(raw), saved)
         assert read.pair_choice == "expected"
 
+    @staticmethod
+    def _days_proposal(data: dict, **changes) -> config.LiveSettings:
+        """
+        A Trading tab proposal the bar can show, with K by days on.
+
+        Args:
+            data (dict): The page's base block.
+            **changes: LiveSettings fields to change; the values' own rules
+                follow the changed settings.
+
+        Returns:
+            config.LiveSettings: The proposal, its values measured under its
+                own settings.
+        """
+        plain = _proposed(**{
+            "spread_band": tuple(data["bands"][0]["value"]), "tier_floors": True,
+            "interval_discount": data["ks"][-1]["value"], "size_cap": 0.2,
+            "rebalance": False, "pair_choice": "expected", **changes})
+        return dataclasses.replace(plain, k_by_days=make_k_by_days(
+            tier_floors=plain.tier_floors, spread_band=plain.spread_band,
+            buy_min_days_to_close=plain.buy_min_days_to_close,
+            exclude_categories=plain.exclude_categories, exclude_tags=plain.exclude_tags))
+
+    @staticmethod
+    def _days_read(raw: str, saved: config.LiveSettings,
+                   values: config.KByDays) -> config.LiveSettings:
+        """
+        The settings the Trading tab reads from a query the bar told.
+
+        Args:
+            raw (str): The query.
+            saved (config.LiveSettings): The saved live defaults.
+            values (config.KByDays): The values the backtest's file holds.
+
+        Returns:
+            config.LiveSettings: The proposal.
+        """
+        read, _ = defaults_server._proposal(
+            defaults_server._params(raw), saved,
+            days_file=defaults_server._TableFile(table=values, refusal=None))
+        return read
+
+    def test_k_by_days_not_yet_saved_survives_a_choice_that_keeps_its_rules(
+            self, monkeypatch, tmp_path):
+        # The Trading tab proposes K by days, which the saved defaults do not
+        # hold. The size cap and the set k are not settings its values were
+        # measured with, so choices there tell it back as it was
+        saved = config.save_live_defaults(_proposed(), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        data = TestFilterPage._data(page)
+        assert "K by days" not in page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+        proposal = self._days_proposal(data)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            *choose("flt-cap", 2), ["snap", "cap"], *choose("flt-k", 0), ["snap", "k"]],
+            strict=True, framed=True)
+        # Shown, the red note says the Trading tab has it on, since no figure
+        # of the bar's is at those values
+        text = data["text"]
+        assert _told(snaps["applied"]) == []
+        assert text["sync_days_on"] in _note(snaps["applied"])
+        for name, changes in (("cap", {"size_cap": data["caps"][2]["value"]}),
+                              ("k", {"size_cap": data["caps"][2]["value"],
+                                     "interval_discount": data["ks"][0]["value"]})):
+            [raw] = _told(snaps[name])
+            assert self._days_read(raw, saved, proposal.k_by_days) == dataclasses.replace(
+                proposal, **changes), name
+            assert text["sync_days_on"] in _note(snaps[name]), name
+            assert text["sync_days_off"] not in _note(snaps[name]), name
+
+    @pytest.mark.parametrize("select, value, changes", [
+        ("flt-tier", "off", {"tier_floors": False}), ("flt-band", 1, None)],
+        ids=["tier-floors", "spread-band"])
+    def test_a_choice_that_breaks_its_rules_switches_k_by_days_off_and_says_so(
+            self, monkeypatch, tmp_path, select, value, changes):
+        # On a page that ran the tier floors off too, so both menus are open
+        saved = config.save_live_defaults(_proposed(), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path, _kc_sweep_tiers())
+        data = TestFilterPage._data(page)
+        if changes is None:
+            changes = {"spread_band": tuple(data["bands"][1]["value"])}
+        proposal = self._days_proposal(data)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            *choose(select, value), ["snap", "broken"],
+            *choose(*(("flt-k", 0) if select == "flt-tier" else ("flt-cap", 2))),
+            ["snap", "next"]], strict=True, framed=True)
+        text = data["text"]
+        raw = _told(snaps["broken"])[-1]
+        assert TestTradingSync._query(raw)["k_by_days"] == "off"
+        # Every other setting is kept, the pair choice too, and the proposal
+        # opens rather than being refused
+        assert self._days_read(raw, saved, proposal.k_by_days) == dataclasses.replace(
+            proposal, k_by_days=None, **changes)
+        assert text["sync_days_off"] in _note(snaps["broken"])
+        assert text["sync_days_on"] not in _note(snaps["broken"])
+        # Said once: the next choice leaves it off without the note
+        raw = _told(snaps["next"])[-1]
+        assert TestTradingSync._query(raw)["k_by_days"] == "off"
+        assert "K by days" not in _note(snaps["next"])
+
+    def test_an_excluded_name_switches_k_by_days_off_unless_it_was_measured_so(
+            self, monkeypatch, tmp_path):
+        # Values measured with one category excluded: the same exclusion shown
+        # back keeps them, and one more name switches them off
+        series = {"KXQ0": ("Sports", ("Golf",)), "KXQ1": ("Health", ("Flu",)),
+                  "KXQ2": ("Politics", ("Elections",))}
+        saved = config.save_live_defaults(_proposed(), source="")
+        cats, pairs = _mix_axes(series)
+        page = _mix_page(monkeypatch, tmp_path, _counted_trades(series), series=series)
+        data = TestFilterPage._data(page)
+        point = {"interval_discount": data["ks"][0]["value"],
+                 "size_cap": data["caps"][0]["value"], "tier_floors": False}
+        proposal = self._days_proposal(data, exclude_categories=("sports",), **point)
+        golf = pairs.index(("Politics", "Elections"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            _tick_tag(golf), ["settle"], ["snap", "more"]], strict=True, framed=True)
+        assert "Sports" in cats
+        assert data["text"]["sync_days_on"] in _note(snaps["applied"])
+        read = self._days_read(_told(snaps["more"])[-1], saved, proposal.k_by_days)
+        # The category's one tag, so the bar sends the category whole
+        assert read.k_by_days is None
+        assert set(read.exclude_categories) == {"Politics", "Sports"} and not read.exclude_tags
+        assert data["text"]["sync_days_off"] in _note(snaps["more"])
+
+    def test_picking_per_category_k_switches_k_by_days_off_and_says_so(
+            self, monkeypatch, tmp_path):
+        sweep = _ck_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        proposal = self._days_proposal(
+            data, interval_discount=data["ks"][0]["value"], size_cap=data["caps"][0]["value"],
+            buy_min_days_to_close=None)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            ["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["settle"], ["snap", "yes"]],
+            strict=True, framed=True)
+        query = TestTradingSync._query(_told(snaps["yes"])[-1])
+        assert query["k_by_days"] == "off"
+        assert query["category_k"] == sweep.category_k.table.digest
+        assert data["text"]["sync_days_off"] in _note(snaps["yes"])
+
+    def test_k_by_days_the_bar_never_heard_is_left_out(self, monkeypatch, tmp_path):
+        # Before any proposal the field is left out: the server keeps the saved
+        # values, or refuses the choice in words that say to pick No first
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        data = TestFilterPage._data(page)
+        saved = config.save_live_defaults(self._days_proposal(data), source="")
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *TestUntilScript._choose("flt-cap", 2), ["snap", "cap"]],
+            strict=True, framed=True)
+        [raw] = _told(snaps["cap"])
+        assert "k_by_days" not in TestTradingSync._query(raw)
+        try:
+            read = self._days_read(raw, saved, None)
+        except ValueError as exc:
+            assert "K by days is on: pick No under K by days on the Trading tab first" in str(exc)
+        else:
+            assert read.k_by_days == saved.k_by_days
+
     def test_a_proposal_at_the_page_s_limit_can_still_be_saved(self):
         # A proposal whose fields come to exactly max_form_bytes as a browser
         # posts them, with names full of the characters a form encodes
@@ -26509,7 +26674,7 @@ class TestMixedSelection:
         model = [("category_k", "off"), ("model", pin.digest), ("tier_floors", "off"),
                  ("spread_min", "0"), ("spread_max", "1"), ("k", "0.8"), ("size_cap", "0.1"),
                  ("buy_min_days_to_close", "off"), ("pair_choice", "expected"),
-                 ("sell_at", "off"), ("sell_min_days", "off")]
+                 ("k_by_days", "off"), ("sell_at", "off"), ("sell_min_days", "off")]
         for base, saved_model in ((fixed_k, None), (model, pin)):
 
             def pairs_of(names, base=base):
@@ -28756,7 +28921,14 @@ class TestLiveRuleWithATable:
             f"Recommendation only: live sizing reads {dashboard._LIVE_TABLE_K_READ}.</p>")
         # The k-hat breakdown's intro, even when its data could not be built
         assert (f"sizing reads {dashboard._LIVE_TABLE_K_READ}." in
-                dashboard._section_khat(None, 0.75, live_table=True))
+                dashboard._section_khat(None, 0.75, live_read=dashboard._LIVE_TABLE_K_READ))
+        # With K by days saved, each pair's k comes from its values
+        days = dataclasses.replace(single, live_pair_choice="expected",
+                                   live_k_by_days=make_k_by_days())
+        assert dashboard._live_k_read(days) == dashboard._LIVE_DAYS_K_READ
+        assert "main.py --k-by-days / --no-k-by-days" in dashboard._LIVE_DAYS_K_READ
+        assert (f"sizing reads {dashboard._LIVE_DAYS_K_READ}." in
+                dashboard._section_khat(None, 0.75, live_read=dashboard._LIVE_DAYS_K_READ))
         assert dashboard._LIVE_TABLE_K_READ not in dashboard._section_khat(None, 0.75)
 
     def test_results_without_a_saved_table_change_nothing(self):

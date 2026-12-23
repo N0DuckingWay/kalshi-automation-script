@@ -89,11 +89,12 @@ def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, 
               min_price_move=None, rebalance_min_days_to_maturity=None,
               rebalance_wait_days=7, sell_at=None, sell_min_days=None,
               buy_min_days_to_close=None, category_k=None, model=None,
-              pair_choice="widest"):
+              pair_choice="widest", k_by_days=None):
     """A LiveSettings with every toggle named, defaulting to the pre-toggle
     values conftest's apply_pre_toggle_defaults pins (no rebalancing, a
     7-day wait after a trade, no selling, no "Skip if closing within",
-    per-category k off, model mode off, the "Widest gap" pair choice)."""
+    per-category k off, model mode off, the "Widest gap" pair choice, K by
+    days off)."""
     return LiveSettings(tier_floors=tier_floors, spread_band=spread_band,
                         interval_discount=interval_discount, size_cap=size_cap,
                         exclude_categories=exclude_categories, exclude_tags=exclude_tags,
@@ -102,7 +103,7 @@ def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, 
                         rebalance_wait_days=rebalance_wait_days,
                         sell_at=sell_at, sell_min_days=sell_min_days,
                         buy_min_days_to_close=buy_min_days_to_close, category_k=category_k,
-                        model=model, pair_choice=pair_choice)
+                        model=model, pair_choice=pair_choice, k_by_days=k_by_days)
 
 
 # A model pin (model mode) of each part: the kind, the file's bare name and its
@@ -1619,15 +1620,20 @@ class TestLiveSettings:
         monkeypatch.setattr(config, "SELL_MIN_DAYS", 3)
         monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 3)
         monkeypatch.setattr(config, "PAIR_CHOICE", config.PAIR_CHOICE_EXPECTED)
+        # Values measured under exactly the rules set above
+        days = make_k_by_days(tier_floors=True, spread_band=(0.1, 0.6),
+                              buy_min_days_to_close=3, exclude_categories=("Economics",),
+                              exclude_tags=("Oil & Gas",))
+        monkeypatch.setattr(config, "K_BY_DAYS", days)
         expected = _settings(True, (0.1, 0.6), 0.6, 0.35,
                              ("Economics",), ("Oil & Gas",),
                              rebalance=True, min_price_move=0.10,
                              rebalance_min_days_to_maturity=7, rebalance_wait_days=2,
                              sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3,
-                             pair_choice="expected")
+                             pair_choice="expected", k_by_days=days)
         assert live_settings() == expected
-        # A minimum needs rebalancing on, a per-category k table needs eight
-        # of these at fixed values and model mode six, so those three are
+        # A minimum needs rebalancing on, a per-category k table needs nine
+        # of these at fixed values and model mode seven, so those three are
         # checked apart
         assert all(getattr(expected, name) != getattr(shipped, name)
                    for name in config.LIVE_TOGGLE_FIELDS
@@ -1644,7 +1650,7 @@ class TestLiveSettings:
                                 ("TRADE_EXCLUDE_CATEGORIES", None),
                                 ("TRADE_EXCLUDE_TAGS", None), ("MIN_PRICE_MOVE", None),
                                 ("SELL_AT", None), ("SELL_MIN_DAYS", None),
-                                ("BUY_MIN_DAYS_TO_CLOSE", None)):
+                                ("BUY_MIN_DAYS_TO_CLOSE", None), ("K_BY_DAYS", None)):
             monkeypatch.setattr(config, constant, value)
         assert live_settings().category_k == table
         # Model mode, with the toggles it holds at their fixed values
@@ -1676,6 +1682,7 @@ class TestLiveSettings:
             category_k=config.CATEGORY_K,
             model=config.MODEL,
             pair_choice=config.PAIR_CHOICE,
+            k_by_days=config.K_BY_DAYS,
         )
         assert type(s.tier_floors) is bool and type(s.rebalance) is bool
 
@@ -1773,14 +1780,16 @@ class TestLiveSettings:
         assert s.model is None
         # The pair choice has no "off" either: it defaults to "Widest gap"
         assert s.pair_choice == config.PAIR_CHOICE_WIDEST == "widest"
+        assert s.k_by_days is None
         # Defaulted and last of the toggles, after the four required ones;
         # origin, not a toggle, comes after them
         assert list(config.LIVE_TOGGLE_FIELDS)[:4] == [
             "tier_floors", "spread_band", "interval_discount", "size_cap"]
-        assert list(config.LIVE_TOGGLE_FIELDS)[-12:] == [
+        assert list(config.LIVE_TOGGLE_FIELDS)[-13:] == [
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at",
-            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "pair_choice"]
+            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "pair_choice",
+            "k_by_days"]
         assert [f.name for f in dataclasses.fields(LiveSettings)][-1] == "origin"
         assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
                             size_cap=0.2, exclude_categories=("Sports",),
@@ -3706,7 +3715,7 @@ class TestDescribeLiveSettings:
             "rebalance no | min price movement any | rebalance until maturity | "
             "wait after a trade 7 days | sell at off | min days to maturity any | "
             "skip if closing within off | per-category k off | model off | "
-            "pair choice Widest gap")
+            "pair choice Widest gap | K by days off")
         assert config.describe_live_settings(s) == config.describe_live_settings(s, s)
 
     def test_the_shipped_values_render_with_no_mark(self):
@@ -3720,10 +3729,13 @@ class TestDescribeLiveSettings:
     # two depart by turning off. A k table needs the tier floors off and no
     # selling (config.CATEGORY_K_FIXED_TOGGLES), so per-category k departs from
     # _K_REFERENCE instead (_reference_for); so does model mode, whose fixed
-    # toggles (config.MODEL_FIXED_TOGGLES) _K_REFERENCE holds too
+    # toggles (config.MODEL_FIXED_TOGGLES) _K_REFERENCE holds too. K by days
+    # needs the "Highest expected return" pair choice (_DAYS_REFERENCE)
     _REFERENCE = _settings(sell_at=0.85, rebalance=True)
     _K_REFERENCE = _settings(tier_floors=False, rebalance=True)
+    _DAYS_REFERENCE = _settings(pair_choice="expected", rebalance=True)
     _K_TABLE = make_k_table()
+    _DAYS = make_k_by_days()
     _DEPARTURES = {
         "tier_floors": (False, "tier floors off (config: on)"),
         "spread_band": ((0.1, 1.0), "spread band 0.1-1 (config: none)"),
@@ -3745,6 +3757,8 @@ class TestDescribeLiveSettings:
                           "(config: off)"),
         "pair_choice": ("expected",
                         "pair choice Highest expected return (config: Widest gap)"),
+        "k_by_days": (_DAYS, f"K by days on (values {_DAYS.digest}, 0-7 days 0.450, "
+                             "8-15 days 0.900, 16-30 days 0.600) (config: off)"),
     }
 
     @classmethod
@@ -3757,8 +3771,10 @@ class TestDescribeLiveSettings:
 
         Returns:
             LiveSettings: _K_REFERENCE for per-category k and model mode,
-                else _REFERENCE.
+                _DAYS_REFERENCE for K by days, else _REFERENCE.
         """
+        if name == "k_by_days":
+            return cls._DAYS_REFERENCE
         return cls._K_REFERENCE if name in ("category_k", "model") else cls._REFERENCE
 
     def test_every_field_has_a_departure_row(self):
@@ -3774,7 +3790,7 @@ class TestDescribeLiveSettings:
             "rebalance no | min price movement any | rebalance until maturity | "
             "wait after a trade 7 days | sell at off | min days to maturity any | "
             "skip if closing within off | per-category k off | model off | "
-            "pair choice Widest gap")
+            "pair choice Widest gap | K by days off")
         for name in config.LIVE_TOGGLE_FIELDS:
             value, mark = self._DEPARTURES[name]
             reference = self._reference_for(name)
@@ -3839,7 +3855,7 @@ class TestDescribeLiveSettings:
         line = config.describe_live_settings(_settings(sell_at=0.85, sell_min_days=7))
         assert line.endswith("sell at 85% of potential profit | min days to maturity 7 | "
                              "skip if closing within off | per-category k off | model off | "
-                             "pair choice Widest gap")
+                             "pair choice Widest gap | K by days off")
 
     def test_skip_if_closing_within_renders_off_or_its_days(self):
         # Followed only by per-category k, model mode and the pair choice: None is "off",
@@ -3848,17 +3864,18 @@ class TestDescribeLiveSettings:
             line = config.describe_live_settings(_settings(buy_min_days_to_close=days))
             assert line.endswith(f"| min days to maturity any | skip if closing within {text} "
                                  "| per-category k off | model off | "
-                                 "pair choice Widest gap")
+                                 "pair choice Widest gap | K by days off")
         # The mark names the reference's value, and only this field departs
         ref = _settings(buy_min_days_to_close=7)
         line = config.describe_live_settings(_settings(), ref)
         assert line.endswith("skip if closing within off (config: 7 days) | per-category k off | "
-                             "model off | pair choice Widest gap")
+                             "model off | pair choice Widest gap | K by days off")
         assert line.count("(config:") == 1
         saved = dataclasses.replace(ref, origin=_SAVED_ORIGIN)
         line = config.describe_live_settings(_settings(buy_min_days_to_close=14), saved)
         assert line.endswith("skip if closing within 14 days (default: 7 days) | "
-                             "per-category k off | model off | pair choice Widest gap")
+                             "per-category k off | model off | pair choice Widest gap | "
+                             "K by days off")
 
     def test_k_renders_exactly(self):
         # 0.751 and 0.75 must never print alike: a departure would read as none
@@ -3877,7 +3894,7 @@ class TestDescribeLiveSettings:
         assert "| k 0.6 (config: 0.75) (unused: per-category k on) | per-trade cap" in line
         assert line.endswith(f"| per-category k on (table {table.digest}, 2 categories, "
                              "k 0.30-1.00) (config: off) | model off | "
-                             "pair choice Widest gap")
+                             "pair choice Widest gap | K by days off")
         assert line.count("(config:") == 2
         assert line.count("unused") == 1
         assert "| k 0.6 (unused: per-category k on) | per-trade cap" in (
@@ -3906,13 +3923,14 @@ class TestDescribeLiveSettings:
         line = config.describe_live_settings(on, off)
         assert "| k 0.6 (unused: model mode on) | per-trade cap" in line
         assert line.endswith(f"| per-category k off | model XGBoost (file {_PIN_FILE}, "
-                             "fingerprint 1a2b3c4d…) (config: off) | pair choice Widest gap")
+                             "fingerprint 1a2b3c4d…) (config: off) | pair choice Widest gap | "
+                             "K by days off")
         assert line.count("(config:") == 1 and line.count("unused") == 1
         # With the mode off the k row carries no note, whatever the reference holds
         line = config.describe_live_settings(off, on)
         assert "unused" not in line and line.endswith(
             f"| model off (config: XGBoost (file {_PIN_FILE}, fingerprint 1a2b3c4d…)) | "
-            "pair choice Widest gap")
+            "pair choice Widest gap | K by days off")
         # Each kind prints by its page name, and two files print differently
         for kind, name in config.MODEL_NAMES.items():
             pin = _pin(kind=kind, file=f"{kind}-20261216T093000Z-1a2b3c4d.joblib")
@@ -3940,7 +3958,7 @@ class TestDescribeLiveSettings:
                         "min price movement any | rebalance until maturity | "
                         "wait after a trade 7 days | sell at off | min days to maturity any | "
                         "skip if closing within off | per-category k off | model off | "
-                        "pair choice Widest gap")
+                        "pair choice Widest gap | K by days off")
 
     def test_a_filter_renders_its_names_and_none_for_none(self):
         # Each field renders the run's value, then config's in the mark; None is
@@ -3985,7 +4003,7 @@ class TestDescribeLiveSettings:
             "rebalance no | min price movement any | rebalance until maturity | "
             "wait after a trade 7 days | sell at off | min days to maturity any | "
             "skip if closing within off | per-category k off | model off | "
-            "pair choice Widest gap")
+            "pair choice Widest gap | K by days off")
         assert "(config:" not in line
         # Every field's mark follows the reference's origin, one mark per departure
         for name in config.LIVE_TOGGLE_FIELDS:
@@ -4677,7 +4695,8 @@ class TestPreToggleDefaults:
         "TIME_SERIES_INTERVAL_PROB_DISCOUNT", "BUDGET_FRACTION",
         "TRADE_EXCLUDE_CATEGORIES", "TRADE_EXCLUDE_TAGS", "REBALANCE", "MIN_PRICE_MOVE",
         "REBALANCE_MIN_DAYS_TO_MATURITY", "REBALANCE_MIN_DAYS_SINCE_TRADE", "SELL_AT",
-        "SELL_MIN_DAYS", "BUY_MIN_DAYS_TO_CLOSE", "CATEGORY_K", "MODEL", "PAIR_CHOICE"})
+        "SELL_MIN_DAYS", "BUY_MIN_DAYS_TO_CLOSE", "CATEGORY_K", "MODEL", "PAIR_CHOICE",
+        "K_BY_DAYS"})
 
     @classmethod
     def _by_value_binders(cls, directory: pathlib.Path) -> list[tuple[str, str, str]]:
@@ -4705,13 +4724,14 @@ class TestPreToggleDefaults:
         monkeypatch.setattr(config, "MODEL", _pin())
         monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
         monkeypatch.setattr(config, "PAIR_CHOICE", config.PAIR_CHOICE_EXPECTED)
+        monkeypatch.setattr(config, "K_BY_DAYS", make_k_by_days())
         apply_pre_toggle_defaults(monkeypatch)
         assert live_settings() == LiveSettings(
             tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.20,
             exclude_categories=None, exclude_tags=None, rebalance=False,
             min_price_move=None, rebalance_min_days_to_maturity=None, rebalance_wait_days=7,
             sell_at=None, sell_min_days=None, buy_min_days_to_close=None, category_k=None,
-            pair_choice="widest")
+            pair_choice="widest", k_by_days=None)
         for module, bound, toggle in binders:
             assert getattr(importlib.import_module(f"kalshi_betting.{module}"), bound) == (
                 getattr(config, toggle)), (module, toggle)
@@ -4999,29 +5019,30 @@ class TestLiveSettingsOrigin:
         assert dataclasses.replace(s, size_cap=0.35).origin == _SAVED_ORIGIN
         assert dataclasses.replace(s, exclude_categories=("Sports",)).origin == _SAVED_ORIGIN
 
-    def test_only_the_origin_and_the_backtest_s_k_by_days_are_no_toggles(self):
-        # The two fields equality leaves out: LIVE_TOGGLE_FIELDS is every other one
-        assert [f.name for f in dataclasses.fields(LiveSettings) if not f.compare] == [
-            "k_by_days", "origin"]
+    def test_only_the_origin_is_no_toggle(self):
+        # The one field equality leaves out: LIVE_TOGGLE_FIELDS is every other one
+        assert [f.name for f in dataclasses.fields(LiveSettings) if not f.compare] == ["origin"]
 
-    def test_the_toggle_fields_are_the_sixteen(self):
+    def test_the_toggle_fields_are_the_seventeen(self):
         assert config.LIVE_TOGGLE_FIELDS == (
             "tier_floors", "spread_band", "interval_discount", "size_cap",
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at",
-            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "pair_choice")
-        assert len(config.LIVE_TOGGLE_FIELDS) == 16
-        # The ten a saved file may leave out, in field order, at the end
+            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "pair_choice",
+            "k_by_days")
+        assert len(config.LIVE_TOGGLE_FIELDS) == 17
+        # The eleven a saved file may leave out, in field order, at the end
         assert config._OPTIONAL_TOGGLES == ("rebalance", "min_price_move",
                                             "rebalance_min_days_to_maturity",
                                             "rebalance_wait_days", "sell_at",
                                             "sell_min_days", "buy_min_days_to_close",
-                                            "category_k", "model", "pair_choice")
+                                            "category_k", "model", "pair_choice",
+                                            "k_by_days")
         assert config._TOGGLE_DEFAULTS == {
             "rebalance": False, "min_price_move": None,
             "rebalance_min_days_to_maturity": None, "rebalance_wait_days": 7,
             "sell_at": None, "sell_min_days": None, "buy_min_days_to_close": None,
-            "category_k": None, "model": None, "pair_choice": "widest"}
+            "category_k": None, "model": None, "pair_choice": "widest", "k_by_days": None}
         # Two of them a file that leaves them out reads as something other
         # than off: "Skip if closing within" and the wait after a trade read
         # as 7 days there
@@ -5047,7 +5068,7 @@ class TestLiveSettingsOrigin:
         assert [name for names, _ in config._RETIREMENTS for name in names] == list(
             config._RETIRED_TOGGLES)
         assert [f.name for f in dataclasses.fields(LiveSettings)] == [
-            *config.LIVE_TOGGLE_FIELDS, "k_by_days", "origin"]
+            *config.LIVE_TOGGLE_FIELDS, "origin"]
 
     def test_every_toggle_count_the_package_states_is_the_number_of_toggles(self):
         # Wherever a module's comments, docstrings or messages count the toggles
@@ -5264,7 +5285,7 @@ class TestSavedLiveDefaults:
         assert '"exclude_categories": ["Sports"],' in text and '"exclude_tags": ["Basketball"],\n' in text
         # "Skip if closing within" off is written as null, last
         assert text.endswith('"buy_min_days_to_close": null\n  }\n}\n')
-        # No same-title cap is written: the file holds the fifteen toggles' names only
+        # No same-title cap is written: the file holds the toggles' names only
         assert "same_title_size_cap" not in text
 
     def test_the_written_text_is_pinned(self, monkeypatch):
@@ -5444,7 +5465,7 @@ class TestSavedLiveDefaults:
                             sell_min_days=3),
     ])
     def test_the_writer_never_writes_a_retired_key(self, settings):
-        # Only the fifteen toggles' names reach the file, so a save always
+        # Only the toggles' names reach the file, so a save always
         # writes a file every live run reads
         config.save_live_defaults(settings, source="")
         record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
@@ -6008,7 +6029,8 @@ class TestSavedLiveDefaults:
             (_text(_with_toggles(exclude_tags=_DROP)),
              "(rebalance, min_price_move, rebalance_min_days_to_maturity, "
              "rebalance_wait_days, sell_at, sell_min_days, buy_min_days_to_close, "
-             "category_k, model, pair_choice may be left out, and then each reads as off, "
+             "category_k, model, pair_choice, k_by_days may be left out, and then each reads "
+             "as off, "
              "except rebalance_wait_days, which reads as 7, buy_min_days_to_close, which "
              "reads as 7, and pair_choice, which reads as widest)"),
             (_text(_with_toggles(rebalance_wait_days=True)),
@@ -6774,14 +6796,15 @@ class TestPerCategoryKToggle:
         with pytest.raises(ValueError, match=re.escape(
                 "per-category k needs tier_floors False, spread_band (0.0, 1.0), "
                 "exclude_categories None, exclude_tags None, min_price_move None, "
-                "sell_at None, sell_min_days None, buy_min_days_to_close None; got ")) as err:
+                "sell_at None, sell_min_days None, buy_min_days_to_close None, k_by_days None; "
+                "got ")) as err:
             _yes_settings(**changes)
         got = str(err.value).split("; got ", 1)[1]
         assert f"{named} " in got
         # Every held toggle is named, so this list must name each one tested
         assert set(config.CATEGORY_K_FIXED_TOGGLES) == {
             "tier_floors", "spread_band", "exclude_categories", "exclude_tags",
-            "min_price_move", "sell_at", "sell_min_days", "buy_min_days_to_close"}
+            "min_price_move", "sell_at", "sell_min_days", "buy_min_days_to_close", "k_by_days"}
 
     def test_two_held_toggles_are_both_named(self):
         with pytest.raises(ValueError, match=re.escape(
@@ -7537,13 +7560,14 @@ class TestModelModeToggle:
     def test_each_fixed_toggle_is_refused_by_name(self, changes, named):
         with pytest.raises(ValueError, match=re.escape(
                 "model mode needs tier_floors False, spread_band (0.0, 1.0), sell_at None, "
-                "sell_min_days None, buy_min_days_to_close None, category_k None; got ")) as err:
+                "sell_min_days None, buy_min_days_to_close None, category_k None, "
+                "k_by_days None; got ")) as err:
             _model_settings(**changes)
         got = str(err.value).split("; got ", 1)[1]
         assert f"{named} " in got
         assert set(config.MODEL_FIXED_TOGGLES) == {
             "tier_floors", "spread_band", "sell_at", "sell_min_days",
-            "buy_min_days_to_close", "category_k"}
+            "buy_min_days_to_close", "category_k", "k_by_days"}
 
     def test_two_fixed_toggles_are_both_named(self):
         with pytest.raises(ValueError, match=re.escape(
@@ -7699,6 +7723,7 @@ class TestModelModeToggle:
         # The run's flags end with the pin's compact JSON, which reads back equal
         argv = config.live_settings_argv(on)
         flag = argv[-1]
+        assert "--no-k-by-days" in argv
         assert flag.startswith("--model=") and " " not in flag
         assert config.model_pin_from_json(flag.removeprefix("--model=")) == _pin()
         assert argv[-2] == "--no-category-k"
@@ -8422,19 +8447,19 @@ class TestSameTitleCapRetirement:
                 continue
             assert getattr(err.proposal, name) == (
                 tuple(value) if isinstance(value, list) else value), name
-        # ... the two sell settings, per-category k and model mode it leaves
-        # out read as off, the pair choice as "Widest gap", and "Skip if
+        # ... the two sell settings, per-category k, model mode and K by days it
+        # leaves out read as off, the pair choice as "Widest gap", and "Skip if
         # closing within" and the wait after a trade, which it leaves out
         # too, as 7 days each
         assert err.proposal.sell_at is None and err.proposal.sell_min_days is None
         assert err.proposal.category_k is None and err.proposal.model is None
-        assert err.proposal.pair_choice == "widest"
+        assert err.proposal.pair_choice == "widest" and err.proposal.k_by_days is None
         assert err.proposal.buy_min_days_to_close == 7
         assert err.proposal.rebalance_wait_days == 7
         assert set(settings) - {"same_title_size_cap"} | {
             "sell_at", "sell_min_days", "rebalance_wait_days",
             "buy_min_days_to_close", "category_k", "model",
-            "pair_choice"} == set(config.LIVE_TOGGLE_FIELDS)
+            "pair_choice", "k_by_days"} == set(config.LIVE_TOGGLE_FIELDS)
         assert err.proposal.origin == (
             "live_defaults.json, saved 2026-11-09T22:38:14Z from backtest dashboard for "
             "2024-01-01 to 2026-11-05")
@@ -8706,6 +8731,7 @@ class TestLiveSettingsChanges:
             ("per-category k", "off", "off", False),
             ("model", "off", "off", False),
             ("pair choice", "Widest gap", "Widest gap", False),
+            ("K by days", "off", "off", False),
         ]
 
     def test_changed_flags_exactly_the_fields_that_differ(self):
@@ -8726,11 +8752,11 @@ class TestLiveSettingsChanges:
 
     def test_no_current_defaults_changes_every_row(self):
         rows = config.live_settings_changes(None, config.LIVE_DEFAULTS_SEED)
-        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 16
+        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 17
         assert all(old == "—" and changed for _, old, _, changed in rows)
         assert [new for _, _, new, _ in rows] == [
             "off", "0-0.5", "0.8", "10%", "none", "none", "yes", "any", "maturity",
-            "7 days", "off", "any", "7 days", "off", "off", "Widest gap"]
+            "7 days", "off", "any", "7 days", "off", "off", "Widest gap", "off"]
         # No row names a same-title cap
         assert not any("same-title" in label for label, *_ in rows)
 
@@ -8824,8 +8850,9 @@ class TestLiveSettingsChanges:
         # With nothing saved, every row is the proposal's value, noted
         rows = config.live_settings_changes(None, on)
         assert rows[2] == ("k", "—", "0.8 (unused: per-category k on)", True)
-        assert rows[-3:] == [("per-category k", "—", named, True), ("model", "—", "off", True),
-                             ("pair choice", "—", "Widest gap", True)]
+        assert rows[-4:] == [("per-category k", "—", named, True), ("model", "—", "off", True),
+                             ("pair choice", "—", "Widest gap", True),
+                             ("K by days", "—", "off", True)]
         # The rows are still the "Live settings:" line's words
         assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
             off, on)] == config.describe_live_settings(on).split(" | ")
@@ -8848,6 +8875,29 @@ class TestLiveSettingsChanges:
         rows = config.live_settings_changes(on, dataclasses.replace(on, model=other))
         assert [row for row in rows if row[3]] == [
             ("model", named, f"Logit (file {other.file}, fingerprint 1a2b3c4d…)", True)]
+        # The rows are still the "Live settings:" line's words
+        assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
+            off, on)] == config.describe_live_settings(on).split(" | ")
+
+    def test_turning_k_by_days_on_shows_as_its_row_and_marks_k_unused(self):
+        # With K by days on each pair is sized, added to and trimmed at its
+        # group's k, so the side that has it on notes the run's k unused; the
+        # note is no change, as with per-category k
+        on = _days_settings(rebalance=True, interval_discount=0.8)
+        off = dataclasses.replace(on, k_by_days=None)
+        named = (f"on (values {on.k_by_days.digest}, 0-7 days 0.450, 8-15 days 0.900, "
+                 "16-30 days 0.600)")
+        rows = config.live_settings_changes(off, on)
+        assert rows[2] == ("k", "0.8", "0.8 (unused: K by days on)", False)
+        assert [row for row in rows if row[3]] == [("K by days", "off", named, True)]
+        rows = config.live_settings_changes(on, off)
+        assert rows[2] == ("k", "0.8 (unused: K by days on)", "0.8", False)
+        assert [row for row in rows if row[3]] == [("K by days", named, "off", True)]
+        # New values are a change of that row alone, told apart by their name
+        other = make_k_by_days(built_from="a later backtest")
+        rows = config.live_settings_changes(on, dataclasses.replace(on, k_by_days=other))
+        [(label, old, new, _)] = [row for row in rows if row[3]]
+        assert label == "K by days" and old == named and old != new
         # The rows are still the "Live settings:" line's words
         assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
             off, on)] == config.describe_live_settings(on).split(" | ")
@@ -9099,9 +9149,9 @@ class TestKByDays:
         # The line names that k and where it came from, or nothing to name
         assert config.pair_k_text(settings, None, 0.25, gap_days=days) == {
             None: None,
-            0.45: "k 0.45 (0-7 days between deadlines: the group's own k)",
-            0.9: "k 0.90 (8-15 days between deadlines: the group's own k)",
-            0.6: "k 0.60 (16-30 days between deadlines: the k of all pairs, as the group has "
+            0.45: "k 0.450 (0-7 days between deadlines: the group's own k)",
+            0.9: "k 0.900 (8-15 days between deadlines: the group's own k)",
+            0.6: "k 0.600 (16-30 days between deadlines: the k of all pairs, as the group has "
                  "too few or none that lost)"}[k]
 
     def test_the_set_k_and_the_mid_spread_play_no_part_while_it_is_on(self):
@@ -9159,9 +9209,10 @@ class TestKByDays:
     def test_one_source_of_k_at_a_time(self):
         for fixed, source, words in (
                 (config.CATEGORY_K_FIXED_TOGGLES, {"category_k": make_k_table()}, "per-category k"),
-                (config.MODEL_FIXED_TOGGLES, {"model": make_model_pin()}, "a trained model")):
-            with pytest.raises(ValueError, match=f"^K by days and {words} each give a pair its k"):
-                _days_settings(**fixed, **source)
+                (config.MODEL_FIXED_TOGGLES, {"model": make_model_pin()}, "model mode")):
+            with pytest.raises(ValueError, match=(
+                    f"^{words} needs .*k_by_days None; got .*k_by_days KByDays\\(")):
+                _days_settings(**{**fixed, "k_by_days": make_k_by_days()}, **source)
 
     def test_excluded_names_match_in_any_order_and_case(self):
         table = make_k_by_days(exclude_categories=("Sports", "Politics"), exclude_tags=("Soccer",))
@@ -9177,8 +9228,9 @@ class TestKByDays:
         assert off.rules.same_event_ladders is False
         assert _days_settings(off).k_by_days is off
 
-    def test_it_is_no_live_setting(self):
-        assert "k_by_days" not in config.LIVE_TOGGLE_FIELDS
+    def test_the_seed_and_config_py_are_off(self):
+        assert config.K_BY_DAYS is None
+        assert config.LIVE_DEFAULTS_SEED.k_by_days is None
         assert config.live_settings().k_by_days is None
 
     @pytest.mark.parametrize("changes, words", [
@@ -9242,8 +9294,8 @@ class TestKByDays:
         assert make_k_by_days().digest == make_k_by_days().digest
         assert re.fullmatch(r"[0-9a-f]{16}", make_k_by_days().digest)
         assert make_k_by_days((0.46, 0.9, None)).digest != make_k_by_days().digest
-        assert repr(make_k_by_days()) == (f"KByDays({make_k_by_days().digest}, 0-7 days 0.45, "
-                                          "8-15 days 0.90, 16-30 days 0.60)")
+        assert repr(make_k_by_days()) == (f"KByDays({make_k_by_days().digest}, 0-7 days 0.450, "
+                                          "8-15 days 0.900, 16-30 days 0.600)")
 
     def test_a_table_too_long_to_read_back_is_refused(self):
         with pytest.raises(ValueError, match="over the 32768-byte limit"):
