@@ -315,6 +315,11 @@ config.py (constants), _http.py (retry + raw-response fetch + one-line error tex
                                backtest.py and model_lab.py's own command
                                line start a training)
 
+    config.py, model_lab.py, pair_db.py, pair_features.py ──→ scripts/model_weight_test.py
+                              (run by hand: tests whether the models forecast
+                               better when long-lived pairs do not dominate
+                               their training rows; it saves no model)
+
     (historical.py also imports auth.py's build_client for its own client
      builders, _http.py directly for its raw signed GETs, and scanner.py's
      event_series so the event-title lookup budget's combo test agrees with
@@ -1188,6 +1193,9 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     one runs code, so never load one from anywhere else
   kalshi_model_lab.log            ← Model training's log, from a backtest run's training and
                                     from the command line alike (auto-created, gitignored)
+  model_weight_test/              ← What scripts/model_weight_test.py writes: its copy of the
+                                    pair database, its forecasts, every purchase and its report
+                                    (auto-created, gitignored; may be deleted)
   backtest_cache/                ← Disk cache for historical data
     series_categories.json        ← Kalshi's category + tags per series (dashboard breakdowns, the
                                     live category/tag filter and per-category k's filing, live and
@@ -3417,6 +3425,12 @@ python3 -m kalshi_betting.model_lab --show-pins
 The first command trains four kinds of model (logistic regression, random forest, XGBoost and a small neural network) on the pair database already on disk (`pair_data.sqlite`, or `--db`), each forecasting from one hour's prices, volumes and other columns of the pair database the chance that a pair pays, and tests them month by month: each tested month's model learns only from pairs whose outcome was known before that month began, and is scored on that month's hours. It then builds a final model of each kind from every pair known by the last day of data. It makes no request to Kalshi and runs no backtest. It writes into `models/` in the repo root (or `--out`): each kind's final model file, `manifest.json` listing them, the kept forecasts (`predictions.sqlite`) and each tested month's models; a later run trains again only the months whose data or settings changed. Its lines go to the terminal and to `kalshi_model_lab.log`, and it ends by printing each kind's final model file, or why that kind has none, the files' paths, its time and its peak memory. It exits 0 when at least one kind has a final model and 1 when none has or the training failed. Every full backtest run trains the models the same way before its sweep (see [Backtest](#backtest)), so this command is for training them without a backtest. On the real pair database of 17 December 2026 (3,209 pairs) the first run took 503 seconds with at most 1,270 MiB of memory, and a second run with nothing new 65 seconds.
 
 `--show-pins` trains nothing: for each kind it prints the newest final model file in `models/` that passes the model check (still the bytes the manifest lists, trained under the library versions installed now) as a ready `--model='…'` argument for `main.py`, or says why that kind has none. That argument trades real money in a production run without `--dry-run`. Only a live run in model mode reads a model file; the backtest reads their kept forecasts when it is handed a training run, which every full backtest run is, unless `--no-models`. `docs/claude/known-gotchas/pair-data-and-models.md` ("The models") has the detail.
+
+`config.MODEL_ROW_WEIGHTS` sets how much each training hour counts. At `"hour"`, as shipped, every hour counts the same, so a pair open for months has more say than one open for days. The other choices give each pair about one vote. This tests them on past purchases, only while no backtest is running, and writes its report to `model_weight_test/`; it changes no setting and saves no model:
+
+```bash
+caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.sqlite --settings live_defaults.json
+```
 
 ### Scheduler daemon
 
