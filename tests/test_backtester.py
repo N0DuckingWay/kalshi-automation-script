@@ -34028,6 +34028,10 @@ class TestModelResults:
                 results.trained_at) == ((), None, None, None)
         assert ("Models tab: no model was trained (the training failed: ModelLabError: no "
                 "pair database); the results hold the saved settings alone") in caplog.text
+        # What the run ranks by is kept though nothing was replayed
+        assert results.rank_by == config.RANK_BY_DEFAULT
+        assert self._results(monkeypatch, saved, model_run="the training failed",
+                             rank_by="win-profit").rank_by == "win-profit"
         # A blank reason still names one in words
         blank = self._results(monkeypatch, None, model_run="  ")
         assert blank.not_trained == dict.fromkeys(config.MODEL_KINDS,
@@ -35082,6 +35086,19 @@ class TestRankingReplays:
         assert (found.pairs, found.pairs_excluded) == (kept, 2 - kept)
         assert {len(point.trades) for point in found.runs.values()} == {1 if kept else 0}
 
+    @pytest.mark.parametrize("series", [("SPORT", "RANK"), ("RANK", "SPORT")],
+                             ids=["earlier-contract", "later-contract"])
+    def test_one_contract_of_an_excluded_series_drops_the_pair(self, series):
+        # A live run never buys such a market as either leg
+        closes = (_LADDER_M1 + timedelta(days=14)).isoformat()
+        mixed = _ladder_record(*(_ladder_market(f"MIX{side}", f"{name}-1", closes, at="00:00:00")
+                                 for side, name in zip("AB", series, strict=True)), "mixed",
+                               [(_LADDER_M1, 0.05, 0.90, 0.10)])
+        live = dc_replace(config.live_settings(), exclude_categories=("Sports",))
+        found = self._replays(live, [mixed, *_rank_contest()],
+                              listing={**self._LISTING, "SPORT": ("Sports", ("Soccer",))})
+        assert (found.pairs, found.pairs_excluded) == (2, 1)
+
     def test_an_excluded_pair_spends_no_cash(self):
         # A pair of an excluded series that would be bought first, for the
         # whole balance, leaves the replays' own trades as if it never existed
@@ -35117,7 +35134,14 @@ class TestRankingReplays:
         table = make_k_table()
         live = self._table_live(table)
         tables = SimpleNamespace(all_time=table)
-        monkeypatch.setattr(backtester, "_category_k_day_tables", lambda *a, **k: ((), tables))
+        built = []
+
+        def day_tables(entries, series_categories, **days):
+            """Record what the day-by-day tables are built from."""
+            built.append((len(entries), series_categories, days))
+            return (), tables
+
+        monkeypatch.setattr(backtester, "_category_k_day_tables", day_tables)
         asked = []
 
         def replay(records, start, balance, end, options, *, series_categories):
@@ -35129,6 +35153,8 @@ class TestRankingReplays:
         monkeypatch.setattr(backtester, "_saved_replay", replay)
         found = self._replays(live, listing=self._LISTING)
         assert found.rule == "Per-category k" and len(asked) == 2
+        # Once, from every candidate, filed by the listing the replays read
+        assert built == [(2, self._LISTING, {"start_date": self._START, "last_day": self._END})]
         for records, start, end, options, listing in asked:
             assert (records, start, end, listing) == (2, self._START, self._END, self._LISTING)
             assert options["day_tables"] is tables

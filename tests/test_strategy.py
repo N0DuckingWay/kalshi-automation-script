@@ -9041,6 +9041,26 @@ class TestComputeTradeChargesEachLegItsMultiplier:
         assert (fee_a, fee_b)[halved] < fee_leg_exact(n, price, multiplier=1.0)
         assert f"| fee multipliers {want[0]:g}/{want[1]:g}" in caplog.text
 
+    @pytest.mark.parametrize("mult_a, mult_b", [(None, None), (None, 0.5), (0.5, None)])
+    @pytest.mark.parametrize("days", [1, 3, 30])
+    def test_the_score_reads_each_leg_s_multiplier_and_the_days(self, monkeypatch, mult_a,
+                                                               mult_b, days):
+        # The expected monthly return a trade is ranked by: its chance over what
+        # a contract pair costs with each leg's own fee, per 30 days. A payout a
+        # day away counts as one day, not as a week
+        monkeypatch.setattr(config, "CONFIRMED_FEE_MULTIPLIERS", frozenset({1.0, 0.5}))
+        pair = self._pair(mult_a, mult_b)
+        closes = datetime.now(UTC) + timedelta(days=days, hours=1)
+        pair.market_a.close_time = closes - timedelta(hours=1)
+        pair.market_b.close_time = closes
+        spec = compute_trade(pair, 1_000_000, settings=_live())
+        assert spec is not None and spec.days_to_close == days
+        price_a, price_b = leg_prices(spec.pair)
+        fee = fee_per_pair_approx(price_a, price_b, multiplier_a=mult_a or 1.0,
+                                  multiplier_b=mult_b or 1.0)
+        assert spec.expected_monthly_return == pytest.approx(
+            (spec.kelly_p / (price_a + price_b + fee) - 1) * 30 / days, rel=1e-12)
+
     def test_an_unconfirmed_half_is_charged_in_full(self, caplog):
         full = compute_trade(self._pair(), 1_000_000, settings=_live())
         with caplog.at_level(logging.INFO):

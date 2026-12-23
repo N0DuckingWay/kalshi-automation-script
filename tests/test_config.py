@@ -7773,6 +7773,16 @@ class TestPairChoiceToggle:
         with pytest.raises(config.LiveDefaultsError, match="pair_choice"):
             config.read_saved_live_defaults()
 
+    @pytest.mark.parametrize("choice", ["widest", "expected"])
+    def test_an_outdated_file_with_a_choice_gets_no_proposal(self, choice):
+        # No version that saved a retired setting had a pair choice, so the
+        # file says two things at once
+        err = _outdated(_text(_older_toggles(
+            add_to_held_pairs=True, trim_to_kelly=True, pair_choice=choice)))
+        assert err.proposal is None
+        assert ("it also holds pair_choice, which no version saved beside add_to_held_pairs, "
+                "trim_to_kelly, same_title_size_cap") in str(err)
+
     @pytest.mark.parametrize("held", ["category_k", "model"])
     def test_a_table_and_a_model_hold_neither_choice(self, held):
         # Per-category k and model mode leave the pair choice free: both save
