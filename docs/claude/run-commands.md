@@ -642,9 +642,10 @@ python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 # Test whether the models forecast better when long-lived pairs do not dominate their training
 # rows (config.MODEL_ROW_WEIGHTS; scripts/model_weight_test.py). Run it only when no backtest is
 # running, since both are heavy; it does not check for one. It trains 37 models for each month
-# from January to November 2026, two months at a time (--workers), with up to about 1.5 GB of
-# memory each. It reads the two files and writes only to model_weight_test/ in the repo root
-# (gitignored; about 1 GB): its copy of the database, the kept forecasts, every purchase
+# from January to November 2026, two months at a time (--workers), with up to about 1.6 GB of
+# memory each: 27 minutes on the real database of 2026-12-19. It reads the two files and writes
+# only to model_weight_test/ in the repo root (gitignored; about 1 GB, most of it the copy of
+# the database): that copy, the kept forecasts, every purchase
 # (purchases.csv), the scores and the report (report.md).
 # Keep three files there out of anything public: settings.json names your own settings,
 # purchases.csv lists every purchase, and events.csv lists only the events your exclusions leave

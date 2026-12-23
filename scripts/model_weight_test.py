@@ -90,7 +90,7 @@ START_CASH = 10_000.0
 # A pair whose rows add up to more than this many votes is counted in the log:
 # it stayed open well past contract A's stated deadline
 MANY_VOTES = 1.5
-# How many months are trained at once. Each needs up to about 1.5 GB of memory
+# How many months are trained at once. Each needs up to about 1.6 GB of memory
 # and 4 processor cores
 WORKERS = 2
 
