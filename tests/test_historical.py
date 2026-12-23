@@ -3419,15 +3419,15 @@ class TestFetchCandlesticks:
         assert fetch2.call_count == 1
 
     def test_stale_interval_cache_forces_refetch(self, tmp_path, monkeypatch):
-        # A cache written under a different period_interval (e.g. an older
-        # daily-granularity cache from before this change) must not be reused
-        # as if it were hourly — even though its [open_ts, close_ts] window
-        # covers the request, the underlying candle spacing doesn't match.
+        # A saved file of daily candles must not be read as hourly ones. This
+        # one covers the time asked for and has the current fields tag, so its
+        # period (1440 minutes, a day) is the only thing that rules it out.
         candles_dir = tmp_path / "candles"
         monkeypatch.setattr(historical, "_CANDLES_DIR", candles_dir)
         candles_dir.mkdir(parents=True)
         _write_candle_cache(candles_dir, "T1", {
             "open_ts": 0, "close_ts": 1000, "period_interval": 1440,
+            "fields": historical.CANDLESTICK_CACHE_FIELDS_VERSION,
             "candles": [{"ts": 500, "yes_ask_close": 0.5, "no_ask_close": 0.5}],
         })
         fetch = _patch_candle_fetch(monkeypatch, 1_700_000_000)

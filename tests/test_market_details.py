@@ -818,11 +818,28 @@ class TestLoadMarketTrades:
         assert not market_details._TRADES_DIR.exists()
 
     def test_a_ticker_that_cannot_name_a_file_is_read_but_not_cached(self, exchange):
-        exchange.trades["A/B"] = [_trade_payload("A/B", "a", 1_786_000_000, 1)]
-        got = market_details.load_market_trades(
-            MagicMock(), "A/B", settled_before_trades_cutoff=True)
-        assert got is not None
+        # A ticker with a slash would put its file in another folder. Trades are
+        # saved only when they add up to the market's total volume, as this one
+        # contract does, so the ticker is the only reason nothing is saved.
+        def read(ticker):
+            """Read the one trade of a market under this ticker; returns (trades, stats)."""
+            exchange.trades[ticker] = [_trade_payload(ticker, "a", 1_786_000_000, 1)]
+            stats = {}
+            got = market_details.load_market_trades(
+                MagicMock(), ticker, settled_before_trades_cutoff=True, volume_fp="1.00",
+                stats_out=stats)
+            assert got is not None
+            return got[0], stats
+
+        trades, stats = read("A/B")
+        assert [t[2] for t in trades] == [1.0]
+        assert stats["cached"] is False
         assert not market_details._TRADES_DIR.exists()
+        # The same market under an ordinary ticker is saved
+        trades, stats = read("AB")
+        assert [t[2] for t in trades] == [1.0]
+        assert stats["cached"] is True
+        assert [p.name for p in market_details._TRADES_DIR.iterdir()] == ["AB.json.gz"]
 
     def test_kalshi_time_strings_with_any_fraction_are_read(self):
         # 6, 5 and 0 digits of fraction, as the live payloads write them
@@ -916,15 +933,25 @@ class TestCheckMarket:
         # The saved series skips hours nothing traded in, so it is not compared
         assert market_details.check_market(details, candles, None) == []
 
-    def test_the_candle_total_is_skipped_when_the_candles_miss_part_of_the_life(self, game):
+    @pytest.mark.parametrize("cut", [
+        pytest.param(lambda whole: whole[1:], id="first-hour-missing"),
+        pytest.param(lambda whole: whole[:-1], id="last-hour-missing"),
+        # One more hour after the last, whose volume is unknown: the hours
+        # that have a volume still cover the whole life on their own
+        pytest.param(lambda whole: [*whole, {"ts": whole[-1]["ts"] + 3600, "volume": None}],
+                     id="an-hour-with-no-volume"),
+    ])
+    def test_the_candle_total_is_skipped_when_the_candles_miss_part_of_the_life(self, game, cut):
+        # The candles' volumes can only add up to the market's total when they
+        # cover its whole life, so the sum is not compared when they do not.
+        # Each case spoils a series that has every hour in one way only.
         details, candles, trades = game
         details = {**details, "volume_fp": "5.00"}
-        assert market_details.check_market(details, candles[5:], None) == []
-        assert market_details.check_market(details, candles[:-5], None) == []
-        # An hour whose volume is unknown also leaves the sum unchecked
-        unknown = [dict(c) for c in candles]
-        unknown[3]["volume"] = None
-        assert market_details.check_market(details, unknown, None) == []
+        whole = _contiguous(candles)
+        # With every hour there, the wrong total is reported
+        assert [market_details.failing_check(s)
+                for s in market_details.check_market(details, whole, None)] == ["candle_volume"]
+        assert market_details.check_market(details, cut(whole), None) == []
 
     def test_a_missing_hour_skips_the_whole_life_candle_check_instead_of_failing_it(self, game):
         details, candles, trades = game

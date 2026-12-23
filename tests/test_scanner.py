@@ -7951,6 +7951,23 @@ class TestGetHeldPositions:
         with pytest.raises(TypeError):
             get_held_positions(_listing_client(_listing(rows)))
 
+    def test_each_page_is_asked_for_with_the_cursor_of_the_page_before(self):
+        # Kalshi serves the next page only when it is sent the cursor the last
+        # page gave; without it, it serves the first page again. The held
+        # markets on the later pages would then never be seen, and a run that
+        # cannot list every market held buys no pair. The pages here come back
+        # in order whatever is asked, so the requests themselves are checked.
+        client = _listing_client(
+            _listing([{"ticker": "KX-A", "position_fp": "1"}], cursor="C1"),
+            _listing([{"ticker": "KX-B", "position_fp": "-1"}], cursor="C2"),
+            _listing([{"ticker": "KX-C", "position_fp": "2"}]))
+        held = get_held_positions(client)
+        assert set(held) == {"KX-A", "KX-B", "KX-C"}
+        page = {"limit": scanner.POSITION_PAGE_SIZE, "count_filter": "position"}
+        sent = client.get_positions_without_preload_content.call_args_list
+        assert [call.kwargs for call in sent] == [
+            page, {**page, "cursor": "C1"}, {**page, "cursor": "C2"}]
+
     def test_complete_is_true_on_a_whole_listing(self):
         out: dict = {}
         client = _listing_client(_listing([{"ticker": "A", "position_fp": "1"}], cursor="C2"),
