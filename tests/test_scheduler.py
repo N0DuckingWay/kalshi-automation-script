@@ -508,6 +508,24 @@ def _each_run_ends(returncode: int, stdout: str = "", stderr: str = ""):
     return lambda *args, **kwargs: _FakeRun(_completed(returncode, stdout, stderr))
 
 
+def _assert_one_run_started_and_ended(mock_popen, root: Path, exit_code: int) -> None:
+    """
+    Check that run_job() really started one run and recorded how it ended.
+
+    An ordinary run_job() call whose run time already has a recorded run
+    starts nothing and returns (scheduler._slot_already_run), so a test that
+    only checks what is absent afterwards would pass without any run.
+
+    Args:
+        mock_popen (MagicMock): The patched subprocess.Popen.
+        root (Path): The test's scheduler.PROJECT_ROOT (tmp_path).
+        exit_code (int): The exit code the run was given.
+    """
+    assert mock_popen.call_count == 1
+    state = json.loads((root / "scheduler_state.json").read_text())
+    assert state["exit_code"] == exit_code
+
+
 @pytest.fixture(autouse=True)
 def _tmp_project_root(tmp_path, monkeypatch):
     """
@@ -609,24 +627,28 @@ class TestRunJobExitCodeMapping:
         assert not any("Job completed successfully." in r.getMessage() for r in caplog.records)
         assert not any("Job failed" in r.getMessage() for r in caplog.records)
 
+    @pytest.mark.parametrize("name", sorted(n for n in dir(config) if n.startswith("EXIT_")))
     @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_every_exit_code_has_a_message_of_its_own(self, mock_popen, caplog):
+    def test_every_exit_code_has_a_message_of_its_own(self, mock_popen, tmp_path, caplog, name):
         # Every EXIT_* code in config.py is distinct, none is the crash (1) or
         # usage-error (2) code, and none falls through to the catch-all
         # "Job failed" branch, so a new code cannot be added without a message.
+        # One case per code: a second ordinary run_job() for the same run time
+        # starts nothing, so a loop over the codes would only run the first.
         codes = {name: getattr(config, name) for name in dir(config)
                  if name.startswith("EXIT_")}
         assert EXIT_TIME_SERIES_SKIPPED in codes.values()
         assert EXIT_RUN_IN_PROGRESS in codes.values()
         assert len(set(codes.values())) == len(codes)
         assert not {1, 2} & set(codes.values())
-        for name, code in codes.items():
-            caplog.clear()
-            schedule.clear()
-            mock_popen.side_effect = _each_run_ends(code, stderr="x")
-            with caplog.at_level(logging.INFO):
-                scheduler.run_job()
-            assert not any("Job failed" in r.getMessage() for r in caplog.records), name
+        mock_popen.side_effect = _each_run_ends(codes[name], stderr="x")
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        _assert_one_run_started_and_ended(mock_popen, tmp_path, codes[name])
+        # Exactly one line says how the job ended, and it is not the catch-all's
+        ended = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Job ")]
+        assert len(ended) == 1
+        assert not ended[0].startswith("Job failed")
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_other_nonzero_code_logs_existing_failure_path(self, mock_popen, caplog):
@@ -1573,16 +1595,21 @@ class TestBlindRunRetry:
 
         assert len(schedule.jobs) == 1
 
+    @pytest.mark.parametrize("code", [
+        EXIT_OK, EXIT_SKIPPED_LOW_BALANCE, EXIT_TRADES_NEED_ATTENTION,
+        EXIT_TIME_SERIES_SKIPPED, 1])
     @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_other_exit_codes_register_no_retry(self, mock_popen):
-        # Only a BLIND run reopens the slot. A clean run, a low-balance skip,
-        # a manual-review run, a run that skipped time-series trading and a
-        # crash all leave the schedule empty.
-        for code in (EXIT_OK, EXIT_SKIPPED_LOW_BALANCE, EXIT_TRADES_NEED_ATTENTION,
-                     EXIT_TIME_SERIES_SKIPPED, 1):
-            mock_popen.side_effect = _each_run_ends(code, stderr="x")
-            scheduler.run_job()
-            assert schedule.jobs == [], f"exit {code} must not schedule a retry"
+    def test_other_exit_codes_register_no_retry(self, mock_popen, tmp_path, code):
+        # Only a BLIND run, one that scanned no market, is tried again. A clean
+        # run, a low-balance skip, a manual-review run, a run that skipped
+        # time-series trading and a crash all leave the schedule empty: a
+        # retry would be one more real-money run. One case per code: a second
+        # ordinary run_job() for the same run time starts nothing, so a loop
+        # over the codes would only run the first.
+        mock_popen.side_effect = _each_run_ends(code, stderr="x")
+        scheduler.run_job()
+        _assert_one_run_started_and_ended(mock_popen, tmp_path, code)
+        assert schedule.jobs == [], f"exit {code} must not schedule a retry"
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_retry_count_is_persisted_on_the_claim(self, mock_popen, tmp_path):

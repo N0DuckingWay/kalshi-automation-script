@@ -437,6 +437,25 @@ class TestBalanceCentsByShard:
                             "shard 0: no readable balance",
                             "shard 1: an earlier entry, replaced by a later one"]
 
+    @pytest.mark.parametrize("named, expected", [
+        # Shard 0 has cash of its own, which the nameless entry must not replace
+        ([{"exchange_index": 0, "balance": "3.50"}, {"exchange_index": 1, "balance": "2.00"}],
+         {0: 350, 1: 200}),
+        # Shard 0 is not listed, so the nameless entry must not make it appear
+        ([{"exchange_index": 1, "balance": "2.00"}], {1: 200}),
+    ])
+    def test_an_entry_that_names_no_shard_is_left_out_not_read_as_shard_0(self, named, expected):
+        # A shard is one of the exchange's separate pools of cash, and a trade
+        # is paid from its own market's shard. Filing this cash under shard 0
+        # by guess would claim money there that may sit elsewhere, so it is not
+        # counted, and left_out names the entry: a run told that some cash is
+        # missing trims no holding.
+        payload = {"balance_breakdown": [*named, {"balance": "7.77"}],
+                   "balance_dollars": "999.00"}
+        left_out: list = []
+        assert _balance_cents_by_shard(payload, left_out=left_out) == expected
+        assert left_out == [f"entry {len(named)} names no readable exchange_index"]
+
     @pytest.mark.parametrize("payload", [
         # Nothing in the breakdown parsed, so the aggregate is returned
         {"balance_breakdown": [{"exchange_index": "x", "balance": "1.00"}],

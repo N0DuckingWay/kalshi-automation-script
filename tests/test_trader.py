@@ -9748,6 +9748,68 @@ class TestSellPositions:
         assert any(r.levelno == logging.ERROR and r.getMessage().startswith("Not sold ")
                    for r in caplog.records)
 
+    @pytest.mark.parametrize("change, error", [
+        # Which side is held decides whether the order is an ask or a YES bid
+        pytest.param({"side": None}, "KX-A has no readable side held", id="no-side"),
+        # The market's price steps and shard would be another market's
+        pytest.param({"market": _sale_market("KX-Z")}, "KX-A's market is not the one held",
+                     id="another-market"),
+        # Every order names the exchange shard its market trades on
+        pytest.param({"market": _sale_market("KX-A", shard=None)}, "KX-A has no readable shard",
+                     id="no-shard"),
+        # True is an int in Python, but it is no shard number
+        pytest.param({"market": _sale_market("KX-A", shard=True)}, "KX-A has no readable shard",
+                     id="true-as-shard"),
+    ])
+    @pytest.mark.parametrize("pair", [False, True], ids=["lone", "pair"])
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry"])
+    def test_a_market_its_order_cannot_be_built_for_stops_the_sale(
+        self, monkeypatch, caplog, change, error, pair, dry_run,
+    ):
+        # One fault on one held market stops the whole sale before anything is
+        # read or sent. In a pair the fault is on KX-A, whose order would go
+        # second: KX-B must not be sold alone, which would leave half a pair.
+        good = _pair_plan() if pair else _sale_plan((_held("KX-A", "yes"), _LADDER_A),
+                                                    partner=_paid_out("KX-P", "no"))
+        first, *rest = good.legs
+        plan = dataclasses.replace(good, legs=(dataclasses.replace(first, **change), *rest))
+        exchange = _SaleExchange({"KX-A": 5, "KX-B": -5})
+        with caplog.at_level(logging.INFO):
+            [result] = self._sell(monkeypatch, exchange, [plan], dry_run=dry_run)
+        assert (result.status, result.sold, result.error) == (
+            "not_sold", {}, f"not sent: {error}")
+        assert exchange.events == []
+        assert any(r.levelno == logging.ERROR and error in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.parametrize("ladder", [None, [], [[1.0, 5]], [[0.45, 0]]],
+                             ids=["missing", "empty", "price-of-1", "size-of-0"])
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry"])
+    def test_a_pair_with_an_unreadable_bid_ladder_sends_nothing(self, monkeypatch, ladder,
+                                                                dry_run):
+        # A pair's orders read both markets' bids: they decide which market is
+        # sold first and how low the second order may go
+        good = _pair_plan()
+        ladders = {t: levels for t, levels in {**good.ladders, "KX-A": ladder}.items()
+                   if levels is not None}
+        exchange = _SaleExchange({"KX-A": 5, "KX-B": -5})
+        [result] = self._sell(monkeypatch, exchange,
+                              [dataclasses.replace(good, ladders=ladders)], dry_run=dry_run)
+        assert (result.status, result.sold, result.error) == (
+            "not_sold", {}, "not sent: KX-A has no readable bid ladder")
+        assert exchange.events == []
+
+    def test_a_lone_market_is_sold_without_a_bid_ladder(self, monkeypatch):
+        # A lone market's one order is priced at its walked bid and never
+        # reads the ladder, so a missing one must not keep it from being sold
+        plan = dataclasses.replace(
+            _sale_plan((_held("KX-A", "yes"), _LADDER_A), partner=_paid_out("KX-P", "no")),
+            ladders={})
+        exchange = _SaleExchange({"KX-A": 5})
+        [result] = self._sell(monkeypatch, exchange, [plan])
+        assert (result.status, result.sold, result.error) == ("sold", {"KX-A": 5}, None)
+        assert [(b["ticker"], b["price"]) for b in exchange.bodies] == [("KX-A", "0.4400")]
+
     def test_an_unexpected_error_is_recorded_and_the_rest_still_sell(self, monkeypatch, caplog):
         real = trader._sell_one
         broken = _pair_plan()
