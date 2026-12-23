@@ -146,11 +146,10 @@ Notes:
     historical._load_or_build_event_titles, and a checkout's real accumulator
     can be large (374 MB on 2026-09-24). DR-51's empty-request early return
     stops the read for a request with no ticker; _isolate_event_title_accumulator
-    makes it impossible for any test, because that function also MIGRATES a legacy
-    file and then deletes it, which a test must never do to real data. Tests
-    that seed the accumulator use test_historical.py's isolated_cache
-    fixture, which patches the same two names to the same tmp_path and
-    returns the v2 path.
+    makes it impossible for any test, because that function also rewrites the
+    file, which a test must never do to real data. Tests that seed the
+    accumulator use test_historical.py's isolated_cache fixture, which patches
+    the same name to the same tmp_path and returns the file's path.
 
     A test that needs a /series listing seeds historical._SERIES_CATEGORIES_CACHE
     (its tmp_path) itself, or hands the listing in. A test of a per-event
@@ -406,7 +405,7 @@ def _isolate_market_details(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolate_event_title_accumulator(tmp_path, monkeypatch):
     """
-    Redirect both event-title accumulator paths, the /series listing and the
+    Redirect the event-title accumulator, the /series listing and the
     per-event caches (fee overrides, facts) to tmp_path.
 
     Args:
@@ -415,8 +414,6 @@ def _isolate_event_title_accumulator(tmp_path, monkeypatch):
     """
     monkeypatch.setattr(historical, "_EVENT_TITLES_CACHE",
                         tmp_path / "event_titles_v2.json")
-    monkeypatch.setattr(historical, "_LEGACY_EVENT_TITLES_CACHE",
-                        tmp_path / "event_titles.json")
     monkeypatch.setattr(historical, "_SERIES_CATEGORIES_CACHE",
                         tmp_path / "series_categories.json")
     monkeypatch.setattr(historical, "_EVENT_FEE_OVERRIDES_CACHE",

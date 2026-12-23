@@ -2096,10 +2096,10 @@ COMBO_SHARD_DESCRIPTION       = "Combos"
 # of the two settling alike (and, identically worded, as a time-series pair).
 #
 # Census of backtest_cache/event_titles.json (3,996,906 keys, 2,444 distinct
-# prefixes), measured 2026-09-16. That file was mostly "" entries for combo
-# tickers nobody looked up; DR-51 migrates its titled entries into
-# event_titles_v2.json and deletes it, so the command below reproduces the
-# census only on a pre-DR-51 copy. Reproduce with:
+# prefixes), measured 2026-09-16. That file, which the bot no longer writes or
+# reads, was mostly "" entries for combo tickers nobody looked up, and
+# event_titles_v2.json holds none of those, so the command below reproduces the
+# census only on a copy of the old file. Reproduce with:
 #   python3 -c "import json,collections;c=collections.Counter(k.split('-')[0] for k in json.load(open('backtest_cache/event_titles.json')));print([(k,v) for k,v in c.most_common() if k.startswith('KXMVE')])"
 #   KXMVECROSSCATEGORY            2,960,840
 #   KXMVESPORTSMULTIGAMEEXTENDED    906,157
@@ -3154,20 +3154,11 @@ WORKER_STILL_RUNNING_SECONDS = 10 * 60
 # current prefilter admits a subset and the grouping keys records on the
 # time-series key alone, so both numbers are smaller now (not re-measured).
 #
-# Known residual, narrowed by SS-1's Commit C: fetch_all_settled_markets now
-# returns a historical.SettledCorpus that streams the assembled
-# settled_markets_*.jsonl.gz cache on every walk, so a fetched or
-# streamed-cache corpus is never resident (during its assembly only a
+# fetch_all_settled_markets returns a historical.SettledCorpus that streams
+# the assembled settled_markets_*.jsonl.gz cache on every walk, so a fetched
+# or streamed-cache corpus is never resident (during its assembly only a
 # sequential fallback's result is a list; day slices and the live frontier
-# stream off disk, the frontier through an anonymous spool file). Only a hit on a LEGACY
-# settled_markets_*.json cache still hands over ONE list — read whole, and
-# since the prefilter was applied during its assembly it IS the eligible set —
-# resident, and counted by the "Peak RSS before grouping" line, until
-# _prepare_candidates releases it right after its second walk, just before
-# this warning. The warning does not count those records, so such a run whose
-# eligible count is far above this threshold but whose groupable count is not
-# gets no warning for the list that set its peak (its eligible count is still
-# on the "Markets to analyze" and "Groupable subset" lines).
+# stream off disk, the frontier through an anonymous spool file).
 #
 # BS-15 hardened the settled-market FETCH to stream day slices to disk, but the
 # phase right after it held the whole window as one list and built two group
@@ -3190,9 +3181,8 @@ WORKER_STILL_RUNNING_SECONDS = 10 * 60
 #     extraction added only 161 MiB to the high-water mark there; the rest was
 #     the cache read itself, since historical._load_json_cache does
 #     json.loads(path.read_text()) over a 1.43 GB assembled cache file.
-#     (Since SS-1's Commit C that whole-file read is the LEGACY .json path
-#     only; assembled caches are now written as settled_markets_*.jsonl.gz
-#     and streamed record by record, so this figure describes a legacy hit.)
+#     (Assembled caches are now written as settled_markets_*.jsonl.gz and
+#     streamed record by record, so no run reads one whole any more.)
 # The warning is the operator's budget line on a smaller host; it never caps or
 # drops anything.
 #

@@ -3504,16 +3504,14 @@ class TestFeeMultipliersAreAttached:
         reads: list = []
         real = main.load_series_fee_multipliers
 
-        def load(client, **kwargs):
-            # A live run only reads the cache file: it never asks for an upgrade fetch
-            assert not kwargs.get("upgrade"), kwargs
-            reads.append(client)
-            return real(client, **kwargs)
+        def load():
+            reads.append("read")
+            return real()
 
         monkeypatch.setattr(main, "load_series_fee_multipliers", load)
         return reads
 
-    def test_a_production_run_reads_the_multipliers_once_with_its_client(self, monkeypatch):
+    def test_a_production_run_reads_the_multipliers_once(self, monkeypatch):
         client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD)
         # The main pair's two series list a multiplier of 0.5; no other series is listed
         historical._SERIES_CATEGORIES_CACHE.write_text(json.dumps(
@@ -3534,7 +3532,7 @@ class TestFeeMultipliersAreAttached:
         monkeypatch.setattr(main, "append_to_prod_log",
                             lambda *a, **k: pathlib.Path("/fake/trade_log.xlsx"))
         main._run_prod(client, _args(dry_run=True))
-        assert reads == [client]
+        assert reads == ["read"]
         # Every market is filed with a multiplier, 1.0 for every series the map lacks
         assert {m._fee_multiplier for m in seen if m.event_ticker.startswith("MAINEVT")} == {0.5}
         assert {m._fee_multiplier for m in seen

@@ -308,7 +308,7 @@ def cli(monkeypatch, tmp_path):
     # ... and for the series fee multipliers (carried by the sweep, unused)
     calls["fee_multipliers"] = {"KXTEST": 0.5}
     monkeypatch.setattr(backtest, "load_series_fee_multipliers",
-                        lambda client, **kwargs: calls["fee_multipliers"])
+                        lambda: calls["fee_multipliers"])
     # Never read the real backtest_cache or the network for the risk-free rate
     calls["risk_free"] = RiskFreeRates(
         ((date(2026, 1, 5), 0.04),), SOURCE_API, datetime(2026, 9, 27, tzinfo=UTC),
@@ -1538,18 +1538,16 @@ class TestDashboardHandoff:
             "run_backtest_sweep")
 
     def test_the_fee_multipliers_are_read_once_and_passed_to_the_sweep(self, cli, monkeypatch):
-        # Read with the production client beside the listing, handed to the
-        # sweep (which carries them; no fee reads them yet)
+        # Read beside the listing, from the file its fetch writes, and handed to the sweep
         reads: list = []
 
-        def load(client, **kwargs):
-            reads.append((client, kwargs))
+        def load():
+            reads.append("read")
             return cli["fee_multipliers"]
 
         monkeypatch.setattr(backtest, "load_series_fee_multipliers", load)
         _run(monkeypatch)
-        # The backtest alone may upgrade a current file that has no fees
-        assert reads == [(cli["live_client"], {"upgrade": True})]
+        assert reads == ["read"]
         assert cli["sweep_kwargs"]["fee_multipliers"] is cli["fee_multipliers"]
 
     def test_the_risk_free_rates_are_passed_through(self, cli, monkeypatch):
@@ -1942,7 +1940,7 @@ class TestPairDataFlags:
             cli["order"].append("load_series_categories")
             return cli["series_categories"]
 
-        def fees(client, **kwargs):
+        def fees():
             cli["order"].append("load_series_fee_multipliers")
             return cli["fee_multipliers"]
 
@@ -1979,24 +1977,21 @@ class TestPairDataFlags:
                              ids=["cache", "no cache"])
     def test_pair_data_only_rebuilds_it_and_stops(self, cli, monkeypatch, tmp_path, flags,
                                                   use_cache):
-        reads: list = []
+        def categories(client):
+            assert client is cli["live_client"]
+            cli["order"].append("load_series_categories")
+            return cli["series_categories"]
 
-        def fees(client, **kwargs):
-            reads.append((client, kwargs))
-            return cli["fee_multipliers"]
-
-        monkeypatch.setattr(backtest, "load_series_fee_multipliers", fees)
+        monkeypatch.setattr(backtest, "load_series_categories", categories)
         _run(monkeypatch, "--pair-data-only", *flags)    # returns: exit 0
         assert cli["pair_data"] == [((cli["hist_client"], cli["live_client"]),
                                      {"series_categories": cli["series_categories"],
                                       "use_cache": use_cache})]
-        # The fee multipliers read as a full run reads them, since the list
-        # reads them from the file that read brings up to date
-        assert reads == [(cli["live_client"], {"upgrade": True})]
-        # Nothing else: no account read, no depth model, no sweep, no backtest
+        # The listing is read first, since its fetch writes the fee multipliers
+        # the list reads. Nothing else: no account read, no depth model, no sweep, no backtest
         # page, no Data page, no saved inputs; only the Pairs page, built from
         # the database just written, at the backtest's default k
-        assert cli["order"] == ["pair_data"]
+        assert cli["order"] == ["load_series_categories", "pair_data"]
         assert cli["balance_reads"] == []
         assert "sweep_kwargs" not in cli and "dashboard" not in cli
         assert cli["pages"] == ["pairs"] and cli["eda"] == []

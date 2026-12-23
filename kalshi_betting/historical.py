@@ -137,13 +137,9 @@ Notes:
     walks them twice through one generator that reproduces the old merge
     exactly (_assembled_records), and the second walk streams straight into
     the assembled cache settled_markets_*.jsonl.gz, which is returned as a
-    SettledCorpus that streams the file again on every walk. A legacy
-    settled_markets_*.json cache is no longer served: it records neither
-    when its live part ends nor its archive cutoff, so it cannot be brought
-    up to date, and the request is re-assembled in full (whose commit deletes
-    it, _retire_legacy_cache). A file that cannot be read once a walk is
-    under way raises SettledCorpusError — never a sequential-walk fallback,
-    never a short corpus.
+    SettledCorpus that streams the file again on every walk. A file that
+    cannot be read once a walk is under way raises SettledCorpusError — never
+    a sequential-walk fallback, never a short corpus.
 
     Every backtest runs through the most recent available day. An assembled
     cache records when it was assembled, the archive cutoff it was assembled
@@ -248,12 +244,9 @@ _CANDLES_DIR = CACHE_DIR / "candlesticks_v3"
 _CANDLE_FILE_SUFFIX = ".json.gz"
 # Maps event_ticker → event_title, populated lazily by _load_or_build_event_titles
 # so the backtester can construct the same (event_title + market_title) grouping
-# key the live scanner uses. The "_v2" file holds GENUINE answers only; the
-# legacy file also held "" for every ticker the lookup cap skipped, grew by
-# millions of such entries per bulk window, and is migrated into the v2 file
-# once, then deleted (DR-51 — see _load_event_title_accumulator).
+# key the live scanner uses. It holds GENUINE answers only (see
+# _load_event_title_accumulator).
 _EVENT_TITLES_CACHE = CACHE_DIR / "event_titles_v2.json"
-_LEGACY_EVENT_TITLES_CACHE = CACHE_DIR / "event_titles.json"
 
 # Cached-empty candles may be genuinely empty markets, but they are also what
 # a fetch failure previously produced. Treat empty cache files as stale after
@@ -390,8 +383,7 @@ def listed_category(event_ticker: str, series_categories: dict | None) -> str | 
 # Disk copy of Kalshi's /series listing: {"fetched_at": ISO, "series":
 # {series_ticker: [category, [tags...]]}, "fees": {series_ticker:
 # [fee_type, multiplier-or-null]}}. See load_series_categories and
-# load_series_fee_multipliers. A file written before the "fees" block existed
-# still reads for categories; for fees it counts as stale.
+# load_series_fee_multipliers.
 _SERIES_CATEGORIES_CACHE = CACHE_DIR / "series_categories.json"
 # /series served every series in one response when checked (2026-09-25, no
 # cursor); should it ever paginate, this bounds the walk.
@@ -497,8 +489,8 @@ def _fetch_series_listing(
 
     One read-only GET through _historical_get (retried on 429/5xx; the
     response is about 19 MB and breaks part-way about one time in three, which
-    that retry covers), shared by load_series_categories and
-    load_series_fee_multipliers so one run's two readers make one request.
+    that retry covers). load_series_categories saves both, and
+    load_series_fee_multipliers reads the fees back from that file.
 
     Args:
         client (Any): A KalshiClient pointed at prod.
@@ -681,11 +673,7 @@ def _read_series_cache_quietly() -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def load_series_fee_multipliers(
-    client: Any,
-    *,
-    upgrade: bool = False,
-) -> dict[str, float]:
+def load_series_fee_multipliers() -> dict[str, float]:
     """
     Map every Kalshi series ticker to its fee multiplier, where one is known.
 
@@ -693,30 +681,16 @@ def load_series_fee_multipliers(
     all, 0.5 on MLB game and prop series, 0 on a few yearly crypto series on
     2026-10-16). It sits in the same backtest_cache/series_categories.json
     that load_series_categories reads, in a "fees" block beside "series".
-    Nothing prices, sizes or logs a trade on it yet; main._attach_fee_multipliers
-    and the backtester carry it so a later change can.
+    main._attach_fee_multipliers and the backtester set it on each market.
 
     This reader is a companion of load_series_categories, which a run calls
-    first with the same client and whose fetch writes both blocks. So it
-    reads the file as it stands, with no request. The one exception is
-    opt-in: with upgrade=True, a file whose "series" block is non-empty but
-    that has no "fees" block (written before the block existed, and still
-    there because the categories reader's fetch just failed) is upgraded by
-    one more fetch of the listing, through the retried GET. Live runs never
-    upgrade (a retry can wait about a minute and log WARNINGs): they read
-    the file only, so an old file gives {} and every market the full fee,
-    the safe direction (a fee is never lowered by a multiplier it could not
-    read). The backtest (backtest.py) upgrades. A missing file is never
-    fetched here (the categories reader just tried). It never raises, and a failed
-    fetch, unreadable file or failed cache write adds no WARNING of the
-    categories reader's own: they log at INFO. Logs one INFO line counting
-    the series listed and those below 1.
-
-    Args:
-        client (Any): A KalshiClient pointed at prod, used only by an upgrade;
-            None reads the cached copy only (a dev run; no request is made).
-        upgrade (bool): Keyword-only. Allow the one upgrade fetch above.
-            Defaults to False.
+    first and whose fetch writes both blocks. So it reads the file as it
+    stands and never sends a request. A file that is missing, cannot be read
+    or has no "fees" block gives {}, and every market is then charged the
+    full fee, the safe direction (a fee is never lowered by a multiplier that
+    could not be read). It never raises, and adds no WARNING to the
+    categories reader's own: it logs at INFO, one line counting the series
+    listed and those below 1.
 
     Returns:
         dict[str, float]: series ticker -> multiplier in [0, 1], for every
@@ -724,35 +698,10 @@ def load_series_fee_multipliers(
             the map has an unknown multiplier (readers use 1.0, the full fee).
     """
     cached = _read_series_cache_quietly()
-    cached_fees: dict[str, tuple[str, float | None]] | None = None
-    has_series = False
-    if cached is not None:
-        cached_fees = _parse_series_fees(cached.get("fees"))
-        has_series = bool(_parse_series_categories(cached.get("series")))
-
-    def known(fees: dict[str, tuple[str, float | None]] | None) -> dict[str, float]:
-        return {t: m for t, (_, m) in (fees or {}).items() if m is not None}
-
-    result = known(cached_fees)
-    if upgrade and client is not None and cached_fees is None and has_series:
-        now = datetime.now(UTC)
-        # A file from before the "fees" block: upgrade it once
-        try:
-            fresh, fees = _fetch_series_listing(client)
-        except Exception as exc:  # never end a run over it (readers charge the full fee)
-            logging.info("Series fee listing unavailable (%s) — every series is charged "
-                         "the full fee", _exception_summary(exc))
-        else:
-            result = known(fees)
-            try:
-                _save_series_listing(now, fresh, fees)
-            except Exception as exc:  # the listing is in hand: only the cache is lost
-                logging.info(
-                    "Series fee multipliers: could not cache Kalshi's /series listing "
-                    "(%s) — this run still uses the %d series it fetched",
-                    _exception_summary(exc), len(fresh))
-    _log_fee_multipliers(result)
-    return result
+    fees = _parse_series_fees(cached.get("fees")) if cached is not None else None
+    multipliers = {t: m for t, (_, m) in (fees or {}).items() if m is not None}
+    _log_fee_multipliers(multipliers)
+    return multipliers
 
 
 # Each event's fee multiplier override as the backtest read it
@@ -1243,9 +1192,8 @@ def _market_to_dict(m: dict, event_title: str = "") -> dict:
             slices can't go stale by construction — a full refresh requires
             deleting backtest_cache/archive_days/ and backtest_cache/live_days/
             AND re-running with --no-cache, because a default run loads the
-            assembled backtest_cache/settled_markets_* cache (the .jsonl.gz,
-            or a legacy .json) first and returns before the day slices are
-            consulted at all.
+            assembled backtest_cache/settled_markets_*.jsonl.gz cache first and
+            returns before the day slices are consulted at all.
             Note: price_level_structure/price_ranges are new, raw pass-through
             groundwork fields (2026-08) for a future tick-aware order cap —
             nothing in the backtester reads them yet. Cache records written
@@ -1307,15 +1255,12 @@ def _load_json_cache(path: Path):
     file is "no cache" — same guarded-read philosophy as _day_store_load.
 
     The whole file is read into one string and parsed at once, so it is only
-    for small caches — and for LEGACY assembled settled-market
-    caches (settled_markets_*.json), which fetch_all_settled_markets still
-    serves this way for compatibility. That path materializes the whole
-    corpus (TS-07 in CLAUDE.md records what it cost); new assembled caches are
-    streamed instead (SettledCorpus). The event-title accumulator does not
-    come through here: its reader, _read_title_file, must tell a file that
-    could not be READ from one whose content is bad, which this one cannot.
-    treasury.py reads its saved yields with it, and live_portfolio.py the
-    finalized markets' daily prices it keeps.
+    for small caches; an assembled settled-market cache is streamed instead
+    (SettledCorpus). The event-title accumulator does not come through here:
+    its reader, _read_title_file, must tell a file that could not be READ from
+    one whose content is bad, which this one cannot. treasury.py reads its
+    saved yields with it, and live_portfolio.py the finalized markets' daily
+    prices it keeps.
 
     Args:
         path (Path): Filesystem path to the JSON cache file.
@@ -1458,14 +1403,12 @@ def _read_title_file(path: Path) -> tuple[dict | None, str, str]:
     _load_json_cache folds every failure into None, which is right for a cache
     that can simply be rebuilt but not for this one: the answer to an
     unusable accumulator is to write a new one, and writing over a file that
-    merely could not be read THIS time destroys every title in it — and, for
-    the legacy file, writing the v2 file commits the migration marker and
-    abandons the legacy titles for good (DR-51). So the two cases are kept
-    apart. Nothing is logged here and nothing is raised; the caller logs one
-    line per case.
+    merely could not be read THIS time destroys every title in it. So the two
+    cases are kept apart. Nothing is logged here and nothing is raised; the
+    caller logs one line per case.
 
     Args:
-        path (Path): The accumulator file to read (the v2 file or the legacy one).
+        path (Path): The accumulator file to read.
 
     Returns:
         tuple[dict | None, str, str]: (titles, outcome, detail). outcome is
@@ -1501,98 +1444,40 @@ class _TitleAccumulator:
     Attributes:
         titles (dict[str, str]): The accumulator. The caller merges this call's
             answers into it IN PLACE and saves this same object.
-        migrated (bool): True only when titles came from a successfully parsed
-            legacy file; the caller retires that file once the v2 file holding
-            its titles is committed.
-        rewrite (bool): True when the caller must write the v2 file even if its
-            own answers change nothing: after a migration — one that imported
-            the legacy titles or one that had to give up on a legacy file whose
-            content is not a JSON object — so the marker exists, or to replace
-            a v2 file whose content is not a JSON object.
-        persist (bool): False when a file could not be READ (an OSError). The
-            caller then writes nothing this call — neither the v2 file nor,
-            therefore, the migration marker — so a read that may succeed next
-            run can never overwrite or abandon titles it did not see.
+        rewrite (bool): True when the caller must write the file even if its
+            own answers change nothing, to replace one whose content is not a
+            JSON object.
+        persist (bool): False when the file could not be READ (an OSError). The
+            caller then writes nothing this call, so a read that may succeed
+            next run can never overwrite titles it did not see.
     """
     titles: dict[str, str]
-    migrated: bool = False
     rewrite: bool = False
     persist: bool = True
 
 
-def _warn_if_legacy_lingers() -> None:
-    """
-    WARN when a legacy event_titles.json sits beside the v2 accumulator.
-
-    While event_titles_v2.json exists the legacy file is never read, so one
-    that is still there is dead weight: a migration whose delete failed, or a
-    run killed between the v2 save and that delete; a legacy file left in
-    place because its content could not be parsed; or one an older build (a
-    checkout from before DR-51, sharing this backtest_cache/) wrote back, and
-    keeps growing by millions of entries per bulk window. It is NOT deleted
-    here, because in the last case it is that build's live accumulator; it is
-    named, with its size, on every call instead, so it cannot sit unnoticed on
-    disk the way the retire-once design otherwise would let it.
-    """
-    try:
-        size = _LEGACY_EVENT_TITLES_CACHE.stat().st_size
-    except OSError:
-        # Absent — the normal case — or its metadata cannot be read: nothing to name
-        return
-    logging.warning(
-        "Event-title accumulator: a legacy %s (%.1f MB) sits beside %s and is "
-        "never read while that file exists (DR-51). It is left over from a "
-        "migration whose delete failed or was interrupted, kept because it "
-        "could not be parsed, or written back by an older build (a checkout "
-        "from before DR-51), which keeps growing it. Delete it unless such a "
-        "build still uses it.",
-        _LEGACY_EVENT_TITLES_CACHE, size / 1e6, _EVENT_TITLES_CACHE.name,
-    )
-
-
 def _load_event_title_accumulator() -> _TitleAccumulator:
     """
-    Load the cross-run event-title accumulator, migrating the legacy file once.
+    Load the event titles earlier runs looked up (the cross-run accumulator).
 
-    The accumulator lives in _EVENT_TITLES_CACHE (event_titles_v2.json). Its
-    invariant is that every entry is a GENUINE answer: a title, or "" for a
-    per-ticker lookup that failed or an event a bulk listing returned without
-    a title. The legacy _LEGACY_EVENT_TITLES_CACHE (event_titles.json) broke
-    that invariant: it also stored "" for every ticker the per-ticker
-    fallback's cap skipped — tickers nobody ever looked up — and so grew by
-    millions of entries per bulk window (3,996,906 -> 7,986,570 keys in the
-    2026-09-24 7-day run, 7,918,449 of them KXMVE tickers mapped to "").
-    A legacy "" cannot be told apart from a genuine one, so the migration keeps
-    EXACTLY the legacy file's non-empty string entries and drops every "" once
-    (DR-51). A dropped ticker is simply unknown again: it costs a lookup only if
-    a later window asks for it, and a combo ticker is looked up only when a
-    run's whole unresolved set fits under EVENT_TITLE_FALLBACK_MAX_LOOKUPS.
+    The accumulator lives in _EVENT_TITLES_CACHE (event_titles_v2.json). Every
+    entry in it is a GENUINE answer: a title, or "" for a per-ticker lookup
+    that failed or an event a bulk listing returned without a title. A ticker
+    nobody has looked up is not in it (DR-51).
 
-    The v2 file's EXISTENCE is the migration marker. While it exists the
-    legacy file is never read, so the migration runs once, and a legacy file
-    that reappears later (an older build writing it again, a file-sync tool
-    restoring it)
-    is ignored rather than re-imported with its pills — and named on every
-    call by _warn_if_legacy_lingers, never deleted.
-
-    Neither file's failure is ever raised, and the two kinds are told apart
-    (_read_title_file). A file that cannot be READ (an OSError) makes the
-    call write nothing, so it is read again next run: the v2 file is not
-    overwritten, and the migration marker is not committed over legacy titles
-    nobody saw. A file whose CONTENT is not a JSON object will not heal: a
-    damaged v2 file is replaced, as the pre-DR-51 accumulator was; a damaged
-    legacy file is left in place, none of its titles are imported, and the v2
-    file is written as the marker, so the WARNING names the recovery (repair
-    it, delete event_titles_v2.json, re-run).
+    A failure is never raised, and two kinds are told apart
+    (_read_title_file). A file that cannot be READ (an OSError) makes this
+    call write nothing, so the file is not overwritten and the next run reads
+    it again. A file whose CONTENT is not a JSON object will not heal, so it
+    is replaced.
 
     Returns:
         _TitleAccumulator: The accumulator (titles, which the caller merges into
-            IN PLACE) and what the caller may write back (migrated, rewrite,
-            persist — see the dataclass).
+            IN PLACE) and what the caller may write back (rewrite, persist —
+            see the dataclass).
     """
     titles, outcome, detail = _read_title_file(_EVENT_TITLES_CACHE)
     if outcome == _TITLE_FILE_OK:
-        _warn_if_legacy_lingers()
         return _TitleAccumulator(titles)
     if outcome == _TITLE_FILE_UNREADABLE:
         logging.warning(
@@ -1611,82 +1496,8 @@ def _load_event_title_accumulator() -> _TitleAccumulator:
         )
         return _TitleAccumulator({}, rewrite=True)
 
-    # No v2 file: the first run ever, or the one-time migration. The legacy
-    # file is read whole — it can hold millions of entries (374 MB on
-    # 2026-09-24) — exactly once; every later run reads only the v2 file.
-    legacy, outcome, detail = _read_title_file(_LEGACY_EVENT_TITLES_CACHE)
-    if outcome == _TITLE_FILE_ABSENT:
-        return _TitleAccumulator({})
-    if outcome == _TITLE_FILE_UNREADABLE:
-        logging.warning(
-            "Event-title accumulator: the legacy %s could not be read (%s), so "
-            "its migration to %s is deferred. Titles are resolved without it "
-            "this run and nothing is written, so no %s marks the migration done "
-            "and the next run retries it (DR-51).",
-            _LEGACY_EVENT_TITLES_CACHE, detail, _EVENT_TITLES_CACHE.name,
-            _EVENT_TITLES_CACHE.name,
-        )
-        return _TitleAccumulator({}, persist=False)
-    if outcome == _TITLE_FILE_CORRUPT:
-        logging.warning(
-            "Event-title accumulator: the legacy %s could not be read as a JSON "
-            "object (%s), so none of its titles are imported and %s starts "
-            "empty. The legacy file is left in place for inspection; it is "
-            "never read again once %s exists (DR-51). To retry the migration "
-            "after repairing it, delete %s and re-run.",
-            _LEGACY_EVENT_TITLES_CACHE, detail, _EVENT_TITLES_CACHE.name,
-            _EVENT_TITLES_CACHE.name, _EVENT_TITLES_CACHE,
-        )
-        return _TitleAccumulator({}, rewrite=True)
-    legacy_entries = len(legacy)
-    titles = {tkr: title for tkr, title in legacy.items()
-              if isinstance(title, str) and title}
-    del legacy
-    logging.info(
-        "Event-title accumulator: migrating %s to %s — keeping its %d titled "
-        "entries and dropping the other %d, none of which holds a title. "
-        "Before DR-51 the lookup cap stored \"\" for tickers it never looked "
-        "up, and those cannot be told apart from genuine failures; a dropped "
-        "ticker is re-resolved only if a later window asks for it.",
-        _LEGACY_EVENT_TITLES_CACHE.name, _EVENT_TITLES_CACHE.name,
-        len(titles), legacy_entries - len(titles),
-    )
-    return _TitleAccumulator(titles, migrated=True, rewrite=True)
-
-
-def _retire_legacy_event_titles() -> None:
-    """
-    Delete the legacy event_titles.json once the migrated v2 file is committed.
-
-    Called only after _load_event_title_accumulator parsed the legacy file and
-    the v2 file holding every one of its titled entries was written, so the
-    only thing destroyed is the legacy file's "" entries — exactly what the
-    DR-51 migration drops. Left on disk it would be dead weight (374 MB on
-    2026-09-24) that is never read again while
-    the v2 file exists. Same retire-after-commit idiom as _retire_legacy_cache.
-    A failure to delete is logged and never raised: the backtest's own result
-    does not depend on it, and _warn_if_legacy_lingers names the file on every
-    later run until it is gone.
-    """
-    try:
-        _LEGACY_EVENT_TITLES_CACHE.unlink()
-    except FileNotFoundError:
-        # A concurrent run migrated first and already removed it
-        return
-    except OSError as exc:
-        logging.warning(
-            "Could not remove the legacy event-title accumulator %s (%s). Delete "
-            "it by hand: %s now holds every titled entry it had, it is never "
-            "read again while that file exists, and every later run warns "
-            "about it until it is gone.",
-            _LEGACY_EVENT_TITLES_CACHE, exc, _EVENT_TITLES_CACHE.name,
-        )
-        return
-    logging.info(
-        "Removed the legacy event-title accumulator %s: %s now holds every "
-        "titled entry it had (DR-51).",
-        _LEGACY_EVENT_TITLES_CACHE.name, _EVENT_TITLES_CACHE.name,
-    )
+    # No file yet: nothing has been looked up
+    return _TitleAccumulator({})
 
 
 def _load_or_build_event_titles(
@@ -1738,9 +1549,7 @@ def _load_or_build_event_titles(
     tickers that later run advances past this one's slice either way: with
     the cache on because every ticker this call answered is no longer
     unresolved, and under use_cache=False because tickers the accumulator has
-    never answered are looked up first. Storing "" for deferred tickers is
-    what grew the legacy event_titles.json by millions of entries per bulk
-    window; _load_event_title_accumulator migrates that file once.
+    never answered are looked up first.
 
     The accumulator is written as a MERGE, so a single run (in particular a
     `--no-cache` run, which resolves from scratch) can never wipe titles other
@@ -1748,13 +1557,11 @@ def _load_or_build_event_titles(
     title wins over the disk value; a fresh "" NEVER clobbers a non-empty disk
     title, but a fresh "" for a ticker unknown to disk IS stored (poison-pill
     semantics preserved). The merge is applied to the loaded accumulator IN
-    PLACE and this run's answers are kept in their own map: the old code held
-    two full copies of the accumulator (seed and merge) beside the parsed file,
-    which with the legacy file at 7,986,570 keys put this phase at the top of a
-    fresh fetch's peak RSS. The file is rewritten only when this call changed
-    it (or migrated or replaced it), and never when an accumulator file could
-    not be READ this call (_load_event_title_accumulator), so a read that may
-    succeed next run cannot overwrite the titles it did not see.
+    PLACE and this run's answers are kept in their own map, so the accumulator
+    is held in memory once. The file is rewritten only when this call changed
+    it (or must replace a damaged one), and never when it could not be READ
+    this call (_load_event_title_accumulator), so a read that may succeed next
+    run cannot overwrite the titles it did not see.
 
     An unresolved ticker is not an error: the caller groups those markets by
     market title alone, which is exactly what a failed lookup has always done.
@@ -1791,13 +1598,13 @@ def _load_or_build_event_titles(
             two unrelated events' markets in one group (TS-11).
     """
     if not event_tickers:
-        # Nothing asked, nothing to answer — and no reason to read (or migrate)
-        # an accumulator that cannot contribute to an empty result.
+        # Nothing asked, nothing to answer — and no reason to read an
+        # accumulator that cannot contribute to an empty result.
         return {}
     # Always read the accumulator: even when use_cache is False and it must not
     # seed resolution, it is needed for the merge and the TS-11 return. A file
     # that cannot be used → {} plus a warning (and, if it could not even be
-    # READ, nothing is written back this call); a legacy file is migrated once.
+    # READ, nothing is written back this call).
     accumulator = _load_event_title_accumulator()
     disk_titles = accumulator.titles
     accumulator_before = len(disk_titles)
@@ -2054,11 +1861,8 @@ def _load_or_build_event_titles(
             written += 1
     if accumulator.persist and (written or accumulator.rewrite):
         _save_json_cache(_EVENT_TITLES_CACHE, disk_titles)
-        if accumulator.migrated:
-            # Only now: the v2 file holding every titled legacy entry is on disk.
-            _retire_legacy_event_titles()
     if not accumulator.persist:
-        stored_note = " (NOT written: a file could not be read, see the WARNING above)"
+        stored_note = " (NOT written: the file could not be read, see the WARNING above)"
     elif written or accumulator.rewrite:
         stored_note = ""
     else:
@@ -4928,10 +4732,10 @@ def _log_cache_load(count: int, counts: AssemblyCounts | None, start_date: date,
     settled markets from cache" for a corpus assembled from about 24.6M
     settled records, the review's estimate). The noun now says which, and
     when the cache recorded its assembly counts they follow, as of assembly.
-    A cache that records none — every legacy file, and every streamed one
-    written before the counts existed — says so rather than letting the
-    silence read as "nothing was rejected". Without a prefilter the line
-    still begins "Loaded N settled markets from cache", as it always did.
+    A cache that records none (one written before the counts existed) says so
+    rather than letting the silence read as "nothing was rejected". Without a
+    prefilter the line still begins "Loaded N settled markets from cache", as
+    it always did.
 
     Args:
         count (int): The corpus's record count (its validated len()).
@@ -5831,48 +5635,6 @@ def _up_to_date_corpus(
     return extended, "extended"
 
 
-def _retire_legacy_cache(legacy_path: Path, superseded_by: Path) -> None:
-    """
-    Delete a legacy settled_markets_*.json once a rebuild of the same identity is committed.
-
-    Before SS-1 a rebuild (a --no-cache run, or a miss) overwrote
-    settled_markets_<stem>.json in place, so an out-of-date assembly could
-    never come back. The rebuild now lands in settled_markets_<stem>.jsonl.gz
-    instead, and a legacy file left beside it would be served again the
-    moment that file went missing (until 2026-09-24 this repo lived in
-    iCloud-synced ~/Documents, where iCloud reverted a committed rename; a
-    failed delete or a hand restore can do the same) — silently,
-    and typically after the very rebuild meant to replace it (the BS-02 and
-    subtitle-drift remedies both end in one). Deleting it once the new file
-    is committed restores the old invariant: a rebuild of an identity
-    replaces that identity's previous assembly. It destroys exactly what the
-    old overwrite destroyed, and only after the replacement is safely on disk.
-
-    Args:
-        legacy_path (Path): The legacy cache for this request's name stem.
-        superseded_by (Path): The streamed cache just committed for it; named
-            in the log lines.
-    """
-    try:
-        legacy_path.unlink()
-    except FileNotFoundError:
-        # The common case: no legacy cache of this identity ever existed.
-        return
-    except OSError as exc:
-        logging.warning(
-            "Could not remove the superseded legacy settled-market cache %s (%s). "
-            "Delete it by hand: it holds an older assembly of this same request, "
-            "and it would be served again if %s ever went missing.",
-            legacy_path, exc, superseded_by.name,
-        )
-        return
-    logging.info(
-        "Removed the superseded legacy settled-market cache %s: this run "
-        "rebuilt the same request into %s, which replaces it.",
-        legacy_path.name, superseded_by.name,
-    )
-
-
 def fetch_all_settled_markets(
     hist_client: Any,
     live_client,
@@ -5962,15 +5724,8 @@ def fetch_all_settled_markets(
     frontier day onward); re-assembled in full when it cannot be extended
     (the cutoff moved past its frontier day, or it records no cutoff or
     assembly time); and served as it was, with a WARNING, when the extension
-    fails. A miss REBUILDS: it never falls through to a legacy file, which
-    the streamed cache's own commit superseded. A LEGACY
-    settled_markets_<...>.json cache of the same identity (the single JSON
-    document every run before SS-1 wrote) is no longer served at all — it
-    records nothing an extension could start from — so its window is
-    re-assembled in full, and once that is committed the legacy file is
-    deleted (_retire_legacy_cache, with an INFO line). New runs never write
-    the legacy format. Pass use_cache=False (--no-cache) to re-assemble in
-    full; thanks to the day stores that costs the frontier day plus any
+    fails. A miss REBUILDS. Pass use_cache=False (--no-cache) to re-assemble
+    in full; thanks to the day stores that costs the frontier day plus any
     archive or live day not stored or no longer valid. A fresh result is
     always written regardless of use_cache.
 
@@ -6070,11 +5825,7 @@ def fetch_all_settled_markets(
     # change refetches and overwrites them.
     mve_suffix = "" if INCLUDE_MVE_MARKETS else "_nomve"
     stem = f"settled_markets_{start_date.isoformat()}{suffix}{mve_suffix}"
-    # The streamed format every run writes since SS-1, and the single JSON
-    # document every earlier run wrote — same identity, same name stem, so the
-    # DR-57 and prefilter-tag semantics above carry over unchanged.
     cache_path = CACHE_DIR / f"{stem}.jsonl.gz"
-    legacy_cache_path = CACHE_DIR / f"{stem}.json"
     cache_meta = _assembled_cache_meta(start_date, prefilter_tag)
     if use_cache:
         # Every backtest runs through the most recent available day: a cache
@@ -6102,19 +5853,7 @@ def fetch_all_settled_markets(
                         _announce_cache_hit(cache_path, served.provenance, now)
                     return served
             # Invalid (its WARNING is already logged) or not to be extended
-            # (its INFO line says why): a miss that REBUILDS, never a
-            # fall-through to a legacy file, which a streamed cache of this
-            # identity superseded when it was committed.
-        elif legacy_cache_path.exists():
-            # A legacy settled_markets_*.json records neither its archive
-            # cutoff nor where its live part ends, so it cannot be brought up
-            # to date: re-assembled in full below (it is not even read), and
-            # the rebuild's commit deletes it (_retire_legacy_cache).
-            logging.info(
-                "Legacy assembled cache %s cannot be brought up to date (it records "
-                "no archive cutoff and no frontier day) — re-assembling the window "
-                "in full in the streamed format, which then replaces it",
-                legacy_cache_path.name)
+            # (its INFO line says why): a miss, so the window is re-assembled
 
     # Convert start_date to a unix timestamp for filtering individual market records
     start_ts = _window_start_ts(start_date)
@@ -6307,10 +6046,6 @@ def fetch_all_settled_markets(
                 start_date, _describe_counts(assembly_counts, prefilter_tag),
             )
             writer.commit()
-        # A committed rebuild of this identity supersedes any legacy .json of
-        # the same stem, exactly as the old code's rebuild overwrote it; left
-        # on disk it would be served again whenever the .jsonl.gz goes missing.
-        _retire_legacy_cache(legacy_cache_path, cache_path)
         # Handed back as a stream over the file just written, never as a list,
         # carrying the provenance derived from the block just written — the
         # same derivation a later hit applies to the block it reads back.

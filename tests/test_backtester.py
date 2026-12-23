@@ -971,7 +971,7 @@ class TestFeeMultipliersReachPrepareCandidates:
     def test_the_multipliers_given_are_carried_unchanged(self, monkeypatch):
         reads: list = []
         monkeypatch.setattr(backtester, "load_series_fee_multipliers",
-                            lambda client: reads.append(client))
+                            lambda: reads.append("read"))
         candidates = self._prepare(monkeypatch, fee_multipliers=self.MULTIPLIERS)
         assert candidates.fee_multipliers is self.MULTIPLIERS
         assert reads == []
@@ -981,16 +981,7 @@ class TestFeeMultipliersReachPrepareCandidates:
             "fetched_at": "2020-01-01T00:00:00+00:00", "series": {},
             "fees": {"KXMLBGAME": ["quadratic_with_maker_fees", 0.5],
                      "KXFULL": ["quadratic", 1]}}))
-        seen: list = []
-        real = historical.load_series_fee_multipliers
-
-        def spy(client, *a, **k):
-            seen.append(client)
-            return real(client, *a, **k)
-
-        monkeypatch.setattr(backtester, "load_series_fee_multipliers", spy)
         candidates = self._prepare(monkeypatch)
-        assert seen == [None]
         assert candidates.fee_multipliers == {"KXMLBGAME": 0.5, "KXFULL": 1.0}
 
     def test_no_cached_copy_carries_an_empty_map(self, monkeypatch):

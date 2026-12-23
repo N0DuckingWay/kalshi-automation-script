@@ -654,7 +654,7 @@ backtest.py (CLI)
   │    │    ├─ historical.fetch_all_settled_markets() — market metadata, returned as a SettledCorpus
   │    │    │     │                                    (streams settled_markets_*.jsonl.gz on every walk;
   │    │    │     │                                    a cache from an earlier UTC day is extended
-  │    │    │     │                                    through today; a legacy .json is re-assembled)
+  │    │    │     │                                    through today)
   │    │    │     ├─ prefilter=_can_ever_enter        — drop never-tradeable markets during assembly;
   │    │    │     │                                    the log reports the window's settled records
   │    │    │     │                                    beside the eligible ones it kept
@@ -1031,7 +1031,7 @@ backtest.py (CLI)
 | `step_log.py` | Logs what each step of a backtest cost: a "Step:" line with its time, the main process's peak memory so far and the free disk space; and, as a run starts, a WARNING when less than `config.BACKTEST_MIN_FREE_DISK_GB` (50 GB) is free |
 | `parallel.py` | Runs the dashboard's Rebalance, "Skip if closing within" and Sell simulations in several worker processes at once, and deals with one that crashes, hangs, runs out of memory or cannot start |
 | `resume.py` | Keeps what those worker processes have finished until the page is written, so a build that stops can be taken up again |
-| `historical.py` | Fetches and disk-caches historical settled market metadata (from two API endpoints, sharded into parallel per-day slices that are cached individually so interrupted or repeated fetches resume instead of re-walking months of history) and hourly candlestick price series needed by the backtester (candlesticks are fetched in parallel across tickers and cached per ticker, so workers never share a cache file and a repeat run re-reads them from disk; each candle keeps the hour's whole record — closes, the contracts traded, each side's open/high/low, the traded-price block and the open interest — in a gzipped file under `backtest_cache/candlesticks_v3/`, which is reused only under the current candle-fields version; the older `candlesticks/` folder is never touched). Also caches Kalshi's /series listing (`load_series_categories()`, each series' category and tags, fetched again on every call with a client; `load_series_fee_multipliers()` reads each series' fee multiplier from the same cache file, which `load_series_categories()`'s one fetch refreshes for both (the backtest alone may add the fees to an older file with one fetch, `upgrade=True`), and nothing prices a fee on it yet) and owns the one rule that files an event under a category and FIRST tag (`series_ticker()` / `series_labels()`), which the backtest dashboard, the live category/tag filter (`main._filter_by_category`), a production run's result and the Live trading tab use, and the one rule that files a pair by category for per-category k (`listed_category()`: the category Kalshi's /series listing gives an event's series, "Uncategorised" for a blank one, and none for a series the listing lacks, never a guess from the ticker), which `main._with_categories` and `seller.plan_trims` use, and in the backtest `backtester._observation_category` (each `k̂` observation per-category k's tables count) and `backtester._record_category` (each candidate its simulation prices), on the same event ticker, and reads, for the backtest, each pair market's event fee override and its event's report-only facts, its settlement sources and its mutually_exclusive flag (`load_event_fee_overrides()` and `load_event_facts()`: cached in `backtest_cache/event_fee_overrides.json` and `event_facts.json`, one paced read-only GET per new event, at most `config.EVENT_COMPETITION_MAX_LOOKUPS` a run; an event it cannot read is left out and asked again next run). It also holds the candle bid rule a sale reads (`usable_candle_ask()` and `candle_sale_bids()`, which the backtest and live selling both use, and `bid_before()`, which only live selling uses, to read a recent candle's bid; plus two readers `seller.plan_trims` calls (`seller.plan_add_ons` reads the first too, through `_Reads.ask_then`), `ask_before()`, one side's latest usable asking price at a past moment, and `candle_reads_bid()`, whether a candle could show a given best bid) and `recent_candles()`, which fetches a market's hourly candles over a window for a live run (the days before a sale's checks, or the 7 days before a held pair's last fill for a trim's price then and an add-on's) without reading or writing the candle cache, keeping each candle's end time, YES and NO asks, contracts traded, YES bid and open interest (the fields the pair database reads; the seller reads the end time and the two asks, and live model scoring, `model_live.py`, reads all six through `pair_features.leg_history`). |
+| `historical.py` | Fetches and disk-caches historical settled market metadata (from two API endpoints, sharded into parallel per-day slices that are cached individually so interrupted or repeated fetches resume instead of re-walking months of history) and hourly candlestick price series needed by the backtester (candlesticks are fetched in parallel across tickers and cached per ticker, so workers never share a cache file and a repeat run re-reads them from disk; each candle keeps the hour's whole record — closes, the contracts traded, each side's open/high/low, the traded-price block and the open interest — in a gzipped file under `backtest_cache/candlesticks_v3/`, which is reused only under the current candle-fields version; the older `candlesticks/` folder is never touched). Also caches Kalshi's /series listing (`load_series_categories()`, each series' category and tags, fetched again on every call with a client; `load_series_fee_multipliers()` reads each series' fee multiplier from the same cache file, which `load_series_categories()`'s one fetch refreshes for both, and nothing prices a fee on it yet) and owns the one rule that files an event under a category and FIRST tag (`series_ticker()` / `series_labels()`), which the backtest dashboard, the live category/tag filter (`main._filter_by_category`), a production run's result and the Live trading tab use, and the one rule that files a pair by category for per-category k (`listed_category()`: the category Kalshi's /series listing gives an event's series, "Uncategorised" for a blank one, and none for a series the listing lacks, never a guess from the ticker), which `main._with_categories` and `seller.plan_trims` use, and in the backtest `backtester._observation_category` (each `k̂` observation per-category k's tables count) and `backtester._record_category` (each candidate its simulation prices), on the same event ticker, and reads, for the backtest, each pair market's event fee override and its event's report-only facts, its settlement sources and its mutually_exclusive flag (`load_event_fee_overrides()` and `load_event_facts()`: cached in `backtest_cache/event_fee_overrides.json` and `event_facts.json`, one paced read-only GET per new event, at most `config.EVENT_COMPETITION_MAX_LOOKUPS` a run; an event it cannot read is left out and asked again next run). It also holds the candle bid rule a sale reads (`usable_candle_ask()` and `candle_sale_bids()`, which the backtest and live selling both use, and `bid_before()`, which only live selling uses, to read a recent candle's bid; plus two readers `seller.plan_trims` calls (`seller.plan_add_ons` reads the first too, through `_Reads.ask_then`), `ask_before()`, one side's latest usable asking price at a past moment, and `candle_reads_bid()`, whether a candle could show a given best bid) and `recent_candles()`, which fetches a market's hourly candles over a window for a live run (the days before a sale's checks, or the 7 days before a held pair's last fill for a trim's price then and an add-on's) without reading or writing the candle cache, keeping each candle's end time, YES and NO asks, contracts traded, YES bid and open interest (the fields the pair database reads; the seller reads the end time and the two asks, and live model scoring, `model_live.py`, reads all six through `pair_features.leg_history`). |
 | `treasury.py` | Downloads the 8-week U.S. Treasury bill's auction yields from the Treasury's Fiscal Data API (one open, no-key, read-only GET, retried like every other market-data read) for the backtest dashboard's Sharpe and Sortino ratios to subtract — on each day of a curve, the yield of the most recent auction on or before that day, not one fixed hurdle. Every successful download is saved under `backtest_cache/treasury_bill_rates.json`; the loader never raises — on any failure it falls back to the last saved copy, and with none to "unavailable" (every ratio then subtracts 0%, and the dashboard's header says so). Reporting only: nothing sizes, prices or settles on it, and no order-path module may import it (`live_portfolio.py` does, for the Live trading tab's ratios, and `live_dashboard.py` downloads the yields; both only read). Every Sharpe and Sortino on the dashboard subtracts it — the performance cards, both benchmark rows, the per-`k` table, the scenario explorer and every filter-bar view — through `dashboard.generate_dashboard(risk_free=...)`, whose header line names the rate (or says none was supplied). A strategy curve is charged the yield only on its capital in open trades (each day, the previous close's share of the portfolio held in open trades, valued as the curve values them — at market, or at cost without fees for a trade with no quotes — so a trade is charged for the days it is held); idle cash is taken to earn the same yield, since the backtester books it at 0%. The S&P 500 row is fully invested and is charged the whole yield. `backtest.py` calls `load_risk_free_rates()` after the sweep, just before the dashboard, and hands the result in. |
 | `glossary.py` | The short dictionary of the scores the dashboards show (what each means and why it is useful), as `TERMS` (each term tagged with the pages that show it) plus `terms_link_html(page)` and `terms_section_html(page)`. The backtest dashboard links to it from under its title and shows it as its last section; the Data page, the Pairs page and the Models page render their own share of the same text. Reporting only; imports the standard library alone. |
 | `depth_model.py` | The backtest's model of order-book depth. Backtest only: no live module imports it; `backtester.py` and `backtest.py` do. Kalshi keeps no historical order books, so this saves snapshots of live books, fits a table of how many contracts typically rest near the best bid (the median over every saved ladder, by 24-hour volume and best-bid price; a cell with too few ladders reads its volume row, then the whole table), and builds a synthetic book from it for any market and moment (`book()`), whose top levels reproduce the quoted prices and which the backtest sizes each trade over; a backtest sale walks one side of it (`bid_ladder()`, for a bid from 1c to 99c). `volume_24h()` is the one definition of a market's trailing volume, read from the candles at every checkpoint and at each daily check before a sale. `python3 -m kalshi_betting.depth_model snapshot [--markets N]` saves a snapshot (read-only requests, no orders; about 2,000 open non-combo markets, under `backtest_cache/depth_snapshots/`); `load_depth_model()` fits every saved snapshot and returns `None`, with a WARNING, when none is usable; `backtest.py` calls it before the fetch. |
@@ -1208,20 +1208,15 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     and by a trailing `_nomve` when INCLUDE_MVE_MARKETS is
                                     False, the default, since that flag changes which
                                     markets are fetched at all — caches built with combo
-                                    markets keep the unmarked name). Legacy `settled_markets_*.json` files of the
-                                    same name stem are still read (whole) when no
-                                    .jsonl.gz exists at all, are never written any more,
-                                    and are deleted once a rebuild of the same name stem
-                                    has written its .jsonl.gz
+                                    markets keep the unmarked name). A
+                                    `settled_markets_*.json` left by an older version is
+                                    neither read nor deleted, and may be removed by hand
     event_titles_v2.json          ← Cross-run event-title accumulator (merged, not overwritten).
                                     Stores genuine answers only — a title, or "" for a
                                     lookup that failed — never a ticker the lookup cap
-                                    deferred. A legacy event_titles.json (which also
-                                    stored "" for every deferred ticker, millions per
-                                    bulk window) is migrated into it once, keeping only
-                                    its titled entries, and then deleted; one found
-                                    beside it later is never read, and is named in a
-                                    WARNING on every run until it is removed
+                                    deferred. An event_titles.json left by an older
+                                    version is neither read nor deleted, and may be
+                                    removed by hand
     archive_days/                 ← Per-created-day archive slices (incremental/resumable)
     live_days/                    ← Per-settled-day recent-market slices (incremental/resumable)
     candlesticks_v3/              ← Per-ticker hourly candles, gzipped (the hour's whole record: volume, ranges, price, open interest)
@@ -2612,14 +2607,14 @@ call. A run on a later day extends it instead: one read of the archive cutoff,
 then the live endpoint's settled days from the cache's last, partial day through
 today are fetched — reusing every day slice already on disk — and spliced in, in
 the order a fresh assembly gives, and only the new markets' event titles are
-resolved. A cache whose archive cutoff has since moved past its last day, one
-that records no cutoff (assembled before that was recorded) and a legacy
-`settled_markets_*.json` are re-assembled in full; a failed cutoff read or a
-failed extension is a WARNING, and the cache is then served as it was. The log's
-closing lines and the dashboard's header say whether the corpus was assembled,
-extended, reused from earlier the same day, or served as an earlier day's cache
-that could not be brought up to date. `--no-cache` still forces a full
-re-assembly. An extension costs every newly completed settled day once (an
+resolved. A cache whose archive cutoff has since moved past its last day, or one
+that records no cutoff (assembled before that was recorded), is re-assembled in
+full; a failed cutoff read or a failed extension is a WARNING, and the cache is
+then served as it was. The log's closing lines and the dashboard's header say
+whether the corpus was assembled, extended, reused from earlier the same day, or
+served as an earlier day's cache that could not be brought up to date.
+`--no-cache` still forces a full re-assembly. An extension costs every newly
+completed settled day once (an
 estimate, measured while combo markets were still read: an hour or two of
 paging per full day of combo-heavy listings, with days fetched in parallel —
 the 7-day window's seven days took 1 h 47 min), plus today's partial day; each completed day is then stored and shared by every
@@ -3160,14 +3155,14 @@ line, whose prefilter re-check then reports the zero it finds as expected
 rather than as "skipping 0". What still
 grows with the run is much smaller, because it holds strings rather than whole
 records: the set of market tickers each of those two walks keeps to drop
-duplicates, and the event tickers and titles being resolved. Two record lists
-also remain: a sequential fallback's whole result if the sharded fetch ever
-falls back to one, and a legacy `settled_markets_*.json` cache, which is read
-whole when it is served. An interrupted fetch resumes at day granularity, and `--no-cache`
-reuses the day slices (they cannot go stale — see CLAUDE.md), so a refresh only
-fetches the current day plus any days not yet on disk. If a day slice disappears or is damaged while it is being streamed, the
-run stops with an error naming the day rather than continuing with a short
-corpus; re-running refetches that day.
+duplicates, and the event tickers and titles being resolved. One record list
+also remains: a sequential fallback's whole result if the sharded fetch ever
+falls back to one. An interrupted fetch resumes at day granularity, and
+`--no-cache` reuses the day slices (they cannot go stale — see CLAUDE.md), so a
+refresh only fetches the current day plus any days not yet on disk. If a day
+slice disappears or is damaged while it is being streamed, the run stops with an
+error naming the day rather than continuing with a short corpus; re-running
+refetches that day.
 
 **Long-lived markets: every created-day is read.** Some markets are created
 long before `--start-date` and settle inside the window ("Will GTA 6 be released
@@ -3202,14 +3197,14 @@ still differ from an old one, as any two assemblies made at different times do
 assembled cache, its tag moved from `monday-eligibility-v1` to
 `monday-checkpoint-v2`, so every
 `backtest_cache/settled_markets_*_monday-eligibility-v1.*` file is never read
-again and is not deleted by any rebuild (a rebuild only replaces a legacy file
-of its own name). None of them held a usable result: the three that start
-before the archive cutoff (2026-05-01, 05-28, 07-13) were assembled on
-2026-08-03, before the subtitle fix, so they group strike-blind; the one for
-2026-08-29 is empty and more than a day old, which the cache lookup of that
-day treated as a miss; and the other four start after the cutoff, so they were
-0-trade by construction (until 2026-10-02 the backtest had no candles for a
-market settled after the cutoff). Take any before/after baseline you want from them with
+again and is not deleted by any rebuild. None of them held a usable result: the
+three that start before the archive cutoff (2026-05-01, 05-28, 07-13) were
+assembled on 2026-08-03, before the subtitle fix, so they group strike-blind;
+the one for 2026-08-29 is empty and more than a day old, which the cache lookup
+of that day treated as a miss; and the other four start after the cutoff, so
+they were 0-trade by construction (until 2026-10-02 the backtest had no candles
+for a market settled after the cutoff). Take any before/after baseline you want
+from them with
 a checkout from before this change, then delete them. The next run of each
 start date re-assembles its corpus from the day slices, which are unaffected.
 For a window that starts after the cutoff that is one extra assembly, plus any

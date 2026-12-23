@@ -129,15 +129,12 @@ def _patch_single_event_lookups(monkeypatch,
 
 @pytest.fixture
 def isolated_cache(tmp_path, monkeypatch):
-    """Redirect the event-title accumulator (event_titles_v2.json) and its
-    legacy file (event_titles.json) to temp files so tests don't touch the real
-    cache, and return the accumulator's path. tests/conftest.py already applies
-    the same redirect to every test; this fixture names the path for the tests
-    that seed or read the file."""
+    """Redirect the event-title accumulator (event_titles_v2.json) to a temp
+    file so tests don't touch the real cache, and return its path.
+    tests/conftest.py already applies the same redirect to every test; this
+    fixture names the path for the tests that seed or read the file."""
     cache_file = tmp_path / "event_titles_v2.json"
     monkeypatch.setattr(historical, "_EVENT_TITLES_CACHE", cache_file)
-    monkeypatch.setattr(historical, "_LEGACY_EVENT_TITLES_CACHE",
-                        tmp_path / "event_titles.json")
     return cache_file
 
 
@@ -651,65 +648,6 @@ class TestFetchAllSettledMarkets:
         assert m["yes_ask_dollars"] == "0.40"
         assert m["settlement_ts"] == "2026-02-15T00:00:00Z"
         assert m["event_title"] == ""
-
-    def test_corrupt_assembled_cache_falls_through_to_refetch(self, tmp_path, monkeypatch,
-                                                              caplog):
-        # BS-08: a truncated assembled cache (the multi-hour fetch's final
-        # write, historically interrupted by OOM kills) must never raise
-        # before a single request is issued. This one is a LEGACY (pre-SS-1)
-        # single-document cache, which is no longer read at all — it records
-        # nothing an extension could start from — so the window is simply
-        # re-assembled; the streamed format's own corruption tests are in
-        # TestStreamedAssembledCache.
-        from datetime import date
-
-        cache_dir = tmp_path / "cache"
-        monkeypatch.setattr(historical, "CACHE_DIR", cache_dir)
-        monkeypatch.setattr(historical, "INCLUDE_MVE_MARKETS", False)
-        # Title resolution is not under test here (live is a bare MagicMock).
-        monkeypatch.setattr(historical, "_load_or_build_event_titles", lambda *a, **k: {})
-        cache_dir.mkdir(parents=True)
-        # INCLUDE_MVE_MARKETS is False above, so the assembled cache this run
-        # looks for carries the DR-57 _nomve marker; seeding the unmarked name
-        # would be a plain cache miss and would not exercise the corrupt-cache
-        # fall-through this test is named for.
-        corrupt = cache_dir / "settled_markets_2026-02-01_nomve.json"
-        corrupt.write_text('[{"ticker": "T1"')
-
-        def fake_signed_get(client, path, **params):
-            if path.endswith("/historical/cutoff"):
-                return _raw_resp({"market_settled_ts": "2026-03-01T00:00:00Z"})
-            return _raw_resp({"markets": [], "cursor": None})
-
-        monkeypatch.setattr(historical, "_signed_raw_get", fake_signed_get)
-        live = MagicMock()
-        live.get_markets_without_preload_content = MagicMock(return_value=_raw_resp({
-            "markets": [{"ticker": "RECENT", "event_ticker": "EV", "title": "Q",
-                         "result": "yes", "yes_ask_dollars": "0.40",
-                         "no_ask_dollars": "0.60", "yes_bid_dollars": "0.38",
-                         "close_time": "2026-03-05T00:00:00Z",
-                         "settlement_ts": "2026-03-05T00:00:00Z",
-                         "status": "finalized"}],
-            "cursor": None,
-        }))
-
-        with caplog.at_level(logging.INFO):
-            out = historical.fetch_all_settled_markets(
-                MagicMock(), live, start_date=date(2026, 2, 1), use_cache=True,
-            )
-
-        assert {m["ticker"] for m in out} == {"RECENT"}
-        assert ("Legacy assembled cache settled_markets_2026-02-01_nomve.json cannot "
-                "be brought up to date") in caplog.text
-        # Never even parsed, so its damage is not reported
-        assert "Corrupt JSON cache" not in caplog.text
-        # A well-formed cache is written for the next run — in the streamed
-        # format (SS-1), which the next run prefers — and the damaged legacy
-        # file is gone, as the old code's rebuild overwrote it: nothing writes
-        # that format any more, and the committed rebuild retires it.
-        streamed = cache_dir / "settled_markets_2026-02-01_nomve.jsonl.gz"
-        assert _read_slice_file(streamed) == list(out)
-        assert not corrupt.exists()
 
     def test_event_titles_resolved_when_mve_excluded(self, tmp_path, monkeypatch,
                                                      isolated_cache):
@@ -3431,8 +3369,7 @@ class TestEventTitleAccumulatorBound:
     "this run" (DR-42). These tests pin what replaced all of it: deferred
     tickers are not stored, a genuine failure still is, the cap goes to
     non-combo tickers first, lookups are paced, the accumulator is merged in
-    place and rewritten only when it changed, the summary counts this call, and
-    the legacy file is migrated exactly once.
+    place and rewritten only when it changed, and the summary counts this call.
     """
 
     @staticmethod
@@ -3593,73 +3530,16 @@ class TestEventTitleAccumulatorBound:
         assert saves == []
 
     def test_an_empty_request_reads_nothing(self, isolated_cache, monkeypatch):
-        legacy = isolated_cache.with_name("event_titles.json")
-        legacy.write_text(json.dumps({"A": "Title A", "B": ""}))
+        isolated_cache.write_text(json.dumps({"A": "Title A", "B": ""}))
+        before = isolated_cache.read_bytes()
+        reads: list = []
+        real = historical._read_title_file
+        monkeypatch.setattr(historical, "_read_title_file",
+                            lambda path: (reads.append(path), real(path))[1])
         client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
         assert historical._load_or_build_event_titles(client, set()) == {}
-        assert legacy.exists() and not isolated_cache.exists()
-
-    def test_the_legacy_file_is_migrated_once_keeping_exactly_its_titles(
-        self, isolated_cache, monkeypatch, caplog,
-    ):
-        legacy = isolated_cache.with_name("event_titles.json")
-        legacy.write_text(json.dumps({
-            "A": "Title A", "B": "", self._combo(1): "", "D": "Title D", "E": 5,
-        }))
-        client = _make_client_with_event_pages(
-            non_mve_pages=[[("B", "Title B")]], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch)
-
-        with caplog.at_level(logging.INFO):
-            result = historical._load_or_build_event_titles(client, {"A", "B"})
-
-        # A legacy "" is dropped, so B is unknown again and re-resolved.
-        assert result == {"A": "Title A", "B": "Title B"}
-        assert json.loads(isolated_cache.read_text()) == {
-            "A": "Title A", "D": "Title D", "B": "Title B",
-        }
-        assert not legacy.exists()
-        assert "keeping its 2 titled entries and dropping the other 3" in caplog.text
-
-        # Once the v2 file exists the legacy file is never read again, even if
-        # an older build writes one back.
-        legacy.write_text(json.dumps({"Z": "Legacy Z"}))
-        fallback = _patch_single_event_lookups(monkeypatch, single_failures={"Z"})
-        again = historical._load_or_build_event_titles(
-            _make_client_with_event_pages(non_mve_pages=[], mve_pages=[]), {"Z"})
-        assert again == {"Z": ""}
-        assert fallback.call_count == 1
-        assert legacy.exists()
-
-    def test_a_migration_whose_run_resolves_nothing_still_commits(
-        self, isolated_cache, monkeypatch,
-    ):
-        legacy = isolated_cache.with_name("event_titles.json")
-        legacy.write_text(json.dumps({"A": "Title A", "B": ""}))
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        assert historical._load_or_build_event_titles(client, {"A"}) == {"A": "Title A"}
-        assert client.get_events_without_preload_content.call_count == 0
-        assert json.loads(isolated_cache.read_text()) == {"A": "Title A"}
-        assert not legacy.exists()
-
-    def test_a_legacy_file_with_bad_content_is_left_in_place(
-        self, isolated_cache, monkeypatch, caplog,
-    ):
-        # Content that is not a JSON object will not heal, so the migration
-        # gives up: the v2 file is written as the marker (or every run would
-        # re-read the whole damaged file and store nothing), the legacy file is
-        # kept for inspection, and the WARNING names the way back.
-        legacy = isolated_cache.with_name("event_titles.json")
-        legacy.write_text('{"A": "Half A Titl')
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch, single_failures={"A"})
-        with caplog.at_level(logging.WARNING):
-            assert historical._load_or_build_event_titles(client, {"A"}) == {"A": ""}
-        assert "could not be read as a JSON object" in caplog.text
-        assert "delete " + str(isolated_cache) + " and re-run" in caplog.text
-        # Nothing of it was destroyed, and the v2 file now exists as the marker.
-        assert legacy.read_text() == '{"A": "Half A Titl'
-        assert json.loads(isolated_cache.read_text()) == {"A": ""}
+        assert reads == []
+        assert isolated_cache.read_bytes() == before
 
     @staticmethod
     def _unreadable(monkeypatch, path):
@@ -3674,36 +3554,6 @@ class TestEventTitleAccumulatorBound:
 
         monkeypatch.setattr(Path, "read_text", read_text)
         return lambda: monkeypatch.setattr(Path, "read_text", real_read_text)
-
-    def test_a_legacy_file_that_cannot_be_read_defers_the_migration(
-        self, isolated_cache, monkeypatch, caplog,
-    ):
-        # P1 review: a READ failure (an OSError) used to be folded into "not a
-        # JSON object", so the v2 marker was written with this run's answers
-        # alone and the legacy titles were abandoned for good. Now nothing is
-        # written, and the next readable run migrates.
-        legacy = isolated_cache.with_name("event_titles.json")
-        legacy.write_text(json.dumps({"A": "Title A", "B": ""}))
-        restore = self._unreadable(monkeypatch, legacy)
-        client = _make_client_with_event_pages(
-            non_mve_pages=[[("N", "Title N")]], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch)
-        with caplog.at_level(logging.INFO):
-            result = historical._load_or_build_event_titles(client, {"A", "N"})
-        assert result == {"A": "", "N": "Title N"}
-        assert not isolated_cache.exists()
-        assert json.loads(legacy.read_bytes()) == {"A": "Title A", "B": ""}
-        assert "the next run retries it" in caplog.text
-        assert "PermissionError" in caplog.text
-        assert "(NOT written: a file could not be read" in caplog.text
-
-        restore()
-        again = historical._load_or_build_event_titles(
-            _make_client_with_event_pages(non_mve_pages=[[("N", "Title N")]],
-                                          mve_pages=[]), {"A", "N"})
-        assert again == {"A": "Title A", "N": "Title N"}
-        assert json.loads(isolated_cache.read_text()) == {"A": "Title A", "N": "Title N"}
-        assert not legacy.exists()
 
     def test_a_v2_file_that_cannot_be_read_is_not_overwritten(
         self, isolated_cache, monkeypatch, caplog,
@@ -3762,10 +3612,9 @@ class TestEventTitleAccumulatorBound:
 
     def test_the_suite_never_reaches_the_real_accumulator(self, tmp_path):
         # tests/conftest.py's autouse guard: a test that reaches the real
-        # function through fetch_all_settled_markets must not read, migrate or
-        # delete the operator's real backtest_cache files.
+        # function through fetch_all_settled_markets must not read or rewrite
+        # the operator's real backtest_cache files.
         assert tmp_path in historical._EVENT_TITLES_CACHE.parents
-        assert tmp_path in historical._LEGACY_EVENT_TITLES_CACHE.parents
 
 
 # ─── SS-1 Commit C: the streamed assembly and the streamed assembled cache ────
@@ -4619,9 +4468,7 @@ class TestStreamedAssemblyParity:
 class TestStreamedAssembledCache:
     """The assembled cache is settled_markets_<...>.jsonl.gz, written through
     the atomic streaming writer and served back as a SettledCorpus after a
-    full validation walk (all or nothing). A legacy settled_markets_<...>.json
-    is still served, whole, as a list — but only when no valid streamed cache
-    exists, and nothing writes that format any more."""
+    full validation walk (all or nothing)."""
 
     START = date(2026, 6, 5)
 
@@ -4690,45 +4537,6 @@ class TestStreamedAssembledCache:
         assert list(rebuilt) == good
         assert historical.SettledCorpus.open_validated(
             path, historical._assembled_cache_meta(self.START, None)) is not None
-
-    def test_a_legacy_json_cache_is_rebuilt_and_retired(
-            self, tmp_path, monkeypatch, caplog):
-        # A legacy .json records neither its archive cutoff nor its frontier
-        # day, so it cannot be brought up to date: it is not even read, the
-        # window is re-assembled in full, and the committed rebuild deletes it.
-        archive_markets, live_markets = TestShardedFetch()._fixture_markets()
-        archive = _FakeArchive(archive_markets)
-        _install_sharded_fakes(monkeypatch, tmp_path, archive, TestShardedFetch.CUTOFF)
-        (tmp_path / "cache").mkdir(parents=True)
-        legacy_path = tmp_path / "cache" / "settled_markets_2026-06-05_nomve.json"
-        legacy_path.write_text(json.dumps([{"ticker": "OLD1"}, {"ticker": "OLD2"}]))
-        with caplog.at_level(logging.INFO):
-            out, live = self._again(live_markets)
-        assert isinstance(out, historical.SettledCorpus)
-        assert "OLD1" not in {m["ticker"] for m in out}
-        assert archive.calls > 0 and live.calls > 0
-        assert ("Legacy assembled cache settled_markets_2026-06-05_nomve.json cannot be "
-                "brought up to date") in caplog.text
-        assert "Loaded" not in caplog.text
-        assert not legacy_path.exists()
-        assert ("Removed the superseded legacy settled-market cache "
-                "settled_markets_2026-06-05_nomve.json") in caplog.text
-
-    def test_retiring_the_legacy_cache(self, tmp_path, caplog):
-        streamed = tmp_path / "settled_markets_2026-06-05.jsonl.gz"
-        # Absent: the common case, silently nothing.
-        with caplog.at_level(logging.INFO):
-            historical._retire_legacy_cache(tmp_path / "absent.json", streamed)
-        assert caplog.text == ""
-        # Cannot be removed (a directory stands in for a locked file): a
-        # WARNING telling the operator to delete it, and the run goes on.
-        blocked = tmp_path / "settled_markets_2026-06-05.json"
-        blocked.mkdir()
-        with caplog.at_level(logging.WARNING):
-            historical._retire_legacy_cache(blocked, streamed)
-        assert "Could not remove the superseded legacy settled-market cache" in caplog.text
-        assert "Delete it by hand" in caplog.text
-        assert blocked.exists()
 
     def test_a_corpus_walk_raises_when_its_file_is_replaced_or_vanishes(
             self, tmp_path, monkeypatch):
@@ -4944,9 +4752,9 @@ class TestCacheExtension:
     endpoint's settled days from the cache's frontier day onward are spliced
     in after its archive part and before its older live days. With the cutoff
     unchanged the result equals a fresh assembly record for record; a cutoff
-    that moved past the frontier day, a cache that records no cutoff, or a
-    legacy cache is re-assembled in full; and a failure while extending is a
-    WARNING and the cache is served as it was."""
+    that moved past the frontier day, or a cache that records no cutoff, means
+    a re-assembly in full; and a failure while extending is a WARNING and the
+    cache is served as it was."""
 
     START = date(2026, 6, 5)
     CUTOFF = "2026-06-10T00:00:00Z"
@@ -5760,9 +5568,8 @@ class TestLoadSeriesFeeMultipliers:
     kept in a "fees" block of the same cache file as the categories, read by
     load_series_fee_multipliers, fetched together with the categories (one
     request per run), and nothing else about load_series_categories moves.
-    The fee reader never fetches a missing file itself (the categories
-    reader does, just before it); it only upgrades, when asked, a file that
-    has no "fees" block."""
+    The fee reader never sends a request: the categories reader does, just
+    before it, and a file that is missing or has no "fees" block gives {}."""
 
     LISTING = {"series": [
         {"ticker": "KXMLBGAME", "category": "Sports", "tags": ["Baseball"],
@@ -5801,7 +5608,7 @@ class TestLoadSeriesFeeMultipliers:
         calls = self._stub(monkeypatch, self.LISTING)
         client = MagicMock()
         historical.load_series_categories(client)
-        got = historical.load_series_fee_multipliers(client)
+        got = historical.load_series_fee_multipliers()
         # A series with no multiplier is unknown, so it is left out
         assert got == {"KXMLBGAME": 0.5, "KXBTCY": 0.0, "KXFULL": 1.0}
         assert all(isinstance(m, float) for m in got.values())
@@ -5811,8 +5618,8 @@ class TestLoadSeriesFeeMultipliers:
             "KXMLBGAME": ["quadratic_with_maker_fees", 0.5], "KXBTCY": ["quadratic", 0],
             "KXFULL": ["quadratic", 1], "KXNOFEE": ["", None]}
         assert on_disk["series"]["KXMLBGAME"] == ["Sports", ["Baseball"]]
-        # Read back from the file with no client: the same map, no request
-        assert historical.load_series_fee_multipliers(None) == got
+        # Read back again: the same map, no request
+        assert historical.load_series_fee_multipliers() == got
         assert len(calls) == 1
 
     @pytest.mark.parametrize("bad", [True, False, "0.5", float("nan"), float("inf"), -1, -0.01,
@@ -5823,7 +5630,7 @@ class TestLoadSeriesFeeMultipliers:
             {"ticker": "KXGOOD", "category": "Sports", "tags": [], "fee_multiplier": 0.5}]})
         client = MagicMock()
         historical.load_series_categories(client)
-        assert historical.load_series_fee_multipliers(client) == {"KXGOOD": 0.5}
+        assert historical.load_series_fee_multipliers() == {"KXGOOD": 0.5}
         assert json.loads(cache.read_text())["fees"]["KXBAD"][1] is None
 
     def test_a_bad_value_in_a_cached_fee_block_reads_as_unknown(self, cache):
@@ -5831,53 +5638,26 @@ class TestLoadSeriesFeeMultipliers:
                     fees={"KXA": ["quadratic", True], "KXB": ["quadratic", 7],
                           "KXC": ["quadratic", 0.5], "KXD": "not a list", "KXF": [5, 1],
                           "KXE": ["quadratic", None]})
-        assert historical.load_series_fee_multipliers(None) == {"KXC": 0.5}
-
-    def test_a_cache_without_fees_is_upgraded_by_one_request(self, cache, monkeypatch):
-        self._write(cache, series={"KXA": ["Sports", ["Soccer"]]})
-        calls = self._stub(monkeypatch, self.LISTING)
-        # No client: nothing to fetch with, so nothing is known
-        assert historical.load_series_fee_multipliers(None) == {}
-        assert calls == []
-        # With a client but no opt-in (a live run): the file only, no request
-        assert historical.load_series_fee_multipliers(MagicMock()) == {}
-        assert calls == []
-        # Opted in (the backtest): one request, which also refreshes the categories
-        assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True) == {
-            "KXMLBGAME": 0.5, "KXBTCY": 0.0, "KXFULL": 1.0}
-        assert len(calls) == 1
-        # The categories reader fetches again; the file then has fees, so the
-        # next opted-in read makes no request
-        assert "KXMLBGAME" in historical.load_series_categories(MagicMock())
-        assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True)["KXBTCY"] == 0.0
-        assert len(calls) == 2
-
-    def test_an_old_file_is_upgraded_whatever_its_age(self, cache, monkeypatch):
-        old = datetime(2020, 1, 1, tzinfo=UTC)
-        # With a fee block: read as it stands, no request
-        cache.write_text(json.dumps({"fetched_at": old.isoformat(),
-                                     "series": {"KXA": ["Sports", []]},
-                                     "fees": {"KXA": ["quadratic", 0.5]}}))
-        calls = self._stub(monkeypatch, self.LISTING)
-        assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True) == {"KXA": 0.5}
-        assert calls == []
-        # Without one: one upgrade fetch, however old the file
-        cache.write_text(json.dumps({"fetched_at": old.isoformat(),
-                                     "series": {"KXA": ["Sports", []]}}))
-        historical.load_series_fee_multipliers(MagicMock(), upgrade=True)
-        assert len(calls) == 1
-        calls.clear()
-        # ... and the categories reader's fetch refreshes both blocks
-        historical.load_series_categories(MagicMock())
-        assert len(calls) == 1
-        assert historical.load_series_fee_multipliers(MagicMock())["KXMLBGAME"] == 0.5
-        assert len(calls) == 1
+        assert historical.load_series_fee_multipliers() == {"KXC": 0.5}
 
     def test_no_cache_at_all_makes_no_request_here(self, cache, monkeypatch):
         calls = self._stub(monkeypatch, self.LISTING)
-        assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True) == {}
+        assert historical.load_series_fee_multipliers() == {}
         assert calls == []
         assert not cache.exists()
+
+    @pytest.mark.parametrize("blocks", [{}, {"fees": None}, {"fees": ["KXA", 0.5]}],
+                             ids=["no fees", "null", "a list"])
+    def test_a_file_without_a_usable_fee_block_knows_no_multiplier(
+        self, cache, monkeypatch, blocks,
+    ):
+        # Every market is then charged the full fee; no request, and the file stays as it was
+        self._write(cache, series={"KXA": ["Sports", ["Soccer"]]}, **blocks)
+        before = cache.read_bytes()
+        calls = self._stub(monkeypatch, self.LISTING)
+        assert historical.load_series_fee_multipliers() == {}
+        assert calls == []
+        assert cache.read_bytes() == before
 
     def test_a_failed_categories_fetch_leaves_the_fee_reader_quiet(
         self, cache, monkeypatch, caplog,
@@ -5893,39 +5673,12 @@ class TestLoadSeriesFeeMultipliers:
         with caplog.at_level(logging.INFO):
             historical.load_series_categories(client)
             caplog.clear()
-            assert historical.load_series_fee_multipliers(client) == {"KXA": 0.5}
+            assert historical.load_series_fee_multipliers() == {"KXA": 0.5}
         assert len(calls) == 1
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         cache.unlink()
-        assert historical.load_series_fee_multipliers(client) == {}
+        assert historical.load_series_fee_multipliers() == {}
         assert len(calls) == 1
-
-    def test_a_failed_upgrade_fetch_falls_back_to_no_multipliers(
-        self, cache, monkeypatch, caplog,
-    ):
-        self._write(cache, series={"KXA": ["Sports", []]})
-        calls = self._stub(monkeypatch, RuntimeError("offline"))
-        with caplog.at_level(logging.INFO):
-            assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True) == {}
-        assert len(calls) == 1
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
-        assert "every series is charged the full fee" in caplog.text
-
-    def test_an_upgrade_is_used_when_its_cache_cannot_be_written(
-        self, cache, monkeypatch, caplog,
-    ):
-        self._write(cache, series={"KXA": ["Sports", []]})
-        self._stub(monkeypatch, self.LISTING)
-
-        def broken(path, data):
-            raise OSError("disk full")
-
-        monkeypatch.setattr(historical, "_save_json_cache", broken)
-        with caplog.at_level(logging.INFO):
-            assert historical.load_series_fee_multipliers(
-                MagicMock(), upgrade=True)["KXMLBGAME"] == 0.5
-        assert "could not cache" in caplog.text
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
     def test_a_corrupt_cache_file_is_warned_about_once(self, cache, monkeypatch, caplog):
         # The categories reader reports the corrupt file; the fee reader parses it
@@ -5936,8 +5689,7 @@ class TestLoadSeriesFeeMultipliers:
             historical.load_series_categories(None)
             warnings_after_categories = [r for r in caplog.records
                                          if r.levelno >= logging.WARNING]
-            assert historical.load_series_fee_multipliers(None) == {}
-            assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True) == {}
+            assert historical.load_series_fee_multipliers() == {}
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == (
             warnings_after_categories)
         assert len(warnings_after_categories) == 1
@@ -5950,7 +5702,7 @@ class TestLoadSeriesFeeMultipliers:
         client = MagicMock()
         historical.load_series_categories(client)
         with caplog.at_level(logging.INFO):
-            historical.load_series_fee_multipliers(client)
+            historical.load_series_fee_multipliers()
         lines = [m for m in caplog.messages if m.startswith("Series fee multipliers:")]
         assert lines == ["Series fee multipliers: 5 series listed, 4 below 1 "
                          "(2 at 0.5, 1 at 0, 1 other)"]

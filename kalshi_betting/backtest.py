@@ -1005,15 +1005,14 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
     """
     Rebuild the pair database, then the Pairs page, and stop (--pair-data-only).
 
-    Builds the two clients, reads Kalshi's /series listing and the fee
-    multipliers as a full run does, runs _refresh_pair_data and, once the
-    database is written, builds the Pairs page from it (unless --no-pair-page).
-    Nothing else: no account read, no model training, no sweep, no saved
-    inputs, no backtest page and no Data page. A full run's Pairs page draws
-    its forecast line at the run's own k; this run has none, so the page
-    draws it at the backtest's
-    default k (config.TIME_SERIES_INTERVAL_PROB_DISCOUNT), which is what a
-    full run uses when it is given no --interval-discount.
+    Builds the two clients, reads Kalshi's /series listing as a full run does,
+    runs _refresh_pair_data and, once the database is written, builds the
+    Pairs page from it (unless --no-pair-page). Nothing else: no account read,
+    no model training, no sweep, no saved inputs, no backtest page and no Data
+    page. A full run's Pairs page draws its forecast line at the run's own k;
+    this run has none, so the page draws it at the backtest's default k
+    (config.TIME_SERIES_INTERVAL_PROB_DISCOUNT), which is what a full run uses
+    when it is given no --interval-discount.
 
     Args:
         use_cache (bool): Keyword-only. False with --no-cache.
@@ -1032,11 +1031,9 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
     # Kalshi's /series listing, for each contract's category and tags (one
     # read-only GET of /series, which never raises: it falls back to the
     # saved copy or to {}, and the database then files contracts with no
-    # category); its fetch also rewrites the cached fee multipliers
+    # category); its fetch also rewrites the cached fee multipliers, which the
+    # database's list reads for each contract's fee
     series_categories = load_series_categories(live_client)
-    # ... and the fee multipliers from that same cached file, read as a full
-    # run reads them, since the list reads that file for each contract's fee
-    load_series_fee_multipliers(live_client, upgrade=True)
     if _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
                           use_cache=use_cache) is None:
         raise SystemExit("backtest: the pair database was not rebuilt; kalshi_backtest.log "
@@ -2891,14 +2888,12 @@ def main() -> None:
     # builds no per-category k table); its fetch also rewrites the fee
     # multipliers read just below
     series_categories = load_series_categories(live_client)
-    # ... and each series' fee multiplier from the same cache file (the line
-    # above's fetch writes both; upgrade=True makes one more fetch only when
-    # that fetch failed and the saved file is from before the fees were
-    # kept). Carried by the sweep; no fee reads it yet
-    fee_multipliers = load_series_fee_multipliers(live_client, upgrade=True)
+    # ... and each series' fee multiplier, handed to the sweep, from the same
+    # cache file (the line above's fetch writes both), with no request
+    fee_multipliers = load_series_fee_multipliers()
     # The pair database, rebuilt before the sweep from every market settled
-    # since config.PAIR_DATA_START_DATE: after the two reads above, since its
-    # list reads the fee multipliers from the file they bring up to date.
+    # since config.PAIR_DATA_START_DATE: after the reads above, since its list
+    # reads the fee multipliers from the file the listing's fetch writes.
     # With the run's own use_cache, so --no-cache puts its settled markets
     # together again and fetches their candles again too (the candles of
     # markets the sweep also reads are then fetched twice). A failure is one

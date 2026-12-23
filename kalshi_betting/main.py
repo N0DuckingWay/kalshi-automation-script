@@ -2328,7 +2328,7 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
         return EXIT_NO_TRADEABLE_SHARDS
 
     # Each series' fee multiplier, from the same cached copy (each leg's fee reads it when confirmed)
-    fee_multipliers = load_series_fee_multipliers(None)
+    fee_multipliers = load_series_fee_multipliers()
     # Every market's listed fee multiplier, set before the finder prices any pair
     _attach_fee_multipliers(markets, fee_multipliers=fee_multipliers)
 
@@ -2736,9 +2736,9 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
 
     # Each series' fee multiplier (each leg's fee, and a paid-out partner's in
     # the sale block, read it when confirmed), read from the cache file the
-    # listing above refreshed: no request of its own on a live run, so an old
-    # file without fees gives {} (every market the full fee)
-    fee_multipliers = load_series_fee_multipliers(client)
+    # listing above refreshed, with no request of its own: a file without fees
+    # gives {} (every market the full fee)
+    fee_multipliers = load_series_fee_multipliers()
     # Every market's listed fee multiplier, set before the sale block: every
     # sale's fee reads it, as every leg's does
     _attach_fee_multipliers(markets, fee_multipliers=fee_multipliers)

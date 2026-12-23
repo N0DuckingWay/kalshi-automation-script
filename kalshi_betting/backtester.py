@@ -499,14 +499,12 @@ Notes:
     historical.fetch_all_settled_markets returns — a disk-backed
     historical.SettledCorpus that streams the assembled
     settled_markets_*.jsonl.gz cache afresh on each walk, so the eligible set
-    is never resident as a whole (a legacy settled_markets_*.json cache, the
-    one format that was handed over as a list, is no longer served). The
-    corpus must re-iterate identically, and a second walk that
-    disagrees with the first on anything the subset was chosen from (the
-    eligible count, or an eligible record's ticker or grouping fields) raises
-    rather than misaligning the subset — as does a SettledCorpus walk that
-    cannot read its file or ends on a different record count
-    (historical.SettledCorpusError, a RuntimeError).
+    is never resident as a whole. The corpus must re-iterate identically, and
+    a second walk that disagrees with the first on anything the subset was
+    chosen from (the eligible count, or an eligible record's ticker or
+    grouping fields) raises rather than misaligning the subset — as does a
+    SettledCorpus walk that cannot read its file or ends on a different record
+    count (historical.SettledCorpusError, a RuntimeError).
 
     The pair database's list (potential_pairs) takes the same steps with
     two filters of its own instead of _can_ever_enter. _could_ever_pair is
@@ -13221,12 +13219,11 @@ def _report_outcome_label_coverage(tally: _OutcomeLabelTally) -> OutcomeLabelCov
     below_floor = subtitle_fraction < BACKTEST_OUTCOME_LABEL_WARN_FRACTION
 
     if below_floor:
-        # The "equivalently" clause names BOTH assembled-cache spellings: since
-        # SS-1 the assembled cache is the streamed settled_markets_*.jsonl.gz,
-        # and a legacy settled_markets_*.json may still sit beside it, so
-        # naming the .json alone left the streamed cache to be served again.
-        # dashboard._label_coverage_html renders the same remedy and must be
-        # kept in step with this sentence.
+        # The "equivalently" clause names the assembled cache every run writes
+        # (settled_markets_*.jsonl.gz), which the next run would otherwise
+        # serve again, and any settled_markets_*.json an older version left
+        # beside it, which nothing reads. dashboard._label_coverage_html
+        # renders the same remedy and must be kept in step with this sentence.
         logging.warning(
             "Outcome-label coverage is %.2f%%, below the %.2f%% floor: most "
             "eligible markets carry no subtitle, so the time-series key falls "
@@ -14120,7 +14117,7 @@ def _search_settled_pairs(
             _extract_pairs as given (None: its module default at call time).
         fee_multipliers (dict | None): Keyword-only. Series ticker -> fee
             multiplier; None reads the cached copy only
-            (historical.load_series_fee_multipliers(None)).
+            (historical.load_series_fee_multipliers()).
         pair_database (bool): Keyword-only. True for the pair database's
             list (its own log lines), False for the backtest's.
 
@@ -14206,10 +14203,9 @@ def _search_settled_pairs(
     # GROUPABLE count, not the eligible one, because the subset is what stays
     # resident from here on: the corpus was released just above.
     #
-    # A fetched corpus is never resident (a legacy settled_markets_*.json
-    # cache, the one format handed over as a list, is no longer served), so
-    # the groupable count is what this warning has to cover. It deliberately carries only THIS
-    # run's numbers; the historical measurements live in config.py beside
+    # A fetched corpus is never resident, so the groupable count is what this
+    # warning has to cover. It deliberately carries only THIS run's numbers;
+    # the historical measurements live in config.py beside
     # BACKTEST_RECORD_BYTES_ESTIMATE, where a reader is prompted to keep them
     # current, rather than in a string emitted on every run (TS-07). Advisory
     # only: nothing is capped or dropped.
@@ -14272,7 +14268,7 @@ def _search_settled_pairs(
     # the Kelly gate, the live sizer, every sale and trim fee and the pair
     # database's contracts read it
     if fee_multipliers is None:
-        fee_multipliers = load_series_fee_multipliers(None)
+        fee_multipliers = load_series_fee_multipliers()
     # The ladder flag is passed on unresolved; the call resolves it at call
     # time, as every later _find_entry call does
     ts_pairs = _extract_pairs(ts_groups, same_event_ladders=same_event_ladders)
@@ -14407,10 +14403,10 @@ def _prepare_candidates(
             is replayed under the other rule's ordering.
         fee_multipliers (dict | None): Keyword-only. series ticker -> fee
             multiplier (historical.load_series_fee_multipliers); backtest.py
-            hands in the copy it reads with the production client. None (the
-            default) reads the cached copy only, with no request. Stored on
-            the result, and each pair market's is written on its record
-            (_LISTED_FEE_KEY), where every backtest fee reads it.
+            hands in the copy it read. None (the default) reads the cached
+            copy here, with no request either way. Stored on the result, and
+            each pair market's is written on its record (_LISTED_FEE_KEY),
+            where every backtest fee reads it.
         scheduled_close (bool | None): Keyword-only. Whether to read each
             pair market's scheduled close (_maturity_close). None (the
             default) resolves THIS MODULE's BACKTEST_SCHEDULED_CLOSE at call
@@ -14883,12 +14879,11 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> P
     enter, such as two markets that open and close between two of its
     Monday checkpoints. Same-event ladders follow config as it ships them
     (TIME_SERIES_SAME_EVENT_LADDERS), and the series' fee multipliers are
-    the cached copy as it stands (historical.load_series_fee_multipliers(None),
-    no request), as _prepare_candidates reads them when it is handed none;
-    backtest.py itself first reads them with upgrade=True, which can add a
-    missing fee block to that same cached file. No scheduled close is
-    read: the database orders a pair by the deadlines its wording states
-    and ends its rows at the first of the recorded closes and settlements.
+    the cached copy as it stands (historical.load_series_fee_multipliers(),
+    no request), as _prepare_candidates reads them when it is handed none. No
+    scheduled close is read: the database orders a pair by the deadlines its
+    wording states and ends its rows at the first of the recorded closes and
+    settlements.
 
     Each contract is built once (_potential_leg) and the same object handed
     to every pair that names it. A pair with a contract that has no ticker
@@ -24282,8 +24277,7 @@ def run_backtest_sweep(
         fee_multipliers (dict | None): Keyword-only. series ticker -> fee
             multiplier (historical.load_series_fee_multipliers), handed
             straight to _prepare_candidates(); backtest.py passes the copy it
-            read with the production client. None (default) reads the cached
-            copy there. Carried only; no fee reads it yet.
+            read. None (default) reads the cached copy there.
         scheduled_close (bool | None): Keyword-only. Whether to read each
             market's scheduled close where a live run reads its close, handed
             straight to _prepare_candidates(); None (default) resolves
