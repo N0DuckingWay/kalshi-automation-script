@@ -203,6 +203,20 @@ class TestWhichPurchases:
         assert _bought(hours, _settings(tier_floors=True)) == [("P", 1)]
         assert _bought(hours, _settings()) == [("P", 0)]
 
+    def test_the_tier_floor_is_the_one_for_the_pair_s_own_deadlines(self):
+        # 25 days between the deadlines asks for a wider gap than one day does, and a gap
+        # between the two floors is enough for neither the pair nor the hour
+        saved = _settings(tier_floors=True)
+        near, far = (config.live_time_series_floor(days, saved) for days in (1, 25))
+        assert far > near + 0.05
+        apart = _pair("P", "E", deadlines=(date(2026, 9, 1), date(2026, 9, 26)))
+        rows = [_hour("P", NINE, yes_b=0.20 + near + 0.02),
+                _hour("P", NINE + HOUR, yes_b=0.20 + far + 0.01)]
+        assert _bought(_hours([apart], rows), saved) == [("P", 1)]
+        # One day apart, the first hour's gap is enough
+        close = _pair("P", "E", deadlines=(date(2026, 9, 1), date(2026, 9, 2)))
+        assert _bought(_hours([close], rows), saved) == [("P", 0)]
+
     def test_skip_if_closing_within_reads_the_start_of_the_deadlines_day(self):
         # A's deadline is 8 June: 00:00 UTC that day is 6 days and 8 hours after 9 AM on
         # 1 June, so a 7-day rule refuses it and a 3-day rule does not
@@ -290,6 +304,9 @@ class TestTheComparison:
         assert logit["log_loss"] == pytest.approx(
             -(math.log(0.5) + math.log(0.9) + math.log(0.8)) / 3)
         assert logit["brier_score"] == pytest.approx((0.25 + 0.01 + 0.04) / 3)
+        # The saved k is 0.5, so every 40-cent gap is worth 80 cents
+        assert bought.scores["saved_k"]["log_loss"] == pytest.approx(
+            -(math.log(0.2) + 2 * math.log(0.8)) / 3)
         assert (price["accuracy_ratio"], logit["accuracy_ratio"]) == (0.0, 1.0)
         assert price["average_gap"] == pytest.approx(0.6 - 2 / 3)
         assert logit["average_gap"] == pytest.approx((0.5 + 0.9 + 0.8) / 3 - 2 / 3)
@@ -420,6 +437,25 @@ class TestTheLayout:
                 series_categories=None)
         assert results is not None and results.yardstick is None and results.views
         assert "could not be compared with Kalshi's price (train again)" in caplog.text
+
+    def test_a_yardstick_that_breaks_its_layout_costs_only_itself(self, monkeypatch, caplog):
+        # A comparison over other months than the replays': the replays and
+        # their scores stand, and one warning says what is missing and why
+        from .test_backtester import _stub_scored, _training_run
+        _stub_scored(monkeypatch, {"logit": []}, set())
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda *_: {})
+        monkeypatch.setattr(model_lab, "yardstick_hours", lambda *_: _hours(
+            [_pair("P", "E")], [_hour("P", NINE, logit=0.7)]))
+        run = _training_run(("logit",), (MONTH,), MONTH + timedelta(days=60))
+        with caplog.at_level(logging.WARNING):
+            results = backtester._model_results(
+                run, saved=backtester._saved_rule(None, None, 1.0), entries=[],
+                saved_entries=None, start_date=MONTH, initial_balance=1_000.0, run_k=0.75,
+                series_categories=None)
+        assert results is not None and results.yardstick is None and results.views
+        [said] = [record.getMessage() for record in caplog.records]
+        assert "could not be compared with Kalshi's price" in said
+        assert "yardstick's months are not the tested months in order" in said
 
 
 def _scored(comparison, score, value):

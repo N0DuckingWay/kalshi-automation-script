@@ -920,6 +920,14 @@ class TestLowerSections:
                 "contract closes") in model
         assert "A model (XGBoost) is saved, but the single k of 0.75 picks these" in model
         assert "The gap limits and closing rule are the ones model mode trades with" in model
+        # At My rules the model keeps the person's own limits, so nothing on the
+        # page may say that every gap and any closing day is allowed
+        mine = _visible_text(_section(pages["my_rules"], "price"))
+        assert ("a gap between the YES asks of 20 to 80 cents and no contract closing within "
+                "7 days") in mine
+        assert "A model (XGBoost) is saved, but the single k of 0.75 picks these" in mine
+        assert "which allow every gap and any closing day" in model
+        assert "every gap" not in mine and "any closing day" not in mine
 
     def test_the_tier_floors_and_k_by_days_are_named(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -990,6 +998,19 @@ class TestLowerSections:
             assert [c.text for c in table[-1][2:]] == ["0", "0"] + ["n/a"] * 6
             assert table[3][8].text == "n/a"
         assert total[1][1].text.startswith("-") and total[1][3].text.startswith("+")
+
+    def test_a_month_counts_by_its_hours_in_the_average_of_every_month(self):
+        # 100 hours 0.10 better than the price and 300 hours 0.10 worse are 0.05 worse
+        # together. A month with no hour on a new event, or no score, is left out
+        def month(hours, model, price=0.60):
+            """One set of figures: its hours, one event and the two log losses."""
+            return hours, 1, (model, None, None), (price, None, None)
+
+        none = month(0, None, None)
+        averages = model_page._learned_averages((
+            (fx.MONTHS[0], month(100, 0.50), month(100, 0.50), none, "kept"),
+            (fx.MONTHS[1], month(300, 0.70), month(100, 0.80), none, "kept")))
+        assert averages == [pytest.approx(0.05), pytest.approx(0.05), None]
 
     def test_the_learned_section_names_a_kind_with_no_checks_and_says_when_there_are_none(
             self, tmp_path):

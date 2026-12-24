@@ -6419,7 +6419,15 @@ class ModelEntry:
 
     @property
     def calibrated_on_every_event(self) -> bool:
-        """Whether every event it learned from calibrated it: groups kept back are never them all."""
+        """
+        Say whether every event it learned from calibrated it too.
+
+        A model calibrated on event groups kept back from its learning never
+        is: the groups kept back are never all of them.
+
+        Returns:
+            bool: True when it was.
+        """
         return self.calibrated and self.calibration_events == self.training_events
 
 

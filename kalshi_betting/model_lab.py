@@ -608,7 +608,8 @@ class YardstickHours:
     Attributes:
         tickers (tuple[tuple[str, str], ...]): By pair: (ticker A, ticker B).
         groups (tuple[str, ...]): Each event group's name; `group` indexes it.
-        months (tuple[date, ...]): The tested months' first days, in order.
+        months (tuple[date, ...]): The tested months' first days, in order,
+            a month with no test hour included.
         month_k (tuple[MonthlyK, ...]): Each of those months' own k.
         final_k (MonthlyK | None): The final models' k; None when no final
             model could be built.
@@ -673,7 +674,7 @@ class _Constants:
     does) is the one the training uses. Every other value the training
     reads from config (among them the schedule's checkpoint hour, the model
     kinds and names, the outcomes, the file names and formats, the library
-    list, the bounds a forecast is held within for the log loss,
+    list, the bounds a chance is held within for a log loss or log-odds,
     PRICE_EPSILON and the pair database's format) the training process
     reads for itself, from config.py as it is on disk.
 
@@ -742,7 +743,13 @@ class _Constants:
 
     @property
     def changes(self) -> tuple[str, ...]:
-        """The changes to training that are switched on, by their names in config.MODEL_CHANGES."""
+        """
+        List the changes to training that are switched on.
+
+        Returns:
+            tuple[str, ...]: Their names, from config.MODEL_CHANGES and in its
+                order; empty when training is as shipped.
+        """
         on = {"price_start": self.price_start, "all_events": self.calibration == _ALL_EVENTS,
               "sized_to_events": self.sized_to_events, "equal_average": self.equal_average}
         return tuple(name for name, switched in on.items() if switched)
@@ -2532,6 +2539,9 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
 
     Each name comes with a version word, changed whenever the same settings
     would give another model, and the numbers its rows' digest does not hold.
+    All three learn from log-odds (model_wrappers.log_odds): the last step
+    of the first two, and the check that stops the third's neural network.
+    So each names the bounds a chance is held within before it becomes one.
 
     Args:
         training (_TrainingSet): Its training rows.
@@ -2541,20 +2551,21 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
         dict: Name -> plain values; empty when every change is off.
     """
     facts = {}
+    bounds = list(config.MODEL_PROBABILITY_BOUNDS)
     if constants.price_start:
         facts["price_start"] = {"version": _PRICE_START_VERSION, "k": training.month_k.k,
                                 "usual_gap": training.month_k.mean_gap,
-                                "pull": config.MODEL_LAST_STEP_PULL}
+                                "pull": config.MODEL_LAST_STEP_PULL, "bounds": bounds}
     if constants.calibration == _ALL_EVENTS:
         # 0 parts: this month's events could not be dealt out
         facts["all_events"] = {
             "version": _ALL_EVENTS_VERSION, "least_slope": config.MODEL_LEAST_SLOPE,
-            "parts": 0 if training.folds is None else constants.calibration_folds,
+            "bounds": bounds, "parts": 0 if training.folds is None else constants.calibration_folds,
             "k": [None if k is None else [k.k, k.mean_gap] for k in training.fold_k]}
     if constants.sized_to_events:
         # The settings themselves are in every key; the rows' events, added to
         # it with any change, say how many a model counts
-        facts["sized_to_events"] = {"version": _SIZED_VERSION}
+        facts["sized_to_events"] = {"version": _SIZED_VERSION, "bounds": bounds}
     return facts
 
 
@@ -2948,7 +2959,16 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
     weights = training.weights
 
     def plain(rows: np.ndarray | slice) -> Any:
-        """This kind's own model, learned from these rows and nothing else."""
+        """
+        Train this kind's own model on some of the rows and nothing else.
+
+        Args:
+            rows (np.ndarray | slice): Which of the training rows it learns
+                from.
+
+        Returns:
+            Any: The fitted model.
+        """
         return _learn(kind, _untrained(kind, training.plan.columns, constants), training, rows,
                       None if weights is None else weights[rows], constants)
 
@@ -3730,8 +3750,10 @@ def yardstick_hours(predictions_file: Path | str, kinds: Iterable[str]) -> Yards
         number = {(row[0], row[1]): index for index, row in enumerate(facts)}
         groups = tuple(sorted({row[5] for row in facts}))
         group_number = {name: index for index, name in enumerate(groups)}
-        months = [text for (text,) in conn.execute(
-            "SELECT DISTINCT month FROM test_rows ORDER BY month")]
+        # The table holds a k for every tested month, one with no test hour
+        # included (the last, when the data ends on its first day), and the
+        # final models' k beside them
+        months = sorted(text for text in ks if text != _FINAL_LABEL)
         month_number = {text: index for index, text in enumerate(months)}
         size = conn.execute("SELECT COUNT(*) FROM test_rows WHERE test = 1").fetchone()[0]
         pair, ts, month = (np.empty(size, dtype=np.int64) for _ in range(3))
@@ -4228,7 +4250,16 @@ def _month_checks(pconn: sqlite3.Connection, kind: str) -> tuple:
         tuple: One entry per tested month that has a check, in month order.
     """
     def part(text: str) -> tuple:
-        """One set of figures from its JSON list."""
+        """
+        Read one group of hours' figures from its JSON list.
+
+        Args:
+            text (str): The list, as the file holds it.
+
+        Returns:
+            tuple: (hours, events, the model's three scores, the price's
+                three scores).
+        """
         hours, events, model, price = json.loads(text)
         return hours, events, tuple(model), tuple(price)
 

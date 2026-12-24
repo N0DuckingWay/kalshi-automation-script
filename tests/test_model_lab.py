@@ -72,7 +72,7 @@ import numpy as np
 import pytest
 
 import tests.model_lab_fixture as fixture
-from kalshi_betting import backtester, config, model_lab, pair_db, pair_features
+from kalshi_betting import backtester, config, model_lab, model_page, pair_db, pair_features
 
 # The repository root, so a separate Python process imports this checkout's package
 _ROOT = Path(__file__).resolve().parents[1]
@@ -1541,6 +1541,44 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
     assert scored
 
 
+def test_a_last_month_with_no_test_hour_keeps_every_model_result(base_db, base_run, tmp_path):
+    """Data that ends on the first of a month tests that month on no hour, and the results stand with its k in the list."""
+    db = tmp_path / "pairs.sqlite"
+    shutil.copyfile(base_db, db)
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE meta SET value = '2026-12-01' WHERE key = 'data_through'")
+    conn.close()
+    run = model_lab.train(db, _copy_models(base_run, tmp_path / "models"),
+                          log_file=tmp_path / "lab.log")
+    empty = date(2026, 12, 1)
+    assert run.tested_months == (*base_run.tested_months, empty)
+    assert _rows(run.predictions_file,
+                 "SELECT COUNT(*) FROM test_rows WHERE month = '2026-12'") == [(0,)]
+    # The reader lists every tested month, beside the k its training measured
+    trained = tuple(kind for kind, *_ in run.final_models)
+    hours = model_lab.yardstick_hours(run.predictions_file, trained)
+    assert hours.months == run.tested_months and len(hours.month_k) == len(hours.months)
+    [(k, pairs)] = _rows(run.predictions_file,
+                         "SELECT k, pairs FROM month_k WHERE month = '2026-12'")
+    assert (hours.month_k[-1].k, hours.month_k[-1].pairs) == (k, pairs) and pairs > 0
+    assert hours.month.max() == len(hours.months) - 2
+    saved = replace(config.live_settings(), tier_floors=False, spread_band=(0.0, 1.0),
+                    interval_discount=_REPLAY_K, size_cap=0.2)
+    results = backtester._model_results(
+        run, saved=backtester._saved_rule(saved, date(2026, 12, 17), 0.2), entries=[],
+        saved_entries=[], start_date=run.tested_months[0], initial_balance=1_000.0,
+        run_k=_REPLAY_K, series_categories=None, live=saved)
+    assert results is not None and backtester.model_results_problems(results) == []
+    assert [month for month, *_ in results.yardstick.months] == list(run.tested_months)
+    # The Models page shows the month with its k, too
+    page = tmp_path / "models.html"
+    model_page.build_model_page(results, risk_free_rates=None, out_path=page)
+    text = page.read_text(encoding="utf-8")
+    listed = text[text.index(model_page.PRICE_MONTHS_HEADING):]
+    assert "2026-12" in listed or "December 2026" in listed or "Dec 2026" in listed
+
+
 # ── The monthly k, each test pair's facts and every test hour ─────────────────
 
 def test_the_monthly_k_is_the_share_lost_over_the_average_gap():
@@ -2025,6 +2063,22 @@ def test_compare_forecasts_scores_each_and_its_difference():
     assert low == pytest.approx(difference) and high == pytest.approx(difference)
     assert found["price"]["against"] == dict.fromkeys(model_lab.YARDSTICK_SCORES,
                                                       (0.0, 0.0, 0.0))
+
+
+def test_compare_forecasts_draws_the_same_events_for_every_forecast():
+    """The price does well on some events and badly on others, and `good` is better on every row by the same amount, so only two different draws could move the difference."""
+    paid = np.array([1, 0, 1, 0, 1, 0])
+    of_what_happened = np.array([0.20, 0.60, 0.30, 0.65, 0.50, 0.35])
+    price, good = (np.where(paid == 1, told, 1 - told)
+                   for told in (of_what_happened, of_what_happened * 1.4))
+    found = model_lab.compare_forecasts({"price": price, "good": good}, "price", paid,
+                                        list("uvwxyz"), seed=1)
+    for told in found["good"]["against"]["log_loss"]:
+        assert told == pytest.approx(-math.log(1.4))
+    # The price's own log loss does move with the events drawn
+    even = model_lab.compare_forecasts({"price": price, "even": np.full(6, 0.5)}, "price", paid,
+                                       list("uvwxyz"), seed=1)["even"]["against"]["log_loss"]
+    assert even[2] - even[1] > 0.2
 
 
 def test_compare_forecasts_gives_no_range_for_one_event_and_refuses_bad_input():

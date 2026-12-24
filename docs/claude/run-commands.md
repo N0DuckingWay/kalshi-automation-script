@@ -261,8 +261,12 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-model
 # Model rules for this run only: my_rules = the model buys only pairs inside the spread band that
 # "Skip if closing within" allows (both saved, or given with their own flags); all_pairs = every
 # pair it gives a chance, which lifts both rules. With my_rules saved, --model keeps the saved band
-# and closing rule. my_rules without a model exits 2. Tier floors stay off either way
+# and closing rule. my_rules without a model exits 2. Tier floors stay off either way. A model
+# saved at all_pairs was saved with the band 0 to 1 and no closing rule, so over one my_rules
+# leaves no pair out (the run warns) unless --spread-min, --spread-max and
+# --buy-min-days-to-close are given too, as in the second command
 python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>' --model-rules my_rules
+python3 -m kalshi_betting.main --mode prod --dry-run --model-rules my_rules --spread-min 0.30 --spread-max 0.60 --buy-min-days-to-close 14
 
 # Live trading (either mode), only consider markets closing within 14 days from now.
 # Below the run's "Skip if closing within" days (say --max-horizon-days 5 under 7) no
@@ -672,8 +676,9 @@ caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.s
 # it needs a forecasts file made from this same pair database. Run it only when no backtest is
 # running; it does not check for one. It reads the three files and writes only to
 # model_accuracy_test/ in the repo root (gitignored; about 1 GB, most of it the copy of the
-# database). Keep settings.json (your own settings) and purchases.csv (every purchase) there out of
-# anything public. No request to Kalshi, no order, and no saved model or setting changes. A stopped
+# database). Keep five files there out of anything public: settings.json, tries.json and
+# main_try.json (they name your own settings), and purchases.csv and purchases_average.csv (every
+# purchase). The reports name no setting. No request to Kalshi, no order, and no saved model or setting changes. A stopped
 # run carries on with what it had not finished. Exits 0 when it finished, whatever the answer, and
 # 1 when it could not. Its time on the real database has not been measured.
 # 1. For information only, not a try: train nothing and ask what the kept models would have added
@@ -761,7 +766,7 @@ python3 -m kalshi_betting.data_pull --ignore-setting
 # in the project folder), and Run, the latest run's page,
 # shown once a run starts. The Trading tab opens
 # on the live defaults in force (with none
-# saved, the seed values); its dropdowns, Pair choice, K by days and the backtest bar's sixteen settings,
+# saved, the seed values); its dropdowns, Model rules, Pair choice, K by days and the backtest bar's sixteen settings,
 # propose other values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
 # latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
 # filter bar and the Trading tab follow each other. The

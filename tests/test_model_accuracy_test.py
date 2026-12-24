@@ -30,10 +30,12 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import re
 import shutil
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -202,6 +204,64 @@ def test_its_own_profit_can_never_make_a_winner():
     assert len(script.reasons_against(lost, rich, 5_000, 3)) == 1
 
 
+# Another value for each saved setting that may pick the purchases
+_ANOTHER = {"interval_discount": 0.7, "spread_band": (0.05, 0.40), "tier_floors": True,
+            "buy_min_days_to_close": 3, "exclude_categories": ("Politics",),
+            "exclude_tags": ("BTC",)}
+
+
+class _Watched:
+    """Saved settings that note the name of every one that is read."""
+
+    def __init__(self, settings: config.LiveSettings) -> None:
+        self._settings, self.read = settings, set()
+
+    def __getattr__(self, name: str):
+        """Note the setting's name and give its value."""
+        self.read.add(name)
+        return getattr(self._settings, name)
+
+
+def test_a_try_is_named_by_every_saved_rule_that_picks_the_purchases():
+    """The picker is watched as it reads the settings; another value of any it reads is another try."""
+    saved = _settings(exclude_categories=("Economics",), exclude_tags=("ETH", "Sports · Golf"))
+    watched = _Watched(saved)
+    hours = _hours([_pair("A", "A")], [_hour("A", NINE)])
+    assert len(backtester.yardstick_purchases(hours, watched)) == 1
+    assert watched.read == set(_ANOTHER)
+    inputs = script.Inputs(hours, saved, None, SimpleNamespace(data_through=_DAY), None,
+                           model_lab._constants_now())
+
+    def facts(**changes) -> dict:
+        """The main try's facts with some saved settings changed, as they are read back from a file."""
+        return json.loads(json.dumps(script.try_facts(
+            "main", replace(inputs, settings=replace(saved, **changes)), [_DAY])))
+
+    assert facts() == script.try_facts("main", inputs, [_DAY])
+    for name in watched.read:
+        assert facts(**{name: _ANOTHER[name]}) != facts(), name
+    # The order of the excluded names, and settings that pick no purchase, make no other try
+    assert facts(exclude_tags=("Sports · Golf", "ETH")) == facts()
+    assert facts(size_cap=0.05) == facts()
+
+
+@pytest.mark.parametrize("name, value", [
+    ("MODEL_LAST_STEP_PULL", 4.0), ("MODEL_LEAST_SLOPE", 0.3),
+    ("MODEL_PROBABILITY_BOUNDS", (0.01, 0.99)), ("MODEL_SEED", 7)])
+def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, value):
+    """The last step's numbers too, which training reads for itself from config.py."""
+    def facts() -> dict:
+        """The main try's facts with config.py as it is now."""
+        return script.try_facts("main", script.Inputs(
+            None, _settings(), None, SimpleNamespace(data_through=_DAY), None,
+            model_lab._constants_now()), [_DAY])
+
+    before = facts()
+    assert facts() == before == json.loads(json.dumps(before))
+    monkeypatch.setattr(config, name, value)
+    assert facts() != before
+
+
 def test_the_same_try_again_is_not_another(tmp_path):
     one, other = {"try": "main", "months": ["2026-01", "2026-11"]}, {"try": "main", "months": []}
     assert [script.count_tries(tmp_path, facts) for facts in (one, one, other, one)] == [3, 3, 4, 4]
@@ -230,6 +290,10 @@ def test_a_winner_stays_safe_only_while_it_is_no_worse_and_near_what_happened():
     assert _new_check(0.65, 0.55, rival=0.9)[0] is False
     safe, lines = _new_check(0.70, 0.62, rival=0.62)
     assert safe is False and any(line.startswith("- No: Its log loss") for line in lines)
+    # As good as a rival is no worse than it; the least bit worse is worse
+    assert _new_check(0.65, 0.65, rival=0.65)[0] is True
+    assert _new_check(0.651, 0.65, rival=0.65)[0] is False
+    assert _new_check(0.65, 0.65, rival=0.651)[0] is True
     safe, lines = _new_check(0.65, 0.65, purchases=74)
     assert safe is None and "Too early to say" in lines[2]
 
@@ -582,6 +646,47 @@ def test_the_bot_s_own_average_changes_no_try(files, main_run, tmp_path, monkeyp
     monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
     assert _run(files, folder) == 0
     assert (folder / "tries.json").read_text() == (main_run / "tries.json").read_text()
+
+
+def test_other_saved_rules_are_another_try_and_no_report_names_them(files, average_run, tmp_path,
+                                                                    capsys, monkeypatch):
+    """Nothing is trained again. The rules go into the private files, and into no report."""
+    folder, other = tmp_path / "again", tmp_path / "live_defaults.json"
+    shutil.copytree(average_run, folder)
+    # Values so odd that no score is likely to be one of them
+    rules = {**_RULES, "interval_discount": 0.2173, "spread_band": (0.0219, 0.6131),
+             "buy_min_days_to_close": 3, "exclude_categories": ("Economics", "Zebras"),
+             "exclude_tags": ("Okapis",)}
+    with monkeypatch.context() as patcher:
+        patcher.setattr(config, "LIVE_DEFAULTS_FILE", other)
+        config.save_live_defaults(replace(config.live_settings(), **rules), source="")
+    changed = {**files, "settings": other}
+    with monkeypatch.context() as patcher:
+        patcher.setattr(model_lab, "_fit", None)
+        # The main try that passed was on the first rules
+        assert "the same saved rules" in _stopped(changed, folder, capsys, "--average")
+        assert _run(changed, folder) == 0
+        assert "Tries used so far on these months: 5 of 6" in (folder / "main_try.md").read_text()
+        answer = json.loads((folder / "main_try.json").read_text())
+        (folder / "main_try.json").write_text(json.dumps({**answer, "passed": True}))
+        assert "the same saved rules" in _stopped(files, folder, capsys, "--average")
+        assert _run(changed, folder, "--average") == 0
+        assert _run(changed, folder, "--blend-only", "--first-month", "2026-03") == 0
+    assert _run(changed, folder, "--new-since", str(_DAY), "--first-month", "2026-08",
+                "--last-month", "2026-09") == 0
+
+    kept = answer["facts"]["saved_rules"]
+    assert kept == json.loads((folder / "tries.json").read_text())[-1]["saved_rules"]
+    assert kept["one_k"] == 0.2173 and kept["excluded_categories"] == ["Economics", "Zebras"]
+    # The k and the band's two ends as a report could show them: as they are, rounded or in percent
+    shown = {told for value in (0.2173, 0.0219, 0.6131)
+             for told in (f"{value:.4f}", f"{value:.3f}", f"{value:.2%}", f"{value:.1%}")}
+    reports = {path.name: path.read_text() for path in folder.glob("*.md")}
+    assert set(reports) == {"main_try.md", "average.md", "blend.md", "new_events.md"}
+    for name, report in reports.items():
+        assert not set(re.findall(r"\d+\.\d+%?", report)) & shown, name
+        for word in (*kept, "Economics", "Zebras", "Okapis", "tier floor", "closing within"):
+            assert word.casefold() not in report.casefold(), (name, word)
 
 
 def test_the_average_and_the_blend_cannot_be_asked_for_together(files, tmp_path, capsys):

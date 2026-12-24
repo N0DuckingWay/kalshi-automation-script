@@ -48,9 +48,14 @@ Dependencies:
     it from its path (tests/test_model_accuracy_test.py).
 
 Notes:
-    - The folder it writes to is ignored by git. settings.json there names
-      the user's own settings and purchases.csv lists every purchase: keep
-      both out of anything public. The reports hold scores, never a setting.
+    - The folder it writes to is ignored by git. settings.json, tries.json
+      and main_try.json there name the user's own settings, and purchases.csv
+      and purchases_average.csv list every purchase: keep all five out of
+      anything public. The reports hold scores, never a setting.
+    - A try is one way of training on one set of months, one last day of data
+      and one set of saved rules for what to buy. Other saved rules pick
+      other purchases, so running again on them is another try, and --average
+      goes on only from a main try on the same ones.
     - Each month's forecasts are kept, so a run that was stopped carries on
       with what it had not finished.
     - The main try's answer is kept in main_try.json, where --average reads
@@ -496,6 +501,10 @@ def make_forecasts(inputs: Inputs, hours: "model_lab.YardstickHours", wanted: Ma
     Returns:
         dict[Run, np.ndarray]: One row per seed and one column per hour, as
             the models gave them (within_bounds holds them as model mode does).
+
+    Raises:
+        AccuracyTestError: If a month's forecasts, just kept, cannot be read
+            back.
     """
     jobs, places = [], {}
     for number in np.unique(hours.month):
@@ -515,7 +524,13 @@ def make_forecasts(inputs: Inputs, hours: "model_lab.YardstickHours", wanted: Ma
     began = time.monotonic()
 
     def finished(month: date, lines: list[str]) -> None:
-        """Log one trained month and how long the training has taken so far."""
+        """
+        Log one trained month and how long the training has taken so far.
+
+        Args:
+            month (date): The month's first day.
+            lines (list[str]): What its training has to say, a line each.
+        """
         for line in lines:
             logger.info("%s", line)
         logger.info("%s  done, %.0f minutes in", f"{month:%Y-%m}",
@@ -787,6 +802,28 @@ def reasons_against(scores: Scores, own: Own, purchases: int, tries: int) -> lis
     return found
 
 
+def picking_rules(settings: config.LiveSettings) -> dict:
+    """
+    List the saved rules that pick the purchases every forecast is scored on.
+
+    They are all that backtester.yardstick_purchases reads of the settings.
+    They name the user's own settings, so they go only into the private files
+    of the test's folder, never into a report.
+
+    Args:
+        settings (config.LiveSettings): The saved settings.
+
+    Returns:
+        dict: Values JSON can hold, under settings.json's names, each list of
+            excluded names in alphabetical order.
+    """
+    # The names and values settings.json has
+    saved = weight_test.settings_record(settings)
+    return {**{name: saved[name] for name in ("one_k", "gap_limits", "tier_floors",
+                                              "skip_if_closing_within_days")},
+            **{name: sorted(saved[name]) for name in ("excluded_categories", "excluded_tags")}}
+
+
 def try_facts(name: str, inputs: Inputs, months: Sequence[date]) -> dict:
     """
     List what makes a try the one it is.
@@ -797,16 +834,22 @@ def try_facts(name: str, inputs: Inputs, months: Sequence[date]) -> dict:
         months (Sequence[date]): The months tested.
 
     Returns:
-        dict: Its name, months, last day of data and training settings.
+        dict: Its name, months, last day of data, training settings and saved
+            rules for what to buy. It names the user's own settings: for
+            tries.json and main_try.json, never for a report.
     """
     return {"try": name, "months": [f"{months[0]:%Y-%m}", f"{months[-1]:%Y-%m}"],
             "last_day_of_data": inputs.db.data_through.isoformat(),
-            "training": repr(replace(inputs.base, **versions()[TOGETHER].settings))}
+            "training": repr(replace(inputs.base, **versions()[TOGETHER].settings)),
+            # What the last step reads from config.py for itself
+            "last_step": [config.MODEL_LAST_STEP_PULL, config.MODEL_LEAST_SLOPE,
+                          *config.MODEL_PROBABILITY_BOUNDS],
+            "saved_rules": picking_rules(inputs.settings)}
 
 
 def check_main_try(folder: Path, facts: dict, digest: str) -> None:
     """
-    Stop unless the main try passed on these months, this database and this training.
+    Stop unless the main try passed on these months, data, training and saved rules.
 
     The average is only worth a try of its own on top of a model that beat
     the price.
@@ -826,8 +869,9 @@ def check_main_try(folder: Path, facts: dict, digest: str) -> None:
         answer = {}
     if answer.get("facts") != facts or answer.get("database") != digest:
         raise AccuracyTestError(
-            "the average is tried only after the main try has passed on the same months and the "
-            "same data, and that has not been run. Run this command without --average first")
+            "the average is tried only after the main try has passed on the same months, the same "
+            "data and the same saved rules for what to buy, and that has not been run. Run this "
+            "command without --average first")
     if answer.get("passed") is not True:
         raise AccuracyTestError(
             "the main try did not pass, so the average is not tried. Keep the simple rule, and "
@@ -884,7 +928,15 @@ def scores_lines(scores: Mapping[object, Scores], rivals: Sequence[object] = RIV
         list[str]: A Markdown table's lines.
     """
     def cells(told: "weight_test.Range") -> str:
-        """A difference and its range."""
+        """
+        Write a difference and its range.
+
+        Args:
+            told (weight_test.Range): Both.
+
+        Returns:
+            str: "+0.0123 (+0.0100 to +0.0150)".
+        """
         return (f"{weight_test.shown(told.value, '+.4f')} "
                 f"({weight_test.shown_range(told, '+.4f')})")
 
@@ -1211,7 +1263,7 @@ def run_main(inputs: Inputs, folder: Path, digest: str, workers: int, first: dat
 
 def ran_on(inputs: Inputs, digest: str) -> dict[str, str]:
     """
-    List what a try ran on, for its report.
+    List what a try ran on, for its report. The saved rules are left out: they are private.
 
     Args:
         inputs (Inputs): What the test reads.
@@ -1247,8 +1299,8 @@ def run_average(inputs: Inputs, folder: Path, digest: str, workers: int, first: 
         str: The answer, in a line.
 
     Raises:
-        AccuracyTestError: If the main try did not pass on the same months
-            and data.
+        AccuracyTestError: If the main try did not pass on the same months,
+            data and saved rules.
     """
     hours, settings = live_hours(inputs, first, last), inputs.settings
     months = [hours.months[number] for number in np.unique(hours.month)]

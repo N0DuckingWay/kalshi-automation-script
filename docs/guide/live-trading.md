@@ -701,7 +701,21 @@ A live run sizes, adds to and trims each pair at a trained model's chance of pay
 
 **To turn it off**, choose Model based trading No in the dashboard's Trading tab and click Confirm and save (`--no-model` turns it off for one run). The settings model mode held fixed keep those values until you change them; the page names in red all but the three that are simply off (Per-category k, K by days and Min. days to maturity), so set them back on the same bar before saving if you want your earlier values.
 
-**To let the model buy only pairs your own rules allow**, set Model rules to "My rules" in the Trading tab, check that Spread band and Skip if closing within read as you want them, and click Confirm and save (`--model-rules my_rules` does it for one run). The model still sets the chance for each pair, and tier floors stay off. The Models tab's second table, "Each model under your own rules", shows how each model did that way in the backtest. To undo it, pick "All pairs" and save. **Do that before going back to code from before Model rules:** older code refuses a file saved at "My rules", so every live run would exit with code 2.
+**To let the model buy only pairs your own rules allow:**
+
+1. **Run one full backtest first, if you have just updated to code with Model rules.** A Backtest page built before that menu cannot carry the choice: a setting changed there would put the saved choice back on the Trading tab. The Trading tab warns in red when that can have happened.
+2. **Pick it.** Set Model rules to "My rules" in the Trading tab, check that Spread band and Skip if closing within read as you want them, and click Confirm and save.
+
+The model still sets the chance for each pair, and tier floors stay off. The Models tab's second table, "Each model under your own rules", shows how each model did that way in the backtest. To undo it, pick "All pairs" and save.
+
+For one run, use `--model-rules my_rules`. A model saved at "All pairs" was saved with the band at 0 to 1 and no closing rule, so give that run your own limits too, or no pair is left out: `--model-rules my_rules --spread-min 0.30 --spread-max 0.60 --buy-min-days-to-close 14` (with the numbers you want).
+
+**Before going back to code from before Model rules**, do all of this in the Trading tab, then save:
+
+1. **Set Model rules to "All pairs".** Older code refuses a file saved at "My rules", so every live run would exit with code 2.
+2. **Pick a model the older code knows, or turn Model based trading off.** It knows a logit, random forest, XGBoost or neural network model trained while every training switch was off, as shipped ([Models](backtest.md#models) describes the switches). It refuses the equal average, and it may fail to load a model trained with a switch on.
+
+After going back, run one full backtest before you use `--dashboard-only`: older code does not read a backtest saved by newer code.
 
 **Before going back to code from before model trading** (for example after reverting this change), turn model mode off and save first, as above. Older code refuses every real-money run while model mode is saved, the scheduled ones included (each exits with code 2), and code from before model mode refuses the saved file outright.
 

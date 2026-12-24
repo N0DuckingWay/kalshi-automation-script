@@ -30,6 +30,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -426,6 +427,18 @@ def test_the_events_are_dealt_out_by_their_newest_deadline(facts, every_constant
     for place, name in enumerate(order):
         assert dealt[facts.groups.index(name)] == place % 5
     assert (np.delete(dealt, [facts.groups.index(name) for name in order]) == -1).all()
+
+
+def test_the_earlier_deadlines_do_not_order_the_events():
+    """Six events whose earlier deadlines run the other way from their later ones, one with two pairs."""
+    names = tuple("abcdef")
+    # Event a's second pair has the newest later deadline of all, so a comes last
+    db = SimpleNamespace(groups=names, group=np.array([0, 1, 2, 3, 4, 5, 0]),
+                         deadline_a=np.array([60, 50, 40, 30, 20, 10, 5]),
+                         deadline_b=np.array([61, 62, 63, 64, 65, 66, 90]))
+    dealt = model_lab._deal_events(db, SimpleNamespace(pairs=np.arange(7)), 3)
+    assert dict(zip(names, dealt.tolist(), strict=True)) == {
+        "b": 0, "c": 1, "d": 2, "e": 0, "f": 1, "a": 2}
 
 
 def test_no_event_is_kept_back_and_every_one_calibrates(base_db, facts, every_rows,
@@ -945,6 +958,29 @@ def test_a_models_key_covers_what_starting_from_the_price_adds(price_rows, price
     assert key() not in keys and key(constants=off) == keys[1]
 
 
+@pytest.mark.parametrize("change", ["price_start", "all_events", "sized_to_events"])
+def test_a_models_key_covers_the_bounds_its_log_odds_are_held_within(request, monkeypatch, change):
+    """Each change learns from log-odds held within two bounds, so other bounds are another model; with every change off the key is as it was."""
+    name = {"price_start": "price", "all_events": "every", "sized_to_events": "sized"}[change]
+    training, constants = (request.getfixturevalue(f"{name}_{part}")
+                           for part in ("rows", "constants"))
+    plain = replace(constants, price_start=False, calibration="newest_events",
+                    sized_to_events=False)
+    assert constants.changes == (change,) and plain.changes == ()
+
+    def keys() -> list[str]:
+        """Each kind's key for the month, with the change on and then off."""
+        return [model_lab._model_key(kind, "2026-08", training, told, {})
+                for told in (constants, plain) for kind in config.MODEL_KINDS]
+
+    before = keys()
+    monkeypatch.setattr(config, "MODEL_PROBABILITY_BOUNDS", (0.01, 0.99))
+    after = keys()
+    kinds = len(config.MODEL_KINDS)
+    assert not set(before[:kinds]) & set(after[:kinds])
+    assert after[kinds:] == before[kinds:]
+
+
 def test_a_models_key_covers_what_calibrating_on_every_event_adds(every_rows, every_constants,
                                                                   monkeypatch):
     """The choice, each event's part and each part's k; a month that did as before has a key of its own."""
@@ -1080,7 +1116,8 @@ def test_a_run_trains_every_kind_and_says_what_was_on(price_run, base_db):
         change = held["changes"]["price_start"]
         assert held["format"] == config.MODEL_FILE_FORMAT
         assert change == {"version": "price-start-1", "k": held["model"].k,
-                          "usual_gap": held["model"].usual_gap, "pull": 8.0}
+                          "usual_gap": held["model"].usual_gap, "pull": 8.0,
+                          "bounds": [0.001, 0.999]}
         assert held["model"].columns == tuple(held["columns"])
     months = list((folder / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib"))
     assert months and all("price_start" in joblib.load(path)["changes"] for path in months)
@@ -1096,6 +1133,7 @@ def test_a_run_calibrates_on_every_event_and_says_so(every_run, monkeypatch):
     for entry in entries:
         held = joblib.load(folder / entry.file)
         assert held["changes"]["all_events"] == {"version": "all-events-1", "least_slope": 0.1,
+                                                 "bounds": [0.001, 0.999],
                                                  "parts": 5, "k": [None] * 5}
         assert isinstance(held["model"], model_wrappers.EveryEvent)
         assert entry.calibrated_on_every_event
@@ -1115,7 +1153,8 @@ def test_a_run_sizes_every_model_and_says_so(sized_run):
         (folder / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib"))
     for path in files:
         held = joblib.load(path)
-        assert held["changes"] == {"sized_to_events": {"version": "sized-to-events-1"}}
+        assert held["changes"] == {"sized_to_events": {
+            "version": "sized-to-events-1", "bounds": [0.001, 0.999]}}
         assert held["row_weights"]["choice"] == "pair_planned"
     # Each trained model says so, and a forest how much of the votes one event has
     assert log.count(", sized to events") == len(files)

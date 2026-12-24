@@ -66,8 +66,8 @@ Purpose:
     pair database writer, no dashboard and no order code when imported.
 
 Dependencies:
-    Imports kalshi_betting.config, model_live, model_lab, pair_db,
-    pair_features, scanner (CandidatePair and HeldPair, the pairs scored)
+    Imports kalshi_betting.config, model_live, model_lab, model_wrappers
+    (two damaged models), pair_db, pair_features, scanner (CandidatePair and HeldPair, the pairs scored)
     and historical (its recent candle read is replaced by a
     stub in every test that reads candles), tests/pair_data_fixture.py
     (the test database's contracts and candles) and tests/test_pair_db.py
@@ -107,6 +107,7 @@ from kalshi_betting import (
     historical,
     model_lab,
     model_live,
+    model_wrappers,
     pair_db,
     pair_features,
     scanner,
@@ -364,6 +365,21 @@ class TestLoad:
         model.feature_names_in_ = np.array(["ladder", "gap_days", "a_mid_chg_1d"], dtype=object)
         with pytest.raises(model_live.ModelLoadError, match="fitted on other column names"):
             model_live.load_pinned_model(_pin_payload(_payload(columns, {}, model=model)))
+
+    @pytest.mark.parametrize("model", [
+        model_wrappers.PriceStart(None, _FULL_COLUMNS), model_wrappers.EqualAverage(
+            None, _FULL_COLUMNS)], ids=["starts-from-the-price", "average"])
+    def test_a_damaged_model_that_cannot_check_its_columns_is_refused(self, model):
+        # Each lacks what fitting gives it, so its own check of its columns
+        # fails. A live run stops on a ModelLoadError before any request, and
+        # on no other error
+        with pytest.raises((AttributeError, TypeError)):
+            model.problem_with(_FULL_COLUMNS)
+        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT, model=model))
+        with pytest.raises(model_live.ModelLoadError,
+                           match=r"^the model in logit-\S+ is damaged: it could not check the "
+                                 r"columns it reads \(\w+\)$"):
+            model_live.load_pinned_model(pin)
 
     @pytest.mark.parametrize("calibrated", [False, True], ids=["plain", "calibrated"])
     @pytest.mark.parametrize("kind", config.MODEL_KINDS)

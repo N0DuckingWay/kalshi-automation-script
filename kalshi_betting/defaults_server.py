@@ -1235,6 +1235,12 @@ _MODEL_DROPS_TIERS = (f"Model rules at “{MODEL_RULES_LABELS[MODEL_RULES_MINE]}
                       "Spread band and Skip if closing within, but not your Tier floors (the "
                       "smallest gap your saved rules ask for, by days apart): the model may "
                       "buy pairs those floors would refuse")
+# The red line when the request names a model and leaves Model rules out: the
+# saved choice then stands, and one picked on this page and not saved is gone
+_MODEL_RULES_UNNAMED = (
+    f"this link names a model but not {_BAR_MODEL_RULES_LABEL}, so any choice you made there and "
+    "did not save is lost (a Backtest page built before that menu sends such links): check "
+    f"{_BAR_MODEL_RULES_LABEL}, {_BAR_BAND_LABEL} and Skip if closing within")
 # The red line when the saved defaults' model and the proposal's differ
 # ({before} and {after}: each as the settings table names it)
 _MODEL_CHANGES = "the model changes from {before} to {after}"
@@ -2272,6 +2278,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     before it, say) never turns the saved "my_rules" into all pairs; when
     such a link also sets the band 0 to 1 and the closing rule off, the page
     warns that my rules then leaves no pair out (config.live_rule_warnings).
+    A link that names a model and leaves this out is always warned about
+    (_confirm_html), since it cannot say what was picked and not saved.
     Left out with no model, it is "all_pairs", since "my_rules" exists only
     with one: a link that names "my_rules" with the model off is refused.
 
@@ -2608,7 +2616,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     return settings, source
 
 
-def _settings_query(values: LiveSettings, *, source: str = "") -> str:
+def _settings_query(values: LiveSettings, *, source: str = "",
+                    names_model_rules: bool = True) -> str:
     """
     Build a trading page's query that proposes exactly these settings.
 
@@ -2625,13 +2634,18 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     trade as its days, Model rules and the pair choice each as its own word, K by days as off or
     its values' digest (config.KByDays.digest), and each excluded
     category and each excluded tag as a field of its own, in the values'
-    order. Every field is named, so the page proposes these settings whatever
-    is saved, as long as the table, the K by days values and the model file
-    it names are still ones _proposal can find.
+    order. Every field is named (but for Model rules at names_model_rules
+    False), so the page proposes these settings whatever is saved, as long
+    as the table, the K by days values and the model file it names are still
+    ones _proposal can find.
 
     Args:
         values (LiveSettings): The settings to propose.
         source (str): The source note to carry; "" (default) carries none.
+        names_model_rules (bool): False leaves Model rules out, for a page
+            whose own request left it out: the query proposes the same
+            settings (the saved choice stands), and the page it opens warns
+            of it again. True (default) names it.
 
     Returns:
         str: The query string, without the "?".
@@ -2655,7 +2669,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
         ("buy_min_days_to_close", values.buy_min_days_to_close),
         ("pair_choice", values.pair_choice),
         ("k_by_days", values.k_by_days),
-    )]
+    ) if name != "model_rules" or names_model_rules]
     pairs += [("exclude_category", name) for name in values.exclude_categories or ()]
     pairs += [("exclude_tag", name) for name in values.exclude_tags or ()]
     if source:
@@ -4440,7 +4454,10 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     same settings (in model mode, what it switches off, that one trade
     can reach the whole size cap and that my rules drops the saved tier
     floors; a change of model; model mode turned off
-    while the proposal keeps values it held fixed, naming them). With model
+    while the proposal keeps values it held fixed, naming them). A request
+    that names a model but not Model rules is warned about in red too
+    (_MODEL_RULES_UNNAMED), whatever is saved: one from a backtest page built
+    before that menu cannot say that My rules was picked here. With model
     mode on, the model to trade with is shown under those lines, with its
     scores (_model_section_html), and when its file may not be saved,
     traded or dry-run (controls.model_refusal) a red line near the top says
@@ -4458,7 +4475,10 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     below a red line, Confirm and trade. A button that does not apply is a
     placeholder with its reason. The body carries the notifier's message, so
     the live dashboard's tab page, when it frames the page, learns the
-    proposal (as _settings_query spells it, with the page's source note).
+    proposal (as _settings_query spells it, with the page's source note). It
+    leaves Model rules out where the request did, because that page opens
+    this one again from the query on every visit, and the red line stays
+    until the reader picks something on the bar.
 
     Args:
         current (LiveSettings | None): The live defaults in force, or None when none are saved.
@@ -4547,6 +4567,10 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     # turned on over a minimum price move, which the table lifts
     for warning in _category_k_warnings(current, settings):
         parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
+    # A link that carries a model and no Model rules: the reader is asked to look
+    unnamed = settings.model is not None and "model" in params and "model_rules" not in params
+    if unnamed:
+        parts.append(f"<p class=\"warn\">Warning: {html.escape(_MODEL_RULES_UNNAMED)}.</p>")
     # What model mode switches off and lets one trade reach, a change of
     # model, and model mode turned off with the values it held still held
     for warning in _model_warnings(current, settings):
@@ -4579,7 +4603,8 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     # The live dashboard's tab page, when it frames this page, is told the proposal
     return _page(title, "\n".join(parts), scripts=(_CONFIRM_JS, _BAR_JS, _NOTIFY_JS),
                  message={"type": "kalshi-trading",
-                          "query": _settings_query(settings, source=source)})
+                          "query": _settings_query(settings, source=source,
+                                                   names_model_rules=not unnamed)})
 
 
 def _saved_html(settings: LiveSettings, *, unchanged: bool = False) -> str:

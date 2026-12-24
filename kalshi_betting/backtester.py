@@ -6915,13 +6915,31 @@ def _month_checks_problems(checks: Any, trained: tuple[str, ...], starts: list[d
     bounds = ((0.0, math.inf), (0.0, 1.0), (-1.0, 1.0))
 
     def scores_fit(scores: Any) -> bool:
-        """Whether these are three scores, each None or a float inside its bounds."""
+        """
+        Say whether these are three scores, each None or a float inside its bounds.
+
+        Args:
+            scores (Any): What the checks hold where one forecast's scores
+                belong.
+
+        Returns:
+            bool: True when they are.
+        """
         return (isinstance(scores, tuple) and len(scores) == len(bounds)
                 and all(score is None or _is_figure(score, low, high)
                         for score, (low, high) in zip(scores, bounds, strict=True)))
 
     def part_fits(part: Any) -> bool:
-        """Whether this is one (hours, events, the model's scores, the price's scores) tuple."""
+        """
+        Say whether this is one (hours, events, the model's scores, the price's scores) tuple.
+
+        Args:
+            part (Any): What the checks hold where one group of hours' figures
+                belong.
+
+        Returns:
+            bool: True when it is, with no more events than hours.
+        """
         return (isinstance(part, tuple) and len(part) == 4 and _is_count(part[0])
                 and _is_count(part[1]) and part[1] <= part[0]
                 and scores_fit(part[2]) and scores_fit(part[3]))
@@ -17165,6 +17183,11 @@ def _simulate_at_discount(
             config.ModelPin the run's settings hold. Set, the completion
             line's label names "model <its name> <the first 8 digits of its
             fingerprint>" in place of the k.
+        model_rules (str): Keyword-only. Which rules the entries were found
+            under, in a model replay: config.MODEL_RULES_ALL (the default),
+            every pair the model forecast, or config.MODEL_RULES_MINE, only
+            the pairs the saved spread band and "Skip if closing within"
+            allow. Read only to check the run's rules (see above).
         rank_by (str): Keyword-only. What each day's candidates are ranked
             by, best first, for the cash and the free ladders of that day:
             config.RANK_BY_EXPECTED, the pair's expected return per 30 days
@@ -23355,7 +23378,17 @@ def yardstick_purchases(hours: Any, settings: LiveSettings, *,
     cost = hours.asks[:, 0] + hours.asks[:, 3]
 
     def order(place: int) -> tuple:
-        """This hour's place among an event's choices, the best one's smallest."""
+        """
+        Give the values an event's choices are compared by, the best choice's smallest.
+
+        Args:
+            place (int): The hour's place in the hours.
+
+        Returns:
+            tuple: The expected monthly return and the gap between the YES
+                asks, each with its sign turned around, then the two
+                contracts' names.
+        """
         pair = int(hours.pair[place])
         ends = deadline_end_ts(date.fromordinal(int(hours.deadline_b[pair])))
         # The one score live runs and the backtest rank pairs by
@@ -23631,6 +23664,16 @@ def _model_results(
                 # Only this comparison is lost; the replays and scores above stand
                 logging.warning("Models tab: the models could not be compared with Kalshi's "
                                 "price (%s)", exc)
+            else:
+                # Checked on its own first, because the check of the whole results
+                # below drops everything when any one part breaks its layout
+                broken: list[str] = []
+                _yardstick_problems(yardstick, tuple(kind for kind, *_ in model_run.final_models),
+                                    sorted({start for start, _ in views}), broken)
+                if broken:
+                    logging.warning("Models tab: the models could not be compared with Kalshi's "
+                                    "price (%s)", "; ".join(broken))
+                    yardstick = None
         cap_replays = held_rebalance = None
         if caps is not None and _replays_wanted(model_run):
             # The Backtest tab's model replays: every trained kind at every
@@ -24028,7 +24071,7 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the eighteen
+            cap_sweep, tier_off_cap_sweep, the nineteen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,

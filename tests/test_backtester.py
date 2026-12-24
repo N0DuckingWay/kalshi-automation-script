@@ -27729,6 +27729,36 @@ class TestSweepModelReplays:
         else:
             assert of_rankings is kw["saved_entries"] and of_rankings is not kw["rules_entries"]
 
+    def test_with_no_model_trained_the_comparisons_trade_what_my_rules_buy(self, monkeypatch):
+        # A model is saved at My rules and this run trains none: the rankings and
+        # K by days still trade the pairs the saved band and closing rule find
+        saved = _my_rules(make_model_pin(), spread_band=(0.10, 0.80), buy_min_days_to_close=7)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        traded = []
+        for name in ("_ranking_replays", "_k_by_days_results"):
+            monkeypatch.setattr(backtester, name,
+                                lambda live, **kw: traded.append(kw["entries"]) or "a reason")
+        TestRunBacktestSweep()._sweep(monkeypatch, sweep=False, compare_rankings=True,
+                                      measure_k_by_days=True)
+        assert [[rec["entry"]["mA"]["ticker"] for rec in entries] for entries in traded] == [
+            ["EA"], ["EA"]]
+        assert all(rec["leg_quotes"] for rec in traded[0])
+
+    @pytest.mark.parametrize("pairs", [True, False], ids=["a pair to buy", "no Monday"])
+    def test_the_models_are_compared_on_the_saved_settings_purchases(self, monkeypatch, pairs):
+        saved = config.live_settings()
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        picked_by = []
+        monkeypatch.setattr(backtester, "_model_yardstick",
+                            lambda _run, live: picked_by.append(live))
+        if not pairs:
+            # A window too short to hold a Monday finds no pair to trade
+            monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, sweep=False,
+                                               model_run=self._model_run(monkeypatch))
+        assert bool(result.primary.trades) is pairs
+        assert len(picked_by) == 1 and picked_by[0] is saved
+
     def test_settings_with_no_tier_floors_are_not_scanned_for_twice(self, monkeypatch):
         saved = dc_replace(config.live_settings(), tier_floors=False, spread_band=(0.10, 0.80))
         monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)

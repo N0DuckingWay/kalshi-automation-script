@@ -274,6 +274,7 @@ PRICE_RULE_K = "a k of {k}"
 # Said when something is saved in place of the single k, which still picks
 PRICE_NOT_USED = ("{name} is saved, but the single k of {k} picks these purchases: what it "
                   "learned may come from these same months, which would tilt the test.")
+# Added for a model saved at All pairs; at My rules the limits are the person's own
 PRICE_NOT_USED_MODEL = (" The gap limits and closing rule are the ones model mode trades with, "
                         "which allow every gap and any closing day.")
 PRICE_NONE = "There are no purchases to score: {why}."
@@ -1862,12 +1863,15 @@ def _comparison_html(comparison: Any, forecasts: tuple[str, ...]) -> str:
                    tips=PRICE_TIPS) + _note(counted))
 
 
-def _picking_words(rules: dict) -> tuple[str, str]:
+def _picking_words(rules: dict, model_rules: str) -> tuple[str, str]:
     """
     Say in words what picked the purchases.
 
     Args:
         rules (dict): backtester.ModelYardstick.rules.
+        model_rules (str): The saved "Model rules" choice
+            (backtester.ModelResults.saved_model_rules): only at All pairs
+            does a saved model allow every gap and any closing day.
 
     Returns:
         tuple[str, str]: The rules in one phrase, and the line about a saved
@@ -1887,7 +1891,9 @@ def _picking_words(rules: dict) -> tuple[str, str]:
     model = not_used in config.MODEL_NAMES
     name = (f"A model ({config.MODEL_NAMES[not_used]})" if model
             else {"category_k": "Per-category k", "k_by_days": "K by days"}[not_used])
-    return words, PRICE_NOT_USED.format(name=name, k=k) + (PRICE_NOT_USED_MODEL if model else "")
+    every_pair = model and model_rules == config.MODEL_RULES_ALL
+    return words, (PRICE_NOT_USED.format(name=name, k=k)
+                   + (PRICE_NOT_USED_MODEL if every_pair else ""))
 
 
 def _price_section(ctx: _Build, reg: _Reg) -> str:
@@ -1914,7 +1920,7 @@ def _price_section(ctx: _Build, reg: _Reg) -> str:
     if found.purchases is None:
         parts.append(_note(PRICE_NONE.format(why=found.why_no_purchases)))
     else:
-        words, not_used = _picking_words(found.rules)
+        words, not_used = _picking_words(found.rules, results.saved_model_rules)
         parts.append(_note(PRICE_BOUGHT.format(rules=words)))
         if not_used:
             parts.append(_note(not_used))

@@ -298,7 +298,8 @@ def _check_estimator(file: str, estimator: Any, columns: tuple[str, ...]) -> Non
             different number of columns (n_features_in_), it was fitted
             on named columns (feature_names_in_) other than these, in this
             order, or it is a model of model_wrappers.py that was built on
-            other columns or looks for the price gap in another one.
+            other columns, looks for the price gap in another one or is
+            damaged, so that its own check of its columns fails.
     """
     if not callable(getattr(estimator, "predict_proba", None)):
         raise ModelLoadError(f"the model file {file} holds no model that gives forecasts")
@@ -320,7 +321,12 @@ def _check_estimator(file: str, estimator: Any, columns: tuple[str, ...]) -> Non
                              "the same names in another order, than the file lists")
     if callable(getattr(estimator, "problem_with", None)):
         # A model that starts from Kalshi's price finds the price gap by its place
-        problem = estimator.problem_with(columns)
+        try:
+            problem = estimator.problem_with(columns)
+        except Exception as exc:
+            # The run stops on a ModelLoadError before any request, and names it
+            raise ModelLoadError(f"the model in {file} is damaged: it could not check the "
+                                 f"columns it reads ({type(exc).__name__})") from exc
         if problem is not None:
             raise ModelLoadError(f"the model in {file} {problem}")
 

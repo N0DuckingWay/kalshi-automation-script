@@ -144,13 +144,32 @@ def fit_last_step(price: np.ndarray, own: np.ndarray, paid: np.ndarray, weight: 
     columns = np.stack([np.ones(len(paid)), np.asarray(own, dtype=np.float64) - price])
 
     def total(found: np.ndarray) -> float:
-        """The sum to make smallest, at one (level, share)."""
+        """
+        Work out the sum to make smallest.
+
+        Args:
+            found (np.ndarray): The level and the share to try.
+
+        Returns:
+            float: The rows' log loss, each counted by its weight, plus the
+                pull toward 0 and 0.
+        """
         odds = price + found @ columns
         return float(weight @ (np.logaddexp(0.0, odds) - paid * odds)
                      + pull * found @ found)
 
     def lowest(found: np.ndarray, free: list[int]) -> np.ndarray:
-        """The (level, share) with the smallest sum, moving only the numbers listed."""
+        """
+        Find the level and the share with the smallest sum, moving only some of the two.
+
+        Args:
+            found (np.ndarray): The level and the share to start from.
+            free (list[int]): Which of the two may move: 0 is the level, 1
+                the share.
+
+        Returns:
+            np.ndarray: The level and the share.
+        """
         for _ in range(100):
             chance = chance_of(price + found @ columns)
             slope = columns[free] @ (weight * (chance - paid)) + 2 * pull * found[free]
@@ -197,7 +216,16 @@ def fit_level_and_slope(own: np.ndarray, paid: np.ndarray, weight: np.ndarray
     weight = weight / weight.sum()
 
     def misses(found: np.ndarray) -> tuple[float, np.ndarray]:
-        """The sum to make smallest at one level and slope, and which way it falls there."""
+        """
+        Work out the sum to make smallest, and which way it falls.
+
+        Args:
+            found (np.ndarray): The level and the slope to try.
+
+        Returns:
+            tuple[float, np.ndarray]: The rows' log loss, each counted by its
+                weight, and how fast it rises with each of the two.
+        """
         odds = found[0] + found[1] * own
         slope = weight * (chance_of(odds) - paid)
         return (float(weight @ (np.logaddexp(0.0, odds) - paid * odds)),
@@ -314,6 +342,14 @@ class OffsetLogit(_SavedPart):
     """
 
     def __init__(self, columns: Sequence[str] = (), C: float = 1.0, max_iter: int = 100) -> None:
+        """
+        Keep the settings; fit learns the rest.
+
+        Args:
+            columns (Sequence[str]): The columns the whole pipeline reads.
+            C (float): How much the rows count against the penalty, above 0.
+            max_iter (int): The most steps scipy's solver takes.
+        """
         self.columns = columns
         self.C = C
         self.max_iter = max_iter
@@ -348,7 +384,18 @@ class OffsetLogit(_SavedPart):
         weight, penalty = weight / total, 1.0 / (self.C * total)
 
         def misses(found: np.ndarray) -> tuple[float, np.ndarray]:
-            """The sum to make smallest at one set of weights and level, and its slope there."""
+            """
+            Work out the sum to make smallest, and which way it falls.
+
+            Args:
+                found (np.ndarray): The columns' weights to try, then the
+                    level.
+
+            Returns:
+                tuple[float, np.ndarray]: The rows' log loss, each counted by
+                    its weight, plus the penalty on the columns' weights; and
+                    how fast it rises with each of them and with the level.
+            """
             odds = offset + inputs @ found[:-1] + found[-1]
             slope = weight * (chance_of(odds) - paid)
             return (float(weight @ (np.logaddexp(0.0, odds) - paid * odds)
@@ -431,6 +478,22 @@ class EventStopNetwork(_SavedPart):
                  penalty: float = 2_000, held_share: float = 0.15, batch_rows: int = 200,
                  look_every: int = 50, patience: int = 10, least_gain: float = 1e-4,
                  most_passes: int = 20, seed: int = 0) -> None:
+        """
+        Keep the settings, each said in full above; fit learns the rest.
+
+        Args:
+            columns (Sequence[str]): The columns of a row, in order.
+            hidden_layer_sizes (tuple[int, ...]): The hidden layers' sizes.
+            penalty (float): The penalty on large weights.
+            held_share (float): The share of the events kept back.
+            batch_rows (int): The rows in one step.
+            look_every (int): The steps between looks at the events kept back.
+            patience (int): The looks in a row without a gain that stop it.
+            least_gain (float): The smallest gain that counts.
+            most_passes (int): The most times it goes through its rows.
+            seed (int): Picks the events kept back, the first weights and the
+                order of the rows.
+        """
         self.columns = columns
         self.hidden_layer_sizes = hidden_layer_sizes
         self.penalty = penalty
@@ -587,6 +650,9 @@ class LastStepModel(_SavedPart):
 
         Returns:
             tuple[float, float]: (level, share).
+
+        Raises:
+            NotImplementedError: Always; each class has a way of its own.
         """
         raise NotImplementedError
 
@@ -709,12 +775,31 @@ class EveryEvent(LastStepModel):
     """
 
     def __init__(self, model: Any = None, columns: Sequence[str] = ()) -> None:
+        """
+        Keep the model as it is; fit_to finds its level and slope.
+
+        Args:
+            model (Any): The fitted model.
+            columns (Sequence[str]): The columns of a row, in order.
+        """
         self.model = model
         self.columns = columns
 
     def _find(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray, votes: np.ndarray,
               events: np.ndarray) -> tuple[float, float]:
-        """The level and the slope (LastStepModel._find); events and price are not needed."""
+        """
+        Find the level and the slope.
+
+        Args:
+            price (np.ndarray): Not read: the starting value is always 0.
+            own (np.ndarray): Each row's own forecast, in log-odds.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            votes (np.ndarray): How much each row counts.
+            events (np.ndarray): Not read.
+
+        Returns:
+            tuple[float, float]: (level, slope).
+        """
         return fit_level_and_slope(own, paid, votes)
 
 
@@ -750,6 +835,18 @@ class PriceStart(LastStepModel):
 
     def __init__(self, model: Any = None, columns: Sequence[str] = (), k: float = 1.0,
                  usual_gap: float = 0.0, start: str | None = None) -> None:
+        """
+        Keep the model and what its price is worked out from; fit_to finds its last step.
+
+        Args:
+            model (Any): The fitted model.
+            columns (Sequence[str]): The columns of a row, in order; one is
+                GAP_COLUMN.
+            k (float): The k of the pairs the model learned from, 0 to 1.
+            usual_gap (float): Their average gap, in dollars.
+            start (str | None): The keyword its predict_proba takes the price
+                by; None for a model that reads the columns alone.
+        """
         self.model = model
         self.columns = columns
         self.k = k
@@ -758,7 +855,19 @@ class PriceStart(LastStepModel):
 
     def _find(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray, votes: np.ndarray,
               events: np.ndarray) -> tuple[float, float]:
-        """The level and the share that past events support (LastStepModel._find)."""
+        """
+        Find the level and the share that past events support.
+
+        Args:
+            price (np.ndarray): The price of each row, in log-odds.
+            own (np.ndarray): Each row's own forecast, in log-odds.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            votes (np.ndarray): How much each row counts.
+            events (np.ndarray): Each row's event.
+
+        Returns:
+            tuple[float, float]: (level, share).
+        """
         self.gap_place_ = list(self.columns).index(GAP_COLUMN)
         return fit_last_step(price, own, paid, votes, events)
 
@@ -809,6 +918,14 @@ class EqualAverage(_SavedPart):
     """
 
     def __init__(self, models: dict[str, Any] | None = None, columns: Sequence[str] = ()) -> None:
+        """
+        Keep the models; there is nothing to learn.
+
+        Args:
+            models (dict[str, Any] | None): Each kind of model -> its fitted
+                model.
+            columns (Sequence[str]): The columns of a row, in order.
+        """
         self.models = models
         self.columns = columns
 

@@ -5269,6 +5269,59 @@ class TestModelRules:
         response = _get(_app(), f"/confirm?{query}")
         assert self._NOTHING_LEFT_OUT not in self._changed(response.body)
 
+    _UNNAMED = ("Warning: this link names a model but not Model rules, so any choice you made "
+                "there and did not save is lost (a Backtest page built before that menu sends "
+                "such links): check Model rules, Spread band and Skip if closing within.")
+
+    @pytest.mark.parametrize("base", [_MODEL_FULL_BASE, _MINE_BASE, _FULL_BASE, None],
+                             ids=["saved-all-pairs", "saved-my-rules", "saved-no-model",
+                                  "nothing-saved"])
+    def test_a_link_naming_a_model_but_not_model_rules_is_warned_about(self, base):
+        # Such a link says nothing of an unsaved My rules picked on this tab, so
+        # the page asks the reader to look, and it proposes what it always did
+        _write_model()
+        saved = None if base is None else _save(base)
+        old = _model_query(_MODEL_FULL_BASE, model_rules=None)
+        proposal, _ = defaults_server._proposal(defaults_server._params(old), saved)
+        assert proposal == replace(_MODEL_FULL_BASE, model_rules=(
+            "all_pairs" if saved is None else saved.model_rules))
+        page = _get(_app(), f"/confirm?{old}")
+        assert page.status == 200
+        assert _warnings(page.body).count(self._UNNAMED) == 1
+        # The live dashboard shows this tab again from the query the page
+        # reports: that page proposes the same and still says it
+        told = json.loads(_parse(page.body).body["data-dashboard-message"])["query"]
+        assert "model_rules" not in defaults_server._params(told)
+        assert defaults_server._proposal(defaults_server._params(told), saved) == (proposal, "")
+        assert self._UNNAMED in _warnings(_get(_app(), f"/confirm?{told}").body)
+        # Any choice on this page's own bar names Model rules, so it goes
+        picked = _get(_app(), "/confirm?" + _bar_query(_parse(page.body), {"size_cap": "0.1"}))
+        assert picked.status == 200 and self._UNNAMED not in _warnings(picked.body)
+
+    @pytest.mark.parametrize("changes", [
+        {}, {"model_rules": "my_rules"}, {"model": "off", "model_rules": None},
+        {"model": None, "model_rules": None}], ids=["all-pairs", "my-rules", "model-off",
+                                                    "neither-field"])
+    @pytest.mark.parametrize("base", [_MODEL_FULL_BASE, _MINE_BASE], ids=["saved-all-pairs",
+                                                                         "saved-my-rules"])
+    def test_a_link_that_names_model_rules_or_no_model_is_not(self, base, changes):
+        _write_model()
+        _save(base)
+        page = _get(_app(), "/confirm?" + _model_query(_MODEL_FULL_BASE, **changes))
+        assert page.status == 200
+        assert self._UNNAMED not in _warnings(page.body)
+        told = json.loads(_parse(page.body).body["data-dashboard-message"])["query"]
+        assert "model_rules" in defaults_server._params(told)
+
+    def test_no_page_of_this_server_builds_such_a_link(self):
+        # The saved settings as they open and the seed's link both name every field
+        _write_model()
+        for base in (_MODEL_FULL_BASE, _MINE_BASE, _FULL_BASE):
+            _save(base)
+            assert self._UNNAMED not in _warnings(_get(_app(), "/confirm").body)
+            assert self._UNNAMED not in _warnings(
+                _get(_app(), "/confirm?" + defaults_server._seed_query()).body)
+
     def test_my_rules_over_a_saved_all_pairs_model_is_warned_about(self, tmp_path):
         # The saved model has no other band to put back: 0 to 100 and off
         _two_models()
