@@ -25,11 +25,10 @@ Purpose:
     Its pages:
       - /confirm, the trading page. With no address fields it proposes the
         live defaults in force, exactly as they are, a saved model included
-        (or, for a file an older version saved, that file's values in their
-        new form; with none saved, the seed values,
-        config.LIVE_DEFAULTS_SEED); with fields in its address (from a link,
-        --seed, or its own dropdown bar) it proposes those. At its top, a
-        bar of eighteen controls, the backtest page's filter bar's in that
+        (with none saved, the seed values, config.LIVE_DEFAULTS_SEED); with
+        fields in its address (from a link, --seed, or its own dropdown bar) it
+        proposes those. At its top, a bar of eighteen controls, the backtest
+        page's filter bar's in that
         bar's order and words, Pair choice (which that bar has not, since
         a backtest always weighs every pair) and K by days (which it has not
         either, since a backtest measures its own values), shows the
@@ -56,19 +55,17 @@ Purpose:
         and trade (saves the proposal when it changes anything, then runs
         the live bot with it, placing real orders). Closing the tab cancels.
         With no live defaults saved, every live run refuses to start, so this
-        is also how the first file is made. A file an older version saved
-        (one holding a setting this version replaced or no longer has, such
-        as add_to_held_pairs, trim_to_kelly and trim_min_rise, which
-        rebalance and min_price_move replaced, or the same-title cap, which
-        nothing replaced) is refused by every live run too: this page then
-        counts nothing as in force, says so above the table, and one Confirm
-        and save replaces the file. The other pages (/ and /saved) show a
-        notice with a link to this page holding the old file's values in
-        their new form. Saved values this page cannot carry as they are (a
-        name LiveSettings takes but a link may not hold, such as one with two
-        spaces in a row) are not proposed with no address fields: /confirm
-        answers instead with a page (409) that says why, has no buttons and
-        links to the seed values. GET /trade answers with a redirect here.
+        is also how the first file is made. A saved file that is refused (one
+        that cannot be read, or that holds a setting this version does not
+        have, as one an older version saved can) stops every live run too:
+        this page, /saved and /scheduler then answer with a page (409) that
+        says why and has no buttons, and nothing is saved over the file until
+        a person fixes or deletes it. Saved values this page cannot carry as
+        they are (a name LiveSettings takes but a link may not hold, such as
+        one with two spaces in a row) are not proposed with no address fields:
+        /confirm answers instead with a page (409) that says why, has no
+        buttons and links to the seed values. GET /trade answers with a
+        redirect here.
       - /scheduler, the dashboard's Scheduler tab: a Start scheduler button,
         which starts the scheduler daemon (python -m kalshi_betting.scheduler)
         after the checks Confirm and trade goes through, and a table with one
@@ -110,11 +107,7 @@ Dependencies:
     Imports config and run_lock only (besides the standard library). From
     config: LiveSettings, live_toggle_values (each toggle's value as the
     saved file writes it, which the fingerprint hashes), LiveDefaultsError
-    (a refused saved file),
-    LiveDefaultsOutdated (a file an older version saved, which carries what
-    it reads as now, offered here for one more save), _RETIREMENTS (the old
-    settings each change retired; the notice about such a file reads which
-    ones Rebalance replaced) and the saved-defaults helpers
+    (a refused saved file) and the saved-defaults helpers
     (read_saved_live_defaults, save_live_defaults, live_settings_changes,
     describe_live_settings, live_rule_warnings, rebalance_change_warnings,
     live_defaults_source), the per-category k table's pieces (KTable,
@@ -363,7 +356,6 @@ from urllib.parse import parse_qs, urlencode
 
 from . import config, run_lock
 from .config import (
-    _RETIREMENTS,
     BACKTEST_FILTER_NAMES_FILENAME,
     BACKTEST_FILTER_NAMES_FORMAT,
     BACKTEST_FILTER_NAMES_MAX_BYTES,
@@ -425,7 +417,6 @@ from .config import (
     KDaysGroup,
     KTable,
     LiveDefaultsError,
-    LiveDefaultsOutdated,
     LiveSettings,
     ModelEntry,
     ModelPin,
@@ -1826,10 +1817,8 @@ def _kept(name: str, current: LiveSettings | None, source: str) -> object:
 
     Args:
         name (str): The LiveSettings field's name.
-        current (LiveSettings | None): The saved values a left-out field keeps
-            (_kept_base: the live defaults in force or, for a file an older
-            version saved, its values in their new form), or None if neither
-            can be read.
+        current (LiveSettings | None): The live defaults in force, whose
+            values a left-out field keeps; None when none are saved.
         source (str): The request's source note ("" when it has none).
 
     Returns:
@@ -1838,34 +1827,6 @@ def _kept(name: str, current: LiveSettings | None, source: str) -> object:
     if current is not None and source != LIVE_DEFAULTS_SEED_SOURCE:
         return getattr(current, name)
     return getattr(LIVE_DEFAULTS_SEED, name)
-
-
-def _kept_base(current: LiveSettings | None,
-               outdated: LiveDefaultsOutdated | None) -> LiveSettings | None:
-    """
-    Return the settings a confirmation request's left-out fields keep.
-
-    The live defaults in force; with a file an older version saved, that
-    file's values in their new form (LiveDefaultsOutdated.proposal), so a link
-    that names only some fields keeps the rest as the file had them; None when
-    neither can be read, so the left-out fields take the seed's. Its
-    per-category k table, its K by days values and its model pin are also the
-    saved ones a link's category_k and k_by_days digests and its model
-    fingerprint are first looked for in
-    (_table_named, _days_named, _model_named), so the saved values can always
-    be proposed as they are.
-
-    Args:
-        current (LiveSettings | None): The live defaults in force, or None.
-        outdated (LiveDefaultsOutdated | None): The refusal of a file an older
-            version saved, or None.
-
-    Returns:
-        LiveSettings | None: What _proposal keeps a left-out field from.
-    """
-    if current is not None:
-        return current
-    return None if outdated is None else outdated.proposal
 
 
 def _backtest_table() -> _TableFile:
@@ -1906,7 +1867,7 @@ def _table_named(text: str, current: LiveSettings | None,
 
     Args:
         text (str): The field's value.
-        current (LiveSettings | None): The saved values (_kept_base), whose
+        current (LiveSettings | None): The live defaults in force, whose
             table is the saved one; None when none are saved.
         table_file (_TableFile | None): The backtest's latest table file as
             the request handler read it (_backtest_table), so the proposal
@@ -1966,7 +1927,7 @@ def _days_named(text: str, current: LiveSettings | None,
 
     Args:
         text (str): The field's value.
-        current (LiveSettings | None): The saved values (_kept_base); None
+        current (LiveSettings | None): The live defaults in force; None
             when none are saved.
         days_file (_TableFile | None): The backtest's latest values' file as
             the request handler read it (_backtest_days); None reads it now.
@@ -2055,7 +2016,7 @@ def _model_named(text: str, current: LiveSettings | None,
 
     Args:
         text (str): The field's value.
-        current (LiveSettings | None): The saved values (_kept_base), whose
+        current (LiveSettings | None): The live defaults in force, whose
             pin is the saved one; None when none are saved.
         models (tuple[ModelEntry, ...] | None): The models folder's list as
             the request handler read it (_model_list), so the proposal and
@@ -2161,13 +2122,12 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     sell_min_days ("off" or whole days), buy_min_days_to_close ("Skip if
     closing within": "off" or 0 for off, else 3, 7 or 14 days) and
     pair_choice ("widest" or "expected"). One left
-    out keeps the saved value (for a file an older version saved, its value
-    in the new form; a saved file that leaves buy_min_days_to_close or
-    rebalance_wait_days out reads it as 7 days), or
-    takes the seed's when none is saved or when the link carries the seed's
-    note, so a link with the seed's note that leaves some out still proposes
-    exactly the seed, whatever is saved. The one exception: a link that names rebalance=off and
-    leaves rebalance_min_days_to_maturity out clears it, so a link that turns
+    out keeps the saved value (a saved file that leaves buy_min_days_to_close
+    or rebalance_wait_days out reads it as 7 days), or takes the seed's when
+    none is saved or when the link carries the seed's note, so a link with the
+    seed's note that leaves some out still proposes exactly the seed, whatever
+    is saved. The one exception: a link that names rebalance=off and leaves
+    rebalance_min_days_to_maturity out clears it, so a link that turns
     rebalancing off without naming the limit (what the filter bar of a
     backtest page without the "Rebalance until" choices passes the Trading
     tab while its Rebalance is no and the Trading tab's proposal is not yet
@@ -2248,10 +2208,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
 
     Args:
         params (dict[str, list[str]]): The request's fields (_params).
-        current (LiveSettings | None): The saved values a left-out field
-            keeps (_kept_base: the live defaults in force or, for a file an
-            older version saved, its values in their new form), or None when
-            none are saved.
+        current (LiveSettings | None): The live defaults in force, whose
+            values a left-out field keeps; None when none are saved.
         table_file (_TableFile | None): Keyword-only. The backtest's latest
             per-category k table file, as the request handler read it for
             this request (_backtest_table); None (default) reads it when a
@@ -2621,8 +2579,7 @@ def _seed_query() -> str:
     return _settings_query(LIVE_DEFAULTS_SEED, source=LIVE_DEFAULTS_SEED_SOURCE)
 
 
-def _home_query(current: LiveSettings | None,
-                outdated: LiveDefaultsOutdated | None) -> str:
+def _home_query(current: LiveSettings | None) -> str:
     """
     Build the query the trading page proposes when its address names no field.
 
@@ -2630,13 +2587,10 @@ def _home_query(current: LiveSettings | None,
     field named (_settings_query), since _proposal reads a missing excluded
     category or tag as "none excluded", never as "keep the saved ones". Its
     form then carries every field as hidden inputs, exactly as a link naming
-    them would, so each button acts on these settings. For a file an older
-    version saved, its values in their new form (with "Save the live
-    trading defaults again?" over them); with none saved, or an outdated
-    file with no reading in the new form, the seed values with the seed's
-    note. Saved values that a link's rules refuse, or read as other
-    settings, get no page with buttons: _App._get_confirm checks that this
-    query reads back as exactly them.
+    them would, so each button acts on these settings. With none saved, the
+    seed values with the seed's note. Saved values that a link's rules refuse,
+    or read as other settings, get no page with buttons: _App._get_confirm
+    checks that this query reads back as exactly them.
 
     The saved defaults' own source note is not carried: LiveSettings keeps it
     only inside its origin text, so the page proposes them with no note.
@@ -2645,18 +2599,14 @@ def _home_query(current: LiveSettings | None,
     one nobody's note describes.
 
     Args:
-        current (LiveSettings | None): The live defaults in force, or None.
-        outdated (LiveDefaultsOutdated | None): The refusal of a file an
-            older version saved, when that is at the path (current is then
-            None); None otherwise.
+        current (LiveSettings | None): The live defaults in force, or None
+            when none are saved.
 
     Returns:
         str: The query string, without the "?".
     """
     if current is not None:
         return _settings_query(current)
-    if outdated is not None and outdated.proposal is not None:
-        return _settings_query(outdated.proposal)
     return _seed_query()
 
 
@@ -2668,53 +2618,34 @@ def _current_defaults() -> LiveSettings | None:
         LiveSettings | None: The saved defaults, or None when none are saved.
 
     Raises:
-        LiveDefaultsOutdated: If the file was saved by an older version (it
-            holds a setting this version replaced or no longer has, such as
-            the same-title cap); it carries what the file reads as now, which
-            the pages offer for one save.
-        LiveDefaultsError: If a file exists but is refused for any other reason.
+        LiveDefaultsError: If a file exists but is refused.
     """
     # config's strict read, the one a live run makes through live_defaults(),
     # but returning None rather than raising when no file is saved
     return read_saved_live_defaults()
 
 
-def _fingerprint(current: LiveSettings | None,
-                 outdated: LiveDefaultsOutdated | None = None) -> str:
+def _fingerprint(current: LiveSettings | None) -> str:
     """
     Fingerprint the live defaults in force, so a page built on them can tell they changed.
 
     The origin names the second the file was saved and its source note, so
     a later save changes the fingerprint even when it writes the same
     values, unless it also has the same note and falls in the same second
-    (and then the page still describes the defaults in force). A file an
-    older version saved counts as nothing in force, but gets a fingerprint
-    of its own (its message, and its proposal's origin and toggles), so a
-    page built while it was there is not taken for one built with no file,
-    or on another such file.
+    (and then the page still describes the defaults in force).
 
     Args:
         current (LiveSettings | None): The saved defaults, or None when none
-            are saved (or the saved file is outdated).
-        outdated (LiveDefaultsOutdated | None): The refusal of a file an
-            older version saved, when that is what is at the path; None
-            (default) otherwise.
+            are saved.
 
     Returns:
-        str: The SHA-256 hex digest of "none", of the outdated file's
-            refusal, or of the origin and the seventeen toggles as JSON, each
-            toggle as the saved file writes it (config.live_toggle_values: a
-            per-category k table, K by days values, or a model pin, as its
-            JSON object), so a
-            change to one of those alone changes the fingerprint.
+        str: The SHA-256 hex digest of "none", or of the origin and the
+            seventeen toggles as JSON, each toggle as the saved file writes it
+            (config.live_toggle_values: a per-category k table, K by days
+            values, or a model pin, as its JSON object), so a change to one of
+            those alone changes the fingerprint.
     """
-    if outdated is not None:
-        proposal = outdated.proposal
-        # Each toggle in the form the saved file holds it, which JSON can write
-        text = "outdated\n" + str(outdated) + "\n" + (
-            "none" if proposal is None else json.dumps(
-                {"origin": proposal.origin, **live_toggle_values(proposal)}, sort_keys=True))
-    elif current is None:
+    if current is None:
         text = "none"
     else:
         # Each toggle in the form the saved file holds it, which JSON can write
@@ -2956,293 +2887,6 @@ def _settings_table(settings: LiveSettings) -> str:
                      f"<td>{html.escape(value)}</td></tr>")
     table.append("</table>")
     return "".join(table)
-
-
-def _outdated_when(outdated: LiveDefaultsOutdated) -> str:
-    """
-    Say which changes an outdated saved file was saved before.
-
-    The changes came in this order: Rebalance, the category filter becoming a
-    list of categories to exclude, the tag filter becoming a list of tags to
-    exclude, then the same-title cap's removal. A file saved before one of
-    them also holds the old keys of every later one (every file an older
-    version saved holds the same-title cap, which every older version
-    required). A later change that leaves what the file trades as it was is
-    not named: an old category or tag key that was null (any category, any
-    tag) reads as nothing excluded, and the same-title cap limited only
-    same-title pairs, which this version never trades. So only the earliest
-    change is named; a later filter change is named too when its old key
-    listed names to trade (its values in their new form then trade every
-    category or every tag), and every change the file predates is named when
-    it cannot be read in its new form (_outdated_changes).
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused; its
-            retired names the old settings it holds.
-
-    Returns:
-        str: "before Rebalance", "before the category filter became a list of
-            categories to exclude", "before the tag filter became a list of
-            tags to exclude", "before the same-title cap was removed", or
-            several joined by "and"; "by an older version" when the refusal
-            names no retired setting.
-    """
-    rebalance, categories, tags, same_title_cap = _outdated_changes(outdated)
-    changes = []
-    if rebalance:
-        changes.append("before Rebalance")
-    if categories:
-        changes.append("before the category filter became a list of categories to exclude")
-    if tags:
-        changes.append("before the tag filter became a list of tags to exclude")
-    if same_title_cap:
-        changes.append("before the same-title cap was removed")
-    return " and ".join(changes) if changes else "by an older version"
-
-
-# The retired settings Rebalance replaced (add_to_held_pairs, trim_to_kelly and
-# trim_min_rise), as config's list of retirements names them: its first entry,
-# which config keeps first
-_REBALANCE_RETIREMENTS = _RETIREMENTS[0][0]
-
-
-def _outdated_changes(outdated: LiveDefaultsOutdated) -> tuple[bool, bool, bool, bool]:
-    """
-    Say which of the four retirements an outdated saved file's notice names.
-
-    The earliest change the file was saved before is always named. A later
-    filter change is named when the file's old list named names to trade; a
-    later change of any kind is named when the file has no reading in its new
-    form (see _outdated_when).
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused.
-
-    Returns:
-        tuple[bool, bool, bool, bool]: Whether to name Rebalance, the change
-            of the category filter, the change of the tag filter and the
-            removal of the same-title cap.
-    """
-    retired = getattr(outdated, "retired", ()) or ()
-    rebalance = any(name in _REBALANCE_RETIREMENTS for name in retired)
-    unreadable = outdated.proposal is None
-    categories = "categories" in retired and (
-        _old_categories(outdated) is not None or unreadable or not rebalance)
-    tags = "tags" in retired and (
-        _old_tags(outdated) is not None or unreadable
-        or not (rebalance or "categories" in retired))
-    same_title_cap = "same_title_size_cap" in retired and (
-        unreadable or not (rebalance or "categories" in retired or "tags" in retired))
-    return rebalance, categories, tags, same_title_cap
-
-
-def _old_categories(outdated: LiveDefaultsOutdated) -> tuple[str, ...] | None:
-    """
-    Name the categories an outdated saved file traded only, when it listed some.
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused.
-
-    Returns:
-        tuple[str, ...] | None: Its old categories list (its values in their
-            new form then trade every category), or None.
-    """
-    return getattr(outdated, "old_categories", None)
-
-
-def _old_tags(outdated: LiveDefaultsOutdated) -> tuple[str, ...] | None:
-    """
-    Name the tags an outdated saved file limited trading to, when it listed some.
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused.
-
-    Returns:
-        tuple[str, ...] | None: Its old tags list (its values in their new
-            form then trade every tag), or None.
-    """
-    return getattr(outdated, "old_tags", None)
-
-
-def _widening_html(outdated: LiveDefaultsOutdated) -> str:
-    """
-    Warn, as HTML, that an outdated file's values in their new form trade every category or tag.
-
-    An older version saved the categories, and the tags, to TRADE; this one
-    saves the ones to exclude, and a list to trade has no exact reading as
-    one to exclude, so the values offered exclude none. Every page that
-    offers them shows this, so one Confirm and save never widens live
-    trading unseen.
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused.
-
-    Returns:
-        str: One red paragraph naming the old categories and how to keep the
-            old filter, and one naming the old tags; "" when the file listed
-            neither.
-    """
-    parts = []
-    old = _old_categories(outdated)
-    if old is not None:
-        names = ", ".join(html.escape(name) for name in old)
-        parts.append(
-            "<p class=\"banner\">The saved defaults traded only these categories: "
-            f"{names}. This version saves the categories to EXCLUDE instead, and the "
-            "values offered here exclude none, so saving them as they are trades every "
-            "category. To keep the old filter, add <code>&amp;exclude_category=&lt;name&gt;"
-            "</code> to the address for each category to leave out, or tick those "
-            "categories in the Exclude categories menu of the dashboard's Trading tab "
-            "before saving (that menu lists every category the backtest dashboard shows "
-            "once this version has built the backtest dashboard).</p>")
-    old = _old_tags(outdated)
-    if old is not None:
-        names = ", ".join(html.escape(name) for name in old)
-        parts.append(
-            "<p class=\"banner\">The saved defaults limited trading to these tags: "
-            f"{names} (a \"Category · Tag\" limited that category alone). This version saves the tags to EXCLUDE instead, and the values "
-            "offered here exclude none, so saving them as they are trades every tag. To "
-            "keep the old filter, add <code>&amp;exclude_tag=&lt;name&gt;</code> to the "
-            "address for each tag to leave out (\"Category · Tag\" for a tag of one "
-            "category), or tick those tags in the Exclude tags menu of the dashboard's "
-            "Trading tab before saving (that menu lists every tag the backtest dashboard "
-            "shows once this version has built the backtest dashboard).</p>")
-    return "".join(parts)
-
-
-def _widening_log_text(outdated: LiveDefaultsOutdated) -> str:
-    """
-    Say, for the start-up WARNING, what an outdated file's values in their new form widen.
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused.
-
-    Returns:
-        str: One sentence per old list the file named (its categories, its
-            tags), each starting ". "; "" when it named neither.
-    """
-    text = ""
-    old = _old_categories(outdated)
-    if old is not None:
-        text += (". They traded only " + ", ".join(old) + ": saved as offered they trade "
-                 "every category, so add an exclude_category= field for each category to "
-                 "leave out")
-    old = _old_tags(outdated)
-    if old is not None:
-        text += (". They limited trading to the tags " + ", ".join(old) + " (a \"Category · "
-                 "Tag\" limited that category alone): saved as offered they trade every "
-                 "tag, so add an exclude_tag= field for each tag to leave out")
-    return text
-
-
-def _outdated_reading(outdated: LiveDefaultsOutdated) -> str:
-    """
-    Say how an outdated saved file's settings read now, in the dashboard's words.
-
-    Names only what the retired settings became: the Rebalance choice and
-    its minimum for a file saved before Rebalance, "no category excluded"
-    when the category change is named, "no tag excluded" when the tag change
-    is named and "no same-title cap" when the same-title cap's removal is
-    named (_outdated_changes).
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused; its
-            proposal (the file's settings in their new form) must not be None.
-
-    Returns:
-        str: e.g. "Rebalance yes and Min. price movement 10c" ("any" with no
-            minimum), "Rebalance no", "no category excluded", "no tag
-            excluded", "no same-title cap" or several joined by "and".
-    """
-    proposal = outdated.proposal
-    rebalance, categories, tags, same_title_cap = _outdated_changes(outdated)
-    parts = []
-    # A refusal that names no retired setting is read as the Rebalance choice
-    if rebalance or not (categories or tags or same_title_cap):
-        if not proposal.rebalance:
-            parts.append("Rebalance no")
-        else:
-            move = ("any" if proposal.min_price_move is None
-                    else f"{round(proposal.min_price_move * 100)}c")
-            parts.append(f"Rebalance yes and Min. price movement {move}")
-    if categories:
-        parts.append("no category excluded")
-    if tags:
-        parts.append("no tag excluded")
-    if same_title_cap:
-        parts.append("no same-title cap")
-    return " and ".join(parts)
-
-
-def _outdated_notice_html(outdated: LiveDefaultsOutdated) -> str:
-    """
-    Say, as HTML, that the saved file was saved by an older version, with a link to save it again.
-
-    The pages that cannot use such a file (/ and /saved) show it. With a
-    proposal, the link opens the trading page holding the file's values
-    in their new form (every field named, no source note), where one Confirm
-    and save replaces the file; when the file listed categories to trade, a
-    second red paragraph says those values trade every category
-    (_widening_html). With none (the file's other settings are refused too),
-    it links to the seed values and names the dashboard's Trading tab.
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused, with
-            what it reads as now.
-
-    Returns:
-        str: One red notice paragraph, or two.
-    """
-    when = html.escape(_outdated_when(outdated))
-    if outdated.proposal is None:
-        seed = html.escape("/confirm?" + _seed_query())
-        return (f"<p class=\"banner\">The saved live defaults were saved {when}, and every "
-                f"live run refuses them: {html.escape(str(outdated))}. Save new ones from "
-                f"<a href=\"{seed}\">the seed values</a>, or in the dashboard's Trading tab "
-                "(<code>./start_dashboard.sh</code>); a save replaces the file.</p>")
-    link = html.escape("/confirm?" + _settings_query(outdated.proposal))
-    reading = html.escape(_outdated_reading(outdated))
-    return (f"<p class=\"banner\">The saved live defaults were saved {when}, so every "
-            f"live run refuses them until they are saved again. <a href=\"{link}\">Review their "
-            f"values, read as {reading}</a>: one Confirm and save there replaces the file.</p>"
-            + _widening_html(outdated))
-
-
-def _outdated_confirm_html(outdated: LiveDefaultsOutdated, proposed: LiveSettings) -> str:
-    """
-    Say, as HTML, above the trading page's table, that the saved file was saved by an older version.
-
-    When the page proposes exactly the file's values in their new form, it
-    says so; otherwise it says the save replaces the file with the settings
-    below, and links to the file's own values when they can be read. When
-    the file listed categories to trade, a second red paragraph says its
-    values in their new form trade every category (_widening_html).
-
-    Args:
-        outdated (LiveDefaultsOutdated): Why the saved file is refused, with
-            what it reads as now.
-        proposed (LiveSettings): The settings the page proposes.
-
-    Returns:
-        str: One red notice paragraph, or two.
-    """
-    proposal = outdated.proposal
-    when = html.escape(_outdated_when(outdated))
-    if proposal is not None and proposed == proposal:
-        reading = html.escape(_outdated_reading(outdated))
-        return (f"<p class=\"banner\">The saved live defaults were saved {when}. "
-                f"Below: their values, read as {reading}. Confirm and save to replace the "
-                "file.</p>" + _widening_html(outdated))
-    if proposal is not None:
-        link = html.escape("/confirm?" + _settings_query(proposal))
-        reading = html.escape(_outdated_reading(outdated))
-        return (f"<p class=\"banner\">The saved live defaults were saved {when}, so "
-                "every live run refuses them. Confirm and save replaces the file with the "
-                f"settings below; <a href=\"{link}\">their own values</a> read as {reading}."
-                "</p>" + _widening_html(outdated))
-    return (f"<p class=\"banner\">The saved live defaults were saved {when}, and every "
-            f"live run refuses them: {html.escape(str(outdated))}. Confirm and save replaces "
-            "the file with the settings below.</p>")
 
 
 def _strict_constant(text: str) -> object:
@@ -3826,9 +3470,9 @@ def _model_offer_refusal(settings: LiveSettings, pin: ModelPin, source: str,
         pin (ModelPin): The model file the option would pick.
         source (str): The source note a save from the bar would keep ("" for
             none: the bar never keeps the seed's).
-        current (LiveSettings | None): The saved values a left-out field
-            keeps (_kept_base), whose pin a fingerprint is first looked for
-            in; None when none are saved.
+        current (LiveSettings | None): The live defaults in force, whose
+            values a left-out field keeps and whose pin a fingerprint is first
+            looked for in; None when none are saved.
         models (tuple[ModelEntry, ...]): The models folder's list as the
             request handler read it (_model_list).
 
@@ -3921,9 +3565,9 @@ def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
         source (str): The page's source note ("" for none).
         saved (ModelPin | None): The saved live defaults' model; None when
             none is saved or they hold none.
-        current (LiveSettings | None): The saved values a left-out field
-            keeps (_kept_base), which _model_named reads a fingerprint
-            against; None when none are saved.
+        current (LiveSettings | None): The live defaults in force, whose
+            values a left-out field keeps, which _model_named reads a
+            fingerprint against; None when none are saved.
         models (tuple[ModelEntry, ...]): The models folder's list as the
             request handler read it (_model_list), newest first.
 
@@ -4150,9 +3794,10 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
             K by days values; None when none are saved or they hold none.
         latest_days (_TableFile): Keyword-only. The backtest's latest values'
             file, as read for this page (_backtest_days).
-        current (LiveSettings | None): Keyword-only. The saved values a
-            left-out field keeps (_kept_base), which the Model menu's check
-            of a file reads its fingerprint against; None when none are saved.
+        current (LiveSettings | None): Keyword-only. The live defaults in
+            force, whose values a left-out field keeps, which the Model menu's
+            check of a file reads its fingerprint against; None when none are
+            saved.
         models (tuple[ModelEntry, ...]): Keyword-only. The models folder's
             list as the request handler read it (_model_list), which the
             Model menu offers.
@@ -4448,9 +4093,8 @@ def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) 
 
     Args:
         replaced (LiveSettings | None): What a save replaces: the defaults in
-            force, or for a file an older version saved its values in their
-            new form; None when neither exists, so nothing is turned off and
-            no minimum is lifted.
+            force; None when none are saved, so nothing is turned off and no
+            minimum is lifted.
         settings (LiveSettings): The proposal.
 
     Returns:
@@ -4594,8 +4238,7 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
 
     Args:
         replaced (LiveSettings | None): What a save replaces: the defaults in
-            force, or for a file an older version saved its values in their
-            new form; None when neither exists.
+            force; None when none are saved.
         settings (LiveSettings): The proposal.
 
     Returns:
@@ -4637,8 +4280,7 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
 
 def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: str,
                   params: dict[str, list[str]], controls: _Controls,
-                  banner: str | None, outdated: LiveDefaultsOutdated | None = None,
-                  names: _FilterNames | None = None,
+                  banner: str | None, names: _FilterNames | None = None,
                   table_file: _TableFile | None = None, *,
                   days_file: _TableFile | None = None,
                   models: tuple[ModelEntry, ...]) -> str:
@@ -4648,12 +4290,11 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     At the top, the dropdown bar (_bar_html), a GET form of its own showing
     the proposal, whose choices ask for this page again proposing another
     value; its Per-category k menu's "Yes" names the saved table (the
-    defaults in force, or for a file an older version saved its values in
-    their new form), or, with none saved, the proposal's own or else the
-    backtest's latest, and its "Yes (new table)" any other table the
-    proposal or the backtest's latest names (_category_k_menu); its Model
-    menu lists each kind's newest file in the models folder's list, the
-    saved model marked "(saved)" and the proposal's own (_model_menus). Under
+    defaults in force's), or, with none saved, the proposal's own or else the
+    backtest's latest, and its "Yes (new table)" any other table the proposal
+    or the backtest's latest names (_category_k_menu); its Model menu lists
+    each kind's newest file in the models folder's list, the saved model marked
+    "(saved)" and the proposal's own (_model_menus). Under
     it: every changed row is highlighted, the new value in bold with a
     "changed" tag. In red: any live_rule_warnings sentence;
     rebalance_change_warnings' against the settings a save replaces (with
@@ -4671,18 +4312,14 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     scores (_model_section_html), and when its file may not be saved,
     traded or dry-run (controls.model_refusal) a red line near the top says
     why and the three buttons are placeholders. The settings a save replaces are
-    the defaults in force or, for a file an older version saved, that
-    file's values in their new form (outdated.proposal); with neither,
-    none. When the proposal turns per-category k on, or puts another table
-    in place of the saved one, the table is shown whole under those lines
-    (_k_table_html), with what it was built from and its digest, since the
-    settings table names it only in short. With K by days on, its values are
-    shown there beside the set k (_days_html). With a file an older version
-    saved at the path (outdated), nothing counts as in force, so every row
-    is compared with nothing, and a red notice above the table says so
-    (_outdated_confirm_html). With nothing changed, a sentence says the
-    buttons act on the defaults in force as they are. The form that posts
-    carries back every proposal field as the request gave it, with the
+    the defaults in force; none when none are saved. When the proposal turns
+    per-category k on, or puts another table in place of the saved one, the
+    table is shown whole under those lines (_k_table_html), with what it was
+    built from and its digest, since the settings table names it only in short.
+    With K by days on, its values are shown there beside the set k
+    (_days_html). With nothing changed, a sentence says the buttons act on the
+    defaults in force as they are. The form that posts carries back every
+    proposal field as the request gave it, with the
     fingerprint, nonce and token, through three buttons rendered disabled
     (the arming script arms them): Dry run, Confirm and save, and, set apart
     below a red line, Confirm and trade. A button that does not apply is a
@@ -4697,9 +4334,6 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
         params (dict[str, list[str]]): The request's fields, carried into the form as given.
         controls (_Controls): The signed fields, the buttons and any attention warning.
         banner (str | None): A notice to show above everything else, or None.
-        outdated (LiveDefaultsOutdated | None): The refusal of a file an older
-            version saved, when that is at the path (current is then None);
-            None (default) otherwise.
         names (_FilterNames | None): The names the bar's Exclude menus list;
             None (default) reads the backtest page's names file
             (_filter_names).
@@ -4726,22 +4360,18 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     changes = sum(1 for *_, changed in rows if changed)
     if current is not None:
         title = "Overwrite the live trading defaults?"
-    elif outdated is not None:
-        title = "Save the live trading defaults again?"
     else:
         title = "Save the first live trading defaults?"
-    # The saved table the bar's "Yes" names and the saved model its Model
-    # menu marks: a field a link leaves out keeps the saved value
-    # (_kept_base), the table and the model included
-    base = _kept_base(current, outdated)
-    # The dropdown bar: a choice shows this page again proposing it
+    # The dropdown bar: a choice shows this page again proposing it. The saved
+    # table its "Yes" names and the saved model its Model menu marks are the
+    # defaults in force's: a field a link leaves out keeps the saved value
     parts = [_bar_html(settings, source, names if names is not None else _filter_names(),
-                       saved_table=None if base is None else base.category_k,
+                       saved_table=None if current is None else current.category_k,
                        latest=table_file if table_file is not None else _backtest_table(),
-                       saved_model=None if base is None else base.model,
-                       saved_days=None if base is None else base.k_by_days,
+                       saved_model=None if current is None else current.model,
+                       saved_days=None if current is None else current.k_by_days,
                        latest_days=days_file if days_file is not None else _backtest_days(),
-                       current=base, models=models)]
+                       current=current, models=models)]
     if banner is not None:
         parts.append(f"<p class=\"banner\">{html.escape(banner)}</p>")
     if controls.model_refusal is not None:
@@ -4753,15 +4383,9 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     if controls.attention is not None:
         parts.append(f"<p class=\"banner\">{controls.attention.html}</p>\n"
                      f"<p class=\"note\">{html.escape(_ATTENTION_CLEARS_NOTE)}</p>")
-    if outdated is not None:
-        parts.append(_outdated_confirm_html(outdated, settings))
     parts.append(_where_html(saving=bool(changes), trading=True))
     if current is not None:
         in_force = html.escape(current.origin)
-    elif outdated is not None:
-        in_force = ("none — the saved file was saved "
-                    f"{html.escape(_outdated_when(outdated))}, and live runs refuse it "
-                    "until it is saved again")
     else:
         in_force = "none saved — live runs refuse to start until defaults are saved"
     parts.append(f"<p>Live defaults in force: {in_force}</p>")
@@ -4780,35 +4404,32 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     # The same warnings a live run on these settings would log
     for warning in live_rule_warnings(settings):
         parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
-    # What a save replaces: the defaults in force or, for a file an older
-    # version saved, its values in their new form, which the held pairs were
-    # bought and trimmed under
-    replaced = current if current is not None else (
-        outdated.proposal if outdated is not None else None)
-    if replaced is not None:
-        # Changes that would sell more of the held pairs with rebalancing on
-        for warning in rebalance_change_warnings(replaced, settings):
+    if current is not None:
+        # A save replaces the defaults in force, which the held pairs were
+        # bought and trimmed under: changes that would sell more of those
+        # pairs with rebalancing on
+        for warning in rebalance_change_warnings(current, settings):
             parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
     # Per-category k turned off with the values it held fixed still held, or
     # turned on over a minimum price move, which the table lifts
-    for warning in _category_k_warnings(replaced, settings):
+    for warning in _category_k_warnings(current, settings):
         parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
     # What model mode switches off and lets one trade reach, a change of
     # model, and model mode turned off with the values it held still held
-    for warning in _model_warnings(replaced, settings):
+    for warning in _model_warnings(current, settings):
         parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
     # The model the proposal trades with, shown before it is saved or run
     if settings.model is not None:
         parts.append(_model_section_html(settings.model, models))
     # A table the proposal turns on, or puts in place of the saved one, shown
     # whole before it is saved or run
-    old_table = None if replaced is None else replaced.category_k
+    old_table = None if current is None else current.category_k
     if settings.category_k is not None and settings.category_k != old_table:
         parts.append(_k_table_html(settings.category_k, old_table))
     # K by days' values beside the set k, whenever the proposal has it on
     if settings.k_by_days is not None:
         parts.append(_days_html(settings.k_by_days,
-                                None if replaced is None else replaced.k_by_days,
+                                None if current is None else current.k_by_days,
                                 settings.interval_discount))
     if not changes:
         parts.append("<p>These are already the live defaults: Confirm and save writes "
@@ -6237,21 +5858,12 @@ def _index_html() -> str:
 
     It says where to trade (the live dashboard's Trading tab, or this
     server's own trading page) and links the trading page and the seed
-    values. When the saved file was saved by an older version, a red notice
-    at the top links to the trading page holding its values in their new
-    form (_outdated_notice_html); any other refusal of the file is left to the
-    pages that read it.
+    values. It does not read the saved live defaults: a refused file is left
+    to the pages that read it.
 
     Returns:
         str: The HTML page.
     """
-    try:
-        _current_defaults()
-        notice = ""
-    except LiveDefaultsOutdated as exc:
-        notice = _outdated_notice_html(exc)
-    except LiveDefaultsError:
-        notice = ""
     intro = ("<p>This server saves the live trading defaults and runs the live bot with "
              "them. Trade from the live dashboard's Trading tab (<code>./start_dashboard.sh"
              "</code> starts both), or from this server's own trading page below: it opens "
@@ -6280,8 +5892,7 @@ def _index_html() -> str:
                     f"</a> — {kind} — {html.escape(state)}</li>")
     runs = ("<h2>Runs started here</h2>\n<ul>" + "".join(rows) + "</ul>" if rows
             else "<p class=\"note\">No run has been started from this checkout's server.</p>")
-    parts = ((notice,) if notice else ()) + (
-        intro, links, runs, _where_html(saving=False, trading=True))
+    parts = (intro, links, runs, _where_html(saving=False, trading=True))
     return _page("Live trading defaults", "\n".join(parts))
 
 
@@ -6592,29 +6203,7 @@ class _App:
             f"{exc}. Fix or delete {config.LIVE_DEFAULTS_FILE.absolute()} first; nothing "
             "can be saved over it or traded from here.")
 
-    def _outdated_file(self, exc: LiveDefaultsOutdated) -> _Response:
-        """
-        Refuse a page or a run because the saved file was saved by an older version.
-
-        Nothing runs from such a file. The page says so and links to the
-        trading page that saves its values again (_outdated_notice_html),
-        where one Confirm and save replaces it.
-
-        Args:
-            exc (LiveDefaultsOutdated): Why the file is refused, with what it
-                reads as now.
-
-        Returns:
-            _Response: A 409 page with the notice and no form.
-        """
-        logging.warning("Refused (409 Conflict): the saved live defaults were saved %s: %s",
-                        _outdated_when(exc), _log_safe(str(exc)))
-        body = "\n".join((_outdated_notice_html(exc), _where_html(saving=False),
-                          "<p class=\"note\">HTTP 409 Conflict</p>"))
-        return _Response(409, _page("The saved live defaults must be saved again", body))
-
-    def _uncarried_file(self, outdated: LiveDefaultsOutdated | None, why: str, *,
-                        current: LiveSettings | None) -> _Response:
+    def _uncarried_file(self, why: str) -> _Response:
         """
         Refuse the trading page with no address fields: the saved values cannot be carried as they are.
 
@@ -6622,7 +6211,7 @@ class _App:
         would, so its buttons act on exactly them. When a link's rules read
         the saved values differently, or refuse them, those buttons would
         dry-run, save or trade something else, so no form is shown. The page
-        says why, says whether live runs use the file, and links to the seed
+        says why, says that live runs still use the file, and links to the seed
         values, where one Confirm and save replaces the file. A saved model
         (LiveSettings.model) is carried as its fingerprint, so live defaults
         in force that turn model mode on reach this page only when something
@@ -6630,13 +6219,8 @@ class _App:
         model mode included.
 
         Args:
-            outdated (LiveDefaultsOutdated | None): The refusal of a file an
-                older version saved, when that is at the path; None when the
-                file holds the live defaults in force.
             why (str): What a link's rules refuse in the saved values, or how
                 they would read them differently (plain text).
-            current (LiveSettings | None): Keyword-only, required. The live
-                defaults in force, or None (an outdated file, or none saved).
 
         Returns:
             _Response: A 409 page with no form.
@@ -6645,18 +6229,12 @@ class _App:
                         "the trading page: %s", _log_safe(why))
         path = html.escape(str(config.LIVE_DEFAULTS_FILE.absolute()))
         seed = html.escape("/confirm?" + _seed_query())
-        if outdated is None:
-            state = ("The live defaults in force hold something this trading page cannot carry "
-                     f"as it is: {html.escape(why)}. Every live run still uses them as saved, "
-                     "but this page cannot dry-run, save or trade them unchanged.")
-        else:
-            state = (f"The saved live defaults were saved {html.escape(_outdated_when(outdated))}, "
-                     "so every live run refuses them, and their values in their new form hold "
-                     f"something this trading page cannot carry as it is: {html.escape(why)}.")
         body = "\n".join((
-            f"<p class=\"banner\">{state} Fix or delete <code>{path}</code> by hand, or open "
-            f"<a href=\"{seed}\">the seed values</a>, where one Confirm and save replaces the "
-            "file with them.</p>",
+            "<p class=\"banner\">The live defaults in force hold something this trading page "
+            f"cannot carry as it is: {html.escape(why)}. Every live run still uses them as "
+            "saved, but this page cannot dry-run, save or trade them unchanged. Fix or delete "
+            f"<code>{path}</code> by hand, or open <a href=\"{seed}\">the seed values</a>, where "
+            "one Confirm and save replaces the file with them.</p>",
             _where_html(saving=False), "<p class=\"note\">HTTP 409 Conflict</p>"))
         return _Response(409, _page("The saved live defaults cannot be shown here", body))
 
@@ -6865,7 +6443,6 @@ class _App:
 
     def _render_confirm(self, current: LiveSettings | None, *, settings: LiveSettings,
                         source: str, params: dict[str, list[str]], banner: str | None,
-                        outdated: LiveDefaultsOutdated | None,
                         table_file: _TableFile, days_file: _TableFile,
                         models: tuple[ModelEntry, ...]) -> str:
         """
@@ -6877,9 +6454,6 @@ class _App:
             source (str): The proposed source note.
             params (dict[str, list[str]]): The request's proposal fields.
             banner (str | None): A notice to show above everything else.
-            outdated (LiveDefaultsOutdated | None): The refusal of a file an
-                older version saved, when that is at the path (current is
-                then None); None otherwise.
             table_file (_TableFile): The backtest's latest per-category k
                 table file, as read for this request (_backtest_table), which
                 the bar's Per-category k menu offers.
@@ -6893,41 +6467,36 @@ class _App:
         Returns:
             str: The HTML page.
         """
-        controls = self._controls(fingerprint=_fingerprint(current, outdated),
+        controls = self._controls(fingerprint=_fingerprint(current),
                                   params=params, current=current, settings=settings,
                                   models=models)
-        return _confirm_html(current, settings, source, params, controls, banner, outdated,
+        return _confirm_html(current, settings, source, params, controls, banner,
                              table_file=table_file, days_file=days_file, models=models)
 
-    def _home_page(self, status: int, current: LiveSettings | None,
-                   outdated: LiveDefaultsOutdated | None, *, banner: str | None,
+    def _home_page(self, status: int, current: LiveSettings | None, *, banner: str | None,
                    table_file: _TableFile, days_file: _TableFile,
                    models: tuple[ModelEntry, ...]) -> _Response:
         """
         Show the trading page as it opens with no address fields: the saved values as they are.
 
         The page proposes the defaults in force (_home_query: every field
-        named, so the form carries them all), or, for a file an older
-        version saved, its values in their new form, or, with none saved, the
-        seed values. The saved values are read back through the rules a
-        link's fields are held to (_proposal), and must come back exactly as
-        saved: LiveSettings, and so every live run, takes a few names a link
-        cannot carry (two spaces in a row, a character that does not print,
-        the same name twice or in two letter cases, more than
+        named, so the form carries them all), or, with none saved, the seed
+        values. The saved values are read back through the rules a link's
+        fields are held to (_proposal), and must come back exactly as saved:
+        LiveSettings, and so every live run, takes a few names a link cannot
+        carry (two spaces in a row, a character that does not print, the same
+        name twice or in two letter cases, more than
         DEFAULTS_SERVER_MAX_FILTER_NAMES of them), and a page whose buttons
         would act on anything but the saved values is not shown
         (_uncarried_file says why instead). A saved model pin always comes
-        back: the model field names it by its fingerprint, which is looked
-        for in the saved values first.
+        back: the model field names it by its fingerprint, which is looked for
+        in the saved values first.
 
         Args:
             status (int): The status of the page when it is shown: 200 for
                 the page itself, 409 when it stands in for a proposal that
                 cannot be shown.
             current (LiveSettings | None): The live defaults in force, or None.
-            outdated (LiveDefaultsOutdated | None): The refusal of a file an
-                older version saved, when that is at the path (current is
-                then None); None otherwise.
             banner (str | None): Keyword-only. A notice to show above
                 everything else, or None.
             table_file (_TableFile): Keyword-only. The backtest's latest
@@ -6943,27 +6512,24 @@ class _App:
                 cannot be carried as they are; 400 if the seed values
                 themselves were refused.
         """
-        # What a left-out field keeps: the defaults in force, an outdated
-        # file's values in their new form, or None (the seed's)
-        base = _kept_base(current, outdated)
         try:
-            params = _params(_home_query(current, outdated))
-            settings, source = _proposal(params, base, table_file=table_file,
+            params = _params(_home_query(current))
+            settings, source = _proposal(params, current, table_file=table_file,
                                          days_file=days_file, models=models)
         except ValueError as exc:
-            if base is not None:
+            if current is not None:
                 # The saved values themselves hold something a link cannot carry
-                return self._uncarried_file(outdated, str(exc), current=current)
+                return self._uncarried_file(str(exc))
             return self._refuse(400, "These settings cannot be saved", str(exc))
-        if base is not None and settings != base:
+        if current is not None and settings != current:
             # Read through a link's rules, the saved values come back different,
             # so the page's buttons would act on other settings
             differ = "; ".join(f"{label} would read {new} here, not {old}" for label, old, new,
-                               changed in live_settings_changes(base, settings) if changed)
-            return self._uncarried_file(outdated, differ, current=current)
+                               changed in live_settings_changes(current, settings) if changed)
+            return self._uncarried_file(differ)
         return _Response(status, self._render_confirm(current, settings=settings, source=source,
                                                       params=params, banner=banner,
-                                                      outdated=outdated, table_file=table_file,
+                                                      table_file=table_file,
                                                       days_file=days_file, models=models))
 
     def _get_confirm(self, query: str) -> _Response:
@@ -6971,21 +6537,20 @@ class _App:
         Show the trading page for the proposal in a query string, or for the defaults in force.
 
         With no query, the page proposes the saved values exactly as they
-        are (_home_page): the defaults in force, or, for a file an older
-        version saved, its values in their new form, or, with none saved,
-        the seed values. A query whose only fault is a per-category k table
-        no longer saved nor the backtest's latest (_TableGone: another save,
-        or a new backtest, replaced it since the page that sent the query was
-        shown), K by days values gone the same way (_DaysGone), or a model
-        file neither saved nor in the models folder's list (_ModelGone),
-        gets that same page, with a banner naming the table
-        (_TABLE_GONE_BANNER), the values (_DAYS_GONE_BANNER) or the model
-        (_MODEL_GONE_BANNER), rather than a refusal: the dashboard's Trading
-        tab asks again with the query the trading page last told it, so a
-        refusal there would show on every visit until the browser reloads
-        the dashboard, while this page tells the tab its own query. The server reads the backtest's two table files
-        and the models folder's list once each for the request, so the
-        proposal and the page see one of each.
+        are (_home_page): the defaults in force, or, with none saved, the
+        seed values. A query whose only fault is a per-category k table no
+        longer saved nor the backtest's latest (_TableGone: another save, or a
+        new backtest, replaced it since the page that sent the query was
+        shown), K by days values gone the same way (_DaysGone), or a model file
+        neither saved nor in the models folder's list (_ModelGone), gets that
+        same page, with a banner naming the table (_TABLE_GONE_BANNER), the
+        values (_DAYS_GONE_BANNER) or the model (_MODEL_GONE_BANNER), rather
+        than a refusal: the dashboard's Trading tab asks again with the query
+        the trading page last told it, so a refusal there would show on every
+        visit until the browser reloads the dashboard, while this page tells
+        the tab its own query. The server reads the backtest's two table files
+        and the models folder's list once each for the request, so the proposal
+        and the page see one of each.
 
         Args:
             query (str): The query string (after "?"); "" for none.
@@ -6995,16 +6560,10 @@ class _App:
                 refused; 409 when the saved file is refused, when the query
                 names a table or a model that is gone (the saved values'
                 page), or, with no query or such a table or model, when the
-                saved values cannot be carried as they are. A file an older
-                version saved counts as nothing in force, so the page can be
-                shown and a save replaces it.
+                saved values cannot be carried as they are.
         """
-        outdated = None
         try:
             current = _current_defaults()
-        except LiveDefaultsOutdated as exc:
-            # Saved by an older version: nothing is in force, and a save here replaces it
-            current, outdated = None, exc
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
         # The backtest's latest per-category k table, read once for this
@@ -7015,16 +6574,14 @@ class _App:
         # The models folder's list, read once for this request too
         models = _model_list()
         if not query:
-            # The defaults in force proposed as they are (an older file's
-            # values in their new form, or the seed's with none saved), so
-            # every button acts on them
-            return self._home_page(200, current, outdated, banner=None, table_file=latest,
+            # The defaults in force proposed as they are (the seed values with
+            # none saved), so every button acts on them
+            return self._home_page(200, current, banner=None, table_file=latest,
                                    days_file=latest_days, models=models)
         try:
             params = _params(query)
-            # A left-out field keeps the saved value, an outdated file's included
-            settings, source = _proposal(params, _kept_base(current, outdated),
-                                         table_file=latest, days_file=latest_days, models=models)
+            # A left-out field keeps the saved value
+            settings, source = _proposal(params, current, table_file=latest, days_file=latest_days, models=models)
         except (_TableGone, _ModelGone) as exc:
             # The table, K by days values or model file the query names was
             # replaced since its page was shown: the saved values' page, saying
@@ -7033,13 +6590,13 @@ class _App:
             what, banner = _gone_words(exc)
             logging.warning("Showing the saved live defaults in place of a proposal whose %s "
                             "is gone: %s", what, _log_safe(str(exc)))
-            return self._home_page(409, current, outdated, banner=banner,
+            return self._home_page(409, current, banner=banner,
                                    table_file=latest, days_file=latest_days, models=models)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
         return _Response(200, self._render_confirm(current, settings=settings, source=source,
                                                    params=params, banner=None,
-                                                   outdated=outdated, table_file=latest,
+                                                   table_file=latest,
                                                    days_file=latest_days, models=models))
 
     def _get_saved(self, query: str) -> _Response:
@@ -7053,16 +6610,13 @@ class _App:
 
         Returns:
             _Response: 200 with the page, 400 for any other query, 404 when
-                none are saved, 409 when the saved file is refused (an
-                outdated one with a link to save it again).
+                none are saved, 409 when the saved file is refused.
         """
         if query not in ("", _UNCHANGED_QUERY):
             return self._refuse(400, "Refused", f"This page takes no query but "
                                 f"{_UNCHANGED_QUERY}.")
         try:
             settings = _current_defaults()
-        except LiveDefaultsOutdated as exc:
-            return self._outdated_file(exc)
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
         if settings is None:
@@ -7157,8 +6711,7 @@ class _App:
         return ("<p class=\"ok\"><strong>The scheduler is running.</strong></p>\n"
                 f"<p class=\"note\">It keeps running when this server stops.{stop}</p>")
 
-    def _render_scheduler(self, current: LiveSettings | None, *, banner: str | None,
-                          outdated: LiveDefaultsOutdated | None) -> str:
+    def _render_scheduler(self, current: LiveSettings | None, *, banner: str | None) -> str:
         """
         Build the scheduler page: its state, the Start scheduler button and the table of runs.
 
@@ -7174,8 +6727,6 @@ class _App:
         Args:
             current (LiveSettings | None): The live defaults in force.
             banner (str | None): A notice to show above everything else.
-            outdated (LiveDefaultsOutdated | None): The refusal of a file an
-                older version saved, when that is at the path.
 
         Returns:
             str: The HTML page.
@@ -7189,7 +6740,7 @@ class _App:
         slot = _Slot("Start scheduler", "start-scheduler", "start",
                      None if blocker is None else blocker.html)
         nonce = secrets.token_hex(16)
-        fingerprint = _fingerprint(current, outdated)
+        fingerprint = _fingerprint(current)
         form = [
             "<form method=\"post\" action=\"/scheduler\">",
             f"<input type=\"hidden\" name=\"fingerprint\" value=\"{fingerprint}\">"
@@ -7208,8 +6759,6 @@ class _App:
                             f"value=\"1\"> {html.escape(_ACK_LABEL)}</label></p>")
         form += [f"<p>{_slot_html(slot)}</p>", "</form>"]
         parts = ([f"<p class=\"banner\">{html.escape(banner)}</p>"] if banner else [])
-        if outdated is not None:
-            parts.append(_outdated_notice_html(outdated))
         parts.append(self._scheduler_status_html(alive))
         if refusal is not None:
             parts.append("<p class=\"banner\">" + html.escape(_SCHEDULER_MODEL_UNUSABLE.format(
@@ -7226,14 +6775,11 @@ class _App:
         Returns:
             _Response: 200 with the page; 409 when the saved file is refused.
         """
-        outdated = None
         try:
             current = _current_defaults()
-        except LiveDefaultsOutdated as exc:
-            current, outdated = None, exc
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
-        return _Response(200, self._render_scheduler(current, banner=None, outdated=outdated))
+        return _Response(200, self._render_scheduler(current, banner=None))
 
     def _post_scheduler(self, request: _Request) -> _Response:
         """
@@ -7269,15 +6815,13 @@ class _App:
             current = _current_defaults()
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
-        if _fingerprint(current, None) != posted_fingerprint:
-            return _Response(409, self._render_scheduler(
-                current, banner=_STALE_BANNER, outdated=None))
+        if _fingerprint(current) != posted_fingerprint:
+            return _Response(409, self._render_scheduler(current, banner=_STALE_BANNER))
         blocker = self._scheduler_blocker(current, _saved_model_refusal(current))
         if blocker is not None:
             return self._refuse(409, "Not started", f"{blocker.text}. Nothing was started.")
         if not acked and self._attention() is not None:
-            return _Response(409, self._render_scheduler(
-                current, banner=_ACK_BANNER, outdated=None))
+            return _Response(409, self._render_scheduler(current, banner=_ACK_BANNER))
         use = _NonceUse(None, "the request did not finish")
         self._used_nonces[nonce] = use
         try:
@@ -7424,11 +6968,11 @@ class _App:
         its fingerprint, nonce, token and action must be readable and the
         token must sign exactly these fields for this server's trading page;
         a nonce already used is sent to what it produced; the saved file must
-        be usable (a file an older version saved counts as nothing in force,
-        so a save replaces it); the proposal must be valid (a field it leaves
-        out keeps the saved value, _kept_base); the defaults in force must
-        still be the ones the page was built on (else the page is shown again
-        against them). Three refusals wait for that last check: a per-category
+        be usable (none saved is fine, a refused file is not); the proposal
+        must be valid (a field it leaves out keeps the saved value); the
+        defaults in force must still be the ones the page was built on (else
+        the page is shown again against them). Three refusals wait for that
+        last check: a per-category
         k table, or K by days values, the page names by its digest that
         neither the saved defaults nor the backtest's file holds any more
         (_TableGone, _DaysGone), and a model
@@ -7485,18 +7029,11 @@ class _App:
         used = self._used(nonce)
         if used is not None:
             return used
-        outdated = None
         try:
             current = _current_defaults()
-        except LiveDefaultsOutdated as exc:
-            # Saved by an older version: nothing is in force, and a save here
-            # replaces it; a run still needs every check below (a dry run
-            # needs saved defaults, so it is refused until the save)
-            current, outdated = None, exc
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
-        base = _kept_base(current, outdated)
-        stale = _fingerprint(current, outdated) != posted_fingerprint
+        stale = _fingerprint(current) != posted_fingerprint
         # The backtest's latest per-category k table, read once for this
         # request, so the proposal's digest and any page shown again see one file
         latest = _backtest_table()
@@ -7506,8 +7043,8 @@ class _App:
         # proposal's fingerprint and the model check below see one list
         models = _model_list()
         try:
-            # A left-out field keeps the saved value, an outdated file's included
-            settings, source = _proposal(form, base, table_file=latest, days_file=latest_days,
+            # A left-out field keeps the saved value
+            settings, source = _proposal(form, current, table_file=latest, days_file=latest_days,
                                          models=models)
         except (_TableGone, _ModelGone) as exc:
             # The page named a per-category k table or K by days values no
@@ -7524,7 +7061,7 @@ class _App:
             logging.warning("Refused a POST from a page built on other live defaults whose "
                             "%s is gone; showing the defaults in force: %s", what,
                             _log_safe(str(exc)))
-            return self._home_page(409, current, outdated, banner=f"{_STALE_BANNER} {banner}",
+            return self._home_page(409, current, banner=f"{_STALE_BANNER} {banner}",
                                    table_file=latest, days_file=latest_days, models=models)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
@@ -7533,7 +7070,7 @@ class _App:
                             "showing it again against the defaults in force")
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=_STALE_BANNER,
-                                                       outdated=outdated, table_file=latest,
+                                                       table_file=latest,
                                                        days_file=latest_days, models=models))
         now_file = None if settings.model is None else settings.model.file
         if shown_file != now_file:
@@ -7551,7 +7088,7 @@ class _App:
                             _log_safe(str(now_file)))
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=banner,
-                                                       outdated=outdated, table_file=latest,
+                                                       table_file=latest,
                                                        days_file=latest_days, models=models))
         if settings.model is not None:
             # A model is saved, traded or dry-run only while its file is
@@ -7583,7 +7120,7 @@ class _App:
                                 "attention and its box was not ticked")
                 return _Response(409, self._render_confirm(
                     current, settings=settings, source=source, params=form,
-                    banner=_ACK_BANNER, outdated=outdated, table_file=latest,
+                    banner=_ACK_BANNER, table_file=latest,
                     days_file=latest_days, models=models))
         # Every check has passed: from here this page's button counts as used
         use = _NonceUse(None, "the request did not finish")
@@ -8250,18 +7787,6 @@ def main(argv: list[str] | None = None) -> None:
                  config.LIVE_DEFAULTS_FILE, base)
     try:
         settings = _current_defaults()
-    except LiveDefaultsOutdated as exc:
-        # Saved by an older version: every live run refuses it, and a page here saves it again
-        if exc.proposal is None:
-            logging.warning("The saved live defaults were saved %s, and every "
-                            "live run refuses them (%s): open %s/ and save new ones; a save "
-                            "replaces the file", _outdated_when(exc), exc, base)
-        else:
-            logging.warning("The saved live defaults were saved %s, and every "
-                            "live run refuses them until they are saved again: open %s/confirm?%s "
-                            "to review their values (read as %s) and save them; do not delete "
-                            "the file%s", _outdated_when(exc), base, _settings_query(exc.proposal),
-                            _outdated_reading(exc), _widening_log_text(exc))
     except LiveDefaultsError as exc:
         logging.warning("The saved live defaults are refused (%s): fix or delete the file "
                         "before saving new ones here", exc)

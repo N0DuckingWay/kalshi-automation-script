@@ -210,7 +210,6 @@ from .config import (
     SCHEDULER_JOB_TIMEOUT_SECONDS,
     SCHEDULER_RUN_TIMES,
     SCHEDULER_STATE_FILENAME,
-    LiveDefaultsOutdated,
     check_model_pin,
     read_saved_live_defaults,
 )
@@ -1124,22 +1123,21 @@ def _load_state() -> dict | None:
     function sets the mark: a `last_slot_had_zone` key in the file itself
     is dropped.
 
-    The two optional numeric keys, `retries` and `exit_code`, get a WARNING
-    of their own (DR-24), but degrade IN PLACE rather than discarding the
-    whole state the way an unparseable `last_slot` does: a non-int `retries`
-    (a hand-edited string, `null`) is read as 0, and a present-but-non-int
-    `exit_code` is read as None. `_maybe_catch_up` compares `retries` with
-    `<`, which would raise TypeError on a string or null. A corrupt
-    `exit_code` would only ever compare unequal to `EXIT_NO_TRADEABLE_SHARDS`
-    via `==`, so it is typed here so the dict always carries a typed value.
-    A `retries` key that is simply ABSENT is untouched by this and is read
-    as 0 by every caller's own `.get("retries", 0)`.
+    The two numeric keys, `retries` and `exit_code`, get a WARNING of their
+    own (DR-24), but degrade IN PLACE rather than discarding the whole state
+    the way an unparseable `last_slot` does: a `retries` that is not an int
+    (a hand-edited string, `null`, or no such key) is read as 0, and a
+    non-int `exit_code` is read as None. `_maybe_catch_up` compares
+    `retries` with `<`, which would raise TypeError on a string or null. A
+    corrupt `exit_code` would only ever compare unequal to
+    `EXIT_NO_TRADEABLE_SHARDS` via `==`, so it is typed here so the dict
+    always carries a typed value.
 
     Returns:
         dict | None: The parsed state dict (guaranteed to have a `last_slot`
             that parses to a datetime with no time zone, on the host's
             clock, `last_slot_had_zone` True when the file's value carried a
-            zone and absent otherwise, and int-or-absent `retries` /
+            zone and absent otherwise, an int `retries` and an
             int-or-None `exit_code`), or None.
     """
     path = _state_file_path()
@@ -1203,16 +1201,16 @@ def _load_state() -> dict | None:
         state["last_slot"] = on_host_clock.isoformat()
         state["last_slot_had_zone"] = True
     # DR-24: `retries` is compared with `<` in _maybe_catch_up, where a
-    # hand-edited string or null would raise TypeError. A bad value degrades
-    # to "unknown" instead — bool is a subclass of int, so True/False are
+    # hand-edited string or null would raise TypeError. A bad or missing value
+    # is read as 0 instead — bool is a subclass of int, so True/False are
     # accepted as-is. `exit_code` is compared with `==`,
     # which never raises on a type mismatch — its guard below is typing
     # hygiene, not a crash fix, kept so the dict always carries a typed
     # value.
-    if "retries" in state and not isinstance(state["retries"], int):
+    if not isinstance(state.get("retries"), int):
         logging.warning(
             "Scheduler state file %s has a non-integer retries (%r) — reading as 0",
-            path, state["retries"],
+            path, state.get("retries"),
         )
         state["retries"] = 0
     if state.get("exit_code") is not None and not isinstance(state["exit_code"], int):
@@ -1262,12 +1260,8 @@ def _save_state(
         "started_at": started_at.isoformat(),
         "finished_at": finished_at.isoformat() if finished_at is not None else None,
         "exit_code": exit_code,
-        # Blind-run retry count for this slot (TS-01); absent in pre-existing
-        # state files, which _load_state still accepts unchanged and every
-        # reader treats as 0 via `.get("retries", 0)` — _load_state now also
-        # degrades a PRESENT but non-int retries/exit_code to unknown
-        # (0 / None) with a WARNING (DR-24), but that validation never fires
-        # on this well-typed write.
+        # Blind-run retry count for this slot (TS-01), read back by
+        # _maybe_catch_up through _load_state
         "retries": retries,
     }
     path = _state_file_path()
@@ -1859,15 +1853,14 @@ def _maybe_catch_up(now: datetime | None = None) -> None:
         and datetime.fromisoformat(state["last_slot"]) < slot
     )
     # A slot finalized by a blind run is not satisfied (TS-01): re-run it on
-    # daemon start, under the same bounded retry count run_job applies. A
-    # pre-existing state file has no "retries" key, which reads as 0; a
-    # PRESENT but corrupt retries/exit_code has already been degraded to a
-    # typed value (0 / None) by _load_state (DR-24), so the `<` and `==`
-    # below never see anything but an int or None.
+    # daemon start, under the same bounded retry count run_job applies.
+    # _load_state has already read a missing or corrupt `retries` as 0 and a
+    # corrupt `exit_code` as None (DR-24), so the `<` and `==` below never see
+    # anything but an int or None.
     blind = (
         state is not None
         and state.get("exit_code") == EXIT_NO_TRADEABLE_SHARDS
-        and state.get("retries", 0) < SCHEDULER_BLIND_MAX_RETRIES
+        and state["retries"] < SCHEDULER_BLIND_MAX_RETRIES
     )
     if stale or blind:
         logging.warning(
@@ -1876,7 +1869,7 @@ def _maybe_catch_up(now: datetime | None = None) -> None:
             slot.isoformat(), SCHEDULER_RUN_TIMES.times_label(),
             "recorded" if stale else "successful (blind-run)",
         )
-        run_job(retries=0 if stale else state.get("retries", 0) + 1)
+        run_job(retries=0 if stale else state["retries"] + 1)
 
 
 def _startup_catch_up() -> None:
@@ -1913,11 +1906,9 @@ def _check_live_defaults() -> None:
     refused. The daemon says so as soon as it starts, naming the fix, rather
     than only after the next scheduled run has spent its slot: for a missing
     file, the checkout (PROJECT_ROOT) the defaults must be saved in, since the
-    runs it spawns read the file there; for one an older version saved
-    (LiveDefaultsOutdated), that it must be saved again through the defaults
-    server, whose pages offer its settings in their new form; for any other
-    refused one, that it must be fixed, or deleted before new defaults are
-    saved (the defaults server will not save over it).
+    runs it spawns read the file there; for a refused one, that it must be
+    fixed, or deleted before new defaults are saved (the defaults server will
+    not save over it).
 
     Saved defaults in model mode (a pinned model file in place of k) are
     traded by every scheduled run, with real money: when the pinned file
@@ -1940,14 +1931,6 @@ def _check_live_defaults() -> None:
         # The one read the daemon makes of the saved defaults; main.py reads
         # them again, itself, on every run it spawns
         saved = read_saved_live_defaults()
-    except LiveDefaultsOutdated as exc:
-        # Saved by an older version: one save through the defaults server
-        # replaces it, so it is neither to be fixed by hand nor deleted
-        logging.error("The saved live defaults are out of date (%s): every scheduled run "
-                      "will exit 2 until they are saved again through the defaults server "
-                      "(./start_dashboard.sh, run in %s); do not delete the file", exc,
-                      PROJECT_ROOT)
-        return
     except Exception as exc:     # a refused file, or anything unexpected
         # The defaults server will not save over a refused file, so it must be
         # fixed, or deleted before new defaults are saved

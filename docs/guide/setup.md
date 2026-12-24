@@ -130,7 +130,7 @@ falls back to `kalshi_private_key.pem` when it's absent.
     series_categories.json        ← Kalshi's category + tags per series (dashboard breakdowns, the
                                     live category/tag filter and per-category k's filing, live and
                                     in the backtest), plus each series' fee type and fee
-                                    multiplier (not yet used); fetched again by every production
+                                    multiplier; fetched again by every production
                                     run, backtest and Live trading tab load
     event_competitions.json       ← Each event's competition label, left by an earlier backtest:
                                     nothing reads or writes it, and it may be deleted
@@ -146,20 +146,15 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     and by a trailing `_nomve` when INCLUDE_MVE_MARKETS is
                                     False, the default, since that flag changes which
                                     markets are fetched at all — caches built with combo
-                                    markets keep the unmarked name). Legacy `settled_markets_*.json` files of the
-                                    same name stem are still read (whole) when no
-                                    .jsonl.gz exists at all, are never written any more,
-                                    and are deleted once a rebuild of the same name stem
-                                    has written its .jsonl.gz
+                                    markets keep the unmarked name). A
+                                    `settled_markets_*.json` left by an older version is
+                                    neither read nor deleted, and may be removed by hand
     event_titles_v2.json          ← Cross-run event-title accumulator (merged, not overwritten).
                                     Stores genuine answers only — a title, or "" for a
                                     lookup that failed — never a ticker the lookup cap
-                                    deferred. A legacy event_titles.json (which also
-                                    stored "" for every deferred ticker, millions per
-                                    bulk window) is migrated into it once, keeping only
-                                    its titled entries, and then deleted; one found
-                                    beside it later is never read, and is named in a
-                                    WARNING on every run until it is removed
+                                    deferred. An event_titles.json left by an older
+                                    version is neither read nor deleted, and may be
+                                    removed by hand
     archive_days/                 ← Per-created-day archive slices (incremental/resumable)
     live_days/                    ← Per-settled-day recent-market slices (incremental/resumable)
     open_day/                     ← Today's settled markets so far, kept by the hourly data pull

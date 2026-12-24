@@ -22,14 +22,10 @@ python3 -m kalshi_betting.main --mode dev --dry-run
 # it out reads 7 days) — each overridable for one run by the flags below, which
 # the run marks
 # "(default: X)" on its "Live settings:" line and, when it submits orders under one,
-# names in a WARNING). With no saved file, a refused one, or one an older version saved
-# (holding add_to_held_pairs, trim_to_kelly or trim_min_rise, which rebalance and
-# min_price_move replaced; categories or tags, the old lists of categories and tags to
-# trade, which exclude_categories and exclude_tags replaced; or same_title_size_cap, an
-# extra cap on same-title pairs, which nothing replaced, since the bot trades
-# time-series pairs only — every file saved before that last change holds it: save it
-# again through the defaults server, do not delete it),
-# every live run (prod and
+# names in a WARNING). With no saved file, or a refused one (a file an older version
+# saved with a setting this version does not have is refused, and the message names the
+# setting: edit the file, or delete it and save new defaults through the defaults
+# server, which saves nothing over a file it refuses), every live run (prod and
 # dev, scheduled or by hand) exits 2 before anything is logged or requested; it never
 # falls back to config.py's toggles — read the saved-live-defaults paragraph under Key
 # Patterns first, and the 2026-09-27 decision record with its addendum (V0's
@@ -733,7 +729,7 @@ python3 -m kalshi_betting.data_pull --ignore-setting
 # rebuild unless --no-model-page; the tab names the command that builds it until that file is
 # in the project folder), and Run, the latest run's page,
 # shown once a run starts. The Trading tab opens
-# on the live defaults in force (an outdated file's values in their new form; with none
+# on the live defaults in force (with none
 # saved, the seed values); its dropdowns, Pair choice, K by days and the backtest bar's sixteen settings,
 # propose other values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
 # latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
@@ -752,8 +748,7 @@ python3 -m kalshi_betting.data_pull --ignore-setting
 # exit status and the defaults server keeps running, opening nothing. Run
 # it in the scheduler's checkout before the first live run, in the first-run order of the
 # saved-live-defaults paragraph under Key Patterns (--seed proposes Rebalance yes): with no
-# saved file, or one an older version saved (every file saved before the same-title cap was
-# removed), every live run exits 2. Confirm and trade (it saves first when the settings
+# saved file, or a refused one, every live run exits 2. Confirm and trade (it saves first when the settings
 # change anything; with nothing changed it trades the saved defaults) and Dry run (no
 # orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all seventeen
 # toggles as flags, in its own session; each run's folder is under live_runs/, and its page,

@@ -971,7 +971,7 @@ class TestFeeMultipliersReachPrepareCandidates:
     def test_the_multipliers_given_are_carried_unchanged(self, monkeypatch):
         reads: list = []
         monkeypatch.setattr(backtester, "load_series_fee_multipliers",
-                            lambda client: reads.append(client))
+                            lambda: reads.append("read"))
         candidates = self._prepare(monkeypatch, fee_multipliers=self.MULTIPLIERS)
         assert candidates.fee_multipliers is self.MULTIPLIERS
         assert reads == []
@@ -981,16 +981,7 @@ class TestFeeMultipliersReachPrepareCandidates:
             "fetched_at": "2020-01-01T00:00:00+00:00", "series": {},
             "fees": {"KXMLBGAME": ["quadratic_with_maker_fees", 0.5],
                      "KXFULL": ["quadratic", 1]}}))
-        seen: list = []
-        real = historical.load_series_fee_multipliers
-
-        def spy(client, *a, **k):
-            seen.append(client)
-            return real(client, *a, **k)
-
-        monkeypatch.setattr(backtester, "load_series_fee_multipliers", spy)
         candidates = self._prepare(monkeypatch)
-        assert seen == [None]
         assert candidates.fee_multipliers == {"KXMLBGAME": 0.5, "KXFULL": 1.0}
 
     def test_no_cached_copy_carries_an_empty_map(self, monkeypatch):
@@ -13322,14 +13313,13 @@ class TestLiveRuleLine:
 
     def test_a_file_an_older_version_saved_is_refused_and_records_none(self, monkeypatch,
                                                                          caplog):
-        # A file an older version saved (LiveDefaultsOutdated, a LiveDefaultsError)
-        # is a refused file here too: its values are never read in their new form,
-        # so the report records no live rule
+        # A file an older version saved is a refused file here too: none of its
+        # values is read, so the report records no live rule
         from kalshi_betting import config
 
         from .test_config import _OLD_VERSION_BYTES
         config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        with pytest.raises(config.LiveDefaultsOutdated):
+        with pytest.raises(config.LiveDefaultsError):
             config.read_saved_live_defaults()
         res = self._infeasible(monkeypatch, caplog)
         assert all(getattr(res, name) is None for name in self._LIVE_FIELDS)
