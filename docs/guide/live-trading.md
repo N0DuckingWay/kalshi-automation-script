@@ -24,104 +24,26 @@ that file, not in the terminal that launched it.
 Every live run starts from the saved live defaults, `live_defaults.json`, and
 refuses to start (exit `2`) while none are saved, or while the saved file
 cannot be used — the scheduled runs included, and hand runs (dry runs,
-and runs with toggle flags) too. Every file saved before the same-title cap
-was removed holds the old `same_title_size_cap` key, which every older
-version required, and is refused, so after pulling this change every live
-run exits `2` until the defaults are saved again in the dashboard's Trading
-tab, which opens on the old file's values with no same-title cap (see the
-fourth bullet of step 1). A file older still also holds the old `tags` key
-(saved before the tag filter became a list of tags to exclude) or the old
-`categories` key (saved before the category filter became a list of
-categories to exclude), and is offered with no category or tag excluded: if
-it listed categories or tags to trade, add the ones to exclude before saving
-(see the second and third bullets of step 1). After pulling this change
-into the checkout the scheduler runs from, in that checkout:
+and runs with toggle flags) too. A file an older version of the bot saved
+cannot be used when it holds a setting this version does not have: the message
+names each such setting, and nothing works out what the file would mean now.
+Every file saved before the same-title cap was removed holds one,
+`same_title_size_cap`. After pulling a new version into the checkout the
+scheduler runs from, in that checkout:
 
-1. **Save the live defaults again, or for the first time.** Stop and start
-   `./start_dashboard.sh` (a server still running older code is refused).
-   - **A file saved before Rebalance** — one holding `add_to_held_pairs`,
-     `trim_to_kelly` or `trim_min_rise`, the three settings `rebalance` and
-     `min_price_move` replaced — is refused by every live run until it is
-     saved again: nothing trades from it. Open the dashboard's Trading tab:
-     under a red notice it shows the file's values in their new form
-     (`http://127.0.0.1:8765/` links to the same page): Rebalance yes when
-     both old switches were on,
-     with the old minimum price rise as its Min. price movement; otherwise
-     Rebalance no, with no minimum; every other setting as saved. Check the
-     table and click Confirm and save, which replaces the file. The new file
-     carries no source note, so its origin names only when it was saved. Do not
-     delete the file: the server offers its values only while it is there.
-     While it is there, a confirmation link that names only some fields (a
-     link made by hand, say) keeps the rest as the file had them. A file
-     that both added to held pairs and trimmed reads as Rebalance yes, so its
-     runs go on doing both. A file that did only one of the two reads as
-     Rebalance no, so its runs stop doing either. Save it that way: Rebalance
-     yes would start the half the account never did, Kelly trims (real sale
-     orders) for a file that only added and add-ons for one that only trimmed.
-     To turn it on, follow [Turn on live
-     rebalancing](#turn-on-live-rebalancing) from its step 2: the probe's
-     `yes-close` step must PASS and a `--dry-run --rebalance` run must check
-     out before step 4 saves Rebalance yes.
-   - **A file saved before the category filter became a list of categories
-     to exclude** — one holding `categories` (the old list of categories to
-     trade, `null` for any),
-     which `exclude_categories` (a list of categories not to trade)
-     replaced — is refused by every live run until it is saved again, the
-     same way. Open the dashboard's Trading tab (or `http://127.0.0.1:8765/`
-     and its red notice): it offers the file's values with no category
-     excluded and every other setting as saved (a file saved before Rebalance as well gets
-     both changes at once, as above). A file whose `categories` was `null`
-     traded every category and still does. A file that listed categories to
-     trade has no exact reading as a list to exclude, so its values as offered
-     trade **every** category: a second red paragraph names the categories
-     the old file traded and says how to keep that filter — add
-     `&exclude_category=<name>` to the page's address for each category to
-     leave out (or do step 2 first, then tick those categories in the
-     Trading tab's Exclude categories menu, which lists every category only
-     once this version has rebuilt the backtest dashboard). Then click
-     Confirm and save,
-     which replaces the file; do not delete it. A file whose old
-     `categories` the older version would itself have refused (not `null` or
-     a list of names, or with a tag tied to a category it did not list) gets
-     no offer: the Trading tab opens on the seed values instead, and one
-     Confirm and save there replaces the file with them.
-   - **A file saved before the tag filter became a list of tags to
-     exclude** — every file saved before that change, since each holds
-     `tags` (the old list of tags to trade, `null` for any), which
-     `exclude_tags` (a list of tags not to trade) replaced — is refused the
-     same way. The Trading tab offers its values with no tag excluded
-     and every other setting as saved (a file older still gets every change
-     at once). A file whose `tags` was `null` traded every tag and still
-     does. A file that listed tags to trade (a plain tag limited every
-     category to it, a "Category · Tag" that category alone) is offered as
-     trading **every** tag: a red paragraph names the tags it limited trading
-     to and says how to keep that filter — add `&exclude_tag=<name>` to the
-     page's address for each tag to leave out, "Category · Tag" for a tag of
-     one category (or do step 2 first, then tick those tags in the Trading
-     tab's Exclude tags menu, which lists every tag only once this version
-     has rebuilt the backtest dashboard). Then click Confirm and save, which
-     replaces the
-     file; do not delete it. A file whose old `tags` the older version would
-     itself have refused gets no offer.
-   - **A file saved before the same-title cap was removed** — every file
-     saved before this change, since each holds `same_title_size_cap` (an
-     extra per-trade cap on same-title pairs, which every older version
-     required), which nothing replaced, since the bot now trades time-series
-     pairs only — is refused the same way. Open the dashboard's Trading tab:
-     it opens on the file's values with no same-title cap and every other
-     setting as saved (a file older still gets every change at once), under a
-     red notice saying the saved live defaults were saved before the
-     same-title cap was removed (`http://127.0.0.1:8765/` says the same and
-     links there). Check
-     the table and click Confirm and save, which replaces the file; do not
-     delete it. A file whose old cap the older version would itself have
-     refused (not a multiple of 5% from 5% to 100%) gets no offer: the
-     Trading tab opens on the seed values instead. Code from before this
-     change refuses a file this change saves (it requires
-     `same_title_size_cap`), so pull in every checkout that trades and
-     restart its servers and scheduler daemon together: a defaults server
-     still running older code adds a same-title cap flag to every run it
-     starts, and `main.py` now refuses that flag (exit `2`).
+1. **Save the live defaults, if none are saved or the saved file is refused.**
+   Stop and start `./start_dashboard.sh` (a server still running older code is
+   refused).
+   - **A file this version refuses.** The defaults server saves nothing over
+     it: its pages show the reason and no buttons. Either edit
+     `live_defaults.json` by hand (take out each setting the message names,
+     and put in any it says is missing), or move the file out of the way,
+     keep it to read its values from, and go on as with no file. An old list
+     of categories or tags to trade (`categories`, `tags`) has no exact
+     reading as a list to exclude (`exclude_categories`, `exclude_tags`), so
+     choose what to exclude again. Do not turn Rebalance yes for an account
+     that did not both add to its held pairs and trim them, except by the
+     order under [Turn on live rebalancing](#turn-on-live-rebalancing).
    - **No file yet.** Follow [Turn on live rebalancing](#turn-on-live-rebalancing)
      from its step 1, which saves the seed values with rebalancing off: the
      seed values that `./start_dashboard.sh --seed` proposes turn Rebalance
@@ -154,8 +76,7 @@ into the checkout the scheduler runs from, in that checkout:
 3. If the scheduler daemon is running, restart it after the pull, so it runs
    the new code and names a run stopped by the live-run lock (exit `50`).
    Do step 1 before you start it: on start it can run a missed slot at
-   once (and it logs an ERROR at start while the file is missing, refused or
-   saved by an older version).
+   once (and it logs an ERROR at start while the file is missing or refused).
 
 Live selling stays off through all of this unless the saved file sells (the seed saves no sell level), and rebalancing is on only as the saved file says (a first save, in step 1 of [Turn on live rebalancing](#turn-on-live-rebalancing), saves it off). Each is turned on in a later step, after the probe's `yes-close` step passes: see [Turn on live selling](#turn-on-live-selling) and [Turn on live rebalancing](#turn-on-live-rebalancing).
 
@@ -324,14 +245,12 @@ own buttons and every check its server makes.
 
 The page opens on the live defaults in force, exactly as saved, so it reads
 "0 of 17 settings change" and its three buttons act on the saved defaults.
-With none in force it proposes something else: for a file an older version
-saved, that file's values in their new form; with none saved, the seed
-values. Then every one of the 15 settings reads as a change, Dry run waits
-for a save, and Confirm and save writes the file. Saved values the page
-cannot carry as they are (a name with two spaces in a row, the same name
-twice or in two letter cases, more than 400 names: only a hand-edited file
-holds one) get a page with no buttons that says why and links to the seed
-values.
+With none saved it proposes the seed values. Then every one of the 15 settings
+reads as a change, Dry run waits for a save, and Confirm and save writes the
+file. Saved values the page cannot carry as they are (a name with two spaces in
+a row, the same name twice or in two letter cases, more than 400 names: only a
+hand-edited file holds one) get a page with no buttons that says why and links
+to the seed values.
 
 - **The dropdown bar** at its top carries two settings of its own, Pair
   choice and K by days (both off until saved on; see
@@ -539,11 +458,10 @@ Trading tab; `http://127.0.0.1:8765/confirm` on its own; the seed values with
 trading page replaced, now sends the browser to the trading page, which opens
 on the saved defaults.
 
-Nothing runs from a saved file an older version wrote (see [Save the live
-defaults](#save-the-live-defaults-do-this-first-after-upgrading)): the trading
-page counts nothing as in force and offers the file's values in their new
-form, and there Dry run waits for that save while Confirm and trade saves
-first.
+Nothing runs from a saved file the bot refuses, one an older version wrote
+included (see [Save the live
+defaults](#save-the-live-defaults-do-this-first-after-upgrading)): its pages
+have no buttons until the file is fixed or deleted.
 
 ```
 ./start_dashboard.sh ─► the live dashboard on 127.0.0.1:8766 (Live trading, Backtest, Trading, Scheduler, Data,
@@ -747,7 +665,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --rebalance --min-price-mov
 
 A live run rebalances the pairs the account holds only when `rebalance` is saved on (or `--rebalance` is given for one run): before it buys, it sells part of each exact held time-series pair, and of each lone leg whose partner paid out $0, that has outgrown its Kelly size (a Kelly trim), and it may add to a pair it holds. `config.py` and the seed ship it on, but a saved file that leaves the key out reads it as off. Once it is saved on, every run rebalances, the scheduled runs included (a dev run holds nothing and does neither). How an add-on and a trim are judged and sent is described under [Adding to a pair the account already holds](strategy.md#how-it-profits) and [Trimming a held pair to its Kelly size](strategy.md#how-it-profits). "Rebalance until" (`rebalance_min_days_to_maturity`, off at the default, "maturity"), the 7-day wait and the minimum price movement (`min_price_move`) hold back add-ons and trims alike. While rebalancing is on, a lower per-trade cap or a higher `k` also sells (with per-category k on before or after the change, a higher `k` in any cell of the table; turning per-category k off can also trim the pairs whose series Kalshi's category listing lacks, never trimmed while it is on): each exact held time-series pair, and each such lone leg, now worth more than its new Kelly size is trimmed at the next run (once its wait has passed), before anything is bought, whether the change comes from a flag for one run, a saved setting or Confirm and trade. A real-money run logs it as a `Live settings: with Rebalance yes, these settings can sell more of the held pairs: …` WARNING, and the trading page shows the same line in red; dry-run new settings with `--dry-run` first. Turn it on in this order:
 
-1. **Save the live defaults with rebalancing off.** The seed values turn Rebalance yes, so do not start with `./start_dashboard.sh --seed`. Start the defaults server (`./start_dashboard.sh`) and open `http://127.0.0.1:8765/confirm?tier_floors=off&spread_min=0.0&spread_max=0.5&k=0.8&size_cap=0.1&rebalance=off` (with no file saved, the dashboard's Trading tab opens on the seed values, and choosing Rebalance no in its dropdown bar proposes the same). Review the table, click Confirm and save, and check that the page it lands on (`/saved`) names that checkout's `live_defaults.json`. The link carries no `source` note on purpose: the seed's note may label only the seed values themselves, and the server refuses it on any others. From then on every live run, the scheduled ones included, trades these values and neither adds to nor trims a held pair. The seed caps each trade at 10% of the portfolio value; a `main.py` flag still overrides any toggle for one run. A checkout whose saved defaults already read rebalancing as off (a file that leaves the key out) starts at step 2; one whose file an older version saved (every file saved before the same-title cap was removed) saves it again first (see [Save the live defaults](#save-the-live-defaults-do-this-first-after-upgrading)).
+1. **Save the live defaults with rebalancing off.** The seed values turn Rebalance yes, so do not start with `./start_dashboard.sh --seed`. Start the defaults server (`./start_dashboard.sh`) and open `http://127.0.0.1:8765/confirm?tier_floors=off&spread_min=0.0&spread_max=0.5&k=0.8&size_cap=0.1&rebalance=off` (with no file saved, the dashboard's Trading tab opens on the seed values, and choosing Rebalance no in its dropdown bar proposes the same). Review the table, click Confirm and save, and check that the page it lands on (`/saved`) names that checkout's `live_defaults.json`. The link carries no `source` note on purpose: the seed's note may label only the seed values themselves, and the server refuses it on any others. From then on every live run, the scheduled ones included, trades these values and neither adds to nor trims a held pair. The seed caps each trade at 10% of the portfolio value; a `main.py` flag still overrides any toggle for one run. A checkout whose saved defaults already read rebalancing as off (a file that leaves the key out) starts at step 2; one whose file is refused fixes or replaces it first (see [Save the live defaults](#save-the-live-defaults-do-this-first-after-upgrading)).
 2. **Verify the sale orders.** Run the probe's `yes-close` step on a liquid, cheap market the account holds nothing on, exactly as for [live selling](#turn-on-live-selling): a trim sends the same two order shapes (the reduce-only ask that sells a held YES and the reduce-only YES bid that sells a held NO), and `yes-close` is the step that sends the first of them.
 3. **Dry-run the rule.** `python3 -m kalshi_betting.main --mode prod --dry-run --rebalance` sends no orders and saves nothing (add `--min-price-move 10` to also ask for a 10c price move, up or down, since the pair last traded, before an add-on or a trim). This is the first time a trading run reads Kalshi's lists of the account's fills and of the orders resting on it. In `kalshi_arb.log` check: the `Sizing on portfolio value $X = cash $Y + open positions $Z` line, which must show the open positions as a dollar figure (not `not read`), with no `Kalshi's value of the open positions (…) is not used` WARNING after it (either means the run adds to no held pair and trims nothing, and says so: `Not adding to held pairs this run: …`, `Not trimming this run: …`); each `Held pair to add to: …` line (and each `Held market to add to (its partner has paid out): …` line, the same way, for its one market): its `cost $C (fees $F)` against that pair's fills in the Kalshi UI (count × price plus fees for the cost, the fees alone for `$F`, both legs together), and its `worth $W at today's prices` against the asks the Kalshi UI shows (count × the ask of the side held, both legs together); each `Add-on check: … -> may add` line (the day the pair last traded and, with a minimum, its price then and now, against the Kalshi UI) and each `Not adding to …: <reason>` line, which holds that pair back this run, then `Held pairs that may be added to this run: N of M`; the `Resting orders on the account: N` line (a run trims nothing while N is above 0, since Kalshi holds the cash of a resting order outside both its balance and its value of the open positions, so cancel a resting order of your own before a run that should trim; a `Not trimming this run: the account's resting orders could not be read, …` WARNING on every run means `GET /portfolio/orders` no longer answers, and trimming stays off); the `Fills read: N on M market(s), <oldest day> to <newest day> (UTC)` line (it can appear twice, read once for the trims and once for the add-ons; does the list reach back as far as the account's history? it must reach back the 7 days of the wait, or nothing is trimmed or added to; and with a minimum set, a pair whose last fill is older than the list's first day is neither trimmed nor added to until it trades again, since its price then cannot be read: if the list starts after many of your purchases, a minimum leaves those pairs as they are); the `Kelly trim sizes on …` line (how far apart are Kalshi's value of the open positions and what the held markets fetch at this run's bids?); and each `Kelly trim check: …` line against the Kalshi UI (the pair's kind; the day it last traded; `$V a pair at the best bids`, what one contract pair fetches after the fee, which is the two held sides' best bids added, less the fee, so it is below the bids the Kalshi UI shows; and, with a minimum, its price then and now; a pair with no fill listed says so instead; a lone leg's line names its paid-out partner, `(alone: YES <ticker> paid out $0)`, priced `a contract` (its one bid less the fee), so check that market's settlement, side and count in the Kalshi UI), then `Pairs to trim this run: N of M` (and `Lone legs to trim this run (partner paid out): N of M` when a lone leg was looked at) and a `[DRY RUN] Would sell …` line per trim. A `-> sell` verdict stands only when `Pairs to trim this run` counts it: a `Not trimming any held pair this run, including any marked '-> sell' above: …` WARNING cancels every trim of the run. If the value is missing or refused, a cost or its fees are wrong, a pair's kind, last-trade day or prices are wrong, or the trims would sell more at once than you want (the `+$Y` on the `Dry run: sizing as if the sales filled — cash $X (+$Y)` line), stop here and leave rebalancing off.
 4. **Save the setting.** Run `./start_dashboard.sh --seed` and click Confirm and save (after step 1 the page shows 1 of 17 settings change; it also sets every other toggle to the seed's), or open the step 1 link with `rebalance=on` in place of `rebalance=off` (add `&min_price_move=0.1` for a 10c minimum). Or, in the dashboard's Trading tab, choose Rebalance yes and then the Min. price movement you want (and the "Rebalance until" choice) in its dropdown bar; the page shows the change, and Confirm and save saves it. That bar sends every setting as it shows it, so a saved sell level and the rest stay as they are. Or choose them on the Backtest tab's filter bar of a page built with the Rebalance view (a page built before the Trading tab does not follow it: rebuild it with `python3 -m kalshi_betting.backtest --start-date <its start>`), which the Trading tab follows: the bar sends `rebalance` and `min_price_move` together (from a page with the "Rebalance until" choices, with `rebalance_min_days_to_maturity` beside them: `0`, no days limit, at "maturity"), and from a page with the Sell view it also sends no selling (Rebalance yes shuts Sell), which turns a saved sell level off; to keep one, choose on the Trading tab or use the link instead. The Trading tab keeps its excluded categories and tags unless a box of the bar's Exclude menus is ticked or unticked. Or open `/confirm?tier_floors=…&spread_min=…&spread_max=…&k=…&size_cap=…&rebalance=on` (and `&min_price_move=0.1`) with the five required fields set to the values you want kept (and `exclude_category` and `exclude_tag` when a filter is saved: a link without them proposes nothing excluded); it names no sell level, so the saved one is kept. Check that the next run's `Live settings:` line reads `rebalance yes | min price movement any` (or the minimum chosen, `min price movement 10c`).
@@ -785,7 +703,7 @@ writes what it did to `PATH` as one JSON object when it ends (`--mode dev`
 refuses the flag and exits `2`, right after the order-path check). Any file
 already at `PATH` is removed first, and the result is written however the run
 ends once logging is set up. Two endings leave no file: a usage error that exits
-`2` before logging (a bad flag, no, refused or outdated saved live defaults, a non-`v2`
+`2` before logging (a bad flag, no or refused saved live defaults, a non-`v2`
 order path), whose reason is on stderr, and a kill signal — so read the exit
 code first. The file holds balances and trades, so the example writes it outside
 the checkout; `run_result.json` and its staging file are gitignored as well.
@@ -1031,31 +949,11 @@ refuses every file this version saves, since each holds
 `rebalance_wait_days`). A confirmation link that leaves
 `buy_min_days_to_close` out keeps the saved value (the seed's 7 days with none
 saved): the Trading tab's dropdown bar has a "Skip if closing within" dropdown
-for it. **A file saved before Rebalance** — one holding `add_to_held_pairs`,
-`trim_to_kelly` or `trim_min_rise`, the three settings `rebalance` and
-`min_price_move` replaced — is refused by every live run (exit `2`, nothing
-traded) until it is saved again; the message ends `do not delete the file: a
-Confirm and save on those pages replaces it`, the defaults server's pages offer
-its values in their new form (see [Save the live
-defaults](#save-the-live-defaults-do-this-first-after-upgrading)), and the
-scheduler logs an ERROR saying so when it starts. So is **a file saved before
-the category filter became a list of categories to exclude** — one holding
-`categories` (the old list of categories to trade), which `exclude_categories`
-replaced — and **a file saved before the tag filter became a list of tags to
-exclude**, which is every file saved before that change, since each holds
-`tags` (the old list of tags to trade), which `exclude_tags` replaced: the
-defaults server's pages offer its values with no category or tag excluded,
-and, when its `categories` or `tags` listed names, say in red that those
-values trade every category, or every tag, and how to keep the old filter. So
-is **a file saved before the same-title cap was removed**, which is every file
-saved before that change, since each holds `same_title_size_cap` (an extra
-per-trade cap on same-title pairs), which nothing replaced, since the bot
-trades time-series pairs only: the defaults server's pages offer its values
-with no same-title cap. A
-saved file that cannot be
-used for any other reason — unreadable, malformed, or holding a
-value the bot refuses — stops every live run the same way, naming the file and
-the reason. Fix it, or delete it and then save new defaults: the defaults
+for it. A saved file that cannot be used stops every live run (exit `2`,
+nothing traded), naming the file and the reason: one that is unreadable or
+malformed, or that holds a value the bot refuses or a setting it does not have,
+as a file an older version saved can (`add_to_held_pairs`, `trim_to_kelly`,
+`trim_min_rise`, `categories`, `tags` or `same_title_size_cap`). Fix it, or delete it and then save new defaults: the defaults
 server will not save over a file it refuses (its page answers 409 until the
 file is fixed or gone). **After this change is deployed, save them in the scheduler's checkout
 before the next scheduled run**, in the order under

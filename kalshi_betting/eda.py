@@ -1708,8 +1708,8 @@ INVENTORY_DESCRIPTIONS = {
                                  "candles, and the saved k view."),
     "event_titles_v2.json": ("Event titles looked up for event tickers, so markets can be "
                              "grouped by event."),
-    "event_titles.json": ("The older event title file, read once to bring its titles into "
-                          "event_titles_v2.json; no longer read."),
+    "event_titles.json": ("The older event title file, left by an earlier version; no longer "
+                          "read, and safe to delete."),
     "event_competitions.json": ("The competition each event names (a league, for example), "
                                 "left by an earlier backtest; no longer read, and safe to "
                                 "delete."),

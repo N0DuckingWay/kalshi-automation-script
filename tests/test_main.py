@@ -1683,25 +1683,26 @@ class TestLiveDefaultsRequired:
 
     @pytest.mark.parametrize("mode", ["dev", "prod"])
     @pytest.mark.parametrize("flags", [[], ["--size-cap", "10", "--rebalance"]])
-    def test_a_file_holding_the_same_title_cap_exits_2_naming_its_retirement(
-        self, monkeypatch, capsys, mode, flags,
+    @pytest.mark.parametrize("old_file", ["_OLD_VERSION_BYTES", "_SAME_TITLE_CAP_ERA_BYTES"])
+    def test_a_file_an_older_version_saved_exits_2_with_no_fallback(
+        self, monkeypatch, capsys, mode, flags, old_file,
     ):
-        # A file shaped like a real account's saved defaults, whose one retired
-        # setting is the same-title cap: every live run stops before logging or
-        # any client, says the cap is no longer used and how to save the file
-        # again, and leaves it in place for the defaults server to offer
-        from .test_config import _SAME_TITLE_CAP_ERA_BYTES, _SAME_TITLE_CAP_ERA_MESSAGE
-        config.LIVE_DEFAULTS_FILE.write_bytes(_SAME_TITLE_CAP_ERA_BYTES)
+        # A file an older version of the bot saved, one of them shaped like a
+        # real account's saved defaults: every live run stops before logging or
+        # any client, trades neither its values nor config.py's, names what the
+        # file should not hold, and leaves it in place
+        from . import test_config
+        data = getattr(test_config, old_file)
+        config.LIVE_DEFAULTS_FILE.write_bytes(data)
         seen = _main_with(monkeypatch, ["--mode", mode, *flags])
         assert seen["code"] == 2
         assert not seen["logging_set_up"] and not seen["client_built"]
         assert "settings" not in seen
         err = " ".join(capsys.readouterr().err.split())
-        assert ("the saved live defaults are out of date, and no run trades them: "
-                f"{config.LIVE_DEFAULTS_FILE}: {_SAME_TITLE_CAP_ERA_MESSAGE}; do not delete "
-                "the file: a Confirm and save on those pages replaces it") in err, err
-        assert "fix the file, or delete it" not in err
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SAME_TITLE_CAP_ERA_BYTES
+        assert f"the saved live defaults are refused ({config.LIVE_DEFAULTS_FILE}: " in err, err
+        assert "it holds 'same_title_size_cap'" in err and "which this version does not have" in err
+        assert "fix the file, or delete it and then save new ones" in err
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == data
 
 
 def _filter_pair(event_ticker: str) -> SimpleNamespace:
@@ -3503,16 +3504,14 @@ class TestFeeMultipliersAreAttached:
         reads: list = []
         real = main.load_series_fee_multipliers
 
-        def load(client, **kwargs):
-            # A live run only reads the cache file: it never asks for an upgrade fetch
-            assert not kwargs.get("upgrade"), kwargs
-            reads.append(client)
-            return real(client, **kwargs)
+        def load():
+            reads.append("read")
+            return real()
 
         monkeypatch.setattr(main, "load_series_fee_multipliers", load)
         return reads
 
-    def test_a_production_run_reads_the_multipliers_once_with_its_client(self, monkeypatch):
+    def test_a_production_run_reads_the_multipliers_once(self, monkeypatch):
         client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD)
         # The main pair's two series list a multiplier of 0.5; no other series is listed
         historical._SERIES_CATEGORIES_CACHE.write_text(json.dumps(
@@ -3533,7 +3532,7 @@ class TestFeeMultipliersAreAttached:
         monkeypatch.setattr(main, "append_to_prod_log",
                             lambda *a, **k: pathlib.Path("/fake/trade_log.xlsx"))
         main._run_prod(client, _args(dry_run=True))
-        assert reads == [client]
+        assert reads == ["read"]
         # Every market is filed with a multiplier, 1.0 for every series the map lacks
         assert {m._fee_multiplier for m in seen if m.event_ticker.startswith("MAINEVT")} == {0.5}
         assert {m._fee_multiplier for m in seen

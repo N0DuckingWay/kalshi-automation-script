@@ -163,14 +163,14 @@ then the live endpoint's settled days from the cache's last, partial day through
 today are fetched — reusing every day slice already on disk, and today's
 markets so far when an [hourly data pull](scheduler.md#hourly-data-pull) saved them — and spliced in, in
 the order a fresh assembly gives, and only the new markets' event titles are
-resolved. A cache whose archive cutoff has since moved past its last day, one
-that records no cutoff (assembled before that was recorded) and a legacy
-`settled_markets_*.json` are re-assembled in full; a failed cutoff read or a
-failed extension is a WARNING, and the cache is then served as it was. The log's
-closing lines and the dashboard's header say whether the corpus was assembled,
-extended, reused from earlier the same day, or served as an earlier version
-that could not be brought up to date. `--no-cache` still forces a full
-re-assembly. An extension costs every newly completed settled day once (an
+resolved. A cache whose archive cutoff has since moved past its last day, or one
+that records no cutoff (assembled before that was recorded), is re-assembled in
+full; a failed cutoff read or a failed extension is a WARNING, and the cache is
+then served as it was. The log's closing lines and the dashboard's header say
+whether the corpus was assembled, extended, reused from earlier the same day, or
+served as an earlier version that could not be brought up to date.
+`--no-cache` still forces a full re-assembly. An extension costs every newly
+completed settled day once (an
 estimate, measured while combo markets were still read: an hour or two of
 paging per full day of combo-heavy listings, with days fetched in parallel —
 the 7-day window's seven days took 1 h 47 min), plus today's partial day; each completed day is then stored and shared by every
@@ -712,14 +712,14 @@ line, whose prefilter re-check then reports the zero it finds as expected
 rather than as "skipping 0". What still
 grows with the run is much smaller, because it holds strings rather than whole
 records: the set of market tickers each of those two walks keeps to drop
-duplicates, and the event tickers and titles being resolved. Two record lists
-also remain: a sequential fallback's whole result if the sharded fetch ever
-falls back to one, and a legacy `settled_markets_*.json` cache, which is read
-whole when it is served. An interrupted fetch resumes at day granularity, and `--no-cache`
-reuses the day slices (they cannot go stale — see CLAUDE.md), so a refresh only
-fetches the current day plus any days not yet on disk. If a day slice disappears or is damaged while it is being streamed, the
-run stops with an error naming the day rather than continuing with a short
-corpus; re-running refetches that day.
+duplicates, and the event tickers and titles being resolved. One record list
+also remains: a sequential fallback's whole result if the sharded fetch ever
+falls back to one. An interrupted fetch resumes at day granularity, and
+`--no-cache` reuses the day slices (they cannot go stale — see CLAUDE.md), so a
+refresh only fetches the current day plus any days not yet on disk. If a day
+slice disappears or is damaged while it is being streamed, the run stops with an
+error naming the day rather than continuing with a short corpus; re-running
+refetches that day.
 
 **Long-lived markets: every created-day is read.** Some markets are created
 long before `--start-date` and settle inside the window ("Will GTA 6 be released
@@ -734,11 +734,9 @@ whether it holds a market created before that first day, and logs a WARNING if
 it does. A one-page-at-a-time walk below `--start-date` did this before
 2026-10-01; it stopped after 50 pages in a row with nothing in the window and
 missed long-dated markets, so assembled `settled_markets_*` caches built before
-then can lack them: run the backtest once with `--no-cache` to rebuild them (the
-rebuild is written in the streamed `.jsonl.gz` format and, once it is written,
-deletes the old `.json` of the same name). The sequential fallback, used only
-when cursor synthesis fails, still stops after `ARCHIVE_MAX_BARREN_PAGES` (50)
-empty pages.
+then can lack them: run the backtest once with `--no-cache` to rebuild them. The
+sequential fallback, used only when cursor synthesis fails, still stops after
+`ARCHIVE_MAX_BARREN_PAGES` (50) empty pages.
 
 **Prefilter tag bump (P5): delete the old assembled caches by hand.** P5's
 eligibility prefilter dropped a market that opened at or after
@@ -754,14 +752,14 @@ still differ from an old one, as any two assemblies made at different times do
 assembled cache, its tag moved from `monday-eligibility-v1` to
 `monday-checkpoint-v2`, so every
 `backtest_cache/settled_markets_*_monday-eligibility-v1.*` file is never read
-again and is not deleted by any rebuild (a rebuild only replaces a legacy file
-of its own name). None of them held a usable result: the three that start
-before the archive cutoff (2026-05-01, 05-28, 07-13) were assembled on
-2026-08-03, before the subtitle fix, so they group strike-blind; the one for
-2026-08-29 is empty and more than a day old, which the cache lookup of that
-day treated as a miss; and the other four start after the cutoff, so they were
-0-trade by construction (until 2026-10-02 the backtest had no candles for a
-market settled after the cutoff). Take any before/after baseline you want from them with
+again and is not deleted by any rebuild. None of them held a usable result: the
+three that start before the archive cutoff (2026-05-01, 05-28, 07-13) were
+assembled on 2026-08-03, before the subtitle fix, so they group strike-blind;
+the one for 2026-08-29 is empty and more than a day old, which the cache lookup
+of that day treated as a miss; and the other four start after the cutoff, so
+they were 0-trade by construction (until 2026-10-02 the backtest had no candles
+for a market settled after the cutoff). Take any before/after baseline you want
+from them with
 a checkout from before this change, then delete them. The next run of each
 start date re-assembles its corpus from the day slices, which are unaffected.
 For a window that starts after the cutoff that is one extra assembly, plus any

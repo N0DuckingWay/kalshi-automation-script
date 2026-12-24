@@ -3592,16 +3592,13 @@ class TestTimeSeriesKellyParity:
         "save_live_defaults": frozenset({("defaults_server", "_App._post_confirm")}),
     }
 
-    # The saved file's path, config's private parse of it (with the reading of a
-    # file an older version saved in its new form) and the seed values: a walked
-    # module reaches the saved live defaults only through a _DEFAULTS_READERS
+    # The saved file's path, config's private parse of it and the seed values: a
+    # walked module reaches the saved live defaults only through a _DEFAULTS_READERS
     # reader, so it names none of these (a second read of the file through them
     # would slip past that table)
     _SAVED_FILE_INTERNALS = frozenset({
         "LIVE_DEFAULTS_FILE",
         "LIVE_DEFAULTS_SEED",
-        "_RetiredSettings",
-        "_retired_proposal",
         "_saved_settings",
         "_settings_from_bytes",
         "_settings_from_toggles",
@@ -4338,56 +4335,6 @@ class TestTimeSeriesKellyParity:
         # Non-vacuous: both report reads are there, through the one reader
         assert _function_calls(backtester, "_live_settings_for_report", "live_defaults")
         assert _function_calls(backtest, "main", "live_defaults")
-
-    @staticmethod
-    def _proposal_readers(sources: dict[str, str]) -> list[str]:
-        """
-        Find where a module other than the defaults server reads `.proposal`.
-
-        Args:
-            sources (dict[str, str]): Module name -> its source.
-
-        Returns:
-            list[str]: "module:line" for each read, outside config (which sets
-                it) and defaults_server (which offers it for one save).
-        """
-        found = []
-        for mod, text in sources.items():
-            if mod in ("config", "defaults_server"):
-                continue
-            for node in ast.walk(ast.parse(text)):
-                if isinstance(node, ast.Attribute) and node.attr == "proposal":
-                    found.append(f"{mod}:{node.lineno}")
-        return found
-
-    @staticmethod
-    def _package_sources() -> dict[str, str]:
-        """
-        Read every module of the package.
-
-        Returns:
-            dict[str, str]: Module name -> its source.
-        """
-        import importlib
-        import pkgutil
-
-        import kalshi_betting
-
-        names = sorted(m.name for m in pkgutil.iter_modules(kalshi_betting.__path__))
-        return {name: inspect.getsource(importlib.import_module(f"kalshi_betting.{name}"))
-                for name in names}
-
-    def test_ast_only_the_defaults_server_reads_an_outdated_file_s_proposal(self):
-        # config.LiveDefaultsOutdated.proposal is a file an older version saved,
-        # read in its new form: the defaults server offers it on a page for one
-        # Confirm and save, and no other module may read it (main, the
-        # scheduler or a report reading it would trade or report values nobody
-        # confirmed)
-        sources = self._package_sources()
-        assert {"main", "scheduler", "defaults_server", "backtester"} <= set(sources)
-        assert self._proposal_readers(sources) == []
-        # Non-vacuous: the defaults server does read it
-        assert ".proposal" in sources["defaults_server"]
 
     @staticmethod
     def _fee_call_problems(source: str) -> list[str]:
