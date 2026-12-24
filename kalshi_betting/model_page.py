@@ -437,6 +437,7 @@ NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tes
               "began, with both contracts settled. It is calibrated on its newest events, then "
               "tested on that month's hours only. Every row counts equally, and the rows "
               "cover only hours in which the pair could be bought.")
+NOTES_CHANGE = "Switched on when these models were trained: {what}"
 NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own simulator, "
                 "which buys new pairs at the weekly Monday 9am Pacific checkpoint. Every "
                 "model column trades from its first tested month, with nothing held before "
@@ -2244,7 +2245,8 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     Returns:
         str: HTML for the body: with a tested month, three plain notes (how
             walk-forward testing works, the Monday checkpoint and pairs that
-            resolve together); always the final model files and, when any kind
+            resolve together) and one for each change to training that was
+            switched on; always the final model files and, when any kind
             of model has no results, those kinds with their reasons.
     """
     results = ctx.results
@@ -2252,8 +2254,10 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     if ctx.starts:
         events = _latest_training_events(results)
         about = "" if events is None else NOTES_EVENTS_ABOUT.format(events=events)
-        notes = (NOTES_WALK.format(days=config.MODEL_LABEL_SETTLE_DAYS), NOTES_MONDAY,
-                 NOTES_EVENTS.format(about=about))
+        notes = (NOTES_WALK.format(days=config.MODEL_LABEL_SETTLE_DAYS),
+                 *(NOTES_CHANGE.format(what=config.MODEL_CHANGES[name])
+                   for name in results.changes),
+                 NOTES_MONDAY, NOTES_EVENTS.format(about=about))
         parts.append('<ul class="how">' + "".join(f"<li>{_esc(text)}</li>" for text in notes)
                      + "</ul>")
     parts.append(f"<h3>{_esc(FINAL_HEADING)}</h3>")

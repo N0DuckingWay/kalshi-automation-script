@@ -126,7 +126,8 @@ Notes:
     - The monthly k. monthly_k is its one definition. It reads every hour a
       pair of the month's training could be bought in, before the sampling
       above and with the calibration pairs in, and weights each hour 1 / the
-      pair's planned hours. It is a yardstick only: no model reads it.
+      pair's planned hours. It is a yardstick, and the price a model starts
+      from when config.MODEL_PRICE_START is on (below).
     - Calibration. The month's training groups are put in order of their
       newest later deadline, and the newest are kept back until they hold
       config.MODEL_CALIBRATION_SHARE of the pairs and
@@ -136,6 +137,11 @@ Notes:
       group has a row the model learned from. With too few groups, or one
       outcome only on either side, the model learns from every group and is
       not calibrated.
+    - Starting from the price (config.MODEL_PRICE_START, off as shipped).
+      Each model is kept close to the chance the month's k gives a pair: a
+      last step, model_wrappers.PriceStart, takes calibration's place and
+      moves a forecast from that price toward the model's own only as far as
+      the kept-back groups support.
     - Forecasts kept. Each month's model forecasts every buyable hour of
       the month of every test pair (one whose later deadline plus 14 days
       is on or before the last day of data), and every pair's hour at each
@@ -211,6 +217,11 @@ _BREAK_EVEN_COLUMN = "break_even"
 # price less contract A's, on the NO asks as the candles store them
 _GAP_COLUMN = "gate_mid_spread"
 _BUYABLE_COLUMN = "buyable"
+# The keyword each kind that learns what to add to the price takes the price by
+_PRICE_KEYWORDS = {"xgboost": "base_margin", "logit": "offset"}
+# In the key of every model that starts from the price: change it whenever the
+# same settings would give another such model
+_PRICE_START_VERSION = "price-start-1"
 # The label a final model's key is made under, in place of a month
 _FINAL_LABEL = "final"
 # The one choice of config.MODEL_ROW_WEIGHT_CHOICES that weights nothing: every
@@ -468,6 +479,8 @@ class TrainingRun:
             ranking is what calibration did to the model's ranking, one of
             config.MODEL_RANKINGS, or None for a model with no calibration.
             Shaped like the backtester's ModelResults.month_checks.
+        changes (tuple[str, ...]): The changes to training that were switched
+            on, by their names in config.MODEL_CHANGES; () for none.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -489,6 +502,7 @@ class TrainingRun:
     seconds: float = 0.0
     peak_mib: float | None = None
     month_checks: dict[str, tuple] = field(default_factory=dict)
+    changes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -658,6 +672,7 @@ class _Constants:
         row_weights (str): config.MODEL_ROW_WEIGHTS.
         weight_min_life_hours (int): config.MODEL_WEIGHT_MIN_LIFE_HOURS.
         pair_row_cap (int): config.MODEL_PAIR_ROW_CAP.
+        price_start (bool): config.MODEL_PRICE_START.
     """
     settle_days: int
     max_rows: int
@@ -679,6 +694,12 @@ class _Constants:
     row_weights: str
     weight_min_life_hours: int
     pair_row_cap: int
+    price_start: bool
+
+    @property
+    def changes(self) -> tuple[str, ...]:
+        """The changes to training that are switched on, by their names in config.MODEL_CHANGES."""
+        return ("price_start",) if self.price_start else ()
 
 
 def _constants_now() -> _Constants:
@@ -695,8 +716,9 @@ def _constants_now() -> _Constants:
             level is not between 0 and 1, MODEL_PARAMS does not hold a
             dict for exactly the kinds of config.MODEL_KINDS,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
-            or it is "pair_leaf" while the random forest's smallest leaf is
-            not a whole number of rows.
+            it is "pair_leaf" while the random forest's smallest leaf is
+            not a whole number of rows, or MODEL_PRICE_START is not True or
+            False.
     """
     params = config.MODEL_PARAMS
     if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
@@ -718,7 +740,7 @@ def _constants_now() -> _Constants:
         range_level=config.MODEL_RANGE_LEVEL, resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
         metric_bins=config.MODEL_METRIC_BINS, row_weights=config.MODEL_ROW_WEIGHTS,
         weight_min_life_hours=config.MODEL_WEIGHT_MIN_LIFE_HOURS,
-        pair_row_cap=config.MODEL_PAIR_ROW_CAP)
+        pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -741,6 +763,9 @@ def _constants_now() -> _Constants:
         raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
                          f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
                          f"got {constants.row_weights!r}")
+    if not isinstance(constants.price_start, bool):
+        raise ValueError(f"config.MODEL_PRICE_START must be True or False, "
+                         f"got {constants.price_start!r}")
     leaf = constants.params["random_forest"].get("min_samples_leaf")
     if constants.row_weights == "pair_leaf" and (type(leaf) is not int or leaf < 1):
         raise ValueError("pair_leaf needs the random forest's min_samples_leaf to be a whole "
@@ -1798,6 +1823,15 @@ class _TrainingSet:
             "pair_capped" it decides only the rows kept back to calibrate.
         leaf_size (int | None): The random forest's smallest leaf for this
             model, with "pair_leaf" only.
+        events (np.ndarray | None): int64: each row's event group. No event
+            may be on both sides of a split.
+        votes (np.ndarray | None): float64: how much each row counts when
+            each pair has about one vote: 1 / its pair's planned hours / the
+            chance the row had of being kept. The last step reads these
+            whatever the rows' own weights are. Neither they nor the events
+            are in the digest.
+        month_k (MonthlyK | None): The k of all the plan's pairs; None unless
+            the model starts from the price.
     """
     plan: _Plan
     inputs: np.ndarray
@@ -1811,6 +1845,9 @@ class _TrainingSet:
     weights: np.ndarray | None = None
     multiplier: float | None = None
     leaf_size: int | None = None
+    events: np.ndarray | None = None
+    votes: np.ndarray | None = None
+    month_k: MonthlyK | None = None
 
 
 class _Untrainable(Exception):
@@ -2050,11 +2087,14 @@ class _RowChoice:
             "pair_capped" uses only for the rows kept back to calibrate.
         leaf_size (int | None): The random forest's smallest leaf, with
             "pair_leaf" only.
+        votes (np.ndarray): float64: each kept row's 1 / its pair's planned
+            hours / its chance of being kept (_TrainingSet.votes).
     """
     kept: dict[int, np.ndarray]
     weights: np.ndarray
     multiplier: float
     leaf_size: int | None
+    votes: np.ndarray
 
 
 def _draws_of(db: _Database, index: int, ts: np.ndarray,
@@ -2112,7 +2152,8 @@ def _choose_rows(conn: sqlite3.Connection, db: _Database, plan: _Plan, constants
     hours = [_pair_hours(conn, int(db.pair_id[index]), cutoff_ts) for index in plan.pairs]
     counts = [len(ts) for ts in hours]
     if not sum(counts):
-        return _RowChoice(kept={}, weights=np.zeros(0), multiplier=math.inf, leaf_size=None)
+        return _RowChoice(kept={}, weights=np.zeros(0), multiplier=math.inf, leaf_size=None,
+                          votes=np.zeros(0))
     pair = np.repeat(plan.pairs, counts)
     row_draws = np.concatenate([_draws_of(db, int(index), ts, draws)
                                 for index, ts in zip(plan.pairs, hours, strict=True)])
@@ -2137,13 +2178,14 @@ def _choose_rows(conn: sqlite3.Connection, db: _Database, plan: _Plan, constants
     return _RowChoice(
         kept={int(index): kept[end - count:end]
               for index, count, end in zip(plan.pairs, counts, ends, strict=True)},
-        weights=(weights / chance)[kept], multiplier=multiplier, leaf_size=leaf_size)
+        weights=(weights / chance)[kept], multiplier=multiplier, leaf_size=leaf_size,
+        votes=(1.0 / _planned_hours(db, constants)[pair] / chance)[kept])
 
 
 def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
                   constants: _Constants,
-                  draws: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
-                  ) -> _TrainingSet:
+                  draws: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+                  totals: dict[int, tuple[int, float]] | None = None) -> _TrainingSet:
     """
     Read a plan's training rows: a sample of its pairs' buyable hours.
 
@@ -2163,12 +2205,15 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
         draws (dict | None): Pair -> (its rows' hours, their draws), kept
             across a run's months so each row's draw is worked out once;
             None keeps nothing.
+        totals (dict | None): The run's kept hour totals (_gap_totals), read
+            when the model starts from the price; None keeps nothing.
 
     Returns:
         _TrainingSet: The rows.
 
     Raises:
-        _Untrainable: If no row is kept, or every row kept has one outcome.
+        _Untrainable: If no row is kept, every row kept has one outcome, or
+            the model starts from the price and no pair has a price gap.
     """
     qualifying = int(db.buyable_rows[plan.pairs].sum())
     rate = min(1.0, constants.max_rows / qualifying) if qualifying else 1.0
@@ -2221,7 +2266,13 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
             # kept back, so choose again now that none is
             return _training_set(conn, db, replace(
                 plan, held_groups=np.zeros_like(plan.held_groups), calibration_events=0,
-                why_uncalibrated=why), constants, draws)
+                why_uncalibrated=why), constants, draws, totals)
+    month_k = None
+    if constants.price_start:
+        month_k = _plan_k(conn, db, plan.pairs, plan.cutoff, constants,
+                          {} if totals is None else totals)
+        if month_k.mean_gap is None:
+            raise _Untrainable("none of its pairs has an hour with a price gap to start from")
     weights = None
     if choice is not None:
         weights = choice.weights.copy()
@@ -2238,7 +2289,10 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
                         calibrated=calibrated, why_uncalibrated=why,
                         digest=digest.hexdigest(), weights=weights,
                         multiplier=None if choice is None else choice.multiplier,
-                        leaf_size=None if choice is None else choice.leaf_size)
+                        leaf_size=None if choice is None else choice.leaf_size,
+                        events=db.group[pair], month_k=month_k,
+                        votes=(1.0 / _planned_hours(db, constants)[pair] / rate if choice is None
+                               else choice.votes))
 
 
 def _weighting_facts(training: _TrainingSet, constants: _Constants) -> dict:
@@ -2305,14 +2359,69 @@ def _weighting_text(training: _TrainingSet, constants: _Constants) -> str:
     return f"{text} ({', '.join(parts)})"
 
 
+def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
+    """
+    Name each change to training that is switched on, for a model's key and its file.
+
+    Each name comes with a version word, changed whenever the same settings
+    would give another model, and the numbers its rows' digest does not hold.
+
+    Args:
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        dict: Name -> plain values; empty when every change is off.
+    """
+    facts = {}
+    if constants.price_start:
+        facts["price_start"] = {"version": _PRICE_START_VERSION, "k": training.month_k.k,
+                                "usual_gap": training.month_k.mean_gap}
+    return facts
+
+
+def _change_field(training: _TrainingSet, constants: _Constants) -> dict:
+    """
+    The one extra field a model file holds when a change to training is switched on.
+
+    Args:
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        dict: {"changes": _change_facts' values}; empty when every change is off.
+    """
+    facts = _change_facts(training, constants)
+    return {"changes": facts} if facts else {}
+
+
+def _change_text(model: Any) -> str:
+    """
+    Say what a model's last step does, for its log line.
+
+    Args:
+        model (Any): A fitted model of _fit, or None for one that was not read.
+
+    Returns:
+        str: e.g. ", starts from the price (k 0.812, level -0.05, share 23%)";
+            empty for a model with no such step.
+    """
+    if not hasattr(model, "share_"):
+        return ""
+    return (f", starts from the price (k {model.k:.3f}, level {model.level_:+.2f}, share "
+            f"{model.share_:.0%})")
+
+
 def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Constants,
                versions: dict[str, str]) -> str:
     """
     The key of one model: a SHA-256 of everything it learned from and how.
 
     When rows do not all count the same it also covers the weighting's name,
-    its two numbers, the month's leaf size and every row's weight. With
-    "hour" nothing is added.
+    its two numbers, the month's leaf size and every row's weight. With a
+    change to training switched on it covers the change's name, version and
+    numbers, and every row's vote and event (_change_facts). With "hour" and
+    every change off nothing is added.
 
     Args:
         kind (str): The model's kind.
@@ -2335,6 +2444,15 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
         digest.update(json.dumps(_weighting_facts(training, constants), sort_keys=True).encode())
         digest.update(b"\x00")
         digest.update(training.weights.tobytes())
+    changes = _change_facts(training, constants)
+    if changes:
+        # The events numbered in the order the rows meet them: a new pair
+        # elsewhere in the database can renumber the groups themselves
+        _, first, place = np.unique(training.events, return_index=True, return_inverse=True)
+        digest.update(json.dumps(changes, sort_keys=True).encode())
+        digest.update(b"\x00")
+        digest.update(training.votes.tobytes())
+        digest.update(np.argsort(np.argsort(first))[place].astype(np.int64).tobytes())
     return digest.hexdigest()
 
 
@@ -2414,6 +2532,43 @@ def _estimator(kind: str, constants: _Constants) -> Any:
     raise ValueError(f"not a model kind: {kind!r}")
 
 
+def _from_price(kind: str, training: _TrainingSet, rows: np.ndarray, k: MonthlyK,
+                constants: _Constants) -> Any:
+    """
+    Fit one kind's own model on some rows, ready for the last step that starts from the price.
+
+    XGBoost and logit are given each row's price and learn what to add to it;
+    the random forest and the neural network learn as they always do. Logit's
+    last part becomes model_wrappers.OffsetLogit, with the same rule and
+    settings, since scikit-learn's own takes no starting value.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        training (_TrainingSet): The rows.
+        rows (np.ndarray): bool: the rows to learn from.
+        k (MonthlyK): The k the price is worked out with.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        Any: A model_wrappers.PriceStart whose last step is not fitted yet.
+    """
+    from . import model_wrappers
+    inputs, columns = training.inputs[rows], training.plan.columns
+    estimator = _estimator(kind, constants)
+    if kind == "logit":
+        estimator.set_params(model=model_wrappers.OffsetLogit(columns, **constants.params[kind]))
+    # Keeps the model with the k, and works out each row's price from its gap
+    model = model_wrappers.PriceStart(estimator, columns, k=k.k, usual_gap=k.mean_gap,
+                                      start=_PRICE_KEYWORDS.get(kind))
+    # XGBoost is fitted directly; every other kind is the last step of a pipeline
+    step = "" if kind == "xgboost" else "model__"
+    given = {} if training.weights is None else {f"{step}sample_weight": training.weights[rows]}
+    if model.start is not None:
+        given[f"{step}{model.start}"] = model.price_odds(inputs)
+    model.model.fit(inputs, training.paid[rows], **given)
+    return model
+
+
 def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any, int]:
     """
     Fit one kind's model on a training set, and calibrate it on the groups kept back.
@@ -2424,6 +2579,11 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
     once (one split holding every kept-back row). Without, it learns from
     every row. The rows' weights, when they have any, go to both steps; the
     steps that fill empty values and scale columns read every row alike.
+
+    When models start from the price, the last step of
+    model_wrappers.PriceStart takes calibration's place, fitted on the same
+    kept-back rows with about one vote for each pair. With none kept back,
+    every forecast is the price.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -2452,6 +2612,13 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
         if weights is not None:
             # The frozen model needs no weights: it has already learned
             warnings.filterwarnings("ignore", message=_FROZEN_WEIGHTS_WARNING)
+        if constants.price_start:
+            held = training.held
+            model = _from_price(kind, training, ~held, training.month_k, constants)
+            # How far past events say this model deserves to move from the price
+            model.fit(training.inputs[held], training.paid[held], training.votes[held],
+                      training.events[held])
+            return model, len(caught)
         if not training.calibrated:
             model = _estimator(kind, constants).fit(training.inputs, training.paid,
                                                     **weighted(slice(None), to_model))
@@ -2493,7 +2660,7 @@ def _forecast(model: Any, inputs: np.ndarray) -> np.ndarray:
 
 def _base_model(model: Any) -> Any:
     """
-    The model a calibrated model wraps, or the model itself when it was not calibrated.
+    The model inside a calibrated one or one that starts from the price, or else the model itself.
 
     Args:
         model (Any): A fitted model of _fit.
@@ -2504,7 +2671,9 @@ def _base_model(model: Any) -> Any:
     from sklearn.calibration import CalibratedClassifierCV
     if isinstance(model, CalibratedClassifierCV):
         return model.estimator.estimator
-    return model
+    from . import model_wrappers
+    # A model that starts from the price keeps the fitted one inside it
+    return model.model if isinstance(model, model_wrappers.PriceStart) else model
 
 
 def _ranking(model: Any) -> str | None:
@@ -2515,16 +2684,22 @@ def _ranking(model: Any) -> str | None:
     With a below 0 a higher f still gives a higher chance. With a above 0 the
     order is turned around: the pairs the model ranked highest get the lowest
     chances, which happens when the model was wrong on the events kept back
-    to calibrate it.
+    to calibrate it. The last step of a model that starts from the price
+    cannot do that: it keeps a share of the model's difference from 0 to 1.
 
     Args:
         model (Any): A fitted model of _fit.
 
     Returns:
-        str | None: "reversed" or "kept" (config.MODEL_RANKINGS). Returns
-            None for a model that was not calibrated.
+        str | None: "reversed", "kept" or, for a last step fitted on held-back
+            events, "fixed" (config.MODEL_RANKINGS). Returns None for a model
+            that was not calibrated.
     """
     from sklearn.calibration import CalibratedClassifierCV
+
+    from . import model_wrappers
+    if isinstance(model, model_wrappers.PriceStart):
+        return "fixed" if model.events_ else None
     if not isinstance(model, CalibratedClassifierCV):
         return None
     # One split and two outcomes, so there is one sigmoid, and a_ is its slope
@@ -2543,7 +2718,9 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
     importance (how much the log loss worsens when one column is
     shuffled), on at most permutation_rows of the rows kept back to
     calibrate it (its training rows when it was not calibrated), each
-    counting by its weight when rows have weights, below 0 read as 0.
+    counting by its weight when rows have weights, below 0 read as 0. For a
+    model that starts from the price these are the columns of the model
+    inside it, before the last step.
 
     Args:
         kind (str): The model's kind.
@@ -2571,6 +2748,11 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
         weights = np.asarray(base.feature_importances_, dtype=np.float64)
     else:
         from sklearn.inspection import permutation_importance
+
+        from . import model_wrappers
+        # The last step can leave nothing of the model but the price, which says
+        # nothing about the columns the model itself reads
+        measured = base if isinstance(model, model_wrappers.PriceStart) else model
         rows = training.held if training.held.any() else np.ones(len(training.paid), dtype=bool)
         places = np.flatnonzero(rows)
         if len(places) > constants.permutation_rows:
@@ -2579,7 +2761,7 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             result = permutation_importance(
-                model, training.inputs[places], training.paid[places], scoring="neg_log_loss",
+                measured, training.inputs[places], training.paid[places], scoring="neg_log_loss",
                 n_repeats=constants.permutation_repeats, random_state=constants.seed, n_jobs=1,
                 sample_weight=None if training.weights is None else training.weights[places])
         weights = np.clip(np.asarray(result.importances_mean, dtype=np.float64), 0.0, None)
@@ -3954,7 +4136,8 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         months_trained={kind: tuple(value) for kind, value in run["trained"].items()},
         months_reused={kind: tuple(value) for kind, value in run["reused"].items()},
         rows_scored=dict(run["scored"]), finals_trained=tuple(run["finals_trained"]),
-        seconds=seconds, peak_mib=peak, month_checks=parts["month_checks"])
+        seconds=seconds, peak_mib=peak, month_checks=parts["month_checks"],
+        changes=constants.changes)
 
 
 def _empty_run(db: _Database, out_dir: Path, trained_at: datetime, started: float,
@@ -4035,7 +4218,7 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         _store_month_k(pconn, _month_text(month),
                        _plan_k(conn, db, plan.pairs, month, constants, totals))
         try:
-            training = _training_set(conn, db, plan, constants, draws)
+            training = _training_set(conn, db, plan, constants, draws, totals)
         except _Untrainable as exc:
             for kind in active:
                 not_trained[kind] = _not_trained_reason(
@@ -4075,7 +4258,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                            "month": _month_text(month), "key": key, "model": model,
                            "columns": list(training.plan.columns), "trained_at": stamp,
                            "calibrated": training.calibrated, "versions": versions,
-                           **_weighting_field(training, constants)}, path)
+                           **_weighting_field(training, constants),
+                           **_change_field(training, constants)}, path)
                     if old_key is not None and old_key != key:
                         pconn.execute("DELETE FROM forecasts WHERE kind = ? AND key = ?",
                                       (kind, old_key))
@@ -4109,11 +4293,11 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                  int(training.calibrated), int(len(training.paid)),
                  json.dumps(list(training.plan.columns))))
             logger.info("Model training: %s %s %s: %d pairs on %d event groups, %d rows, "
-                        "%s, calibrated %s, %d rows forecast, %.1f s%s",
+                        "%s, calibrated %s%s, %d rows forecast, %.1f s%s",
                         config.MODEL_NAMES[kind], _month_text(month), status, len(plan.pairs),
                         plan.events, len(training.paid), _weighting_text(training, constants),
                         "yes" if training.calibrated else f"no ({training.why_uncalibrated})",
-                        len(places), time.monotonic() - began,
+                        _change_text(model), len(places), time.monotonic() - began,
                         f"; {warned} warnings from the library" if warned else "")
         pconn.commit()
         del rows, training
@@ -4197,7 +4381,7 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     _store_month_k(pconn, _FINAL_LABEL,
                    _plan_k(conn, db, plan.pairs, plan.cutoff, constants, totals))
     try:
-        training = _training_set(conn, db, plan, constants, draws)
+        training = _training_set(conn, db, plan, constants, draws, totals)
     except _Untrainable as exc:
         for kind in kinds:
             not_trained[kind] = _not_trained_reason(kind, f"its final model cannot be fitted "
@@ -4243,7 +4427,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                        "key": key, "training_pairs": facts[0], "training_events": facts[1],
                        "calibration_events": facts[2], "calibrated": facts[3],
                        "history": json.loads(history),
-                       **_weighting_field(training, constants)}
+                       **_weighting_field(training, constants),
+                       **_change_field(training, constants)}
             name, digest = _write_final_model(out_dir, kind, payload, stamp)
         except Exception as exc:
             not_trained[kind] = _not_trained_reason(
@@ -4259,10 +4444,10 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         "importance": importance, "training": facts}
         written.append(kind)
         logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
-                    "%d rows, %s, calibrated %s, %.1f s%s)", config.MODEL_NAMES[kind], name,
+                    "%d rows, %s, calibrated %s%s, %.1f s%s)", config.MODEL_NAMES[kind], name,
                     facts[0], facts[1], len(training.paid),
                     _weighting_text(training, constants), "yes" if facts[3] else "no",
-                    time.monotonic() - began,
+                    _change_text(model), time.monotonic() - began,
                     f"; {warned} warnings from the library" if warned else "")
     return finals, written
 

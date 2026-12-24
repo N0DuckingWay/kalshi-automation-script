@@ -373,14 +373,14 @@ def forecast_month(path: Path, job: Job, base: "model_lab._Constants") -> list[s
                                     "that the forecasts file holds")
         inputs[rows[np.argsort(job.ts[rows])]] = model_lab._inputs(
             db, np.full(len(rows), index, dtype=np.int64), snapshots[found])
-    lines, draws = [], {}
+    lines, draws, totals = [], {}, {}
     for version in dict.fromkeys(run[0] for run in job.runs):
         settings = replace(base, **versions()[version].settings)
         # Which pairs teach the month, its columns and its calibration groups
         plan = model_lab._plan(db, job.month, settings)
         try:
             # The rows this version learns from, and how much each counts
-            training = model_lab._training_set(conn, db, plan, settings, draws)
+            training = model_lab._training_set(conn, db, plan, settings, draws, totals)
         except model_lab._Untrainable as exc:
             raise AccuracyTestError(f"{job.month:%B %Y}, {versions()[version].label}: {exc}"
                                     ) from exc

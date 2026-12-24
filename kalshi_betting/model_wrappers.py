@@ -8,31 +8,49 @@ Purpose:
     A model here gives the chance that a time-series pair (YES on the
     contract with the earlier deadline, NO on the later one) pays $1.
 
-    It holds the last step that keeps a model close to Kalshi's own price:
-    a forecast moves away from the price only as far as past events say the
-    model deserves (fit_last_step, last_step).
+    PriceStart keeps a model close to Kalshi's own price: a forecast moves
+    away from the price only as far as past events say the model deserves
+    (fit_last_step, last_step). OffsetLogit is a logistic regression that
+    learns only what to add to that price.
 
 Dependencies:
-    kalshi_betting's config.py and nothing else of the package, plus numpy.
-    model_lab.py (training) and scripts/model_accuracy_test.py import it. A
-    saved model file names these functions and classes by this module's
-    path, so a live run that loads such a file imports this module too,
-    never model_lab.py.
+    kalshi_betting's config.py (the bounds every chance is held within) and
+    nothing else of the package, plus numpy, scipy and scikit-learn.
+    model_lab.py (training) imports it only inside the functions that need
+    it, since importing scikit-learn is slow; scripts/model_accuracy_test.py
+    imports it too. A saved model file names these classes by this module's
+    path, so a live run that loads such a file imports this module, never
+    model_lab.py.
 
 Notes:
     - Log-odds are the natural log of a chance over its opposite: 0 for an
       even chance, about 6.9 for 99.9%. Every chance is first held within
       config.MODEL_PROBABILITY_BOUNDS, so none is infinite.
+    - Change a class's VERSION whenever a saved one would no longer give the
+      same forecasts. Loading a file that holds another version fails, so
+      training trains that model again and a live run refuses the file.
 """
+import warnings
+from collections.abc import Sequence
+from typing import Any
+
 import numpy as np
+from scipy import optimize
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.exceptions import ConvergenceWarning
 
 from . import config
 
+# The input column that holds a pair's price gap: contract B's mid price less
+# contract A's, in dollars
+GAP_COLUMN = "gate_mid_spread"
 # How hard the last step's two numbers are pulled towards 0, where a forecast
 # is the price itself: 8 x each one squared is added to the misses it is fitted
 # on, one miss per event. Fixed, never chosen from the data
 LAST_STEP_PULL = 8.0
 
+
+# ── Chances, log-odds and the last step ───────────────────────────────────────
 
 def log_odds(chance: np.ndarray) -> np.ndarray:
     """
@@ -144,3 +162,317 @@ def fit_last_step(price: np.ndarray, own: np.ndarray, paid: np.ndarray, weight: 
     if not 0.0 <= share <= 1.0:
         level, share = lowest(np.array([0.0, min(max(share, 0.0), 1.0)]), [0])
     return float(level), float(share)
+
+
+# ── The model classes ─────────────────────────────────────────────────────────
+
+class OtherVersionError(ValueError):
+    """A saved model part is of another version than this code's."""
+
+
+class _SavedPart(ClassifierMixin, BaseEstimator):
+    """
+    What every class here shares: the two outcomes it forecasts and the version it is saved under.
+
+    Attributes:
+        VERSION (int): The class's version. A saved one of any other version
+            does not load.
+    """
+    VERSION = 1
+
+    def __getstate__(self) -> dict:
+        """
+        Give what is saved: everything the part holds, and its version.
+
+        Returns:
+            dict: The saved values.
+        """
+        return {**super().__getstate__(), "saved_version": self.VERSION}
+
+    def __setstate__(self, state: dict) -> None:
+        """
+        Take back what was saved, refusing another version.
+
+        Args:
+            state (dict): The saved values.
+
+        Raises:
+            OtherVersionError: If it was saved by another version.
+        """
+        if state.get("saved_version") != self.VERSION:
+            raise OtherVersionError(f"it holds version {state.get('saved_version')} of "
+                                    f"{type(self).__name__}, and this code reads version "
+                                    f"{self.VERSION}")
+        super().__setstate__(state)
+
+    def _fitted_on(self, width: int) -> None:
+        """
+        Note the two outcomes and how many columns a row has, as scikit-learn's own models do.
+
+        Args:
+            width (int): The columns of a row.
+        """
+        self.classes_ = np.array([0, 1])
+        self.n_features_in_ = int(width)
+
+
+def _both_chances(paid: np.ndarray) -> np.ndarray:
+    """
+    Lay a chance out as scikit-learn does: the chance of losing, then of paying.
+
+    Args:
+        paid (np.ndarray): float64: each row's chance of paying.
+
+    Returns:
+        np.ndarray: float64, two columns.
+    """
+    return np.stack([1.0 - paid, paid], axis=1)
+
+
+class OffsetLogit(_SavedPart):
+    """
+    A logistic regression that learns what to add to a starting value given with each row.
+
+    A row's log-odds are its starting value + a level + the sum of its columns
+    times their weights. The level and the weights are those that make half
+    the sum of the squared weights + C x the rows' log losses (each times its
+    row's weight) smallest: scikit-learn's own rule for its logistic
+    regression, which takes no starting value. The level carries no penalty.
+
+    It is the last step ("model") of a pipeline that first fills and scales
+    the columns.
+
+    Args:
+        columns (Sequence[str]): The columns the whole pipeline reads.
+        C (float): How much the rows count against the penalty, above 0.
+        max_iter (int): The most steps scipy's solver takes.
+
+    Attributes:
+        coef_ (np.ndarray): float64, one row: each scaled column's weight.
+        intercept_ (np.ndarray): float64, one value: the level.
+        n_iter_ (int): The steps it took.
+    """
+
+    def __init__(self, columns: Sequence[str] = (), C: float = 1.0, max_iter: int = 100) -> None:
+        self.columns = columns
+        self.C = C
+        self.max_iter = max_iter
+
+    def fit(self, inputs: np.ndarray, paid: np.ndarray, sample_weight: np.ndarray | None = None,
+            offset: np.ndarray | None = None) -> "OffsetLogit":
+        """
+        Find the level and the weights.
+
+        Args:
+            inputs (np.ndarray): The filled and scaled rows.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            sample_weight (np.ndarray | None): How much each row counts; None
+                counts every row as 1.
+            offset (np.ndarray): Each row's starting value, in log-odds.
+
+        Returns:
+            OffsetLogit: Itself.
+
+        Raises:
+            ValueError: If offset is missing.
+        """
+        if offset is None:
+            raise ValueError("a logistic regression with a starting value was given none")
+        inputs = np.asarray(inputs, dtype=np.float64)
+        paid = np.asarray(paid, dtype=np.float64)
+        weight = (np.ones(len(paid)) if sample_weight is None
+                  else np.asarray(sample_weight, dtype=np.float64))
+        total = weight.sum()
+        # Both parts divided by C x the total weight, which moves nothing and
+        # keeps the numbers near 1 for the solver
+        weight, penalty = weight / total, 1.0 / (self.C * total)
+
+        def misses(found: np.ndarray) -> tuple[float, np.ndarray]:
+            """The sum to make smallest at one set of weights and level, and its slope there."""
+            odds = offset + inputs @ found[:-1] + found[-1]
+            slope = weight * (chance_of(odds) - paid)
+            return (float(weight @ (np.logaddexp(0.0, odds) - paid * odds)
+                          + penalty / 2 * found[:-1] @ found[:-1]),
+                    np.append(slope @ inputs + penalty * found[:-1], slope.sum()))
+
+        found = optimize.minimize(
+            misses, np.zeros(inputs.shape[1] + 1), jac=True, method="L-BFGS-B",
+            options={"maxiter": self.max_iter, "maxls": 50, "gtol": 1e-6, "ftol": 1e-15})
+        if found.nit >= self.max_iter:
+            warnings.warn(f"the solver stopped after {found.nit} steps, before it had settled",
+                          ConvergenceWarning, stacklevel=2)
+        self.coef_, self.intercept_ = found.x[np.newaxis, :-1], found.x[-1:]
+        self.n_iter_ = int(found.nit)
+        self._fitted_on(inputs.shape[1])
+        return self
+
+    def predict_proba(self, inputs: np.ndarray, offset: np.ndarray | None = None) -> np.ndarray:
+        """
+        Give each row's chance of losing and of paying.
+
+        Args:
+            inputs (np.ndarray): The filled and scaled rows.
+            offset (np.ndarray): Each row's starting value, in log-odds.
+
+        Returns:
+            np.ndarray: float64, two columns.
+
+        Raises:
+            ValueError: If offset is missing: without it the forecast would
+                be wrong and look right.
+        """
+        if offset is None:
+            raise ValueError("a logistic regression with a starting value was given none")
+        odds = offset + np.asarray(inputs, dtype=np.float64) @ self.coef_[0] + self.intercept_[0]
+        return _both_chances(chance_of(odds))
+
+
+class PriceStart(_SavedPart):
+    """
+    A fitted model held close to Kalshi's own price by a last step.
+
+    The price is the chance the month's single k gives the pair: 1 - k x its
+    gap. In log-odds a forecast is the price + a level + a share of the
+    model's difference from the price (last_step). fit finds the level and
+    the share on events the model did not learn from. Without such events both
+    are 0 and every forecast is the price.
+
+    The final order of the pairs never goes against both the price and the
+    model: of two rows with one price, the one the model likes more is never
+    ranked lower.
+
+    Args:
+        model (Any): The fitted model (a scikit-learn pipeline, or an XGBoost
+            classifier).
+        columns (Sequence[str]): The columns of a row, in order; one is
+            GAP_COLUMN.
+        k (float): The k of the pairs the model learned from, 0 to 1.
+        usual_gap (float): Their average gap, in dollars, used for a row that
+            has none.
+        start (str | None): For a model that learned what to add to the price:
+            the keyword its predict_proba takes the price by. None for a
+            model that reads the columns alone.
+
+    Attributes:
+        level_ (float): What the last step adds to every forecast.
+        share_ (float): How much of the model's difference it keeps, 0 to 1.
+        events_ (int): How many events it was fitted on; 0 when it was not.
+        gap_place_ (int): Where GAP_COLUMN is among the columns.
+    """
+
+    def __init__(self, model: Any = None, columns: Sequence[str] = (), k: float = 1.0,
+                 usual_gap: float = 0.0, start: str | None = None) -> None:
+        self.model = model
+        self.columns = columns
+        self.k = k
+        self.usual_gap = usual_gap
+        self.start = start
+
+    def price_odds(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Give the log-odds of each row's price: the chance 1 - k x its gap.
+
+        The rule of config.time_series_profit_prob for many rows at once: a
+        gap below 0 counts as 0. A row with no gap gets the usual one.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: float64 log-odds, every one a number.
+        """
+        gap = np.asarray(inputs[:, list(self.columns).index(GAP_COLUMN)], dtype=np.float64)
+        gap = np.where(np.isfinite(gap), gap, self.usual_gap)
+        return log_odds(1.0 - self.k * np.maximum(gap, 0.0))
+
+    def own_odds(self, inputs: np.ndarray, price: np.ndarray) -> np.ndarray:
+        """
+        Give the log-odds of the model's own chance for each row, before the last step.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+            price (np.ndarray): Their price_odds. A model that learned what to
+                add to the price needs them for every forecast.
+
+        Returns:
+            np.ndarray: float64 log-odds.
+        """
+        if not len(inputs):
+            return np.zeros(0)
+        given = {} if self.start is None else {self.start: price}
+        return log_odds(self.model.predict_proba(inputs, **given)[:, 1])
+
+    def fit(self, inputs: np.ndarray, paid: np.ndarray, votes: np.ndarray | None = None,
+            events: np.ndarray | None = None) -> "PriceStart":
+        """
+        Fit the last step on rows of events the model did not learn from. The model stays as it is.
+
+        Args:
+            inputs (np.ndarray): The rows; none leaves every forecast the price.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            votes (np.ndarray | None): How much each row counts; None counts
+                every row alike.
+            events (np.ndarray | None): Each row's event; None makes each row
+                its own.
+
+        Returns:
+            PriceStart: Itself.
+        """
+        price = self.price_odds(inputs)
+        return self.fit_to(price, self.own_odds(inputs, price), paid, votes, events)
+
+    def fit_to(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray,
+               votes: np.ndarray | None = None, events: np.ndarray | None = None
+               ) -> "PriceStart":
+        """
+        Fit the last step on forecasts already made, by this model or by others built like it.
+
+        Args:
+            price (np.ndarray): Each row's price, in log-odds.
+            own (np.ndarray): Each row's own forecast, in log-odds.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            votes (np.ndarray | None): As in fit.
+            events (np.ndarray | None): As in fit.
+
+        Returns:
+            PriceStart: Itself.
+        """
+        paid = np.asarray(paid)
+        votes = np.ones(len(paid)) if votes is None else votes
+        events = np.arange(len(paid)) if events is None else events
+        self.level_, self.share_ = fit_last_step(price, own, paid, votes, events)
+        self.events_ = int(len(np.unique(events))) if len(np.unique(paid)) == 2 else 0
+        self.gap_place_ = list(self.columns).index(GAP_COLUMN)
+        self._fitted_on(len(self.columns))
+        return self
+
+    def predict_proba(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Give each row's chance of losing and of paying.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: float64, two columns.
+        """
+        price = self.price_odds(inputs)
+        return _both_chances(chance_of(last_step(price, self.own_odds(inputs, price),
+                                                 self.level_, self.share_)))
+
+    def problem_with(self, columns: Sequence[str]) -> str | None:
+        """
+        Check that a model file lists the columns this model was built on, the gap in its place.
+
+        Args:
+            columns (Sequence[str]): The columns the file lists.
+
+        Returns:
+            str | None: What is wrong, to follow "the model in <file>"; None
+                when nothing is.
+        """
+        if list(self.columns) != list(columns):
+            return "was built on other columns, or the same ones in another order, than the file lists"
+        if columns[self.gap_place_] != GAP_COLUMN:
+            return f"looks for the price gap in the column {columns[self.gap_place_]}"
+        return None

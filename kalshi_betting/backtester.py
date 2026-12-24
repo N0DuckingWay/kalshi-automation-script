@@ -604,6 +604,7 @@ from .config import (
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
     MODEL_CALIBRATION_BINS,
+    MODEL_CHANGES,
     MODEL_FILE_PATTERN,
     MODEL_FIXED_TOGGLES,
     MODEL_IMPORTANCE_TOP,
@@ -5884,6 +5885,9 @@ class ModelResults:
             ratio) tuples of floats, a score None when it cannot be worked
             out. A model that beats the price on the hours it learned from
             and not on new ones has memorized its events.
+        changes (tuple[str, ...]): The changes to training that were switched
+            on when the models were trained, by their names in
+            config.MODEL_CHANGES, each once; () for none.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5905,6 +5909,7 @@ class ModelResults:
     rank_by: str | None = None
     yardstick: ModelYardstick | None = None
     month_checks: dict[str, tuple] = field(default_factory=dict)
+    changes: tuple[str, ...] = ()
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6092,6 +6097,11 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
                 check(f"{name}[{kind!r}]", value, problems)
     _history_problems(results.history, trained, starts, problems)
     _month_checks_problems(results.month_checks, trained, starts, problems)
+    if not (isinstance(results.changes, tuple)
+            and all(isinstance(name, str) and name in MODEL_CHANGES for name in results.changes)
+            and len(set(results.changes)) == len(results.changes)):
+        problems.append(f"changes {results.changes!r} is not a tuple of names from "
+                        f"{tuple(MODEL_CHANGES)}, each at most once")
     _settle_dropped_problems(results.settle_dropped, starts, problems)
     _model_dates_problems(results, trained, starts, problems)
     if results.rank_by is not None and results.rank_by not in RANK_BY_CHOICES:
@@ -23429,7 +23439,7 @@ def _model_results(
             final_models=tuple(model_run.final_models),
             not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
             held_rebalance=held_rebalance, rank_by=rank_by, yardstick=yardstick,
-            month_checks=dict(model_run.month_checks))
+            month_checks=dict(model_run.month_checks), changes=tuple(model_run.changes))
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:

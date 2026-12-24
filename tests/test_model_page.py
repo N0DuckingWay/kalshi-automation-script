@@ -32,6 +32,7 @@ Notes:
 import ast
 import copy
 import dataclasses
+import html
 import json
 import logging
 import os
@@ -1228,6 +1229,15 @@ class TestLowerSections:
         assert not backtester.model_results_problems(results)
         section = _section(_build(tmp_path / "y.html", results), "notes")
         assert "about" not in section and "Pairs on one event settle together" in section
+
+    def test_each_change_to_training_that_was_on_is_named(self, tmp_path, pages):
+        results = fx.model_results(saved="band")
+        assert "Switched on when" not in pages["band"]
+        results.changes = tuple(config.MODEL_CHANGES)
+        assert not backtester.model_results_problems(results)
+        section = html.unescape(_section(_build(tmp_path / "x.html", results), "notes"))
+        for what in config.MODEL_CHANGES.values():
+            assert f"Switched on when these models were trained: {what}" in section
 
     def test_the_final_model_files_are_listed_and_not_said_to_trade(self, pages):
         results = fx.model_results(saved="band")

@@ -1308,8 +1308,9 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # refused rather than misread. v15 adds ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
-# learned from, with what calibration did to its ranking; a v14 file's
-# results lack both. (v14 added what the pairs were ranked by
+# learned from, with what calibration did to its ranking, and
+# ModelResults.changes, the changes to training that were switched on; a v14
+# file's results lack all three. (v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1849,7 +1850,10 @@ MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 # every model a new key, and a live run in model mode refuses every file that
 # holds the old one, so change it only when a file can no longer be read as
 # before. A field its readers may ignore needs no new text: "row_weights",
-# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one
+# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one, and
+# "changes", which it holds only when a change of MODEL_CHANGES is on, another.
+# Nor does a model built from model_wrappers.py: each part there carries a
+# version of its own, and loading refuses a different one
 MODEL_FILE_FORMAT = "model-file-v1"
 # The log file a training run writes, in PROJECT_ROOT: when it started, one
 # line for each tested month and kind (trained or reused), and how it
@@ -1909,6 +1913,21 @@ MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
 # usual pair keeps about 6
 MODEL_PAIR_ROW_CAP = 16
+# Whether each model starts from Kalshi's own price. The price here is the
+# chance the month's single k gives a pair, 1 - k x its gap (model_lab.monthly_k).
+# With True, XGBoost and the logistic regression learn only what to add to that
+# price, and a last step takes the place of calibration for all four kinds: in
+# log-odds, the forecast is the price + a level + a share of the model's
+# difference from the price. The level and the share (0 to 1) are fitted on
+# events the model did not learn from and pulled toward 0, so a model that adds
+# nothing gives the price back (model_wrappers.fit_last_step). It gives every
+# model a new key. False, as shipped, changes nothing
+MODEL_PRICE_START = False
+# The changes to training that can be switched on, by the name a training run
+# and the Models page know them by, each with what it does in plain words
+MODEL_CHANGES: dict[str, str] = {
+    "price_start": "Each forecast starts from Kalshi's own price for the pair and moves toward "
+                   "the model's own chance only as far as events it had not learned from support."}
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings

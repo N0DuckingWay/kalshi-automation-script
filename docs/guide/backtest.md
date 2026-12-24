@@ -874,6 +874,8 @@ The first command trains four kinds of model (logistic regression, random forest
 
 `--show-pins` trains nothing: for each kind it prints the newest final model file in `models/` that passes the model check (still the bytes the manifest lists, trained under the library versions installed now) as a ready `--model='…'` argument for `main.py`, or says why that kind has none. That argument trades real money in a production run without `--dry-run`. Only a live run in model mode reads a model file; the backtest reads their kept forecasts when it is handed a training run, which every full backtest run is, unless `--no-models`. `docs/claude/known-gotchas/pair-data-and-models.md` ("The models") has the detail.
 
+Changes to how the models learn are switches in `config.py`, all off as shipped. With `MODEL_PRICE_START = True` each forecast starts from Kalshi's own price for the pair and moves toward the model's chance only as far as events the model had not learned from support; a model that adds nothing gives the price back. A switch gives every model a new key, so the next training trains them all, and switching it back uses the old ones again.
+
 `config.MODEL_ROW_WEIGHTS` sets how much each training hour counts. At `"hour"`, as shipped, every hour counts the same, so a pair open for months has more say than one open for days. The other choices give each pair about one vote, spread over the life it was planned to have; two of them then share that vote with the other pairs on the same event. They need scikit-learn 1.7 or later. The command below tests them on past purchases and writes its report to `model_weight_test/`; it changes no setting and saves no model. Run it only when no backtest is running: both are heavy, and it does not check for one.
 
 ```bash

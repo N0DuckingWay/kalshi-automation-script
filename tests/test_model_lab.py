@@ -31,7 +31,8 @@ Purpose:
     python3 -m kalshi_betting.model_lab), that conftest's guards keep
     config.MODELS_DIR and config.MODEL_LAB_LOG_FILE off the checkout's
     models folder and training log, and that model_lab imports only config,
-    memory_use, model_live, pair_db and pair_features of the package.
+    memory_use, model_live, model_wrappers, pair_db and pair_features of the
+    package.
 
 Dependencies:
     kalshi_betting.model_lab, config (the training constants, MODELS_DIR,
@@ -91,6 +92,8 @@ _SMALL = {
     "MODEL_ROW_WEIGHTS": "hour",
     "MODEL_WEIGHT_MIN_LIFE_HOURS": 24,
     "MODEL_PAIR_ROW_CAP": 16,
+    # And no change to training is on (tests/test_model_changes.py turns each on)
+    "MODEL_PRICE_START": False,
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
@@ -1495,12 +1498,12 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
     rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.2)
     # No entries: every replay holds no trade, and the scores are the file's
     results = backtester._model_results(
-        base_run, saved=rule, entries=[], saved_entries=[],
+        replace(base_run, changes=("price_start",)), saved=rule, entries=[], saved_entries=[],
         start_date=base_run.tested_months[0], initial_balance=1_000.0, run_k=_REPLAY_K,
         series_categories=None, live=saved)
     assert backtester.model_results_problems(results) == []
     trained = tuple(kind for kind, *_ in base_run.final_models)
-    assert trained
+    assert trained and results.changes == ("price_start",)
     # The same file gives the comparison with Kalshi's own price
     yardstick = results.yardstick
     assert yardstick.forecasts == ("price", "month_k", "saved_k", *trained)
@@ -2325,18 +2328,26 @@ def test_the_module_runs_as_a_command():
 
 def test_its_package_imports():
     """
-    model_lab imports config, memory_use, model_live, pair_db and pair_features
-    from the package, nothing else.
+    model_lab imports config, memory_use, model_live, model_wrappers, pair_db
+    and pair_features from the package, nothing else, and model_wrappers
+    imports config and pair_features at most.
     """
-    tree = ast.parse(inspect.getsource(model_lab))
-    package = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.level:
-            package |= {alias.name for alias in node.names} if not node.module else {
-                node.module}
-        elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("kalshi_betting"):
-            package.add(node.module)
-        elif isinstance(node, ast.Import):
-            package |= {alias.name for alias in node.names
-                        if alias.name.startswith("kalshi_betting")}
-    assert package == {"config", "memory_use", "model_live", "pair_db", "pair_features"}
+    def imported(path: Path) -> set[str]:
+        """The package's modules one of its files imports, inside its functions included."""
+        package = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                package |= {alias.name for alias in node.names} if not node.module else {
+                    node.module}
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                    "kalshi_betting"):
+                package.add(node.module)
+            elif isinstance(node, ast.Import):
+                package |= {alias.name for alias in node.names
+                            if alias.name.startswith("kalshi_betting")}
+        return package
+
+    folder = Path(inspect.getsourcefile(model_lab)).parent
+    assert imported(folder / "model_lab.py") == {
+        "config", "memory_use", "model_live", "model_wrappers", "pair_db", "pair_features"}
+    assert imported(folder / "model_wrappers.py") <= {"config", "pair_features"}

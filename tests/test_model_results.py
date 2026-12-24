@@ -653,6 +653,10 @@ _RULES = [
     ({}, lambda r: _check(r, unseen=(10**9, 2, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))),
      "counts more hours of new events than hours in the month"),
     ({}, lambda r: _check(r, ranking="upside down"), "'upside down' is not one of"),
+    # The changes to training that were switched on
+    ({}, lambda r: setattr(r, "changes", ["price_start"]), "is not a tuple of names from"),
+    ({}, lambda r: setattr(r, "changes", ("price_start", "luck")), "is not a tuple of names from"),
+    ({}, lambda r: setattr(r, "changes", ("price_start",) * 2), "each at most once"),
     ({}, lambda r: setattr(r, "settle_dropped", []), "settle_dropped is a list, not a dict"),
     ({}, lambda r: r.settle_dropped.update({date(2026, 8, 1): {}}),
      "settle_dropped names datetime.date(2026, 8, 1), which is not a tested month"),
