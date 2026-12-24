@@ -915,13 +915,16 @@ def _three_months(module, folder: pathlib.Path) -> None:
 
 @pytest.mark.parametrize("ending, error", [
     ("every month done", script.AccuracyTestError), ("a month fails", ZeroDivisionError),
-    ("Ctrl-C", KeyboardInterrupt), ("Ctrl-C twice", KeyboardInterrupt)])
+    ("Ctrl-C", KeyboardInterrupt), ("Ctrl-C twice", KeyboardInterrupt),
+    ("a month fails, then Ctrl-C", ZeroDivisionError)])
 def test_no_process_is_left_training_however_a_run_ends(tmp_path, monkeypatch, ending, error):
     """
     The children are killed before anything waits for them, and Ctrl-C works again afterwards.
 
     A child that was waited for would sleep to its end and leave with exit
     code 0. With every month "done", the run still stops: nothing was kept.
+    A Ctrl-C pressed while a failed month's run is ending changes nothing: the
+    run still stops with that month's error.
     """
     children = []
 
@@ -938,16 +941,18 @@ def test_no_process_is_left_training_however_a_run_ends(tmp_path, monkeypatch, e
 
     class Pool(_Asleep):
         """The pool this ending needs."""
-        jobs = {"every month done": ((list, "a"),) * 3, "a month fails": ((divmod, 1, 0),)
-                }.get(ending, ())
-        presses = ending == "Ctrl-C twice"
+        jobs = {"every month done": ((list, "a"),) * 3, "a month fails": ((divmod, 1, 0),),
+                "a month fails, then Ctrl-C": ((divmod, 1, 0),)}.get(ending, ())
+        presses = ending in ("Ctrl-C twice", "a month fails, then Ctrl-C")
 
     monkeypatch.setattr(script, "ProcessPoolExecutor", Pool)
     monkeypatch.setattr(script, "as_completed", waited)
     usual = signal.getsignal(signal.SIGINT)
     try:
-        with pytest.raises(error):
+        # A Ctrl-C that gets out where none should fails this test, and does not stop pytest
+        with pytest.raises((error, KeyboardInterrupt)) as ended:
             _three_months(script, tmp_path)
+        assert ended.type is error
         assert signal.getsignal(signal.SIGINT) is usual
         assert len(children) == 2
         codes = [child.exitcode for child in children]
