@@ -32,6 +32,7 @@ Notes:
 import ast
 import copy
 import dataclasses
+import html
 import json
 import logging
 import os
@@ -218,6 +219,7 @@ def pages(tmp_path_factory):
                              rates=RATES),
         "category_k": _build(folder / "category_k.html", fx.model_results(saved="category_k")),
         "model": _build(folder / "model.html", fx.model_results(saved="model")),
+        "my_rules": _build(folder / "my_rules.html", fx.model_results(saved="my_rules")),
         "none": _build(folder / "none.html", fx.model_results(saved=None)),
         "two": _build(folder / "two.html",
                       fx.model_results(saved="band", trained=("logit", "random_forest"))),
@@ -225,6 +227,8 @@ def pages(tmp_path_factory):
             folder / "missing.html",
             fx.model_results(saved="model", trained=("logit", "random_forest"))),
         "empty": _build(folder / "empty.html", fx.model_results(saved="band", trained=())),
+        "five": _build(folder / "five.html",
+                       fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)),
     }
 
 
@@ -487,7 +491,8 @@ class TestPage:
         def saved_note(page):
             notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
             matches = [n for n in notes if "saved" in n.lower() and "Every column" not in n
-                       and "Sharpe" not in n and "forecast rows" not in n]
+                       and "Sharpe" not in n and "forecast rows" not in n
+                       and "under your own rules" not in n and "Each model again" not in n]
             assert len(matches) == 1, matches
             return matches[0]
 
@@ -497,6 +502,10 @@ class TestPage:
         model = saved_note(pages["model"])
         assert model.startswith("XGBoost is your saved model.")
         assert "walk-forward model" in model and "not the saved model file" in model
+        mine = saved_note(pages["my_rules"])
+        assert mine.startswith("Your saved settings trade the XGBoost model on only the pairs "
+                               "your own rules allow, so the second table's XGBoost column")
+        assert "not the saved model file" in mine
         assert saved_note(pages["missing_saved_kind"]) == (
             "Your saved settings trade the XGBoost model, which has no results here. "
             "Reason: The XGBoost model was not trained: its library could not be loaded.")
@@ -525,6 +534,55 @@ class TestPage:
     def test_a_saved_model_that_was_not_trained_marks_no_column(self, pages):
         header = _rows(_blocks(pages["missing_saved_kind"])[("view", "2026-09-01", "all")].html)[0]
         assert [c.parts for c in header[1:]] == [("Logit",), ("Random forest",)]
+
+    @pytest.mark.parametrize("month", fx.MONTHS)
+    def test_the_second_table_is_each_model_under_the_saved_rules(self, pages, month):
+        # The same money rows, worked out from the replays on those pairs alone
+        for name in ("band", "my_rules"):
+            results = fx.model_results(saved=name)
+            replays = results.rules_replays.replays[month]
+            for row_set in config.MODEL_ROW_SETS:
+                block = _blocks(pages[name])[("view", month.isoformat(), row_set)].html
+                first, second = _tables(block)
+                assert [cell.parts[0].removesuffix(" (saved)") for cell in second[0]] == [
+                    "Metric", *replays]
+                assert [row[0].text for row in second[1:]] == [
+                    row.label for row in model_page._MONEY_ROWS]
+                figures = [dashboard._point_kpis(point, risk_free=None)
+                           for point in replays.values()]
+                assert [cell.text for cell in second[1][1:]] == [
+                    f"{len(point.trades):,}" for point in replays.values()]
+                assert [cell.text for cell in second[4][1:]] == [
+                    f"${kpis['final_balance']:,.0f}" for kpis in figures]
+        assert "Spread band 0.2-0.8, Skip if closing within 7 days" in block
+        assert "Your Tier floors are left out" not in block
+
+    def test_a_model_saved_with_my_rules_is_marked_in_the_second_table_alone(self, pages):
+        first, second = _tables(_blocks(pages["my_rules"])[("view", "2026-09-01", "all")].html)
+        assert [cell.parts for cell in first[0][1:]] == [
+            ("Logit",), ("Random forest",), ("XGBoost",), ("Neural network",)]
+        assert [cell.parts for cell in second[0][1:]] == [
+            ("Logit",), ("Random forest",),
+            ("XGBoost (saved)", "Your saved settings trade this model"), ("Neural network",)]
+        # With the settings' own column on the page, no model's is marked
+        _first, second = _tables(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)
+        assert not any("(saved)" in cell.text for cell in second[0])
+
+    def test_dropped_tier_floors_are_said(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.rules_replays = dataclasses.replace(results.rules_replays,
+                                                    tier_floors_dropped=True)
+        page = _build(tmp_path / "x.html", results)
+        assert "Your Tier floors are left out: a model trades without them." in _blocks(page)[
+            ("view", "2026-09-01", "all")].html
+
+    @pytest.mark.parametrize("name", ["model", "none"])
+    def test_with_no_rules_to_keep_the_page_says_why_there_is_no_second_table(self, pages, name):
+        block = _blocks(pages[name])[("view", "2026-09-01", "all")].html
+        assert len(_tables(block)) == 1
+        why = fx.model_results(saved="model" if name == "model" else None).rules_replays
+        assert _notes(block)[-1] == (
+            f"There is no table of the models under your own rules: {why}.")
 
     def test_the_saved_read_day_names_its_year_when_it_is_not_the_data_s(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -780,7 +838,7 @@ class TestCharts:
 
 # ─── The lower sections ───────────────────────────────────────────────────────
 
-_SECTION_IDS = ["compare", "entry", "calibration", "inputs", "months", "notes"]
+_SECTION_IDS = ["compare", "price", "learned", "entry", "calibration", "inputs", "months", "notes"]
 _ENTRY_SETS = [("all", "All pairs"), ("monday_eligible", "Open at a Monday 9am checkpoint"),
                ("short_lived", "Open only between checkpoints")]
 _MONTH_TEXT = {date(2026, 9, 1): "Sep 2026", date(2026, 10, 1): "Oct 2026",
@@ -805,11 +863,13 @@ def _expected_entry_rows(results, kinds) -> list[list[str]]:
 def _expected_history(results, kind) -> list[list[str]]:
     """One model's month-by-month rows, worked out from the fixture's own entries."""
     rows = []
-    for month, ratio, brier, hours, pairs, events, calibration, calibrated in \
-            results.history[kind]:
+    reversed_text = {"kept": "No", "reversed": "Yes", "fixed": "Can't reverse", None: ""}
+    for (month, ratio, brier, hours, pairs, events, calibration, calibrated), check in zip(
+            results.history[kind], results.month_checks[kind], strict=True):
         rows.append([_MONTH_TEXT[month], "n/a" if ratio is None else f"{ratio:.2f}",
                      "n/a" if brier is None else f"{brier:.3f}", f"{hours:,}", f"{pairs:,}",
-                     f"{events:,}", f"{calibration:,}", "Yes" if calibrated else "No"])
+                     f"{events:,}", f"{calibration:,}", "Yes" if calibrated else "No",
+                     reversed_text[check[4]]])
     return rows
 
 
@@ -817,6 +877,150 @@ class TestLowerSections:
     def test_every_section_is_on_the_page_in_order(self, pages):
         for name in ("band", "model", "none", "two"):
             assert re.findall(r'<section id="sec-([a-z]+)">', pages[name]) == _SECTION_IDS
+
+    # ── Models against Kalshi's price ──
+
+    def test_the_price_section_scores_every_forecast_on_the_purchases_and_the_hours(self, pages):
+        found = fx.model_results(saved="band").yardstick
+        section = _section(pages["band"], "price")
+        assert _headings(section) == [
+            "On the purchases your settings would have made",
+            "Without the first hour's purchases", "On every tested hour", "Monthly k"]
+        tables = _tables(section)
+        assert len(tables) == 4
+        names = ["Kalshi's price", "Monthly k", "Your saved k", "Logit", "Random forest",
+                 "XGBoost", "Neural network"]
+        for table, comparison in zip(
+                tables, (found.purchases, found.without_first, found.hours), strict=False):
+            assert [c.text for c in table[0]] == [
+                "Forecast", "Log loss", "Against the price", "Brier score", "Against the price",
+                "Accuracy ratio", "Against the price", "Average miss"]
+            assert [row[0].text for row in table[1:]] == names
+            # The price is what the others are compared with, so it has no difference
+            assert [table[1][at].text for at in (2, 4, 6)] == ["", "", ""]
+            for row, forecast in zip(table[2:], found.forecasts[1:], strict=True):
+                scores = comparison.scores[forecast]
+                assert row[1].text == f"{scores['log_loss']:.3f}"
+                value, low, high = scores["against"]["log_loss"]
+                assert row[2].text == f"{value:+.3f} ({low:+.3f} to {high:+.3f})"
+                assert row[7].text == f"{100 * scores['average_gap']:+.1f}%"
+        text = _visible_text(section)
+        assert "Scored: 180 rows from 180 events; 74.4% of them paid." in text
+        assert "Left out for every forecast, because a model had none there: 3." in text
+        assert "24 of them fall in the first hour of the test" in text
+
+    def test_the_price_section_says_what_picked_the_purchases(self, pages):
+        band = _visible_text(_section(pages["band"], "price"))
+        assert ("a k of 0.75, a gap between the YES asks of 20 to 80 cents and no contract "
+                "closing within 7 days, and the exclusions you saved") in band
+        assert "Your saved k is the same with the single k you saved, 0.75." in band
+        assert "is saved, but the single k" not in band
+        model = _visible_text(_section(pages["model"], "price"))
+        assert ("a gap between the YES asks of 0 to 100 cents and no limit on how soon a "
+                "contract closes") in model
+        assert "A model (XGBoost) is saved, but the single k of 0.75 picks these" in model
+        assert "The gap limits and closing rule are the ones model mode trades with" in model
+        # At My rules the model keeps the person's own limits, so nothing on the
+        # page may say that every gap and any closing day is allowed
+        mine = _visible_text(_section(pages["my_rules"], "price"))
+        assert ("a gap between the YES asks of 20 to 80 cents and no contract closing within "
+                "7 days") in mine
+        assert "A model (XGBoost) is saved, but the single k of 0.75 picks these" in mine
+        assert "which allow every gap and any closing day" in model
+        assert "every gap" not in mine and "any closing day" not in mine
+
+    def test_the_tier_floors_and_k_by_days_are_named(self, tmp_path):
+        results = fx.model_results(saved="band")
+        rules = {**results.yardstick.rules, "tier_floors": True, "not_used": "k_by_days"}
+        results.yardstick = dataclasses.replace(results.yardstick, rules=rules)
+        text = _visible_text(_section(_build(tmp_path / "x.html", results), "price"))
+        assert "20 to 80 cents, the tier floors and no contract closing within 7 days" in text
+        assert "K by days is saved, but the single k of 0.75 picks these purchases" in text
+
+    def test_with_nothing_saved_the_price_section_says_why_there_are_no_purchases(self, pages):
+        section = _section(pages["none"], "price")
+        assert _headings(section) == ["On the purchases your settings would have made",
+                                      "On every tested hour", "Monthly k"]
+        text = _visible_text(section)
+        assert ("There are no purchases to score: no live settings are saved, so there are no "
+                "rules to pick purchases by.") in text
+        assert "Your saved k" not in text
+
+    def test_each_month_s_k_and_why_it_is_1(self, pages):
+        months = _tables(_section(pages["band"], "price"))[-1]
+        assert [c.text for c in months[0]] == ["Month", "Monthly k", "Average gap", "Share lost",
+                                               "Training pairs", "Note"]
+        assert [c.text for c in months[1]] == ["Sep 2026", "0.79", "0.310", "24.5%", "1,812", ""]
+        assert [c.text for c in months[-1]] == [
+            "Dec 2026", "1.00", "0.310", "0.0%", "2,236", "Set to 1: no training pair lost"]
+
+    def test_the_kinds_with_no_results_are_named_as_not_compared(self, pages):
+        text = _visible_text(_section(pages["two"], "price"))
+        assert ("Not compared, because they have no results: XGBoost, Neural network." in text)
+        assert "Not compared" not in _visible_text(_section(pages["band"], "price"))
+
+    def test_without_a_comparison_the_price_section_says_so(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.yardstick = None
+        section = _section(_build(tmp_path / "x.html", results), "price")
+        assert _notes(section) == ["The models were not compared with Kalshi's price, so there "
+                                   "is nothing to show here."]
+
+    # ── Old events against new events ──
+
+    def test_the_learned_section_shows_each_month_three_ways(self, pages):
+        results = fx.model_results(saved="band")
+        section = _section(pages["band"], "learned")
+        assert _headings(section) == ["Every month together", "Logit", "Random forest", "XGBoost",
+                                      "Neural network"]
+        total, *tables = _tables(section)
+        assert len(tables) == len(config.MODEL_KINDS)
+        assert [c.text for c in total[0]] == ["Model", "Learned from", "New month", "New events"]
+        for row, table, kind in zip(total[1:], tables, config.MODEL_KINDS, strict=True):
+            checks = results.month_checks[kind]
+            # Every hour counts the same, so the average is that of all the hours together
+            for at, cell in enumerate(row[1:], start=1):
+                hours = sum(check[at][0] for check in checks)
+                want = sum(check[at][0] * (check[at][2][0] - check[at][3][0])
+                           for check in checks if check[at][0]) / hours
+                assert cell.text == f"{want:+.3f}"
+            assert [c.text for c in table[0]] == [
+                "Month", "Hours scored", "Hours", "Events", "Log loss", "Price's log loss",
+                "Brier score", "Price's Brier score", "Accuracy ratio", "Price's accuracy ratio"]
+            assert len(table) == 1 + 3 * len(fx.MONTHS)
+            assert [r[1].text for r in table[1:4]] == ["Learned from", "New month", "New events"]
+            month, learned, new, _unseen, _ranking = checks[0]
+            assert [c.text for c in table[1]] == [
+                "Sep 2026", "Learned from", f"{learned[0]:,}", f"{learned[1]:,}",
+                f"{learned[2][0]:.3f}", "0.548", "0.094", "0.183", "0.81", "0.12"]
+            assert table[2][2].text == f"{new[0]:,}" and month == fx.MONTHS[0]
+            # December has no hour on a new event, and a score that cannot be worked out is n/a
+            assert [c.text for c in table[-1][2:]] == ["0", "0"] + ["n/a"] * 6
+            assert table[3][8].text == "n/a"
+        assert total[1][1].text.startswith("-") and total[1][3].text.startswith("+")
+
+    def test_a_month_counts_by_its_hours_in_the_average_of_every_month(self):
+        # 100 hours 0.10 better than the price and 300 hours 0.10 worse are 0.05 worse
+        # together. A month with no hour on a new event, or no score, is left out
+        def month(hours, model, price=0.60):
+            """One set of figures: its hours, one event and the two log losses."""
+            return hours, 1, (model, None, None), (price, None, None)
+
+        none = month(0, None, None)
+        averages = model_page._learned_averages((
+            (fx.MONTHS[0], month(100, 0.50), month(100, 0.50), none, "kept"),
+            (fx.MONTHS[1], month(300, 0.70), month(100, 0.80), none, "kept")))
+        assert averages == [pytest.approx(0.05), pytest.approx(0.05), None]
+
+    def test_the_learned_section_names_a_kind_with_no_checks_and_says_when_there_are_none(
+            self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.month_checks["xgboost"]
+        text = _visible_text(_section(_build(tmp_path / "x.html", results), "learned"))
+        assert "No scores on the hours it learned from for XGBoost." in text
+        results.month_checks = {}
+        assert _notes(_section(_build(tmp_path / "y.html", results), "learned")) == [
+            "No model was scored on the hours it learned from, so there is nothing to show here."]
 
     # ── Hourly entry check ──
 
@@ -1004,17 +1208,32 @@ class TestLowerSections:
         for rows, kind in zip(tables, config.MODEL_KINDS, strict=False):
             assert [c.text for c in rows[0]] == [
                 "Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
-                "Training events", "Calibration events", "Calibrated"]
+                "Training events", "Calibration events", "Calibrated", "Ranking reversed"]
             assert [[c.text for c in row] for row in rows[1:]] == _expected_history(results,
                                                                                     kind)
-            assert [c.css for c in rows[0]] == [""] + ["num"] * 6 + [""]
+            assert [c.css for c in rows[0]] == [""] + ["num"] * 6 + ["", ""]
         # Neural network's September model was not calibrated
-        assert tables[3][1][-1].text == "No" and tables[3][2][-1].text == "Yes"
+        assert [c.text for c in tables[3][1][-2:]] == ["No", ""]
+        assert [c.text for c in tables[3][2][-2:]] == ["Yes", "No"]
+
+    def test_a_month_whose_ranking_calibration_reversed_is_marked(self, pages, tmp_path):
+        section = _section(pages["band"], "months")
+        assert [row[-1].text for row in _tables(section)[1][1:]] == ["No", "No", "Yes", "No"]
+        marked = [note for note in _notes(section) if "Calibration reversed" in note]
+        assert len(marked) == 1 and "ranking in: Nov 2026." in marked[0]
+        results = fx.model_results(saved="band")
+        results.month_checks["logit"] = tuple(
+            (*check[:4], "fixed") for check in results.month_checks["logit"])
+        del results.month_checks["xgboost"]
+        assert not backtester.model_results_problems(results)
+        tables = _tables(_section(_build(tmp_path / "x.html", results), "months"))
+        assert {row[-1].text for row in tables[0][1:]} == {"Can't reverse"}
+        assert {row[-1].text for row in tables[2][1:]} == {"n/a"}
 
     def test_by_month_headers_say_what_the_training_counts_are(self, pages):
         rows = _tables(_section(pages["band"], "months"))[0]
         assert [bool(c.title) for c in rows[0]] == [False, False, False, True, True, True, True,
-                                                   True]
+                                                   True, True]
         notes = _notes(_section(pages["band"], "months"))
         assert "newest events kept back from its training to calibrate it" in notes[0]
 
@@ -1089,6 +1308,32 @@ class TestLowerSections:
         section = _section(_build(tmp_path / "y.html", results), "notes")
         assert "about" not in section and "Pairs on one event settle together" in section
 
+    def test_each_change_to_training_that_was_on_is_named(self, tmp_path, pages):
+        results = fx.model_results(saved="band")
+        assert "Switched on when" not in pages["band"]
+        results.changes = tuple(config.MODEL_CHANGES)
+        assert not backtester.model_results_problems(results)
+        section = html.unescape(_section(_build(tmp_path / "x.html", results), "notes"))
+        for what in config.MODEL_CHANGES.values():
+            assert f"Switched on when these models were trained: {what}" in section
+
+    def test_the_page_says_which_events_calibrate_the_models(self, tmp_path, pages):
+        assert "It is calibrated on its newest events, then" in _section(pages["band"], "notes")
+        results = fx.model_results(saved="band")
+        results.changes = ("all_events",)
+        page = _build(tmp_path / "x.html", results)
+        assert "It is calibrated on every event it learned from, then" in _section(page, "notes")
+        assert ("Calibration events are every event it learned from (or, in a month with too few, "
+                "the newest ones" in _notes(_section(page, "months"))[0])
+
+    def test_the_page_says_what_counts_once(self, tmp_path, pages):
+        assert "hours only. Every row counts equally, and" in _section(pages["band"], "notes")
+        results = fx.model_results(saved="band")
+        results.changes = ("sized_to_events",)
+        section = _section(_build(tmp_path / "x.html", results), "notes")
+        assert "Each pair counts about once, however many hours it was open, and" in section
+        assert "Every row counts equally" not in section
+
     def test_the_final_model_files_are_listed_and_not_said_to_trade(self, pages):
         results = fx.model_results(saved="band")
         section = _section(pages["band"], "notes")
@@ -1105,6 +1350,39 @@ class TestLowerSections:
         assert lead.endswith("A live run trades with one only once it is picked under Model "
                              "on the dashboard's Trading tab and saved.")
         assert "traded" not in section.lower()
+
+    def test_the_average_is_shown_like_a_fifth_model(self, pages):
+        page = pages["five"]
+        for block in _blocks(page).values():
+            if block.kind == "view":
+                for table in _tables(block.html):
+                    assert [cell.parts[0] for cell in table[0]][5] == "Equal average"
+        assert model_page._column_style("Equal average") == ("#D55E00", "solid")
+        assert len(set(model_page._KIND_COLORS.values())) == len(model_page._KIND_COLORS)
+        assert set(model_page._KIND_COLORS) == set(config.MODEL_FILE_KINDS)
+        # Its own table of months, whose last column is empty and says why
+        months = _section(page, "months")
+        assert _headings(months)[:5] == list(config.MODEL_NAMES.values())
+        table = _tables(months)[4]
+        assert table[0][8].title == model_page.MONTHS_TIP_AVERAGE
+        assert _tables(months)[0][0][8].title == model_page.MONTHS_TIPS[8]
+        assert [row[8].text for row in table[1:]] == [""] * len(fx.MONTHS)
+        # It has no heaviest columns of its own, and says so
+        assert "Equal average" in _section(page, "inputs")
+        assert [row[0].text for row in _tables(_section(page, "notes"))[0][1:]] == list(
+            config.MODEL_NAMES.values())
+
+    def test_an_average_that_is_off_is_not_mentioned(self, pages):
+        for name in ("band", "two", "empty"):
+            assert "Equal average" not in pages[name], name
+
+    def test_a_saved_average_that_is_off_says_so(self, tmp_path):
+        results = fx.model_results(saved="model")
+        results.saved_model_kind = "equal_average"
+        page = _build(tmp_path / "x.html", results)
+        assert ("Your saved settings trade the Equal average model, which has no results here. "
+                "Reason: The average of the four models was not switched on for this run."
+                ) in unescape(page)
 
     def test_the_kinds_with_no_results_are_always_listed(self, pages):
         for name, kinds in (("two", ["XGBoost", "Neural network"]),
@@ -1126,8 +1404,11 @@ class TestLowerSections:
         results.first_month = None
         results.history = dict.fromkeys(results.history, ())
         results.settle_dropped = {}
-        # With no tested month nothing was replayed for the Backtest tab either
-        results.cap_replays = results.held_rebalance = None
+        results.month_checks = {}
+        # With no tested month nothing was replayed for the Backtest tab, or
+        # compared with Kalshi's price, either
+        results.cap_replays = results.held_rebalance = results.yardstick = None
+        results.rules_replays = None
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
         assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]

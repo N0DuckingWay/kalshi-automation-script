@@ -26,8 +26,14 @@ Purpose:
         "Band 20–80% · k 0.75", the spread band 20% to 80% with tier floors
         off and k 0.75), "category_k" ("Per-category k"), "model" (model
         mode with the XGBoost model, so XGBoost's column is the saved
-        settings and there is no column of their own) or None (nothing
+        settings and there is no column of their own), "my_rules" (the same
+        model at Model rules "My rules": it buys only the pairs the saved
+        band, 20% to 80%, and closing rule, 7 days, allow) or None (nothing
         saved, no column of their own).
+      - The models under the saved settings' own rules (rules_replays): each
+        trained kind from each month, on the pairs whose YES-ask gap lies in
+        the saved band. With "model" or None there are no rules to keep, so
+        it is the reason in words; with nothing trained it is None.
       - Kept settings: with settings saved, a 10% size cap, rebalancing on
         with a 5-cent minimum price movement, until 7 days before maturity
         and a 3-day wait after a trade, and the Sports category excluded;
@@ -79,6 +85,11 @@ Purpose:
         deadline plus 14 days falls after the last day of data), at a size
         set by the cap and the choice. held_rebalance is the kept settings'
         minimum price movement and wait after a trade.
+      - The yardstick, whenever something was trained: every forecast
+        compared with Kalshi's price on all the test hours and, unless
+        nothing is saved, on 180 purchases, 24 of them in the test's first
+        live run hour. December's k is 1, as if none of its training pairs
+        had lost.
 
 Dependencies:
     Imports kalshi_betting.backtester (BacktestTrade, SweepPoint,
@@ -127,8 +138,11 @@ START_BALANCE = 1_000.0
 BAND_NAME = "Band 20–80% · k 0.75"
 CATEGORY_K_NAME = "Per-category k"
 SAVED_MODEL_KIND = "xgboost"
-# The four choices of `saved`
-SAVED_CHOICES = ("band", "category_k", "model", None)
+# The choices of `saved`
+SAVED_CHOICES = ("band", "category_k", "model", "my_rules", None)
+# The band and closing rule a model at "My rules" keeps, by the saved choice
+OWN_RULES = {"band": ((0.2, 0.8), 7), "category_k": ((0.0, 1.0), None),
+             "my_rules": ((0.2, 0.8), 7)}
 # The Kalshi category the saved settings exclude
 EXCLUDED_CATEGORY = "Sports"
 # The run's single k, which every replay records (SweepPoint.k)
@@ -260,13 +274,14 @@ BETS = (
 # trades the rest at (contracts = round(Bet.contracts x size)); "saved" is
 # the saved settings' own column, which skips the two pairs under its band
 COLUMN_SKIPS = {"logit": {2, 7}, "random_forest": {4, 10}, "xgboost": {1, 8},
-                "neural_network": {5, 9, 11}, "saved": {0, 6}}
+                "neural_network": {5, 9, 11}, "saved": {0, 6}, "equal_average": {4, 10}}
 COLUMN_SIZES = {"logit": 1.0, "random_forest": 1.3, "xgboost": 1.6, "neural_network": 0.7,
-                "saved": 1.0}
+                "saved": 1.0, "equal_average": 1.1}
 # Each model column's made-up forecast of a pair: the pair's cost (A's YES
 # ask plus B's NO ask) plus this edge, in dollars, which beats the cost plus
 # the fee per pair of every bet, so the model would buy each one
-MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_network": 0.045}
+MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_network": 0.045,
+               "equal_average": 0.05}
 # The per-category k column's k for each category
 CATEGORY_KS = {"Crypto": 0.8, "Economics": 0.7, "Politics": 0.75, "Sports": 0.75,
                "Science and Technology": 0.7, "Companies": 0.7, "Climate and Weather": 0.8}
@@ -417,7 +432,8 @@ def _trade(bet: Bet, size: float, *, kalshi_category: str | None,
         interval_discount=interval_discount)
 
 
-def _replay(column: str, start: date, kept: dict, saved: str | None
+def _replay(column: str, start: date, kept: dict, saved: str | None,
+            own_band: tuple[float, float] | None = None
             ) -> tuple[backtester.SweepPoint, int]:
     """
     Build one column's replay from a From month's first day, the saved exclusions applied.
@@ -428,13 +444,18 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
         kept (dict): The kept settings (ModelResults.kept_settings).
         saved (str | None): The saved choice, which sets the saved column's
             band, k and category k.
+        own_band (tuple[float, float] | None): For a model under the saved
+            settings' own rules, the YES-ask gaps it may buy at; None
+            (default) for all pairs.
 
     Returns:
         tuple[backtester.SweepPoint, int]: The replay, and how many trades
             the exclusions dropped from it.
     """
     bets = [bet for number, bet in enumerate(BETS)
-            if number not in COLUMN_SKIPS[column] and bet.entry >= start]
+            if number not in COLUMN_SKIPS[column] and bet.entry >= start
+            and (own_band is None
+                 or own_band[0] <= round(bet.yes_ask_b - bet.yes_ask_a, 4) <= own_band[1])]
     kept_bets = [bet for bet in bets if bet.category not in kept["exclude_categories"]]
     per_category = column == "saved" and saved == "category_k"
     trades = []
@@ -456,7 +477,8 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
                           t.total_cost / value_on[t.entry_date - timedelta(days=1)], 4))
               for t in trades]
     rebalance = kept["rebalance"]
-    band = (0.2, 0.8) if column == "saved" and saved == "band" else (0.0, 1.0)
+    band = own_band or (
+        (0.2, 0.8) if column == "saved" and saved == "band" else (0.0, 1.0))
     digest = (hashlib.sha256(b"model_results_fixture per-category k table").hexdigest()
               if per_category else None)
     # The backtest's own record of one simulated run, which a view's replays hold
@@ -471,6 +493,35 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
         rebalance_waits=() if rebalance else None, daily_rebalance=rebalance,
         category_k_digest=digest)
     return point, len(bets) - len(kept_bets)
+
+
+def _rules_replays(trained: tuple[str, ...], saved: str | None, kept: dict
+                   ) -> backtester.ModelRulesReplays | str | None:
+    """
+    Build every trained kind's replay under the saved settings' own rules, or say why there is none.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        saved (str | None): The saved choice.
+        kept (dict): The kept settings.
+
+    Returns:
+        backtester.ModelRulesReplays | str | None: ModelResults.rules_replays.
+    """
+    if not trained:
+        return None
+    if saved not in OWN_RULES:
+        return "nothing is saved" if saved is None else "the saved model buys from all pairs"
+    band, close = OWN_RULES[saved]
+    built = {start: {config.MODEL_NAMES[kind]: _replay(kind, start, kept, saved, band)
+                     for kind in trained} for start in MONTHS}
+    # The layout's own record of these replays, by From month and column
+    return backtester.ModelRulesReplays(
+        spread_band=band, buy_min_days_to_close=close, tier_floors_dropped=False,
+        replays={start: {name: point for name, (point, _) in row.items()}
+                 for start, row in built.items()},
+        trades_excluded={start: {name: count for name, (_, count) in row.items()}
+                         for start, row in built.items()})
 
 
 def _cap_replay(kind: str, cap: float, choice: tuple[str, bool, int | None], kept: dict
@@ -663,7 +714,7 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
     keys = trained + (("saved",) if saved_name else ())
     columns = tuple(config.MODEL_NAMES[kind] for kind in trained) + (
         (saved_name,) if saved_name else ())
-    slots = tuple(config.MODEL_KINDS.index(kind) for kind in trained) + (
+    slots = tuple(_slot(kind) for kind in trained) + (
         (len(config.MODEL_KINDS),) if saved_name else ())
     views = {}
     for month, start in enumerate(MONTHS):
@@ -682,6 +733,21 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
                 columns=columns, metrics=_metrics(columns, slots, month, row_set),
                 replays=dict(replays), trades_excluded=dict(excluded), not_measured=())
     return views
+
+
+def _slot(kind: str) -> int:
+    """
+    Say which of the made-up lists of four figures a kind reads.
+
+    Args:
+        kind (str): One of config.MODEL_FILE_KINDS.
+
+    Returns:
+        int: Its place in config.MODEL_KINDS; the average reads Random
+            forest's figures.
+    """
+    return config.MODEL_KINDS.index("random_forest" if kind == config.MODEL_AVERAGE_KIND
+                                    else kind)
 
 
 def _entry_check(slot: int) -> dict:
@@ -791,6 +857,120 @@ def _history(kind: str, slot: int) -> tuple:
         for month, start in enumerate(MONTHS))
 
 
+def _month_checks(kind: str, slot: int) -> tuple:
+    """
+    Make up one kind's scores on the hours it learned from and on each new month.
+
+    The model is far better than the price on the hours it learned from and
+    a little worse on new events, as a model that memorizes its events is.
+
+    Args:
+        kind (str): The kind.
+        slot (int): Its place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.month_checks[kind].
+    """
+    entries = []
+    for (start, ratio, brier, rows, _pairs, events, _kept, calibrated) in _history(kind, slot):
+        # The first month has no event that was also trained on
+        unseen = rows if start == MONTHS[0] else rows - 1_200 if rows > 1_200 else 0
+        loss = round(0.52 + 0.01 * slot, 4)
+        entries.append((
+            start, (150_000 + 10 * slot, events, (round(0.31 - 0.02 * slot, 4), 0.094, 0.81),
+                    (0.548, 0.183, 0.12)),
+            (rows, 96, (loss, brier, ratio), (0.531, 0.171, 0.14)),
+            (unseen, 71 if unseen else 0,
+             (round(loss + 0.03, 4), round(brier + 0.01, 4), None) if unseen else (None,) * 3,
+             (0.534, 0.172, 0.13) if unseen else (None,) * 3),
+            # Random forest's November model was wrong on the events kept back
+            None if not calibrated or kind == config.MODEL_AVERAGE_KIND else
+            "reversed" if kind == "random_forest" and start == MONTHS[2] else "kept"))
+    return tuple(entries)
+
+
+# Each forecast's made-up scores on the yardstick's purchases: the log loss,
+# the Brier score, the accuracy ratio and the average forecast less the share paid
+_YARDSTICK_BASES = {
+    "price": (0.552, 0.186, 0.110, -0.021), "month_k": (0.541, 0.182, 0.114, 0.034),
+    "saved_k": (0.546, 0.184, 0.110, 0.048), "logit": (0.561, 0.189, 0.171, 0.012),
+    "random_forest": (0.533, 0.179, 0.236, -0.008), "xgboost": (0.571, 0.193, 0.204, 0.027),
+    "neural_network": (0.598, 0.201, 0.095, 0.061),
+    "equal_average": (0.540, 0.181, 0.198, 0.023)}
+
+
+def _comparison(forecasts: tuple[str, ...], rows: int, events: int, left_out: int,
+                worse: float = 0.0) -> backtester.ForecastComparison:
+    """
+    Make up one comparison of the yardstick's forecasts.
+
+    Args:
+        forecasts (tuple[str, ...]): The forecasts, in order.
+        rows (int): The rows scored.
+        events (int): Their events.
+        left_out (int): The rows left out for every forecast.
+        worse (float): Added to every log loss and Brier score.
+
+    Returns:
+        backtester.ForecastComparison: The comparison, each difference taken
+            from its own scores.
+    """
+    price = _YARDSTICK_BASES["price"]
+    scores = {}
+    for name in forecasts:
+        loss, brier, ratio, gap = _YARDSTICK_BASES[name]
+        against = {}
+        for score, value, base, width in (("log_loss", loss, price[0], 0.03),
+                                          ("brier_score", brier, price[1], 0.01),
+                                          ("accuracy_ratio", ratio, price[2], 0.12)):
+            # The price's difference from itself is 0, with nothing either side
+            width = 0.0 if name == "price" else width
+            difference = round(value - base, 4)
+            against[score] = (difference, round(difference - width, 4),
+                              round(difference + width, 4))
+        scores[name] = {"log_loss": round(loss + worse, 4),
+                        "brier_score": round(brier + worse, 4), "accuracy_ratio": ratio,
+                        "average_gap": gap, "against": against}
+    return backtester.ForecastComparison(rows=rows, events=events, left_out=left_out,
+                                         share_paid=0.744, scores=scores)
+
+
+def _yardstick(kinds: tuple[str, ...], saved: str | None) -> backtester.ModelYardstick:
+    """
+    Make up the yardstick: every forecast compared with Kalshi's price.
+
+    Args:
+        kinds (tuple[str, ...]): The trained kinds.
+        saved (str | None): The saved choice.
+
+    Returns:
+        backtester.ModelYardstick: Its months' ks, every test hour and,
+            unless nothing is saved, the purchases.
+    """
+    forecasts = tuple(name for name in config.MODEL_YARDSTICK_NAMES
+                      if saved is not None or name != "saved_k") + kinds
+    months = tuple(
+        (start, k, 0.31, share, pairs, hours, why) for start, (k, share, pairs, hours, why)
+        in zip(MONTHS, ((0.79, 0.2449, 1_812, 402_118, None), (0.76, 0.2356, 1_955, 440_902, None),
+                        (0.81, 0.2511, 2_104, 481_377, None),
+                        (1.0, 0.0, 2_236, 520_016, "no training pair lost")), strict=True))
+    hours = _comparison(forecasts, 45_880, 212, 0, 0.004)
+    if saved is None:
+        return backtester.ModelYardstick(
+            forecasts=forecasts, months=months, hours=hours,
+            why_no_purchases="no live settings are saved, so there are no rules to pick "
+                             "purchases by")
+    model = saved == "model"
+    return backtester.ModelYardstick(
+        forecasts=forecasts, months=months, hours=hours,
+        purchases=_comparison(forecasts, 180, 180, 3),
+        without_first=_comparison(forecasts, 156, 156, 3, 0.002), first_hour_purchases=24,
+        rules={"k": RUN_K, "spread_band": (0.0, 1.0) if model else (0.2, 0.8),
+               "tier_floors": False, "buy_min_days_to_close": None if model else 7,
+               "not_used": {"category_k": "category_k", "model": SAVED_MODEL_KIND,
+                            "my_rules": SAVED_MODEL_KIND}.get(saved)})
+
+
 def _final_model(kind: str) -> tuple:
     """
     Name one kind's final model file: its name, a SHA-256 of fixed text, and its dates.
@@ -816,10 +996,12 @@ def model_results(*, saved: str | None = "band",
         saved (str | None): The saved settings: "band" (a column named
             BAND_NAME), "category_k" (a column named CATEGORY_K_NAME),
             "model" (model mode with SAVED_MODEL_KIND, no column of their
-            own) or None (nothing saved).
+            own), "my_rules" (the same under the saved band and closing
+            rule) or None (nothing saved).
         trained (tuple[str, ...]): The kinds that were trained, any of
-            config.MODEL_KINDS in any order; the rest go to not_trained with
-            a reason. () trains nothing: no views and no tested month.
+            config.MODEL_FILE_KINDS in any order; the rest of the four go to
+            not_trained with a reason. () trains nothing: no views and no
+            tested month.
         cap_replays (bool): Whether the Backtest tab's model replays
             (cap_replays and held_rebalance) are filled: True (default)
             fills them whenever some kind was trained; False leaves both
@@ -835,25 +1017,30 @@ def model_results(*, saved: str | None = "band",
     """
     if saved not in SAVED_CHOICES:
         raise ValueError(f"saved must be one of {SAVED_CHOICES}, not {saved!r}")
-    unknown = [kind for kind in trained if kind not in config.MODEL_KINDS]
+    unknown = [kind for kind in trained if kind not in config.MODEL_FILE_KINDS]
     if unknown:
         raise ValueError(f"not model kinds: {unknown}")
-    kinds = tuple(kind for kind in config.MODEL_KINDS if kind in trained)
+    kinds = tuple(kind for kind in config.MODEL_FILE_KINDS if kind in trained)
     saved_name = {"band": BAND_NAME, "category_k": CATEGORY_K_NAME}.get(saved)
     kept = _kept_settings(saved)
     views = _views(kinds, saved, saved_name, kept)
-    slot = {kind: config.MODEL_KINDS.index(kind) for kind in kinds}
+    slot = {kind: _slot(kind) for kind in kinds}
     # The Backtest tab's model replays, only beside views
     filled = cap_replays and bool(kinds)
     # The layout's whole results, which backtester.model_results_problems checks
     return backtester.ModelResults(
         saved_name=saved_name,
-        saved_model_kind=SAVED_MODEL_KIND if saved == "model" else None,
+        saved_model_kind=SAVED_MODEL_KIND if saved in ("model", "my_rules") else None,
+        saved_model_rules=(config.MODEL_RULES_MINE if saved == "my_rules"
+                           else config.MODEL_RULES_ALL),
+        rules_replays=_rules_replays(kinds, saved, kept),
         saved_read_on=None if saved is None else SAVED_READ_ON,
         kept_settings=kept, views=views,
         entry_check={kind: _entry_check(slot[kind]) for kind in kinds},
         calibration={kind: _calibration(slot[kind]) for kind in kinds},
-        importance={kind: _importance(slot[kind]) for kind in kinds},
+        # The average lists no heaviest columns of its own
+        importance={kind: _importance(slot[kind]) for kind in kinds
+                    if kind != config.MODEL_AVERAGE_KIND},
         history={kind: _history(kind, slot[kind]) for kind in kinds},
         settle_dropped=({start: {"yes/yes": 3 + month, "no/no": 11 + 2 * month,
                                  "no/yes": 2 + month % 2}
@@ -866,4 +1053,6 @@ def model_results(*, saved: str | None = "band",
                      for kind in config.MODEL_KINDS if kind not in kinds},
         cap_replays=_cap_replays(kinds, kept) if filled else None,
         held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
-                        else None))
+                        else None),
+        yardstick=_yardstick(kinds, saved) if kinds else None,
+        month_checks={kind: _month_checks(kind, slot[kind]) for kind in kinds})

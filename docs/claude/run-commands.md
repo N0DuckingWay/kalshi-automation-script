@@ -74,9 +74,9 @@ python3 -m kalshi_betting.main --mode prod --dry-run --result-file /tmp/run_resu
 
 # Production dry run replaying the live rule as it stood before the 2026-09-27
 # decision, for this run only (for time-series pairs, the only kind the bot trades).
-# It gives all seventeen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
+# It gives all eighteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
 # --rebalance-wait-days 7, --no-sell, --no-buy-min-days-to-close, --pair-choice widest, --no-k-by-days, --no-category-k
-# and --no-model too, so a saved "yes", a
+# and --no-model too, which also sets Model rules back to all pairs, so a saved "yes", a
 # saved sell level, a saved "Skip if closing within", a saved per-category k table or a saved model does not leak into a
 # replay of a rule that never rebalanced, sold, skipped a market for closing soon or sized at more than one k (and a saved
 # model would make the run exit 2); --no-rebalance clears the saved minimum
@@ -246,7 +246,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
 # Model mode for this run only: each time-series pair would be sized, added to and trimmed at
 # a trained model's chance of paying, in place of k. Give the model pin's JSON text in one
 # argument, {"kind": ..., "file": ..., "digest": ...} (config.model_pin_from_json reads it; text
-# that is not such a pin exits 2). It sets the seven toggles config.MODEL_FIXED_TOGGLES holds fixed
+# that is not such a pin exits 2). It sets the seven toggles config.model_fixed_toggles holds fixed
 # (tier floors off, spread band 0-1, no sell level or minimum of days, "Skip if closing within"
 # off, per-category k off) before the other flags, and a flag that gives one of those another
 # value exits 2 naming it. Without --dry-run a production run in model mode trades real
@@ -258,6 +258,15 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
 # start --mode, or --no-m, which also starts --no-min-price-move) exits 2 as ambiguous
 python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'
 python3 -m kalshi_betting.main --mode prod --dry-run --no-model
+# Model rules for this run only: my_rules = the model buys only pairs inside the spread band that
+# "Skip if closing within" allows (both saved, or given with their own flags); all_pairs = every
+# pair it gives a chance, which lifts both rules. With my_rules saved, --model keeps the saved band
+# and closing rule. my_rules without a model exits 2. Tier floors stay off either way. A model
+# saved at all_pairs was saved with the band 0 to 1 and no closing rule, so over one my_rules
+# leaves no pair out (the run warns) unless --spread-min, --spread-max and
+# --buy-min-days-to-close are given too, as in the second command
+python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>' --model-rules my_rules
+python3 -m kalshi_betting.main --mode prod --dry-run --model-rules my_rules --spread-min 0.30 --spread-max 0.60 --buy-min-days-to-close 14
 
 # Live trading (either mode), only consider markets closing within 14 days from now.
 # Below the run's "Skip if closing within" days (say --max-horizon-days 5 under 7) no
@@ -661,6 +670,34 @@ python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 # when a new run starts. Exits 0 when it finished, whatever the answer, and 1 when it could not
 caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.sqlite --settings live_defaults.json
 
+# Test whether the switched-off changes to model training beat Kalshi's own price
+# (scripts/model_accuracy_test.py; its rules are in known-gotchas/pair-data-and-models.md, "The
+# accuracy test"). Train the models first (a full backtest, or python3 -m kalshi_betting.model_lab):
+# it needs a forecasts file made from this same pair database. Run it only when no backtest is
+# running; it does not check for one. It reads the three files and writes only to
+# model_accuracy_test/ in the repo root (gitignored; about 1 GB, most of it the copy of the
+# database). Keep five files there out of anything public: settings.json, tries.json and
+# main_try.json (they name your own settings), and purchases.csv and purchases_average.csv (every
+# purchase). The reports name no setting. No request to Kalshi, no order, and no saved model or setting changes.
+# Ctrl-C stops it at once, together with the processes that train for it, and the same command
+# carries on with what it had not finished. Exits 0 when it finished, whatever the answer, 1 when
+# it could not, and 130 after Ctrl-C. Its time on the real database has not been measured.
+# 1. For information only, not a try: train nothing and ask what the kept models would have added
+#    to the price (blend.md)
+python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --blend-only
+# 2. The main try: today's models beside the changed ones, January to November 2026 unless
+#    --first-month and --last-month say otherwise, two months at a time (--workers), with up to
+#    about 1.6 GB of memory each (main_try.md)
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite
+# 3. Only after the main try passed: try the average of the four changed models, which also has
+#    to beat the changed random forest clearly. It stops when the main try did not pass
+#    (average.md)
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --average
+# 4. Only after a try passed, and once about 150 events have settled since (about six months): the
+#    same model on those events alone. The day is the day of the try; add --average when the
+#    average was the one to use (new_events.md)
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --new-since 2026-12-31
+
 # Print, for each kind, the newest final model file in models/ that passes the model check
 # (config.check_model_pin: still the bytes the manifest lists, trained under the library
 # versions installed now) as a ready --model='{"kind": ..., "file": ..., "digest": ...}'
@@ -730,7 +767,7 @@ python3 -m kalshi_betting.data_pull --ignore-setting
 # in the project folder), and Run, the latest run's page,
 # shown once a run starts. The Trading tab opens
 # on the live defaults in force (with none
-# saved, the seed values); its dropdowns, Pair choice, K by days and the backtest bar's sixteen settings,
+# saved, the seed values); its dropdowns, Model rules, Pair choice, K by days and the backtest bar's sixteen settings,
 # propose other values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
 # latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
 # filter bar and the Trading tab follow each other. The
@@ -750,7 +787,7 @@ python3 -m kalshi_betting.data_pull --ignore-setting
 # saved-live-defaults paragraph under Key Patterns (--seed proposes Rebalance yes): with no
 # saved file, or a refused one, every live run exits 2. Confirm and trade (it saves first when the settings
 # change anything; with nothing changed it trades the saved defaults) and Dry run (no
-# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all seventeen
+# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all eighteen
 # toggles as flags, in its own session; each run's folder is under live_runs/, and its page,
 # /runs/<id>, opens in the Run tab. Confirm and save with nothing changed writes nothing
 # (/saved?unchanged=1), and /trade answers with a redirect to /confirm. Run it again

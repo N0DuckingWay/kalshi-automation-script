@@ -409,7 +409,7 @@ class TestNoPairsMsg:
 @pytest.fixture
 def pinned_config_toggles(monkeypatch, _isolate_live_defaults):
     """
-    Pin the seventeen live toggles and save them as this test's live defaults.
+    Pin the eighteen live toggles and save them as this test's live defaults.
 
     Through conftest's apply_pre_toggle_defaults, the one definition of their
     values, then save_config_live_defaults into the test's own path (requested
@@ -971,7 +971,8 @@ class TestLiveSettingsFlags:
         line = describe_live_settings(seen["settings"], seen["reference"])
         assert line.endswith(f"| per-category k off (default: on (table "
                              f"{saved.category_k.digest}, 1 category, k 0.80-0.80)) "
-                             "| model off | pair choice Widest gap | K by days off")
+                             "| model off | model rules All pairs | pair choice Widest gap | "
+                             "K by days off")
         assert line.count("(default:") == 1 and "unused" not in line
         # ... while the saved defaults, table on, note it
         assert f"| k {saved.interval_discount:g} (unused: per-category k on) |" in (
@@ -1268,7 +1269,8 @@ class TestLiveSettingsFlags:
                      "--buy-min-days-to-close", "--no-buy-min-days-to-close", "--pair-choice",
                      "--k-by-days", "--no-k-by-days",
                      "--exclude-category", "--no-exclude-category", "--exclude-tag", "--no-exclude-tag",
-                     "--category-k", "--no-category-k", "--model", "--no-model"):
+                     "--category-k", "--no-category-k", "--model", "--no-model",
+                     "--model-rules"):
             assert flag in out, flag
         # None of the flags the rebalance flags replaced is left, nor the
         # same-title cap's (hidden, and refused)
@@ -1276,7 +1278,7 @@ class TestLiveSettingsFlags:
                      "--same-title-size-cap"):
             assert gone not in out, gone
         # Every value flag defaults to the saved live defaults, never a config.py constant
-        assert out.count("default: the saved live defaults") == 18
+        assert out.count("default: the saved live defaults") == 19
         assert out.count("whatever the saved live defaults say") == 10
         # Model mode names the toggles it holds fixed, from the one definition,
         # in the "Live settings:" line's labels and words, and says it runs only
@@ -1287,8 +1289,10 @@ class TestLiveSettingsFlags:
         assert model_held == ("tier floors off, spread band none, sell at off, min days to "
                               "maturity any, skip if closing within off, per-category k off, "
                               "K by days off")
-        assert (f"Sets {model_held} for this run, before the other flags; a flag that gives "
-                "one of those another value is refused. A real-money run in model mode "
+        assert (f"Sets {model_held} for this run, before the other flags, but with Model rules "
+                "at my_rules (saved, or given with --model-rules) only tier floors off, sell at "
+                "off, min days to maturity any, per-category k off, K by days off; a flag that "
+                "gives one of those another value is refused. A real-money run in model mode "
                 "trades real money at the model's chances; a run whose model file is missing "
                 "or refused exits 2 before any request (default: the saved live defaults)") in out
         assert "Turn model mode off this run, whatever the saved live defaults say" in out
@@ -1459,6 +1463,8 @@ class TestLogLiveSettings:
         "model": (["--model", json.dumps(config.model_pin_to_json(make_model_pin()))],
                   "model XGBoost (file xgboost-20261216T093000Z-1a2b3c4d.joblib, fingerprint "
                   "1a2b3c4d\u2026) (default: off)"),
+        "model_rules": (["--model-rules", "my_rules"],
+                        "model rules My rules (default: All pairs)"),
         "pair_choice": (["--pair-choice", "expected"],
                         "pair choice Highest expected return (default: Widest gap)"),
         "k_by_days": (["--k-by-days", config.k_by_days_text(make_k_by_days())],
@@ -1468,8 +1474,10 @@ class TestLogLiveSettings:
     # Extra saved defaults a flag needs: a minimum of days needs a sell level,
     # a minimum price move and days to maturity need rebalancing on, a
     # table needs the tier floors off (the pinned toggles hold every other
-    # toggle it fixes at its value), and K by days needs its pair choice
+    # toggle it fixes at its value), Model rules' other choice needs a model,
+    # and K by days needs its pair choice
     _SAVED_FOR_FIELD = {"model": dict(config.MODEL_FIXED_TOGGLES),
+                        "model_rules": {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin()},
                         "sell_min_days": {"sell_at": 0.85},
                         "min_price_move": {"rebalance": True},
                         "rebalance_min_days_to_maturity": {"rebalance": True},
@@ -1485,7 +1493,7 @@ class TestLogLiveSettings:
         argv, mark = self._ONE_FLAG_PER_FIELD[field]
         if field in self._SAVED_FOR_FIELD:
             _save_live_defaults(**self._SAVED_FOR_FIELD[field])
-        if field == "model":
+        if field in ("model", "model_rules"):
             # The model loads without reading a file; the run reads candles
             # through the real CandleReads, which reads nothing before scoring
             monkeypatch.setattr(main, "model_live", SimpleNamespace(
@@ -4331,7 +4339,8 @@ class TestLiveSettingsReachEverySite:
         This checks that the nine are at their fixed values and that the
         toggles which differ from the reference are exactly every toggle a
         table leaves free, the table itself and tier floors, but model mode,
-        which is off on both (model mode holds per-category k off).
+        which is off on both (model mode holds per-category k off), and Model
+        rules, which only a model can move.
 
         Args:
             settings (LiveSettings): The run's settings, with a table.
@@ -4347,9 +4356,10 @@ class TestLiveSettingsReachEverySite:
         free = set(config.LIVE_TOGGLE_FIELDS) - set(config.CATEGORY_K_FIXED_TOGGLES)
         assert free == {"interval_discount", "size_cap", "rebalance",
                         "rebalance_min_days_to_maturity", "rebalance_wait_days", "category_k",
-                        "model", "pair_choice"}
+                        "model", "model_rules", "pair_choice"}
         assert settings.model is None and reference.model is None
-        assert differ == free - {"model"} | {"tier_floors"}
+        assert settings.model_rules == reference.model_rules == "all_pairs"
+        assert differ == free - {"model", "model_rules"} | {"tier_floors"}
 
     @staticmethod
     def _arg(call, index, keyword):
@@ -8722,7 +8732,7 @@ class TestRunProdSkipClosing:
                 + tuple(_fill_row(ticker, moment - timedelta(days=10)) for ticker in tickers))
 
     @staticmethod
-    def _run(monkeypatch, caplog, client, mode: str, **changes) -> tuple:
+    def _run(monkeypatch, caplog, client, mode: str, *, loaded=None, **changes) -> tuple:
         """
         Run one mode (a production dry run, or a dev run) with these settings.
 
@@ -8731,6 +8741,8 @@ class TestRunProdSkipClosing:
             caplog (pytest.LogCaptureFixture): Captures the run's log.
             client: The live-shape client.
             mode (str): "prod" or "dev".
+            loaded (model_live.LoadedModel | None): Keyword-only. The loaded
+                model handed to the run (model mode: changes must hold its pin).
             **changes: LiveSettings fields replaced in the pinned config's toggles.
 
         Returns:
@@ -8766,11 +8778,12 @@ class TestRunProdSkipClosing:
         caplog.clear()
         with caplog.at_level(logging.INFO):
             if mode == "prod":
-                code = main._run_prod(client, _args(dry_run=True), settings, reference)
+                code = main._run_prod(client, _args(dry_run=True), settings, reference,
+                                      model=loaded)
             else:
                 code = main._run_dev(
                     client, SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None),
-                    settings, reference)
+                    settings, reference, model=loaded)
         traded = [(r.spec.pair.market_a.ticker, r.spec.pair.market_b.ticker)
                   for r in captured["results"]]
         return code, searched, traded
@@ -12095,7 +12108,8 @@ def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings
     its value there, so when each side moves at least one of them, neither
     can hold a table and per-category k is off on both. Model mode likewise
     needs every toggle config.MODEL_FIXED_TOGGLES names at its value. Those
-    are the toggles left equal, and K by days when it is off on both, since
+    are the toggles left equal, with Model rules, which only a model can have
+    at "My rules", and K by days when it is off on both, since
     the tests that turn it on (_DAYS_SETTINGS) pass settings with it.
 
     Args:
@@ -12114,6 +12128,9 @@ def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings
                 and not _can_hold_a_model(reference)):
             assert settings.model is None and reference.model is None
             continue
+        if name == "model_rules" and settings.model is None and reference.model is None:
+            assert settings.model_rules == reference.model_rules == "all_pairs"
+            continue
         if name == "k_by_days" and settings.k_by_days is None:
             assert reference.k_by_days is None
             continue
@@ -12122,7 +12139,7 @@ def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings
 
 def _other_toggles(target: LiveSettings) -> LiveSettings:
     """
-    Build live defaults that differ from target in every one of the seventeen toggles.
+    Build live defaults that differ from target in every one of the eighteen toggles.
 
     All but five cases: a target that rebalances with no minimum price move, or
     with no days to maturity, meets defaults that do not rebalance, and so hold
@@ -12135,7 +12152,9 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
     mode off meets defaults with it off too, since defaults holding a model
     hold tier floors off and no table (config.MODEL_FIXED_TOGGLES), and a
     target that differs in both would hold a table, which holds tier floors
-    off too (TestModelModeLoads covers --no-model over a saved model). A
+    off too (TestModelModeLoads covers --no-model over a saved model); so
+    the defaults' Model rules are "All pairs", as are those of every target
+    that does not buy by its own rules. A
     target with a table, or a model, meets defaults with none. A target with
     K by days off meets defaults with it on wherever those can hold it (its
     pair choice is the other one, and they hold no table), and with it off
@@ -12209,6 +12228,9 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
             # Off on both: no target can differ from defaults holding a model
             # in every toggle (see above)
             assert other.model is None
+            continue
+        if name == "model_rules" and target.model_rules == "all_pairs":
+            assert other.model_rules == "all_pairs"
             continue
         if name == "k_by_days" and target.k_by_days is None and not with_days:
             assert other.k_by_days is None
@@ -12374,6 +12396,11 @@ _ARGV_TARGETS = {
         exclude_categories=("Economics",), exclude_tags=("Sports · Soccer",), rebalance=True,
         min_price_move=0.10, rebalance_min_days_to_maturity=7, rebalance_wait_days=2,
         model=make_model_pin("logit", "0f1e2d3c")),
+    # Model mode buying only by the run's own spread band and closing rule
+    "model-mode-my-rules": LiveSettings(
+        **config.model_fixed_toggles("my_rules"), interval_discount=0.75, size_cap=0.10,
+        spread_band=(0.1, 0.9), buy_min_days_to_close=7, rebalance=True,
+        model=make_model_pin(), model_rules="my_rules"),
     # The "Highest expected return" pair choice alone, beside a table, and
     # beside a model: no other setting holds it
     "highest-expected-return": dataclasses.replace(
@@ -12483,6 +12510,8 @@ class TestLiveSettingsArgv:
         else:
             assert config.model_pin_from_json(args.model) == target.model
             assert args.no_model is None and saved.model is None
+        # Model rules is always given, so a saved "My rules" never decides it
+        assert args.model_rules == target.model_rules
         # K by days is given either way: the values' text or the flag that
         # turns it off, so saved values never decide it
         if target.k_by_days is None:
@@ -12490,6 +12519,19 @@ class TestLiveSettingsArgv:
         else:
             assert args.k_by_days == config.k_by_days_text(target.k_by_days)
             assert args.no_k_by_days is None and saved.k_by_days is None
+
+    @pytest.mark.parametrize("target", _ARGV_TARGETS.values(), ids=_ARGV_TARGETS.keys())
+    def test_the_flags_win_over_a_saved_model_that_buys_by_my_rules(self, target):
+        # Such a file keeps a band and a closing rule beside its model: none
+        # of them may reach a run whose flags say otherwise
+        saved = config.save_live_defaults(LiveSettings(
+            **config.model_fixed_toggles("my_rules"), interval_discount=0.7, size_cap=0.15,
+            spread_band=(0.25, 0.75), buy_min_days_to_close=14,
+            model=make_model_pin("logit", "0f1e2d3c"), model_rules="my_rules"), source="")
+        parser = main._build_parser()
+        settings, reference = main._resolve_live_settings(
+            parser.parse_args(["--mode", "prod", *config.live_settings_argv(target)]), parser)
+        assert settings == target and reference == saved
 
     def test_the_round_trip_covers_k_by_days_on_either_side(self):
         # Two targets with it on, over defaults with none, and most targets
@@ -12566,16 +12608,18 @@ class TestLiveSettingsArgv:
             assert args.sell_at / 100 == target.sell_at
 
     @pytest.mark.parametrize("name", ["model-mode-on",
-                                      "model-mode-a-logit-rebalancing-with-exclusions"])
+                                      "model-mode-a-logit-rebalancing-with-exclusions",
+                                      "model-mode-my-rules"])
     def test_a_model_is_spelled_last_and_main_loads_it(
             self, monkeypatch, capsys, name):
         # The pin's compact JSON after "=", one argument, read back by the one
-        # strict reader as an equal pin
+        # strict reader as an equal pin, and then the pairs that model may buy
         target = _ARGV_TARGETS[name]
         argv = config.live_settings_argv(target)
-        assert argv[-1] == ("--model=" + json.dumps(config.model_pin_to_json(target.model),
+        assert argv[-2] == ("--model=" + json.dumps(config.model_pin_to_json(target.model),
                                                     separators=(",", ":")))
-        assert [flag for flag in argv if "model" in flag] == [argv[-1]]
+        assert argv[-1] == f"--model-rules={target.model_rules}"
+        assert [flag for flag in argv if "model" in flag] == argv[-2:]
         # The real-money run that command starts, and its dry run, each trade
         # the spelled settings with the model loaded
         config.save_live_defaults(_other_toggles(target), source="")
@@ -12633,8 +12677,91 @@ class TestModelModeLoads:
     the run; a file the loader refuses is exit 2, naming the problem, with
     nothing logged or requested.
     --model lays the toggles model mode holds fixed
-    (config.MODEL_FIXED_TOGGLES) over the saved defaults and keeps the rest;
-    --no-model turns a saved model off."""
+    (config.model_fixed_toggles) over the saved defaults and keeps the rest;
+    --no-model turns a saved model off. At Model rules "My rules", saved or
+    given with --model-rules, the spread band and "Skip if closing within"
+    are never among the toggles laid over."""
+
+    @staticmethod
+    def _own_rules(**changes) -> dict:
+        """The fields of saved defaults whose model buys only by their own band and closing rule."""
+        return {**config.model_fixed_toggles("my_rules"), "spread_band": (0.2, 0.8),
+                "buy_min_days_to_close": 7, "size_cap": 0.10, "model": make_model_pin(),
+                "model_rules": "my_rules", **changes}
+
+    @staticmethod
+    def _resolve(*flags: str) -> LiveSettings:
+        """The settings a production run with these flags trades, over the saved defaults."""
+        parser = main._build_parser()
+        settings, _reference = main._resolve_live_settings(
+            parser.parse_args(["--mode", "prod", *flags]), parser)
+        return settings
+
+    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
+                                      ["--mode", "prod", "--dry-run"]])
+    def test_a_saved_my_rules_run_keeps_its_band_and_closing_rule(self, monkeypatch, argv):
+        saved = _save_live_defaults(**self._own_rules())
+        seen = _main_with(monkeypatch, argv, model_live=_model_loader(lambda pin: None))
+        assert seen["code"] == EXIT_OK and seen["settings"] == saved
+        assert (seen["settings"].spread_band, seen["settings"].buy_min_days_to_close,
+                seen["settings"].model_rules) == ((0.2, 0.8), 7, "my_rules")
+
+    def test_the_model_flag_over_a_saved_my_rules_keeps_both(self):
+        saved = _save_live_defaults(**self._own_rules())
+        pin = make_model_pin("logit", "0f1e2d3c")
+        assert self._resolve("--model", _pin_json(pin)) == dataclasses.replace(saved, model=pin)
+
+    def test_the_model_flag_with_my_rules_keeps_both_and_drops_the_tier_floors(self):
+        saved = _save_live_defaults(tier_floors=True, spread_band=(0.2, 0.8),
+                                    buy_min_days_to_close=7, sell_at=0.85)
+        pin = make_model_pin()
+        settings = self._resolve("--model", _pin_json(pin), "--model-rules", "my_rules")
+        assert settings == dataclasses.replace(saved, tier_floors=False, sell_at=None, model=pin,
+                                               model_rules="my_rules")
+        # Without it, both are lifted, as before the setting existed
+        settings = self._resolve("--model", _pin_json(pin))
+        assert settings == dataclasses.replace(saved, model=pin, **config.MODEL_FIXED_TOGGLES)
+        assert settings.model_rules == "all_pairs"
+
+    def test_all_pairs_given_over_a_saved_my_rules_lifts_both(self):
+        saved = _save_live_defaults(**self._own_rules())
+        lifted = dataclasses.replace(saved, model_rules="all_pairs", spread_band=(0.0, 1.0),
+                                     buy_min_days_to_close=None)
+        assert self._resolve("--model-rules", "all_pairs") == lifted
+        assert self._resolve("--model-rules", "all_pairs", "--model",
+                             _pin_json(saved.model)) == lifted
+
+    def test_my_rules_given_over_a_saved_all_pairs_model_leaves_no_pair_out(self):
+        # The saved file holds no other band to keep, so the run is told that
+        # the setting does nothing (live_rule_warnings, which each run logs)
+        saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
+        settings = self._resolve("--model-rules", "my_rules")
+        assert settings == dataclasses.replace(saved, model_rules="my_rules")
+        assert any("leaves no pair out" in w for w in config.live_rule_warnings(settings))
+        # ... unless a band is given beside it
+        assert self._resolve("--model-rules", "my_rules", "--spread-min", "0.2",
+                             "--buy-min-days-to-close", "14") == dataclasses.replace(
+            saved, model_rules="my_rules", spread_band=(0.2, 1.0), buy_min_days_to_close=14)
+
+    def test_no_model_over_a_saved_my_rules_sets_it_back_and_keeps_the_rules(self):
+        saved = _save_live_defaults(**self._own_rules())
+        settings = self._resolve("--no-model")
+        assert settings == dataclasses.replace(saved, model=None, model_rules="all_pairs")
+        assert settings.spread_band == (0.2, 0.8) and settings.buy_min_days_to_close == 7
+
+    @pytest.mark.parametrize("saved_model, flags", [
+        (False, ["--model-rules", "my_rules"]),
+        (True, ["--no-model", "--model-rules", "my_rules"])])
+    def test_my_rules_with_no_model_is_refused(self, monkeypatch, capsys, saved_model, flags):
+        _save_live_defaults(**(self._own_rules() if saved_model else {}))
+        seen = _main_with(monkeypatch, ["--mode", "prod", *flags])
+        assert seen["code"] == 2 and not seen["logging_set_up"] and "settings" not in seen
+        err = " ".join(capsys.readouterr().err.split())
+        assert "--model-rules" in err and "model_rules 'my_rules' needs a model" in err
+
+    def test_a_choice_that_is_neither_is_a_usage_error(self, monkeypatch, capsys):
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--model-rules", "mine"])
+        assert seen["code"] == 2 and "invalid choice: 'mine'" in capsys.readouterr().err
 
     @staticmethod
     def _resolved(monkeypatch) -> list:
@@ -12704,8 +12831,9 @@ class TestModelModeLoads:
         assert seen["settings"] == dataclasses.replace(saved, model=None)
         # Only its own row is marked, and k is no longer noted unused
         line = describe_live_settings(seen["settings"], seen["reference"])
-        assert "pair choice Widest gap | K by days off" in line
-        assert line.removesuffix(" | pair choice Widest gap | K by days off").endswith(
+        rest = " | model rules All pairs | pair choice Widest gap | K by days off"
+        assert line.endswith(rest)
+        assert line.removesuffix(rest).endswith(
             "| model off (default: Random forest (file "
             "random_forest-20261216T093000Z-abcdef01.joblib, fingerprint abcdef01\u2026))")
         assert line.count("(default:") == 1 and "unused" not in line
@@ -13099,6 +13227,49 @@ class TestModelModeRuns:
                 assert before - timedelta(seconds=1) <= call["now"] <= datetime.now(UTC)
                 assert call["reads"] is None
         assert runs[0] == runs[1] and runs[0]
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    @pytest.mark.parametrize("own, bought", [
+        ({"spread_band": (0.2, 0.8)}, True),
+        # The main pair's gap is 45 cents, and its earlier market closes 10 days on
+        ({"spread_band": (0.0, 0.4)}, False), ({"spread_band": (0.5, 1.0)}, False),
+        ({"buy_min_days_to_close": 7}, True), ({"buy_min_days_to_close": 14}, False)],
+        ids=["inside the band", "above it", "below it", "closing late enough",
+             "closing too soon"])
+    def test_my_rules_buys_only_what_the_band_and_the_closing_rule_allow(
+            self, monkeypatch, caplog, mode, own, bought):
+        helper = TestRunProdSkipClosing
+        helper._freeze(monkeypatch, helper._EARLY_CLOSE - timedelta(days=10))
+        model = _loaded_model(_MODEL_MODE["model"])
+        pair = (_TICKER_MAIN_EARLY, _TICKER_MAIN_LATE)
+        traded = {}
+        for rules, changes in (("all_pairs", _MODEL_MODE),
+                               ("my_rules", {**_MODEL_MODE, **own, "model_rules": "my_rules"}),
+                               ("at k", {**config.MODEL_FIXED_TOGGLES, **own})):
+            monkeypatch.setattr(main, "model_live", _ModelStandIn(chance=_at_k(0.75)))
+            client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD)
+            code, _searched, traded[rules] = helper._run(
+                monkeypatch, caplog, client, mode, interval_discount=0.75,
+                loaded=None if rules == "at k" else model, **changes)
+            assert code == EXIT_OK
+        assert pair in traded["all_pairs"]
+        assert (pair in traded["my_rules"]) is bought
+        # At the chance k gives each pair, exactly what a run at k with the
+        # same band and closing rule buys, in the same order
+        assert traded["my_rules"] == traded["at k"]
+
+    @pytest.mark.parametrize("own, added", [
+        ({"spread_band": (0.2, 0.8)}, True), ({"spread_band": (0.4, 1.0)}, False)])
+    def test_my_rules_holds_back_an_add_on_outside_the_band(self, monkeypatch, caplog, own, added):
+        # The held TS pair's gap is 30 cents, the main pair's 45
+        cls = TestRunProdAddsToHeldPairs
+        monkeypatch.setattr(main, "model_live", _ModelStandIn(chance=_at_k(0.75)))
+        results, _seen = cls._dry_run(
+            cls()._client(monkeypatch), monkeypatch, caplog, add_on=True,
+            loaded=_loaded_model(_MODEL_MODE["model"]),
+            **{**_MODEL_MODE, **own, "model_rules": "my_rules"})
+        assert cls._MAIN in cls._traded(results)
+        assert (_TICKER_TS_EARLY in {r.spec.pair.market_a.ticker for r in results}) is added
 
     def test_an_add_on_the_model_does_not_score_is_not_made(self, monkeypatch, caplog):
         cls = TestRunProdAddsToHeldPairs

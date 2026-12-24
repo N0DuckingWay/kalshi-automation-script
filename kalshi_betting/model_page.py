@@ -5,19 +5,26 @@ Last edited by: Claude
 
 Purpose:
     The Models page: a reporting-only look at how four kinds of model (Logit,
-    Random forest, XGBoost and Neural network), each forecasting the chance
+    Random forest, XGBoost and Neural network), and their plain average when
+    it is switched on, each forecasting the chance
     that a time-series pair pays $1, did against the saved live settings on
     the backtest's history. The backtest tests every model month by month and
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.
 
-    The page has six sections. The first, "Models and your saved settings",
+    The page has eight sections. The first, "Models and your saved settings",
     has two menus, From (the first day of a tested month) and Rows (all
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
     first, then the money a replay of each column made), notes under the
-    table that say what was counted and what every column ran with, and two
-    charts side by side (account value and profit). Below it come "Hourly
+    table that say what was counted and what every column ran with, a second,
+    shorter table of each model buying only the pairs the saved settings' own
+    rules allow (or why there is none), and two
+    charts side by side (account value and profit). Below it come "Models
+    against the Kalshi price" (every model and three simple forecasts scored on
+    the same purchases and hours, beside the price's own forecast), "Old events
+    against new events" (each month's model on the hours it learned from and on
+    the new month, which shows a model that memorized its events), "Hourly
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
     its pairs paid, as a chart), "Top 20 input columns" (what each model
@@ -57,7 +64,8 @@ Dependencies:
 
 Notes:
     - The figures are never worked out here, except for the profit chart's
-      percent (a replay's value over its first value) and the page's text.
+      percent (a replay's value over its first value), the average over the
+      months that opens "Old events against new events", and the page's text.
       The forecast scores are read from the results; the money figures come
       from each column's replay through dashboard._point_kpis, the function
       the backtest page uses, so the two pages define them once.
@@ -76,7 +84,7 @@ Notes:
       a title attribute and Plotly's text included.
     - The page is written beside its final name and renamed into place, in a
       folder that must already exist.
-    - The six sections are the rows of _SECTIONS, in page order, each with
+    - The eight sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
       first has menus; the rest are plain tables, notes and one chart. A
       page with no tested month builds only the sections marked
@@ -121,9 +129,11 @@ NOTHING_TESTED = "No month was tested, so there are no results to compare."
 NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
 
 # The sections, in page order: each has an id ("sec-<id>") and a heading. All
-# six are listed here so each id and heading has one definition; _SECTIONS says
+# eight are listed here so each id and heading has one definition; _SECTIONS says
 # which of them the page builds
 SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
+SEC_PRICE, HEADING_PRICE = "price", "Models against the Kalshi price"
+SEC_LEARNED, HEADING_LEARNED = "learned", "Old events against new events"
 SEC_ENTRY, HEADING_ENTRY = "entry", "Hourly entry check"
 SEC_CALIBRATION, HEADING_CALIBRATION = "calibration", "Calibration"
 SEC_INPUTS = "inputs"
@@ -193,8 +203,23 @@ SAVED_MODEL_NOTE = ("{model} is your saved model. Its money rows replay each mon
                     "file, which was trained on later data.")
 SAVED_MODEL_MISSING = ("Your saved settings trade the {model} model, which has no results here. "
                        "Reason: {why}")
+# The one kind a run may leave out without a reason of its own
+SAVED_AVERAGE_OFF = "The average of the four models was not switched on for this run."
+SAVED_RULES_NOTE = ("Your saved settings trade the {model} model on only the pairs your own rules "
+                    "allow, so the second table's {model} column stands for them, not this "
+                    "one's. Its money rows replay each month's walk-forward model (see How to "
+                    "read this page), not the saved model file, which was trained on later data.")
 NOTHING_SAVED = ("No live settings are saved, so there is no saved-settings column. Save them "
                  "on the Trading tab, and the next full backtest adds a column for them.")
+# The second table: every model under the saved settings' own rules
+RULES_HEAD = "Each model under your own rules"
+RULES_INTRO = ("Each model again, buying only the pairs your saved rules allow: Spread band {band}, "
+               "Skip if closing within {close}. Everything else is as in the table above. This is "
+               f"what Model rules “{config.MODEL_RULES_LABELS[config.MODEL_RULES_MINE]}” does on "
+               "the Trading tab.")
+RULES_TIERS = ("Your Tier floors are left out: a model trades without them.")
+RULES_NONE = "There is no table of the models under your own rules: {why}."
+
 TBILL_NET = ("Sharpe and Sortino are net of the 8-week Treasury bill yield on the money in open "
              "trades.")
 TBILL_NONE = ("Sharpe and Sortino are not net of any Treasury bill yield: no rates were "
@@ -224,6 +249,100 @@ PROFIT_MISSING = "Profit is not drawn for {columns}: its account started with no
 
 # The lower sections: what a section says when a kind of model has nothing in it
 NO_FIGURES_FOR = "No {what} for {models}."
+
+# The models against Kalshi's price
+PRICE_EMPTY = "The models were not compared with Kalshi's price, so there is nothing to show here."
+PRICE_LEAD = ("Kalshi's price is already a forecast: a pair whose two contracts are 30 cents "
+              "apart (middle price to middle price) is priced to lose about 30 times in 100. A "
+              "model is worth trading only if it beats that. Every forecast below is scored on "
+              "the same rows. Log loss decides: it is the average penalty for the chance a "
+              "forecast gave to what really happened, and lower is better.")
+# What the three simple forecasts are; the saved k's only when one is saved
+PRICE_SIMPLE = ("Kalshi's price is 1 minus the pair's gap. Monthly k is 1 minus k times the gap, "
+                "with the one k that month's training pairs give (the table at the end).{saved}")
+PRICE_SIMPLE_SAVED = " Your saved k is the same with the single k you saved, {k}."
+PRICE_BOUGHT_HEADING = "On the purchases your settings would have made"
+PRICE_BOUGHT = ("One purchase for each event in the whole test: the first hour at which a live "
+                "run starts and your saved rules would have bought one of its pairs. The rules "
+                "are {rules}, and the exclusions you saved. Every forecast is scored on these "
+                "same purchases, whatever it would have bought itself.")
+PRICE_RULE_BAND = "a gap between the YES asks of {low} to {high} cents"
+PRICE_RULE_TIERS = "the tier floors"
+PRICE_RULE_CLOSE = "no contract closing within {days} days"
+PRICE_RULE_NO_CLOSE = "no limit on how soon a contract closes"
+PRICE_RULE_K = "a k of {k}"
+# Said when something is saved in place of the single k, which still picks
+PRICE_NOT_USED = ("{name} is saved, but the single k of {k} picks these purchases: what it "
+                  "learned may come from these same months, which would tilt the test.")
+# Added for a model saved at All pairs; at My rules the limits are the person's own
+PRICE_NOT_USED_MODEL = (" The gap limits and closing rule are the ones model mode trades with, "
+                        "which allow every gap and any closing day.")
+PRICE_NONE = "There are no purchases to score: {why}."
+PRICE_FIRST = ("{first} of them fall in the first hour of the test at which a live run starts, "
+               "when every event already running can be bought at once. The next table leaves "
+               "them out.")
+PRICE_FIRST_HEADING = "Without the first hour's purchases"
+PRICE_HOURS_HEADING = "On every tested hour"
+PRICE_HOURS = ("Every hour of the tested months at which a pair could be bought, each counting "
+               "the same, so events that ran for long count for more here.")
+PRICE_COUNTED = "Scored: {rows} from {events}; {paid} of them paid.{left_out}"
+PRICE_LEFT_OUT = " Left out for every forecast, because a model had none there: {left_out:,}."
+PRICE_HEADERS = ("Forecast", "Log loss", "Against the price", "Brier score",
+                 "Against the price", "Accuracy ratio", "Against the price", "Average miss")
+PRICE_TIPS = {
+    1: "The average penalty for the chance the forecast gave to what happened. Lower is better.",
+    2: "The forecast's log loss less the price's, and its 90% range. Below 0 is better than "
+       "the price; a range that holds 0 may be luck.",
+    3: "The average of (forecast less outcome) squared. Lower is better.",
+    4: "The forecast's Brier score less the price's, and its 90% range. Below 0 is better.",
+    5: "How well the forecast ranks pairs that paid above pairs that lost: 1 is perfect, 0 a "
+       "coin flip.",
+    6: "The forecast's accuracy ratio less the price's, and its 90% range. Above 0 is better.",
+    7: "The average forecast less the share that paid. Above 0 is too hopeful, below 0 too "
+       "gloomy.",
+}
+PRICE_DIFFERENCE = "{value} ({low} to {high})"
+PRICE_MONTHS_HEADING = "Monthly k"
+PRICE_MONTHS = ("The k that each tested month's training pairs give: the share that lost "
+                "divided by the average gap, held between 0 and 1. Each pair counts about once, "
+                "however many hours it ran. A k of 1 is Kalshi's price.")
+PRICE_MONTHS_HEADERS = ("Month", "Monthly k", "Average gap", "Share lost", "Training pairs",
+                        "Note")
+PRICE_MONTHS_WHY = "Set to 1: {why}"
+PRICE_NOT_TRAINED = "Not compared, because they have no results: {models}."
+
+# Old events against new events: each month's model on what it learned from
+LEARNED_EMPTY = ("No model was scored on the hours it learned from, so there is nothing to show "
+                 "here.")
+LEARNED_LEAD = ("A model can memorize its training events instead of finding a rule that also "
+                "works on new ones. Each month's model is scored here on the hours it learned "
+                "from and on the hours of the month it was tested on, beside Kalshi's price on "
+                "the same hours. A model that beats the price on the old events and not on the "
+                "new ones has memorized them.")
+LEARNED_PARTS_NOTE = ("Learned from: the hours the model learned from, without the events kept "
+                      "back to calibrate it. New month: the tested month's hours. New events: "
+                      "those of them whose event had no pair in the model's training. One event "
+                      "can have an early pair in training and a later one in the month, and the "
+                      "model can look too good on the later one.")
+LEARNED_ALL_HEADING = "Every month together"
+LEARNED_ALL = ("The model's log loss less the price's, averaged over every month's hours. Below "
+               "0, the model beat the price.")
+# What the three sets of hours are called, in the order the results hold them
+LEARNED_PARTS = ("Learned from", "New month", "New events")
+LEARNED_ALL_HEADERS = ("Model", *LEARNED_PARTS)
+LEARNED_HEADERS = ("Month", "Hours scored", "Hours", "Events", "Log loss", "Price's log loss",
+                   "Brier score", "Price's Brier score", "Accuracy ratio",
+                   "Price's accuracy ratio")
+LEARNED_TIPS = {
+    2: "How many hours were scored, each counting the same.",
+    3: "The events those hours belong to.",
+    4: "How far the forecasts were from what happened. Lower is better, and one very wrong "
+       "forecast costs a lot.",
+    6: "The average squared miss. Lower is better.",
+    8: "How well the forecasts rank pairs that paid above pairs that lost: 1 is perfect, 0 is "
+       "no better than chance.",
+}
+LEARNED_MISSING = "scores on the hours it learned from"
 
 # The hourly entry check
 ENTRY_EMPTY = "No hourly entry check was saved for any model, so there is nothing to show here."
@@ -292,18 +411,35 @@ INPUTS_MISSING = "input columns"
 MONTHS_EMPTY = ("No month-by-month figures were saved for any model, so there is nothing to "
                 "show here.")
 MONTHS_LEAD = ("For each model, the model trained for each tested month, scored on that month's "
-               "own hours, and what it learned from. Calibration events are the newest events "
-               "kept back from its training to calibrate it, and Calibrated says whether it "
-               "was calibrated on them.")
+               "own hours, and what it learned from. Calibration events are "
+               "{calibrated_on}, and Calibrated says whether it was calibrated on them. Ranking "
+               "reversed says whether calibration turned the model's order around, so the pairs "
+               "it ranked highest got its lowest forecasts.")
+# Which events calibrate a model: the newest, or every one with the change
+# "all_events" of config.MODEL_CHANGES
+MONTHS_NEWEST = "the newest events kept back from its training to calibrate it"
+MONTHS_EVERY = ("every event it learned from (or, in a month with too few, the newest ones, kept "
+                "back from its training)")
 MONTHS_HEADERS = ("Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
-                  "Training events", "Calibration events", "Calibrated")
+                  "Training events", "Calibration events", "Calibrated", "Ranking reversed")
 MONTHS_TIPS = {
     3: "The hours of the month the model was scored on.",
     4: "The settled pairs the model learned from.",
     5: "The events those pairs belong to.",
-    6: "The newest events kept back from training to calibrate the model.",
+    6: "The events that calibrated the model.",
     7: "Whether the model was calibrated on its calibration events.",
+    8: "Whether calibration turned the model's order of the pairs around. Empty when the model "
+       "was not calibrated.",
 }
+# The same for the average of the four, whose last column is always empty
+MONTHS_TIP_AVERAGE = ("Empty: the average has no calibration of its own. Each of the four models it "
+                      "averages says so in its own table.")
+# What the last column says for each of config.MODEL_RANKINGS; None is a model
+# with no calibration
+MONTHS_REVERSED = {"kept": "No", "reversed": "Yes", "fixed": "Can't reverse", None: ""}
+MONTHS_REVERSED_NOTE = ("Calibration reversed this model's ranking in: {months}. On the newest "
+                        "events, kept back from its training, the pairs it ranked highest did "
+                        "worse than the pairs it ranked lowest.")
 MONTHS_MISSING = "month-by-month figures"
 LEFT_OUT_HEADING = "Pairs left out of training"
 LEFT_OUT_EMPTY = "No pairs were left out of any month's training."
@@ -325,9 +461,14 @@ YES_NO = {True: "Yes", False: "No"}
 # How to read this page
 NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tested month on "
               "the pairs whose later deadline passed at least {days} days before that month "
-              "began, with both contracts settled. It is calibrated on its newest events, then "
-              "tested on that month's hours only. Every row counts equally, and the rows "
+              "began, with both contracts settled. It is calibrated on {calibrated_on}, then "
+              "tested on that month's hours only. {counted}, and the rows "
               "cover only hours in which the pair could be bought.")
+NOTES_NEWEST = "its newest events"
+NOTES_EVERY = "every event it learned from"
+NOTES_ROWS = "Every row counts equally"
+NOTES_PAIRS = "Each pair counts about once, however many hours it was open"
+NOTES_CHANGE = "Switched on when these models were trained: {what}"
 NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own simulator, "
                 "which buys new pairs at the weekly Monday 9am Pacific checkpoint. Every "
                 "model column trades from its first tested month, with nothing held before "
@@ -351,7 +492,7 @@ NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the r
 # one for each kind of model in every chart and every month; the saved
 # settings' column is a dark grey dashed line
 _KIND_COLORS = {"logit": "#0072B2", "random_forest": "#E69F00", "xgboost": "#009E73",
-                "neural_network": "#CC79A7"}
+                "neural_network": "#CC79A7", config.MODEL_AVERAGE_KIND: "#D55E00"}
 _SAVED_COLOR = "#4d4d4d"
 _INK = "#0b0b0b"
 _GRID = "#e1e0d9"
@@ -873,6 +1014,8 @@ class _Build:
         money (dict[date, dict[str, dict]]): For each From month already
             worked out, each column's money figures (dashboard._point_kpis),
             kept so the month's two views share one reading.
+        rules_money (dict[date, dict[str, dict]]): The same for the table of
+            the models under the saved settings' own rules.
         drew (bool): Whether a section drew a chart that is not in one of the
             menus' views, so the page must load Plotly even when no menu has
             a panel.
@@ -882,6 +1025,7 @@ class _Build:
     go: Any
     starts: list[date]
     money: dict[date, dict[str, dict]] = field(default_factory=dict)
+    rules_money: dict[date, dict[str, dict]] = field(default_factory=dict)
     drew: bool = False
 
 
@@ -997,7 +1141,7 @@ def _money_figures(ctx: _Build, start: date) -> dict[str, dict | None]:
 
 def _saved_kind_column(results: Any, columns: tuple) -> str | None:
     """
-    The column that stands for the saved settings when they trade a model.
+    The column of a view that stands for the saved settings when they trade a model.
 
     Args:
         results (Any): The backtester.ModelResults.
@@ -1005,8 +1149,13 @@ def _saved_kind_column(results: Any, columns: tuple) -> str | None:
 
     Returns:
         str | None: The saved model's column name, or None when the saved
-            settings do not trade a model, or trade one that has no column.
+            settings do not trade a model, trade one that has no column, or
+            trade it under their own rules: a view's columns cover all
+            pairs, so the saved column is then in the second table
+            (_rules_block).
     """
+    if results.saved_model_rules == config.MODEL_RULES_MINE:
+        return None
     name = config.MODEL_NAMES.get(results.saved_model_kind)
     return name if name in columns else None
 
@@ -1120,6 +1269,49 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
     return f'<div class="scroll"><table><tr>{head}</tr>{"".join(lines)}</table></div>'
 
 
+def _rules_block(ctx: _Build, start: date) -> str:
+    """
+    The second table: each model's money rows under the saved settings' own rules.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+
+    Returns:
+        str: HTML: a heading, the table (the saved model's column marked when
+            the saved settings trade it under these rules) and what the rules
+            are; one line saying why there is no table; or "" when the
+            results hold neither.
+    """
+    results = ctx.results
+    found = results.rules_replays
+    if found is None:
+        return ""
+    if isinstance(found, str):
+        return _note(RULES_NONE.format(why=found))
+    replays = found.replays[start]
+    if start not in ctx.rules_money:
+        # The backtest page's own figures, as in the first table
+        ctx.rules_money[start] = {name: dashboard._point_kpis(point, risk_free=ctx.risk_free)
+                                  for name, point in replays.items()}
+    money = ctx.rules_money[start]
+    marked = (config.MODEL_NAMES.get(results.saved_model_kind)
+              if results.saved_model_rules == config.MODEL_RULES_MINE else None)
+    head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
+            + "".join(_header_cell(results, name, marked) for name in replays))
+    lines = "".join(
+        f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
+        + "".join(_money_cell(row, money[name]) for name in replays) + "</tr>"
+        for row in _MONEY_ROWS)
+    # The rules in the words of the Trading tab's own table
+    rules = RULES_INTRO.format(
+        band=config.live_setting_text("spread_band", found.spread_band),
+        close=config.live_setting_text("buy_min_days_to_close", found.buy_min_days_to_close))
+    return (f"<h3>{_esc(RULES_HEAD)}</h3>"
+            f'<div class="scroll"><table><tr>{head}</tr>{lines}</table></div>'
+            + _note(rules + (" " + RULES_TIERS if found.tier_floors_dropped else "")))
+
+
 def _times(count: int, unit: str) -> str:
     """
     Write a number of days or cents with its unit.
@@ -1192,9 +1384,10 @@ def _saved_note(results: Any, columns: tuple) -> str:
         columns (tuple): The view's columns.
 
     Returns:
-        str: One of four sentences: the saved settings have a column of their
-            own, they trade a model that has a column, they trade a model that
-            has no results, or nothing is saved.
+        str: One of five sentences: the saved settings have a column of their
+            own, they trade a model that has a column, they trade one under
+            their own rules (its column is in the second table), they trade a
+            model that has no results, or nothing is saved.
     """
     if results.saved_name is not None:
         day = _day_text(results.saved_read_on, results.data_through)
@@ -1203,8 +1396,9 @@ def _saved_note(results: Any, columns: tuple) -> str:
     if kind is not None:
         model = config.MODEL_NAMES[kind]
         if model in columns:
-            return SAVED_MODEL_NOTE.format(model=model)
-        why = str(results.not_trained[kind]).strip()
+            return (SAVED_RULES_NOTE if results.saved_model_rules == config.MODEL_RULES_MINE
+                    else SAVED_MODEL_NOTE).format(model=model)
+        why = str(results.not_trained.get(kind, SAVED_AVERAGE_OFF)).strip()
         # The reason is a sentence of its own: close this one with a full stop
         # only when the reason does not already end with one
         return SAVED_MODEL_MISSING.format(model=model, why=why) + ("" if why.endswith(".")
@@ -1241,7 +1435,7 @@ def _view_notes(ctx: _Build, view: Any) -> str:
 
 def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[str, dict]:
     """
-    One view: its table and the notes under it.
+    One view: its table, the notes under it, and the models under the saved settings' own rules.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1256,7 +1450,8 @@ def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[st
     """
     view = _view_at(ctx, start, row_set)
     div = f"view-{start.isoformat()}-{row_set}"
-    body = _metrics_table(ctx, view, _money_figures(ctx, start)) + _view_notes(ctx, view)
+    body = (_metrics_table(ctx, view, _money_figures(ctx, start)) + _view_notes(ctx, view)
+            + _rules_block(ctx, start))
     hidden = "" if shown else " hidden"
     entry = {"div": div, "use": [0, 1], "key": [start.isoformat(), row_set], "charts": []}
     return f'<div id="{div}" class="view"{hidden}>{body}</div>', entry
@@ -1473,7 +1668,7 @@ def _not_trained_table(results: Any) -> str:
             kind was trained.
     """
     rows = [[config.MODEL_NAMES[kind], results.not_trained[kind]]
-            for kind in config.MODEL_KINDS if kind in results.not_trained]
+            for kind in config.MODEL_FILE_KINDS if kind in results.not_trained]
     return _table(NOT_TRAINED_HEADERS, rows) if rows else ""
 
 
@@ -1520,10 +1715,10 @@ def _trained_kinds(results: Any) -> list[str]:
 
     Returns:
         list[str]: The kinds that have a final model file, in the order of
-            config.MODEL_KINDS.
+            config.MODEL_FILE_KINDS.
     """
     named = {entry[0] for entry in results.final_models}
-    return [kind for kind in config.MODEL_KINDS if kind in named]
+    return [kind for kind in config.MODEL_FILE_KINDS if kind in named]
 
 
 def _kinds_with(results: Any, table: dict) -> list[str]:
@@ -1536,7 +1731,7 @@ def _kinds_with(results: Any, table: dict) -> list[str]:
             importance or history).
 
     Returns:
-        list[str]: The trained kinds, in the order of config.MODEL_KINDS, whose
+        list[str]: The trained kinds, in the order of config.MODEL_FILE_KINDS, whose
             entry in the table is not empty.
     """
     return [kind for kind in _trained_kinds(results) if table.get(kind)]
@@ -1590,6 +1785,233 @@ def _figure_text(value: Any, write: Callable[[float], str]) -> str:
     """
     number = _real(value)
     return NOT_AVAILABLE if number is None else write(number)
+
+
+# ── The models against Kalshi's price ──
+
+def _forecast_name(forecast: str) -> str:
+    """
+    A forecast's name on the page.
+
+    Args:
+        forecast (str): A key of config.MODEL_YARDSTICK_NAMES or a model kind.
+
+    Returns:
+        str: For example "Kalshi's price" or "Random forest".
+    """
+    return {**config.MODEL_YARDSTICK_NAMES, **config.MODEL_NAMES}[forecast]
+
+
+def _signed(value: float) -> str:
+    """
+    Write a difference with its sign and 3 decimals.
+
+    Args:
+        value (float): The difference.
+
+    Returns:
+        str: For example "+0.012" or "-0.019"; "0.000" for no difference.
+    """
+    rounded = _rounded(value, 3)
+    return "0.000" if rounded == 0 else f"{rounded:+.3f}"
+
+
+def _difference_text(figures: tuple) -> str:
+    """
+    Write a score's difference from Kalshi's price, with its 90% range.
+
+    Args:
+        figures (tuple): (difference, low, high); low and high are None with
+            too few events for a range.
+
+    Returns:
+        str: For example "-0.019 (-0.049 to +0.011)", the difference alone
+            without a range, or "n/a" without a difference.
+    """
+    value, low, high = figures
+    if _real(low) is None or _real(high) is None:
+        return _figure_text(value, _signed)
+    return PRICE_DIFFERENCE.format(value=_signed(value), low=_signed(low), high=_signed(high))
+
+
+def _comparison_html(comparison: Any, forecasts: tuple[str, ...]) -> str:
+    """
+    One comparison: what was scored, and a row for each forecast.
+
+    Args:
+        comparison (Any): A backtester.ForecastComparison.
+        forecasts (tuple[str, ...]): The forecasts, in table order.
+
+    Returns:
+        str: HTML for the table and the line under it.
+    """
+    rows = []
+    for forecast in forecasts:
+        scores = comparison.scores[forecast]
+        cells = [_forecast_name(forecast)]
+        for score, write in (("log_loss", _three), ("brier_score", _three),
+                             ("accuracy_ratio", _two)):
+            cells.append(_figure_text(scores[score], write))
+            # The price's own difference is always 0, so its cells stay empty
+            cells.append("" if forecast == "price" else _difference_text(scores["against"][score]))
+        rows.append([*cells, _figure_text(scores["average_gap"], _signed_share)])
+    left_out = PRICE_LEFT_OUT.format(left_out=comparison.left_out) if comparison.left_out else ""
+    counted = PRICE_COUNTED.format(
+        rows=_noun(comparison.rows, "row"), events=_noun(comparison.events, "event"),
+        paid=_figure_text(comparison.share_paid, _share), left_out=left_out)
+    return (_table(PRICE_HEADERS, rows, numeric=tuple(range(1, len(PRICE_HEADERS))),
+                   tips=PRICE_TIPS) + _note(counted))
+
+
+def _picking_words(rules: dict, model_rules: str) -> tuple[str, str]:
+    """
+    Say in words what picked the purchases.
+
+    Args:
+        rules (dict): backtester.ModelYardstick.rules.
+        model_rules (str): The saved "Model rules" choice
+            (backtester.ModelResults.saved_model_rules): only at All pairs
+            does a saved model allow every gap and any closing day.
+
+    Returns:
+        tuple[str, str]: The rules in one phrase, and the line about a saved
+            choice that was not used ("" when the single k is what is saved).
+    """
+    k = f"{rules['k']:g}"
+    low, high = (f"{100 * edge:g}" for edge in rules["spread_band"])
+    days = rules["buy_min_days_to_close"]
+    parts = [PRICE_RULE_K.format(k=k), PRICE_RULE_BAND.format(low=low, high=high)]
+    if rules["tier_floors"]:
+        parts.append(PRICE_RULE_TIERS)
+    parts.append(PRICE_RULE_NO_CLOSE if days is None else PRICE_RULE_CLOSE.format(days=days))
+    words = f"{', '.join(parts[:-1])} and {parts[-1]}"
+    not_used = rules["not_used"]
+    if not_used is None:
+        return words, ""
+    model = not_used in config.MODEL_NAMES
+    name = (f"A model ({config.MODEL_NAMES[not_used]})" if model
+            else {"category_k": "Per-category k", "k_by_days": "K by days"}[not_used])
+    every_pair = model and model_rules == config.MODEL_RULES_ALL
+    return words, (PRICE_NOT_USED.format(name=name, k=k)
+                   + (PRICE_NOT_USED_MODEL if every_pair else ""))
+
+
+def _price_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Models against the Kalshi price" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: what the comparison is, the purchases (all of
+            them, then without the test's first live run hour) or why there
+            are none, every tested hour, and each month's k; or one line
+            saying there is no comparison.
+    """
+    results = ctx.results
+    found = results.yardstick
+    if found is None:
+        return _note(PRICE_EMPTY)
+    saved = "" if found.rules is None else PRICE_SIMPLE_SAVED.format(k=f"{found.rules['k']:g}")
+    parts = [_note(PRICE_LEAD), _note(PRICE_SIMPLE.format(saved=saved)),
+             f"<h3>{_esc(PRICE_BOUGHT_HEADING)}</h3>"]
+    if found.purchases is None:
+        parts.append(_note(PRICE_NONE.format(why=found.why_no_purchases)))
+    else:
+        words, not_used = _picking_words(found.rules, results.saved_model_rules)
+        parts.append(_note(PRICE_BOUGHT.format(rules=words)))
+        if not_used:
+            parts.append(_note(not_used))
+        parts.append(_comparison_html(found.purchases, found.forecasts))
+        parts.append(_note(PRICE_FIRST.format(first=_count_text(found.first_hour_purchases))))
+        parts.append(f"<h3>{_esc(PRICE_FIRST_HEADING)}</h3>")
+        parts.append(_comparison_html(found.without_first, found.forecasts))
+    parts.append(f"<h3>{_esc(PRICE_HOURS_HEADING)}</h3>" + _note(PRICE_HOURS))
+    parts.append(_comparison_html(found.hours, found.forecasts))
+    absent = [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS
+              if kind in results.not_trained]
+    if absent:
+        parts.append(_note(PRICE_NOT_TRAINED.format(models=", ".join(absent))))
+    rows = [[_month_text(month), _figure_text(k, _two), _figure_text(gap, _three),
+             _figure_text(share, _share), _count_text(pairs),
+             "" if why is None else PRICE_MONTHS_WHY.format(why=why)]
+            for month, k, gap, share, pairs, _hours, why in found.months]
+    parts.append(f"<h3>{_esc(PRICE_MONTHS_HEADING)}</h3>" + _note(PRICE_MONTHS)
+                 + _table(PRICE_MONTHS_HEADERS, rows, numeric=(1, 2, 3, 4)))
+    return "".join(parts)
+
+
+# ── Old events against new events ──
+
+def _learned_averages(checks: tuple) -> list[float | None]:
+    """
+    Average a model's log loss less the price's over every month's hours, for each set of hours.
+
+    A month counts by its hours, so the average is the log loss of all those
+    hours together. A month whose log loss is missing is left out.
+
+    Args:
+        checks (tuple): One kind's entries (backtester.ModelResults.month_checks).
+
+    Returns:
+        list[float | None]: The averages in LEARNED_PARTS' order, None for a
+            set with no hour scored.
+    """
+    averages: list[float | None] = []
+    for place in range(1, 1 + len(LEARNED_PARTS)):
+        hours, total = 0, 0.0
+        for entry in checks:
+            count, _events, model, price = entry[place]
+            if model[0] is not None and price[0] is not None:
+                hours += count
+                total += count * (model[0] - price[0])
+        averages.append(total / hours if hours else None)
+    return averages
+
+
+def _learned_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Old events against new events" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: a row for each model over every month
+            together, then a table for each model with three rows a month
+            (the hours it learned from, the new month, and the new month's
+            new events); or one line saying there is nothing to show.
+    """
+    results = ctx.results
+    kinds = _kinds_with(results, results.month_checks)
+    if not kinds:
+        return _note(LEARNED_EMPTY)
+    parts = [_note(LEARNED_LEAD), _note(LEARNED_PARTS_NOTE),
+             f"<h3>{_esc(LEARNED_ALL_HEADING)}</h3>", _note(LEARNED_ALL),
+             _table(LEARNED_ALL_HEADERS,
+                    [[config.MODEL_NAMES[kind],
+                      *(NOT_AVAILABLE if average is None else _signed(average)
+                        for average in _learned_averages(results.month_checks[kind]))]
+                     for kind in kinds], numeric=(1, 2, 3))]
+    for kind in kinds:
+        rows = []
+        for month, *sets, _ranking in results.month_checks[kind]:
+            for name, (hours, events, model, price) in zip(LEARNED_PARTS, sets, strict=True):
+                # Each score of the model's beside the price's: log loss, Brier, accuracy ratio
+                scores = [_figure_text(score, write)
+                          for pair, write in zip(zip(model, price, strict=True),
+                                                 (_three, _three, _two), strict=True)
+                          for score in pair]
+                rows.append([_month_text(month), name, _count_text(hours), _count_text(events),
+                             *scores])
+        parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
+        parts.append(_table(LEARNED_HEADERS, rows,
+                            numeric=tuple(range(2, len(LEARNED_HEADERS))), tips=LEARNED_TIPS))
+    parts.append(_missing_note(results, kinds, LEARNED_MISSING))
+    return "".join(parts)
 
 
 # ── Hourly entry check ──
@@ -1774,13 +2196,15 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
 
 # ── By month ──
 
-def _history_row(entry: tuple) -> list[str]:
+def _history_row(entry: tuple, rankings: dict) -> list[str]:
     """
     One tested month of one model's history, as table cells.
 
     Args:
         entry (tuple): (month, accuracy ratio, Brier score, rows, training
             pairs, training events, calibration events, calibrated).
+        rankings (dict): Month -> what calibration did to that month's
+            model's ranking (backtester.ModelResults.month_checks).
 
     Returns:
         list[str]: The cells, "n/a" for a figure that is missing.
@@ -1789,7 +2213,8 @@ def _history_row(entry: tuple) -> list[str]:
     return [_month_text(month) if _is_day(month) else NOT_AVAILABLE,
             _figure_text(ratio, _two), _figure_text(brier, _three), _count_text(rows),
             _count_text(pairs), _count_text(events), _count_text(calibration_events),
-            YES_NO.get(calibrated, NOT_AVAILABLE)]
+            YES_NO.get(calibrated, NOT_AVAILABLE),
+            MONTHS_REVERSED[rankings[month]] if month in rankings else NOT_AVAILABLE]
 
 
 def _left_out_table(results: Any) -> str:
@@ -1831,12 +2256,21 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
     results = ctx.results
     kinds = _kinds_with(results, results.history)
     if kinds:
-        parts = [_note(MONTHS_LEAD)]
+        parts = [_note(MONTHS_LEAD.format(
+            calibrated_on=MONTHS_EVERY if "all_events" in results.changes else MONTHS_NEWEST))]
         for kind in kinds:
             parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
+            tips = (MONTHS_TIPS if kind != config.MODEL_AVERAGE_KIND
+                    else {**MONTHS_TIPS, 8: MONTHS_TIP_AVERAGE})
+            # What calibration did to each month's model, kept with its scores
+            rankings = {entry[0]: entry[-1] for entry in results.month_checks.get(kind, ())}
             parts.append(_table(MONTHS_HEADERS,
-                                [_history_row(entry) for entry in results.history[kind]],
-                                numeric=tuple(range(1, 7)), tips=MONTHS_TIPS))
+                                [_history_row(entry, rankings) for entry in results.history[kind]],
+                                numeric=tuple(range(1, 7)), tips=tips))
+            reversed_in = [_month_text(month) for month, ranking in rankings.items()
+                           if ranking == "reversed"]
+            if reversed_in:
+                parts.append(_note(MONTHS_REVERSED_NOTE.format(months=", ".join(reversed_in))))
         parts.append(_missing_note(results, kinds, MONTHS_MISSING))
     else:
         parts = [_note(MONTHS_EMPTY)]
@@ -1904,7 +2338,8 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     Returns:
         str: HTML for the body: with a tested month, three plain notes (how
             walk-forward testing works, the Monday checkpoint and pairs that
-            resolve together); always the final model files and, when any kind
+            resolve together) and one for each change to training that was
+            switched on; always the final model files and, when any kind
             of model has no results, those kinds with their reasons.
     """
     results = ctx.results
@@ -1912,8 +2347,15 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     if ctx.starts:
         events = _latest_training_events(results)
         about = "" if events is None else NOTES_EVENTS_ABOUT.format(events=events)
-        notes = (NOTES_WALK.format(days=config.MODEL_LABEL_SETTLE_DAYS), NOTES_MONDAY,
-                 NOTES_EVENTS.format(about=about))
+        notes = (NOTES_WALK.format(
+                     days=config.MODEL_LABEL_SETTLE_DAYS,
+                     calibrated_on=NOTES_EVERY if "all_events" in results.changes
+                     else NOTES_NEWEST,
+                     counted=NOTES_PAIRS if "sized_to_events" in results.changes
+                     else NOTES_ROWS),
+                 *(NOTES_CHANGE.format(what=config.MODEL_CHANGES[name])
+                   for name in results.changes),
+                 NOTES_MONDAY, NOTES_EVENTS.format(about=about))
         parts.append('<ul class="how">' + "".join(f"<li>{_esc(text)}</li>" for text in notes)
                      + "</ul>")
     parts.append(f"<h3>{_esc(FINAL_HEADING)}</h3>")
@@ -1937,6 +2379,8 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
 # nothing but charts, so it needs the chart library
 _SECTIONS: tuple[_Section, ...] = (
     _Section(SEC_COMPARE, HEADING_COMPARE, _compare_section, False, True),
+    _Section(SEC_PRICE, HEADING_PRICE, _price_section, False, False),
+    _Section(SEC_LEARNED, HEADING_LEARNED, _learned_section, False, False),
     _Section(SEC_ENTRY, HEADING_ENTRY, _entry_section, False, False),
     _Section(SEC_CALIBRATION, HEADING_CALIBRATION, _calibration_section, True, False),
     _Section(SEC_INPUTS, HEADING_INPUTS, _inputs_section, False, False),

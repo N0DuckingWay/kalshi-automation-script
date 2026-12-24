@@ -221,7 +221,7 @@ def read_settings(path: Path) -> config.LiveSettings:
     saved = config.read_saved_live_defaults()
     if saved is None:
         raise WeightTestError(f"no saved live settings at {path}")
-    return replace(saved, model=None)
+    return replace(saved, model=None, model_rules=config.MODEL_RULES_ALL)
 
 
 def settings_record(saved: config.LiveSettings) -> dict:
@@ -760,8 +760,8 @@ def model_rules(saved: config.LiveSettings) -> config.LiveSettings:
     Returns:
         config.LiveSettings: A copy with those values.
     """
-    return replace(saved, **{name: value for name, value in config.MODEL_FIXED_TOGGLES.items()
-                             if name != "model"})
+    fixed = config.model_fixed_toggles(config.MODEL_RULES_ALL)
+    return replace(saved, **{name: value for name, value in fixed.items() if name != "model"})
 
 
 def rules_allow(rows: Rows, db: "model_lab._Database", gap_days: np.ndarray, kept: np.ndarray,
@@ -907,8 +907,8 @@ class Events:
     The events a purchase could be made on, and the draws that show how far a score could move.
 
     Pairs on one event settle together, so a score is tested by drawing
-    whole events again, with repeats, DRAWS times. Every score uses the same
-    draws.
+    whole events again, with repeats. Every score uses the same draws.
+    scripts/model_accuracy_test.py draws its events here too.
 
     Attributes:
         numbers (np.ndarray): int64: the event groups, in order.
@@ -916,13 +916,14 @@ class Events:
             event: how many times the draw holds it.
     """
 
-    def __init__(self, rows: Rows, allowed: np.ndarray) -> None:
+    def __init__(self, rows: Rows, allowed: np.ndarray, draws: int = DRAWS) -> None:
         """
         List the events and draw them.
 
         Args:
             rows (Rows): The hours.
             allowed (np.ndarray): bool by row: where model mode could buy.
+            draws (int): How many times to draw them.
 
         Raises:
             WeightTestError: If there are fewer than two events.
@@ -935,7 +936,7 @@ class Events:
                                   "versions needs at least two.")
         # The bot's fixed training seed, so the same data gives the same ranges
         self.counts = np.random.default_rng(config.MODEL_SEED).multinomial(
-            size, np.full(size, 1.0 / size), size=DRAWS).astype(np.float64)
+            size, np.full(size, 1.0 / size), size=draws).astype(np.float64)
         self._event = rows.event
 
     def mean(self, places: np.ndarray, values: np.ndarray) -> tuple[float, np.ndarray]:

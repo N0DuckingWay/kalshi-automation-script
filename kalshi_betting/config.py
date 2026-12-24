@@ -708,11 +708,11 @@ KELLY_TRIM_MAX_BID_DROP = 0.20
 
 # ── Live trading toggles ──────────────────────────────────────────────────────
 #
-# Seventeen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
+# Eighteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
 # TRADE_EXCLUDE_CATEGORIES, TRADE_EXCLUDE_TAGS, REBALANCE, MIN_PRICE_MOVE,
 # REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS,
-# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K, MODEL, PAIR_CHOICE and K_BY_DAYS below; k
-# and BUDGET_FRACTION above;
+# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K, MODEL, MODEL_RULES, PAIR_CHOICE and
+# K_BY_DAYS below; k and BUDGET_FRACTION above;
 # REBALANCE_MIN_DAYS_SINCE_TRADE, the wait after a trade, above).
 # They are NOT the live defaults: a live run starts only from the saved ones
 # (LIVE_DEFAULTS_FILE, below) and never falls back to these. k and
@@ -961,8 +961,24 @@ CATEGORY_K: "KTable | None" = None
 # with, in place of k), read only by live_settings() (tests and direct
 # library calls): off. Live runs read the saved live defaults, where model
 # mode trades real money once saved. Setting it also needs the toggles model
-# mode holds fixed at MODEL_FIXED_TOGGLES' values
+# mode holds fixed (model_fixed_toggles) at their values
 MODEL: "ModelPin | None" = None
+# "Model rules": which pairs a run in model mode may buy:
+#   - MODEL_RULES_ALL: every pair the model gives a chance, at any gap between
+#     its prices and however soon it closes;
+#   - MODEL_RULES_MINE: only pairs inside the run's own spread band whose
+#     markets stop trading late enough for its own "Skip if closing within".
+# Either way the model's chance prices every pair in place of k, and the tier
+# floors, selling, per-category k and K by days stay off (model_fixed_toggles).
+# It exists only with a model: LiveSettings refuses MODEL_RULES_MINE without one
+MODEL_RULES_ALL     = "all_pairs"
+MODEL_RULES_MINE    = "my_rules"
+MODEL_RULES_CHOICES = (MODEL_RULES_ALL, MODEL_RULES_MINE)
+# What the Trading tab and the log lines call each one
+MODEL_RULES_LABELS  = {MODEL_RULES_ALL: "All pairs", MODEL_RULES_MINE: "My rules"}
+# config.py's own value of the toggle, read only by live_settings() (tests and
+# direct library calls). Live runs read the saved live defaults
+MODEL_RULES = MODEL_RULES_ALL
 # "Pair choice": which of one question's pairs a live run prices from their
 # order books, and the order it buys the pairs it sized in, best first, while
 # the cash and the ladders last:
@@ -1026,9 +1042,9 @@ K_BY_DAYS_MAX_BYTES = 32_768
 
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
-# The live defaults every live run starts from: one JSON record of the seventeen
+# The live defaults every live run starts from: one JSON record of the eighteen
 # live toggles (any of _OPTIONAL_TOGGLES may be left out, and then reads as off,
-# pair_choice as PAIR_CHOICE_WIDEST,
+# pair_choice as PAIR_CHOICE_WIDEST, model_rules as MODEL_RULES_ALL,
 # except buy_min_days_to_close, which then reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
 # 7 days, and rebalance_wait_days, which then reads as REBALANCE_WAIT_DAYS_DEFAULT,
 # 7 days: _UNSAVED_TOGGLE_VALUES),
@@ -1305,7 +1321,16 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v14 adds what the pairs were ranked by
+# refused rather than misread. v15 adds ModelResults.yardstick, every trained
+# model compared with Kalshi's own price (backtester.ModelYardstick), and
+# ModelResults.month_checks, each month's model scored on the hours it
+# learned from, with what calibration did to its ranking, and
+# ModelResults.changes, the changes to training that were switched on, and
+# "Model rules" (LiveSettings.model_rules): BacktestSweep.live_model_rules, the
+# saved live defaults' choice as recorded, and ModelResults.saved_model_rules
+# and ModelResults.rules_replays, that choice and the replays of each model on
+# only the pairs the saved spread band and closing rule allow; a v14
+# file lacks them all. (v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1315,7 +1340,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # saved live defaults' two settings, as recorded. A v13 file's
 # sweep lacks them, and its lazy families would simulate under this code's
 # default ranking beside results made under the old one, so it is refused.
-# (v13 added BacktestSweep.live_model, the saved
+# v13 added BacktestSweep.live_model, the saved
 # live defaults' model pin (model mode) as a plain (kind, file, digest)
 # tuple, or None with model mode off, and BacktestSweep.models, the models'
 # results (backtester.ModelResults, None unless the run was handed a
@@ -1338,7 +1363,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v14"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v15"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1666,12 +1691,13 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # ModelView per "From" month and row set, and backtester.model_results_problems,
 # the layout's one shape check). A model here forecasts the chance that a
 # time-series pair pays, from the pair database's columns. The backtester
-# binds eleven model constants by value:
-# for the results' layout, the five below, MODEL_FILE_PATTERN, and
-# MODEL_CALIBRATION_BINS and MODEL_IMPORTANCE_TOP in the "Model training"
-# block; for the models' replays and scores, MODEL_FIXED_TOGGLES (model
-# mode's block), and MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model
-# training" block). A test that patches one patches the backtester's
+# binds its model constants by value:
+# for the results' layout, the eight below, MODEL_FILE_PATTERN, and
+# MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_CHANGES in the
+# "Model training" block; for the models' replays and scores,
+# MODEL_RULES_CHOICES and its two values (model mode's block), and
+# MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model training" block). A test
+# that patches one patches the backtester's
 # binding. A change to any of them, a page name included, changes the
 # backtest's code fingerprint: the next --dashboard-only then refuses the
 # saved sweep until a full backtest run saves a new one (or
@@ -1681,11 +1707,35 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # trees) and a small neural network. ModelResults names each kind by these
 # words in its final_models, not_trained and per-kind tables
 MODEL_KINDS: tuple[str, ...] = ("logit", "random_forest", "xgboost", "neural_network")
+# The fifth forecast MODEL_EQUAL_AVERAGE adds: the plain average of the four
+# kinds' chances. It is trained on nothing itself, so it is not in MODEL_KINDS
+MODEL_AVERAGE_KIND = "equal_average"
+# Every kind a model file, a saved choice of one or a run's results may name,
+# in the order every table and menu shows them. The average is here whether or
+# not it is switched on: a choice of it that was saved while it was on must
+# still be read once it is off, or every live run would stop
+MODEL_FILE_KINDS: tuple[str, ...] = (*MODEL_KINDS, MODEL_AVERAGE_KIND)
 # Each kind's name as a page shows it: the header of each trained kind's
 # column in a view (ModelView.columns)
 MODEL_NAMES: dict[str, str] = {
     "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
-    "neural_network": "Neural network"}
+    "neural_network": "Neural network", MODEL_AVERAGE_KIND: "Equal average"}
+# The simple forecasts every model is compared with (backtester.ModelYardstick),
+# in table order, each with the name a page shows. Each is the chance that a
+# pair pays, worked out from the pair's gap (the later contract's middle price
+# less the earlier one's) as 1 - k x gap:
+#   price: Kalshi's own price, a k of 1
+#   month_k: the k that month's training pairs give (model_lab.monthly_k)
+#   saved_k: the single k saved on the Trading tab
+MODEL_YARDSTICK_NAMES: dict[str, str] = {
+    "price": "Kalshi's price", "month_k": "Monthly k", "saved_k": "Your saved k"}
+# What the last step of a month's model, which turns its own forecasts into
+# chances, did to the order it ranks pairs in (ModelResults.month_checks). A
+# model with no such step has None instead:
+#   kept: the pairs it ranked highest still have the highest chances
+#   reversed: the pairs it ranked highest have the lowest chances
+#   fixed: the step is built so that it cannot reverse the order
+MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 # The forecast rows of a Models-tab view (ModelView.metrics), in table order.
 # "Would buy" means the forecast beats the pair's cost plus fee (its break-even):
 #   accuracy_ratio: 2 x AUC - 1, AUC (short for "area under the curve")
@@ -1728,28 +1778,64 @@ MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 # a pair: 0.1% and 99.9%, so no forecast reads a pair as certain to pay
 # (which would make its k 0, a riskless bet) or certain to lose
 MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (0.001, 0.999)
-# What model mode holds fixed, whatever was saved: tier floors off, the spread
+# What model mode holds fixed with Model rules at "All pairs", whatever was
+# saved: tier floors off, the spread
 # band 0-100%, no selling at a level (and so no minimum of days for it), no
 # "Skip if closing within", no per-category k and no K by days (the model
 # replaces k).
 # LiveSettings refuses a model with any other value here, naming each. The
 # size cap, the four rebalance settings (Rebalance, Min. price movement,
 # Rebalance until, Wait after a trade) and both exclusions stay the run's own;
-# k is kept but unused
+# k is kept but unused. Read it through model_fixed_toggles, which leaves out
+# the two "My rules" keeps
 MODEL_FIXED_TOGGLES = {
     "tier_floors": False, "spread_band": (0.0, 1.0), "sell_at": None,
     "sell_min_days": None, "buy_min_days_to_close": None, "category_k": None,
     "k_by_days": None,
 }
+# The toggles of the run's own that "My rules" keeps in model mode: the spread
+# band and "Skip if closing within"
+MODEL_KEPT_TOGGLES = ("spread_band", "buy_min_days_to_close")
+
+
+def model_fixed_toggles(model_rules: str) -> dict[str, object]:
+    """
+    Name what model mode holds fixed under one choice of "Model rules", with each value.
+
+    The one answer for everything that turns a model on or checks a run that
+    has one: LiveSettings, main.py's --model, the Trading tab's page and
+    script, the Backtest tab's link to it, and the backtest's model replays.
+    So a place that should keep a person's own spread band and closing rule
+    can never overwrite them by reading the longer list.
+
+    Args:
+        model_rules (str): One of MODEL_RULES_CHOICES.
+
+    Returns:
+        dict[str, object]: A new dict of toggle name -> the value model mode
+            needs it at. All seven of MODEL_FIXED_TOGGLES for "All pairs";
+            the five without MODEL_KEPT_TOGGLES for "My rules".
+
+    Raises:
+        ValueError: If model_rules is no such choice.
+    """
+    # isinstance first: a JSON list or object is refused here by name
+    if not isinstance(model_rules, str) or model_rules not in MODEL_RULES_CHOICES:
+        raise ValueError(f"model_rules must be {' or '.join(map(repr, MODEL_RULES_CHOICES))}, "
+                         f"got {model_rules!r}")
+    kept = MODEL_KEPT_TOGGLES if model_rules == MODEL_RULES_MINE else ()
+    return {name: value for name, value in MODEL_FIXED_TOGGLES.items() if name not in kept}
+
+
 # A trained model file's bare name: "<kind>-<when it was trained, in UTC, as
 # YYYYMMDDTHHMMSSZ>-<the first 8 hex digits of the file's SHA-256>.joblib",
-# the kind one of MODEL_KINDS. The one definition of the name: ModelPin checks
+# the kind one of MODEL_FILE_KINDS. The one definition of the name: ModelPin checks
 # a pin's file against it, and the models' results' shape check
 # (backtester.model_results_problems) each final model's file. Its named
 # groups are "kind", "moment" (the YYYYMMDDTHHMMSSZ part) and "prefix" (the 8
 # hex digits). Meant for fullmatch, so nothing may come before or after it
 MODEL_FILE_PATTERN = re.compile(
-    r"(?P<kind>" + "|".join(re.escape(kind) for kind in MODEL_KINDS) + r")"
+    r"(?P<kind>" + "|".join(re.escape(kind) for kind in MODEL_FILE_KINDS) + r")"
     r"-(?P<moment>[0-9]{8}T[0-9]{6}Z)-(?P<prefix>[0-9a-f]{8})\.joblib")
 # How far, in dollars, each of a pair's four asks and its mid spread may have
 # moved between the model's row (the quotes the model scored the pair at) and
@@ -1802,14 +1888,19 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # each tested month's model's forecast for every hour its test pairs could
 # be bought in that month, and for every pair's row at each day's 9am
 # Pacific checkpoint, with each row's facts beside it (its pair's outcome,
-# break-even price, event group and four asks). Outside model_lab's own
-# training, its two readers daily_forecasts and scored_rows are the only
-# code that reads its tables; no other module reads its SQL
+# break-even price, event group and four asks). It also holds each month's
+# single k, each test pair's deadlines, categories and tags, and how each
+# month's model scored on the hours it learned from. Outside
+# model_lab's own training, its three readers daily_forecasts, scored_rows
+# and yardstick_hours are the only code that reads its tables; no other
+# module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file
-# instead of reusing one. A change to its tables, or to what a value in them
-# means, needs a new text
+# instead of reusing one. Changing a table's columns, or what a value in one
+# means, needs a new text. A new table does not: a run adds the table to the
+# file it carries on with, and a reader that needs it says to train again
+# when it is missing
 MODEL_PREDICTIONS_FORMAT = "model-predictions-v1"
 # The list of final model files, inside the models folder: a JSON object
 # holding MODEL_MANIFEST_FORMAT and one entry per final model file
@@ -1824,7 +1915,10 @@ MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 # every model a new key, and a live run in model mode refuses every file that
 # holds the old one, so change it only when a file can no longer be read as
 # before. A field its readers may ignore needs no new text: "row_weights",
-# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one
+# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one, and
+# "changes", which it holds only when a change of MODEL_CHANGES is on, another.
+# Nor does a model built from model_wrappers.py: each part there carries a
+# version of its own, and loading refuses a different one
 MODEL_FILE_FORMAT = "model-file-v1"
 # The log file a training run writes, in PROJECT_ROOT: when it started, one
 # line for each tested month and kind (trained or reused), and how it
@@ -1872,8 +1966,9 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 # and needs scikit-learn 1.7 or later: before that its neural network takes no
 # weights. pyproject.toml allows 1.6, since "hour" passes none.
 # scripts/model_weight_test.py compares them on past purchases. The Models page
-# says every row counts equally whatever is set here (model_page.NOTES_WALK), so
-# that sentence has to change with this value
+# says every row counts equally whatever is set here (model_page.NOTES_ROWS),
+# unless MODEL_SIZED_TO_EVENTS is on, so that sentence has to change with this
+# value
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
@@ -1884,11 +1979,58 @@ MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
 # usual pair keeps about 6
 MODEL_PAIR_ROW_CAP = 16
+# Whether each model starts from Kalshi's own price. The price here is the
+# chance the month's single k gives a pair, 1 - k x its gap (model_lab.monthly_k).
+# With True, XGBoost and the logistic regression learn only what to add to that
+# price, and a last step takes the place of calibration for all four kinds: in
+# log-odds, the forecast is the price + a level + a share of the model's
+# difference from the price. The level and the share (0 to 1) are fitted on
+# events the model did not learn from and pulled toward 0, so a model that adds
+# nothing gives the price back (model_wrappers.fit_last_step). It gives every
+# model a new key. False, as shipped, changes nothing
+MODEL_PRICE_START = False
+# How hard the last step's level and share are pulled towards 0, where a forecast
+# is the price itself: 8 x each one squared is added to the misses it is fitted
+# on, one miss per event. Fixed, never chosen from the data
+MODEL_LAST_STEP_PULL = 8.0
+# Whether each model has settings chosen for how many events there are, not how
+# many hours. An event's hours all share its result, so a few hundred events can
+# look like tens of thousands of separate facts to a model that counts rows.
+# With True, every kind takes MODEL_SIZED_PARAMS in place of MODEL_PARAMS, rows
+# are chosen and weighted as "pair_planned" does whatever MODEL_ROW_WEIGHTS
+# says, and the weights XGBoost and the logistic regression learn with add up to
+# the number of events. It gives every model a new key, and its neural network
+# needs scikit-learn 1.7 or later. False, as shipped, changes nothing
+MODEL_SIZED_TO_EVENTS = False
+# Whether a training run adds a fifth forecast, "Equal average": the plain
+# average of the four kinds' chances. With True it is in the results, the
+# replays and the list of models that can be chosen, saved as one file that
+# holds the four models. It needs all four: when one is not trained, neither is
+# it. The four models themselves stay as they were. False, as shipped, changes
+# nothing
+MODEL_EQUAL_AVERAGE = False
+# The changes to training that can be switched on, by the name a training run
+# and the Models page know them by, each with what it does in plain words
+MODEL_CHANGES: dict[str, str] = {
+    "price_start": "Each forecast starts from Kalshi's own price for the pair and moves toward "
+                   "the model's own chance only as far as events it had not learned from support.",
+    "all_events": "Each model is calibrated on every event it learned from, not only the newest: "
+                  "the events are dealt into five parts, and each part is forecast by a model "
+                  "that learned from the other four.",
+    "sized_to_events": "Each model has simpler settings, chosen for how many events there are "
+                       "and not how many hours, and each pair counts about once however many "
+                       "hours it was open.",
+    "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
+                     "models' chances, each counting the same."}
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings
 MODEL_WEIGHT_TEST_DIRNAME = "model_weight_test"
 MODEL_WEIGHT_TEST_DIR = PROJECT_ROOT / MODEL_WEIGHT_TEST_DIRNAME
+# The same for scripts/model_accuracy_test.py, which tests whether changed
+# models beat Kalshi's own price. Gitignored for the same reason
+MODEL_ACCURACY_TEST_DIRNAME = "model_accuracy_test"
+MODEL_ACCURACY_TEST_DIR = PROJECT_ROOT / MODEL_ACCURACY_TEST_DIRNAME
 # The first tested month is the first whose model would learn from at least
 # 300 pairs on at least 100 event groups (pairs that share an event resolve
 # together, so the events are the real count of outcomes); every month after
@@ -1905,9 +2047,22 @@ MODEL_MIN_ONEHOT_EVENTS = 5
 # its newest ones, which it never learned from. The newest groups are kept
 # back until they hold at least 20% of the month's pairs and at least 30
 # groups; with too few groups the month's model learns from them all and is
-# not calibrated
+# not calibrated. MODEL_CALIBRATION picks the events:
+#   newest_events: as above, the shipped choice
+#   all_events: every one of them. The month's events are dealt into
+#     MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a model that
+#     learned from the other four, and the month's model is calibrated on all
+#     those forecasts and then learns from every event. It trains six models
+#     in place of one, and gives every model a new key. A month whose events
+#     cannot be dealt out so does as newest_events
+MODEL_CALIBRATION = "newest_events"
+MODEL_CALIBRATION_CHOICES: tuple[str, ...] = ("newest_events", "all_events")
+MODEL_CALIBRATION_FOLDS = 5
 MODEL_CALIBRATION_SHARE = 0.20
 MODEL_MIN_CALIBRATION_EVENTS = 30
+# The least slope a calibration on every event may have. Above 0, so it keeps the
+# order the model ranks pairs in
+MODEL_LEAST_SLOPE = 0.1
 # The seed every model and every random choice of training starts from (any
 # fixed number: changing it gives every month's model a new key)
 MODEL_SEED = 20_261_216
@@ -1933,6 +2088,40 @@ MODEL_PARAMS: dict[str, dict] = {
     "xgboost": {"n_estimators": 300, "max_depth": 5, "learning_rate": 0.05, "subsample": 0.8,
                 "colsample_bytree": 0.8, "tree_method": "hist", "n_jobs": 4},
     "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "early_stopping": True},
+}
+# Each kind's settings with MODEL_SIZED_TO_EVENTS on. Chosen once and not tuned:
+# picking the best of several would use up the past months a test can still learn
+# from. What is not named here is as in MODEL_PARAMS:
+#   logit: a penalty 100 times as strong
+#   random_forest: trees at most 5 splits deep, each leaf holding at least 5% of
+#     the votes, so no leaf rests on a few pairs
+#   xgboost: 100 rounds of trees at most 2 splits deep, a stronger pull towards
+#     no opinion, and a limit on every price column: -1 for one whose rise means a
+#     wider gap (the forecast may only fall as it rises), 1 for one whose fall
+#     does. Kalshi's fee can move either way as a gap widens, so it has no limit
+#   neural_network: the same layers, trained by model_wrappers.EventStopNetwork,
+#     which reads the rest: penalty (its penalty on large weights is this / the
+#     events it learns from), held_share (the share of events kept back to say when
+#     to stop), batch_rows (rows a step), look_every (steps between two looks at
+#     the events kept back), patience (looks with no gain before it stops),
+#     least_gain (the smallest gain in log loss that counts as one) and
+#     most_passes (times through its rows)
+MODEL_SIZED_PARAMS: dict[str, dict] = {
+    "logit": MODEL_PARAMS["logit"] | {"C": 0.01},
+    "random_forest": MODEL_PARAMS["random_forest"] | {
+        "n_estimators": 200, "max_depth": 5, "min_weight_fraction_leaf": 0.05,
+        "min_samples_leaf": 1},
+    "xgboost": MODEL_PARAMS["xgboost"] | {
+        "n_estimators": 100, "max_depth": 2, "learning_rate": 0.05, "reg_lambda": 10,
+        "min_child_weight": 1, "subsample": 0.8, "colsample_bytree": 0.8,
+        "monotone_constraints": {
+            **dict.fromkeys(("ask_spread", "bid_spread", "mid_spread", "gate_mid_spread",
+                             "b_yes_ask", "b_yes_bid", "a_no_ask"), -1),
+            **dict.fromkeys(("a_yes_ask", "a_yes_bid", "b_no_ask", "cost", "break_even"), 1)}},
+    "neural_network": {
+        "hidden_layer_sizes": MODEL_PARAMS["neural_network"]["hidden_layer_sizes"],
+        "penalty": 2_000, "held_share": 0.15, "batch_rows": 200, "look_every": 50,
+        "patience": 10, "least_gain": 0.0001, "most_passes": 20},
 }
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
@@ -1982,7 +2171,7 @@ MODEL_LIBRARY_MISSING = "not installed"
 # that path (every full backtest and every --dashboard-only rebuild writes the
 # page there, unless --no-model-page). The dashboard's Models tab reads it on
 # each request to serve the page. model_page.py and the backtester never read
-# it, so it is not one of the eleven model constants the backtester binds by
+# it, so it is not one of the model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
 # alone.
 MODEL_PAGE_FILENAME = "model_dashboard.html"
@@ -5944,7 +6133,7 @@ class ModelPin:
     runs included.
 
     Attributes:
-        kind (str): Which kind of model the file holds: one of MODEL_KINDS.
+        kind (str): Which kind of model the file holds: one of MODEL_FILE_KINDS.
         file (str): The file's bare name, no folder: MODEL_FILE_PATTERN,
             "<kind>-<when it was trained, in UTC, as YYYYMMDDTHHMMSSZ>-<the
             first 8 digits of digest>.joblib", for this pin's kind and digest.
@@ -5953,7 +6142,7 @@ class ModelPin:
     Raises:
         ValueError: If a field is not exactly a str (a str subclass, a bool,
             None or a number is refused), the kind is not one of
-            MODEL_KINDS, the digest is not 64 lower-case hex digits, or the
+            MODEL_FILE_KINDS, the digest is not 64 lower-case hex digits, or the
             file is not a bare file name (it holds "/" or "\\", or starts
             with ".") matching MODEL_FILE_PATTERN with this kind and the
             digest's first 8 digits.
@@ -5974,8 +6163,8 @@ class ModelPin:
             # type() refuses a str subclass too, so the pin is plain text
             if type(value) is not str:
                 raise ValueError(f"a model pin's {name} must be text, got {value!r}")
-        if self.kind not in MODEL_KINDS:
-            raise ValueError(f"a model pin's kind must be one of {', '.join(MODEL_KINDS)}, "
+        if self.kind not in MODEL_FILE_KINDS:
+            raise ValueError(f"a model pin's kind must be one of {', '.join(MODEL_FILE_KINDS)}, "
                              f"got {self.kind!r}")
         if re.fullmatch(r"[0-9a-f]{64}", self.digest) is None:
             raise ValueError("a model pin's digest must be 64 lower-case hex digits (the "
@@ -6182,7 +6371,7 @@ class ModelEntry:
     entry's JSON object, the form the manifest holds.
 
     Attributes:
-        kind (str): Which kind of model: one of MODEL_KINDS.
+        kind (str): Which kind of model: one of MODEL_FILE_KINDS.
         file (str): The file's bare name in the models folder, of
             MODEL_FILE_PATTERN's form.
         digest (str): The SHA-256 of the file's bytes, as 64 lower-case hex digits.
@@ -6206,8 +6395,10 @@ class ModelEntry:
         test_hours (int): How many test hours those two scores count.
         training_pairs (int): How many pairs the file learned from.
         training_events (int): How many event groups those pairs are on.
-        calibration_events (int): How many of those groups were kept back
-            from its first fit to calibrate it; 0 when it was not calibrated.
+        calibration_events (int): How many of those groups calibrated it:
+            those kept back from its first fit, or every one of them when it
+            was trained with MODEL_CALIBRATION at "all_events"; 0 when it was
+            not calibrated.
         calibrated (bool): Whether it was calibrated on those groups.
     """
     kind: str
@@ -6225,6 +6416,19 @@ class ModelEntry:
     training_events: int
     calibration_events: int
     calibrated: bool
+
+    @property
+    def calibrated_on_every_event(self) -> bool:
+        """
+        Say whether every event it learned from calibrated it too.
+
+        A model calibrated on event groups kept back from its learning never
+        is: the groups kept back are never all of them.
+
+        Returns:
+            bool: True when it was.
+        """
+        return self.calibrated and self.calibration_events == self.training_events
 
 
 def model_entry_to_json(entry: ModelEntry) -> dict:
@@ -6805,15 +7009,23 @@ class LiveSettings:
             whose forecast of the chance a pair pays each time-series pair
             is sized, added to and trimmed at, in place of k
             (pair_interval_discount, through model_interval_discount); None
-            (default) is off. While it is on, the toggles in
-            MODEL_FIXED_TOGGLES must hold their values there (tier floors
-            off, band 0-1, no selling, "Skip if closing within" off,
-            per-category k and K by days off), and any other value is
+            (default) is off. While it is on, the toggles
+            model_fixed_toggles(model_rules) names must hold their values
+            there (tier floors off, no selling, per-category k and K by days
+            off, and, unless model_rules is "my_rules", band 0-1 and "Skip
+            if closing within" off), and any other value is
             refused, naming each; the size cap, the four rebalance settings and both
             exclusions stay free, and k is kept but unused. Anything but a
             ModelPin or None is refused. A saved file that leaves it out
             reads it as off. Every run mode takes model mode, real-money
             runs included.
+        model_rules (str): "Model rules", one of MODEL_RULES_CHOICES: which
+            pairs a run in model mode may buy. "all_pairs" (MODEL_RULES_ALL,
+            the default): every pair the model gives a chance. "my_rules"
+            (MODEL_RULES_MINE): only pairs inside spread_band that pass
+            buy_min_days_to_close, which then keep the run's own values.
+            "my_rules" is refused without a model. A saved file that leaves
+            it out reads it as "all_pairs".
         pair_choice (str): "Pair choice", one of PAIR_CHOICES. "widest"
             (PAIR_CHOICE_WIDEST, the default): the time-series finder keeps
             each question's widest tradeable pair alone, and the picker
@@ -6848,7 +7060,8 @@ class LiveSettings:
             (_check_category_names); if a tied tag has a blank half or
             names "any" as its tag (_check_tied_tags); or if per-category k
             or model mode is on while a toggle it holds fixed has another
-            value (K by days on is one); or if K by days is on with the
+            value (K by days on is one); or if model_rules is "my_rules" with
+            no model; or if K by days is on with the
             widest gap, or under rules it was not measured with.
     """
     tier_floors: bool
@@ -6866,6 +7079,7 @@ class LiveSettings:
     buy_min_days_to_close: int | None = None
     category_k: KTable | None = None
     model: ModelPin | None = None
+    model_rules: str = MODEL_RULES_ALL
     pair_choice: str = PAIR_CHOICE_WIDEST
     k_by_days: KByDays | None = None
     origin: str = field(default=LIVE_DEFAULTS_FROM_CONFIG, compare=False)
@@ -6972,21 +7186,26 @@ class LiveSettings:
                 raise ValueError("per-category k needs " + ", ".join(
                     f"{n} {v!r}" for n, v in CATEGORY_K_FIXED_TOGGLES.items())
                     + f"; got {', '.join(wrong)}")
+        # Whether or not a model is on: a value that is no choice is refused
+        model_fixed = model_fixed_toggles(self.model_rules)
         if self.model is not None:
             # type() refuses a test double built to pass for a pin
             if type(self.model) is not ModelPin:
                 raise ValueError(f"model must be a model pin or None, got {self.model!r}")
-            # Model mode holds tier floors, the band, selling, "Skip if
-            # closing within" and per-category k at one value; a mix is
-            # refused, naming each (read after the checks above, so each
-            # value is in its normal form)
+            # Model mode holds tier floors, selling, per-category k, K by days
+            # and, but for "My rules", the band and "Skip if closing within"
+            # at one value; a mix is refused, naming each (read after the
+            # checks above, so each value is in its normal form)
             wrong = [f"{name} {getattr(self, name)!r}"
-                     for name, value in MODEL_FIXED_TOGGLES.items()
+                     for name, value in model_fixed.items()
                      if getattr(self, name) != value]
             if wrong:
                 raise ValueError("model mode needs " + ", ".join(
-                    f"{n} {v!r}" for n, v in MODEL_FIXED_TOGGLES.items())
+                    f"{n} {v!r}" for n, v in model_fixed.items())
                     + f"; got {', '.join(wrong)}")
+        elif self.model_rules != MODEL_RULES_ALL:
+            raise ValueError(f"model_rules {self.model_rules!r} needs a model, got it with "
+                             "model None")
         # isinstance first: a JSON list or object is refused here by name
         if not isinstance(self.pair_choice, str) or self.pair_choice not in PAIR_CHOICES:
             raise ValueError(f"pair_choice must be {' or '.join(map(repr, PAIR_CHOICES))}, "
@@ -7014,7 +7233,7 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The seventeen toggles by field name: every LiveSettings field except origin,
+# The eighteen toggles by field name: every LiveSettings field except origin,
 # the one that is not compared
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 
@@ -7059,17 +7278,18 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
 
 
 # Toggles a saved file may leave out. A missing one reads as its LiveSettings
-# default (all off, or for pair_choice the widest gap, whatever config.py
+# default (all off, or for pair_choice the widest gap and for model_rules all
+# pairs, whatever config.py
 # ships), since nobody confirmed a value for it in that file, except a toggle
 # in _UNSAVED_TOGGLE_VALUES.
 # save_live_defaults leaves one out while it is at its default, except those.
 # So a file saved with per-category k off (category_k), with model mode off
-# (model), at the widest gap (pair_choice) or with K by days off (k_by_days)
-# holds no key for it
+# (model), at the widest gap (pair_choice), with K by days off (k_by_days) or
+# with Model rules at all pairs (model_rules) holds no key for it
 _OPTIONAL_TOGGLES = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
                      "rebalance_wait_days", "sell_at", "sell_min_days",
-                     "buy_min_days_to_close", "category_k", "model", "pair_choice",
-                     "k_by_days")
+                     "buy_min_days_to_close", "category_k", "model", "model_rules",
+                     "pair_choice", "k_by_days")
 # The optional toggles a file that leaves them out reads as something other
 # than off, and what each then reads as: "Skip if closing within" and "Wait
 # after a trade" each read as 7 days in a file saved before the setting
@@ -7126,7 +7346,7 @@ class LiveDefaultsMissing(LiveDefaultsError):
 
 def live_settings() -> LiveSettings:
     """
-    Return config.py's own seventeen toggle constants as LiveSettings, validated.
+    Return config.py's own eighteen toggle constants as LiveSettings, validated.
 
     Read at call time, so a test that monkeypatches a constant here takes
     effect. It is NOT the live defaults: a live run starts only from the saved
@@ -7137,16 +7357,18 @@ def live_settings() -> LiveSettings:
     k (CATEGORY_K) ships off; a table set there needs the toggles it holds
     fixed (CATEGORY_K_FIXED_TOGGLES) set to match, or LiveSettings refuses it.
     Model mode (MODEL) ships off too, and a pin set there needs the toggles
-    MODEL_FIXED_TOGGLES holds fixed set to match. So does K by days
-    (K_BY_DAYS), whose table needs the settings it was measured with.
+    it holds fixed (model_fixed_toggles, at MODEL_RULES) set to match. So
+    does K by days (K_BY_DAYS), whose table needs the settings it was
+    measured with.
 
     Returns:
         LiveSettings: Built from this module's toggle constants; its origin is
             LIVE_DEFAULTS_FROM_CONFIG.
 
     Raises:
-        ValueError: If any constant is out of range, or CATEGORY_K, MODEL or
-            K_BY_DAYS is set while a toggle it needs at one value has another.
+        ValueError: If any constant is out of range, if CATEGORY_K, MODEL or
+            K_BY_DAYS is set while a toggle it needs at one value has another,
+            or if MODEL_RULES is "my_rules" with no MODEL.
     """
     return LiveSettings(
         tier_floors=TIME_SERIES_TIER_FLOORS,
@@ -7164,6 +7386,7 @@ def live_settings() -> LiveSettings:
         buy_min_days_to_close=BUY_MIN_DAYS_TO_CLOSE,
         category_k=CATEGORY_K,
         model=MODEL,
+        model_rules=MODEL_RULES,
         pair_choice=PAIR_CHOICE,
         k_by_days=K_BY_DAYS,
     )
@@ -7288,9 +7511,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     """
     Turn a saved file's "settings" object into LiveSettings, or refuse it.
 
-    Checks what LiveSettings cannot see in JSON: exactly the seventeen toggle
+    Checks what LiveSettings cannot see in JSON: exactly the eighteen toggle
     names (a toggle in _OPTIONAL_TOGGLES may be left out, and then takes its
-    LiveSettings default (off, or for pair_choice the widest gap), except
+    LiveSettings default (off, or for pair_choice the widest gap and for
+    model_rules all pairs), except
     buy_min_days_to_close and
     rebalance_wait_days, which a file saved before each existed leaves out
     and which then read as BUY_MIN_DAYS_TO_CLOSE_DEFAULT and
@@ -7317,7 +7541,7 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
 
     Raises:
         ValueError: Naming the first rule the settings break, and any setting
-            that is none of the seventeen.
+            that is none of the eighteen.
     """
     # Every toggle but the optional ones is required; nothing else is allowed
     required = set(LIVE_TOGGLE_FIELDS) - set(_OPTIONAL_TOGGLES)
@@ -7329,7 +7553,7 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
                       if value is not None and value is not False]
         exceptions = ", and ".join([", ".join(exceptions[:-1]), exceptions[-1]]
                                    if len(exceptions) > 1 else exceptions)
-        # The settings the file holds that are none of the seventeen, as a file
+        # The settings the file holds that are none of the eighteen, as a file
         # an older version saved can, by name, so its reader sees what to take out
         extra = [repr(name) for name in raw if name not in LIVE_TOGGLE_FIELDS] \
             if isinstance(raw, dict) else []
@@ -7459,7 +7683,7 @@ def read_saved_live_defaults() -> LiveSettings | None:
     - "format": LIVE_DEFAULTS_FORMAT;
     - "saved_at": UTC, e.g. 2026-09-27T21:05:13Z;
     - "source": a note (live_defaults_source's rules);
-    - "settings": the seventeen toggles by LiveSettings field name. tier_floors is
+    - "settings": the eighteen toggles by LiveSettings field name. tier_floors is
       true/false, spread_band is [floor, ceiling], interval_discount and
       size_cap are numbers (the cap as a fraction),
       exclude_categories is null (none excluded) or a list of names,
@@ -7479,11 +7703,12 @@ def read_saved_live_defaults() -> LiveSettings | None:
       or null or left out for off. pair_choice is one of PAIR_CHOICES'
       words; left out it reads as "widest" (PAIR_CHOICE_WIDEST). k_by_days is
       a K by days table (k_by_days_to_json's object), or null or left out for
-      off.
+      off. model_rules is one of MODEL_RULES_CHOICES' words; left out it reads
+      as "all_pairs" (MODEL_RULES_ALL), and "my_rules" needs a model.
 
     Refused on top of that: a repeated key, NaN or Infinity, a file over
     LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, any setting
-    but the seventeen (a file an older version of the bot saved can hold
+    but the eighteen (a file an older version of the bot saved can hold
     one this version does not have), and anything at the path that is not a
     regular file (a directory or a FIFO, say, which is refused without
     waiting on it, or a link to a file that does not exist). A link to a
@@ -7725,20 +7950,23 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     this process id, flushed, and renamed over the file, so a reader at the
     same moment sees the old file or the new one, never part of one. The
     directory is flushed too, so the rename survives a power cut. The file is
-    then read back from disk and must equal settings (the seventeen toggles;
+    then read back from disk and must equal settings (the eighteen toggles;
     origin is not compared). A toggle in _OPTIONAL_TOGGLES is written only
     when it is not at its default, except one in _UNSAVED_TOGGLE_VALUES
     (buy_min_days_to_close, always written, as null for off, since a file
     that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days; and
     rebalance_wait_days, always written); if the text ever left that null
     out, the check of the text above would read it back as 7 and refuse the
-    save. So a file with the other nine optional toggles at their defaults
+    save. So a file with the other ten optional toggles at their defaults
     holds the six required toggles, rebalance_wait_days and
     buy_min_days_to_close, and one saved with per-category k off holds no
     category_k key, as one saved with model mode off holds no model key,
-    one saved at the widest gap no pair_choice key and one saved with K by
-    days off no k_by_days key. Only the seventeen
+    one saved at the widest gap no pair_choice key, one saved with K by
+    days off no k_by_days key and one saved with Model rules at all pairs no
+    model_rules key. Only the eighteen
     toggles' names are written.
+    The version before Model rules reads a file saved at all pairs as this one
+    does, and refuses one saved at "my_rules" (model_rules is an extra key there).
     The version before Pair choice and K by days reads a file saved at the
     widest gap with K by days off as this one does, and refuses one that names
     the other choice or holds a K by days table (pair_choice and k_by_days are
@@ -9232,6 +9460,7 @@ _LIVE_SETTING_FIELDS = (
      lambda v: "off" if v is None else f"{v} days"),
     ("per-category k", "category_k", _k_table_text),
     ("model", "model", _model_text),
+    ("model rules", "model_rules", MODEL_RULES_LABELS.__getitem__),
     ("pair choice", "pair_choice", PAIR_CHOICE_LABELS.__getitem__),
     (K_BY_DAYS_LABEL, "k_by_days", _k_by_days_text),
 )
@@ -9387,7 +9616,7 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
             rebalance yes | min price movement any | rebalance until maturity |
             wait after a trade 7 days | sell at off | min days to maturity any |
             skip if closing within off | per-category k off | model off |
-            pair choice Widest gap | K by days off",
+            model rules All pairs | pair choice Widest gap | K by days off",
             with " (default: X)" after each field that differs from reference's
             when reference is the saved live defaults (its origin is anything
             but LIVE_DEFAULTS_FROM_CONFIG), " (config: X)" when it was built
@@ -9521,7 +9750,7 @@ def live_setting_label(field: str) -> str:
 
 def live_settings_argv(settings: LiveSettings) -> list[str]:
     """
-    Spell a run's settings as main.py's toggle flags, all seventeen toggles.
+    Spell a run's settings as main.py's toggle flags, all eighteen toggles.
 
     A program that starts main.py with these flags gets a run that trades
     exactly these settings, whatever the saved live defaults say:
@@ -9553,7 +9782,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     from it (pair_interval_discount), and the --interval-discount written
     beside it is kept but unused. Model mode comes last: --model= followed by
     the pin's compact JSON (model_pin_to_json's object, which main.py reads
-    back through model_pin_from_json as an equal pin), or --no-model. A
+    back through model_pin_from_json as an equal pin), or --no-model; then
+    "Model rules" (--model-rules=all_pairs or --model-rules=my_rules, always
+    written, so a saved "my_rules" never decides it). A
     real-money run started with --model=... trades real money at that
     model's forecasts.
 
@@ -9567,7 +9798,7 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
             maturity and its wait after a trade, the two sell flags, the
             skip-if-closing-within flag, the pair-choice flag, the K by days
             flag, the excluded-category flags and the excluded-tag flags, then
-            the per-category k flag and the model flag.
+            the per-category k flag, the model flag and the model-rules flag.
     """
     argv = ["--tier-floors" if settings.tier_floors else "--no-tier-floors",
             f"--spread-min={settings.spread_band[0]!r}",
@@ -9605,6 +9836,7 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     # The pin as one argument too, its compact JSON on one line
     argv += ([f"--model={json.dumps(model_pin_to_json(settings.model), separators=(',', ':'))}"]
              if settings.model is not None else ["--no-model"])
+    argv.append(f"--model-rules={settings.model_rules}")
     return argv
 
 
@@ -9632,6 +9864,9 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
           so it is 0 only when every k the table gives is 1, and the
           sentence says that instead of naming the run's own k. K by days'
           table (KByDays.smallest_k) is read and named the same way.
+      MY RULES THAT KEEP EVERYTHING: Model rules is "My rules" while the
+          band is 0-1 and "Skip if closing within" is off, so every pair
+          passes and the run buys as it would at "All pairs".
 
     Rebalancing (rebalance) adds no sentence. Kelly sizes an add-on on the
     held pair's whole position, which stays within max_kelly_fraction of the
@@ -9697,6 +9932,16 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
         else:
             out.append(f"k = {settings.interval_discount!r}: time-series Kelly cannot be "
                        "positive, so no time-series trade can size")
+    if settings.model_rules == MODEL_RULES_MINE and all(
+            getattr(settings, name) == MODEL_FIXED_TOGGLES[name] for name in MODEL_KEPT_TOGGLES):
+        # A saved "My rules" can meet these two values by a link or a flag that
+        # sets them for a model, so the person who chose it is told
+        kept = " and ".join(f"{live_setting_label(name)} is "
+                            f"{live_setting_text(name, getattr(settings, name))}"
+                            for name in MODEL_KEPT_TOGGLES)
+        out.append(f"model rules is {MODEL_RULES_LABELS[MODEL_RULES_MINE]}, but {kept}, so it "
+                   "leaves no pair out: the model buys from every pair, as with "
+                   f"{MODEL_RULES_LABELS[MODEL_RULES_ALL]}")
     return out
 
 

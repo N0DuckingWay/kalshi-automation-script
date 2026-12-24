@@ -613,6 +613,33 @@ class TestTheComparison:
             assert found.table == plain.table and found.score_sums == plain.score_sums
             assert all(_same_trades(found.runs[key], plain.runs[key]) for key in plain.runs)
 
+    def test_a_model_at_my_rules_states_the_rules_its_pairs_were_found_under(self):
+        # With Model rules at "My rules" the run finds pairs by the saved band
+        # and closing rule with no tier floors: the values must say those same
+        # rules, and must not carry the model or its choice
+        band, days = (0.25, 0.5), 3
+        mine = replace(
+            _live(**config.model_fixed_toggles("my_rules")), model=make_model_pin(),
+            model_rules="my_rules", spread_band=band, buy_min_days_to_close=days,
+            pair_choice=config.PAIR_CHOICE_EXPECTED)
+        found = _results(_season(), live=mine)
+        rules = found.table.rules
+        assert (rules.spread_band, rules.buy_min_days_to_close, rules.tier_floors) == (
+            band, days, False)
+        # ... and they are the very values the same rules measure with no model
+        plain = replace(mine, model=None, model_rules="all_pairs")
+        assert found.table == _results(_season(), live=plain).table
+        # Every pair either run bought is one those rules allow
+        bought = [t for point in found.runs.values() for t in point.trades]
+        assert bought
+        for trade in bought:
+            assert band[0] <= trade.entry_pB - trade.entry_pA <= band[1]
+        # A live run could trade them under the same rules, and under no others
+        replace(plain, k_by_days=found.table)
+        with pytest.raises(ValueError, match="K by days was measured under other rules"):
+            replace(plain, k_by_days=found.table, spread_band=(0.0, 1.0),
+                    buy_min_days_to_close=None)
+
     @pytest.mark.parametrize("entries, end, why", [
         (lambda: _season(3), date(2026, 9, 1),
          "only 33 pairs settled long enough before 2026-09-01, and it takes 100"),

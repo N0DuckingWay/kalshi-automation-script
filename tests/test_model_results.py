@@ -49,14 +49,17 @@ class TestTheConstants:
     """config.py's model constants of the layout: the kinds and their names agree, and the
     calibration list may hold fewer tenths only while its rows are too few to fill them all."""
 
-    def test_the_four_kinds_and_their_names_agree(self):
+    def test_the_kinds_and_their_names_agree(self):
         assert config.MODEL_KINDS == ("logit", "random_forest", "xgboost", "neural_network")
+        # A file can hold one more: the average of the four, whatever its switch says
+        assert config.MODEL_FILE_KINDS == (*config.MODEL_KINDS, "equal_average")
         assert config.MODEL_NAMES == {"logit": "Logit", "random_forest": "Random forest",
-                                      "xgboost": "XGBoost", "neural_network": "Neural network"}
+                                      "xgboost": "XGBoost", "neural_network": "Neural network",
+                                      "equal_average": "Equal average"}
         # Every kind has a name, given in the kinds' own order, and no two
         # kinds share one (a view keys its columns by these names)
-        assert tuple(config.MODEL_NAMES) == config.MODEL_KINDS
-        assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_KINDS)
+        assert tuple(config.MODEL_NAMES) == config.MODEL_FILE_KINDS
+        assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_FILE_KINDS)
 
     def test_fewer_tenths_pass_while_their_rows_are_fewer_than_the_slices(self):
         # Seven hours make at most seven slices of one hour each
@@ -88,6 +91,24 @@ class TestTheFixture:
             results.held_rebalance = (results.held_rebalance[0], 0)
             assert model_results_problems(results) == []
 
+    def test_the_average_is_a_fifth_kind_or_not_there_at_all(self):
+        results = fx.model_results(trained=_FIVE)
+        assert model_results_problems(results) == []
+        assert [kind for kind, *_ in results.final_models] == list(_FIVE)
+        # Switched off, it is neither trained nor explained
+        for trained in (config.MODEL_KINDS, ("logit",), ()):
+            results = fx.model_results(trained=trained)
+            assert "equal_average" not in results.not_trained
+            assert model_results_problems(results) == []
+            # Switched on, it may say why it is missing
+            results.not_trained["equal_average"] = "It needs all four models."
+            assert model_results_problems(results) == []
+
+    def test_a_saved_average_that_is_off_is_a_kind_with_no_reason(self):
+        results = fx.model_results(saved="model")
+        results.saved_model_kind = "equal_average"
+        assert model_results_problems(results) == []
+
     def test_a_saved_model_kind_that_was_not_trained(self):
         # Model mode with XGBoost, which did not train: no column stands for
         # the saved settings, and not_trained says why
@@ -97,6 +118,17 @@ class TestTheFixture:
         for view in results.views.values():
             assert view.columns == ("Logit", "Random forest")
             assert view.saved_trades_set_aside is None
+
+
+def _rules_field(results: ModelResults, **changes) -> None:
+    """
+    Change fields of the results' replays under the saved settings' own rules.
+
+    Args:
+        results (ModelResults): The results, changed in place.
+        **changes: Fields of ModelRulesReplays and their new values.
+    """
+    results.rules_replays = replace(results.rules_replays, **changes)
 
 
 def _view(results: ModelResults, month: date = SEPTEMBER, row_set: str = "all") -> ModelView:
@@ -205,6 +237,21 @@ def _month(results: ModelResults, number: int, kind: str = "logit", **changes) -
     entry.update(changes)
     months[number] = tuple(entry.values())
     results.history[kind] = tuple(months)
+
+
+def _check(results, **changes) -> None:
+    """
+    Change logit's first month check.
+
+    Args:
+        results (backtester.ModelResults): The results, changed in place.
+        **changes: Any of month, learned, new, unseen and ranking -> its new
+            value.
+    """
+    first, *rest = results.month_checks["logit"]
+    names = ("month", "learned", "new", "unseen", "ranking")
+    results.month_checks["logit"] = (
+        tuple(changes.get(name, value) for name, value in zip(names, first, strict=True)), *rest)
 
 
 def _drop_view(results: ModelResults) -> None:
@@ -368,6 +415,8 @@ class _UnequalUnreadably:
     __hash__ = object.__hash__
 
 
+# The four kinds and their average
+_FIVE = config.MODEL_FILE_KINDS
 # One case per rule of model_results_problems: (fixture arguments, the change
 # that breaks the rule, words the problem must name)
 _RULES = [
@@ -419,6 +468,10 @@ _RULES = [
      "saved_model_kind 'svm' is not a model kind"),
     ({}, lambda r: setattr(r, "saved_model_kind", "xgboost"),
      "saved_name and saved_model_kind are both set"),
+    ({}, lambda r: setattr(r, "saved_model_rules", "some_pairs"),
+     "saved_model_rules 'some_pairs' is not one of"),
+    ({}, lambda r: setattr(r, "saved_model_rules", "my_rules"),
+     "saved_model_rules is 'my_rules', though the saved settings trade no model"),
     ({"saved": "model"}, lambda r: setattr(r, "saved_read_on", None),
      "saved_read_on is not a date, though settings were saved"),
     ({}, lambda r: setattr(r, "saved_read_on", datetime(2026, 12, 17)),
@@ -625,6 +678,31 @@ _RULES = [
     ({}, lambda r: r.history.update(logit=r.history["logit"][::-1]),
      "are not the tested months"),
     ({}, lambda r: r.history.update(logit=r.history["logit"][:3]), "are not the tested months"),
+    # Each month's model on the hours it learned from and on new ones
+    ({}, lambda r: setattr(r, "month_checks", []), "month_checks is a list, not a dict"),
+    ({"trained": ("random_forest",)}, lambda r: r.month_checks.update(logit=()),
+     "month_checks names 'logit', which is not a trained kind"),
+    ({}, lambda r: r.month_checks.update(logit=[]), "month_checks['logit'] is not a tuple of"),
+    ({}, lambda r: r.month_checks.update(logit=r.month_checks["logit"][:3]),
+     "month_checks['logit']: its months are not the tested months in order"),
+    ({}, lambda r: _check(r, learned=(5, 6, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))), "in their bounds"),
+    ({}, lambda r: _check(r, learned=(5, 2, (0.1, 1.1, 0.1), (0.1, 0.1, 0.1))), "in their bounds"),
+    ({}, lambda r: _check(r, learned=(5, 2, (0.1, 0.1, 0.1), (0.1, 0.1))), "in their bounds"),
+    ({}, lambda r: _check(r, unseen=(10**9, 2, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))),
+     "counts more hours of new events than hours in the month"),
+    ({}, lambda r: _check(r, ranking="upside down"), "'upside down' is not one of"),
+    # The changes to training that were switched on
+    # The average of the four: beside all of them, or left out
+    ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),
+     "the model kind 'equal_average' is in both final_models and not_trained"),
+    ({"trained": _FIVE}, lambda r: setattr(r, "final_models", r.final_models[1:]),
+     "'equal_average' is in final_models without the four it averages"),
+    ({"trained": _FIVE}, lambda r: setattr(
+        r, "final_models", (r.final_models[4], *r.final_models[:4])),
+     "names 'logit' after 'equal_average', out of the model kinds' order"),
+    ({}, lambda r: setattr(r, "changes", ["price_start"]), "is not a tuple of names from"),
+    ({}, lambda r: setattr(r, "changes", ("price_start", "luck")), "is not a tuple of names from"),
+    ({}, lambda r: setattr(r, "changes", ("price_start",) * 2), "each at most once"),
     ({}, lambda r: setattr(r, "settle_dropped", []), "settle_dropped is a list, not a dict"),
     ({}, lambda r: r.settle_dropped.update({date(2026, 8, 1): {}}),
      "settle_dropped names datetime.date(2026, 8, 1), which is not a tested month"),
@@ -712,6 +790,30 @@ _RULES = [
      "cap_replays has no replay at Rebalance yes until 7 day(s) before the close for 'logit' "
      "at the cap 0.05: every cap has every"),
     ({}, lambda r: setattr(r, "cap_replays", {}), "cap_replays holds no replay, though it is set"),
+    # The models under the saved settings' own rules
+    ({}, lambda r: setattr(r, "rules_replays", None),
+     "rules_replays is None, neither replays nor why there are none"),
+    ({"saved": None}, lambda r: setattr(r, "rules_replays", " "),
+     "rules_replays is ' ', neither replays nor why there are none"),
+    ({"trained": ()}, lambda r: setattr(r, "rules_replays", "nothing is saved"),
+     "rules_replays is set, though views holds no view"),
+    ({"saved": "my_rules"}, lambda r: setattr(r, "rules_replays", "a reason"),
+     "rules_replays gives a reason for no replays, though the saved settings trade a model"),
+    ({"saved": None}, lambda r: setattr(r, "rules_replays", fx.model_results().rules_replays),
+     "rules_replays holds replays, though no settings were saved"),
+    ({}, lambda r: _rules_field(r, spread_band=(0.8, 0.2)), "rules_replays' spread_band"),
+    ({}, lambda r: _rules_field(r, spread_band=(0.2, 0.7)),
+     "rules_replays' replays holds something that is not a replay at its spread band"),
+    ({}, lambda r: _rules_field(r, buy_min_days_to_close=0),
+     "rules_replays' buy_min_days_to_close is 0"),
+    ({}, lambda r: _rules_field(r, tier_floors_dropped=None),
+     "rules_replays' tier_floors_dropped is not True or False"),
+    ({}, lambda r: r.rules_replays.replays.pop(OCTOBER),
+     "rules_replays' replays does not hold every From month"),
+    ({}, lambda r: r.rules_replays.replays[OCTOBER].pop("Logit"),
+     "rules_replays' replays does not hold every From month"),
+    ({}, lambda r: r.rules_replays.trades_excluded[OCTOBER].update(Logit=-1),
+     "rules_replays' trades_excluded holds something that is not a whole number"),
     # The last guard: a shape no rule foresaw is reported, not raised
     ({}, lambda r: setattr(_view(r), "start", _Unequal()),
      "the results could not be checked to the end (RuntimeError: cannot compare)"),

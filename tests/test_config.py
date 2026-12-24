@@ -78,12 +78,12 @@ def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, 
               min_price_move=None, rebalance_min_days_to_maturity=None,
               rebalance_wait_days=7, sell_at=None, sell_min_days=None,
               buy_min_days_to_close=None, category_k=None, model=None,
-              pair_choice="widest", k_by_days=None):
+              pair_choice="widest", k_by_days=None, model_rules="all_pairs"):
     """A LiveSettings with every toggle named, defaulting to the pre-toggle
     values conftest's apply_pre_toggle_defaults pins (no rebalancing, a
     7-day wait after a trade, no selling, no "Skip if closing within",
     per-category k off, model mode off, the "Widest gap" pair choice, K by
-    days off)."""
+    days off, Model rules at "All pairs")."""
     return LiveSettings(tier_floors=tier_floors, spread_band=spread_band,
                         interval_discount=interval_discount, size_cap=size_cap,
                         exclude_categories=exclude_categories, exclude_tags=exclude_tags,
@@ -92,7 +92,8 @@ def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, 
                         rebalance_wait_days=rebalance_wait_days,
                         sell_at=sell_at, sell_min_days=sell_min_days,
                         buy_min_days_to_close=buy_min_days_to_close, category_k=category_k,
-                        model=model, pair_choice=pair_choice, k_by_days=k_by_days)
+                        model=model, pair_choice=pair_choice, k_by_days=k_by_days,
+                        model_rules=model_rules)
 
 
 # A model pin (model mode) of each part: the kind, the file's bare name and its
@@ -110,6 +111,14 @@ def _model_settings(pin=None, **changes):
     """Settings in model mode: _settings at the toggles model mode holds fixed
     (MODEL_FIXED_TOGGLES), with a pin, then changes applied."""
     return _settings(**{**config.MODEL_FIXED_TOGGLES, "model": pin or _pin(), **changes})
+
+
+def _my_rules(pin=None, **changes):
+    """Settings in model mode at Model rules "My rules", keeping a spread band
+    of 0.2 to 0.8 and "Skip if closing within" 7 days, then changes applied."""
+    return _settings(**{**config.model_fixed_toggles("my_rules"), "model": pin or _pin(),
+                        "model_rules": "my_rules", "spread_band": (0.2, 0.8),
+                        "buy_min_days_to_close": 7, **changes})
 
 
 # An origin as read_saved_live_defaults writes it: any origin but config.py's
@@ -1216,11 +1225,11 @@ class TestLiveSettings:
                              pair_choice="expected", k_by_days=days)
         assert live_settings() == expected
         # A minimum needs rebalancing on, a per-category k table needs nine
-        # of these at fixed values and model mode seven, so those three are
-        # checked apart
+        # of these at fixed values, model mode seven, and "My rules" a model,
+        # so those four are checked apart
         assert all(getattr(expected, name) != getattr(shipped, name)
                    for name in config.LIVE_TOGGLE_FIELDS
-                   if name not in ("rebalance", "category_k", "model"))
+                   if name not in ("rebalance", "category_k", "model", "model_rules"))
         monkeypatch.setattr(config, "REBALANCE", not shipped.rebalance)
         monkeypatch.setattr(config, "MIN_PRICE_MOVE", None)
         monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_TO_MATURITY", None)
@@ -1241,6 +1250,12 @@ class TestLiveSettings:
         monkeypatch.setattr(config, "CATEGORY_K", None)
         monkeypatch.setattr(config, "MODEL", _pin())
         assert live_settings().model == _pin()
+        # ... and Model rules, which only a model may have at "My rules"
+        assert live_settings().model_rules == shipped.model_rules == "all_pairs"
+        monkeypatch.setattr(config, "MODEL_RULES", config.MODEL_RULES_MINE)
+        monkeypatch.setattr(config, "TIME_SERIES_SPREAD_BAND", (0.2, 0.8))
+        assert (live_settings().model_rules, live_settings().spread_band) == (
+            "my_rules", (0.2, 0.8))
 
     @pytest.mark.parametrize("field", ["exclude_categories", "exclude_tags"])
     @pytest.mark.parametrize("bad", [
@@ -1283,15 +1298,17 @@ class TestLiveSettings:
         # The pair choice has no "off" either: it defaults to "Widest gap"
         assert s.pair_choice == config.PAIR_CHOICE_WIDEST == "widest"
         assert s.k_by_days is None
+        # Nor do Model rules: they default to "All pairs"
+        assert s.model_rules == config.MODEL_RULES_ALL == "all_pairs"
         # Defaulted and last of the toggles, after the four required ones;
         # origin, not a toggle, comes after them
         assert list(config.LIVE_TOGGLE_FIELDS)[:4] == [
             "tier_floors", "spread_band", "interval_discount", "size_cap"]
-        assert list(config.LIVE_TOGGLE_FIELDS)[-13:] == [
+        assert list(config.LIVE_TOGGLE_FIELDS)[-14:] == [
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at",
-            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "pair_choice",
-            "k_by_days"]
+            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "model_rules",
+            "pair_choice", "k_by_days"]
         assert [f.name for f in dataclasses.fields(LiveSettings)][-1] == "origin"
         assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
                             size_cap=0.2, exclude_categories=("Sports",),
@@ -1544,14 +1561,15 @@ class TestTradeFilter:
         settings = _settings(exclude_categories=("Economics", "Politics"),
                              exclude_tags=("Sports · Basketball", "Fed"))
         # The exclusions come last but for the per-category k and model flags
-        assert config.live_settings_argv(settings)[-6:] == [
+        assert config.live_settings_argv(settings)[-7:] == [
             "--exclude-category=Economics", "--exclude-category=Politics",
             "--exclude-tag=Sports · Basketball", "--exclude-tag=Fed", "--no-category-k",
-            "--no-model"]
+            "--no-model", "--model-rules=all_pairs"]
         assert config.describe_trade_filter(settings) == (
             "exclude categories Economics, Politics; exclude tags Sports · Basketball, Fed")
-        assert config.live_settings_argv(_settings())[-4:] == [
-            "--no-exclude-category", "--no-exclude-tag", "--no-category-k", "--no-model"]
+        assert config.live_settings_argv(_settings())[-5:] == [
+            "--no-exclude-category", "--no-exclude-tag", "--no-category-k", "--no-model",
+            "--model-rules=all_pairs"]
         assert config.describe_trade_filter(_settings()) == (
             "exclude categories none; exclude tags none")
 
@@ -2638,7 +2656,7 @@ class TestDescribeLiveSettings:
             "rebalance no | min price movement any | rebalance until maturity | "
             "wait after a trade 7 days | sell at off | min days to maturity any | "
             "skip if closing within off | per-category k off | model off | "
-            "pair choice Widest gap | K by days off")
+            "model rules All pairs | pair choice Widest gap | K by days off")
         assert config.describe_live_settings(s) == config.describe_live_settings(s, s)
 
     # One departing value per live toggle (config.LIVE_TOGGLE_FIELDS) and the
@@ -2648,10 +2666,12 @@ class TestDescribeLiveSettings:
     # two depart by turning off. A k table needs the tier floors off and no
     # selling (config.CATEGORY_K_FIXED_TOGGLES), so per-category k departs from
     # _K_REFERENCE instead (_reference_for); so does model mode, whose fixed
-    # toggles (config.MODEL_FIXED_TOGGLES) _K_REFERENCE holds too. K by days
-    # needs the "Highest expected return" pair choice (_DAYS_REFERENCE)
+    # toggles (config.MODEL_FIXED_TOGGLES) _K_REFERENCE holds too. Model rules'
+    # other choice needs a model (_MODEL_REFERENCE). K by days needs the
+    # "Highest expected return" pair choice (_DAYS_REFERENCE)
     _REFERENCE = _settings(sell_at=0.85, rebalance=True)
     _K_REFERENCE = _settings(tier_floors=False, rebalance=True)
+    _MODEL_REFERENCE = _model_settings(rebalance=True)
     _DAYS_REFERENCE = _settings(pair_choice="expected", rebalance=True)
     _K_TABLE = make_k_table()
     _DAYS = make_k_by_days()
@@ -2674,6 +2694,7 @@ class TestDescribeLiveSettings:
                                  "k 0.80-0.80) (config: off)"),
         "model": (_pin(), f"model XGBoost (file {_PIN_FILE}, fingerprint 1a2b3c4d…) "
                           "(config: off)"),
+        "model_rules": ("my_rules", "model rules My rules (config: All pairs)"),
         "pair_choice": ("expected",
                         "pair choice Highest expected return (config: Widest gap)"),
         "k_by_days": (_DAYS, f"K by days on (values {_DAYS.digest}, 0-7 days 0.450, "
@@ -2690,8 +2711,11 @@ class TestDescribeLiveSettings:
 
         Returns:
             LiveSettings: _K_REFERENCE for per-category k and model mode,
-                _DAYS_REFERENCE for K by days, else _REFERENCE.
+                _MODEL_REFERENCE for Model rules, _DAYS_REFERENCE for K by
+                days, else _REFERENCE.
         """
+        if name == "model_rules":
+            return cls._MODEL_REFERENCE
         if name == "k_by_days":
             return cls._DAYS_REFERENCE
         return cls._K_REFERENCE if name in ("category_k", "model") else cls._REFERENCE
@@ -2709,7 +2733,7 @@ class TestDescribeLiveSettings:
             "rebalance no | min price movement any | rebalance until maturity | "
             "wait after a trade 7 days | sell at off | min days to maturity any | "
             "skip if closing within off | per-category k off | model off | "
-            "pair choice Widest gap | K by days off")
+            "model rules All pairs | pair choice Widest gap | K by days off")
         for name in config.LIVE_TOGGLE_FIELDS:
             value, mark = self._DEPARTURES[name]
             reference = self._reference_for(name)
@@ -2774,7 +2798,7 @@ class TestDescribeLiveSettings:
         line = config.describe_live_settings(_settings(sell_at=0.85, sell_min_days=7))
         assert line.endswith("sell at 85% of potential profit | min days to maturity 7 | "
                              "skip if closing within off | per-category k off | model off | "
-                             "pair choice Widest gap | K by days off")
+                             "model rules All pairs | pair choice Widest gap | K by days off")
 
     def test_k_renders_exactly(self):
         # 0.751 and 0.75 must never print alike: a departure would read as none
@@ -2793,7 +2817,7 @@ class TestDescribeLiveSettings:
         assert "| k 0.6 (config: 0.75) (unused: per-category k on) | per-trade cap" in line
         assert line.endswith(f"| per-category k on (table {table.digest}, 2 categories, "
                              "k 0.30-1.00) (config: off) | model off | "
-                             "pair choice Widest gap | K by days off")
+                             "model rules All pairs | pair choice Widest gap | K by days off")
         assert line.count("(config:") == 2
         assert line.count("unused") == 1
         assert "| k 0.6 (unused: per-category k on) | per-trade cap" in (
@@ -2822,14 +2846,14 @@ class TestDescribeLiveSettings:
         line = config.describe_live_settings(on, off)
         assert "| k 0.6 (unused: model mode on) | per-trade cap" in line
         assert line.endswith(f"| per-category k off | model XGBoost (file {_PIN_FILE}, "
-                             "fingerprint 1a2b3c4d…) (config: off) | pair choice Widest gap | "
-                             "K by days off")
+                             "fingerprint 1a2b3c4d…) (config: off) | model rules All pairs | "
+                             "pair choice Widest gap | K by days off")
         assert line.count("(config:") == 1 and line.count("unused") == 1
         # With the mode off the k row carries no note, whatever the reference holds
         line = config.describe_live_settings(off, on)
         assert "unused" not in line and line.endswith(
             f"| model off (config: XGBoost (file {_PIN_FILE}, fingerprint 1a2b3c4d…)) | "
-            "pair choice Widest gap | K by days off")
+            "model rules All pairs | pair choice Widest gap | K by days off")
         # Each kind prints by its page name, and two files print differently
         for kind, name in config.MODEL_NAMES.items():
             pin = _pin(kind=kind, file=f"{kind}-20261216T093000Z-1a2b3c4d.joblib")
@@ -2891,7 +2915,7 @@ class TestDescribeLiveSettings:
             "rebalance no | min price movement any | rebalance until maturity | "
             "wait after a trade 7 days | sell at off | min days to maturity any | "
             "skip if closing within off | per-category k off | model off | "
-            "pair choice Widest gap | K by days off")
+            "model rules All pairs | pair choice Widest gap | K by days off")
         assert "(config:" not in line
         # Every field's mark follows the reference's origin, one mark per departure
         for name in config.LIVE_TOGGLE_FIELDS:
@@ -3380,6 +3404,7 @@ class TestPreToggleDefaults:
         monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 14)
         monkeypatch.setattr(config, "CATEGORY_K", make_k_table())
         monkeypatch.setattr(config, "MODEL", _pin())
+        monkeypatch.setattr(config, "MODEL_RULES", config.MODEL_RULES_MINE)
         monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
         monkeypatch.setattr(config, "PAIR_CHOICE", config.PAIR_CHOICE_EXPECTED)
         monkeypatch.setattr(config, "K_BY_DAYS", make_k_by_days())
@@ -3389,7 +3414,7 @@ class TestPreToggleDefaults:
             exclude_categories=None, exclude_tags=None, rebalance=False,
             min_price_move=None, rebalance_min_days_to_maturity=None, rebalance_wait_days=7,
             sell_at=None, sell_min_days=None, buy_min_days_to_close=None, category_k=None,
-            pair_choice="widest", k_by_days=None)
+            pair_choice="widest", k_by_days=None, model_rules="all_pairs")
         for module, bound, toggle in binders:
             assert getattr(importlib.import_module(f"kalshi_betting.{module}"), bound) == (
                 getattr(config, toggle)), (module, toggle)
@@ -3556,26 +3581,27 @@ class TestLiveSettingsOrigin:
         # The one field equality leaves out: LIVE_TOGGLE_FIELDS is every other one
         assert [f.name for f in dataclasses.fields(LiveSettings) if not f.compare] == ["origin"]
 
-    def test_the_toggle_fields_are_the_seventeen(self):
+    def test_the_toggle_fields_are_the_eighteen(self):
         assert config.LIVE_TOGGLE_FIELDS == (
             "tier_floors", "spread_band", "interval_discount", "size_cap",
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at",
-            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "pair_choice",
-            "k_by_days")
-        assert len(config.LIVE_TOGGLE_FIELDS) == 17
-        # The eleven a saved file may leave out, in field order, at the end
+            "sell_min_days", "buy_min_days_to_close", "category_k", "model", "model_rules",
+            "pair_choice", "k_by_days")
+        assert len(config.LIVE_TOGGLE_FIELDS) == 18
+        # The twelve a saved file may leave out, in field order, at the end
         assert config._OPTIONAL_TOGGLES == ("rebalance", "min_price_move",
                                             "rebalance_min_days_to_maturity",
                                             "rebalance_wait_days", "sell_at",
                                             "sell_min_days", "buy_min_days_to_close",
-                                            "category_k", "model", "pair_choice",
-                                            "k_by_days")
+                                            "category_k", "model", "model_rules",
+                                            "pair_choice", "k_by_days")
         assert config._TOGGLE_DEFAULTS == {
             "rebalance": False, "min_price_move": None,
             "rebalance_min_days_to_maturity": None, "rebalance_wait_days": 7,
             "sell_at": None, "sell_min_days": None, "buy_min_days_to_close": None,
-            "category_k": None, "model": None, "pair_choice": "widest", "k_by_days": None}
+            "category_k": None, "model": None, "pair_choice": "widest", "k_by_days": None,
+            "model_rules": "all_pairs"}
         # Two of them a file that leaves them out reads as something other
         # than off: "Skip if closing within" and the wait after a trade read
         # as 7 days there
@@ -4244,10 +4270,11 @@ class TestSavedLiveDefaults:
             (_text(_with_toggles(exclude_tags=_DROP)),
              "(rebalance, min_price_move, rebalance_min_days_to_maturity, "
              "rebalance_wait_days, sell_at, sell_min_days, buy_min_days_to_close, "
-             "category_k, model, pair_choice, k_by_days may be left out, and then each reads "
-             "as off, "
+             "category_k, model, model_rules, pair_choice, k_by_days may be left out, and then "
+             "each reads as off, "
              "except rebalance_wait_days, which reads as 7, buy_min_days_to_close, which "
-             "reads as 7, and pair_choice, which reads as widest)"),
+             "reads as 7, model_rules, which reads as all_pairs, and pair_choice, which reads "
+             "as widest)"),
             (_text(_with_toggles(rebalance_wait_days=True)),
              '"rebalance_wait_days" must be a number of days, got True'),
             (_text(_with_toggles(rebalance_wait_days=5)),
@@ -5359,7 +5386,7 @@ class TestPerCategoryKSavedFile:
 
 class TestModelPin:
     """config.ModelPin, the one trained model file a run in model mode trades
-    with: a kind of MODEL_KINDS, a bare file name of MODEL_FILE_PATTERN's form
+    with: a kind of MODEL_FILE_KINDS, a bare file name of MODEL_FILE_PATTERN's form
     tied to the kind and the digest's first 8 digits, and a SHA-256 of 64
     lower-case hex digits, each exactly a str; anything else is refused."""
 
@@ -5370,7 +5397,7 @@ class TestModelPin:
         assert (match["kind"], match["moment"], match["prefix"]) == (
             "xgboost", "20261216T093000Z", "1a2b3c4d")
         # Every kind, and nothing else, is a kind the pattern takes
-        for kind in config.MODEL_KINDS:
+        for kind in config.MODEL_FILE_KINDS:
             assert pattern.fullmatch(f"{kind}-20261216T093000Z-1a2b3c4d.joblib")
         for name in ("lasso-20261216T093000Z-1a2b3c4d.joblib",
                      "xgboost-20261216T093000Z-1a2b3c4d.joblib.bak",
@@ -5384,7 +5411,7 @@ class TestModelPin:
 
     @pytest.mark.parametrize("changes, words", [
         ({"kind": "lasso"}, "kind must be one of logit, random_forest, xgboost, "
-                            "neural_network"),
+                            "neural_network, equal_average"),
         ({"kind": "XGBoost"}, "kind must be one of"),
         ({"digest": _PIN_DIGEST.upper()}, "digest must be 64 lower-case hex digits"),
         ({"digest": _PIN_DIGEST[:-1]}, "digest must be 64 lower-case hex digits"),
@@ -5402,6 +5429,16 @@ class TestModelPin:
     def test_a_broken_rule_is_refused_by_name(self, changes, words):
         with pytest.raises(ValueError, match=re.escape(words)):
             _pin(**changes)
+
+    @pytest.mark.parametrize("on", [False, True])
+    def test_a_saved_average_reads_back_whether_or_not_it_is_switched_on(self, monkeypatch, on):
+        # A live run reads the saved settings first: refusing this pin there would stop it
+        monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", on)
+        pin = make_model_pin("equal_average")
+        settings = dataclasses.replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                                       model=pin)
+        config.save_live_defaults(settings, source="")
+        assert config.read_saved_live_defaults().model == pin
 
     @pytest.mark.parametrize("field", ["kind", "file", "digest"])
     @pytest.mark.parametrize("value", [None, True, 7, b"xgboost", MagicMock()])
@@ -5691,14 +5728,144 @@ class TestModelModeToggle:
         other = dataclasses.replace(on, model=_pin(
             file="xgboost-20261217T093000Z-1a2b3c4d.joblib"))
         assert config.live_toggle_values(other) != values
-        # The run's flags end with the pin's compact JSON, which reads back equal
+        # The run's flags end with the pin's compact JSON, which reads back
+        # equal, and then the pairs that model may buy
         argv = config.live_settings_argv(on)
-        flag = argv[-1]
+        flag = argv[-2]
         assert "--no-k-by-days" in argv
         assert flag.startswith("--model=") and " " not in flag
         assert config.model_pin_from_json(flag.removeprefix("--model=")) == _pin()
-        assert argv[-2] == "--no-category-k"
-        assert config.live_settings_argv(config.LIVE_DEFAULTS_SEED)[-1] == "--no-model"
+        assert argv[-3] == "--no-category-k"
+        assert argv[-1] == "--model-rules=all_pairs"
+        assert config.live_settings_argv(config.LIVE_DEFAULTS_SEED)[-2:] == [
+            "--no-model", "--model-rules=all_pairs"]
+
+
+class TestModelRulesToggle:
+    """"Model rules": which pairs a run in model mode may buy. "All pairs" holds the
+    spread band at 0-1 and "Skip if closing within" off, as model mode did before the
+    setting existed, and a saved file names it only when it is "My rules", which keeps
+    the run's own values of those two and needs a model."""
+
+    def test_the_two_choices_their_words_and_the_shipped_one(self):
+        assert config.MODEL_RULES_CHOICES == ("all_pairs", "my_rules")
+        assert config.MODEL_RULES_LABELS == {"all_pairs": "All pairs", "my_rules": "My rules"}
+        assert config.MODEL_RULES == config.LIVE_DEFAULTS_SEED.model_rules == "all_pairs"
+        assert config.LIVE_DEFAULTS_SEED.model is None
+
+    def test_what_a_model_holds_fixed_under_each_choice(self):
+        every = config.model_fixed_toggles("all_pairs")
+        assert every == config.MODEL_FIXED_TOGGLES and len(every) == 7
+        # A copy, so no caller can change the constant
+        assert every is not config.MODEL_FIXED_TOGGLES
+        mine = config.model_fixed_toggles("my_rules")
+        assert mine == {"tier_floors": False, "sell_at": None, "sell_min_days": None,
+                        "category_k": None, "k_by_days": None}
+        assert set(every) - set(mine) == {"spread_band", "buy_min_days_to_close"}
+        for wrong in (None, "", "My rules", True, ["my_rules"]):
+            with pytest.raises(ValueError, match="model_rules must be 'all_pairs' or 'my_rules'"):
+                config.model_fixed_toggles(wrong)
+
+    @pytest.mark.parametrize("wrong", [None, "", "My rules", "mine", True, 1, ["my_rules"]])
+    def test_anything_else_is_refused_with_a_model_or_none(self, wrong):
+        for build in (_settings, _model_settings):
+            with pytest.raises(ValueError, match="model_rules must be"):
+                build(model_rules=wrong)
+
+    def test_my_rules_keeps_the_band_and_the_closing_rule(self):
+        for changes in ({}, {"spread_band": (0.0, 1.0)}, {"buy_min_days_to_close": None},
+                        {"rebalance": True, "size_cap": 0.35, "pair_choice": "expected",
+                         "exclude_categories": ("Sports",)}):
+            settings = _my_rules(**changes)
+            assert settings.model == _pin() and settings.model_rules == "my_rules"
+        settings = _my_rules()
+        assert settings.spread_band == (0.2, 0.8) and settings.buy_min_days_to_close == 7
+        # The rules a buyer reads are those very values, at the shared tests
+        assert config.time_series_spread_refusal(0.15, 20, settings) is not None
+        assert config.time_series_spread_refusal(0.50, 20, settings) is None
+        assert config.time_series_spread_refusal(0.85, 20, settings) is not None
+        # ... with no tier floor: 0.25 is under the floor for a 90-day gap
+        assert config.time_series_spread_refusal(0.25, 90, settings) is None
+
+    @pytest.mark.parametrize("changes, named", [
+        ({"tier_floors": True}, "tier_floors"), ({"sell_at": 0.85}, "sell_at"),
+        ({"category_k": make_k_table(), "spread_band": (0.0, 1.0),
+          "buy_min_days_to_close": None}, "category_k")])
+    def test_my_rules_still_holds_the_other_five(self, changes, named):
+        with pytest.raises(ValueError, match=re.escape(
+                "model mode needs tier_floors False, sell_at None, sell_min_days None, "
+                "category_k None, k_by_days None; got ")) as err:
+            _my_rules(**changes)
+        assert named in str(err.value).split("; got ", 1)[1]
+        with pytest.raises(ValueError, match="k_by_days None; got k_by_days"):
+            _my_rules(k_by_days=make_k_by_days(), pair_choice="expected")
+
+    def test_all_pairs_still_holds_all_seven(self):
+        for changes in ({"spread_band": (0.2, 0.8)}, {"buy_min_days_to_close": 7}):
+            with pytest.raises(ValueError, match="model mode needs .*spread_band"):
+                _model_settings(**changes)
+
+    def test_my_rules_needs_a_model(self):
+        with pytest.raises(ValueError, match="model_rules 'my_rules' needs a model"):
+            _settings(model_rules="my_rules")
+        with pytest.raises(ValueError, match="model_rules 'my_rules' needs a model"):
+            dataclasses.replace(_my_rules(), model=None)
+
+    def test_the_model_s_chance_prices_a_pair_the_same_under_both(self):
+        for p, mid in ((0.83, 0.12), (0.4, 0.5)):
+            assert config.pair_interval_discount(
+                _my_rules(), "Politics", mid, model_p=p, gap_days=None) == (
+                    config.pair_interval_discount(_model_settings(), "Politics", mid, model_p=p,
+                                                  gap_days=None))
+        assert config.max_kelly_fraction("time_series", _my_rules()) == (
+            config.max_kelly_fraction("time_series", _model_settings()))
+
+    def test_saving_all_pairs_writes_nothing_new(self):
+        # Code from before the setting refuses a file with a name it does not
+        # know, so a file saved at "All pairs" must not name it
+        for settings in (_settings(), _model_settings()):
+            config.save_live_defaults(settings, source="")
+            text = config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
+            assert "model_rules" not in text
+            assert config.read_saved_live_defaults() == settings
+            assert config.read_saved_live_defaults().model_rules == "all_pairs"
+
+    def test_my_rules_reads_back_and_all_pairs_takes_it_out_again(self):
+        config.save_live_defaults(_my_rules(), source="")
+        stored = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))["settings"]
+        assert stored["model_rules"] == "my_rules"
+        assert stored["spread_band"] == [0.2, 0.8] and stored["buy_min_days_to_close"] == 7
+        assert config.read_saved_live_defaults() == _my_rules()
+        config.save_live_defaults(_model_settings(), source="")
+        assert "model_rules" not in config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("wrong", [None, "", "My rules", 1, True, ["my_rules"], {}])
+    def test_a_damaged_choice_refuses_the_file(self, wrong):
+        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(model_rules=wrong)))
+        with pytest.raises(config.LiveDefaultsError, match="model_rules"):
+            config.read_saved_live_defaults()
+
+    def test_a_file_naming_my_rules_with_no_model_is_refused(self):
+        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(model_rules="my_rules")))
+        with pytest.raises(config.LiveDefaultsError, match="needs a model"):
+            config.read_saved_live_defaults()
+
+    def test_the_run_s_flags_always_name_it(self):
+        for settings, value in ((_settings(), "all_pairs"), (_model_settings(), "all_pairs"),
+                                (_my_rules(), "my_rules")):
+            argv = config.live_settings_argv(settings)
+            assert [f for f in argv if "model-rules" in f] == [f"--model-rules={value}"]
+        assert {"--spread-min=0.2", "--spread-max=0.8", "--buy-min-days-to-close=7"} <= set(
+            config.live_settings_argv(_my_rules()))
+
+    def test_my_rules_that_leave_no_pair_out_are_warned_about(self):
+        said = ("model rules is My rules, but spread band is none and skip if closing within is "
+                "off, so it leaves no pair out: the model buys from every pair, as with All pairs")
+        nothing = _my_rules(spread_band=(0.0, 1.0), buy_min_days_to_close=None)
+        assert said in config.live_rule_warnings(nothing)
+        for settings in (_model_settings(), _my_rules(), _settings(),
+                         _my_rules(spread_band=(0.0, 1.0)), _my_rules(buy_min_days_to_close=None)):
+            assert not any("model rules" in w for w in config.live_rule_warnings(settings))
 
 
 class TestPairChoiceToggle:
@@ -5954,6 +6121,7 @@ class TestLiveSettingsChanges:
             ("skip if closing within", "off", "off", False),
             ("per-category k", "off", "off", False),
             ("model", "off", "off", False),
+            ("model rules", "All pairs", "All pairs", False),
             ("pair choice", "Widest gap", "Widest gap", False),
             ("K by days", "off", "off", False),
         ]
@@ -5976,11 +6144,11 @@ class TestLiveSettingsChanges:
 
     def test_no_current_defaults_changes_every_row(self):
         rows = config.live_settings_changes(None, config.LIVE_DEFAULTS_SEED)
-        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 17
+        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 18
         assert all(old == "—" and changed for _, old, _, changed in rows)
         assert [new for _, _, new, _ in rows] == [
             "off", "0-0.5", "0.8", "10%", "none", "none", "yes", "any", "maturity",
-            "7 days", "off", "any", "7 days", "off", "off", "Widest gap", "off"]
+            "7 days", "off", "any", "7 days", "off", "off", "All pairs", "Widest gap", "off"]
         # No row names a same-title cap
         assert not any("same-title" in label for label, *_ in rows)
 
@@ -6007,7 +6175,8 @@ class TestLiveSettingsChanges:
         # With nothing saved, every row is the proposal's value, noted
         rows = config.live_settings_changes(None, on)
         assert rows[2] == ("k", "—", "0.8 (unused: per-category k on)", True)
-        assert rows[-4:] == [("per-category k", "—", named, True), ("model", "—", "off", True),
+        assert rows[-5:] == [("per-category k", "—", named, True), ("model", "—", "off", True),
+                             ("model rules", "—", "All pairs", True),
                              ("pair choice", "—", "Widest gap", True),
                              ("K by days", "—", "off", True)]
         # The rows are still the "Live settings:" line's words

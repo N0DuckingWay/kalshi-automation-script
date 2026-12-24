@@ -2240,6 +2240,30 @@ class TestModelTraining:
         assert after.getMessage().endswith(
             "No kind of model was trained; the Models page shows each kind's reason")
 
+    def test_the_average_is_in_the_summary_only_when_the_run_made_or_missed_one(self):
+        root = config.PROJECT_ROOT
+        plain = _training_run(root)
+        assert "Equal average" not in backtest._training_summary(plain, 0.5)
+        missed = _training_run(root, not_trained={**plain.not_trained,
+                                                  "equal_average": "it needs all four"})
+        assert "Equal average not trained (it needs all four)" in backtest._training_summary(
+            missed, 0.5)
+        file = ("equal_average", "equal_average-c.joblib", "c" * 64, None, date(2026, 2, 20))
+        made = _training_run(root, final_models=(*plain.final_models, file),
+                             months_trained={**plain.months_trained,
+                                             "equal_average": plain.tested_months},
+                             months_reused={**plain.months_reused, "equal_average": ()},
+                             finals_trained=("logit", "equal_average"))
+        assert re.search(r"Equal average: 2 tested months trained", backtest._training_summary(made, 0.5))
+
+    @pytest.mark.parametrize("on", [False, True])
+    def test_the_log_says_which_models_a_run_trains(self, cli, monkeypatch, database, caplog, on):
+        monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", on)
+        cli["train_result"] = _training_run(config.PROJECT_ROOT)
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        assert (", and the four averaged" in _training_lines(caplog)[0].getMessage()) is on
+
     def test_one_tested_month_and_one_forecast_read_in_the_singular(self):
         run = _training_run(config.PROJECT_ROOT, tested_months=(date(2026, 1, 1),),
                             rows_scored={"logit": 1})
@@ -3221,6 +3245,7 @@ class TestDashboardOnly:
                                         "before daily rebalancing", "before per-category k",
                                         "before exact payout times", "before the saved model",
                                         "before the pair ranking",
+                                        "before the yardstick",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
@@ -3287,6 +3312,10 @@ class TestDashboardOnly:
             # would simulate under this code's default beside results made
             # under the old ranking
             _rewrite_header(path, format="backtest-sweep-v13")
+        elif damage == "before the yardstick":
+            # The format a run saved before ModelResults held yardstick, the
+            # models compared with Kalshi's own price
+            _rewrite_header(path, format="backtest-sweep-v14")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3300,7 +3329,7 @@ class TestDashboardOnly:
                       "before skip if closing within", "before the other closing choices",
                       "before daily rebalancing", "before per-category k",
                       "before exact payout times", "before the saved model",
-                      "before the pair ranking"):
+                      "before the pair ranking", "before the yardstick"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3310,10 +3339,11 @@ class TestDashboardOnly:
                    "before per-category k": "v10",
                    "before exact payout times": "v11",
                    "before the saved model": "v12",
-                   "before the pair ranking": "v13"}[damage]
+                   "before the pair ranking": "v13",
+                   "before the yardstick": "v14"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v14"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v15"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

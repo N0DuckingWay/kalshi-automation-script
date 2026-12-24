@@ -6061,7 +6061,7 @@ class TestFilterSummary:
                          "T.sync_catk_earlier", "T.sync_catk_yes", "T.sync_catk_cap",
                          "T.sync_catk_wait", "D.text.model_scenario",
                          "D.text.model_rebalance", "D.text.model_notes", "T.model_proposal",
-                         "T.model_close", "T.cal_title_model", "T.cal_axes_model"):
+                         "T.model_rules_mine", "T.model_close", "T.cal_title_model", "T.cal_axes_model"):
             assert template in js
         # Nor the tier-floors-off views' words, nor the Sell and Min. days
         # selects': Python's scenario, note, sell-level, minimum-days and k-hat
@@ -7811,11 +7811,14 @@ class TestTradingSync:
         assert query.get("exclude_tag", []) == list(excluded_tags)
         assert "category" not in query and "tag" not in query
         assert query["category_k"] == "off" and query["model"] == "off"
-        known = {"category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
+        known = {"category_k", "model", "model_rules", "tier_floors", "spread_min", "spread_max",
+                 "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
                  "sell_at", "sell_min_days", "buy_min_days_to_close", "pair_choice", "k_by_days"}
         assert set(query) <= known
+        # Model rules has no menu on this page, and is all pairs with no model
+        assert query.get("model_rules", "all_pairs") == "all_pairs"
         # K by days has no menu on this page either: off, as the Trading tab had it
         assert query.get("k_by_days", "off") == "off"
         # The pair choice has no menu on this page, so it goes only as the
@@ -14319,7 +14322,8 @@ class TestCategoryKScript:
             query = TestTradingSync._query(told[0])
             # The table, every value the runs held, the Rebalance choices
             # shown, and k, the cap and the wait as the Trading tab has them
-            assert query == {"category_k": table.digest, "model": "off", "k_by_days": "off", **held,
+            assert query == {"category_k": table.digest, "model": "off",
+                             "model_rules": "all_pairs", "k_by_days": "off", **held,
                              "k": repr(data["ks"][0]["value"]),
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
@@ -17569,7 +17573,8 @@ class TestParkedChunks:
     bar's "Model based trading" and "Model" menus with their glossary terms
     and base-block keys, and once for the bar proposing model mode on the
     Trading tab (its sync texts and the form budget the model file's name
-    takes), and once, with the scenario chunk files', for each chunk carrying its
+    takes), and once for the live setting "Model rules" it passes on, and
+    once, with the scenario chunk files', for each chunk carrying its
     own row heads), each previous one in the fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
@@ -26872,6 +26877,16 @@ class TestModelBarMenu:
             assert re.search(rf'id="{element}"[^>]*display:none', page), element
         assert html.escape(data["text"]["model_from"].format(month=data["model_first"])) in page
 
+    def test_the_average_is_listed_last(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _md_offering(
+            kinds=("equal_average", "logit"), trained=config.MODEL_FILE_KINDS))
+        _, _, kinds = _md_menu(page)
+        assert kinds == ('<option value="logit" selected>Logit</option>'
+                         '<option value="equal_average">Equal average</option>')
+        data = TestFilterPage._data(page)
+        assert data["model_kinds"] == list(data["grid_model"]) == ["logit", "equal_average"]
+        assert list(data["model_digest"]) == list(config.MODEL_FILE_KINDS)
+
     def test_the_saved_model_is_chosen(self, monkeypatch, tmp_path):
         # Saved in model mode with XGBoost (the fixture's saved kind)
         page = _cl_page(monkeypatch, tmp_path, _md_offering(saved="model"))
@@ -27183,6 +27198,7 @@ class TestModelScript:
         assert query["size_cap"] == repr(data["caps"][0]["value"])
         assert query["rebalance"] == "off"
         assert query["k"] == repr(data["ks"][0]["value"])
+        assert query["model_rules"] == "all_pairs"
         # The server takes it as model mode with that file
         from . import test_defaults_server as _tds
         _tds._write_manifest(_tds._model_entry(logit))
@@ -27255,6 +27271,84 @@ class TestModelScript:
         assert TestTradingSync._query(yes)["model"] == self._final_pin("logit").digest
         [no] = _told(snaps["no"])
         assert TestTradingSync._query(no)["model"] == "off"
+        # The Trading tab had not said its Model rules, so neither names one:
+        # the server then keeps the saved choice
+        assert not any("model_rules" in TestTradingSync._query(raw) for raw in (yes, no))
+
+    def _my_rules(self, data: dict, **changes) -> config.LiveSettings:
+        """A Trading tab proposal of the logit file at My rules: band 0.3-0.6, 7 days, a 5% cap."""
+        return dataclasses.replace(
+            _proposed(interval_discount=data["ks"][0]["value"], size_cap=data["caps"][0]["value"],
+                      rebalance=False, **config.model_fixed_toggles("my_rules")),
+            model=self._final_pin("logit"), model_rules="my_rules", spread_band=(0.3, 0.6),
+            buy_min_days_to_close=7, **changes)
+
+    def test_a_choice_here_never_turns_my_rules_into_all_pairs(self, monkeypatch, tmp_path):
+        # The Trading tab has a model that buys only what its own band and
+        # closing rule allow. This page's replays cover all pairs and hold both
+        # menus at 0-1 and off, so a size cap or another model picked here must
+        # send the Trading tab's own two values back, never the held ones
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        proposal = self._my_rules(data)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["wait"], ["settle"],
+            ["snap", "applied"],
+            ["set", "flt-cap", "1"], ["fire", "flt-cap"], ["wait"], ["settle"], ["snap", "cap"],
+            ["set", "flt-model", "xgboost"], ["fire", "flt-model"], ["wait"], ["settle"],
+            ["snap", "kind"],
+            ["set", "flt-modelon", "no"], ["fire", "flt-modelon"], ["wait"], ["settle"],
+            ["snap", "no"]], strict=True, framed=True)
+        # The bar shows the model's all-pairs replay, tells nothing back, and
+        # its red note names the setting once, with the two values it keeps
+        applied = snaps["applied"]
+        assert (applied["selects"]["flt-modelon"]["value"],
+                applied["selects"]["flt-model"]["value"]) == ("yes", "logit")
+        assert _told(applied) == []
+        note = _note(applied)
+        assert ("Model rules My rules: the live model buys only pairs in Spread band 0.3-0.6 "
+                "with Skip if closing within 7 days (this page's model figures cover all pairs)"
+                ) in note, note
+        assert note.count("Spread band") == 1 and note.count("Skip if closing within") == 1
+        # Each choice made here keeps the choice and both values
+        from . import test_defaults_server as _tds
+        pins = [self._final_pin("logit"), self._final_pin("xgboost")]
+        _tds._write_manifest(*(_tds._model_entry(pin) for pin in pins))
+        for name, want in (
+                ("cap", dataclasses.replace(proposal, size_cap=data["caps"][1]["value"])),
+                ("kind", dataclasses.replace(proposal, size_cap=data["caps"][1]["value"],
+                                             model=pins[1]))):
+            [raw] = _told(snaps[name])
+            read, _ = defaults_server._proposal(defaults_server._params(raw), None)
+            assert read == want, name
+            assert (read.model_rules, read.spread_band, read.buy_min_days_to_close) == (
+                "my_rules", (0.3, 0.6), 7)
+        # No: My rules exists only with a model, so it goes back to all pairs
+        [raw] = _told(snaps["no"])
+        read, _ = defaults_server._proposal(defaults_server._params(raw), None)
+        assert (read.model, read.model_rules) == (None, "all_pairs")
+
+    def test_my_rules_that_leave_nothing_out_are_named_as_off(self, monkeypatch, tmp_path):
+        # Both at the values that let every pair in: the note still says whose
+        # rules the live model follows, and in plain words that they are none
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        proposal = dataclasses.replace(self._my_rules(data), spread_band=(0.0, 1.0),
+                                       buy_min_days_to_close=None)
+        snap = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["wait"], ["settle"],
+            ["snap", "s"]], strict=True, framed=True)["s"]
+        assert "Model rules My rules" in _note(snap)
+        assert f"Skip if closing within {data['text']['sync_off']} (" in _note(snap)
+
+    def test_the_page_says_its_model_figures_cover_all_pairs(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        assert "These model figures cover all pairs" in data["text"]["model_from"]
+        assert "Model rules" in data["text"]["model_saved_note"]
+        assert "The replays cover all pairs" in dashboard._MODEL_TITLE
+        # The bar has no menu for the setting
+        assert "flt-rules" not in page
 
 
 class TestPairRankingOnThePage:
