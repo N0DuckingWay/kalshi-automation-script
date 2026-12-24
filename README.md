@@ -283,7 +283,7 @@ start_dashboard.sh  starts the dashboard and the defaults server
 | `v2_probe.py` | The order-path check |
 | `backtest.py`, `backtester.py`, `historical.py` | The backtest's command line, simulation and data download |
 | `dashboard.py`, `eda.py`, `pair_page.py`, `model_page.py`, `glossary.py` | The backtest, Data, Pairs and Models pages and their glossary |
-| `pair_db.py`, `pair_features.py`, `model_lab.py` | The pair database and model training |
+| `pair_db.py`, `pair_features.py`, `model_lab.py`, `model_wrappers.py` | The pair database and model training |
 | `depth_model.py`, `market_details.py`, `treasury.py`, `memory_use.py` | The backtest's order-book depth model, market side data, T-bill rates for Sharpe, and memory logging |
 | `keep_awake.py`, `step_log.py` | Keep the Mac awake while a backtest runs, and log what each of its steps costs |
 | `parallel.py`, `resume.py` | Run the backtest page's menu simulations in several worker processes, and keep the finished ones so a page build that stops can be taken up again |

@@ -661,6 +661,27 @@ python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 # when a new run starts. Exits 0 when it finished, whatever the answer, and 1 when it could not
 caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.sqlite --settings live_defaults.json
 
+# Test whether the switched-off changes to model training beat Kalshi's own price
+# (scripts/model_accuracy_test.py; its rules are in known-gotchas/pair-data-and-models.md, "The
+# accuracy test"). Train the models first (a full backtest, or python3 -m kalshi_betting.model_lab):
+# it needs a forecasts file made from this same pair database. Run it only when no backtest is
+# running; it does not check for one. It reads the three files and writes only to
+# model_accuracy_test/ in the repo root (gitignored; about 1 GB, most of it the copy of the
+# database). Keep settings.json (your own settings) and purchases.csv (every purchase) there out of
+# anything public. No request to Kalshi, no order, and no saved model or setting changes. A stopped
+# run carries on with what it had not finished. Exits 0 when it finished, whatever the answer, and
+# 1 when it could not. Its time on the real database has not been measured.
+# 1. For information only, not a try: train nothing and ask what the kept models would have added
+#    to the price (blend.md)
+python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --blend-only
+# 2. The main try: today's models beside the changed ones, January to November 2026 unless
+#    --first-month and --last-month say otherwise, two months at a time (--workers), with up to
+#    about 1.6 GB of memory each (main_try.md)
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite
+# 3. Only after a try passed, and once about 150 events have settled since (about six months): the
+#    same model on those events alone. The day is the day of the try (new_events.md)
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --new-since 2026-12-31
+
 # Print, for each kind, the newest final model file in models/ that passes the model check
 # (config.check_model_pin: still the bytes the manifest lists, trained under the library
 # versions installed now) as a ready --model='{"kind": ..., "file": ..., "digest": ...}'

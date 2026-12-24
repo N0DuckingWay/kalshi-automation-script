@@ -1914,6 +1914,10 @@ MODEL_PAIR_ROW_CAP = 16
 # its log. Gitignored, since it also holds a record of the user's own settings
 MODEL_WEIGHT_TEST_DIRNAME = "model_weight_test"
 MODEL_WEIGHT_TEST_DIR = PROJECT_ROOT / MODEL_WEIGHT_TEST_DIRNAME
+# The same for scripts/model_accuracy_test.py, which tests whether changed
+# models beat Kalshi's own price. Gitignored for the same reason
+MODEL_ACCURACY_TEST_DIRNAME = "model_accuracy_test"
+MODEL_ACCURACY_TEST_DIR = PROJECT_ROOT / MODEL_ACCURACY_TEST_DIRNAME
 # The first tested month is the first whose model would learn from at least
 # 300 pairs on at least 100 event groups (pairs that share an event resolve
 # together, so the events are the real count of outcomes); every month after

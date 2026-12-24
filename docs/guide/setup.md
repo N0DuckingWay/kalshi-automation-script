@@ -126,6 +126,8 @@ falls back to `kalshi_private_key.pem` when it's absent.
   model_weight_test/              ← What scripts/model_weight_test.py writes: its copy of the
                                     pair database, its forecasts, every purchase and its report
                                     (auto-created, gitignored; may be deleted)
+  model_accuracy_test/            ← The same for scripts/model_accuracy_test.py. Its tries.json
+                                    counts the tries used, so keep that file
   backtest_cache/                ← Disk cache for historical data
     series_categories.json        ← Kalshi's category + tags per series (dashboard breakdowns, the
                                     live category/tag filter and per-category k's filing, live and

@@ -879,3 +879,10 @@ The first command trains four kinds of model (logistic regression, random forest
 ```bash
 caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.sqlite --settings live_defaults.json
 ```
+
+A second test asks whether changed models beat Kalshi's own price, on the purchases your saved settings would have made from January to November 2026. It needs the forecasts of a training run on the same pair database, writes its reports to `model_accuracy_test/`, and changes no setting and saves no model. The first command trains nothing and is only for information; the second is the real test. Expect it to say no: even a model with a modest real edge would pass only about 6 times in 100.
+
+```bash
+python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --blend-only
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite
+```

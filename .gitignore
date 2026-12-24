@@ -94,6 +94,9 @@ kalshi_model_lab.log
 # its copy of the pair database, its forecasts, every purchase, its report, and
 # settings.json, which names the user's own settings
 /model_weight_test/
+# What scripts/model_accuracy_test.py writes (config.MODEL_ACCURACY_TEST_DIRNAME):
+# the same kinds of file
+/model_accuracy_test/
 
 # Saved live trading defaults (operator state, written by
 # config.save_live_defaults when defaults_server's confirmation page is
