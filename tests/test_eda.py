@@ -1105,6 +1105,19 @@ class TestInventory:
         assert rows["event_titles.json"]["description"] == \
             eda.INVENTORY_DESCRIPTIONS["event_titles.json"]
 
+    def test_the_data_pull_s_files_are_described_or_left_out(self, tmp_path):
+        self._tree(tmp_path)
+        for name in ("open_day/2026-06-10.json.gz", "open_day/.2026-06-10.json.gz.4321.tmp",
+                     ".data_pull.lock"):
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).write_bytes(b"x")
+        rows = self._rows(tmp_path)
+        assert rows["open_day"]["description"] == eda.INVENTORY_DESCRIPTIONS["open_day"]
+        assert "today" in rows["open_day"]["description"]
+        assert (rows["open_day"]["first_day"], rows["open_day"]["last_day"]) == (
+            "2026-06-10", "2026-06-10")
+        assert ".data_pull.lock" not in rows
+
     def test_the_pair_database_s_corpus_has_its_own_line(self):
         # The fetch names each corpus after its download filter's name
         pair_data = (f"settled_markets_{config.PAIR_DATA_START_DATE}_"

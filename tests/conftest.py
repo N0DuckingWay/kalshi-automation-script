@@ -4,12 +4,13 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Suite-wide pytest fixtures and four helpers. Twenty-three autouse guards
+    Suite-wide pytest fixtures and four helpers. Twenty-five autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
     _isolate_live_defaults_for_the_session, _isolate_live_defaults,
-    _isolate_k_table_file, _isolate_live_runs, _isolate_live_dashboard,
+    _isolate_k_table_file, _isolate_k_by_days_file, _isolate_live_runs,
+    _isolate_data_pull, _isolate_live_dashboard,
     _offline_market_details_for_the_session, _isolate_market_details,
     _stale_quote_check_off_for_the_session,
     _volume_cap_off_for_the_session,
@@ -48,7 +49,9 @@ Purpose:
     shortens its waits, so no test takes or waits on the machine's real lock
     in the home folder, and points the defaults server's run folders
     (config.LIVE_RUNS_DIR) there too, so no test writes a run folder into the
-    checkout; and one points the live dashboard's files (its JSON log of
+    checkout; one keeps the hourly data pull off and points its lock, log and
+    error file at each test's own tmp_path; and one points the live
+    dashboard's files (its JSON log of
     reads, its kept daily prices and its server log) and the trade log it
     reads (reporter.PROD_LOG_PATH, with its lock) at each test's own
     tmp_path, so no test writes them into the checkout or reads the
@@ -646,6 +649,28 @@ def _isolate_live_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LIVE_RUN_LOCK_POLL_SECONDS", 0.01)
     monkeypatch.setattr(config, "LIVE_RUNS_DIR", tmp_path / "live_runs")
     monkeypatch.setattr(config, "SCHEDULER_LOCK_FILE", tmp_path / "lock" / "scheduler.lock")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_data_pull(tmp_path, monkeypatch):
+    """
+    Keep the hourly data pull off, and its files in this test's tmp_path.
+
+    The setting is off in config.py, and set off here too, so a checkout
+    whose owner turned it on runs the same tests: the scheduler and the pull
+    both read it from config when they need it. The pull's lock, its log and
+    the file its errors go to are read when used too, so no test takes the
+    lock of a real pull or writes into the checkout.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the real setting and paths afterwards.
+    """
+    monkeypatch.setattr(config, "HOURLY_DATA_PULL_ENABLED", False)
+    monkeypatch.setattr(config, "DATA_PULL_LOCK_FILE", tmp_path / "lock" / ".data_pull.lock")
+    monkeypatch.setattr(config, "DATA_PULL_LOG_FILE", tmp_path / "kalshi_data_pull.log")
+    monkeypatch.setattr(config, "DATA_PULL_ERRORS_FILE",
+                        tmp_path / "kalshi_data_pull_errors.log")
 
 
 @pytest.fixture(autouse=True)

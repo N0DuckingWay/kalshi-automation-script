@@ -297,6 +297,15 @@ python3 -m kalshi_betting.backtest --start-date 2024-01-01 --balance 10000
 # its request asks Kalshi once more and writes the wider one (a cached run never narrows a file)
 python3 -m kalshi_betting.backtest --no-cache
 
+# Backtest with every market settled up to this minute. A second backtest on one UTC day
+# otherwise uses the market list the first one put together, with no download. This brings that
+# list (and the pair database's) up to date first, downloading only what settled since; if that
+# fails, the log says so and the list on hand is used. The new list replaces the saved one, which
+# can stop another backtest that is still reading it, so use it when no other one is running in
+# this folder. Not with --no-cache, which puts the whole list together again anyway, or
+# --dashboard-only (exit 2)
+python3 -m kalshi_betting.backtest --latest-data
+
 # Backtest, only enter trades whose later-closing leg is within 14 days of the simulated entry date
 python3 -m kalshi_betting.backtest --max-horizon-days 14
 
@@ -492,7 +501,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-resume
 # arguments — no fetch, no Kalshi request. The page's lazy cells (size caps, Sell, Rebalance)
 # are still simulated while it is built, so it takes as long as the run's own
 # dashboard step, less what a build of that run that stopped had finished. --workers applies. The flags that shape a run (--start-date, --balance,
-# --no-cache, --max-horizon-days, --interval-discount, --no-sweep, --rank-by, the ladder flags, --spread-min,
+# --no-cache, --latest-data, --max-horizon-days, --interval-discount, --no-sweep, --rank-by, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 # within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
 # It never trains the models: the Models page is drawn from the model results the saved run
@@ -603,8 +612,9 @@ python3 -m kalshi_betting.backtest --no-models
 # Pairs page, built from the database just written (--no-pair-page skips it; the other pages are
 # left as they were). Exits 0 when the database was written and 1
 # (with "backtest: the pair database was not rebuilt; kalshi_backtest.log says why") when it was
-# not. It always covers every market settled since 2024-01-01; --no-cache is the only other flag
-# it uses besides --no-pair-page (it puts the list's markets together again and fetches their candles again, as above),
+# not. It always covers every market settled since 2024-01-01; --no-cache (it puts the list's
+# markets together again and fetches their candles again, as above) and --latest-data (it brings a
+# list from earlier today up to the minute) are the only other flags it uses besides --no-pair-page,
 # and every other run flag (--start-date, --balance, the sweep flags) is still checked for a valid
 # value first, as on a full run (a bad one is exit 2), then ignored. Not with --no-pair-data or
 # --dashboard-only (exit 2)
@@ -673,6 +683,16 @@ python3 -m kalshi_betting.market_details check
 python3 -m kalshi_betting.scheduler
 # (the dashboard's Scheduler tab starts it too, with --log-file-only, and lists each run's
 # trades from scheduled_runs/; one scheduler per machine, a second exits 1)
+
+# The hourly data pull: saves the markets settled since the last pull, so a later backtest has
+# less to download (a backtest run from the same folder: each checkout has its own backtest_cache/).
+# Reads only, places no trades, takes at most 10 minutes, and stops before its next request when a
+# live run starts. The scheduler starts one after each live run that ends with exit code 0 when
+# config.HOURLY_DATA_PULL_ENABLED is on; it is off, and while it is off the command does nothing
+# without --ignore-setting. Its log is kalshi_data_pull.log. Exit codes: 0 when done or when it had
+# a normal reason to stop (the log names it), 1 for an error. How to turn it on: "The scheduler can
+# start a data pull" in known-gotchas/scheduler-and-credentials.md
+python3 -m kalshi_betting.data_pull --ignore-setting
 
 # The dashboard, the live defaults and trading from a browser. ./start_dashboard.sh starts two
 # servers from this checkout and opens http://127.0.0.1:8766/ on the Live trading tab. The

@@ -1950,7 +1950,7 @@ class TestPairDataFlags:
         # The two clients the run built, the listing it read and its own use_cache
         assert cli["pair_data"] == [((cli["hist_client"], cli["live_client"]),
                                      {"series_categories": cli["series_categories"],
-                                      "use_cache": True})]
+                                      "use_cache": True, "latest_data": False})]
         assert cli["pair_data"][0][1]["series_categories"] is cli["series_categories"]
         assert cli["order"] == ["load_depth_model", "load_series_categories",
                                 "load_series_fee_multipliers", "pair_data",
@@ -1964,6 +1964,25 @@ class TestPairDataFlags:
         assert kwargs["use_cache"] is False
         assert cli["sweep_kwargs"]["use_cache"] is False
 
+    @pytest.mark.parametrize("flags, latest", [((), False), (("--latest-data",), True)])
+    def test_latest_data_reaches_both_downloads(self, cli, monkeypatch, caplog, flags, latest):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, *flags)
+        [(_clients, kwargs)] = cli["pair_data"]
+        assert kwargs["latest_data"] is latest and kwargs["use_cache"] is True
+        assert cli["sweep_kwargs"]["latest_data"] is latest
+        assert cli["sweep_kwargs"]["use_cache"] is True
+        assert ("| cache=on, brought up to the minute (--latest-data) |" in caplog.text) is latest
+
+    @pytest.mark.parametrize("more", [(), ("--pair-data-only",)])
+    def test_latest_data_and_no_cache_cannot_be_used_together(
+            self, cli, monkeypatch, capsys, more):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--latest-data", "--no-cache", *more)
+        assert exc.value.code == 2
+        assert "--latest-data cannot be used with --no-cache" in capsys.readouterr().err
+        assert cli["pair_data"] == [] and "sweep_kwargs" not in cli
+
     def test_no_pair_data_skips_it(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--no-pair-data")
@@ -1973,10 +1992,12 @@ class TestPairDataFlags:
         assert (f"Pair database: not rebuilt this run (--no-pair-data); "
                 f"{config.PAIR_DATA_FILE} is left as it was") in caplog.messages
 
-    @pytest.mark.parametrize(("flags", "use_cache"), [((), True), (("--no-cache",), False)],
-                             ids=["cache", "no cache"])
+    @pytest.mark.parametrize(
+        ("flags", "use_cache", "latest"),
+        [((), True, False), (("--no-cache",), False, False), (("--latest-data",), True, True)],
+        ids=["cache", "no cache", "latest data"])
     def test_pair_data_only_rebuilds_it_and_stops(self, cli, monkeypatch, tmp_path, flags,
-                                                  use_cache):
+                                                  use_cache, latest):
         def categories(client):
             assert client is cli["live_client"]
             cli["order"].append("load_series_categories")
@@ -1986,7 +2007,7 @@ class TestPairDataFlags:
         _run(monkeypatch, "--pair-data-only", *flags)    # returns: exit 0
         assert cli["pair_data"] == [((cli["hist_client"], cli["live_client"]),
                                      {"series_categories": cli["series_categories"],
-                                      "use_cache": use_cache})]
+                                      "use_cache": use_cache, "latest_data": latest})]
         # The listing is read first, since its fetch writes the fee multipliers
         # the list reads. Nothing else: no account read, no depth model, no sweep, no backtest
         # page, no Data page, no saved inputs; only the Pairs page, built from
@@ -2642,19 +2663,22 @@ class TestRefreshPairData:
         monkeypatch.setattr(backtest, "stored_pair_count", lambda path: None)
         assert backtest._pairs_to_keep(tmp_path / "db") == (None, None)
 
-    @pytest.mark.parametrize(("flags", "use_cache"), [((), True), (("--no-cache",), False)],
-                             ids=["cache", "no cache"])
-    def test_a_run_hands_its_use_cache_to_the_list(self, cli, monkeypatch, flags, use_cache):
+    @pytest.mark.parametrize(
+        ("flags", "use_cache", "latest"),
+        [((), True, False), (("--no-cache",), False, False), (("--latest-data",), True, True)],
+        ids=["cache", "no cache", "latest data"])
+    def test_a_run_hands_its_use_cache_to_the_list(self, cli, monkeypatch, flags, use_cache,
+                                                   latest):
         monkeypatch.setattr(backtest, "_refresh_pair_data", _REAL_REFRESH)
         asked: list = []
 
-        def listed(hist_client, live_client, *, use_cache):
-            asked.append((hist_client, live_client, use_cache))
+        def listed(hist_client, live_client, *, use_cache, latest_data):
+            asked.append((hist_client, live_client, use_cache, latest_data))
             return _empty_list(candle_fill_failures=0)
 
         monkeypatch.setattr(backtest, "potential_pairs", listed)
         _run(monkeypatch, *flags)
-        assert asked == [(cli["hist_client"], cli["live_client"], use_cache)]
+        assert asked == [(cli["hist_client"], cli["live_client"], use_cache, latest)]
 
 
 class TestSummaryBlock:
@@ -2901,13 +2925,14 @@ class TestCorpusProvenanceLine:
 
     def test_a_cache_that_could_not_be_brought_up_to_date_says_so(
             self, cli, monkeypatch, caplog):
-        # An earlier day's cache served as it was after its extension failed:
-        # never called today's
+        # A cache served as it was after bringing it up to date failed: never
+        # called today's. It can be from today itself, under --latest-data, so
+        # the line does not say which day it is from; its time does
         cli["result"].corpus_provenance = dataclasses.replace(self.PROV, stale=True)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch)
         assert ("Settled-market corpus: assembled 2026-09-24 12:37 UTC, holding no "
-                "market settled after that (served as an earlier day's cache: it could "
+                "market settled after that (served as an earlier version: it could "
                 "not be brought up to date this run (see the WARNING above); --no-cache "
                 "re-assembles it in full); archive cutoff at assembly: 2026-07-25"
                 ) in caplog.text
@@ -3349,6 +3374,7 @@ class TestDashboardOnly:
 
     @pytest.mark.parametrize("argv", [
         ["--start-date", "2025-01-01"], ["--balance", "100"], ["--no-cache"],
+        ["--latest-data"],
         ["--max-horizon-days", "5"], ["--interval-discount", "0.5"], ["--no-sweep"],
         ["--same-event-ladders"], ["--no-same-event-ladders"], ["--spread-min", "0.1"],
         ["--spread-max", "0.9"], ["--no-band-sweep"],

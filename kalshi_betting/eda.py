@@ -1684,6 +1684,8 @@ INVENTORY_DESCRIPTIONS = {
                      "market was created, kept only up to the archive cutoff."),
     "live_days": ("Markets settled since the archive cutoff, one file per settlement day, "
                   "from Kalshi's live listing."),
+    "open_day": ("The markets settled so far today, saved by the hourly data pull so a backtest "
+                 "downloads only what settled since; deleted a few hours after the day ends."),
     historical._CANDLES_DIR.name: ("Hourly price candles (each side's open, high, low and close, "
                                    "hourly volume, open interest) for the markets the backtest "
                                    "priced and every market of the pair database, one gzipped "

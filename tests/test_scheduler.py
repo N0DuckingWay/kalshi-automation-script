@@ -42,6 +42,7 @@ import logging.handlers
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -3006,6 +3007,244 @@ class TestHeldStops:
         assert _stop_handlers_now() == before
         [record] = [r for r in caplog.records if "stop request (SIGHUP)" in r.getMessage()]
         assert record.exc_info[1] is error
+
+
+class _Pull:
+    """Stand-in for a data pull the scheduler started: `ends` is the exit code
+    it has already ended with, or None while it is still running. `calls`
+    records what was done to it; one that will not die outlasts wait()."""
+
+    def __init__(self, ends=0, *, dies=True):
+        self.pid = 7531
+        self.returncode = ends
+        self.dies = dies
+        self.calls = []
+
+    def poll(self):
+        self.calls.append("poll")
+        return self.returncode
+
+    def kill(self):
+        self.calls.append("kill")
+        if self.dies:
+            self.returncode = -signal.SIGKILL
+
+    def wait(self, timeout=None):
+        self.calls.append(("wait", timeout))
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("data_pull", timeout)
+        return self.returncode
+
+
+class TestDataPullAfterARun:
+    """With config.HOURLY_DATA_PULL_ENABLED on, a live run that ended with
+    exit code 0 is followed by one data pull, a separate program that saves
+    settled markets for the backtest. Nothing about the pull may delay, stop
+    or change a live run, or what is recorded of one."""
+
+    @pytest.fixture(autouse=True)
+    def _on(self, monkeypatch):
+        monkeypatch.setattr(config, "HOURLY_DATA_PULL_ENABLED", True)
+        monkeypatch.setattr(scheduler, "_data_pull", None, raising=False)
+
+    @staticmethod
+    def _programs(monkeypatch, *, run=None, pull=None, state=None):
+        """Patch Popen: the bot's runs end with `run`'s step, a pull is `pull`
+        (or raises it). Returns the (module, arguments, options) of each start;
+        `state` collects the slot record as it stood when a pull was started."""
+        started = []
+
+        def popen(args, **kwargs):
+            started.append((args[2], args, kwargs))
+            if args[2] == "kalshi_betting.main":
+                return _FakeRun(run if run is not None else _completed(EXIT_OK))
+            if state is not None:
+                state.append(_slot_state(scheduler.PROJECT_ROOT))
+            if isinstance(pull, BaseException):
+                raise pull
+            return pull or _Pull()
+
+        monkeypatch.setattr(scheduler.subprocess, "Popen", popen)
+        return started
+
+    @staticmethod
+    def _modules(started):
+        return [module for module, *_ in started]
+
+    def test_a_successful_run_starts_one_pull_once_it_is_recorded(self, monkeypatch, caplog):
+        state, new = [], _Pull(ends=None)
+        started = self._programs(monkeypatch, pull=new, state=state)
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        assert self._modules(started) == ["kalshi_betting.main", "kalshi_betting.data_pull"]
+        # Neither waited for nor asked anything: the scheduler goes on at once
+        assert new.calls == [] and scheduler._data_pull is new
+        _module, args, options = started[1]
+        assert args == [sys.executable, "-m", "kalshi_betting.data_pull"]
+        errors = options.pop("stderr")
+        assert Path(errors.name) == config.DATA_PULL_ERRORS_FILE and errors.closed
+        # No pipe the scheduler would have to empty, and out of reach of a
+        # Ctrl-C in the scheduler's terminal
+        assert options == {"cwd": str(scheduler.PROJECT_ROOT), "stdin": subprocess.DEVNULL,
+                           "stdout": subprocess.DEVNULL, "start_new_session": True}
+        [record] = state
+        assert record["exit_code"] == EXIT_OK and record["finished_at"] is not None
+        assert "Started a data pull (process 7531)" in caplog.text
+
+    @pytest.mark.parametrize("step", [
+        _completed(EXIT_SKIPPED_LOW_BALANCE), _completed(EXIT_TRADES_NEED_ATTENTION),
+        _completed(EXIT_NO_TRADEABLE_SHARDS), _completed(EXIT_TIME_SERIES_SKIPPED),
+        _completed(EXIT_RUN_IN_PROGRESS), _completed(1), _completed(2), _completed(-9),
+    ], ids=lambda step: str(step.returncode))
+    def test_any_other_ending_starts_none(self, monkeypatch, step):
+        started = self._programs(monkeypatch, run=step)
+        scheduler.run_job()
+        assert self._modules(started) == ["kalshi_betting.main"]
+
+    def test_a_run_killed_at_the_time_limit_or_never_started_starts_none(
+            self, monkeypatch, clock):
+        started = []
+
+        def popen(args, **kwargs):
+            started.append(args[2])
+            if len(started) == 1:
+                return _FakeRun(_hung(), clock=clock)
+            raise OSError("no interpreter")
+
+        monkeypatch.setattr(scheduler.subprocess, "Popen", popen)
+        scheduler.run_job()
+        scheduler.run_job(retries=1)
+        assert started == ["kalshi_betting.main"] * 2
+
+    def test_a_stop_request_starts_none(self, monkeypatch, stop_handlers):
+        started = self._programs(
+            monkeypatch, run=_signalled(signal.SIGTERM, _completed(EXIT_OK)))
+        with pytest.raises(KeyboardInterrupt):
+            scheduler.run_job()
+        assert self._modules(started) == ["kalshi_betting.main"]
+        assert _slot_state(scheduler.PROJECT_ROOT)["exit_code"] == EXIT_OK
+
+    def test_with_the_setting_off_nothing_differs(self, monkeypatch, caplog):
+        monkeypatch.setattr(config, "HOURLY_DATA_PULL_ENABLED", False)
+        last = _Pull(ends=None)
+        monkeypatch.setattr(scheduler, "_data_pull", last)
+        started = self._programs(monkeypatch)
+        with caplog.at_level(logging.DEBUG):
+            scheduler.run_job()
+        assert self._modules(started) == ["kalshi_betting.main"]
+        assert last.calls == [] and not config.DATA_PULL_ERRORS_FILE.exists()
+        assert "pull" not in caplog.text
+
+    def _what_a_run_leaves(self, monkeypatch, **programs):
+        """The run's record, its slot and the next run times, after one run."""
+        schedule.clear()
+        shutil.rmtree(scheduler.PROJECT_ROOT, ignore_errors=True)
+        scheduler.PROJECT_ROOT.mkdir()
+        self._programs(monkeypatch, **programs)
+        _register_jobs_as_main_does()
+        schedule.run_pending()
+        record = _only_run_record(scheduler.PROJECT_ROOT)
+        state = _slot_state(scheduler.PROJECT_ROOT)
+        times = ("started_at", "finished_at")
+        assert all(record[key] and state[key] for key in times)
+        return ({k: v for k, v in record.items() if k not in times},
+                {k: v for k, v in state.items() if k not in times},
+                sorted(str(j.next_run) for j in schedule.get_jobs()))
+
+    @pytest.mark.parametrize("last, pull", [
+        (None, OSError("no interpreter")), (None, RuntimeError("anything")),
+        (_Pull(1), None), (_Pull(None), None), (_Pull(None, dies=False), None),
+    ], ids=["cannot start", "any error", "last one failed", "last one hangs", "will not die"])
+    def test_whatever_a_pull_does_the_run_is_recorded_the_same(
+            self, monkeypatch, tmp_path, last, pull):
+        monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path / "bot")
+        monkeypatch.setattr(config, "HOURLY_DATA_PULL_ENABLED", False)
+        without = self._what_a_run_leaves(monkeypatch)
+        monkeypatch.setattr(config, "HOURLY_DATA_PULL_ENABLED", True)
+        monkeypatch.setattr(scheduler, "_data_pull", last)
+        assert self._what_a_run_leaves(monkeypatch, pull=pull) == without
+
+    @pytest.mark.parametrize("error", [OSError("no interpreter"), RuntimeError("anything")],
+                             ids=["OSError", "RuntimeError"])
+    @pytest.mark.parametrize("where", ["starting it", "looking at the last one"])
+    def test_a_pull_that_cannot_start_is_one_warning(self, monkeypatch, caplog, where, error):
+        def fails():
+            raise error
+
+        if where == "starting it":
+            self._programs(monkeypatch, pull=error)
+        else:
+            self._programs(monkeypatch)
+            last = _Pull()
+            last.poll = fails
+            monkeypatch.setattr(scheduler, "_data_pull", last)
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        # From the step itself, not from what guards the whole job around it
+        assert (warning.levelno, warning.funcName) == (logging.WARNING, "_start_data_pull")
+        assert (f"Could not start a data pull ({type(error).__name__}: {error})"
+                in warning.getMessage())
+        assert scheduler._data_pull is None
+
+    @pytest.mark.parametrize("dies", [True, False])
+    def test_a_pull_still_running_is_killed_before_the_next(self, monkeypatch, caplog, dies):
+        started = self._programs(monkeypatch)
+        last = _Pull(ends=None, dies=dies)
+        monkeypatch.setattr(scheduler, "_data_pull", last)
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        assert last.calls == ["poll", "kill", ("wait", config.DATA_PULL_KILL_WAIT_SECONDS)]
+        [warning] = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert "was still running" in warning and "7531" in warning
+        assert self._modules(started)[1:] == ["kalshi_betting.data_pull"]
+        assert scheduler._data_pull is not last
+
+    @pytest.mark.parametrize("ended, printed, logged, not_logged", [
+        (1, b"Traceback ...\nMemoryError\n", "Traceback ...\nMemoryError\n", "no such text"),
+        # Ended by a signal, as when the system runs out of memory
+        (-signal.SIGKILL, b"cut off", "cut off", "no such text"),
+        # The end says what went wrong, so the end is what is kept
+        (1, b"FIRST" + b"x" * 1996 + b"LAST", "\n" + "x" * 1996 + "LAST", "FIRST"),
+        # What a crash prints need not be text
+        (1, b"\xff\xfe then MemoryError", "\ufffd\ufffd then MemoryError", "no such text"),
+    ], ids=["exit 1", "killed", "long", "not text"])
+    def test_a_pull_that_failed_is_a_warning_with_what_it_printed(
+            self, monkeypatch, caplog, ended, printed, logged, not_logged):
+        self._programs(monkeypatch)
+        config.DATA_PULL_ERRORS_FILE.write_bytes(printed)
+        monkeypatch.setattr(scheduler, "_data_pull", _Pull(ended))
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        [warning] = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert f"The last data pull failed (exit {int(ended)})" in warning
+        assert logged in warning and not_logged not in warning
+        # The file starts again empty for the new pull
+        assert config.DATA_PULL_ERRORS_FILE.read_text() == ""
+
+    def test_a_failed_pull_that_left_no_file_does_not_stop_the_next(self, monkeypatch, caplog):
+        started = self._programs(monkeypatch)
+        monkeypatch.setattr(scheduler, "_data_pull", _Pull(1))
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        assert "The last data pull failed (exit 1)" in caplog.text
+        assert self._modules(started)[1:] == ["kalshi_betting.data_pull"]
+
+    def test_a_pull_that_ended_normally_is_not_mentioned(self, monkeypatch, caplog):
+        self._programs(monkeypatch)
+        scheduler.run_job()
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job(retries=1)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert caplog.text.count("data pull") == 1
+
+    def test_the_scheduler_does_not_load_the_pull(self):
+        done = subprocess.run(
+            [sys.executable, "-c", "import sys, kalshi_betting.scheduler; "
+             "print([m for m in sys.modules if m.startswith('kalshi_betting.')])"],
+            capture_output=True, text=True, timeout=120, cwd=config.PROJECT_ROOT)
+        assert "kalshi_betting.scheduler" in done.stdout, done.stderr
+        assert "data_pull" not in done.stdout and "historical" not in done.stdout
 
 
 class TestWaitSlices:

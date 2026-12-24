@@ -4,7 +4,10 @@ import gzip
 import json
 import logging
 import math
+import os
 import random
+import subprocess
+import sys
 import threading
 import weakref
 import zlib
@@ -2380,6 +2383,253 @@ class TestJsonCacheDurability:
         assert historical._load_json_cache(path) is None
 
 
+def _ended_process() -> int:
+    """The number of a process that has just ended, so no file of it is in use."""
+    finished = subprocess.Popen([sys.executable, "-c", ""])
+    finished.wait()
+    return finished.pid
+
+
+class TestTemporaryNames:
+    """Every cache writer writes to a temporary file that carries its own
+    process's number, so a backtest and a data pull that save the same file at
+    the same time never write into each other's copy."""
+
+    META = {"kind": "live_settled_day", "include_mve": False, "complete": True}
+
+    def test_the_name_carries_the_process_number_and_is_hidden(self, tmp_path):
+        path = tmp_path / "live_days" / "2026-06-10.json.gz"
+        assert historical._temporary_path(path) == (
+            tmp_path / "live_days" / f".2026-06-10.json.gz.{os.getpid()}.tmp")
+
+    @pytest.mark.parametrize("save", [
+        lambda path: historical._save_json_cache(path, {"a": 1}),
+        lambda path: historical._save_gz_json_cache(path, {"a": 1}),
+        lambda path: historical._day_store_save(path, {}, []),
+    ], ids=["json", "gzipped json", "whole day"])
+    def test_a_whole_file_save_is_written_there_first(self, tmp_path, monkeypatch, save):
+        path = tmp_path / "saved.json.gz"
+        renamed = []
+        real_replace = Path.replace
+
+        def recording(self, target):
+            renamed.append((self.name, Path(target).name))
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", recording)
+        save(path)
+        assert renamed == [(f".saved.json.gz.{os.getpid()}.tmp", "saved.json.gz")]
+        assert [p.name for p in tmp_path.iterdir()] == ["saved.json.gz"]
+
+    def test_a_streamed_file_is_written_there_first(self, tmp_path):
+        path = tmp_path / "saved.json.gz"
+        with historical._DayStreamWriter(path, self.META) as writer:
+            assert [p.name for p in tmp_path.iterdir()] == [
+                f".saved.json.gz.{os.getpid()}.tmp"]
+            writer.commit()
+        assert [p.name for p in tmp_path.iterdir()] == ["saved.json.gz"]
+
+    def test_two_programs_streaming_the_same_file_both_finish(self, tmp_path, monkeypatch):
+        # Under one shared temporary name the second to open it would empty the
+        # first one's copy, and the first to finish would rename it away.
+        path = tmp_path / "saved.json.gz"
+        ours = historical._DayStreamWriter(path, self.META)
+        monkeypatch.setattr(historical.os, "getpid", lambda: 4242)
+        theirs = historical._DayStreamWriter(path, self.META)
+        ours.write_records([{"ticker": "A"}])
+        theirs.write_records([{"ticker": "A"}, {"ticker": "B"}])
+        ours.commit()
+        assert historical._day_store_load(path, self.META) == [{"ticker": "A"}]
+        theirs.commit()
+        assert historical._day_store_load(path, self.META) == [{"ticker": "A"},
+                                                               {"ticker": "B"}]
+        assert [p.name for p in tmp_path.iterdir()] == ["saved.json.gz"]
+
+
+class TestCompletedDaySavedTwice:
+    """A backtest and a data pull can download the same finished day at the
+    same time. The first good file stays: a backtest reads a day's file twice
+    and stops when the two readings differ."""
+
+    DAY = "2026-06-10"
+    META = {"kind": "live_settled_day", "include_mve": False, "complete": True}
+
+    def _download(self, monkeypatch, tmp_path, tickers, while_downloading=None):
+        """Download DAY through the real worker from a stand-in serving `tickers`."""
+        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
+        live = _FakeLive([_mk_raw_market(t, f"{self.DAY}T01:00:00Z", f"{self.DAY}T12:00:00Z")
+                          for t in tickers])
+
+        class _Interrupted:
+            def get_markets_without_preload_content(self, **kw):
+                if while_downloading is not None:
+                    while_downloading()
+                return live.get_markets_without_preload_content(**kw)
+
+        day_lo = _day_lo(self.DAY)
+        count = historical._fetch_and_store_live_window(
+            _Interrupted(), day_lo, historical._FetchProgress("test"), self.META)
+        return count, historical._day_store_path("live_days", day_lo)
+
+    @staticmethod
+    def _write(path, meta, tickers):
+        """Save the day as another program would: under its own process number."""
+        with pytest.MonkeyPatch.context() as other:
+            other.setattr(historical.os, "getpid", lambda: 4242)
+            with historical._DayStreamWriter(path, meta) as writer:
+                writer.write_records([{"ticker": t} for t in tickers])
+                writer.commit()
+
+    def test_a_good_file_saved_meanwhile_is_kept(self, tmp_path, monkeypatch, caplog):
+        path = tmp_path / "live_days" / f"{self.DAY}.json.gz"
+        with caplog.at_level(logging.INFO):
+            count, saved = self._download(
+                monkeypatch, tmp_path, ["LATE"],
+                while_downloading=lambda: self._write(path, self.META, ["FIRST"]))
+        assert saved == path and count == 1
+        assert historical._day_store_load(path, self.META) == [{"ticker": "FIRST"}]
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+        assert any(self.DAY in r.getMessage() and "its file is kept" in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.parametrize("damage", ["cut short", "other combo setting"])
+    def test_an_unusable_file_is_replaced(self, tmp_path, monkeypatch, damage):
+        path = tmp_path / "live_days" / f"{self.DAY}.json.gz"
+
+        def write():
+            meta = self.META if damage == "cut short" else {**self.META, "include_mve": True}
+            self._write(path, meta, ["BAD"])
+            if damage == "cut short":
+                path.write_bytes(path.read_bytes()[:-12])
+
+        _, saved = self._download(monkeypatch, tmp_path, ["GOOD"], while_downloading=write)
+        assert [m["ticker"] for m in historical._day_store_load(saved, self.META)] == ["GOOD"]
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+    def test_a_disk_without_links_still_saves(self, tmp_path, monkeypatch):
+        def no_links(*_args, **_kwargs):
+            raise OSError("links are not supported here")
+
+        monkeypatch.setattr(historical.os, "link", no_links)
+        _, saved = self._download(monkeypatch, tmp_path, ["GOOD"])
+        assert [m["ticker"] for m in historical._day_store_load(saved, self.META)] == ["GOOD"]
+        assert [p.name for p in saved.parent.iterdir()] == [saved.name]
+
+
+class TestProcessHasEnded:
+    """Whether a process still runs. Only the system's own "no such process"
+    counts as ended, so a file that may still be being written is never taken
+    for one left behind."""
+
+    def test_this_process_runs_and_a_finished_one_does_not(self):
+        assert historical._process_has_ended(os.getpid()) is False
+        assert historical._process_has_ended(_ended_process()) is True
+
+    def test_another_users_process_counts_as_running(self, monkeypatch):
+        # The system refuses even to ask it anything
+        def refused(pid, number):
+            assert (pid, number) == (321, 0)
+            raise PermissionError("not permitted")
+
+        monkeypatch.setattr(historical.os, "kill", refused)
+        assert historical._process_has_ended(321) is False
+
+    def test_a_number_too_large_for_a_process_counts_as_running(self):
+        assert historical._process_has_ended(10 ** 30) is False
+
+
+class TestOldTemporaryFiles:
+    """A run killed while it saves leaves its temporary copy behind. Only such
+    files go: over a day old, named as this module names them, and not of a
+    process that still runs."""
+
+    @pytest.fixture(autouse=True)
+    def _cache(self, tmp_path, monkeypatch):
+        self.cache = tmp_path / "cache"
+        monkeypatch.setattr(historical, "CACHE_DIR", self.cache)
+        monkeypatch.setattr(historical, "_CANDLES_DIR", self.cache / "candlesticks_v3")
+        self.ended = _ended_process()
+
+    def _leave(self, name, *, hours_old=25.0):
+        path = self.cache / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"half a file")
+        written = datetime.now(UTC).timestamp() - hours_old * 3600
+        os.utime(path, (written, written))
+        return path
+
+    def test_old_files_of_ended_runs_go_from_every_folder(self, caplog):
+        left = [self._leave(name) for name in (
+            f".settled_markets_2026-06-05_binary.jsonl.gz.{self.ended}.tmp",
+            f".event_titles_v2.json.{self.ended}.tmp",
+            f"live_days/.2026-06-10.json.gz.{self.ended}.tmp",
+            f"archive_days/.2026-06-01.json.gz.{self.ended}.tmp",
+            f"candlesticks_v3/.KXA-1.json.gz.{self.ended}.tmp",
+            # As a version before the process number was in the name left them
+            "settled_markets_2026-06-05_binary.jsonl.gz.tmp",
+            "live_days/2026-06-09.json.gz.tmp",
+        )]
+        with caplog.at_level(logging.INFO):
+            assert historical.remove_old_temporary_files() == len(left)
+        assert [p for p in left if p.exists()] == []
+        assert any("Removed 7 temporary file(s)" in r.getMessage() for r in caplog.records)
+
+    def test_everything_else_stays(self, caplog):
+        kept = [
+            self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp", hours_old=23.0),
+            # Still being written: this very process, and one that is not ours
+            self._leave(f"live_days/.2026-06-11.json.gz.{os.getpid()}.tmp"),
+            self._leave(f"live_days/.2026-06-12.json.gz.{os.getppid()}.tmp"),
+            # Finished files, however old
+            self._leave("live_days/2026-06-10.json.gz"),
+            self._leave("settled_markets_2026-06-05_binary.jsonl.gz"),
+            # Not a name this module writes
+            self._leave("notes.tmp"),
+            self._leave("live_days/.2026-06-10.json.gz.notanumber.tmp"),
+            self._leave(f"live_days/.2026-06-10.json.gz.0{self.ended}.tmp"),
+            # Another module's folder
+            self._leave(f"live_marks/.KXA-1.json.{self.ended}.tmp"),
+        ]
+        with caplog.at_level(logging.INFO):
+            assert historical.remove_old_temporary_files() == 0
+        assert [p for p in kept if not p.exists()] == []
+        assert caplog.records == []
+
+    def test_the_candle_folder_can_be_left_out(self):
+        candle = self._leave(f"candlesticks_v3/.KXA-1.json.gz.{self.ended}.tmp")
+        day = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
+        assert historical.remove_old_temporary_files(candles=False) == 1
+        assert candle.exists() and not day.exists()
+
+    def test_no_cache_folder_is_nothing_to_do(self):
+        assert historical.remove_old_temporary_files() == 0
+        assert not self.cache.exists()
+
+    def test_a_file_that_cannot_be_deleted_stops_nothing(self, monkeypatch):
+        stuck = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
+        other = self._leave(f"archive_days/.2026-06-01.json.gz.{self.ended}.tmp")
+        real_unlink = os.unlink
+
+        def refusing(path, *args, **kwargs):
+            if Path(path) == stuck:
+                raise PermissionError("no")
+            real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(historical.os, "unlink", refusing)
+        assert historical.remove_old_temporary_files() == 1
+        assert stuck.exists() and not other.exists()
+
+    def test_a_backtest_s_market_fetch_removes_them(self, tmp_path, monkeypatch):
+        archive_markets, live_markets = TestShardedFetch()._fixture_markets()
+        _install_sharded_fakes(monkeypatch, tmp_path, _FakeArchive(archive_markets),
+                               TestShardedFetch.CUTOFF)
+        left = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
+        historical.fetch_all_settled_markets(
+            MagicMock(), _FakeLive(live_markets), start_date=date(2026, 6, 5),
+            use_cache=False)
+        assert not left.exists()
+
+
 def _write_candle_cache(candles_dir: Path, ticker: str, doc) -> Path:
     """Write one ticker's candle cache file the way fetch_candlesticks does (gzipped JSON)."""
     candles_dir.mkdir(parents=True, exist_ok=True)
@@ -4621,6 +4871,523 @@ class _TimedLive(_FakeLive):
         return super().get_markets_without_preload_content(**kw)
 
 
+class _ListedLive(_FakeLive):
+    """Kalshi's list of settled markets as it stands at the frozen clock.
+
+    A market can appear on the real list some minutes after the time it
+    settled at, so each one here has a time it is listed at (its settlement,
+    unless `listed` names a later one). `exclusive` makes the start of a
+    request leave out a market settled exactly then, which the real endpoint
+    may or may not do. `asked` records the start of every request's window.
+    """
+
+    def __init__(self, markets, clock, *, listed=None, exclusive=False, page_size=3):
+        super().__init__(markets, page_size=page_size)
+        self._all = list(self.markets)
+        self._clock = clock
+        self._listed = {t: historical._iso_epoch(at) for t, at in (listed or {}).items()}
+        self._exclusive = exclusive
+        self.asked: list[tuple[int, int | None]] = []
+
+    def get_markets_without_preload_content(self, min_settled_ts=None,
+                                            max_settled_ts=None, cursor=None, **kw):
+        if cursor is None:
+            self.asked.append((min_settled_ts, max_settled_ts))
+        now = self._clock["now"].timestamp()
+        settled = {id(m): historical._iso_epoch(m["settlement_ts"]) for m in self._all}
+        self.markets = [
+            m for m in self._all
+            if max(settled[id(m)], self._listed.get(m["ticker"], 0)) <= now
+            and not (self._exclusive and settled[id(m)] == min_settled_ts)]
+        return super().get_markets_without_preload_content(
+            min_settled_ts=min_settled_ts, max_settled_ts=max_settled_ts, cursor=cursor, **kw)
+
+
+class _CutShort:
+    """A Kalshi whose every reply ends after `markets` markets and says there are no more."""
+
+    def __init__(self, live, markets):
+        self._live, self._markets = live, markets
+
+    def get_markets_without_preload_content(self, **kw):
+        reply = json.loads(self._live.get_markets_without_preload_content(**kw).data)
+        return _raw_resp({"markets": reply["markets"][:self._markets], "cursor": None})
+
+
+class TestOpenDayFile:
+    """Today's settled markets so far are kept in one file that each data pull
+    tops up: it asks Kalshi only for what settled in the last hour or since,
+    and keeps the file's older markets. The file must always hold exactly
+    what a download of the whole day at that moment would, in the same
+    order."""
+
+    DAY = "2026-06-10"
+    OVERLAP = config.DATA_PULL_OVERLAP_SECONDS
+    MARGIN = config.DATA_PULL_SEARCH_MARGIN_SECONDS
+
+    @pytest.fixture(autouse=True)
+    def _folder(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
+        # Small batches, so a download arrives in several pieces
+        monkeypatch.setattr(historical, "SETTLED_FETCH_CHUNK_RECORDS", 2)
+        self.day_lo = _day_lo(self.DAY)
+        self.path = tmp_path / "open_day" / f"{self.DAY}.json.gz"
+        self.clock = _freeze_clock(monkeypatch, self._at("12:00:00"))
+
+    def _at(self, clock_time, day=None):
+        return datetime.fromisoformat(f"{day or self.DAY}T{clock_time}+00:00")
+
+    def _market(self, ticker, clock_time, day=None):
+        day = day or self.DAY
+        return _mk_raw_market(ticker, "2026-06-01T00:00:00Z", f"{day}T{clock_time}Z")
+
+    def _markets(self):
+        """One market every 20 minutes of the day, the last one just before midnight."""
+        return [self._market(f"M{hour:02d}{minute:02d}", f"{hour:02d}:{minute:02d}:07")
+                for hour in range(24) for minute in (1, 21, 41)] + [
+            self._market("LAST", "23:59:58.5"),
+            # Yesterday's, which a request from before midnight would also return
+            self._market("YESTERDAY", "23:58:00", day="2026-06-09")]
+
+    def _save(self, live, when):
+        self.clock["now"] = when
+        return historical.save_open_day(live, int(when.timestamp()))
+
+    def _whole_day(self, live):
+        """What a download of the whole day gives now."""
+        return historical._fetch_live_window(
+            live, self.day_lo, None, historical._FetchProgress("whole day"))
+
+    def _header(self):
+        with gzip.open(self.path, "rt", encoding="utf-8") as fh:
+            return json.loads(fh.readline())["meta"]
+
+    # ── the first save ────────────────────────────────────────────────────
+
+    def test_the_first_save_holds_the_day_from_midnight(self):
+        live = _ListedLive(self._markets(), self.clock)
+        saved = self._save(live, self._at("09:30:00"))
+        assert live.asked == [(self.day_lo, None)]
+        assert _read_slice_file(self.path) == self._whole_day(live)
+        assert _read_slice_file(self.path)[0]["ticker"] == "M0921"
+        assert saved.markets == 9 * 3 + 2 and saved.kept == 0
+        assert saved.newest_settled_ts == self._at("09:21:07").timestamp()
+
+    def test_the_header_says_what_the_file_is(self):
+        self._save(_ListedLive(self._markets(), self.clock), self._at("09:30:00"))
+        header = self._header()
+        assert {key: header[key] for key in (
+            "kind", "include_mve", "complete", "day", "through_ts")} == {
+            "kind": "live_open_day", "include_mve": config.INCLUDE_MVE_MARKETS,
+            "complete": False, "day": self.DAY,
+            "through_ts": int(self._at("09:30:00").timestamp())}
+        # So it can never be read as a finished day, whatever folder it is in
+        assert historical._day_store_load(self.path, historical._live_day_meta()) is None
+
+    def test_a_day_with_no_market_yet_leaves_no_file(self):
+        # Normal just after midnight. An empty file would be trusted later, and
+        # a reply that is empty by mistake looks the same
+        saved = self._save(_ListedLive([], self.clock), self._at("00:00:01"))
+        assert not self.path.exists()
+        assert saved == historical.OpenDaySave(markets=0, kept=0, newest_settled_ts=None)
+
+    def test_the_through_time_is_when_the_download_began(self):
+        # A market settled while it ran can be missing from the file, so the
+        # next pull must look back from its start, not from its end
+        live, clock = _ListedLive(self._markets(), self.clock), self.clock
+
+        class Slow:
+            """The same list, each reply of it taking two minutes."""
+
+            def get_markets_without_preload_content(self, **kw):
+                reply = live.get_markets_without_preload_content(**kw)
+                clock["now"] += timedelta(minutes=2)
+                return reply
+
+        self._save(Slow(), self._at("09:30:00"))
+        assert self.clock["now"] > self._at("09:40:00")
+        assert self._header()["through_ts"] == int(self._at("09:30:00").timestamp())
+
+    # ── a top-up equals a download of the whole day ───────────────────────
+
+    @pytest.mark.parametrize("exclusive", [False, True])
+    def test_a_top_up_asks_for_the_last_hour_and_equals_the_whole_day(self, exclusive):
+        # C settles at the very second of the cut, D and E a moment either side
+        cut = self._at("09:30:00") - timedelta(seconds=self.OVERLAP)
+        near = [self._market(ticker, f"{at:%H:%M:%S.%f}") for ticker, at in (
+            ("D", cut - timedelta(milliseconds=250)), ("C", cut),
+            ("E", cut + timedelta(milliseconds=250)))]
+        # Settled 09:10, listed 09:35: after the first save, inside the overlap
+        late = self._market("LATE", "09:10:00")
+        live = _ListedLive([*self._markets(), *near, late], self.clock,
+                           listed={"LATE": f"{self.DAY}T09:35:00Z"}, exclusive=exclusive)
+        self._save(live, self._at("09:30:00"))
+        assert "LATE" not in {m["ticker"] for m in _read_slice_file(self.path)}
+        live.asked.clear()
+        saved = self._save(live, self._at("10:30:00"))
+        assert live.asked == [(int(cut.timestamp()) - self.MARGIN, None)]
+        got = _read_slice_file(self.path)
+        assert got == self._whole_day(live)
+        tickers = [m["ticker"] for m in got]
+        assert len(set(tickers)) == len(tickers) and {"C", "D", "E", "LATE"} <= set(tickers)
+        assert saved.markets == len(got)
+        # The older ones came from the file, not from Kalshi
+        assert saved.kept == tickers[::-1].index("D") + 1
+
+    @pytest.mark.parametrize("exclusive", [False, True])
+    def test_every_pull_of_a_day_equals_the_whole_day(self, exclusive):
+        # Hourly pulls from the first second of the day, one in the first
+        # minutes after midnight, and two missed hours in the middle. LATE is
+        # listed 50 minutes after it settled, which every top-up still finds.
+        live = _ListedLive([*self._markets(), self._market("LATE", "06:55:00")], self.clock,
+                           listed={"LATE": f"{self.DAY}T07:45:00Z"}, exclusive=exclusive)
+        times = ["00:00:00", "00:04:00", "01:00:00", "01:05:00", "02:05:00"] + [
+            f"{hour:02d}:05:00" for hour in range(3, 24) if hour not in (11, 12)]
+        for clock_time in times:
+            self._save(live, self._at(clock_time))
+            # Nothing has settled in the first second, so there is no file yet
+            got = [] if clock_time == "00:00:00" else _read_slice_file(self.path)
+            assert got == self._whole_day(live), clock_time
+            live.asked.clear()
+        assert "LATE" in {m["ticker"] for m in got}
+        assert "YESTERDAY" not in {m["ticker"] for m in got}
+
+    @pytest.mark.parametrize("first, whole", [
+        ("00:59:59", True), ("01:00:00", True), ("01:00:01", False)])
+    def test_the_first_hour_is_downloaded_from_midnight(self, first, whole):
+        # A cut at or before midnight leaves nothing to keep from the file
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at(first))
+        live.asked.clear()
+        self._save(live, self._at("02:00:00"))
+        assert (live.asked == [(self.day_lo, None)]) is whole
+        assert _read_slice_file(self.path) == self._whole_day(live)
+
+    def test_a_market_listed_after_the_overlap_is_missed(self):
+        # The known limit: it settled more than an hour before it was listed,
+        # so only the download of the finished day brings it in.
+        live = _ListedLive([*self._markets(), self._market("LATE", "07:00:00")], self.clock,
+                           listed={"LATE": f"{self.DAY}T08:30:00Z"})
+        self._save(live, self._at("08:20:00"))
+        self._save(live, self._at("09:20:00"))
+        got = {m["ticker"] for m in _read_slice_file(self.path)}
+        assert {m["ticker"] for m in self._whole_day(live)} - got == {"LATE"}
+
+    def test_a_new_day_starts_a_new_file(self):
+        live = _ListedLive([*self._markets(), self._market("NEXT", "00:10:00", "2026-06-11")],
+                           self.clock)
+        self._save(live, self._at("23:55:00"))
+        live.asked.clear()
+        self._save(live, self._at("00:55:00", "2026-06-11"))
+        assert live.asked == [(_day_lo("2026-06-11"), None)]
+        assert [m["ticker"] for m in _read_slice_file(
+            self.path.with_name("2026-06-11.json.gz"))] == ["NEXT"]
+
+    # ── a file that cannot be trusted ─────────────────────────────────────
+
+    def _spoil_header(self, **changes):
+        header, records = self._header(), _read_slice_file(self.path)
+        for key, value in changes.items():
+            if value is None:
+                del header[key]
+            else:
+                header[key] = value
+        _write_jsonl(self.path, header, records)
+
+    @pytest.mark.parametrize("changes", [
+        {"include_mve": not config.INCLUDE_MVE_MARKETS},
+        {"kind": "live_settled_day"},
+        {"complete": True},
+        {"day": "2026-06-09"},
+        {"through_ts": None},
+        {"through_ts": True},
+        {"through_ts": "1781085600"},
+        {"through_ts": 1781085600.5},
+        # Before the day, after it, and after now
+        {"through_ts": 1781049599},
+        {"through_ts": 1781136000},
+        {"through_ts": 1781091001},
+    ], ids=str)
+    def test_a_header_that_does_not_fit_means_a_full_download(self, changes, caplog):
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        self._spoil_header(**changes)
+        live.asked.clear()
+        with caplog.at_level(logging.WARNING):
+            self._save(live, self._at("11:30:00"))
+        assert live.asked == [(self.day_lo, None)]
+        assert _read_slice_file(self.path) == self._whole_day(live)
+        assert "downloading the whole day" in caplog.text
+
+    def test_the_header_values_above_mean_what_they_say(self):
+        assert self.day_lo == 1781049600
+        assert int(self._at("10:00:00").timestamp()) == 1781085600
+        assert int(self._at("11:30:00").timestamp()) == 1781091000
+
+    @pytest.mark.parametrize("damage", ["cut short", "not a market", "no settlement time",
+                                        "oldest first"])
+    def test_a_damaged_file_means_a_full_download(self, damage, caplog):
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        header, records = self._header(), _read_slice_file(self.path)
+        if damage == "cut short":
+            self.path.write_bytes(self.path.read_bytes()[:-40])
+        elif damage == "not a market":
+            _write_jsonl(self.path, header, [*records, ["a list"]])
+        elif damage == "no settlement time":
+            _write_jsonl(self.path, header, [*records[:-1], {"ticker": "M0001"}])
+        else:
+            _write_jsonl(self.path, header, records[::-1])
+        live.asked.clear()
+        with caplog.at_level(logging.WARNING):
+            self._save(live, self._at("11:30:00"))
+        assert live.asked == [(self.day_lo, None)]
+        assert _read_slice_file(self.path) == self._whole_day(live)
+        assert "downloading the whole day" in caplog.text
+
+    # ── a reply that does not fit the file ────────────────────────────────
+
+    def _reply_differs(self, change, caplog):
+        """Save at 10:00, change what Kalshi lists, and top up at 11:00."""
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        change(live)
+        live.asked.clear()
+        with caplog.at_level(logging.WARNING):
+            self._save(live, self._at("11:00:00"))
+        assert [asked[0] for asked in live.asked] == [
+            int(self._at("09:00:00").timestamp()) - self.MARGIN, self.day_lo]
+        assert _read_slice_file(self.path) == self._whole_day(live)
+        assert "downloading the whole day" in caplog.text
+
+    def test_a_saved_market_missing_from_the_reply_means_a_full_download(self, caplog):
+        def withdraw(live):
+            live._all = [m for m in live._all if m["ticker"] != "M0921"]
+
+        self._reply_differs(withdraw, caplog)
+        assert "M0921" not in {m["ticker"] for m in _read_slice_file(self.path)}
+
+    def test_a_market_settled_again_later_means_a_full_download(self, caplog):
+        def settle_again(live):
+            live._all = sorted(
+                (dict(m, settlement_ts=f"{self.DAY}T10:30:00Z", result="no")
+                 if m["ticker"] == "M0301" else m for m in live._all),
+                key=lambda m: historical._iso_epoch(m["settlement_ts"]), reverse=True)
+
+        self._reply_differs(settle_again, caplog)
+        [again] = [m for m in _read_slice_file(self.path) if m["ticker"] == "M0301"]
+        assert again["result"] == "no"
+
+    @pytest.mark.parametrize("ticker, settled", [("M0301", "10:30:00"), ("M0921", "09:21:07")],
+                             ids=["from before the cut", "from after the cut"])
+    @pytest.mark.parametrize("result", ["", "scalar"])
+    def test_a_saved_market_left_without_a_yes_or_no_means_a_full_download(
+            self, caplog, ticker, settled, result):
+        # Kalshi can void a settled market. A download leaves such a market
+        # out, so the file must not bring it back
+        def void(live):
+            live._all = sorted(
+                (dict(m, settlement_ts=f"{self.DAY}T{settled}Z", result=result)
+                 if m["ticker"] == ticker else m for m in live._all),
+                key=lambda m: historical._iso_epoch(m["settlement_ts"]), reverse=True)
+
+        self._reply_differs(void, caplog)
+        assert ticker not in {m["ticker"] for m in _read_slice_file(self.path)}
+
+    def test_a_saved_market_left_without_a_settlement_time_means_a_full_download(self, caplog):
+        def lose_the_time(live):
+            [market] = [m for m in live._all if m["ticker"] == "M0301"]
+            live._all.remove(market)
+            real = live.get_markets_without_preload_content
+
+            def reply(**kw):
+                page = json.loads(real(**kw).data)
+                return _raw_resp({**page, "markets": [dict(market, settlement_ts=None),
+                                                      *page["markets"]]})
+
+            live.get_markets_without_preload_content = reply
+
+        self._reply_differs(lose_the_time, caplog)
+        assert "M0301 no longer has" in caplog.text
+
+    def test_a_market_that_never_had_a_yes_or_no_changes_nothing(self):
+        # Most replies hold some of these: only one the file holds is a mismatch
+        voided = _mk_raw_market("VOID", "2026-06-01T00:00:00Z", f"{self.DAY}T09:30:00Z", result="")
+        live = _ListedLive([*self._markets(), voided], self.clock)
+        self._save(live, self._at("10:00:00"))
+        live.asked.clear()
+        self._save(live, self._at("11:00:00"))
+        assert [asked[0] for asked in live.asked] == [
+            int(self._at("09:00:00").timestamp()) - self.MARGIN]
+        assert _read_slice_file(self.path) == self._whole_day(live)
+
+    def test_a_result_corrected_at_the_same_settlement_time_is_missed(self):
+        # The other known limit: nothing Kalshi sends since the cut shows it,
+        # so only the download of the finished day brings it in.
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        live._all = [dict(m, result="no") if m["ticker"] == "M0301" else m for m in live._all]
+        self._save(live, self._at("11:00:00"))
+        saved, whole = _read_slice_file(self.path), self._whole_day(live)
+        assert [(a["ticker"], a["result"], b["result"]) for a, b in zip(saved, whole, strict=True)
+                if a != b] == [("M0301", "yes", "no")]
+
+    def test_a_reply_that_is_not_newest_first_means_a_full_download(self, caplog):
+        def shuffle(live):
+            late = [m for m in live._all if m["ticker"] in ("M0941", "M1001")]
+            live._all = [m for m in live._all if m not in late] + late[::-1]
+
+        self._reply_differs(shuffle, caplog)
+
+    # ── a reply that holds too little ─────────────────────────────────────
+
+    @pytest.mark.parametrize("markets", [0, 3], ids=["empty", "cut short"])
+    @pytest.mark.parametrize("first, second, held", [
+        # Kept from the cut on, but the reply does not fit; and downloaded from
+        # midnight anyway, because the cut is before it
+        ("10:00:00", "11:00:00", 31), ("00:59:00", "01:59:00", 4)])
+    def test_a_bad_reply_never_replaces_a_fuller_file(self, markets, first, second, held):
+        live = _ListedLive([*self._markets(), self._market("EARLY", "00:02:00")], self.clock,
+                           page_size=100)
+        self._save(live, self._at(first))
+        before = self.path.read_bytes()
+        assert len(_read_slice_file(self.path)) == held
+        with pytest.raises(RuntimeError, match=rf"\b{markets}\b.*\b{held}\b"):
+            self._save(_CutShort(live, markets), self._at(second))
+        assert self.path.read_bytes() == before
+        assert [p.name for p in self.path.parent.iterdir()] == [self.path.name]
+        # The next pull, with a good reply, carries on from the file that stayed
+        self._save(live, self._at(second))
+        assert _read_slice_file(self.path) == self._whole_day(live)
+
+    @pytest.mark.parametrize("gone, saved", [(6, True), (7, False)])
+    def test_a_day_may_lose_a_few_markets_but_not_many(self, gone, saved):
+        # 30 markets in the file, and 33 less the ones gone in the reply: 27 is
+        # nine tenths of the file (config.DATA_PULL_MIN_KEPT_SHARE), 26 is less
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        before = self.path.read_bytes()
+        names = [m["ticker"] for m in _read_slice_file(self.path)][:gone]
+        live._all = [m for m in live._all if m["ticker"] not in names]
+        if saved:
+            self._save(live, self._at("11:00:00"))
+            assert _read_slice_file(self.path) == self._whole_day(live)
+            assert len(self._whole_day(live)) == 27
+        else:
+            with pytest.raises(RuntimeError, match=r"\b26\b.*\b30\b"):
+                self._save(live, self._at("11:00:00"))
+            assert self.path.read_bytes() == before
+
+    def test_a_file_that_cannot_be_used_is_no_measure_of_a_reply(self):
+        live = _ListedLive(self._markets(), self.clock, page_size=100)
+        self._save(live, self._at("10:00:00"))
+        self._spoil_header(day="2026-06-09")
+        assert self._save(_CutShort(live, 3), self._at("11:00:00")).markets == 3
+
+    def test_a_finished_day_s_file_that_cannot_be_deleted_is_one_warning(
+            self, monkeypatch, caplog):
+        folder = self.path.parent
+        folder.mkdir()
+        stuck, other = folder / "2026-06-07.json.gz", folder / "2026-06-08.json.gz"
+        for path in (stuck, other):
+            path.write_bytes(b"x")
+        real_unlink = Path.unlink
+
+        def refusing(path, *args, **kwargs):
+            if path == stuck:
+                raise PermissionError("no")
+            real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", refusing)
+        assert historical.remove_finished_open_days(self.day_lo) == 1
+        assert stuck.exists() and not other.exists()
+        [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert "Could not delete" in warning.getMessage() and stuck.name in warning.getMessage()
+
+    # ── a save that does not finish ───────────────────────────────────────
+
+    def test_a_save_stopped_partway_leaves_the_old_file(self, monkeypatch):
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        before = self.path.read_bytes()
+        real_write = historical._DayStreamWriter.write_record
+        written = []
+
+        def stopped(writer, record):
+            if len(written) == 5:
+                raise KeyboardInterrupt
+            written.append(record)
+            real_write(writer, record)
+
+        monkeypatch.setattr(historical._DayStreamWriter, "write_record", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            self._save(live, self._at("11:00:00"))
+        assert self.path.read_bytes() == before
+        assert [p.name for p in self.path.parent.iterdir()] == [self.path.name]
+
+    def test_a_failed_download_leaves_the_old_file(self):
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        before = self.path.read_bytes()
+        broken = MagicMock()
+        broken.get_markets_without_preload_content.side_effect = RuntimeError("no answer")
+        with pytest.raises(RuntimeError, match="no answer"):
+            self._save(broken, self._at("11:00:00"))
+        assert self.path.read_bytes() == before
+
+    @pytest.mark.parametrize("outcome", ["saved", "full download", "failed"])
+    def test_no_private_copy_is_left_open(self, monkeypatch, outcome):
+        spools = []
+        real_init = historical._FrontierSpool.__init__
+
+        def recording(spool, directory):
+            real_init(spool, directory)
+            spools.append(spool)
+
+        monkeypatch.setattr(historical._FrontierSpool, "__init__", recording)
+        live = _ListedLive(self._markets(), self.clock)
+        self._save(live, self._at("10:00:00"))
+        if outcome == "full download":
+            live._all = [m for m in live._all if m["ticker"] != "M0921"]
+        elif outcome == "failed":
+            live = MagicMock()
+            live.get_markets_without_preload_content.side_effect = RuntimeError("no answer")
+        try:
+            self._save(live, self._at("11:00:00"))
+        except RuntimeError:
+            assert outcome == "failed"
+        assert len(spools) > 1 and all(spool._closed for spool in spools)
+
+    # ── clearing up ───────────────────────────────────────────────────────
+
+    @pytest.mark.parametrize("hours_after_midnight, removed", [
+        # Yesterday's stays until a pull saves that day whole, six hours after
+        # it ended (config.DATA_PULL_DAY_SETTLE_SECONDS): it is held against it
+        (0, 1), (5.99, 1), (6, 2)])
+    def test_only_files_of_finished_days_are_removed(self, hours_after_midnight, removed):
+        folder = self.path.parent
+        folder.mkdir()
+        # The odd names come first in the folder's order: they stop nothing
+        for name in ("0-notes.json.gz", "2026-06-08.json.gz", "2026-06-09.json.gz",
+                     "2026-06-10.json.gz", "2026-06-11.json.gz", "2026-06-09.txt"):
+            (folder / name).write_bytes(b"x")
+        now_ts = self.day_lo + int(hours_after_midnight * 3600)
+        assert historical.remove_finished_open_days(now_ts) == removed
+        assert sorted(p.name for p in folder.iterdir()) == [
+            "0-notes.json.gz", *(["2026-06-09.json.gz"] if removed == 1 else []),
+            "2026-06-09.txt", "2026-06-10.json.gz", "2026-06-11.json.gz"]
+
+    def test_no_folder_is_nothing_to_remove(self):
+        assert historical.remove_finished_open_days(self.day_lo) == 0
+
+    def test_old_temporary_files_go_from_its_folder_too(self):
+        self.path.parent.mkdir()
+        left = self.path.with_name(f".{self.path.name}.{_ended_process()}.tmp")
+        left.write_bytes(b"half a file")
+        os.utime(left, (0, 0))
+        assert historical.remove_old_temporary_files() == 1 and not left.exists()
+
+
 class TestCorpusProvenance:
     """DR-13 and M3 of the 2026-09-24 7-day-run review. A cache hit used to
     log one "Loaded N" line and return: nothing said the corpus stops at its
@@ -5186,6 +5953,355 @@ class TestCacheExtension:
         assert any(r.levelname == "WARNING" and r.getMessage().startswith(
             "Could not extend assembled cache settled_markets_2026-06-05_nomve.jsonl.gz")
             for r in caplog.records)
+
+
+class TestBacktestReadsTheOpenDay:
+    """A backtest takes today's settled markets from the open-day file a data
+    pull keeps, and downloads only those settled since. The corpus must be
+    exactly the one it would have downloaded without the file: the same
+    markets, in the same order, with the same counts."""
+
+    BASE = TestCacheExtension()
+    START, T1 = BASE.START, BASE.T1
+    DAY = "2026-06-13"
+    PULLED = datetime(2026, 6, 13, 9, tzinfo=UTC)
+    NOW = datetime(2026, 6, 13, 10, tzinfo=UTC)
+    CUT = datetime(2026, 6, 13, 8, tzinfo=UTC)
+
+    def _install(self, monkeypatch, tmp_path, *, cache="cache", exclusive=False, page_size=3):
+        """TestCacheExtension's fakes over a Kalshi that lists late, with a
+        market every half hour of today, one settled exactly at the cut and
+        one listed 15 minutes after the pull and 20 after it settled."""
+        calls = self.BASE._install(monkeypatch, tmp_path, cache=cache)
+        monkeypatch.setattr(historical, "SETTLED_FETCH_CHUNK_RECORDS", 2)
+        _archive, live = self.BASE._markets()
+        live = live + [
+            _mk_raw_market(f"T{hour:02d}{minute:02d}", f"{self.DAY}T00:00:00Z",
+                           f"{self.DAY}T{hour:02d}:{minute:02d}:05Z")
+            for hour in range(24) for minute in (10, 40)] + [
+            _mk_raw_market("CUT", f"{self.DAY}T00:00:00Z", f"{self.DAY}T08:00:00Z"),
+            _mk_raw_market("LATE", f"{self.DAY}T00:00:00Z", f"{self.DAY}T08:55:00Z")]
+        calls["live"] = _ListedLive(live, calls["clock"], exclusive=exclusive,
+                                    page_size=page_size,
+                                    listed={"LATE": f"{self.DAY}T09:15:00Z"})
+        return calls
+
+    def _pull(self, calls, when=None):
+        calls["clock"]["now"] = when or self.PULLED
+        return historical.save_open_day(calls["live"], int((when or self.PULLED).timestamp()))
+
+    def _fetch(self, calls, when=None, *, use_cache=True, **kw):
+        calls["clock"]["now"] = when or self.NOW
+        calls["live"].asked.clear()
+        return self.BASE._fetch(calls, use_cache=use_cache, **kw)
+
+    def _without_the_file(self, monkeypatch, tmp_path, when=None, *, exclusive=False, **kw):
+        """The corpus a full assembly downloads, in a folder of its own."""
+        calls = self._install(monkeypatch, tmp_path, cache="without", exclusive=exclusive)
+        corpus = self._fetch(calls, when, use_cache=False, **kw)
+        assert (_day_lo(self.DAY), None) in calls["live"].asked
+        return corpus
+
+    def _asked_today(self, calls):
+        return [asked for asked in calls["live"].asked if asked[1] is None]
+
+    SINCE_CUT = (int(CUT.timestamp()) - config.DATA_PULL_SEARCH_MARGIN_SECONDS, None)
+
+    @staticmethod
+    def _filter(m):
+        """Drops saved markets (T0110, CUT's neighbour T0740) and downloaded ones."""
+        return m["ticker"] not in ("T0110", "T0740", "CUT", "T0840", "T0910", "L5")
+
+    # ── the same corpus with and without the file ─────────────────────────
+
+    @pytest.mark.parametrize("exclusive", [False, True])
+    @pytest.mark.parametrize("filtered", [False, True])
+    def test_a_full_assembly_is_the_same_with_the_file(
+            self, tmp_path, monkeypatch, exclusive, filtered):
+        kw = {"prefilter": self._filter, "prefilter_tag": "t"} if filtered else {}
+        calls = self._install(monkeypatch, tmp_path, exclusive=exclusive)
+        self._pull(calls)
+        got = self._fetch(calls, **kw)
+        records, counts = list(got), got.provenance.assembly_counts
+        assert self._asked_today(calls) == [self.SINCE_CUT]
+        want = self._without_the_file(monkeypatch, tmp_path, exclusive=exclusive, **kw)
+        assert records == list(want)
+        assert counts == want.provenance.assembly_counts and counts is not None
+        tickers = {m["ticker"] for m in records}
+        assert {"LATE", "T0940", "T0010"} <= tickers and "T1010" not in tickers
+        assert ("CUT" in tickers) is not filtered
+
+    @pytest.mark.parametrize("exclusive", [False, True])
+    def test_an_extension_is_the_same_with_the_file(self, tmp_path, monkeypatch, exclusive):
+        kw = {"prefilter": self._filter, "prefilter_tag": "t"}
+        calls = self._install(monkeypatch, tmp_path, exclusive=exclusive)
+        self._fetch(calls, self.T1, **kw)
+        self._pull(calls)
+        got = self._fetch(calls, **kw)
+        records = list(got)
+        assert got.provenance.full_assembly_at == self.T1
+        assert self._asked_today(calls) == [self.SINCE_CUT]
+        assert records == list(self._without_the_file(
+            monkeypatch, tmp_path, exclusive=exclusive, **kw))
+
+    def test_the_counts_logged_are_the_same_with_the_file(self, tmp_path, monkeypatch, caplog):
+        kw = {"prefilter": self._filter, "prefilter_tag": "t"}
+
+        def live_line():
+            [line] = [m for m in caplog.messages if m.startswith("Live endpoint:")]
+            caplog.clear()
+            return line
+
+        with caplog.at_level(logging.INFO):
+            calls = self._install(monkeypatch, tmp_path)
+            self._pull(calls)
+            self._fetch(calls, **kw)
+            with_file = live_line()
+            self._without_the_file(monkeypatch, tmp_path, **kw)
+            assert with_file == live_line()
+
+    def test_no_market_is_counted_twice_across_a_day_of_pulls(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        for hour, minute in ((0, 0), (0, 5), (1, 5), (2, 5), (3, 5), (6, 5), (7, 5), (9, 30)):
+            self._pull(calls, datetime(2026, 6, 13, hour, minute, tzinfo=UTC))
+        records = list(self._fetch(calls))
+        assert len({m["ticker"] for m in records}) == len(records)
+        assert records == list(self._without_the_file(monkeypatch, tmp_path))
+
+    def test_a_market_saved_under_two_days_is_there_once_with_its_last_result(
+            self, tmp_path, monkeypatch):
+        # Two ways one market gets into two days' files: it settled exactly at
+        # midnight, or Kalshi settled it again after its first day was saved
+        calls = self._install(monkeypatch, tmp_path)
+        live = calls["live"]
+        again = _mk_raw_market("AGAIN", "2026-06-05T00:00:00Z", "2026-06-12T12:00:00Z")
+        midnight = _mk_raw_market("MIDNIGHT", "2026-06-05T00:00:00Z", f"{self.DAY}T00:00:00Z")
+
+        def lists(*markets):
+            live._all = sorted(
+                [m for m in live._all if m["ticker"] not in ("AGAIN", "MIDNIGHT")] + [*markets],
+                key=lambda m: historical._iso_epoch(m["settlement_ts"]), reverse=True)
+
+        lists(again, midnight)
+        calls["clock"]["now"] = datetime(2026, 6, 13, 7, tzinfo=UTC)
+        historical.save_finished_day(live, _day_lo("2026-06-12"))
+        lists(dict(again, settlement_ts=f"{self.DAY}T07:30:00Z", result="no"), midnight)
+        self._pull(calls)
+        saved = [{m["ticker"]: m["result"] for m in _read_slice_file(
+            historical._day_store_path(kind, _day_lo(day)))}
+            for kind, day in (("live_days", "2026-06-12"), ("open_day", self.DAY))]
+        assert [(day["AGAIN"], day["MIDNIGHT"]) for day in saved] == [("yes", "yes"), ("no", "yes")]
+        records = list(self._fetch(calls))
+        assert [m["result"] for m in records if m["ticker"] == "AGAIN"] == ["no"]
+        assert len({m["ticker"] for m in records}) == len(records)
+
+    # ── a file that cannot be used ────────────────────────────────────────
+
+    @pytest.mark.parametrize("damage", ["cut short", "combo setting", "yesterday's"])
+    def test_a_file_that_cannot_be_used_means_today_is_downloaded(
+            self, tmp_path, monkeypatch, damage):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        path = historical._day_store_path("open_day", _day_lo(self.DAY))
+        header, records = TestCacheExtension._meta_of(path), _read_slice_file(path)
+        if damage == "cut short":
+            path.write_bytes(path.read_bytes()[:-30])
+        elif damage == "combo setting":
+            _write_jsonl(path, {**header, "include_mve": not header["include_mve"]}, records)
+        else:
+            _write_jsonl(path, {**header, "day": "2026-06-12"}, records)
+        got = self._fetch(calls)
+        records, counts = list(got), got.provenance.assembly_counts
+        assert self._asked_today(calls) == [(_day_lo(self.DAY), None)]
+        want = self._without_the_file(monkeypatch, tmp_path)
+        assert records == list(want) and counts == want.provenance.assembly_counts
+
+    @pytest.mark.parametrize("change", ["withdrawn", "voided"])
+    def test_a_reply_that_does_not_fit_the_file_means_today_is_downloaded(
+            self, tmp_path, monkeypatch, change):
+        def changed(calls):
+            live = calls["live"]
+            if change == "withdrawn":
+                live._all = [m for m in live._all if m["ticker"] != "T0810"]
+            else:
+                # From before the cut, and settled again since without a yes or no
+                live._all = sorted(
+                    (dict(m, settlement_ts=f"{self.DAY}T09:20:00Z", result="")
+                     if m["ticker"] == "T0310" else m for m in live._all),
+                    key=lambda m: historical._iso_epoch(m["settlement_ts"]), reverse=True)
+            return calls
+
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        got = self._fetch(changed(calls))
+        records, counts = list(got), got.provenance.assembly_counts
+        assert self._asked_today(calls) == [self.SINCE_CUT, (_day_lo(self.DAY), None)]
+        calls = changed(self._install(monkeypatch, tmp_path, cache="without"))
+        want = self._fetch(calls)
+        assert records == list(want) and counts == want.provenance.assembly_counts
+
+    def test_the_one_by_one_fallback_ignores_the_file(self, tmp_path, monkeypatch):
+        # Kalshi stops honouring the end of a window, which a past day's shows
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        calls["live"].ignore_max = True
+        got = self._fetch(calls)
+        records, counts = list(got), got.provenance.assembly_counts
+        calls = self._install(monkeypatch, tmp_path, cache="without")
+        calls["live"].ignore_max = True
+        want = self._fetch(calls, use_cache=False)
+        assert records == list(want) and counts == want.provenance.assembly_counts
+        assert {"T0010", "LATE", "T0940"} <= {m["ticker"] for m in records}
+
+    def test_no_cache_never_reads_the_file(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+
+        def never(*args, **kwargs):
+            raise AssertionError("--no-cache read the open-day file")
+
+        monkeypatch.setattr(historical, "_read_open_day", never)
+        got = list(self._fetch(calls, use_cache=False))
+        assert self._asked_today(calls) == [(_day_lo(self.DAY), None)]
+        assert got == list(self._without_the_file(monkeypatch, tmp_path))
+
+    # ── a pull at the same moment ─────────────────────────────────────────
+
+    @pytest.mark.parametrize("moment", ["while the file is read", "while Kalshi is asked"])
+    def test_a_pull_replacing_the_file_meanwhile_changes_nothing(
+            self, tmp_path, monkeypatch, moment):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        path = historical._day_store_path("open_day", _day_lo(self.DAY))
+        swapped = []
+
+        def swap():
+            if not swapped:
+                swapped.append(path.name)
+                other = path.with_name("other")
+                other.write_bytes(b"another pull's file")
+                os.replace(other, path)
+
+        if moment == "while the file is read":
+            real_extend = historical._extend_kept
+            seen = []
+
+            def extend(*args):
+                seen.append(1)
+                if len(seen) == 3:
+                    swap()
+                return real_extend(*args)
+
+            monkeypatch.setattr(historical, "_extend_kept", extend)
+        else:
+            real_since = historical._fetch_since_cut
+
+            def since(*args):
+                swap()
+                return real_since(*args)
+
+            monkeypatch.setattr(historical, "_fetch_since_cut", since)
+        records = list(self._fetch(calls))
+        assert swapped and self._asked_today(calls) == [self.SINCE_CUT]
+        assert records == list(self._without_the_file(monkeypatch, tmp_path))
+
+    def test_a_pull_newer_than_the_runs_own_clock_reading_is_used(self, tmp_path, monkeypatch):
+        # A backtest reads the clock once, then can spend an hour on older
+        # days before it reaches today: a pull made meanwhile is still good.
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        calls["clock"]["now"] = self.NOW
+        early = int(datetime(2026, 6, 13, 8, 30, tzinfo=UTC).timestamp())
+        calls["live"].asked.clear()
+        out = historical._fetch_live_phase(calls["live"], _day_lo(self.DAY), early,
+                                           use_open_day=True)
+        assert calls["live"].asked == [self.SINCE_CUT]
+        assert "LATE" in {m["ticker"] for m in out}
+        historical._close_records(out)
+
+    @pytest.mark.parametrize("outcome", ["done", "a past day fails", "today fails", "fallback"])
+    def test_no_private_copy_is_left_open(self, tmp_path, monkeypatch, outcome):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        spools = []
+        real_init = historical._FrontierSpool.__init__
+
+        def recording(spool, directory):
+            real_init(spool, directory)
+            spools.append(spool)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("no answer")
+
+        monkeypatch.setattr(historical._FrontierSpool, "__init__", recording)
+        if outcome == "a past day fails":
+            monkeypatch.setattr(historical, "_fetch_and_store_live_window", broken)
+        elif outcome == "today fails":
+            monkeypatch.setattr(historical, "_fetch_since_cut", broken)
+        elif outcome == "fallback":
+            calls["live"].ignore_max = True
+        try:
+            self._fetch(calls)
+        except RuntimeError as exc:
+            assert "fails" in outcome and "no answer" in str(exc)
+        assert spools and all(spool._closed for spool in spools)
+
+    # ── bringing today's corpus up to the minute ──────────────────────────
+
+    def test_a_second_run_the_same_day_keeps_the_first_version(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        first = list(self._fetch(calls))
+        later = datetime(2026, 6, 13, 15, tzinfo=UTC)
+        self._pull(calls, later)
+        calls["clock"]["now"] = later + timedelta(minutes=5)
+        _forbid_network(monkeypatch)
+        again = historical.fetch_all_settled_markets(
+            _NoNetwork(), _NoNetwork(), start_date=self.START, use_cache=True)
+        assert list(again) == first
+
+    @pytest.mark.parametrize("stamped", [True, False], ids=["frontier stamp", "older cache"])
+    @pytest.mark.parametrize("pulled", [True, False], ids=["with the file", "without it"])
+    def test_latest_brings_todays_corpus_up_to_the_minute(
+            self, tmp_path, monkeypatch, caplog, stamped, pulled):
+        calls = self._install(monkeypatch, tmp_path)
+        first = self._fetch(calls)
+        path, before = first.path, list(first)
+        if not stamped:
+            meta = {k: v for k, v in TestCacheExtension._meta_of(path).items()
+                    if k != "live_frontier_ts"}
+            _write_jsonl(path, meta, before)
+        later = datetime(2026, 6, 13, 15, 30, tzinfo=UTC)
+        if pulled:
+            self._pull(calls, later - timedelta(minutes=30))
+        with caplog.at_level(logging.INFO):
+            got = self._fetch(calls, later, latest=True)
+        records = list(got)
+        assert "T1510" in {m["ticker"] for m in records} - {m["ticker"] for m in before}
+        assert got.provenance.assembled_at == later and got.provenance.stale is False
+        assert len(self._asked_today(calls)) == 1
+        assert "which the complete day replaces" not in caplog.text
+        assert records == list(self._without_the_file(monkeypatch, tmp_path, later))
+
+    @pytest.mark.parametrize("failure", ["cutoff", "download"])
+    def test_latest_that_fails_serves_the_version_on_hand(
+            self, tmp_path, monkeypatch, caplog, failure):
+        calls = self._install(monkeypatch, tmp_path)
+        first = list(self._fetch(calls))
+        if failure == "cutoff":
+            calls["cutoff_iso"]["iso"] = None
+        else:
+            calls["live"].get_markets_without_preload_content = MagicMock(
+                side_effect=RuntimeError("no answer"))
+        with caplog.at_level(logging.INFO):
+            got = self._fetch(calls, datetime(2026, 6, 13, 15, tzinfo=UTC), latest=True)
+        assert list(got) == first and got.provenance.stale is True
+        [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert "serving it as assembled at 2026-06-13 10:00 UTC" in warning
+
+    def test_latest_with_no_cache_is_refused(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        with pytest.raises(ValueError, match="latest"):
+            self._fetch(calls, use_cache=False, latest=True)
 
 
 class TestAssemblyCounts:

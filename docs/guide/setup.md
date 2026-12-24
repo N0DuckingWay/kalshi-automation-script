@@ -57,6 +57,9 @@ falls back to `kalshi_private_key.pem` when it's absent.
   kalshi_arb.log                  ← Live bot log file (auto-created)
   kalshi_scheduler.log            ← Scheduler daemon's own log (auto-created; rotates 5 MB x 3)
   kalshi_backtest.log             ← Backtest log file (auto-created)
+  kalshi_data_pull.log            ← The hourly data pull's log (auto-created; rotates 5 MB x 1)
+  kalshi_data_pull_errors.log     ← What the last data pull the scheduler started printed as it
+                                    crashed; empty after a normal one
   scheduler_state.json            ← Scheduler's claimed-slot record (auto-created)
   start_dashboard.sh              ← Starts the live dashboard and the defaults server and opens the
                                     page on its Live trading tab; its Trading tab saves the live
@@ -151,6 +154,9 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     removed by hand
     archive_days/                 ← Per-created-day archive slices (incremental/resumable)
     live_days/                    ← Per-settled-day recent-market slices (incremental/resumable)
+    open_day/                     ← Today's settled markets so far, kept by the hourly data pull
+                                    (one file a day, deleted six hours after the day ended)
+    .data_pull.lock               ← Locked by an hourly data pull while it runs
     candlesticks_v3/              ← Per-ticker hourly candles, gzipped (the hour's whole record: volume, ranges, price, open interest)
     depth_snapshots/              ← Saved live order books for the depth model, one file per
                                     `depth_model snapshot` run

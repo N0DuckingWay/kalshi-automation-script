@@ -15,6 +15,7 @@ Dependencies:
     No project imports. Imported by _http.py, auth.py, scanner.py, strategy.py,
     trader.py, reporter.py, historical.py, backtester.py, dashboard.py,
     backtest.py, seller.py, scheduler.py, treasury.py, run_lock.py,
+    data_pull.py,
     depth_model.py, live_portfolio.py, pair_features.py, pair_db.py, model_lab.py and main.py — plus three standalone, human-run tools kept deliberately
     outside the pipeline's import graph: the verification CLI (see
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
@@ -2970,9 +2971,9 @@ LIVE_RUN_LOCK_POLL_SECONDS = 0.1
 # missing (not macOS), the run logs one WARNING and goes on.
 KEEP_AWAKE_COMMAND = ("/usr/bin/caffeinate", "-i")
 
-# The command a backtest, or a --dashboard-only rebuild, starts before it
-# fetches anything (keep_awake.py adds "-w" and the run's own process id, so
-# it ends with the run). It asks for more than a live run does, because a
+# The command a backtest, a --dashboard-only rebuild or an hourly data pull
+# starts before it fetches anything (keep_awake.py adds "-w" and the run's own
+# process id, so it ends with the run). It asks for more than a live run does, because a
 # backtest lasts hours, not minutes: -i holds off idle sleep, -m keeps the
 # disk from idling to sleep and -s holds off sleep of any other kind macOS
 # lets a program refuse, while the Mac is plugged in. A closed lid still puts
@@ -2984,6 +2985,78 @@ BACKTEST_KEEP_AWAKE_COMMAND = ("/usr/bin/caffeinate", "-ims")
 # 22 GB in December 2026, and the old page stays until the new one is ready,
 # so both are on the disk at once.
 BACKTEST_MIN_FREE_DISK_GB = 50
+
+# ── Hourly data pull ──────────────────────────────────────────────────────────
+
+# Whether the scheduler starts a data pull (data_pull.py) after each successful
+# live run. A pull saves the markets settled since the last one, so a later
+# backtest has less to download; it places no trades. The scheduler reads this
+# when it starts, so a change counts from its next start, and each pull reads
+# it too and does nothing when it is off. `python3 -m kalshi_betting.data_pull
+# --ignore-setting` runs one pull by hand whatever this says. Change it only
+# while no backtest is running or waiting to be continued: building its results
+# page checks that no file of this package changed, this one included, and
+# otherwise goes on more slowly, or starts over.
+HOURLY_DATA_PULL_ENABLED = False
+
+# The longest one pull may run, in seconds. One that is not done by then stops;
+# the files it finished stay, and the next pull carries on from them.
+DATA_PULL_TIME_LIMIT_SECONDS = 10 * 60
+
+# How far back each pull, and a backtest's top-up, reaches, in seconds: both
+# download today's settled markets again from one hour before the time the
+# saved file runs to (historical.py's open-day file). Kalshi can list a market
+# some minutes after the time it settled at. One listed later than this is
+# missing from today's file; the download of the finished day brings it in.
+DATA_PULL_OVERLAP_SECONDS = 60 * 60
+
+# How much further back than that the request itself starts, in seconds. What
+# settled before the overlap is dropped again, so this only has to be more than
+# Kalshi's own rounding of settlement times.
+DATA_PULL_SEARCH_MARGIN_SECONDS = 5 * 60
+
+# How long after a UTC day ends before a pull saves it for good, in seconds.
+# Meant to be long enough for Kalshi to list every market that settled in it: a
+# saved day is never downloaded again, so a market listed later than this is
+# missing from every later backtest.
+DATA_PULL_DAY_SETTLE_SECONDS = 6 * 60 * 60
+
+# The smallest share of an earlier download's markets that a pull's new
+# download of the same day may hold. A settled market stays settled, so one
+# that holds clearly fewer is a bad reply from Kalshi, not news: the pull does
+# not save it and fails, and the next one asks again. Not 1, because Kalshi can
+# void a few settled markets.
+DATA_PULL_MIN_KEPT_SHARE = 0.9
+
+# How many finished days one pull looks back over for a day not saved yet. A
+# longer gap is left to the next backtest, which downloads what it needs.
+DATA_PULL_MAX_CATCH_UP_DAYS = 3
+
+# Seconds between a pull's requests to Kalshi: at most five a second.
+DATA_PULL_REQUEST_PAUSE_SECONDS = 0.2
+
+# How long a pull waits to connect to Kalshi, and then for each piece of a
+# reply, in seconds. Short, because a pull checks for a live run only between
+# requests.
+DATA_PULL_REQUEST_TIMEOUT_SECONDS = (5, 10)
+
+# How much a pull lowers its own priority (0 changes nothing, 20 is the most),
+# so the computer runs a live run or anything else first.
+DATA_PULL_NICENESS = 10
+
+# How long the scheduler waits for an old pull it had to kill, in seconds,
+# before it carries on.
+DATA_PULL_KILL_WAIT_SECONDS = 5
+
+# The file a pull keeps locked while it runs (run_lock.acquire_data_pull), so
+# two never save the same files at once. In this checkout's cache folder, since
+# every checkout has a cache of its own. Read when used, so tests move it.
+DATA_PULL_LOCK_FILE = PROJECT_ROOT / "backtest_cache" / ".data_pull.lock"
+
+# A pull's own log, and what the last one the scheduler started printed as it
+# crashed (empty after a normal one). Read when used, so tests move them.
+DATA_PULL_LOG_FILE = PROJECT_ROOT / "kalshi_data_pull.log"
+DATA_PULL_ERRORS_FILE = PROJECT_ROOT / "kalshi_data_pull_errors.log"
 
 # ── Live run result ───────────────────────────────────────────────────────────
 
@@ -3081,6 +3154,12 @@ SETTLED_FETCH_MAX_WORKERS = 8
 # smaller ones bound memory tighter. 50k records is roughly 50 API pages, i.e.
 # a few tens of MB.
 SETTLED_FETCH_CHUNK_RECORDS = 50_000
+
+# How old a temporary file in backtest_cache/ must be before a backtest or a
+# data pull deletes it (historical.remove_old_temporary_files), in seconds.
+# Such a file is left when a run is killed while it saves; a file that is
+# still being written changes all the time, so a day is far more than enough.
+CACHE_TEMP_FILE_MAX_AGE_SECONDS = 24 * 60 * 60
 
 # Number of worker threads used by the backtester's per-ticker candlestick
 # fetch (backtester._fetch_candles_parallel). Currently 8. Each fetch is an
