@@ -1228,7 +1228,9 @@ def test_results_known_later_never_reach_an_earlier_month(together_run, base_db,
     assert len(early) > 3 and len(early) < len(before)
     for month in early:
         assert before[month][0] == after[month][0], month
-        assert before[month][1] and after[month][1] == pytest.approx(before[month][1], abs=1e-9)
+        # The random forest's threads finish in varying order, so the last digits of two
+        # identical trainings can differ
+        assert before[month][1] and after[month][1] == pytest.approx(before[month][1], abs=1e-8)
     # The later months did learn from them
     assert before["2026-11"][0][0] != after["2026-11"][0][0]
     assert before["2026-11"][1] != pytest.approx(after["2026-11"][1], abs=1e-3)
