@@ -21,7 +21,7 @@ developer notes (the rules no change may break, every known gotcha, the module m
 | [Setup](docs/guide/setup.md) | Installing, credentials, every file the bot writes, running the tests, the Kalshi sandbox |
 | [Live trading](docs/guide/live-trading.md) | Saving the live defaults, the dashboard's Live trading and Trading tabs, the V2 probe, dev and production runs, turning on selling and rebalancing, the run result file, every live toggle |
 | [Backtest](docs/guide/backtest.md) | Every backtest flag, selling and rebalancing in the backtest, the Data, Pairs and Models pages, model training |
-| [Scheduler](docs/guide/scheduler.md) | The scheduler daemon: run times, catch-up after a missed run, one real-money run at a time, exit codes |
+| [Scheduler](docs/guide/scheduler.md) | The scheduler daemon: run times, catch-up after a missed run, one real-money run at a time, exit codes, the hourly data pull |
 | [Architecture](docs/guide/architecture.md) | The module dependency graph, the live and backtest data flows, a description of every module |
 
 ---
@@ -277,6 +277,7 @@ start_dashboard.sh  starts the dashboard and the defaults server
 | `seller.py` | Plans take-profit sales, Kelly trims and add-ons to held pairs |
 | `reporter.py` | Writes `trade_log.xlsx` |
 | `scheduler.py`, `run_lock.py` | The scheduler daemon; the machine-wide lock that allows one real-money run at a time |
+| `data_pull.py` | Saves newly settled markets after a live run, so a later backtest has less to download (off unless turned on) |
 | `defaults_server.py` | The Trading, Scheduler and Run tabs' server: saves the live defaults and starts runs |
 | `live_dashboard.py`, `live_portfolio.py` | The dashboard's tab page and the Live trading tab |
 | `v2_probe.py` | The order-path check |

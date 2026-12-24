@@ -14071,6 +14071,7 @@ def _search_settled_pairs(
     same_event_ladders: bool | None,
     fee_multipliers: dict | None,
     pair_database: bool,
+    latest_data: bool = False,
 ) -> _PairSearch:
     """
     Find every time-series pair among the settled markets: the steps both pair lists share.
@@ -14123,6 +14124,9 @@ def _search_settled_pairs(
             (historical.load_series_fee_multipliers(None)).
         pair_database (bool): Keyword-only. True for the pair database's
             list (its own log lines), False for the backtest's.
+        latest_data (bool): Keyword-only. True (--latest-data) brings a market
+            list assembled earlier today up to the minute before it is used,
+            instead of using it as it is; needs use_cache.
 
     Returns:
         _PairSearch: The pairs and the counts along the way.
@@ -14139,7 +14143,7 @@ def _search_settled_pairs(
     # name is in the cache file's name, so each filter has its own file
     markets = fetch_all_settled_markets(
         hist_client, live_client, start_date, use_cache,
-        prefilter=download_filter, prefilter_tag=download_tag,
+        prefilter=download_filter, prefilter_tag=download_tag, latest=latest_data,
     )
     # What the corpus says about itself — when it was put together, cache
     # or fresh, and the archive cutoff then — taken now, before `markets` is
@@ -14357,6 +14361,7 @@ def _prepare_candidates(
     stale_quote_max_age: Any = None,
     max_volume_share: Any = None,
     buy_min_days_to_close: Any = None,
+    latest_data: bool = False,
 ) -> _Candidates | None:
     """
     Run the half of the backtest that depends on neither the band nor k.
@@ -14439,6 +14444,9 @@ def _prepare_candidates(
             BUY_MIN_DAYS_TO_CLOSE_CHOICES) sets it. Resolved and checked
             before anything is fetched, and carried on the result
             (_Candidates.buy_min_days_to_close) to every entry pass.
+        latest_data (bool): Keyword-only. True (--latest-data) brings a market
+            list assembled earlier today up to the minute before it is used,
+            instead of using it as it is; needs use_cache.
 
     Returns:
         _Candidates | None: The candidate pairs (time-series, in scan
@@ -14549,6 +14557,7 @@ def _prepare_candidates(
         same_event_ladders=same_event_ladders,
         fee_multipliers=fee_multipliers,
         pair_database=False,
+        latest_data=latest_data,
     )
     ts_pairs = search.pairs
     corpus_provenance = search.corpus_provenance
@@ -14868,7 +14877,8 @@ def _potential_leg(m: dict) -> PotentialLeg | None:
     )
 
 
-def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> PotentialPairList:
+def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
+                    latest_data: bool = False) -> PotentialPairList:
     """
     Build the pair database's list of every potential time-series pair, and fill its candle cache.
 
@@ -14912,6 +14922,9 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> P
         live_client (Any): Client for the fetch and the event fee overrides.
         use_cache (bool): Keyword-only. Whether the corpus's cache file and
             the candle cache may be reused.
+        latest_data (bool): Keyword-only. True (--latest-data) brings a market
+            list assembled earlier today up to the minute before it is used,
+            instead of using it as it is; needs use_cache.
 
     Returns:
         PotentialPairList: The pairs, the candle reader, the provenance
@@ -14937,6 +14950,7 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> P
         same_event_ladders=None,
         fee_multipliers=None,
         pair_database=True,
+        latest_data=latest_data,
     )
     provenance_in = search.corpus_provenance
     assembled_at = None if provenance_in is None else provenance_in.assembled_at
@@ -24064,6 +24078,7 @@ def run_backtest_sweep(
     rank_by: str = RANK_BY_DEFAULT,
     compare_rankings: bool = False,
     measure_k_by_days: bool = False,
+    latest_data: bool = False,
 ) -> BacktestSweep:
     """
     Replay the time-series pair strategy at one interval discount, or at a grid
@@ -24361,6 +24376,9 @@ def run_backtest_sweep(
             compared with the k they hold, and kept on
             BacktestSweep.k_by_days (_k_by_days_results). backtest.py's full
             run asks for it. False (default) measures nothing.
+        latest_data (bool): Keyword-only. True (--latest-data) brings a market
+            list assembled earlier today up to the minute before it is used,
+            instead of using it as it is; needs use_cache.
 
     Returns:
         BacktestSweep: primary (the effective-discount, primary-band result),
@@ -24705,7 +24723,7 @@ def run_backtest_sweep(
         same_event_ladders=same_event_ladders,
         fee_multipliers=fee_multipliers, scheduled_close=scheduled_close,
         stale_quote_max_age=stale_quote_max_age, max_volume_share=max_volume_share,
-        buy_min_days_to_close=buy_min_days_to_close,
+        buy_min_days_to_close=buy_min_days_to_close, latest_data=latest_data,
     )
     if candidates is None:
         # Nothing can be simulated at any discount or band. Build the empty
