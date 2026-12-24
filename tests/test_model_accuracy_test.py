@@ -53,11 +53,6 @@ shared_code = script.weight_test
 # How far two forecasts of one model may differ through rounding alone, with room to spare
 _ROUNDING = 1e-5
 _FOREST = "random_forest"
-# Changes to today's training that this code already has, in place of the script's own
-_STAND_INS = {
-    "price": script.Version("First", "One vote per pair", {"row_weights": "pair_planned"}),
-    "events": script.Version("Second", "More kept back", {"calibration_share": 0.3}),
-    "sized": script.Version("Third", "Longer lives", {"weight_min_life_hours": 48})}
 
 
 def _range(value: float, low: float | None, high: float | None):
@@ -79,13 +74,16 @@ def test_the_code_of_another_folder_is_refused_before_anything_is_made(monkeypat
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_versions_are_today_all_together_and_each_alone(monkeypatch):
-    monkeypatch.setattr(script, "CHANGES", _STAND_INS)
+def test_the_versions_are_today_all_together_and_each_alone():
     versions = script.versions()
     assert list(versions) == ["today", "together", "price", "events", "sized"]
     assert versions["today"].settings == {}
     assert versions["together"].settings == {
-        "row_weights": "pair_planned", "calibration_share": 0.3, "weight_min_life_hours": 48}
+        "price_start": True, "calibration": "all_events", "sized_to_events": True}
+    # Each is exactly one of the bot's own switches, turned on
+    base = model_lab._constants_now()
+    on = [replace(base, **version.settings).changes for version in versions.values()]
+    assert on == [(), tuple(config.MODEL_CHANGES), *((name,) for name in config.MODEL_CHANGES)]
 
 
 def test_only_the_deciding_model_has_more_than_one_seed():
@@ -252,14 +250,13 @@ def files(tmp_path_factory) -> dict:
     Yields:
         dict: "db", "forecasts", "settings", "models" (the training run's
             folder), "home" (an empty folder) and "before" (each file's
-            SHA-256), with the small training settings and the stand-in
-            changes patched in until the module's last test.
+            SHA-256), with the small training settings patched in until the
+            module's last test.
     """
     home = tmp_path_factory.mktemp("accuracy")
     with pytest.MonkeyPatch.context() as patcher:
         for name, value in _SMALL.items():
             patcher.setattr(config, name, value)
-        patcher.setattr(script, "CHANGES", _STAND_INS)
         patcher.setattr(script, "SEED_COUNT", 2)
         db = write_model_lab_fixture(home / "pairs.sqlite")
         run = model_lab.train(db, home / "models", log_file=home / "lab.log")

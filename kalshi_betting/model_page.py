@@ -455,10 +455,12 @@ YES_NO = {True: "Yes", False: "No"}
 NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tested month on "
               "the pairs whose later deadline passed at least {days} days before that month "
               "began, with both contracts settled. It is calibrated on {calibrated_on}, then "
-              "tested on that month's hours only. Every row counts equally, and the rows "
+              "tested on that month's hours only. {counted}, and the rows "
               "cover only hours in which the pair could be bought.")
 NOTES_NEWEST = "its newest events"
 NOTES_EVERY = "every event it learned from"
+NOTES_ROWS = "Every row counts equally"
+NOTES_PAIRS = "Each pair counts about once, however many hours it was open"
 NOTES_CHANGE = "Switched on when these models were trained: {what}"
 NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own simulator, "
                 "which buys new pairs at the weekly Monday 9am Pacific checkpoint. Every "
@@ -2334,7 +2336,9 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
         notes = (NOTES_WALK.format(
                      days=config.MODEL_LABEL_SETTLE_DAYS,
                      calibrated_on=NOTES_EVERY if "all_events" in results.changes
-                     else NOTES_NEWEST),
+                     else NOTES_NEWEST,
+                     counted=NOTES_PAIRS if "sized_to_events" in results.changes
+                     else NOTES_ROWS),
                  *(NOTES_CHANGE.format(what=config.MODEL_CHANGES[name])
                    for name in results.changes),
                  NOTES_MONDAY, NOTES_EVENTS.format(about=about))

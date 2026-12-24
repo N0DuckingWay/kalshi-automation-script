@@ -12,11 +12,13 @@ Purpose:
     away from the price only as far as past events say the model deserves
     (fit_last_step, last_step). EveryEvent calibrates a model on every event
     it learned from (fit_level_and_slope), and OffsetLogit is a logistic
-    regression that learns only what to add to the price.
+    regression that learns only what to add to the price. EventStopNetwork is a
+    neural network that stops learning once it no longer does better on whole
+    events it was not shown.
 
 Dependencies:
-    kalshi_betting's config.py (the bounds every chance is held within) and
-    nothing else of the package, plus numpy, scipy and scikit-learn.
+    kalshi_betting's config.py (the bounds every chance is held within and
+    the last steps' two fixed numbers) and nothing else of the package, plus numpy, scipy and scikit-learn.
     model_lab.py (training) imports it only inside the functions that need
     it, since importing scikit-learn is slow; scripts/model_accuracy_test.py
     imports it too. A saved model file names these classes by this module's
@@ -31,6 +33,7 @@ Notes:
       same forecasts. Loading a file that holds another version fails, so
       training trains that model again and a live run refuses the file.
 """
+import math
 import warnings
 from collections.abc import Sequence
 from typing import Any
@@ -39,19 +42,16 @@ import numpy as np
 from scipy import optimize
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.impute import SimpleImputer
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from . import config
 
 # The input column that holds a pair's price gap: contract B's mid price less
 # contract A's, in dollars
 GAP_COLUMN = "gate_mid_spread"
-# How hard the last step's two numbers are pulled towards 0, where a forecast
-# is the price itself: 8 x each one squared is added to the misses it is fitted
-# on, one miss per event. Fixed, never chosen from the data
-LAST_STEP_PULL = 8.0
-# The least slope a calibration on every event may have. Above 0, so it keeps
-# the model's order
-LEAST_SLOPE = 0.1
 
 
 # ── Chances, log-odds and the last step ───────────────────────────────────────
@@ -110,10 +110,10 @@ def fit_last_step(price: np.ndarray, own: np.ndarray, paid: np.ndarray, weight: 
 
     The two numbers of last_step are the ones that make this smallest: each
     row's log loss (minus the log of the chance its forecast gave what
-    happened) times its weight, added up, plus LAST_STEP_PULL x level^2 +
-    LAST_STEP_PULL x share^2, with the share held from 0 to 1. The weights
-    are first scaled to add up to the number of events, so a hundred hours of
-    one event say no more than one, and few events cannot outweigh the pull.
+    happened) times its weight, added up, plus config.MODEL_LAST_STEP_PULL x
+    (level^2 + share^2), with the share held from 0 to 1. The weights are
+    first scaled to add up to the number of events, so a hundred hours of one
+    event say no more than one, and few events cannot outweigh the pull.
     The rows must be of events the model did not learn from.
 
     The sum has one lowest point. It is found by Newton's method (stepping to
@@ -136,6 +136,7 @@ def fit_last_step(price: np.ndarray, own: np.ndarray, paid: np.ndarray, weight: 
         return 0.0, 0.0
     weight = np.asarray(weight, dtype=np.float64)
     weight = weight * (len(np.unique(events)) / weight.sum())
+    pull = config.MODEL_LAST_STEP_PULL
     # What the level and the share each multiply, a column of ones and the model's difference
     columns = np.stack([np.ones(len(paid)), np.asarray(own, dtype=np.float64) - price])
 
@@ -143,15 +144,15 @@ def fit_last_step(price: np.ndarray, own: np.ndarray, paid: np.ndarray, weight: 
         """The sum to make smallest, at one (level, share)."""
         odds = price + found @ columns
         return float(weight @ (np.logaddexp(0.0, odds) - paid * odds)
-                     + LAST_STEP_PULL * found @ found)
+                     + pull * found @ found)
 
     def lowest(found: np.ndarray, free: list[int]) -> np.ndarray:
         """The (level, share) with the smallest sum, moving only the numbers listed."""
         for _ in range(100):
             chance = chance_of(price + found @ columns)
-            slope = columns[free] @ (weight * (chance - paid)) + 2 * LAST_STEP_PULL * found[free]
+            slope = columns[free] @ (weight * (chance - paid)) + 2 * pull * found[free]
             bend = ((columns[free] * (weight * chance * (1.0 - chance))) @ columns[free].T
-                    + 2 * LAST_STEP_PULL * np.eye(len(free)))
+                    + 2 * pull * np.eye(len(free)))
             step, size, here = np.zeros(2), 1.0, total(found)
             step[free] = np.linalg.solve(bend, slope)
             # A full step can pass the bottom; halve it until the sum does not grow
@@ -174,9 +175,9 @@ def fit_level_and_slope(own: np.ndarray, paid: np.ndarray, weight: np.ndarray
     Find the level and the slope that best turn a model's forecasts into chances.
 
     The two numbers make each row's log loss at level + slope x its log-odds,
-    times its weight, add up to the least. The slope is held at LEAST_SLOPE or
-    more, so the forecasts can be drawn together but never turned around.
-    Nothing pulls the two toward any value.
+    times its weight, add up to the least. The slope is held at
+    config.MODEL_LEAST_SLOPE or more, so the forecasts can be drawn together
+    but never turned around. Nothing pulls the two toward any value.
 
     Args:
         own (np.ndarray): float64: each row's log-odds, from a model that did
@@ -200,7 +201,7 @@ def fit_level_and_slope(own: np.ndarray, paid: np.ndarray, weight: np.ndarray
                 np.array([slope.sum(), slope @ own]))
 
     found = optimize.minimize(misses, np.array([0.0, 1.0]), jac=True, method="L-BFGS-B",
-                              bounds=[(None, None), (LEAST_SLOPE, None)],
+                              bounds=[(None, None), (config.MODEL_LEAST_SLOPE, None)],
                               options={"maxiter": 500, "gtol": 1e-9, "ftol": 1e-15})
     return float(found.x[0]), float(found.x[1])
 
@@ -368,6 +369,176 @@ class OffsetLogit(_SavedPart):
         return _both_chances(chance_of(odds))
 
 
+class EventStopNetwork(_SavedPart):
+    """
+    A neural network that stops learning once it no longer does better on events it was not shown.
+
+    scikit-learn's own early stopping keeps back some of the rows. An event's
+    hours all share its result, so rows kept back that way are mostly ones the
+    network has as good as seen, and it stops too late. This one keeps back
+    whole events, looks at its forecasts for them every few steps, and ends
+    with the weights that forecast them best.
+
+    The network and each step of its learning are scikit-learn's. Empty
+    values are filled with the column's median, a "was empty" column is added
+    for each column that had any, and every column is scaled, all measured
+    without the events kept back.
+
+    Args:
+        columns (Sequence[str]): The columns of a row, in order.
+        hidden_layer_sizes (tuple[int, ...]): The size of each hidden layer.
+        penalty (float): Its penalty on large weights is this / the number of
+            events it learns from.
+        held_share (float): The share of the events kept back, rounded up to
+            whole events.
+        batch_rows (int): The rows of one step.
+        look_every (int): The steps between two looks at the events kept back.
+        patience (int): The looks in a row with no gain after which it stops.
+        least_gain (float): The smallest gain in log loss that counts as one.
+        most_passes (int): The most times it goes through its rows.
+        seed (int): Picks the events kept back, the first weights and the
+            order of the rows.
+
+    Attributes:
+        prepare_ (Any): The fitted filling and scaling.
+        network_ (MLPClassifier): The fitted network.
+        learned_events_ (int): The events it learned from.
+        held_events_ (int): The events kept back; 0 when there is only one
+            event, and it then learns for most_passes.
+        steps_ (int): The steps it took.
+        best_step_ (int): The step whose weights it kept.
+    """
+
+    def __init__(self, columns: Sequence[str] = (), hidden_layer_sizes: tuple[int, ...] = (64, 32),
+                 penalty: float = 2_000, held_share: float = 0.15, batch_rows: int = 200,
+                 look_every: int = 50, patience: int = 10, least_gain: float = 1e-4,
+                 most_passes: int = 20, seed: int = 0) -> None:
+        self.columns = columns
+        self.hidden_layer_sizes = hidden_layer_sizes
+        self.penalty = penalty
+        self.held_share = held_share
+        self.batch_rows = batch_rows
+        self.look_every = look_every
+        self.patience = patience
+        self.least_gain = least_gain
+        self.most_passes = most_passes
+        self.seed = seed
+
+    def _kept_back(self, events: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """
+        Pick the events that say when to stop.
+
+        Args:
+            events (np.ndarray): Each row's event.
+            rng (np.random.Generator): Picks them.
+
+        Returns:
+            np.ndarray: bool: whether each row is of an event kept back.
+        """
+        _, first, place = np.unique(events, return_index=True, return_inverse=True)
+        # By the order the rows meet them, so other numbers for the same events pick the same ones
+        count = min(math.ceil(round(self.held_share * len(first), 9)), len(first) - 1)
+        kept = np.zeros(len(first), dtype=bool)
+        kept[np.argsort(first)[rng.permutation(len(first))[:count]]] = True
+        return kept[place]
+
+    def fit(self, inputs: np.ndarray, paid: np.ndarray, sample_weight: np.ndarray | None = None,
+            events: np.ndarray | None = None) -> "EventStopNetwork":
+        """
+        Learn from most of the events, and stop on the rest.
+
+        Args:
+            inputs (np.ndarray): The rows, in the columns' order; NaN where a
+                value is empty.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            sample_weight (np.ndarray | None): How much each row counts; None
+                counts every row alike.
+            events (np.ndarray): Each row's event.
+
+        Returns:
+            EventStopNetwork: Itself.
+
+        Raises:
+            ValueError: If events is missing.
+        """
+        if events is None:
+            raise ValueError("a neural network that stops on whole events was not told the events")
+        paid, events = np.asarray(paid), np.asarray(events)
+        weight = (np.ones(len(paid)) if sample_weight is None
+                  else np.asarray(sample_weight, dtype=np.float64))
+        rng = np.random.default_rng(self.seed)
+        held = self._kept_back(events, rng)
+        learned = np.flatnonzero(~held)
+        self.held_events_ = len(np.unique(events[held]))
+        self.learned_events_ = len(np.unique(events[learned]))
+        self.prepare_ = make_pipeline(
+            SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+            StandardScaler())
+        rows = self.prepare_.fit_transform(inputs[learned])
+        results, counts = paid[learned], weight[learned] / weight[learned].mean()
+        looked_at = self.prepare_.transform(inputs[held]) if held.any() else None
+        network = MLPClassifier(self.hidden_layer_sizes, alpha=self.penalty / self.learned_events_,
+                                random_state=self.seed)
+        best, kept, misses, step = math.inf, None, 0, 0
+        for _ in range(self.most_passes):
+            order = rng.permutation(len(rows))
+            for begin in range(0, len(order), self.batch_rows):
+                batch = order[begin:begin + self.batch_rows]
+                # One step of its solver: the batch's average log loss, each row by its
+                # weight, + alpha / (2 x the batch's total weight) x the squared weights
+                network.set_params(batch_size=len(batch))
+                network.partial_fit(rows[batch], results[batch], classes=[0, 1],
+                                    sample_weight=counts[batch])
+                step += 1
+                if looked_at is None or step % self.look_every:
+                    continue
+                odds = log_odds(network.predict_proba(looked_at)[:, 1])
+                loss = float(np.average(np.logaddexp(0.0, odds) - paid[held] * odds,
+                                        weights=weight[held]))
+                misses = 0 if loss <= best - self.least_gain else misses + 1
+                if loss < best:
+                    best, self.best_step_ = loss, step
+                    kept = [part.copy() for part in (*network.coefs_, *network.intercepts_)]
+                if misses >= self.patience:
+                    break
+            if misses >= self.patience:
+                break
+        self.steps_ = step
+        if kept is None:
+            # Never looked: no event kept back, or fewer steps than one look needs
+            self.best_step_ = step
+        else:
+            layers = len(network.coefs_)
+            network.coefs_, network.intercepts_ = kept[:layers], kept[layers:]
+        self.network_ = network
+        self._fitted_on(inputs.shape[1])
+        return self
+
+    def predict_proba(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Give each row's chance of losing and of paying.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: Two columns.
+        """
+        return self.network_.predict_proba(self.prepare_.transform(inputs))
+
+    def predict(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Give each row's likelier outcome. scikit-learn's calibration refuses a model without this.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: 1 where paying is the likelier, else 0.
+        """
+        return self.classes_[np.argmax(self.predict_proba(inputs), axis=1)]
+
+
 class LastStepModel(_SavedPart):
     """
     A fitted model whose forecasts one last step corrects, on events it did not learn from.
@@ -514,8 +685,8 @@ class EveryEvent(LastStepModel):
     events it had not learned from, so this model can learn from every event.
 
     Args:
-        model (Any): The fitted model (a scikit-learn pipeline, or an XGBoost
-            classifier).
+        model (Any): The fitted model (a scikit-learn pipeline, an XGBoost
+            classifier or an EventStopNetwork).
         columns (Sequence[str]): The columns of a row, in order.
     """
 
@@ -544,8 +715,8 @@ class PriceStart(LastStepModel):
     ranked lower.
 
     Args:
-        model (Any): The fitted model (a scikit-learn pipeline, or an XGBoost
-            classifier).
+        model (Any): The fitted model (a scikit-learn pipeline, an XGBoost
+            classifier or an EventStopNetwork).
         columns (Sequence[str]): The columns of a row, in order; one is
             GAP_COLUMN.
         k (float): The k of the pairs the model learned from, 0 to 1.

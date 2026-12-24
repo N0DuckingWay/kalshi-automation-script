@@ -33,7 +33,14 @@ import numpy as np
 import pytest
 
 import tests.model_lab_fixture as fixture
-from kalshi_betting import config, model_lab, model_live, model_wrappers, pair_db
+from kalshi_betting import (
+    config,
+    model_lab,
+    model_live,
+    model_wrappers,
+    pair_db,
+    pair_features,
+)
 
 from .test_model_lab import _SMALL
 
@@ -99,17 +106,20 @@ def test_every_change_is_off_as_shipped():
     source = Path(config.__file__).read_text(encoding="utf-8")
     assert "\nMODEL_PRICE_START = False\n" in source
     assert '\nMODEL_CALIBRATION = "newest_events"\n' in source
+    assert "\nMODEL_SIZED_TO_EVENTS = False\n" in source
     off = model_lab._constants_now()
     assert off.changes == ()
     assert replace(off, price_start=True).changes == ("price_start",)
     assert replace(off, calibration="all_events").changes == ("all_events",)
-    assert set(config.MODEL_CHANGES) == {"price_start", "all_events"}
+    assert replace(off, sized_to_events=True).changes == ("sized_to_events",)
+    assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events"}
 
 
+@pytest.mark.parametrize("name", ["MODEL_PRICE_START", "MODEL_SIZED_TO_EVENTS"])
 @pytest.mark.parametrize("value", [None, 1, "yes"])
-def test_a_switch_that_is_neither_on_nor_off_is_refused(monkeypatch, value):
-    monkeypatch.setattr(config, "MODEL_PRICE_START", value)
-    with pytest.raises(ValueError, match="MODEL_PRICE_START must be True or False"):
+def test_a_switch_that_is_neither_on_nor_off_is_refused(monkeypatch, name, value):
+    monkeypatch.setattr(config, name, value)
+    with pytest.raises(ValueError, match=f"{name} must be True or False"):
         model_lab._constants_now()
 
 
@@ -541,7 +551,7 @@ def test_the_slope_can_never_turn_the_order_around(every_rows, every_constants):
     """Forecasts that were wrong throughout keep a slope of 0.1, and the log says so."""
     own, paid, weight = _forecasts_and_results()
     level, slope = model_wrappers.fit_level_and_slope(-own, paid, weight)
-    assert slope == model_wrappers.LEAST_SLOPE == 0.1 and np.isfinite(level)
+    assert slope == config.MODEL_LEAST_SLOPE == 0.1 and np.isfinite(level)
     model = model_wrappers.EveryEvent(None, ("a",))
     model.fit_to(np.zeros(len(own)), -own, paid, weight)
     assert "slope 0.10, the least allowed" in model_lab._change_text(model)
@@ -625,6 +635,229 @@ def test_weights_average_1_over_the_rows_each_model_learns_from(base_db, facts, 
         assert weights.mean() == pytest.approx(1.0) and weights.std() > 0.1
 
 
+# ── Sized to events ───────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def sized_constants() -> model_lab._Constants:
+    """The run's constants with models sized to events."""
+    return replace(model_lab._constants_now(), sized_to_events=True)
+
+
+@pytest.fixture(scope="module")
+def sized_rows(base_db, facts, sized_constants) -> model_lab._TrainingSet:
+    """The month's training rows, each pair of its own weight: the made-up ones all have one."""
+    training = _rows_with(base_db, facts, sized_constants)
+    np.testing.assert_allclose(training.weights, 1.0)
+    pairs = np.random.default_rng(0).uniform(0.2, 3.0, len(facts.pair_id))[training.pair]
+    weights = np.where(training.held, pairs / pairs[training.held].mean(),
+                       pairs / pairs[~training.held].mean())
+    return replace(training, weights=weights, votes=pairs)
+
+
+def _handed(kind: str, training: model_lab._TrainingSet, constants: model_lab._Constants
+            ) -> list[tuple]:
+    """Fit a kind as training does, and keep each fitted model of its own with what it was given."""
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.linear_model import LogisticRegression
+    from xgboost import XGBClassifier
+    learns = {"logit": model_wrappers.OffsetLogit if constants.price_start else LogisticRegression,
+              "random_forest": RandomForestClassifier, "xgboost": XGBClassifier,
+              "neural_network": model_wrappers.EventStopNetwork}[kind]
+    seen, real = [], learns.fit
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(learns, "fit", lambda self, *given, **named: (
+            seen.append((self, given, named)), real(self, *given, **named))[1])
+        model_lab._fit(kind, training, constants)
+    return seen
+
+
+def test_sizing_to_events_stands_for_one_set_of_settings_and_one_vote_per_pair(monkeypatch):
+    """However the constants were made, and whatever the weighting is set to."""
+    monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "pair_event")
+    off = model_lab._constants_now()
+    monkeypatch.setattr(config, "MODEL_SIZED_TO_EVENTS", True)
+    for sized in (model_lab._constants_now(), replace(off, sized_to_events=True),
+                  replace(off, sized_to_events=True, seed=off.seed)):
+        assert sized.row_weights == "pair_planned"
+        assert sized.params == json.loads(json.dumps(config.MODEL_SIZED_PARAMS))
+    assert off.row_weights == "pair_event" and off.params != sized.params
+    # A weighting that is not one of the choices is still refused, though nothing reads it
+    monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "all")
+    with pytest.raises(ValueError, match="MODEL_ROW_WEIGHTS must be one of"):
+        model_lab._constants_now()
+
+
+def test_the_fixed_settings_are_the_plans():
+    sized = config.MODEL_SIZED_PARAMS
+    shipped = {"logit": {"max_iter": 2000}, "random_forest": {"n_jobs": 4},
+               "xgboost": {"tree_method": "hist", "n_jobs": 4}, "neural_network": {}}
+    falls = ("ask_spread", "bid_spread", "mid_spread", "gate_mid_spread", "b_yes_ask",
+             "b_yes_bid", "a_no_ask")
+    rises = ("a_yes_ask", "a_yes_bid", "b_no_ask", "cost", "break_even")
+    assert sized == {
+        "logit": {"C": 0.01, **shipped["logit"]},
+        "random_forest": {"n_estimators": 200, "max_depth": 5, "min_weight_fraction_leaf": 0.05,
+                          "min_samples_leaf": 1, **shipped["random_forest"]},
+        "xgboost": {"n_estimators": 100, "max_depth": 2, "learning_rate": 0.05, "reg_lambda": 10,
+                    "min_child_weight": 1, "subsample": 0.8, "colsample_bytree": 0.8,
+                    "monotone_constraints": {**dict.fromkeys(falls, -1), **dict.fromkeys(rises, 1)},
+                    **shipped["xgboost"]},
+        "neural_network": {"hidden_layer_sizes": (64, 32), "penalty": 2_000, "held_share": 0.15,
+                           "batch_rows": 200, "look_every": 50, "patience": 10,
+                           "least_gain": 0.0001, "most_passes": 20}}
+    # Every limit is on a column the models can read
+    assert set(sized["xgboost"]["monotone_constraints"]) <= set(pair_features.SNAPSHOT_COLUMNS)
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"price_start": True}, {"calibration": "all_events"},
+    {"price_start": True, "calibration": "all_events"}])
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_the_learning_weights_count_events(base_db, facts, sized_rows, sized_constants, kind,
+                                           changes):
+    """They add up to the events learned from for logit and XGBoost, and average 1 for the others."""
+    constants = replace(sized_constants, **changes)
+    training = _rows_with(base_db, facts, constants)
+    pairs = np.random.default_rng(0).uniform(0.2, 3.0, len(facts.pair_id))[training.pair]
+    weights = (pairs / pairs.mean() if training.folds is not None else sized_rows.weights)
+    training = replace(training, weights=weights)
+    seen = _handed(kind, training, constants)
+    learned = ([training.folds != part for part in range(5)] + [np.ones(len(weights), dtype=bool)]
+               if training.folds is not None else [~training.held])
+    assert len(seen) == len(learned)
+    for (_, _, named), rows in zip(seen, learned, strict=True):
+        given = named["sample_weight"]
+        np.testing.assert_allclose(given / given.sum(), weights[rows] / weights[rows].sum())
+        total = (len(np.unique(training.events[rows])) if kind in ("logit", "xgboost")
+                 else rows.sum())
+        assert given.sum() == pytest.approx(total)
+
+
+def test_xgboost_is_limited_by_each_columns_place(sized_rows, sized_constants):
+    (model, _, _), = _handed("xgboost", sized_rows, sized_constants)
+    limits = model.get_params()["monotone_constraints"]
+    assert isinstance(limits, tuple) and {type(limit) for limit in limits} == {int}
+    named = dict(zip(sized_rows.plan.columns, limits, strict=True))
+    wanted = config.MODEL_SIZED_PARAMS["xgboost"]["monotone_constraints"]
+    assert {name: limit for name, limit in named.items() if limit} == wanted
+    assert named["fee"] == 0
+    trained = json.loads(model.get_booster().save_config())
+    assert str(limits).replace(" ", "") in json.dumps(trained).replace(" ", "")
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"price_start": True}, {"calibration": "all_events"},
+    {"price_start": True, "calibration": "all_events"}])
+def test_a_wider_gap_never_raises_xgboosts_forecast(base_db, facts, sized_constants, changes):
+    """With the fee held still, before and after the last step."""
+    constants = replace(sized_constants, **changes)
+    training = _rows_with(base_db, facts, constants)
+    # Results that rise with the gap, so a model with no limits would learn just that
+    gap = training.inputs[:, training.plan.columns.index("gate_mid_spread")]
+    rng = np.random.default_rng(2)
+    paid = (rng.random(len(gap)) < np.where(gap > np.nanmedian(gap), 0.9, 0.3)).astype(np.int8)
+    training = replace(training, paid=paid)
+    model, _ = model_lab._fit("xgboost", training, constants)
+    limits = config.MODEL_SIZED_PARAMS["xgboost"]["monotone_constraints"]
+    base = model_lab._base_model(model)
+    rows = training.inputs[rng.choice(len(gap), 300, replace=False)]
+    last = {}
+    for wider in np.linspace(0.0, 0.3, 13):
+        moved = rows.copy()
+        for name, limit in limits.items():
+            # A wider gap: B's prices higher and A's lower, so the cost of the pair falls
+            moved[:, training.plan.columns.index(name)] -= np.float32(limit * wider)
+        given = ({} if not constants.price_start
+                 else {"base_margin": model.price_odds(moved)})
+        told = {"own": base.predict_proba(moved, **given)[:, 1],
+                "final": model.predict_proba(moved)[:, 1]}
+        for name, chances in told.items():
+            if name in last and not (name == "final" and model_lab._ranking(model) == "reversed"):
+                assert (chances <= last[name] + 1e-6).all()
+        last = told
+    free = replace(constants, sized_params={
+        **constants.sized_params, "xgboost": {**constants.params["xgboost"],
+                                              "monotone_constraints": {}}})
+    loose = model_lab._base_model(model_lab._fit("xgboost", training, free)[0])
+    if not constants.price_start:
+        narrow, wide = rows.copy(), rows.copy()
+        for name, limit in limits.items():
+            wide[:, training.plan.columns.index(name)] -= np.float32(limit * 0.3)
+        assert (loose.predict_proba(wide)[:, 1] > loose.predict_proba(narrow)[:, 1] + 0.01).any()
+
+
+def _more_hours(training: model_lab._TrainingSet, times: int) -> model_lab._TrainingSet:
+    """The same training rows, each there several times over."""
+    return replace(training, inputs=np.repeat(training.inputs, times, axis=0), **{
+        name: np.repeat(getattr(training, name), times)
+        for name in ("paid", "pair", "held", "weights", "votes", "events")})
+
+
+def test_ten_times_the_hours_change_nothing_for_logit(sized_rows, sized_constants):
+    """Its penalty is set against events, so copies of the same hours say nothing new."""
+    from sklearn.linear_model import LogisticRegression
+    found = []
+    real = LogisticRegression.fit
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(LogisticRegression, "fit", lambda self, *given, **named: real(
+            self.set_params(tol=1e-10, max_iter=20_000), *given, **named))
+        for times in (1, 10):
+            model, _ = model_lab._fit("logit", _more_hours(sized_rows, times), sized_constants)
+            found.append(model_lab._base_model(model).predict_proba(sized_rows.inputs)[:, 1])
+    np.testing.assert_allclose(found[0], found[1], atol=1e-4)
+    assert found[0].std() > 1e-3
+
+
+def test_no_leaf_of_the_forest_holds_less_than_a_twentieth_of_the_votes(sized_rows,
+                                                                       sized_constants):
+    (forest, _, _), = _handed("random_forest", sized_rows, sized_constants)
+    for tree in forest.estimators_:
+        leaves = tree.tree_.children_left == -1
+        assert tree.tree_.max_depth <= 5
+        held = tree.tree_.weighted_n_node_samples
+        assert (held[leaves] >= 0.05 * held[0] - 1e-9).all()
+
+
+def test_the_log_names_the_biggest_events_share_of_the_votes(sized_rows, sized_constants):
+    learned = ~sized_rows.held
+    votes = {event: sized_rows.weights[learned & (sized_rows.events == event)].sum()
+             for event in set(sized_rows.events[learned])}
+    share = max(votes.values()) / sum(votes.values())
+    told = model_lab._sized_text("random_forest", None, sized_rows, sized_constants)
+    assert told == f", sized to events (the biggest event has {share:.0%} of the votes)"
+    assert model_lab._sized_text("logit", None, sized_rows, sized_constants) == ", sized to events"
+    off = replace(sized_constants, sized_to_events=False)
+    assert model_lab._sized_text("random_forest", None, sized_rows, off) == ""
+
+
+@pytest.mark.parametrize("price_start", [False, True])
+def test_the_network_never_stops_on_events_kept_for_another_step(base_db, facts, sized_constants,
+                                                                 price_start):
+    """The events it stops on are of its own learning events: never a calibration event or the part left out."""
+    for calibration in config.MODEL_CALIBRATION_CHOICES:
+        constants = replace(sized_constants, price_start=price_start, calibration=calibration)
+        training = _rows_with(base_db, facts, constants)
+        for place, (network, given, named) in enumerate(
+                _handed("neural_network", training, constants)):
+            rows = (~training.held if training.folds is None or place == 5
+                    else training.folds != place)
+            np.testing.assert_array_equal(named["events"], training.events[rows])
+            np.testing.assert_array_equal(given[0], training.inputs[rows])
+            count = len(np.unique(training.events[rows]))
+            assert network.held_events_ == int(np.ceil(round(0.15 * count, 9)))
+            assert network.learned_events_ == count - network.held_events_
+
+
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_every_sized_forecast_is_a_number(sized_rows, sized_constants, kind):
+    """At hours with no quotes at all too, which a live run at 9 in the morning can meet."""
+    model, _ = model_lab._fit(kind, sized_rows, sized_constants)
+    empty = np.full((3, len(sized_rows.plan.columns)), np.nan, dtype=np.float32)
+    for rows in (empty, sized_rows.inputs[:50]):
+        told = model_live.forecast(model, rows)
+        assert np.isfinite(told).all() and ((told >= 0) & (told <= 1)).all()
+
+
 # ── The logistic regression that starts from a value ──────────────────────────
 
 def _logit_rows(seed: int = 1) -> tuple[np.ndarray, ...]:
@@ -683,7 +916,8 @@ def test_it_refuses_to_guess_a_starting_value():
 
 # ── Keys ──────────────────────────────────────────────────────────────────────
 
-def test_a_models_key_covers_what_starting_from_the_price_adds(price_rows, price_constants):
+def test_a_models_key_covers_what_starting_from_the_price_adds(price_rows, price_constants,
+                                                               monkeypatch):
     """The switch, the k, the usual gap, the votes and the events; and not how events are numbered."""
     off = replace(price_constants, price_start=False)
 
@@ -701,9 +935,12 @@ def test_a_models_key_covers_what_starting_from_the_price_adds(price_rows, price
     assert len(set(keys)) == len(keys)
     assert key(replace(price_rows, events=price_rows.events * 7 + 3)) == keys[0]
     assert key(replace(price_rows, votes=votes, month_k=None), off) == keys[1]
+    monkeypatch.setattr(config, "MODEL_LAST_STEP_PULL", 9.0)
+    assert key() not in keys and key(constants=off) == keys[1]
 
 
-def test_a_models_key_covers_what_calibrating_on_every_event_adds(every_rows, every_constants):
+def test_a_models_key_covers_what_calibrating_on_every_event_adds(every_rows, every_constants,
+                                                                  monkeypatch):
     """The choice, each event's part and each part's k; a month that did as before has a key of its own."""
     def key(training=every_rows, constants=every_constants):
         """The month's logit key."""
@@ -716,6 +953,31 @@ def test_a_models_key_covers_what_calibrating_on_every_event_adds(every_rows, ev
             key(replace(ks, fold_k=(replace(k, k=0.7), *ks.fold_k[1:]))),
             key(replace(every_rows, folds=None, fold_k=()))]
     assert len(set(keys)) == len(keys)
+    monkeypatch.setattr(config, "MODEL_LEAST_SLOPE", 0.2)
+    assert key() not in keys
+
+
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_a_models_key_covers_what_sizing_to_events_adds(sized_rows, sized_constants, kind):
+    """The switch, each fixed setting, the votes and the events; and no key without it."""
+    def key(training=sized_rows, constants=sized_constants):
+        """The month's key."""
+        return model_lab._model_key(kind, "2026-08", training, constants, {})
+
+    # The same settings, weights and rows with only the switch off
+    alike = replace(model_lab._constants_now(), params=sized_constants.sized_params,
+                    row_weights="pair_planned")
+    votes = sized_rows.votes.copy()
+    votes[3] *= 2
+    keys = [key(), key(constants=alike), key(replace(sized_rows, votes=votes)),
+            key(replace(sized_rows, events=np.zeros_like(sized_rows.events)))]
+    for name, value in sized_constants.params[kind].items():
+        params = {**sized_constants.sized_params, kind: {
+            **sized_constants.params[kind], name: [value]}}
+        keys.append(key(constants=replace(sized_constants, sized_params=params)))
+    assert len(set(keys)) == len(keys) > 5
+    off = replace(sized_constants, sized_to_events=False, params={kind: {}})
+    assert key(constants=off) == key(constants=replace(off, sized_params={}))
 
 
 # ── A whole run, its files and a live run's loading of them ───────────────────
@@ -774,6 +1036,26 @@ def every_run(base_db, tmp_path_factory) -> tuple[Path, str]:
     return folder / "models", (folder / "lab.log").read_text()
 
 
+@pytest.fixture(scope="module")
+def sized_run(base_db, tmp_path_factory) -> tuple[Path, str]:
+    """The same for models sized to events."""
+    folder = tmp_path_factory.mktemp("sized_run")
+    _python(_TRAIN, json.dumps({**_SMALL, "MODEL_SIZED_TO_EVENTS": True}), folder / "lab.log",
+            base_db, folder / "models")
+    return folder / "models", (folder / "lab.log").read_text()
+
+
+@pytest.fixture(scope="module")
+def together_run(base_db, tmp_path_factory) -> tuple[Path, str]:
+    """The same for every change at once."""
+    folder = tmp_path_factory.mktemp("together_run")
+    _python(_TRAIN, json.dumps({**_SMALL, "MODEL_PRICE_START": True,
+                                "MODEL_CALIBRATION": "all_events",
+                                "MODEL_SIZED_TO_EVENTS": True}), folder / "lab.log",
+            base_db, folder / "models")
+    return folder / "models", (folder / "lab.log").read_text()
+
+
 def _finals(folder: Path) -> list[tuple[str, str, str]]:
     """Each final model's kind, file and SHA-256, from the manifest."""
     manifest = json.loads((folder / config.MODEL_MANIFEST_FILENAME).read_text())
@@ -790,7 +1072,7 @@ def test_a_run_trains_every_kind_and_says_what_was_on(price_run, base_db):
         change = held["changes"]["price_start"]
         assert held["format"] == config.MODEL_FILE_FORMAT
         assert change == {"version": "price-start-1", "k": held["model"].k,
-                          "usual_gap": held["model"].usual_gap}
+                          "usual_gap": held["model"].usual_gap, "pull": 8.0}
         assert held["model"].columns == tuple(held["columns"])
     months = list((folder / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib"))
     assert months and all("price_start" in joblib.load(path)["changes"] for path in months)
@@ -805,8 +1087,8 @@ def test_a_run_calibrates_on_every_event_and_says_so(every_run, monkeypatch):
     assert {entry.kind for entry in entries} == set(config.MODEL_KINDS)
     for entry in entries:
         held = joblib.load(folder / entry.file)
-        assert held["changes"]["all_events"] == {"version": "all-events-1", "parts": 5,
-                                                 "k": [None] * 5}
+        assert held["changes"]["all_events"] == {"version": "all-events-1", "least_slope": 0.1,
+                                                 "parts": 5, "k": [None] * 5}
         assert isinstance(held["model"], model_wrappers.EveryEvent)
         assert entry.calibrated_on_every_event
         assert entry.calibration_events == entry.training_events == held["model"].events_ > 0
@@ -816,7 +1098,39 @@ def test_a_run_calibrates_on_every_event_and_says_so(every_run, monkeypatch):
     assert dealt and log.count("on every event (level") == len(dealt) + len(entries)
 
 
-@pytest.mark.parametrize("run", ["price_run", "every_run"])
+def test_a_run_sizes_every_model_and_says_so(sized_run):
+    import joblib
+    folder, log = sized_run
+    finals = _finals(folder)
+    assert {kind for kind, *_ in finals} == set(config.MODEL_KINDS)
+    files = [folder / file for _, file, _ in finals] + sorted(
+        (folder / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib"))
+    for path in files:
+        held = joblib.load(path)
+        assert held["changes"] == {"sized_to_events": {"version": "sized-to-events-1"}}
+        assert held["row_weights"]["choice"] == "pair_planned"
+    # Each trained model says so, and a forest how much of the votes one event has
+    assert log.count(", sized to events") == len(files)
+    assert log.count("(the biggest event has ") == len(files) / 4
+    assert log.count("kept back to stop it, best after ") == len(files) / 4
+
+
+def test_every_change_at_once_trains_every_kind(together_run):
+    import joblib
+    folder, log = together_run
+    finals = _finals(folder)
+    assert {kind for kind, *_ in finals} == set(config.MODEL_KINDS)
+    for _, file, _ in finals:
+        held = joblib.load(folder / file)
+        assert set(held["changes"]) == set(config.MODEL_CHANGES)
+        assert isinstance(held["model"], model_wrappers.PriceStart)
+        # One event's only pair was open for few of its planned hours, and no row of it was kept
+        assert held["model"].events_ == held["training_events"] - 1
+        assert held["calibration_events"] == held["training_events"]
+    assert "not trained" not in log
+
+
+@pytest.mark.parametrize("run", ["price_run", "every_run", "sized_run", "together_run"])
 def test_a_live_run_loads_each_kind_without_the_training_code(run, request, tmp_path):
     """In a process that never imported model_lab, with the same forecasts."""
     import joblib

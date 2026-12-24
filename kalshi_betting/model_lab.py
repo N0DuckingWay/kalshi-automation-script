@@ -236,6 +236,13 @@ _FINAL_LABEL = "final"
 # The one choice of config.MODEL_ROW_WEIGHT_CHOICES that weights nothing: every
 # training row counts the same
 _EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
+# The choice of config.MODEL_ROW_WEIGHTS that gives each pair about one vote,
+# which models sized to events always learn with; its part of a model's key,
+# changed as above; and the kinds whose limits count the total weight, so theirs
+# must add up to the number of events
+_ONE_VOTE_EACH = "pair_planned"
+_SIZED_VERSION = "sized-to-events-1"
+_LIMITS_COUNT_WEIGHT = ("logit", "xgboost")
 # The start of scikit-learn's warning that the frozen model takes no weights.
 # It has already learned, so only the calibration needs them
 _FROZEN_WEIGHTS_WARNING = "Since FrozenEstimator does not appear to accept sample_weight"
@@ -684,6 +691,10 @@ class _Constants:
         price_start (bool): config.MODEL_PRICE_START.
         calibration (str): config.MODEL_CALIBRATION.
         calibration_folds (int): config.MODEL_CALIBRATION_FOLDS.
+        sized_to_events (bool): config.MODEL_SIZED_TO_EVENTS. While it is
+            True, params are sized_params and row_weights is "pair_planned",
+            however these constants were made.
+        sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
     """
     settle_days: int
     max_rows: int
@@ -708,11 +719,20 @@ class _Constants:
     price_start: bool
     calibration: str
     calibration_folds: int
+    sized_to_events: bool
+    sized_params: dict
+
+    def __post_init__(self) -> None:
+        """Put the settings and the row weights sized_to_events stands for in place."""
+        if self.sized_to_events is True:
+            object.__setattr__(self, "params", self.sized_params)
+            object.__setattr__(self, "row_weights", _ONE_VOTE_EACH)
 
     @property
     def changes(self) -> tuple[str, ...]:
         """The changes to training that are switched on, by their names in config.MODEL_CHANGES."""
-        on = {"price_start": self.price_start, "all_events": self.calibration == _ALL_EVENTS}
+        on = {"price_start": self.price_start, "all_events": self.calibration == _ALL_EVENTS,
+              "sized_to_events": self.sized_to_events}
         return tuple(name for name, switched in on.items() if switched)
 
 
@@ -721,31 +741,38 @@ def _constants_now() -> _Constants:
     Read every training constant from config as it is now.
 
     Returns:
-        _Constants: The values, with a deep copy of config.MODEL_PARAMS (a
-            JSON round trip, so each kind's settings are plain values).
+        _Constants: The values, with deep copies of config.MODEL_PARAMS and
+            config.MODEL_SIZED_PARAMS (a JSON round trip, so each kind's
+            settings are plain values).
 
     Raises:
         ValueError: If a count is not a whole number of at least 1 (the
             settle days and the event and pair gates may be 0), a share or
-            level is not between 0 and 1, MODEL_PARAMS does not hold a
-            dict for exactly the kinds of config.MODEL_KINDS,
+            level is not between 0 and 1, MODEL_PARAMS or
+            MODEL_SIZED_PARAMS does not hold a dict for exactly the kinds of
+            config.MODEL_KINDS,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
-            not a whole number of rows, MODEL_PRICE_START is not True or
-            False, or MODEL_CALIBRATION is not one of its choices.
+            not a whole number of rows, MODEL_PRICE_START or
+            MODEL_SIZED_TO_EVENTS is not True or False, or
+            MODEL_CALIBRATION is not one of its choices.
     """
-    params = config.MODEL_PARAMS
-    if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
-            isinstance(params[kind], Mapping) for kind in config.MODEL_KINDS):
-        raise ValueError("config.MODEL_PARAMS must hold one dict of settings for each kind "
-                         f"of {config.MODEL_KINDS}")
+    settings = {}
+    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS"):
+        params = getattr(config, name)
+        if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
+                isinstance(params[kind], Mapping) for kind in config.MODEL_KINDS):
+            raise ValueError(f"config.{name} must hold one dict of settings for each kind "
+                             f"of {config.MODEL_KINDS}")
+        settings[name] = {kind: json.loads(json.dumps(dict(params[kind])))
+                          for kind in config.MODEL_KINDS}
     constants = _Constants(
         settle_days=config.MODEL_LABEL_SETTLE_DAYS, max_rows=config.MODEL_TRAIN_MAX_ROWS,
         min_pairs=config.MODEL_MIN_TRAIN_PAIRS, min_events=config.MODEL_MIN_TRAIN_EVENTS,
         min_onehot_events=config.MODEL_MIN_ONEHOT_EVENTS,
         calibration_share=config.MODEL_CALIBRATION_SHARE,
         min_calibration_events=config.MODEL_MIN_CALIBRATION_EVENTS, seed=config.MODEL_SEED,
-        params={kind: json.loads(json.dumps(dict(params[kind]))) for kind in config.MODEL_KINDS},
+        params=settings["MODEL_PARAMS"],
         test_sample_rows=config.MODEL_TEST_SAMPLE_ROWS,
         calibration_bins=config.MODEL_CALIBRATION_BINS,
         importance_top=config.MODEL_IMPORTANCE_TOP,
@@ -755,7 +782,8 @@ def _constants_now() -> _Constants:
         metric_bins=config.MODEL_METRIC_BINS, row_weights=config.MODEL_ROW_WEIGHTS,
         weight_min_life_hours=config.MODEL_WEIGHT_MIN_LIFE_HOURS,
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
-        calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS)
+        calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
+        sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"])
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -774,13 +802,14 @@ def _constants_now() -> _Constants:
         if not (isinstance(value, int | float) and 0 < value < 1):
             raise ValueError(f"the training constant {name} must be between 0 and 1, "
                              f"got {value!r}")
-    if constants.row_weights not in config.MODEL_ROW_WEIGHT_CHOICES:
+    if config.MODEL_ROW_WEIGHTS not in config.MODEL_ROW_WEIGHT_CHOICES:
         raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
                          f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
-                         f"got {constants.row_weights!r}")
-    if not isinstance(constants.price_start, bool):
-        raise ValueError(f"config.MODEL_PRICE_START must be True or False, "
-                         f"got {constants.price_start!r}")
+                         f"got {config.MODEL_ROW_WEIGHTS!r}")
+    for name in ("price_start", "sized_to_events"):
+        value = getattr(constants, name)
+        if not isinstance(value, bool):
+            raise ValueError(f"config.MODEL_{name.upper()} must be True or False, got {value!r}")
     if constants.calibration not in config.MODEL_CALIBRATION_CHOICES:
         raise ValueError(f"config.MODEL_CALIBRATION must be one of "
                          f"{', '.join(config.MODEL_CALIBRATION_CHOICES)}, got "
@@ -2488,13 +2517,18 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
     facts = {}
     if constants.price_start:
         facts["price_start"] = {"version": _PRICE_START_VERSION, "k": training.month_k.k,
-                                "usual_gap": training.month_k.mean_gap}
+                                "usual_gap": training.month_k.mean_gap,
+                                "pull": config.MODEL_LAST_STEP_PULL}
     if constants.calibration == _ALL_EVENTS:
         # 0 parts: this month's events could not be dealt out
         facts["all_events"] = {
-            "version": _ALL_EVENTS_VERSION,
+            "version": _ALL_EVENTS_VERSION, "least_slope": config.MODEL_LEAST_SLOPE,
             "parts": 0 if training.folds is None else constants.calibration_folds,
             "k": [None if k is None else [k.k, k.mean_gap] for k in training.fold_k]}
+    if constants.sized_to_events:
+        # The settings themselves are in every key; the rows' events, added to
+        # it with any change, say how many a model counts
+        facts["sized_to_events"] = {"version": _SIZED_VERSION}
     return facts
 
 
@@ -2511,6 +2545,39 @@ def _change_field(training: _TrainingSet, constants: _Constants) -> dict:
     """
     facts = _change_facts(training, constants)
     return {"changes": facts} if facts else {}
+
+
+def _sized_text(kind: str, model: Any, training: _TrainingSet, constants: _Constants) -> str:
+    """
+    Say what sizing a model to its events came to, for its log line.
+
+    Args:
+        kind (str): Its kind.
+        model (Any): A fitted model of _fit, or None for one that was not read.
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        str: e.g. ", sized to events (the biggest event has 7% of the votes)"
+            for a random forest, whose leaves must each hold 5% of them, or
+            ", sized to events (learned from 340 events, 60 kept back to stop
+            it, best after 900 of 1,400 steps)" for a neural network; empty
+            when models are not sized to events.
+    """
+    if not constants.sized_to_events:
+        return ""
+    text = ", sized to events"
+    if kind == "random_forest":
+        rows = ~training.held
+        _, place = np.unique(training.events[rows], return_inverse=True)
+        votes = np.bincount(place, weights=training.weights[rows])
+        return f"{text} (the biggest event has {votes.max() / votes.sum():.0%} of the votes)"
+    if kind == "neural_network" and model is not None:
+        network = _base_model(model)
+        return (f"{text} (learned from {network.learned_events_} events, {network.held_events_} "
+                f"kept back to stop it, best after {network.best_step_:,} of {network.steps_:,} "
+                "steps)")
+    return text
 
 
 def _change_text(model: Any) -> str:
@@ -2531,7 +2598,7 @@ def _change_text(model: Any) -> str:
     fitted = f"fitted on {model.events_} events"
     if isinstance(model, model_wrappers.EveryEvent):
         # At its limit, the slope would have been lower without one
-        limit = ", the least allowed" if model.share_ <= model_wrappers.LEAST_SLOPE else ""
+        limit = ", the least allowed" if model.share_ <= config.MODEL_LEAST_SLOPE else ""
         return (f", on every event (level {model.level_:+.2f}, slope {model.share_:.2f}{limit}, "
                 f"{fitted})")
     return (f", starts from the price (k {model.k:.3f}, level {model.level_:+.2f}, share "
@@ -2660,6 +2727,76 @@ def _estimator(kind: str, constants: _Constants) -> Any:
     raise ValueError(f"not a model kind: {kind!r}")
 
 
+def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any:
+    """
+    Build one kind's untrained model (_estimator), or the one it has when sized to events.
+
+    Sized to events, XGBoost is told which way each price column may move its
+    forecast, by the column's place, and the neural network is
+    model_wrappers.EventStopNetwork, which fills and scales for itself. The
+    other two differ only in their settings.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        columns (tuple[str, ...]): The columns it will read, in order.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        Any: The unfitted model.
+    """
+    if not constants.sized_to_events:
+        return _estimator(kind, constants)
+    params = dict(constants.params[kind])
+    if kind == "neural_network":
+        from . import model_wrappers
+        params["hidden_layer_sizes"] = tuple(params["hidden_layer_sizes"])
+        # Stops on whole events it did not learn from, not on some of its own rows
+        return model_wrappers.EventStopNetwork(columns, seed=constants.seed, **params)
+    estimator = _estimator(kind, constants)
+    if kind == "xgboost":
+        limits = params["monotone_constraints"]
+        estimator.set_params(monotone_constraints=tuple(
+            int(limits.get(column, 0)) for column in columns))
+    return estimator
+
+
+def _learn(kind: str, estimator: Any, training: _TrainingSet, rows: np.ndarray | slice,
+           weights: np.ndarray | None, constants: _Constants, **given: np.ndarray) -> Any:
+    """
+    Fit one kind's own model on some rows, handing it each thing the way that kind takes it.
+
+    Sized to events, the weights of logit and XGBoost are scaled to add up to
+    the number of events among the rows, so their penalties are set against
+    events, not hours, and the neural network is told each row's event.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        estimator (Any): Its unfitted model (_untrained).
+        training (_TrainingSet): The rows.
+        rows (np.ndarray | slice): Which rows to learn from.
+        weights (np.ndarray | None): How much each of those rows counts; None
+            when every row counts the same.
+        constants (_Constants): The run's constants.
+        **given (np.ndarray): What else the model's own fit takes for these
+            rows, by keyword.
+
+    Returns:
+        Any: The estimator, fitted.
+    """
+    # XGBoost is fitted directly; every other kind is the last step of a pipeline
+    step = "" if kind == "xgboost" else "model__"
+    if constants.sized_to_events:
+        events = training.events[rows]
+        if kind in _LIMITS_COUNT_WEIGHT:
+            weights = weights * (len(np.unique(events)) / weights.sum())
+        if kind == "neural_network":
+            step, given = "", {**given, "events": events}
+    if weights is not None:
+        given = {**given, "sample_weight": weights}
+    return estimator.fit(training.inputs[rows], training.paid[rows],
+                         **{f"{step}{name}": value for name, value in given.items()})
+
+
 def _own_model(kind: str, training: _TrainingSet, rows: np.ndarray, k: MonthlyK | None,
                constants: _Constants) -> Any:
     """
@@ -2685,8 +2822,8 @@ def _own_model(kind: str, training: _TrainingSet, rows: np.ndarray, k: MonthlyK 
             fitted yet.
     """
     from . import model_wrappers
-    inputs, columns = training.inputs[rows], training.plan.columns
-    estimator = _estimator(kind, constants)
+    columns = training.plan.columns
+    estimator = _untrained(kind, columns, constants)
     if k is None:
         model = model_wrappers.EveryEvent(estimator, columns)
         start = None
@@ -2697,16 +2834,13 @@ def _own_model(kind: str, training: _TrainingSet, rows: np.ndarray, k: MonthlyK 
                                           start=start)
     if start is not None and kind == "logit":
         estimator.set_params(model=model_wrappers.OffsetLogit(columns, **constants.params[kind]))
-    # XGBoost is fitted directly; every other kind is the last step of a pipeline
-    step = "" if kind == "xgboost" else "model__"
-    given = {}
+    weights = None
     if training.weights is not None:
         # Averaging 1 over the rows learned from, whichever part is left out
         weights = training.weights[rows]
-        given[f"{step}sample_weight"] = weights / weights.mean()
-    if start is not None:
-        given[f"{step}{start}"] = model.price_odds(inputs)
-    model.model.fit(inputs, training.paid[rows], **given)
+        weights = weights / weights.mean()
+    given = {} if start is None else {start: model.price_odds(training.inputs[rows])}
+    _learn(kind, estimator, training, rows, weights, constants, **given)
     return model
 
 
@@ -2773,12 +2907,11 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
             **constants.params[kind], "min_samples_leaf": training.leaf_size}})
     weights = training.weights
 
-    def weighted(rows: np.ndarray | slice, name: str) -> dict:
-        """The rows' weights as the keyword a fit takes them by; no keyword when there are none."""
-        return {} if weights is None else {name: weights[rows]}
+    def plain(rows: np.ndarray | slice) -> Any:
+        """This kind's own model, learned from these rows and nothing else."""
+        return _learn(kind, _untrained(kind, training.plan.columns, constants), training, rows,
+                      None if weights is None else weights[rows], constants)
 
-    # XGBoost is fitted directly; every other kind is the last step of a pipeline
-    to_model = "sample_weight" if kind == "xgboost" else "model__sample_weight"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         if weights is not None:
@@ -2794,22 +2927,17 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
                       training.events[held])
             return model, len(caught)
         if not training.calibrated:
-            model = _estimator(kind, constants).fit(training.inputs, training.paid,
-                                                    **weighted(slice(None), to_model))
-            return model, len(caught)
+            return plain(slice(None)), len(caught)
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.frozen import FrozenEstimator
         from sklearn.model_selection import PredefinedSplit
-        base_rows = ~training.held
-        base = _estimator(kind, constants).fit(training.inputs[base_rows],
-                                               training.paid[base_rows],
-                                               **weighted(base_rows, to_model))
+        base = plain(~training.held)
         held_inputs = training.inputs[training.held]
         model = CalibratedClassifierCV(
             FrozenEstimator(base), method="sigmoid",
             cv=PredefinedSplit(np.zeros(len(held_inputs), dtype=np.int64))).fit(
                 held_inputs, training.paid[training.held],
-                **weighted(training.held, "sample_weight"))
+                **({} if weights is None else {"sample_weight": weights[training.held]}))
     return model, len(caught)
 
 
@@ -4471,7 +4599,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         config.MODEL_NAMES[kind], _month_text(month), status, len(plan.pairs),
                         plan.events, len(training.paid), _weighting_text(training, constants),
                         "yes" if training.calibrated else f"no ({training.why_uncalibrated})",
-                        _change_text(model), len(places), time.monotonic() - began,
+                        _change_text(model) + _sized_text(kind, model, training, constants),
+                        len(places), time.monotonic() - began,
                         f"; {warned} warnings from the library" if warned else "")
         pconn.commit()
         del rows, training
@@ -4621,7 +4750,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                     "%d rows, %s, calibrated %s%s, %.1f s%s)", config.MODEL_NAMES[kind], name,
                     facts[0], facts[1], len(training.paid),
                     _weighting_text(training, constants), "yes" if facts[3] else "no",
-                    _change_text(model), time.monotonic() - began,
+                    _change_text(model) + _sized_text(kind, model, training, constants),
+                    time.monotonic() - began,
                     f"; {warned} warnings from the library" if warned else "")
     return finals, written
 

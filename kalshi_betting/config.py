@@ -1957,8 +1957,9 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 # and needs scikit-learn 1.7 or later: before that its neural network takes no
 # weights. pyproject.toml allows 1.6, since "hour" passes none.
 # scripts/model_weight_test.py compares them on past purchases. The Models page
-# says every row counts equally whatever is set here (model_page.NOTES_WALK), so
-# that sentence has to change with this value
+# says every row counts equally whatever is set here (model_page.NOTES_ROWS),
+# unless MODEL_SIZED_TO_EVENTS is on, so that sentence has to change with this
+# value
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
@@ -1979,6 +1980,19 @@ MODEL_PAIR_ROW_CAP = 16
 # nothing gives the price back (model_wrappers.fit_last_step). It gives every
 # model a new key. False, as shipped, changes nothing
 MODEL_PRICE_START = False
+# How hard the last step's level and share are pulled towards 0, where a forecast
+# is the price itself: 8 x each one squared is added to the misses it is fitted
+# on, one miss per event. Fixed, never chosen from the data
+MODEL_LAST_STEP_PULL = 8.0
+# Whether each model has settings chosen for how many events there are, not how
+# many hours. An event's hours all share its result, so a few hundred events can
+# look like tens of thousands of separate facts to a model that counts rows.
+# With True, every kind takes MODEL_SIZED_PARAMS in place of MODEL_PARAMS, rows
+# are chosen and weighted as "pair_planned" does whatever MODEL_ROW_WEIGHTS
+# says, and the weights XGBoost and the logistic regression learn with add up to
+# the number of events. It gives every model a new key, and its neural network
+# needs scikit-learn 1.7 or later. False, as shipped, changes nothing
+MODEL_SIZED_TO_EVENTS = False
 # The changes to training that can be switched on, by the name a training run
 # and the Models page know them by, each with what it does in plain words
 MODEL_CHANGES: dict[str, str] = {
@@ -1986,7 +2000,10 @@ MODEL_CHANGES: dict[str, str] = {
                    "the model's own chance only as far as events it had not learned from support.",
     "all_events": "Each model is calibrated on every event it learned from, not only the newest: "
                   "the events are dealt into five parts, and each part is forecast by a model "
-                  "that learned from the other four."}
+                  "that learned from the other four.",
+    "sized_to_events": "Each model has simpler settings, chosen for how many events there are "
+                       "and not how many hours, and each pair counts about once however many "
+                       "hours it was open."}
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings
@@ -2025,6 +2042,9 @@ MODEL_CALIBRATION_CHOICES: tuple[str, ...] = ("newest_events", "all_events")
 MODEL_CALIBRATION_FOLDS = 5
 MODEL_CALIBRATION_SHARE = 0.20
 MODEL_MIN_CALIBRATION_EVENTS = 30
+# The least slope a calibration on every event may have. Above 0, so it keeps the
+# order the model ranks pairs in
+MODEL_LEAST_SLOPE = 0.1
 # The seed every model and every random choice of training starts from (any
 # fixed number: changing it gives every month's model a new key)
 MODEL_SEED = 20_261_216
@@ -2050,6 +2070,40 @@ MODEL_PARAMS: dict[str, dict] = {
     "xgboost": {"n_estimators": 300, "max_depth": 5, "learning_rate": 0.05, "subsample": 0.8,
                 "colsample_bytree": 0.8, "tree_method": "hist", "n_jobs": 4},
     "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "early_stopping": True},
+}
+# Each kind's settings with MODEL_SIZED_TO_EVENTS on. Chosen once and not tuned:
+# picking the best of several would use up the past months a test can still learn
+# from. What is not named here is as in MODEL_PARAMS:
+#   logit: a penalty 100 times as strong
+#   random_forest: trees at most 5 splits deep, each leaf holding at least 5% of
+#     the votes, so no leaf rests on a few pairs
+#   xgboost: 100 rounds of trees at most 2 splits deep, a stronger pull towards
+#     no opinion, and a limit on every price column: -1 for one whose rise means a
+#     wider gap (the forecast may only fall as it rises), 1 for one whose fall
+#     does. Kalshi's fee can move either way as a gap widens, so it has no limit
+#   neural_network: the same layers, trained by model_wrappers.EventStopNetwork,
+#     which reads the rest: penalty (its penalty on large weights is this / the
+#     events it learns from), held_share (the share of events kept back to say when
+#     to stop), batch_rows (rows a step), look_every (steps between two looks at
+#     the events kept back), patience (looks with no gain before it stops),
+#     least_gain (the smallest gain in log loss that counts as one) and
+#     most_passes (times through its rows)
+MODEL_SIZED_PARAMS: dict[str, dict] = {
+    "logit": MODEL_PARAMS["logit"] | {"C": 0.01},
+    "random_forest": MODEL_PARAMS["random_forest"] | {
+        "n_estimators": 200, "max_depth": 5, "min_weight_fraction_leaf": 0.05,
+        "min_samples_leaf": 1},
+    "xgboost": MODEL_PARAMS["xgboost"] | {
+        "n_estimators": 100, "max_depth": 2, "learning_rate": 0.05, "reg_lambda": 10,
+        "min_child_weight": 1, "subsample": 0.8, "colsample_bytree": 0.8,
+        "monotone_constraints": {
+            **dict.fromkeys(("ask_spread", "bid_spread", "mid_spread", "gate_mid_spread",
+                             "b_yes_ask", "b_yes_bid", "a_no_ask"), -1),
+            **dict.fromkeys(("a_yes_ask", "a_yes_bid", "b_no_ask", "cost", "break_even"), 1)}},
+    "neural_network": {
+        "hidden_layer_sizes": MODEL_PARAMS["neural_network"]["hidden_layer_sizes"],
+        "penalty": 2_000, "held_share": 0.15, "batch_rows": 200, "look_every": 50,
+        "patience": 10, "least_gain": 0.0001, "most_passes": 20},
 }
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test

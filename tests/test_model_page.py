@@ -1303,6 +1303,14 @@ class TestLowerSections:
         assert ("Calibration events are every event it learned from (or, in a month with too few, "
                 "the newest ones" in _notes(_section(page, "months"))[0])
 
+    def test_the_page_says_what_counts_once(self, tmp_path, pages):
+        assert "hours only. Every row counts equally, and" in _section(pages["band"], "notes")
+        results = fx.model_results(saved="band")
+        results.changes = ("sized_to_events",)
+        section = _section(_build(tmp_path / "x.html", results), "notes")
+        assert "Each pair counts about once, however many hours it was open, and" in section
+        assert "Every row counts equally" not in section
+
     def test_the_final_model_files_are_listed_and_not_said_to_trade(self, pages):
         results = fx.model_results(saved="band")
         section = _section(pages["band"], "notes")

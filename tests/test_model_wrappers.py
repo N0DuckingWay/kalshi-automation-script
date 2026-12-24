@@ -6,14 +6,15 @@ Last edited by: Claude
 Purpose:
     Tests the parts of a trained model that scikit-learn and XGBoost do not
     have (kalshi_betting/model_wrappers.py): the last step, which moves a
-    forecast away from Kalshi's own price only as far as past events support.
+    forecast away from Kalshi's own price only as far as past events support,
+    and the neural network that stops learning on whole events.
 
 Dependencies:
     kalshi_betting's config and model_wrappers, numpy and scipy (a second
     way to find the same lowest point).
 
 Notes:
-    Nothing is trained and nothing is read from disk.
+    Nothing is read from disk.
 """
 import numpy as np
 import pytest
@@ -112,3 +113,185 @@ def test_with_nothing_to_learn_from_the_forecast_is_the_price(paid):
     assert model_wrappers.fit_last_step(
         np.zeros(rows), np.ones(rows), np.array(paid), np.ones(rows), np.arange(rows)
     ) == (0.0, 0.0)
+
+
+# ── The neural network that stops on whole events ─────────────────────────────
+
+_COLUMNS = ("one", "two", "three")
+
+
+def _hours(seed: int = 5, events: int = 40, hours: int = 30) -> tuple[np.ndarray, ...]:
+    """Made-up rows with some empty values: inputs, paid, weight and events; the first column helps."""
+    rng = np.random.default_rng(seed)
+    event = np.repeat(rng.permutation(events) * 11, hours)
+    inputs = rng.normal(size=(len(event), 3)).astype(np.float32)
+    inputs[:, 0] += event % 7 - 3
+    paid = np.repeat(rng.random(events) < 0.5, hours).astype(np.int8)
+    paid = np.where(inputs[:, 0] > 1.5, 1, paid).astype(np.int8)
+    inputs[rng.random(inputs.shape) < 0.05] = np.nan
+    return inputs, paid, np.repeat(rng.uniform(0.2, 3.0, events), hours), event
+
+
+def _network(**changes) -> model_wrappers.EventStopNetwork:
+    """A small network with the plan's own steps, unless a test names others."""
+    return model_wrappers.EventStopNetwork(_COLUMNS, **{
+        "hidden_layer_sizes": (8, 4), "look_every": 5, "seed": 7, **changes})
+
+
+def _spied(monkeypatch, network, rows) -> tuple[list[dict], model_wrappers.EventStopNetwork]:
+    """Fit it, keeping what each of its steps was given and the weights after it."""
+    steps, real = [], model_wrappers.MLPClassifier.partial_fit
+
+    def step(self, inputs, paid, classes=None, sample_weight=None):
+        """Stand in for one step of scikit-learn's own."""
+        done = real(self, inputs, paid, classes=classes, sample_weight=sample_weight)
+        steps.append({"rows": inputs, "paid": paid, "weight": sample_weight, "alpha": self.alpha,
+                      "after": [part.copy() for part in (*self.coefs_, *self.intercepts_)]})
+        return done
+
+    monkeypatch.setattr(model_wrappers.MLPClassifier, "partial_fit", step)
+    inputs, paid, weight, events = rows
+    return steps, network.fit(inputs, paid, weight, events)
+
+
+def test_the_network_keeps_back_whole_events_and_learns_nothing_from_them(monkeypatch):
+    inputs, paid, weight, events = _hours()
+    network = _network(most_passes=2)
+    steps, _ = _spied(monkeypatch, network, (inputs, paid, weight, events))
+    held = network._kept_back(events, np.random.default_rng(7))
+    assert len(set(events[held])) == network.held_events_ == 6  # 15% of 40
+    assert not set(events[held]) & set(events[~held]) and network.learned_events_ == 34
+    # Each pass goes through every row of the others once, 200 at a time
+    assert [len(step["rows"]) for step in steps] == [200] * 5 + [20] + [200] * 5 + [20]
+    # The weights average 1 over the rows learned from, and the penalty counts their events
+    assert np.concatenate([step["weight"] for step in steps[:6]]).mean() == pytest.approx(1.0)
+    assert {step["alpha"] for step in steps} == {2_000 / 34}
+    # Nothing it holds but its stopping point moves with what the kept-back events say
+    fill, scale = network.prepare_[0], network.prepare_[1]
+    np.testing.assert_allclose(fill.statistics_, np.nanmedian(inputs[~held], axis=0))
+    assert scale.n_samples_seen_ == (~held).sum()
+
+
+@pytest.mark.parametrize("events, kept", [
+    (1, 0), (2, 1), (3, 1), (6, 1), (7, 2), (20, 3), (40, 6), (41, 7), (100, 15)])
+def test_the_share_kept_back_is_rounded_up_to_whole_events(events, kept):
+    """15% of them, and never the only one."""
+    rows = np.repeat(np.arange(events), 3)
+    assert _network()._kept_back(rows, np.random.default_rng(7)).sum() == 3 * kept
+
+
+def test_one_step_is_the_plans_loss(monkeypatch):
+    """The batch's weighted average log loss + alpha / (2 x its weight) x the squared weights."""
+    inputs, paid, weight, events = _hours(events=8, hours=10)
+    seen = []
+    real = model_wrappers.MLPClassifier._backprop
+
+    def backprop(self, rows, results, sample_weight, activations, deltas, slopes, levels):
+        """Keep the loss scikit-learn works out for the batch, and what it is of."""
+        before = [part.copy() for part in self.coefs_]
+        told = real(self, rows, results, sample_weight, activations, deltas, slopes, levels)
+        chance = activations[-1].ravel().astype(np.float64)
+        seen.append((told[0], before, sample_weight, np.asarray(results).ravel(), chance.copy(),
+                     self.alpha))
+        return told
+
+    monkeypatch.setattr(model_wrappers.MLPClassifier, "_backprop", backprop)
+    _network(most_passes=1).fit(inputs, paid, weight, events)
+    loss, coefficients, counts, results, chance, alpha = seen[0]
+    misses = -np.log(np.where(results == 1, chance, 1 - chance))
+    squares = sum((part.astype(np.float64) ** 2).sum() for part in coefficients)
+    assert loss == pytest.approx(np.average(misses, weights=counts)
+                                 + alpha / (2 * counts.sum()) * squares, rel=1e-4)
+
+
+def test_it_keeps_the_weights_of_its_best_look(monkeypatch):
+    inputs, paid, weight, events = _hours()
+    network = _network(patience=3, most_passes=600, penalty=1.0)
+    steps, _ = _spied(monkeypatch, network, (inputs, paid, weight, events))
+    held = network._kept_back(events, np.random.default_rng(7))
+    losses = []
+    for place in range(4, len(steps), 5):
+        after = steps[place]["after"]
+        layers = len(after) // 2
+        one = _network()
+        one.prepare_, one.network_ = network.prepare_, model_wrappers.MLPClassifier()
+        one.network_.__dict__.update(network.network_.__dict__)
+        one.network_.coefs_, one.network_.intercepts_ = after[:layers], after[layers:]
+        chance = np.clip(one.predict_proba(inputs[held])[:, 1].astype(np.float64),
+                         *config.MODEL_PROBABILITY_BOUNDS)
+        losses.append(np.average(-np.log(np.where(paid[held] == 1, chance, 1 - chance)),
+                                 weights=weight[held]))
+    best = int(np.argmin(losses))
+    assert network.best_step_ == 5 * (best + 1) and network.steps_ == len(steps)
+    assert network.steps_ % 5 == 0 and network.steps_ < 600 * 6
+    for kept, then in zip((*network.network_.coefs_, *network.network_.intercepts_),
+                          steps[network.best_step_ - 1]["after"], strict=True):
+        np.testing.assert_array_equal(kept, then)
+    # It stopped at the third look in a row that gained less than 0.0001 on the best before it
+    gains = [min(losses[:at], default=np.inf) - loss >= 1e-4 for at, loss in enumerate(losses)]
+    assert not any(gains[-3:]) and all(any(gains[at:at + 3]) for at in range(len(gains) - 3))
+
+
+def test_a_gain_smaller_than_the_least_one_does_not_count():
+    """The first look always gains. With 1.0 asked for, none after it does, so it stops there."""
+    network = _network(patience=3, most_passes=600, penalty=1.0, least_gain=1.0).fit(*_hours())
+    assert network.steps_ == 5 * (1 + 3)
+    # A smaller gain is still kept when it is the best so far
+    assert network.best_step_ == network.steps_
+
+
+def test_results_of_the_events_kept_back_move_only_the_stopping_point(monkeypatch):
+    inputs, paid, weight, events = _hours()
+    held = _network()._kept_back(events, np.random.default_rng(7))
+    runs = []
+    for told in (paid, np.where(held, 1 - paid, paid)):
+        with monkeypatch.context() as patcher:
+            runs.append(_spied(patcher, _network(patience=100, most_passes=3),
+                               (inputs, told, weight, events))[0])
+    assert len(runs[0]) == len(runs[1]) == 18
+    for one, other in zip(runs[0][-1]["after"], runs[1][-1]["after"], strict=True):
+        np.testing.assert_array_equal(one, other)
+
+
+def test_the_same_rows_give_the_same_network_whatever_the_events_are_called():
+    inputs, paid, weight, events = _hours()
+    names = np.random.default_rng(1).permutation(1_000)
+    told = [_network(most_passes=5).fit(inputs, paid, weight, called).predict_proba(inputs)
+            for called in (events, events, names[events])]
+    assert told[0].tolist() == told[1].tolist() == told[2].tolist()
+    # Its seed also picks the first weights
+    assert _network().fit(inputs, paid, weight, events).network_.random_state == 7
+    other = _network(most_passes=5, seed=8).fit(inputs, paid, weight, events)
+    assert other.predict_proba(inputs).tolist() != told[0].tolist()
+
+
+@pytest.mark.parametrize("events, hours, look_every", [(1, 300, 5), (40, 30, 1_000)])
+def test_with_no_look_to_stop_on_it_learns_for_every_pass(events, hours, look_every):
+    """One event cannot be kept back from itself, and a few steps can end before the first look."""
+    rows = _hours(events=events, hours=hours)
+    network = _network(look_every=look_every, most_passes=3).fit(*rows)
+    per_pass = -(-(len(rows[1]) - (0 if events == 1 else 180)) // 200)
+    assert network.held_events_ == (0 if events == 1 else 6)
+    assert network.steps_ == network.best_step_ == 3 * per_pass
+    assert np.isfinite(network.predict_proba(rows[0])).all()
+
+
+def test_it_must_be_told_the_events():
+    inputs, paid, weight, _ = _hours()
+    with pytest.raises(ValueError, match="was not told the events"):
+        _network().fit(inputs, paid, weight)
+
+
+def test_a_saved_network_knows_its_columns_and_its_version(monkeypatch):
+    import pickle
+    inputs, paid, weight, events = _hours()
+    network = _network(most_passes=1).fit(inputs, paid, weight, events)
+    assert network.predict(inputs).tolist() == (
+        network.predict_proba(inputs)[:, 1] > 0.5).astype(int).tolist()
+    saved = pickle.dumps(network)
+    again = pickle.loads(saved)
+    assert again.columns == _COLUMNS and again.n_features_in_ == 3
+    assert again.predict_proba(inputs).tolist() == network.predict_proba(inputs).tolist()
+    monkeypatch.setattr(model_wrappers.EventStopNetwork, "VERSION", 2)
+    with pytest.raises(model_wrappers.OtherVersionError, match="version 1 of EventStopNetwork"):
+        pickle.loads(saved)
