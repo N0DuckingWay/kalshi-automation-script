@@ -621,7 +621,7 @@ from .config import (
     MODEL_RULES_CHOICES,
     MODEL_RULES_MINE,
     MODEL_SEED,
-    MODEL_TRAINING_CHANGES,
+    MODEL_TRAINING_CHANGE_NAMES,
     MODEL_YARDSTICK_NAMES,
     PAIR_CHOICE_EXPECTED,
     PAIR_CHOICE_LABELS,
@@ -5931,7 +5931,7 @@ class ModelResults:
             and not on new ones has memorized its events.
         changes (tuple[str, ...]): The changes to training that were switched
             on when the models were trained, by their names in
-            config.MODEL_TRAINING_CHANGES, each once; () for none.
+            config.MODEL_TRAINING_CHANGE_NAMES, each once; () for none.
         saved_model_rules (str): Which pairs the saved settings let their
             model buy, one of config.MODEL_RULES_CHOICES; "my_rules" only
             with saved_model_kind set.
@@ -6152,11 +6152,11 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     _history_problems(results.history, trained, starts, problems)
     _month_checks_problems(results.month_checks, trained, starts, problems)
     if not (isinstance(results.changes, tuple)
-            and all(isinstance(name, str) and name in MODEL_TRAINING_CHANGES
+            and all(isinstance(name, str) and name in MODEL_TRAINING_CHANGE_NAMES
                     for name in results.changes)
             and len(set(results.changes)) == len(results.changes)):
         problems.append(f"changes {results.changes!r} is not a tuple of names from "
-                        f"{tuple(MODEL_TRAINING_CHANGES)}, each at most once")
+                        f"{tuple(MODEL_TRAINING_CHANGE_NAMES)}, each at most once")
     _settle_dropped_problems(results.settle_dropped, starts, problems)
     _model_dates_problems(results, trained, starts, problems)
     if results.rank_by is not None and results.rank_by not in RANK_BY_CHOICES:

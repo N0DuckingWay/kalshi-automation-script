@@ -1693,7 +1693,7 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # time-series pair pays, from the pair database's columns. The backtester
 # binds its model constants by value:
 # for the results' layout, the eight below, MODEL_FILE_PATTERN, and
-# MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_CHANGES in the
+# MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_TRAINING_CHANGE_NAMES in the
 # "Model training" block; for the models' replays and scores,
 # MODEL_RULES_CHOICES and its two values (model mode's block), and
 # MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model training" block). A test
@@ -2034,7 +2034,13 @@ MODEL_CHANGES: dict[str, str] = {
     "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
                      "models' chances, each counting the same."}
 # Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
-# MODEL_ROW_WEIGHTS other than "hour", that choice's own name
+# MODEL_ROW_WEIGHTS other than "hour", that choice's own name. The backtester
+# reads only these names: a rebuild refuses a saved run when any value the
+# backtester reads has changed, and new wording must not do that
+MODEL_TRAINING_CHANGE_NAMES: tuple[str, ...] = (
+    "price_start", "all_events", "sized_to_events", "equal_average",
+    *(name for name in MODEL_ROW_WEIGHT_CHOICES if name != "hour"))
+# The same names, each with what it does in plain words, for the Models page
 MODEL_TRAINING_CHANGES: dict[str, str] = {
     **MODEL_CHANGES,
     **{name: f"{note}." for name, note in MODEL_ROW_WEIGHT_NOTES.items() if name != "hour"}}
@@ -2058,13 +2064,13 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
         row_weights (str): MODEL_ROW_WEIGHTS'.
 
     Returns:
-        tuple[str, ...]: Names from MODEL_TRAINING_CHANGES, in its order;
+        tuple[str, ...]: Names from MODEL_TRAINING_CHANGE_NAMES, in its order;
             empty when training is as shipped.
     """
     on = {"price_start": price_start, "all_events": calibration == "all_events",
           "sized_to_events": sized_to_events, "equal_average": equal_average,
           row_weights: row_weights != "hour" and not sized_to_events}
-    return tuple(name for name in MODEL_TRAINING_CHANGES if on.get(name))
+    return tuple(name for name in MODEL_TRAINING_CHANGE_NAMES if on.get(name))
 
 
 def model_training_changes_now() -> tuple[str, ...]:

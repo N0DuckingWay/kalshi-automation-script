@@ -121,6 +121,7 @@ def test_every_change_is_off_as_shipped():
     assert replace(off, row_weights="pair_leaf").changes == ("pair_leaf",)
     assert replace(off, row_weights="pair_leaf", sized_to_events=True).changes == (
         "sized_to_events",)
+    assert tuple(config.MODEL_TRAINING_CHANGES) == config.MODEL_TRAINING_CHANGE_NAMES
     # What the Models page compares a run's record with
     assert config.model_training_changes_now() == off.changes
     assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events",
@@ -972,7 +973,8 @@ def test_a_models_key_covers_the_bounds_its_log_odds_are_held_within(request, mo
                            for part in ("rows", "constants"))
     plain = replace(constants, price_start=False, calibration="newest_events",
                     sized_to_events=False)
-    assert constants.changes == (change,) and plain.changes == ()
+    # Settings sized to events leave their row weights behind, which have a name of their own
+    assert constants.changes == (change,) and not set(plain.changes) & set(config.MODEL_CHANGES)
 
     def keys() -> list[str]:
         """Each kind's key for the month, with the change on and then off."""

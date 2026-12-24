@@ -976,8 +976,9 @@ backtest.py (CLI)
                                                 builds it right after the rebuild and nothing else)
   └─ model_page.build_model_page()           — unless --no-model-page: write the Models page
                                                 (model_dashboard.html, the live dashboard's Models
-                                                tab) from the sweep's model results (BacktestSweep.models)
-                                                and the run's Treasury bill yields; last of the four
+                                                tab) from the sweep's model results (BacktestSweep.models),
+                                                the run's Treasury bill yields and the accuracy
+                                                test's reports (model_accuracy_test/); last of the four
                                                 pages; never raises, and a failure is one WARNING
                                                 that changes neither the exit code nor the pages
                                                 above (--dashboard-only ends the same way, from the

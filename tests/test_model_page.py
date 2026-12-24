@@ -1850,7 +1850,9 @@ class TestTrainingChoices:
         monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "pair_event")
         results = fx.model_results(saved="band")
         page = _build(tmp_path / "x.html", results)
-        assert ["Training rows", "Every hour equal", "One vote a pair"] in self._choices(page)
+        assert [one for one in self._choices(page) if one[1] != one[2]] == [
+            ["Model settings", "Standard", "Simpler, for few events"],
+            ["Training rows", "Every hour equal", "One vote a pair"]]
         # Trained that way too, there is nothing to warn about
         results.changes = ("sized_to_events",)
         assert _STALE not in _visible_text(_build(tmp_path / "y.html", results))
@@ -1869,12 +1871,12 @@ class TestTrainingChoices:
 
 _REPORT = """# Did it <work>?
 
-> **Note:** made-up figures.
+> **Note:** made-up <i>figures</i>.
 
-**It does not pass.** Keep the simple rule.
+**It does <i>not</i> pass.** Keep the <i>simple</i> rule.
 
 - Rule one, `--average`.
-- Rule two.
+- Rule <i>two</i>.
 
 ## On the purchases
 
@@ -1918,13 +1920,20 @@ class TestAccuracyTests:
         section = _section(self._page(tmp_path, folder), "tests")
         summary = re.search(r"<summary>(.*?)</summary>", section).group(1)
         assert "Did it &lt;work&gt;?" in summary and "Written Dec 23, 2026" in summary
-        assert "<strong>It does not pass.</strong>" in summary
-        assert '<p class="warn"><strong>Note:</strong> made-up figures.</p>' in section
-        assert "<li>Rule one, <code>--average</code>.</li><li>Rule two.</li>" in section
+        assert "<strong>It does &lt;i&gt;not&lt;/i&gt; pass.</strong>" in summary
+        assert '<p class="warn"><strong>Note:</strong> made-up &lt;i&gt;figures&lt;/i&gt;.</p>' in section
+        assert "<li>Rule one, <code>--average</code>.</li><li>Rule &lt;i&gt;two&lt;/i&gt;.</li>" in section
         assert "<h3>On the purchases</h3>" in section and "<p>The end.</p>" in section
         assert [[cell.text for cell in row] for row in _tables(section)[0]] == [
             ["Forecast", "Log loss"], ["Kalshi's price", "0.7000"], ["Made <b>up</b>", "0.6900"]]
-        assert "<b>" not in section and "---" not in section
+        assert "<b>" not in section and "<i>" not in section and "---" not in section
+
+    def test_a_list_and_a_table_side_by_side_are_kept_apart(self):
+        drawn = model_page._report_html(
+            ["- One", "| A |", "| --- |", "| 1 |", "- Two", "Text"])
+        kinds = re.findall(r"<(ul|table|p)\b", drawn)
+        assert kinds == ["ul", "table", "ul", "p"]
+        assert "<li>One</li></ul>" in drawn and "<li>Two</li></ul>" in drawn
 
     def test_the_newest_comes_first_and_only_it_starts_open(self, tmp_path):
         folder = tmp_path / "reports"
@@ -1945,10 +1954,29 @@ class TestAccuracyTests:
         assert "The report bad.md could not be read (UnicodeDecodeError" in _visible_text(section)
         assert "Good" in section
 
+    def test_a_report_that_has_gone_leaves_the_others(self, tmp_path):
+        folder = tmp_path / "reports"
+        self._write(folder, "good.md", "# Good", datetime(2026, 12, 1, tzinfo=UTC))
+        # As if removed just after the folder was listed; and a folder named like a report
+        (folder / "gone.md").symlink_to(folder / "nothing")
+        (folder / "folder.md").mkdir()
+        (folder / "._good.md").write_bytes(b"\xff")
+        section = _section(self._page(tmp_path, folder), "tests")
+        assert "Good" in section and "could not be built" not in section
+        assert "The report gone.md could not be read (FileNotFoundError" in section
+        assert "The report folder.md could not be read (IsADirectoryError" in section
+        assert "._good.md" not in section
+
+    def test_a_folder_that_cannot_be_listed_is_not_called_empty(self, tmp_path):
+        (tmp_path / "file").write_text("not a folder", encoding="utf-8")
+        section = _section(self._page(tmp_path, tmp_path / "file"), "tests")
+        assert "folder could not be read (NotADirectoryError" in section
+        assert model_page.TESTS_EMPTY not in section
+
     def test_reports_show_even_when_no_month_was_tested(self, tmp_path):
         folder = tmp_path / "reports"
         self._write(folder, "one.md", _REPORT, datetime(2026, 12, 24, tzinfo=UTC))
-        assert "Rule two." in _section(self._page(tmp_path, folder, trained=()), "tests")
+        assert "Rule one," in _section(self._page(tmp_path, folder, trained=()), "tests")
 
 
 # ─── Isolation ────────────────────────────────────────────────────────────────

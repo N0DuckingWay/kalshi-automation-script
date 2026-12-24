@@ -1615,8 +1615,9 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
     inside a try anyway, so that whatever goes wrong is one WARNING and the
     run's exit code and the pages built before it are untouched. With no
     results (a run given --no-models, or a saved sweep from before the
-    results existed) the page says so itself. The page also shows the reports
-    scripts/model_accuracy_test.py left in its folder, if any. Reporting only: nothing the
+    results existed) the page says so itself, and nothing else. With results
+    it also shows the reports scripts/model_accuracy_test.py left in its
+    folder, if any. Reporting only: nothing the
     backtest computed is read back, and no model file is opened.
 
     Args:

@@ -488,11 +488,12 @@ CHOICES_ROW_LABELS = {"hour": "Every hour equal", "pair_planned": "One vote a pa
                       "pair_leaf": "One vote a pair, larger forest leaves"}
 
 # Accuracy tests
-TESTS_LEAD = ("Tests of changed models on past purchases, newest first. They are separate from "
-              "the backtest: the figures above and below come from the models as they are trained "
-              "now, and these can cover other months and changes that are switched off.")
+TESTS_LEAD = ("Tests of the models on past purchases, newest first. They are separate from the "
+              "backtest's figures on this page, and can cover other months and changes that are "
+              "switched off.")
 TESTS_EMPTY = "No accuracy test has been run, so there is nothing to show here."
 TESTS_WRITTEN = "Written {day}"
+TESTS_NO_FOLDER = "The accuracy tests' folder could not be read ({reason})."
 TESTS_UNREADABLE = "The report {name} could not be read ({reason})."
 
 # How to read this page
@@ -1983,7 +1984,7 @@ def _price_section(ctx: _Build, reg: _Reg) -> str:
     return "".join(parts)
 
 
-# ── Old events against new events ──
+# ── Training choices ──
 
 def _rows_choice(changes: tuple[str, ...]) -> str:
     """
@@ -2078,6 +2079,8 @@ def _choices_section(ctx: _Build, reg: _Reg) -> str:
         CHOICES_HEADERS, [list(row) for row in _choices_compared(ctx.results)])
 
 
+# ── Accuracy tests ──
+
 def _inline_html(text: str) -> str:
     """
     Write one line of a report, with its bold and code marks.
@@ -2140,6 +2143,23 @@ def _report_html(lines: list[str]) -> str:
     return "".join(parts)
 
 
+def _report_time(path: Path) -> float:
+    """
+    Find when a report was written, to put the newest first.
+
+    Args:
+        path (Path): The report.
+
+    Returns:
+        float: Seconds since 1970; 0 when the file cannot be read, so it comes
+            last and _report_block says why.
+    """
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _report_block(path: Path, shown: bool) -> str:
     """
     Draw one report, which opens and closes with a click.
@@ -2180,15 +2200,25 @@ def _tests_section(ctx: _Build, reg: _Reg) -> str:
     Returns:
         str: HTML for the body: a note and every report in the accuracy
             test's folder, newest first and the newest open; or one line
-            saying no test has been run.
+            saying no test has been run, or why the folder cannot be read.
     """
-    found = [] if ctx.reports is None else sorted(
-        ctx.reports.glob("*.md"), key=lambda path: (-path.stat().st_mtime, path.name))
+    try:
+        names = [] if ctx.reports is None else os.listdir(ctx.reports)
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        return _note(TESTS_NO_FOLDER.format(reason=_one_line(exc)), "warn")
+    # A name that starts with a dot is the computer's own file, not a report
+    found = sorted((ctx.reports / name for name in names
+                    if name.endswith(".md") and not name.startswith(".")),
+                   key=lambda path: (-_report_time(path), path.name))
     if not found:
         return _note(TESTS_EMPTY)
     return _note(TESTS_LEAD) + "".join(_report_block(path, number == 0)
                                        for number, path in enumerate(found))
 
+
+# ── Old events against new events ──
 
 def _learned_averages(checks: tuple) -> list[float | None]:
     """
@@ -2883,7 +2913,8 @@ def build_model_page(results: "backtester.ModelResults | None", *,
         reports_dir (Path | None): The folder scripts/model_accuracy_test.py
             writes its reports to, whose .md files "Accuracy tests" shows. It
             need not exist; None, or a folder with none, and the section says
-            that no test has been run.
+            that no test has been run. With no results the page is only a
+            message, and shows no reports.
 
     Returns:
         Path | None: The page's path, or None when it could not be written.
