@@ -1820,8 +1820,11 @@ MODEL_PREDICTIONS_FORMAT = "model-predictions-v1"
 MODEL_MANIFEST_FILENAME = "manifest.json"
 MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 # The text every model file model_lab writes (a final model or a month's
-# model) holds under "format", and part of every month model's key: a change
-# to what a model file holds needs a new text
+# model) holds under "format", and part of every model's key. A new text gives
+# every model a new key, and a live run in model mode refuses every file that
+# holds the old one, so change it only when a file can no longer be read as
+# before. A field its readers may ignore needs no new text: "row_weights",
+# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one
 MODEL_FILE_FORMAT = "model-file-v1"
 # The log file a training run writes, in PROJECT_ROOT: when it started, one
 # line for each tested month and kind (trained or reused), and how it
@@ -1842,10 +1845,50 @@ MODEL_LAB_LOG_FILE = PROJECT_ROOT / MODEL_LAB_LOG_FILENAME
 MODEL_LABEL_SETTLE_DAYS = 14
 # The most hourly rows one month's model learns from: 200,000. Each row is
 # kept or not by a fixed hash of its two tickers and its hour
-# (model_lab.row_draw) at one rate for the whole month, min(1, this / the
-# month's rows), so every row counts the same and a pair gives rows in
-# proportion to the hours it could be bought
+# (model_lab.row_draw). With MODEL_ROW_WEIGHTS at "hour" there is one rate for
+# the whole month, min(1, this / the month's rows), so every row counts the
+# same and a pair gives rows in proportion to the hours it could be bought.
+# With any other choice a row that counts more is kept more often, and the
+# rates still add up to this many rows, except for the rows "pair_capped"
+# learns from: MODEL_PAIR_ROW_CAP alone sets how many of those are kept
 MODEL_TRAIN_MAX_ROWS = 200_000
+# How much each training row (one hour one pair could be bought) counts:
+#   hour: every row the same, so a pair open for months outweighs many short
+#     ones
+#   pair_planned: 1 / the pair's planned hours, so each pair has about one
+#     vote. Planned hours run from the pair's first hourly row to the end of
+#     contract A's stated deadline. They are known on the first day; the hours
+#     a pair really lasted are not, and would give its result away, since a
+#     market closes early when its event happens
+#   pair_event_root: pair_planned / the square root of how many of the event
+#     group's training pairs could be bought that hour
+#   pair_event: pair_planned / that number of pairs
+#   pair_capped: every kept row the same, each kept with a chance of
+#     MODEL_PAIR_ROW_CAP / the pair's planned hours. The rows kept back to
+#     calibrate the model stay as pair_planned has them
+#   pair_leaf: pair_planned, with a larger smallest leaf for the random forest
+#     (model_lab._leaf_size), so one leaf is not filled by one pair's hours
+# Any value but "hour" gives every model a new key, so each is trained again,
+# and needs scikit-learn 1.7 or later: before that its neural network takes no
+# weights. pyproject.toml allows 1.6, since "hour" passes none.
+# scripts/model_weight_test.py compares them on past purchases. The Models page
+# says every row counts equally whatever is set here (model_page.NOTES_WALK), so
+# that sentence has to change with this value
+MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
+    "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
+MODEL_ROW_WEIGHTS = "hour"
+# The fewest planned hours a pair is counted as having: 24, so a pair first
+# listed on contract A's deadline day does not count for many times its share
+MODEL_WEIGHT_MIN_LIFE_HOURS = 24
+# About how many rows "pair_capped" keeps of a pair that could be bought in
+# every hour of its planned life: 16. About 37% of hours can be bought, so a
+# usual pair keeps about 6
+MODEL_PAIR_ROW_CAP = 16
+# The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
+# of the pair database, its forecasts, its table of purchases, its report and
+# its log. Gitignored, since it also holds a record of the user's own settings
+MODEL_WEIGHT_TEST_DIRNAME = "model_weight_test"
+MODEL_WEIGHT_TEST_DIR = PROJECT_ROOT / MODEL_WEIGHT_TEST_DIRNAME
 # The first tested month is the first whose model would learn from at least
 # 300 pairs on at least 100 event groups (pairs that share an event resolve
 # together, so the events are the real count of outcomes); every month after

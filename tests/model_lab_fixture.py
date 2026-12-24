@@ -54,7 +54,8 @@ Dependencies:
     Imports kalshi_betting.config (the pair database's format and first
     day) and pair_db (create_tables, finish_layout, OnehotColumn, the meta
     keys) and pair_features (the snapshot columns, the model input columns
-    and deadline_end_ts), plus numpy. Only tests/test_model_lab.py imports it.
+    and deadline_end_ts), plus numpy. tests/test_model_lab.py and
+    tests/test_model_weight_test.py import it.
 
 Notes:
     - Everything is drawn from numpy generators with fixed seeds, so the

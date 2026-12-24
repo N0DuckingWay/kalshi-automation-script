@@ -123,6 +123,9 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     one runs code, so never load one from anywhere else
   kalshi_model_lab.log            ← Model training's log, from a backtest run's training and
                                     from the command line alike (auto-created, gitignored)
+  model_weight_test/              ← What scripts/model_weight_test.py writes: its copy of the
+                                    pair database, its forecasts, every purchase and its report
+                                    (auto-created, gitignored; may be deleted)
   backtest_cache/                ← Disk cache for historical data
     series_categories.json        ← Kalshi's category + tags per series (dashboard breakdowns, the
                                     live category/tag filter and per-category k's filing, live and
