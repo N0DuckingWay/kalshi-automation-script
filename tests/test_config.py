@@ -5386,7 +5386,7 @@ class TestPerCategoryKSavedFile:
 
 class TestModelPin:
     """config.ModelPin, the one trained model file a run in model mode trades
-    with: a kind of MODEL_KINDS, a bare file name of MODEL_FILE_PATTERN's form
+    with: a kind of MODEL_FILE_KINDS, a bare file name of MODEL_FILE_PATTERN's form
     tied to the kind and the digest's first 8 digits, and a SHA-256 of 64
     lower-case hex digits, each exactly a str; anything else is refused."""
 
@@ -5397,7 +5397,7 @@ class TestModelPin:
         assert (match["kind"], match["moment"], match["prefix"]) == (
             "xgboost", "20261216T093000Z", "1a2b3c4d")
         # Every kind, and nothing else, is a kind the pattern takes
-        for kind in config.MODEL_KINDS:
+        for kind in config.MODEL_FILE_KINDS:
             assert pattern.fullmatch(f"{kind}-20261216T093000Z-1a2b3c4d.joblib")
         for name in ("lasso-20261216T093000Z-1a2b3c4d.joblib",
                      "xgboost-20261216T093000Z-1a2b3c4d.joblib.bak",
@@ -5411,7 +5411,7 @@ class TestModelPin:
 
     @pytest.mark.parametrize("changes, words", [
         ({"kind": "lasso"}, "kind must be one of logit, random_forest, xgboost, "
-                            "neural_network"),
+                            "neural_network, equal_average"),
         ({"kind": "XGBoost"}, "kind must be one of"),
         ({"digest": _PIN_DIGEST.upper()}, "digest must be 64 lower-case hex digits"),
         ({"digest": _PIN_DIGEST[:-1]}, "digest must be 64 lower-case hex digits"),
@@ -5429,6 +5429,16 @@ class TestModelPin:
     def test_a_broken_rule_is_refused_by_name(self, changes, words):
         with pytest.raises(ValueError, match=re.escape(words)):
             _pin(**changes)
+
+    @pytest.mark.parametrize("on", [False, True])
+    def test_a_saved_average_reads_back_whether_or_not_it_is_switched_on(self, monkeypatch, on):
+        # A live run reads the saved settings first: refusing this pin there would stop it
+        monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", on)
+        pin = make_model_pin("equal_average")
+        settings = dataclasses.replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                                       model=pin)
+        config.save_live_defaults(settings, source="")
+        assert config.read_saved_live_defaults().model == pin
 
     @pytest.mark.parametrize("field", ["kind", "file", "digest"])
     @pytest.mark.parametrize("value", [None, True, 7, b"xgboost", MagicMock()])

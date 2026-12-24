@@ -274,13 +274,14 @@ BETS = (
 # trades the rest at (contracts = round(Bet.contracts x size)); "saved" is
 # the saved settings' own column, which skips the two pairs under its band
 COLUMN_SKIPS = {"logit": {2, 7}, "random_forest": {4, 10}, "xgboost": {1, 8},
-                "neural_network": {5, 9, 11}, "saved": {0, 6}}
+                "neural_network": {5, 9, 11}, "saved": {0, 6}, "equal_average": {4, 10}}
 COLUMN_SIZES = {"logit": 1.0, "random_forest": 1.3, "xgboost": 1.6, "neural_network": 0.7,
-                "saved": 1.0}
+                "saved": 1.0, "equal_average": 1.1}
 # Each model column's made-up forecast of a pair: the pair's cost (A's YES
 # ask plus B's NO ask) plus this edge, in dollars, which beats the cost plus
 # the fee per pair of every bet, so the model would buy each one
-MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_network": 0.045}
+MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_network": 0.045,
+               "equal_average": 0.05}
 # The per-category k column's k for each category
 CATEGORY_KS = {"Crypto": 0.8, "Economics": 0.7, "Politics": 0.75, "Sports": 0.75,
                "Science and Technology": 0.7, "Companies": 0.7, "Climate and Weather": 0.8}
@@ -713,7 +714,7 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
     keys = trained + (("saved",) if saved_name else ())
     columns = tuple(config.MODEL_NAMES[kind] for kind in trained) + (
         (saved_name,) if saved_name else ())
-    slots = tuple(config.MODEL_KINDS.index(kind) for kind in trained) + (
+    slots = tuple(_slot(kind) for kind in trained) + (
         (len(config.MODEL_KINDS),) if saved_name else ())
     views = {}
     for month, start in enumerate(MONTHS):
@@ -732,6 +733,21 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
                 columns=columns, metrics=_metrics(columns, slots, month, row_set),
                 replays=dict(replays), trades_excluded=dict(excluded), not_measured=())
     return views
+
+
+def _slot(kind: str) -> int:
+    """
+    Say which of the made-up lists of four figures a kind reads.
+
+    Args:
+        kind (str): One of config.MODEL_FILE_KINDS.
+
+    Returns:
+        int: Its place in config.MODEL_KINDS; the average reads Random
+            forest's figures.
+    """
+    return config.MODEL_KINDS.index("random_forest" if kind == config.MODEL_AVERAGE_KIND
+                                    else kind)
 
 
 def _entry_check(slot: int) -> dict:
@@ -868,7 +884,7 @@ def _month_checks(kind: str, slot: int) -> tuple:
              (round(loss + 0.03, 4), round(brier + 0.01, 4), None) if unseen else (None,) * 3,
              (0.534, 0.172, 0.13) if unseen else (None,) * 3),
             # Random forest's November model was wrong on the events kept back
-            None if not calibrated else
+            None if not calibrated or kind == config.MODEL_AVERAGE_KIND else
             "reversed" if kind == "random_forest" and start == MONTHS[2] else "kept"))
     return tuple(entries)
 
@@ -879,7 +895,8 @@ _YARDSTICK_BASES = {
     "price": (0.552, 0.186, 0.110, -0.021), "month_k": (0.541, 0.182, 0.114, 0.034),
     "saved_k": (0.546, 0.184, 0.110, 0.048), "logit": (0.561, 0.189, 0.171, 0.012),
     "random_forest": (0.533, 0.179, 0.236, -0.008), "xgboost": (0.571, 0.193, 0.204, 0.027),
-    "neural_network": (0.598, 0.201, 0.095, 0.061)}
+    "neural_network": (0.598, 0.201, 0.095, 0.061),
+    "equal_average": (0.540, 0.181, 0.198, 0.023)}
 
 
 def _comparison(forecasts: tuple[str, ...], rows: int, events: int, left_out: int,
@@ -982,8 +999,9 @@ def model_results(*, saved: str | None = "band",
             own), "my_rules" (the same under the saved band and closing
             rule) or None (nothing saved).
         trained (tuple[str, ...]): The kinds that were trained, any of
-            config.MODEL_KINDS in any order; the rest go to not_trained with
-            a reason. () trains nothing: no views and no tested month.
+            config.MODEL_FILE_KINDS in any order; the rest of the four go to
+            not_trained with a reason. () trains nothing: no views and no
+            tested month.
         cap_replays (bool): Whether the Backtest tab's model replays
             (cap_replays and held_rebalance) are filled: True (default)
             fills them whenever some kind was trained; False leaves both
@@ -999,14 +1017,14 @@ def model_results(*, saved: str | None = "band",
     """
     if saved not in SAVED_CHOICES:
         raise ValueError(f"saved must be one of {SAVED_CHOICES}, not {saved!r}")
-    unknown = [kind for kind in trained if kind not in config.MODEL_KINDS]
+    unknown = [kind for kind in trained if kind not in config.MODEL_FILE_KINDS]
     if unknown:
         raise ValueError(f"not model kinds: {unknown}")
-    kinds = tuple(kind for kind in config.MODEL_KINDS if kind in trained)
+    kinds = tuple(kind for kind in config.MODEL_FILE_KINDS if kind in trained)
     saved_name = {"band": BAND_NAME, "category_k": CATEGORY_K_NAME}.get(saved)
     kept = _kept_settings(saved)
     views = _views(kinds, saved, saved_name, kept)
-    slot = {kind: config.MODEL_KINDS.index(kind) for kind in kinds}
+    slot = {kind: _slot(kind) for kind in kinds}
     # The Backtest tab's model replays, only beside views
     filled = cap_replays and bool(kinds)
     # The layout's whole results, which backtester.model_results_problems checks
@@ -1020,7 +1038,9 @@ def model_results(*, saved: str | None = "band",
         kept_settings=kept, views=views,
         entry_check={kind: _entry_check(slot[kind]) for kind in kinds},
         calibration={kind: _calibration(slot[kind]) for kind in kinds},
-        importance={kind: _importance(slot[kind]) for kind in kinds},
+        # The average lists no heaviest columns of its own
+        importance={kind: _importance(slot[kind]) for kind in kinds
+                    if kind != config.MODEL_AVERAGE_KIND},
         history={kind: _history(kind, slot[kind]) for kind in kinds},
         settle_dropped=({start: {"yes/yes": 3 + month, "no/no": 11 + 2 * month,
                                  "no/yes": 2 + month % 2}

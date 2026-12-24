@@ -14603,7 +14603,7 @@ class _ChunkVisitor:
                 replay's curve is cut; None cuts nothing.
 
         Returns:
-            dict | None: Each kind that has replays, in config.MODEL_KINDS
+            dict | None: Each kind that has replays, in config.MODEL_FILE_KINDS
                 order -> one entry per cap of the bar (source.caps' order):
                 {rebalancing choice ("no", "maturity", "1", "7") -> chunk
                 id}, or None for a cap the replays lack (matched by exact
@@ -14630,7 +14630,7 @@ class _ChunkVisitor:
                     getattr(trade, "interval_discount", None))
                 return None
             ids: dict[str, list] = {}
-            for kind in _config.MODEL_KINDS:
+            for kind in _config.MODEL_FILE_KINDS:
                 keys = [key for key in replays if key[0] == kind]
                 if not keys:
                     continue
@@ -19079,7 +19079,7 @@ def _filter_payload(
             "model_band" (the index in "bands" of model mode's spread band,
             0-1, matched by exact value; null when the bar offers no such
             band), "model_kinds" (the kinds the Model select offers: each
-            kind with replays, in config.MODEL_KINDS order) and "model_first"
+            kind with replays, in config.MODEL_FILE_KINDS order) and "model_first"
             (the first month the models trade, as "January 2026", or null);
             and the Sell view's:
             "sell_blocks" (null without the view, else [Tier floors 0 on / 1
@@ -19368,7 +19368,7 @@ def _filter_payload(
         "model_move": None if model_move is None else str(model_move),
         "model_wait": None if model_wait is None else str(model_wait),
         "model_band": model_band,
-        "model_kinds": [kind for kind in _config.MODEL_KINDS
+        "model_kinds": [kind for kind in _config.MODEL_FILE_KINDS
                         if any(key[0] == kind for key in replayed)],
         "model_first": (None if first_month is None
                         else f"{first_month:%B} {first_month.year}"),
@@ -21316,7 +21316,7 @@ _FILTER_JS = r"""
     return q;
   }
   // The fingerprint of the model file to propose for a kind (one of
-  // config.MODEL_KINDS): the Trading tab's own model when its file is of
+  // config.MODEL_FILE_KINDS): the Trading tab's own model when its file is of
   // that kind (modelKindOf), so re-proposing never swaps the saved file for
   // another of its kind, else the file of that kind this page's replays come
   // from (D.model_digest: the training run's final model of each kind);

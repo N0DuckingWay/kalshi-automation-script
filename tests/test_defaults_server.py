@@ -5730,6 +5730,15 @@ class TestModelMenus:
         assert page.bar_notes == [_NO_TABLE_NOTE, _NO_DAYS_NOTE]
         assert config.MODEL_KINDS[:3] == ("logit", "random_forest", "xgboost")
 
+    def test_the_average_s_files_are_listed_last_whatever_its_switch_says(self):
+        assert config.MODEL_EQUAL_AVERAGE is False
+        average = _model_pin(b"an average", "equal_average")
+        _write_models((average, b"an average"), (_PIN, _MODEL_BYTES))
+        _save(replace(_MODEL_FULL_BASE, model=average))
+        assert self._options(self._page(), "tb-model") == [
+            (_PIN.digest, "XGBoost · trained Dec 16", False),
+            (average.digest, "Equal average · trained Dec 16 (saved)", True)]
+
     def test_the_saved_model_is_marked_and_listed_after_its_kind_s_newest(self):
         old_logit = _model_pin(b"an old logit", "logit", datetime(2026, 12, 10, 8, tzinfo=UTC))
         new_logit = _model_pin(b"a new logit", "logit", datetime(2026, 12, 14, 8, tzinfo=UTC))

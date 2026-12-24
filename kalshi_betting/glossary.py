@@ -226,7 +226,8 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      _BACKTEST),
     ("Model",
      "Which trained model Model based trading replays: Logit, Random forest, "
-     "XGBoost or Neural network. Each was trained month by month, only on pairs "
+     "XGBoost, Neural network, or the Equal average of all four when the "
+     "training run made one. Each was trained month by month, only on pairs "
      "settled before the month it forecasts; the Models tab compares them.",
      "Lets you compare the models' trading under the same settings.",
      _BACKTEST),

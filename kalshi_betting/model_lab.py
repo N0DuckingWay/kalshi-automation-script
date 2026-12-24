@@ -12,7 +12,8 @@ Purpose:
     pays $1 unless the event happens between the two deadlines. Each model
     forecasts, from a row's columns, the chance that the pair pays: a
     logistic regression ("logit"), a random forest, XGBoost and a small
-    neural network (config.MODEL_KINDS).
+    neural network (config.MODEL_KINDS). With config.MODEL_EQUAL_AVERAGE on
+    there is a fifth forecast, their plain average (below).
 
     The test is walk-forward. Each tested month has its own model of each
     kind, which learned only from pairs whose later deadline had passed
@@ -85,8 +86,8 @@ Dependencies:
     results (backtester._forecast_lookups, _model_views, yardstick_purchases,
     compare_on, _model_yardstick and _model_results), which read
     daily_forecasts, scored_rows, yardstick_hours, would_buy,
-    forecast_metrics, compare_forecasts and the TrainingRun a backtest is
-    handed. Every full backtest run calls
+    forecast_metrics, compare_forecasts, kinds_asked_for and the TrainingRun
+    a backtest is handed. Every full backtest run calls
     train_in_process (backtest._train_models, after the pair database's
     rebuild and before the sweep, unless --no-models) and hands the
     TrainingRun it returns, or its one-line failure reason, to the
@@ -147,6 +148,12 @@ Notes:
       last step, model_wrappers.PriceStart, takes calibration's place and
       moves a forecast from that price toward the model's own only as far as
       the kept-back groups support.
+    - The average (config.MODEL_EQUAL_AVERAGE, off as shipped). It learns
+      nothing itself: each month its forecast of a row is the average of the
+      four just kept, its key a hash of the four models' keys, and its final
+      file holds the four final models (model_wrappers.EqualAverage). It is
+      scored, replayed and listed like a kind of its own. When one of the four
+      is not trained, neither is it, and it says which.
     - Forecasts kept. Each month's model forecasts every buyable hour of
       the month of every test pair (one whose later deadline plus 14 days
       is on or before the last day of data), and every pair's hour at each
@@ -242,6 +249,9 @@ _EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
 # must add up to the number of events
 _ONE_VOTE_EACH = "pair_planned"
 _SIZED_VERSION = "sized-to-events-1"
+# The first part of an average's key: change it whenever the same four models
+# would give another average
+_AVERAGE_VERSION = "equal-average-1"
 _LIMITS_COUNT_WEIGHT = ("logit", "xgboost")
 # The start of scikit-learn's warning that the frozen model takes no weights.
 # It has already learned, so only the calibration needs them
@@ -461,7 +471,7 @@ class TrainingRun:
         trained_at (datetime | None): When the run started, in UTC (tzinfo
             datetime.UTC), to the second.
         final_models (tuple): ((kind, file, digest, trained_at,
-            data_through), ...) in config.MODEL_KINDS order, one per
+            data_through), ...) in config.MODEL_FILE_KINDS order, one per
             trained kind: its final model file's bare name and SHA-256, the
             moment the file was trained (an earlier run's when reused) and
             the last day of data.
@@ -695,6 +705,7 @@ class _Constants:
             True, params are sized_params and row_weights is "pair_planned",
             however these constants were made.
         sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
+        equal_average (bool): config.MODEL_EQUAL_AVERAGE.
     """
     settle_days: int
     max_rows: int
@@ -721,6 +732,7 @@ class _Constants:
     calibration_folds: int
     sized_to_events: bool
     sized_params: dict
+    equal_average: bool
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -732,8 +744,21 @@ class _Constants:
     def changes(self) -> tuple[str, ...]:
         """The changes to training that are switched on, by their names in config.MODEL_CHANGES."""
         on = {"price_start": self.price_start, "all_events": self.calibration == _ALL_EVENTS,
-              "sized_to_events": self.sized_to_events}
+              "sized_to_events": self.sized_to_events, "equal_average": self.equal_average}
         return tuple(name for name, switched in on.items() if switched)
+
+
+def kinds_asked_for() -> tuple[str, ...]:
+    """
+    List what a training run is asked for now: the four kinds, and their average when it is on.
+
+    The backtester lists the reason under each when the whole training failed.
+
+    Returns:
+        tuple[str, ...]: config.MODEL_FILE_KINDS while
+            config.MODEL_EQUAL_AVERAGE is on, else config.MODEL_KINDS.
+    """
+    return config.MODEL_FILE_KINDS if config.MODEL_EQUAL_AVERAGE else config.MODEL_KINDS
 
 
 def _constants_now() -> _Constants:
@@ -753,9 +778,9 @@ def _constants_now() -> _Constants:
             config.MODEL_KINDS,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
-            not a whole number of rows, MODEL_PRICE_START or
-            MODEL_SIZED_TO_EVENTS is not True or False, or
-            MODEL_CALIBRATION is not one of its choices.
+            not a whole number of rows, MODEL_PRICE_START,
+            MODEL_SIZED_TO_EVENTS or MODEL_EQUAL_AVERAGE is not True or
+            False, or MODEL_CALIBRATION is not one of its choices.
     """
     settings = {}
     for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS"):
@@ -783,7 +808,8 @@ def _constants_now() -> _Constants:
         weight_min_life_hours=config.MODEL_WEIGHT_MIN_LIFE_HOURS,
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
-        sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"])
+        sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
+        equal_average=config.MODEL_EQUAL_AVERAGE)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -806,7 +832,7 @@ def _constants_now() -> _Constants:
         raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
                          f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
                          f"got {config.MODEL_ROW_WEIGHTS!r}")
-    for name in ("price_start", "sized_to_events"):
+    for name in ("price_start", "sized_to_events", "equal_average"):
         value = getattr(constants, name)
         if not isinstance(value, bool):
             raise ValueError(f"config.MODEL_{name.upper()} must be True or False, got {value!r}")
@@ -2651,6 +2677,20 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
     return digest.hexdigest()
 
 
+def _average_key(keys: Mapping[str, str]) -> str:
+    """
+    The key of an average of the four models: a SHA-256 of their keys.
+
+    Args:
+        keys (Mapping[str, str]): Each kind of config.MODEL_KINDS -> its model's key.
+
+    Returns:
+        str: 64 lower-case hex digits.
+    """
+    told = json.dumps([_AVERAGE_VERSION, *(keys[kind] for kind in config.MODEL_KINDS)])
+    return hashlib.sha256(told.encode()).hexdigest()
+
+
 # ── The four models ────────────────────────────────────────────────────────────
 
 def _libraries_missing(kinds: Iterable[str]) -> dict[str, str]:
@@ -3120,7 +3160,7 @@ def _remove_dead_temporaries(folder: Path) -> None:
     # manifest, a final model before its name is known, and a month model
     # (_month_file's "<kind>-<YYYY-MM>-<first 16 hex digits of its key>.joblib")
     own = {config.MODEL_PREDICTIONS_FILENAME, config.MODEL_MANIFEST_FILENAME,
-           *(f"{kind}.joblib" for kind in config.MODEL_KINDS)}
+           *(f"{kind}.joblib" for kind in config.MODEL_FILE_KINDS)}
     month_model = re.compile(
         "(?:" + "|".join(re.escape(kind) for kind in config.MODEL_KINDS) + ")"
         r"-[0-9]{4}-[0-9]{2}-[0-9a-f]{16}\.joblib")
@@ -3527,7 +3567,7 @@ def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, 
 
     Args:
         predictions_file (Path | str): The forecasts file a training run wrote.
-        kind (str): One of config.MODEL_KINDS.
+        kind (str): One of config.MODEL_FILE_KINDS.
 
     Returns:
         dict[tuple[str, str, int], float]: (ticker A, ticker B, the hour in
@@ -3568,7 +3608,7 @@ def scored_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set:
 
     Args:
         predictions_file (Path | str): The forecasts file a training run wrote.
-        kind (str): One of config.MODEL_KINDS.
+        kind (str): One of config.MODEL_FILE_KINDS.
         start_ts (int): The first hour to read, in Unix seconds (a From
             month's first moment).
         row_set (str): "all" or "monday" (config.MODEL_ROW_SETS).
@@ -4027,7 +4067,32 @@ def _store_forecasts(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows,
          for place, value in zip(places, p, strict=True)))
 
 
-def _learned_scores(model: Any, training: _TrainingSet, db: _Database) -> tuple:
+def _kept_forecasts(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows,
+                    places: np.ndarray, kind: str, key: str) -> np.ndarray:
+    """
+    Read back the forecasts a month's model made of some of the month's rows.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        rows (_MonthRows): The month's rows.
+        places (np.ndarray): int64 places in rows of the rows wanted.
+        kind (str): The kind.
+        key (str): The month model's key. Every row wanted must have a
+            forecast under it.
+
+    Returns:
+        np.ndarray: float64 forecasts, one per place.
+    """
+    kept = {(a, b, int(ts)): p for a, b, ts, p in pconn.execute(
+        "SELECT f.ticker_a, f.ticker_b, f.ts, f.p FROM test_rows AS t JOIN forecasts AS f "
+        "ON f.ticker_a = t.ticker_a AND f.ticker_b = t.ticker_b AND f.ts = t.ts "
+        "WHERE t.month = ? AND f.kind = ? AND f.key = ?", (_month_text(rows.month), kind, key))}
+    return np.array([kept[(db.ticker_a[int(rows.pair[place])], db.ticker_b[int(rows.pair[place])],
+                           int(rows.ts[place]))] for place in places], dtype=np.float64)
+
+
+def _learned_scores(p: np.ndarray, training: _TrainingSet, db: _Database) -> tuple:
     """
     Score a month's model on the hours it learned from, beside Kalshi's price.
 
@@ -4036,7 +4101,7 @@ def _learned_scores(model: Any, training: _TrainingSet, db: _Database) -> tuple:
     than on new events has memorized its events rather than found a rule.
 
     Args:
-        model (Any): The fitted month model.
+        p (np.ndarray): Its forecast of each training row not kept back.
         training (_TrainingSet): Its training rows.
         db (_Database): The database's facts.
 
@@ -4044,10 +4109,50 @@ def _learned_scores(model: Any, training: _TrainingSet, db: _Database) -> tuple:
         tuple: _scores_beside_price's figures.
     """
     learned = ~training.held
-    inputs = training.inputs[learned]
     return _scores_beside_price(
-        _forecast(model, inputs), inputs[:, training.plan.columns.index(_GAP_COLUMN)],
+        p, training.inputs[learned, training.plan.columns.index(_GAP_COLUMN)],
         training.paid[learned], db.group[training.pair[learned]])
+
+
+def _store_month_check(pconn: sqlite3.Connection, kind: str, month: str, key: str,
+                       scores: tuple, ranking: str | None) -> None:
+    """
+    Keep a month model's scores on the hours it learned from, and what calibration did to its order.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        month (str): The tested month (YYYY-MM).
+        key (str): The month model's key.
+        scores (tuple): _learned_scores' figures.
+        ranking (str | None): _ranking's answer.
+    """
+    pconn.execute("INSERT INTO month_checks (kind, month, key, learned, ranking) "
+                  "VALUES (?, ?, ?, ?, ?)", (kind, month, key, json.dumps(scores), ranking))
+
+
+def _store_month_model(pconn: sqlite3.Connection, kind: str, month: str, key: str, file: str,
+                       trained_at: str, record: tuple[int, int, int, bool],
+                       training: _TrainingSet) -> None:
+    """
+    List a month's model in the forecasts file, in place of any earlier one.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        month (str): The tested month (YYYY-MM).
+        key (str): Its key.
+        file (str): Its file's name; for an average, its four models' names.
+        trained_at (str): When it was trained (config.MODEL_MOMENT_FORMAT).
+        record (tuple): (training pairs, training events, calibration
+            events, calibrated).
+        training (_TrainingSet): Its training rows.
+    """
+    pairs, events, calibration_events, calibrated = record
+    pconn.execute(
+        "INSERT OR REPLACE INTO months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (kind, month, key, file, trained_at, pairs, events, calibration_events, int(calibrated),
+         int(len(training.paid)), json.dumps(list(training.plan.columns))))
 
 
 def _kept_learned_scores(pconn: sqlite3.Connection, kind: str, month: str, key: str
@@ -4387,7 +4492,8 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         if not months:
             return _empty_run(db, out_dir, trained_at, started,
                               {kind: _not_trained_reason(kind, why_none)
-                               for kind in config.MODEL_KINDS})
+                               for kind in (config.MODEL_FILE_KINDS if constants.equal_average
+                                            else config.MODEL_KINDS)})
         out_dir.mkdir(parents=True, exist_ok=True)
         # One training run at a time writes the folder, from here to the manifest
         held.enter_context(_models_folder_lock(out_dir))
@@ -4478,6 +4584,10 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     kept model whose scores this file does not hold yet is read for them,
     without training it or forecasting any row again.
 
+    With config.MODEL_EQUAL_AVERAGE on, and as long as none of the four kinds
+    has dropped out, each month also has their average, worked out from the
+    four forecasts just kept.
+
     Args:
         conn (sqlite3.Connection): The pair database, read-only.
         pconn (sqlite3.Connection): The forecasts file being built.
@@ -4497,11 +4607,13 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             model), "finals" (_final_models' dict) and "finals_trained".
     """
     test_pair = db.deadline_b + constants.settle_days <= db.data_through.toordinal()
-    active = [kind for kind in config.MODEL_KINDS if kind not in not_trained]
-    trained = {kind: [] for kind in active}
-    reused = {kind: [] for kind in active}
-    scored = dict.fromkeys(active, 0)
-    records: dict[str, dict[date, tuple[int, int, int, bool]]] = {kind: {} for kind in active}
+    average, four = config.MODEL_AVERAGE_KIND, list(config.MODEL_KINDS)
+    active = [kind for kind in four if kind not in not_trained]
+    trained = {kind: [] for kind in (*active, average)}
+    reused = {kind: [] for kind in (*active, average)}
+    scored = dict.fromkeys((*active, average), 0)
+    records: dict[str, dict[date, tuple[int, int, int, bool]]] = {
+        kind: {} for kind in (*active, average)}
     settle_dropped: dict[date, dict[str, int]] = {}
     draws: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     totals: dict[int, tuple[int, float]] = {}
@@ -4511,7 +4623,7 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         "SELECT kind, month, key, trained_at FROM months")}
     for month in months:
         rows = _month_rows(conn, db, month, test_pair, constants)
-        _store_month_rows(pconn, db, rows, config.MODEL_KINDS)
+        _store_month_rows(pconn, db, rows, config.MODEL_FILE_KINDS)
         tested_pairs.update(rows.pair[rows.test].tolist())
         plan = _plan(db, month, constants)
         settle_dropped[month] = dict(plan.dropped)
@@ -4527,9 +4639,21 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                     kind, f"the training rows of {_month_text(month)} cannot be fitted ({exc})")
             active = []
             break
+        record = (int(len(plan.pairs)), plan.events,
+                  training.plan.calibration_events if training.calibrated else 0,
+                  training.calibrated)
+        keys = {kind: _model_key(kind, _month_text(month), training, constants, versions)
+                for kind in active}
+        # The average's scores on the hours the four learned from need all four
+        # models in hand, so they are only read when those scores are missing
+        told: dict[str, np.ndarray] = {}
+        ask_all = (constants.equal_average and active == four and _kept_learned_scores(
+            pconn, average, _month_text(month), _average_key(keys)) is None)
+        forecast_now = np.zeros(len(rows.pair), dtype=bool)
+        files = []
         for kind in list(active):
             began = time.monotonic()
-            key = _model_key(kind, _month_text(month), training, constants, versions)
+            key = keys[kind]
             path = _month_file(out_dir, kind, month, key)
             old_key, old_stamp = old_months.get((kind, _month_text(month)), (None, None))
             model = None
@@ -4539,10 +4663,10 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             learned = _kept_learned_scores(pconn, kind, _month_text(month), key)
             if path.is_file():
                 places = _unscored(pconn, db, rows, kind, key)
-                if len(places) or stamp is None or learned is None:
+                if len(places) or stamp is None or learned is None or ask_all:
                     # The kept model is read only when it has rows to forecast,
                     # or when this file does not yet say when it was trained or
-                    # how it scored on the hours it learned from
+                    # how it, or the average, scored on the hours it learned from
                     payload = _load_month_model(path, kind, key)
                     if payload is None:
                         status = "trained"
@@ -4569,12 +4693,11 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                 if len(places):
                     p = _forecast(model, rows.inputs[places][:, training.plan.column_index])
                     _store_forecasts(pconn, db, rows, places, kind, key, p)
+                if learned is None or ask_all:
+                    told[kind] = _forecast(model, training.inputs[~training.held])
                 if learned is None:
-                    pconn.execute("INSERT INTO month_checks (kind, month, key, learned, ranking) "
-                                  "VALUES (?, ?, ?, ?, ?)", (
-                                      kind, _month_text(month), key,
-                                      json.dumps(_learned_scores(model, training, db)),
-                                      _ranking(model)))
+                    _store_month_check(pconn, kind, _month_text(month), key,
+                                       _learned_scores(told[kind], training, db), _ranking(model))
             except Exception as exc:
                 not_trained[kind] = _not_trained_reason(
                     kind, f"its training failed in {_month_text(month)} ({_one_line(exc)})")
@@ -4584,16 +4707,12 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                 continue
             scored[kind] += int(len(places))
             (trained if status == "trained" else reused)[kind].append(month)
-            calibration_events = training.plan.calibration_events if training.calibrated else 0
-            records[kind][month] = (int(len(plan.pairs)), plan.events, calibration_events,
-                                    training.calibrated)
-            pconn.execute(
-                "INSERT OR REPLACE INTO months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (kind, _month_text(month), key, path.name,
-                 stamp or datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT),
-                 int(len(plan.pairs)), plan.events, calibration_events,
-                 int(training.calibrated), int(len(training.paid)),
-                 json.dumps(list(training.plan.columns))))
+            records[kind][month] = record
+            forecast_now[places] = True
+            files.append(path.name)
+            _store_month_model(pconn, kind, _month_text(month), key, path.name,
+                               stamp or datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT),
+                               record, training)
             logger.info("Model training: %s %s %s: %d pairs on %d event groups, %d rows, "
                         "%s, calibrated %s%s, %d rows forecast, %.1f s%s",
                         config.MODEL_NAMES[kind], _month_text(month), status, len(plan.pairs),
@@ -4602,9 +4721,37 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         _change_text(model) + _sized_text(kind, model, training, constants),
                         len(places), time.monotonic() - began,
                         f"; {warned} warnings from the library" if warned else "")
+        if constants.equal_average and active == four:
+            from . import model_wrappers
+            key = _average_key(keys)
+            old_key, old_stamp = old_months.get((average, _month_text(month)), (None, None))
+            # The rows it has no forecast of, and those one of the four was just asked about
+            forecast_now[_unscored(pconn, db, rows, average, key)] = True
+            places = np.flatnonzero(forecast_now)
+            if len(places):
+                # The same average its final file gives a live run
+                p = model_wrappers.plain_average([
+                    _kept_forecasts(pconn, db, rows, places, kind, keys[kind]) for kind in four])
+                _store_forecasts(pconn, db, rows, places, average, key, p)
+            if ask_all:
+                # It has no calibration of its own, so nothing to say of its order
+                _store_month_check(pconn, average, _month_text(month), key, _learned_scores(
+                    model_wrappers.plain_average([told[kind] for kind in four]), training, db),
+                    None)
+            scored[average] += int(len(places))
+            (reused if old_key == key else trained)[average].append(month)
+            records[average][month] = record
+            _store_month_model(pconn, average, _month_text(month), key, ", ".join(files),
+                               old_stamp if old_key == key
+                               else datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT),
+                               record, training)
+            logger.info("Model training: %s %s: the four averaged, %d rows forecast",
+                        config.MODEL_NAMES[average], _month_text(month), len(places))
         pconn.commit()
         del rows, training
     _store_pair_facts(pconn, db, sorted(tested_pairs))
+    if constants.equal_average and active == four:
+        active.append(average)
     # Each kind's months scored on their sampled test hours, before the final
     # models, whose files hold them
     scores = {kind: _history_and_calibration(pconn, kind, months, records[kind], constants)
@@ -4614,6 +4761,10 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     finals, finals_trained = _final_models(
         conn, pconn, db, out_dir, active, constants, versions, not_trained, draws,
         {kind: scores[kind][0] for kind in active}, totals)
+    if constants.equal_average and average not in finals:
+        missing = " or ".join(config.MODEL_NAMES[kind] for kind in four if kind not in finals)
+        not_trained.setdefault(average, _not_trained_reason(
+            average, f"it needs all four models, and this run has no {missing} model"))
     return {"not_trained": not_trained, "settle_dropped": settle_dropped, "records": records,
             "versions": versions, "scores": scores,
             "trained": {kind: trained[kind] for kind in trained if kind in finals},
@@ -4637,6 +4788,27 @@ def _history_json(history: tuple) -> str:
     return json.dumps([[entry[0].isoformat(), *entry[1:]] for entry in history])
 
 
+def _final_average(out_dir: Path, finals: dict, training: _TrainingSet) -> Any:
+    """
+    Put the four final models into one that gives their plain average.
+
+    Args:
+        out_dir (Path): The models folder.
+        finals (dict): _final_models' entries, the four kinds' among them.
+        training (_TrainingSet): The final models' training rows.
+
+    Returns:
+        Any: A model_wrappers.EqualAverage.
+    """
+    import joblib
+
+    from . import model_wrappers
+    # Read back from the files just written or checked, so it holds exactly those models
+    return model_wrappers.EqualAverage(
+        {kind: joblib.load(out_dir / finals[kind]["file"])["model"]
+         for kind in config.MODEL_KINDS}, training.plan.columns).fit()
+
+
 def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Database,
                   out_dir: Path, kinds: list[str], constants: _Constants,
                   versions: dict[str, str], not_trained: dict[str, str],
@@ -4650,14 +4822,17 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     the last day of data, and its file also holds its kind's
     month-by-month scores. A kind's earlier final file is reused when its
     key, the last day of data and those scores are unchanged and the file's
-    bytes still match its SHA-256; otherwise a new file is written.
+    bytes still match its SHA-256; otherwise a new file is written. The
+    average's file holds the four models of the other files, and is only
+    built when all four exist.
 
     Args:
         conn (sqlite3.Connection): The pair database, read-only.
         pconn (sqlite3.Connection): The forecasts file being built.
         db (_Database): The database's facts.
         out_dir (Path): The models folder.
-        kinds (list[str]): The kinds still training.
+        kinds (list[str]): The kinds still training, the average last when
+            there is one.
         constants (_Constants): The run's constants.
         versions (dict[str, str]): The installed library versions.
         not_trained (dict[str, str]): Kind -> reason; kinds that fail are added.
@@ -4668,9 +4843,10 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             final models' own k.
 
     Returns:
-        tuple[dict, list[str]]: kind -> {"file", "digest", "trained_at",
-            "importance", "training": (pairs, events, calibration events,
-            calibrated)}, and the kinds whose file this run wrote.
+        tuple[dict, list[str]]: kind -> {"key", "file", "digest",
+            "trained_at", "importance", "training": (pairs, events,
+            calibration events, calibrated)}, and the kinds whose file this
+            run wrote.
     """
     if not kinds:
         return {}, []
@@ -4700,14 +4876,18 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     finals: dict = {}
     written: list[str] = []
     for kind in kinds:
+        average = kind == config.MODEL_AVERAGE_KIND
+        if average and not finals.keys() >= set(config.MODEL_KINDS):
+            continue
         began = time.monotonic()
-        key = _model_key(kind, label, training, constants, versions)
+        key = (_average_key({one: finals[one]["key"] for one in config.MODEL_KINDS}) if average
+               else _model_key(kind, label, training, constants, versions))
         history = _history_json(histories[kind])
         held = prior.get(kind)
         if (held is not None and held[0] == key and held[4] == db.data_through.isoformat()
                 and held[5] == history and (out_dir / held[1]).is_file()
                 and _sha256_of(out_dir / held[1]) == held[2]):
-            finals[kind] = {"file": held[1], "digest": held[2],
+            finals[kind] = {"key": key, "file": held[1], "digest": held[2],
                             "trained_at": datetime.strptime(held[3], config.MODEL_MOMENT_FORMAT
                                                             ).replace(tzinfo=UTC),
                             "importance": tuple((str(name), float(weight))
@@ -4717,8 +4897,12 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         held[1])
             continue
         try:
-            model, warned = _fit(kind, training, constants)
-            importance = _importance(kind, model, training, constants)
+            if average:
+                # Its heaviest columns are those of the models in it, listed under each
+                model, warned, importance = _final_average(out_dir, finals, training), 0, ()
+            else:
+                model, warned = _fit(kind, training, constants)
+                importance = _importance(kind, model, training, constants)
             stamp = datetime.now(UTC).replace(microsecond=0)
             payload = {"format": config.MODEL_FILE_FORMAT, "kind": kind, "model": model,
                        "columns": list(training.plan.columns),
@@ -4743,13 +4927,14 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                       (kind, key, name, digest, stamp.strftime(config.MODEL_MOMENT_FORMAT),
                        db.data_through.isoformat(), history,
                        json.dumps([list(item) for item in importance])))
-        finals[kind] = {"file": name, "digest": digest, "trained_at": stamp,
+        finals[kind] = {"key": key, "file": name, "digest": digest, "trained_at": stamp,
                         "importance": importance, "training": facts}
         written.append(kind)
         logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
                     "%d rows, %s, calibrated %s%s, %.1f s%s)", config.MODEL_NAMES[kind], name,
                     facts[0], facts[1], len(training.paid),
                     _weighting_text(training, constants), "yes" if facts[3] else "no",
+                    ", the four averaged" if average else
                     _change_text(model) + _sized_text(kind, model, training, constants),
                     time.monotonic() - began,
                     f"; {warned} warnings from the library" if warned else "")
@@ -4772,10 +4957,10 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
     Returns:
         dict: "entry_check", "calibration", "importance", "history",
             "month_checks", "final_models", "entries" (manifest entries) and
-            "trained" (the trained kinds, in config.MODEL_KINDS order).
+            "trained" (the trained kinds, in config.MODEL_FILE_KINDS order).
     """
     finals = run["finals"]
-    trained = [kind for kind in config.MODEL_KINDS if kind in finals]
+    trained = [kind for kind in config.MODEL_FILE_KINDS if kind in finals]
     out = {"entry_check": {}, "calibration": {}, "importance": {}, "history": {},
            "month_checks": {}, "final_models": (), "entries": [], "trained": trained}
     final_models = []
@@ -4807,7 +4992,7 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
 
 def train(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str) -> TrainingRun:
     """
-    Train and test the four kinds of model on a pair database, in this process.
+    Train and test the four kinds of model on a pair database, and their average when it is on.
 
     Reads the database read-only (pair_db.open_read_only), works out the
     tested months, then for each month and kind trains the month's model (or
@@ -4952,9 +5137,12 @@ def _show_pins() -> int:
     print(f"The newest model file of each kind that passes the model check, in "
           f"{config.MODELS_DIR}:")
     found = 0
-    for kind in config.MODEL_KINDS:
+    for kind in config.MODEL_FILE_KINDS:
         name = config.MODEL_NAMES[kind]
         listed = [entry for entry in entries if entry.kind == kind]
+        if not listed and kind == config.MODEL_AVERAGE_KIND:
+            # Never switched on here: there is nothing to say of it
+            continue
         if not listed:
             print(f"{name}: none (the manifest lists no {name} model file)")
             continue
@@ -4998,11 +5186,12 @@ def _print_run(run: TrainingRun, log_file: Path, *, show_pins_hint: bool) -> Non
     else:
         print("Tested months: none")
     files = {kind: file for kind, file, *_ in run.final_models}
-    for kind in config.MODEL_KINDS:
+    for kind in config.MODEL_FILE_KINDS:
         if kind in files:
             how = "trained" if kind in run.finals_trained else "kept from an earlier run"
             print(f"{config.MODEL_NAMES[kind]}: {run.out_dir / files[kind]} ({how})")
-        else:
+        elif kind in config.MODEL_KINDS or kind in run.not_trained:
+            # The average is only missed when it was switched on
             print(run.not_trained.get(kind, f"The {config.MODEL_NAMES[kind]} model was not "
                                             "trained."))
     if run.predictions_file is not None:

@@ -107,15 +107,19 @@ def test_every_change_is_off_as_shipped():
     assert "\nMODEL_PRICE_START = False\n" in source
     assert '\nMODEL_CALIBRATION = "newest_events"\n' in source
     assert "\nMODEL_SIZED_TO_EVENTS = False\n" in source
+    assert "\nMODEL_EQUAL_AVERAGE = False\n" in source
     off = model_lab._constants_now()
     assert off.changes == ()
     assert replace(off, price_start=True).changes == ("price_start",)
     assert replace(off, calibration="all_events").changes == ("all_events",)
     assert replace(off, sized_to_events=True).changes == ("sized_to_events",)
-    assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events"}
+    assert replace(off, equal_average=True).changes == ("equal_average",)
+    assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events",
+                                         "equal_average"}
 
 
-@pytest.mark.parametrize("name", ["MODEL_PRICE_START", "MODEL_SIZED_TO_EVENTS"])
+@pytest.mark.parametrize("name", ["MODEL_PRICE_START", "MODEL_SIZED_TO_EVENTS",
+                                  "MODEL_EQUAL_AVERAGE"])
 @pytest.mark.parametrize("value", [None, 1, "yes"])
 def test_a_switch_that_is_neither_on_nor_off_is_refused(monkeypatch, name, value):
     monkeypatch.setattr(config, name, value)
@@ -1051,7 +1055,8 @@ def together_run(base_db, tmp_path_factory) -> tuple[Path, str]:
     folder = tmp_path_factory.mktemp("together_run")
     _python(_TRAIN, json.dumps({**_SMALL, "MODEL_PRICE_START": True,
                                 "MODEL_CALIBRATION": "all_events",
-                                "MODEL_SIZED_TO_EVENTS": True}), folder / "lab.log",
+                                "MODEL_SIZED_TO_EVENTS": True,
+                                "MODEL_EQUAL_AVERAGE": True}), folder / "lab.log",
             base_db, folder / "models")
     return folder / "models", (folder / "lab.log").read_text()
 
@@ -1119,14 +1124,18 @@ def test_every_change_at_once_trains_every_kind(together_run):
     import joblib
     folder, log = together_run
     finals = _finals(folder)
-    assert {kind for kind, *_ in finals} == set(config.MODEL_KINDS)
-    for _, file, _ in finals:
+    assert {kind for kind, *_ in finals} == set(config.MODEL_FILE_KINDS)
+    for kind, file, _ in finals:
         held = joblib.load(folder / file)
-        assert set(held["changes"]) == set(config.MODEL_CHANGES)
-        assert isinstance(held["model"], model_wrappers.PriceStart)
-        # One event's only pair was open for few of its planned hours, and no row of it was kept
-        assert held["model"].events_ == held["training_events"] - 1
+        # What the four learned with; averaging them is the average's own
+        assert set(held["changes"]) == set(config.MODEL_CHANGES) - {"equal_average"}
         assert held["calibration_events"] == held["training_events"]
+        inside = held["model"].models if kind == "equal_average" else {kind: held["model"]}
+        for model in inside.values():
+            assert isinstance(model, model_wrappers.PriceStart)
+            # One event's only pair was open for few of its planned hours, and no row of it
+            # was kept
+            assert model.events_ == held["training_events"] - 1
     assert "not trained" not in log
 
 

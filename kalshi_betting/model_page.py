@@ -5,7 +5,8 @@ Last edited by: Claude
 
 Purpose:
     The Models page: a reporting-only look at how four kinds of model (Logit,
-    Random forest, XGBoost and Neural network), each forecasting the chance
+    Random forest, XGBoost and Neural network), and their plain average when
+    it is switched on, each forecasting the chance
     that a time-series pair pays $1, did against the saved live settings on
     the backtest's history. The backtest tests every model month by month and
     keeps the results as one backtester.ModelResults; build_model_page()
@@ -202,6 +203,8 @@ SAVED_MODEL_NOTE = ("{model} is your saved model. Its money rows replay each mon
                     "file, which was trained on later data.")
 SAVED_MODEL_MISSING = ("Your saved settings trade the {model} model, which has no results here. "
                        "Reason: {why}")
+# The one kind a run may leave out without a reason of its own
+SAVED_AVERAGE_OFF = "The average of the four models was not switched on for this run."
 SAVED_RULES_NOTE = ("Your saved settings trade the {model} model on only the pairs your own rules "
                     "allow, so the second table's {model} column stands for them, not this "
                     "one's. Its money rows replay each month's walk-forward model (see How to "
@@ -427,6 +430,9 @@ MONTHS_TIPS = {
     8: "Whether calibration turned the model's order of the pairs around. Empty when the model "
        "was not calibrated.",
 }
+# The same for the average of the four, whose last column is always empty
+MONTHS_TIP_AVERAGE = ("Empty: the average has no calibration of its own. Each of the four models it "
+                      "averages says so in its own table.")
 # What the last column says for each of config.MODEL_RANKINGS; None is a model
 # with no calibration
 MONTHS_REVERSED = {"kept": "No", "reversed": "Yes", "fixed": "Can't reverse", None: ""}
@@ -485,7 +491,7 @@ NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the r
 # one for each kind of model in every chart and every month; the saved
 # settings' column is a dark grey dashed line
 _KIND_COLORS = {"logit": "#0072B2", "random_forest": "#E69F00", "xgboost": "#009E73",
-                "neural_network": "#CC79A7"}
+                "neural_network": "#CC79A7", config.MODEL_AVERAGE_KIND: "#D55E00"}
 _SAVED_COLOR = "#4d4d4d"
 _INK = "#0b0b0b"
 _GRID = "#e1e0d9"
@@ -1391,7 +1397,7 @@ def _saved_note(results: Any, columns: tuple) -> str:
         if model in columns:
             return (SAVED_RULES_NOTE if results.saved_model_rules == config.MODEL_RULES_MINE
                     else SAVED_MODEL_NOTE).format(model=model)
-        why = str(results.not_trained[kind]).strip()
+        why = str(results.not_trained.get(kind, SAVED_AVERAGE_OFF)).strip()
         # The reason is a sentence of its own: close this one with a full stop
         # only when the reason does not already end with one
         return SAVED_MODEL_MISSING.format(model=model, why=why) + ("" if why.endswith(".")
@@ -1661,7 +1667,7 @@ def _not_trained_table(results: Any) -> str:
             kind was trained.
     """
     rows = [[config.MODEL_NAMES[kind], results.not_trained[kind]]
-            for kind in config.MODEL_KINDS if kind in results.not_trained]
+            for kind in config.MODEL_FILE_KINDS if kind in results.not_trained]
     return _table(NOT_TRAINED_HEADERS, rows) if rows else ""
 
 
@@ -1708,10 +1714,10 @@ def _trained_kinds(results: Any) -> list[str]:
 
     Returns:
         list[str]: The kinds that have a final model file, in the order of
-            config.MODEL_KINDS.
+            config.MODEL_FILE_KINDS.
     """
     named = {entry[0] for entry in results.final_models}
-    return [kind for kind in config.MODEL_KINDS if kind in named]
+    return [kind for kind in config.MODEL_FILE_KINDS if kind in named]
 
 
 def _kinds_with(results: Any, table: dict) -> list[str]:
@@ -1724,7 +1730,7 @@ def _kinds_with(results: Any, table: dict) -> list[str]:
             importance or history).
 
     Returns:
-        list[str]: The trained kinds, in the order of config.MODEL_KINDS, whose
+        list[str]: The trained kinds, in the order of config.MODEL_FILE_KINDS, whose
             entry in the table is not empty.
     """
     return [kind for kind in _trained_kinds(results) if table.get(kind)]
@@ -1918,7 +1924,7 @@ def _price_section(ctx: _Build, reg: _Reg) -> str:
         parts.append(_comparison_html(found.without_first, found.forecasts))
     parts.append(f"<h3>{_esc(PRICE_HOURS_HEADING)}</h3>" + _note(PRICE_HOURS))
     parts.append(_comparison_html(found.hours, found.forecasts))
-    absent = [config.MODEL_NAMES[kind] for kind in config.MODEL_KINDS
+    absent = [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS
               if kind in results.not_trained]
     if absent:
         parts.append(_note(PRICE_NOT_TRAINED.format(models=", ".join(absent))))
@@ -2248,11 +2254,13 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
             calibrated_on=MONTHS_EVERY if "all_events" in results.changes else MONTHS_NEWEST))]
         for kind in kinds:
             parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
+            tips = (MONTHS_TIPS if kind != config.MODEL_AVERAGE_KIND
+                    else {**MONTHS_TIPS, 8: MONTHS_TIP_AVERAGE})
             # What calibration did to each month's model, kept with its scores
             rankings = {entry[0]: entry[-1] for entry in results.month_checks.get(kind, ())}
             parts.append(_table(MONTHS_HEADERS,
                                 [_history_row(entry, rankings) for entry in results.history[kind]],
-                                numeric=tuple(range(1, 7)), tips=MONTHS_TIPS))
+                                numeric=tuple(range(1, 7)), tips=tips))
             reversed_in = [_month_text(month) for month, ranking in rankings.items()
                            if ranking == "reversed"]
             if reversed_in:

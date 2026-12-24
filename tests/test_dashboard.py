@@ -26877,6 +26877,16 @@ class TestModelBarMenu:
             assert re.search(rf'id="{element}"[^>]*display:none', page), element
         assert html.escape(data["text"]["model_from"].format(month=data["model_first"])) in page
 
+    def test_the_average_is_listed_last(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _md_offering(
+            kinds=("equal_average", "logit"), trained=config.MODEL_FILE_KINDS))
+        _, _, kinds = _md_menu(page)
+        assert kinds == ('<option value="logit" selected>Logit</option>'
+                         '<option value="equal_average">Equal average</option>')
+        data = TestFilterPage._data(page)
+        assert data["model_kinds"] == list(data["grid_model"]) == ["logit", "equal_average"]
+        assert list(data["model_digest"]) == list(config.MODEL_FILE_KINDS)
+
     def test_the_saved_model_is_chosen(self, monkeypatch, tmp_path):
         # Saved in model mode with XGBoost (the fixture's saved kind)
         page = _cl_page(monkeypatch, tmp_path, _md_offering(saved="model"))

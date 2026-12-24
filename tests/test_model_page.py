@@ -227,6 +227,8 @@ def pages(tmp_path_factory):
             folder / "missing.html",
             fx.model_results(saved="model", trained=("logit", "random_forest"))),
         "empty": _build(folder / "empty.html", fx.model_results(saved="band", trained=())),
+        "five": _build(folder / "five.html",
+                       fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)),
     }
 
 
@@ -1327,6 +1329,39 @@ class TestLowerSections:
         assert lead.endswith("A live run trades with one only once it is picked under Model "
                              "on the dashboard's Trading tab and saved.")
         assert "traded" not in section.lower()
+
+    def test_the_average_is_shown_like_a_fifth_model(self, pages):
+        page = pages["five"]
+        for block in _blocks(page).values():
+            if block.kind == "view":
+                for table in _tables(block.html):
+                    assert [cell.parts[0] for cell in table[0]][5] == "Equal average"
+        assert model_page._column_style("Equal average") == ("#D55E00", "solid")
+        assert len(set(model_page._KIND_COLORS.values())) == len(model_page._KIND_COLORS)
+        assert set(model_page._KIND_COLORS) == set(config.MODEL_FILE_KINDS)
+        # Its own table of months, whose last column is empty and says why
+        months = _section(page, "months")
+        assert _headings(months)[:5] == list(config.MODEL_NAMES.values())
+        table = _tables(months)[4]
+        assert table[0][8].title == model_page.MONTHS_TIP_AVERAGE
+        assert _tables(months)[0][0][8].title == model_page.MONTHS_TIPS[8]
+        assert [row[8].text for row in table[1:]] == [""] * len(fx.MONTHS)
+        # It has no heaviest columns of its own, and says so
+        assert "Equal average" in _section(page, "inputs")
+        assert [row[0].text for row in _tables(_section(page, "notes"))[0][1:]] == list(
+            config.MODEL_NAMES.values())
+
+    def test_an_average_that_is_off_is_not_mentioned(self, pages):
+        for name in ("band", "two", "empty"):
+            assert "Equal average" not in pages[name], name
+
+    def test_a_saved_average_that_is_off_says_so(self, tmp_path):
+        results = fx.model_results(saved="model")
+        results.saved_model_kind = "equal_average"
+        page = _build(tmp_path / "x.html", results)
+        assert ("Your saved settings trade the Equal average model, which has no results here. "
+                "Reason: The average of the four models was not switched on for this run."
+                ) in unescape(page)
 
     def test_the_kinds_with_no_results_are_always_listed(self, pages):
         for name, kinds in (("two", ["XGBoost", "Neural network"]),

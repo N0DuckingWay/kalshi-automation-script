@@ -92,10 +92,12 @@ _SMALL = {
     "MODEL_ROW_WEIGHTS": "hour",
     "MODEL_WEIGHT_MIN_LIFE_HOURS": 24,
     "MODEL_PAIR_ROW_CAP": 16,
-    # And no change to training is on (tests/test_model_changes.py turns each on)
+    # And no change to training is on (tests/test_model_changes.py and
+    # tests/test_model_average.py turn each on)
     "MODEL_PRICE_START": False,
     "MODEL_CALIBRATION": "newest_events",
     "MODEL_SIZED_TO_EVENTS": False,
+    "MODEL_EQUAL_AVERAGE": False,
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
@@ -1854,6 +1856,11 @@ def test_each_new_month_is_scored_twice(base_run, tmp_path):
     path = tmp_path / "predictions.sqlite"
     shutil.copyfile(base_run.predictions_file, path)
     kind, months = "logit", list(base_run.tested_months[:3])
+    # In the last of them only every other hour is in the scores' sample
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE test_rows SET sampled = 0 WHERE month = ? AND (ts / 3600) % 2 = 0",
+                     (months[-1].strftime("%Y-%m"),))
+    conn.close()
     by_month = {month: _rows(path, (
         "SELECT f.p, t.pair_paid, t.event_group, t.a_yes_ask, t.a_no_ask, t.b_yes_ask, "
         "t.b_no_ask FROM forecasts AS f JOIN test_rows AS t USING (ticker_a, ticker_b, ts) "
@@ -1877,6 +1884,9 @@ def test_each_new_month_is_scored_twice(base_run, tmp_path):
                 np.array([row[1] for row in kept], dtype=bool), [row[2] for row in kept])
         assert 0 < unseen[0] < new[0] and unseen[1] == new[1] - 1
         # (month, accuracy ratio, Brier score, hours, ...)
+        if month == months[-1]:
+            assert new[0] < records[month][3]
+            continue
         assert new[0] == records[month][3]
         assert new[2][1:] == pytest.approx((records[month][2], records[month][1]))
 

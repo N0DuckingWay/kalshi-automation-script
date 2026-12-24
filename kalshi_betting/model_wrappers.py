@@ -14,7 +14,8 @@ Purpose:
     it learned from (fit_level_and_slope), and OffsetLogit is a logistic
     regression that learns only what to add to the price. EventStopNetwork is a
     neural network that stops learning once it no longer does better on whole
-    events it was not shown.
+    events it was not shown. EqualAverage holds four trained models and gives
+    the plain average of their chances (plain_average).
 
 Dependencies:
     kalshi_betting's config.py (the bounds every chance is held within and
@@ -52,6 +53,8 @@ from . import config
 # The input column that holds a pair's price gap: contract B's mid price less
 # contract A's, in dollars
 GAP_COLUMN = "gate_mid_spread"
+# What problem_with says of a model whose columns are not the file's
+_OTHER_COLUMNS = "was built on other columns, or the same ones in another order, than the file lists"
 
 
 # ── Chances, log-odds and the last step ───────────────────────────────────────
@@ -256,6 +259,21 @@ class _SavedPart(ClassifierMixin, BaseEstimator):
         """
         self.classes_ = np.array([0, 1])
         self.n_features_in_ = int(width)
+
+
+def plain_average(chances: Sequence[np.ndarray]) -> np.ndarray:
+    """
+    Average several models' chances, each model counting the same.
+
+    Args:
+        chances (Sequence[np.ndarray]): One array per model, all of one shape.
+
+    Returns:
+        np.ndarray: float64: each row's average; not a number where any of
+            its chances is not one.
+    """
+    return np.sum([np.asarray(chance, dtype=np.float64) for chance in chances],
+                  axis=0) / len(chances)
 
 
 def _both_chances(paid: np.ndarray) -> np.ndarray:
@@ -671,7 +689,7 @@ class LastStepModel(_SavedPart):
                 when nothing is.
         """
         if list(self.columns) != list(columns):
-            return "was built on other columns, or the same ones in another order, than the file lists"
+            return _OTHER_COLUMNS
         return None
 
 
@@ -776,3 +794,79 @@ class PriceStart(LastStepModel):
         if problem is None and columns[self.gap_place_] != GAP_COLUMN:
             return f"looks for the price gap in the column {columns[self.gap_place_]}"
         return problem
+
+
+class EqualAverage(_SavedPart):
+    """
+    Several trained models in one, whose forecast is the plain average of theirs.
+
+    It learns nothing itself. Every model in it is a finished one, its own
+    calibration or last step included, and reads the same columns.
+
+    Args:
+        models (dict[str, Any]): Each kind of model -> its fitted model.
+        columns (Sequence[str]): The columns of a row, in order.
+    """
+
+    def __init__(self, models: dict[str, Any] | None = None, columns: Sequence[str] = ()) -> None:
+        self.models = models
+        self.columns = columns
+
+    def fit(self, inputs: np.ndarray | None = None, paid: np.ndarray | None = None
+            ) -> "EqualAverage":
+        """
+        Note what a row looks like. Nothing is learned: the models inside are already trained.
+
+        Args:
+            inputs (np.ndarray | None): Not read.
+            paid (np.ndarray | None): Not read.
+
+        Returns:
+            EqualAverage: Itself.
+
+        Raises:
+            ValueError: If it holds no model.
+        """
+        if not self.models:
+            raise ValueError("an average needs at least one model")
+        self._fitted_on(len(self.columns))
+        return self
+
+    def predict_proba(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Give each row's chance of losing and of paying.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: float64, two columns.
+        """
+        return _both_chances(plain_average(
+            [model.predict_proba(inputs)[:, 1] for model in self.models.values()]))
+
+    def problem_with(self, columns: Sequence[str]) -> str | None:
+        """
+        Check that it and every model in it read the columns a model file lists, in order.
+
+        Args:
+            columns (Sequence[str]): The columns the file lists.
+
+        Returns:
+            str | None: What is wrong, to follow "the model in <file>"; None
+                when nothing is.
+        """
+        if set(self.models) != set(config.MODEL_KINDS):
+            return f"averages {', '.join(self.models) or 'nothing'}, not the four kinds of model"
+        if list(self.columns) != list(columns):
+            return _OTHER_COLUMNS
+        for kind, model in self.models.items():
+            width = getattr(model, "n_features_in_", len(columns))
+            if width != len(columns):
+                return f"holds a {kind} model that reads {width} columns, not {len(columns)}"
+            # A model with a last step checks its own columns, the price gap's place among them
+            asked = getattr(model, "problem_with", None)
+            problem = asked(columns) if callable(asked) else None
+            if problem is not None:
+                return f"holds a {kind} model that {problem}"
+        return None

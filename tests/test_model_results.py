@@ -49,14 +49,17 @@ class TestTheConstants:
     """config.py's model constants of the layout: the kinds and their names agree, and the
     calibration list may hold fewer tenths only while its rows are too few to fill them all."""
 
-    def test_the_four_kinds_and_their_names_agree(self):
+    def test_the_kinds_and_their_names_agree(self):
         assert config.MODEL_KINDS == ("logit", "random_forest", "xgboost", "neural_network")
+        # A file can hold one more: the average of the four, whatever its switch says
+        assert config.MODEL_FILE_KINDS == (*config.MODEL_KINDS, "equal_average")
         assert config.MODEL_NAMES == {"logit": "Logit", "random_forest": "Random forest",
-                                      "xgboost": "XGBoost", "neural_network": "Neural network"}
+                                      "xgboost": "XGBoost", "neural_network": "Neural network",
+                                      "equal_average": "Equal average"}
         # Every kind has a name, given in the kinds' own order, and no two
         # kinds share one (a view keys its columns by these names)
-        assert tuple(config.MODEL_NAMES) == config.MODEL_KINDS
-        assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_KINDS)
+        assert tuple(config.MODEL_NAMES) == config.MODEL_FILE_KINDS
+        assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_FILE_KINDS)
 
     def test_fewer_tenths_pass_while_their_rows_are_fewer_than_the_slices(self):
         # Seven hours make at most seven slices of one hour each
@@ -87,6 +90,24 @@ class TestTheFixture:
             results.kept_settings["rebalance_wait_days"] = 0
             results.held_rebalance = (results.held_rebalance[0], 0)
             assert model_results_problems(results) == []
+
+    def test_the_average_is_a_fifth_kind_or_not_there_at_all(self):
+        results = fx.model_results(trained=_FIVE)
+        assert model_results_problems(results) == []
+        assert [kind for kind, *_ in results.final_models] == list(_FIVE)
+        # Switched off, it is neither trained nor explained
+        for trained in (config.MODEL_KINDS, ("logit",), ()):
+            results = fx.model_results(trained=trained)
+            assert "equal_average" not in results.not_trained
+            assert model_results_problems(results) == []
+            # Switched on, it may say why it is missing
+            results.not_trained["equal_average"] = "It needs all four models."
+            assert model_results_problems(results) == []
+
+    def test_a_saved_average_that_is_off_is_a_kind_with_no_reason(self):
+        results = fx.model_results(saved="model")
+        results.saved_model_kind = "equal_average"
+        assert model_results_problems(results) == []
 
     def test_a_saved_model_kind_that_was_not_trained(self):
         # Model mode with XGBoost, which did not train: no column stands for
@@ -394,6 +415,8 @@ class _UnequalUnreadably:
     __hash__ = object.__hash__
 
 
+# The four kinds and their average
+_FIVE = config.MODEL_FILE_KINDS
 # One case per rule of model_results_problems: (fixture arguments, the change
 # that breaks the rule, words the problem must name)
 _RULES = [
@@ -669,6 +692,14 @@ _RULES = [
      "counts more hours of new events than hours in the month"),
     ({}, lambda r: _check(r, ranking="upside down"), "'upside down' is not one of"),
     # The changes to training that were switched on
+    # The average of the four: beside all of them, or left out
+    ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),
+     "the model kind 'equal_average' is in both final_models and not_trained"),
+    ({"trained": _FIVE}, lambda r: setattr(r, "final_models", r.final_models[1:]),
+     "'equal_average' is in final_models without the four it averages"),
+    ({"trained": _FIVE}, lambda r: setattr(
+        r, "final_models", (r.final_models[4], *r.final_models[:4])),
+     "names 'logit' after 'equal_average', out of the model kinds' order"),
     ({}, lambda r: setattr(r, "changes", ["price_start"]), "is not a tuple of names from"),
     ({}, lambda r: setattr(r, "changes", ("price_start", "luck")), "is not a tuple of names from"),
     ({}, lambda r: setattr(r, "changes", ("price_start",) * 2), "each at most once"),

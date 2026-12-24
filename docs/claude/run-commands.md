@@ -683,8 +683,13 @@ python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_def
 #    --first-month and --last-month say otherwise, two months at a time (--workers), with up to
 #    about 1.6 GB of memory each (main_try.md)
 caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite
-# 3. Only after a try passed, and once about 150 events have settled since (about six months): the
-#    same model on those events alone. The day is the day of the try (new_events.md)
+# 3. Only after the main try passed: try the average of the four changed models, which also has
+#    to beat the changed random forest clearly. It stops when the main try did not pass
+#    (average.md)
+caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --average
+# 4. Only after a try passed, and once about 150 events have settled since (about six months): the
+#    same model on those events alone. The day is the day of the try; add --average when the
+#    average was the one to use (new_events.md)
 caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --new-since 2026-12-31
 
 # Print, for each kind, the newest final model file in models/ that passes the model check

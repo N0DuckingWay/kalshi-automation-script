@@ -107,7 +107,8 @@ Dependencies:
     Imports config itself, to read PAIR_DATA_FILE (where the pair database
     is written), PAIR_DATA_MAX_FAILED_SHARE and PAIR_DATA_MIN_KEPT_SHARE
     (the two rebuild refusals) when the rebuild runs, and PAIR_DATA_FILE,
-    MODELS_DIR, MODEL_LAB_LOG_FILE, MODEL_KINDS and MODEL_NAMES when the
+    MODELS_DIR, MODEL_LAB_LOG_FILE, MODEL_KINDS, MODEL_FILE_KINDS,
+    MODEL_EQUAL_AVERAGE and MODEL_NAMES when the
     training runs, so tests can point them elsewhere, MODELS_DIRNAME and
     MODEL_LAB_LOG_FILENAME for the --no-models help text, and
     MODEL_PAGE_FILENAME (where the Models page is written, and named in the
@@ -166,7 +167,8 @@ Notes:
     amount came from.
 
     Every full run trains the four models (logit, random forest, XGBoost
-    and a small neural network) after the pair database's rebuild and
+    and a small neural network), and averages them when
+    config.MODEL_EQUAL_AVERAGE is on, after the pair database's rebuild and
     before the sweep (_train_models), unless --no-models. It trains on the
     database on disk, whichever it is: the one the run rebuilt, the old one
     a refused or failed rebuild kept, or the one --no-pair-data left, and
@@ -1075,19 +1077,24 @@ def _training_summary(run: model_lab.TrainingRun, minutes: float) -> str:
 
     Returns:
         str: "Training finished in N.N min: " (a run that reused every model
-            finishes too), then for each kind of model (config.MODEL_KINDS,
-            by its name in config.MODEL_NAMES) the tested months it trained
+            finishes too), then for each kind of model (config.MODEL_FILE_KINDS,
+            by its name in config.MODEL_NAMES; the average only when it was
+            asked for) the tested months it trained
             and reused and whether its final model was trained or reused, or
             why it was not trained, then the tested months, the forecasts
             this run made (each kind's forecast hourly rows, added up over
-            the kinds, so up to four for one hour), the forecasts file and
+            the kinds, so one hour counts once for each), the forecasts file and
             the training process's peak memory.
     """
     kinds = []
-    for kind in config.MODEL_KINDS:
+    trained_kinds = {kind for kind, *_ in run.final_models}
+    for kind in config.MODEL_FILE_KINDS:
         name = config.MODEL_NAMES.get(kind, kind)
         if kind in run.not_trained:
             kinds.append(f"{name} not trained ({run.not_trained[kind]})")
+            continue
+        if kind == config.MODEL_AVERAGE_KIND and kind not in trained_kinds:
+            # It was not switched on
             continue
         final = "trained" if kind in run.finals_trained else "reused"
         trained = len(run.months_trained.get(kind, ()))
@@ -1161,6 +1168,8 @@ def _train_models(*, database: str) -> model_lab.TrainingRun | str:
                         "on, and the Models page shows the reason", reason, db_file)
         return reason
     names = ", ".join(config.MODEL_NAMES.get(kind, kind) for kind in config.MODEL_KINDS)
+    if config.MODEL_EQUAL_AVERAGE:
+        names += ", and the four averaged"
     logging.info(
         "Training the %d models (%s) on %s (%s) into %s, in a separate process: on an empty "
         "models folder this took about 8 minutes for about 3,200 pairs, and a later run "

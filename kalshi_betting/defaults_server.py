@@ -140,7 +140,7 @@ Dependencies:
     into), ModelEntry (one entry of the models folder's list),
     model_fixed_toggles (the toggles model mode holds fixed under each choice
     of Model rules, which the bar holds at Yes), MODEL_RULES_* (those
-    choices), MODEL_KINDS and MODEL_NAMES (the Model menu's order of
+    choices), MODEL_FILE_KINDS and MODEL_NAMES (the Model menu's order of
     kinds and each kind's name), MODEL_FILE_PATTERN (when a model file not
     in the list was trained, read from its name),
     read_model_manifest (the one reader of that list, which this server
@@ -406,8 +406,8 @@ from .config import (
     LIVE_DEFAULTS_SOURCE_PATTERN,
     LIVE_RUN_RESULT_FORMAT,
     MIN_PRICE_MOVES,
+    MODEL_FILE_KINDS,
     MODEL_FILE_PATTERN,
-    MODEL_KINDS,
     MODEL_NAMES,
     MODEL_RULES_ALL,
     MODEL_RULES_CHOICES,
@@ -3636,7 +3636,7 @@ def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
     neither sends a field: the bar script copies the choice into the bar's
     hidden model field (off at No, the Model menu's value at Yes).
 
-    The Model menu lists, kind by kind in config.MODEL_KINDS' order: that
+    The Model menu lists, kind by kind in config.MODEL_FILE_KINDS' order: that
     kind's newest file in the models folder's list; then the saved live
     defaults' model when it is of that kind and is not that file, marked
     "(saved)" (the saved one is marked wherever it is listed); then the
@@ -3683,7 +3683,7 @@ def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
     # Every file the menu considers, kind by kind: the kind's newest, then the
     # saved model, then the proposal's own
     candidates = []
-    for kind in MODEL_KINDS:
+    for kind in MODEL_FILE_KINDS:
         newest = next((entry for entry in models if entry.kind == kind), None)
         if newest is not None:
             candidates.append(ModelPin(kind=newest.kind, file=newest.file, digest=newest.digest))

@@ -111,9 +111,11 @@ Dependencies:
     every other choice at, which _simulate_at_discount requires of the
     entries it is handed with per-category k tables, and at which
     _category_k_results runs its four runs and builds its scores'
-    settings), and MODEL_KINDS, MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS,
+    settings), and MODEL_KINDS, MODEL_AVERAGE_KIND, MODEL_FILE_KINDS,
+    MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS,
     MODEL_OUTCOMES, MODEL_FILE_PATTERN, MODEL_CALIBRATION_BINS and
-    MODEL_IMPORTANCE_TOP (the model kinds, the name a page shows for each,
+    MODEL_IMPORTANCE_TOP (the four model kinds, their average's, all five in
+    order, the name a page shows for each,
     the forecast rows, the row sets, the three settlement outcomes, the one
     form of a model file's name, the most calibration slices a kind has and
     the most input columns its importance lists, which the models' results
@@ -603,8 +605,10 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
+    MODEL_AVERAGE_KIND,
     MODEL_CALIBRATION_BINS,
     MODEL_CHANGES,
+    MODEL_FILE_KINDS,
     MODEL_FILE_PATTERN,
     MODEL_IMPORTANCE_TOP,
     MODEL_KINDS,
@@ -5474,8 +5478,9 @@ class ModelView:
     """
     One "From" month crossed with one row set of the Models tab: its forecast scores and its replays.
 
-    The models' results compare four kinds of model (config.MODEL_KINDS),
-    each forecasting the chance that a time-series pair pays, with the saved
+    The models' results compare four kinds of model (config.MODEL_KINDS), and
+    their average when it is switched on (config.MODEL_EQUAL_AVERAGE), each
+    forecasting the chance that a time-series pair pays, with the saved
     live settings, over the stretch of time from the first day of a tested
     month (the reader's "From" month) to the last day of data. A view holds that
     stretch's figures for one row set (config.MODEL_ROW_SETS): the forecast
@@ -5539,7 +5544,7 @@ class ModelView:
             pairs the rule keeps, so there is no trade of theirs to count.
         columns (tuple[str, ...]): The table's columns, in order: the name
             (config.MODEL_NAMES) of each trained kind, one with a file in
-            ModelResults.final_models, in config.MODEL_KINDS order, then
+            ModelResults.final_models, in config.MODEL_FILE_KINDS order, then
             ModelResults.saved_name when it is set. Never empty: views exist
             only when some kind was trained.
         metrics (dict[str, dict[str, tuple[float | None, float | None, float | None]]]):
@@ -5704,7 +5709,8 @@ class ModelResults:
     """
     The four models' and the saved settings' results, laid out for the Models tab.
 
-    They compare four kinds of model (config.MODEL_KINDS), each forecasting
+    They compare four kinds of model (config.MODEL_KINDS), and their average
+    when it is switched on (config.MODEL_EQUAL_AVERAGE), each forecasting
     from the pair database's columns the chance that a time-series pair
     pays, with the saved live settings. Each kind is tested
     month by month: one model per tested month, which learned only from
@@ -5717,7 +5723,8 @@ class ModelResults:
     replayed over the whole run at every size cap and rebalancing choice.
 
     A kind is trained when final_models holds its file, and every kind of
-    config.MODEL_KINDS is in exactly one of final_models and not_trained.
+    config.MODEL_KINDS is in exactly one of final_models and not_trained; the
+    average (config.MODEL_AVERAGE_KIND) is in neither while it is off.
     The four per-kind tables (entry_check, calibration, importance and
     history) name trained kinds only; a trained kind missing from one has
     nothing to show there. Everything but the replays is plain tuples,
@@ -5746,14 +5753,15 @@ class ModelResults:
             live settings were saved, or when they trade in model mode (a
             model's forecast in place of k), which gives them no column of
             their own.
-        saved_model_kind (str | None): The kind (one of config.MODEL_KINDS)
+        saved_model_kind (str | None): The kind (one of config.MODEL_FILE_KINDS)
             the saved settings trade in model mode: that kind's column stands
             for the saved settings, so a page showing it marks it "(saved)"
             (with saved_model_rules at "my_rules", its column in
             rules_replays does, and never the one in views).
-            It may name a kind that was not trained (one in not_trained):
-            then no column stands for the saved settings, and a page showing
-            the results says so, with that kind's not_trained reason. None
+            It may name a kind that was not trained (one in not_trained, or
+            the average while it is off): then no column stands for the
+            saved settings, and a page showing the results says so, with
+            that kind's not_trained reason when it has one. None
             otherwise. Never set together with saved_name.
         saved_read_on (date | None): The day the saved settings were read.
             None exactly when nothing was saved (saved_name and
@@ -5858,8 +5866,8 @@ class ModelResults:
             Always set when final_models holds a file.
         final_models (tuple): ((kind, file, digest, trained_at,
             data_through), ...): one final model file per trained kind, in
-            config.MODEL_KINDS order, each kind once. kind is one of
-            config.MODEL_KINDS; file the file's bare name (no folder),
+            config.MODEL_FILE_KINDS order, each kind once. kind is one of
+            config.MODEL_FILE_KINDS; file the file's bare name (no folder),
             "<kind>-<its trained_at as YYYYMMDDTHHMMSSZ>-<the first 8 digits
             of digest>.joblib" (config.MODEL_FILE_PATTERN, the one form a
             model file's name takes, which a live model pin is checked
@@ -6164,12 +6172,14 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
     Check final_models and not_trained, and say which kinds are trained.
 
     Each final model entry must be a (kind, file, digest, trained_at,
-    data_through) tuple in config.MODEL_KINDS order, each kind once, with
+    data_through) tuple in config.MODEL_FILE_KINDS order, each kind once, with
     the file name, digest and dates ModelResults' docstring gives (the
     file's name, of config.MODEL_FILE_PATTERN's form, carrying its own kind,
     trained_at and digest's first 8 digits, and its data_through the
     results'); each not_trained entry a model kind with a reason in words;
-    and every kind in exactly one of the two.
+    and every kind of config.MODEL_KINDS in exactly one of the two. The
+    average of the four may be in neither: it is only looked for when it is
+    switched on.
 
     Args:
         results (ModelResults): The results.
@@ -6177,7 +6187,7 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
 
     Returns:
         tuple[str, ...]: The trained kinds (those final_models names), in
-            config.MODEL_KINDS order.
+            config.MODEL_FILE_KINDS order.
     """
     finals = results.final_models
     if not isinstance(finals, tuple):
@@ -6191,13 +6201,13 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
                             f"tuple")
             continue
         kind, file, digest, trained_at, data_through = entry
-        if kind not in MODEL_KINDS:
+        if kind not in MODEL_FILE_KINDS:
             problems.append(f"{where} names {kind!r}, which is not a model kind")
             continue
         if kind in named:
             problems.append(f"{where} names {kind!r} a second time")
             continue
-        if named and MODEL_KINDS.index(kind) < MODEL_KINDS.index(named[-1]):
+        if named and MODEL_FILE_KINDS.index(kind) < MODEL_FILE_KINDS.index(named[-1]):
             problems.append(f"{where} names {kind!r} after {named[-1]!r}, out of the model "
                             f"kinds' order")
         named.append(kind)
@@ -6231,17 +6241,20 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
         problems.append(f"not_trained is a {type(not_trained).__name__}, not a dict")
         not_trained = {}
     for kind, why in not_trained.items():
-        if kind not in MODEL_KINDS:
+        if kind not in MODEL_FILE_KINDS:
             problems.append(f"not_trained names {kind!r}, which is not a model kind")
         elif not isinstance(why, str) or not why.strip():
             problems.append(f"not_trained gives {kind!r} no reason in words")
-    for kind in MODEL_KINDS:
+    for kind in MODEL_FILE_KINDS:
         if kind in named and kind in not_trained:
             problems.append(f"the model kind {kind!r} is in both final_models and not_trained")
-        elif kind not in named and kind not in not_trained:
+        elif kind not in named and kind not in not_trained and kind != MODEL_AVERAGE_KIND:
             problems.append(f"the model kind {kind!r} is in neither final_models nor "
                             f"not_trained")
-    return tuple(kind for kind in MODEL_KINDS if kind in named)
+    if MODEL_AVERAGE_KIND in named and not set(MODEL_KINDS) <= set(named):
+        problems.append(f"the model kind {MODEL_AVERAGE_KIND!r} is in final_models without the "
+                        f"four it averages")
+    return tuple(kind for kind in MODEL_FILE_KINDS if kind in named)
 
 
 def _saved_settings_problems(results: ModelResults, problems: list[str]) -> tuple[str, ...]:
@@ -6265,7 +6278,7 @@ def _saved_settings_problems(results: ModelResults, problems: list[str]) -> tupl
             problems.append(f"saved_name {name!r} is a model kind's column name")
         else:
             column = (name,)
-    if kind is not None and kind not in MODEL_KINDS:
+    if kind is not None and kind not in MODEL_FILE_KINDS:
         problems.append(f"saved_model_kind {kind!r} is not a model kind")
     if name is not None and kind is not None:
         problems.append("saved_name and saved_model_kind are both set: saved settings either "
@@ -6364,7 +6377,7 @@ def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
     Args:
         results (ModelResults): The results.
         columns (tuple[str, ...]): The columns every view must have: each
-            trained kind's name in config.MODEL_KINDS order, then the saved
+            trained kind's name in config.MODEL_FILE_KINDS order, then the saved
             settings' column when they have one.
         problems (list[str]): Where each problem is added.
 
@@ -21276,7 +21289,7 @@ class _ForecastLookup:
     """
     One trained kind's forecasts at each day's checkpoint, by pair, for its model replays.
 
-    The Models tab replays each kind of model (config.MODEL_KINDS) through
+    The Models tab replays each kind of model (config.MODEL_FILE_KINDS) through
     the backtest's walk in model mode (_simulate_at_discount's model): each
     day a pair is priced, added to or trimmed at the model's forecast that
     it pays, made by the model of that day's month. The forecasts come from
@@ -21291,7 +21304,7 @@ class _ForecastLookup:
     never kept on a sweep.
 
     Attributes:
-        kind (str): The model's kind, one of config.MODEL_KINDS.
+        kind (str): The model's kind, one of config.MODEL_FILE_KINDS.
         pin (ModelPin): That kind's final model file.
     """
 
@@ -21301,7 +21314,7 @@ class _ForecastLookup:
         Keep each forecast by its pair's two tickers in sorted order and its checkpoint.
 
         Args:
-            kind (str): The model's kind, one of config.MODEL_KINDS.
+            kind (str): The model's kind, one of config.MODEL_FILE_KINDS.
             pin (ModelPin): That kind's final model file.
             forecasts (Mapping[tuple[str, str, int], float]): (ticker A,
                 ticker B, the checkpoint in Unix seconds) -> the forecast
@@ -21374,7 +21387,7 @@ class _ForecastLookup:
 def _forecast_lookups(model_run: Any, *,
                       only: str | None = None) -> dict[str, _ForecastLookup]:
     """
-    Build one forecast lookup per trained kind of a training run, in config.MODEL_KINDS order.
+    Build one forecast lookup per trained kind of a training run, in config.MODEL_FILE_KINDS order.
 
     Each kind's forecasts at the daily checkpoints are read from the run's
     forecasts file (model_lab.daily_forecasts) and its final model's pin
@@ -21410,7 +21423,7 @@ def _forecast_lookups(model_run: Any, *,
         # dropped once the lookup holds its rows
         lookups[kind] = _ForecastLookup(
             kind, pin, model_lab.daily_forecasts(model_run.predictions_file, kind))
-    return {kind: lookups[kind] for kind in MODEL_KINDS if kind in lookups}
+    return {kind: lookups[kind] for kind in MODEL_FILE_KINDS if kind in lookups}
 
 
 def _miss_reasons_text(misses: Counter, where: str) -> str:
@@ -21878,7 +21891,7 @@ class _ModelReplays:
         data_through (date): The last day of data: every replay's curve ends on it.
         months (tuple[date, ...]): The From months' first days, in order.
         columns (tuple[str, ...]): Each trained kind's name
-            (config.MODEL_NAMES) in config.MODEL_KINDS order, then
+            (config.MODEL_NAMES) in config.MODEL_FILE_KINDS order, then
             saved.name when it is set.
         replays (dict[date, dict[str, SweepPoint | None]]): From month -> column
             -> its replay, one SweepPoint per column; None for the saved
@@ -22498,7 +22511,7 @@ def _model_replays(
     """
     Replay every trained kind of model, and the saved settings, from each tested month to the last day of data.
 
-    The Models tab compares four kinds of model with the saved live settings
+    The Models tab compares the kinds of model with the saved live settings
     over the stretch from each tested month (its "From" month) to the last
     day of data. Each column of a From month is one fresh replay
     (_simulate_at_discount) from that month's first day, with nothing held
@@ -22771,7 +22784,7 @@ def _model_cap_replays(
 
     Args:
         lookups (Mapping[str, _ForecastLookup]): Each trained kind's
-            forecasts, in config.MODEL_KINDS order (_forecast_lookups).
+            forecasts, in config.MODEL_FILE_KINDS order (_forecast_lookups).
         entries (list[dict]): The entries model mode's rules find, with
             their quotes (daily ones, for the replays that rebalance).
         first_month (date): The first day of the models' first tested month.
@@ -23101,7 +23114,7 @@ def _model_views(
     """
     from . import model_lab
     saved = replays.saved
-    kinds = [kind for kind in MODEL_KINDS
+    kinds = [kind for kind in MODEL_FILE_KINDS
              if kind in {entry[0] for entry in model_run.final_models}]
     # Each From month's first moment, where model_lab's months begin (00:00 UTC)
     starts = [(month, _day_start_ts(month)) for month in replays.months]
@@ -23492,8 +23505,9 @@ def _model_results(
     not_trained) are the training run's, which has their shapes already. A
     training run with nothing to replay (no forecasts file, no tested month
     or no kind trained): its tables, and no views. A training failure's
-    one-line reason (a str): no views, no tables, and every kind not
-    trained for that reason. In every case the saved settings' fields are
+    one-line reason (a str): no views, no tables, and every kind (the
+    average among them only when it is switched on) not trained for that
+    reason. In every case the saved settings' fields are
     the saved rule's. With something to replay and caps given, the
     Backtest tab's model replays are built too: every trained kind at every
     cap and rebalancing choice over the whole run (_model_cap_replays, into
@@ -23558,7 +23572,8 @@ def _model_results(
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views={},
             entry_check={}, calibration={}, importance={}, history={}, settle_dropped={},
             first_month=None, data_through=None, trained_at=None, final_models=(),
-            not_trained=dict.fromkeys(MODEL_KINDS, reason), rank_by=rank_by)
+            # The four kinds, and their average when it is switched on
+            not_trained=dict.fromkeys(model_lab.kinds_asked_for(), reason), rank_by=rank_by)
     else:
         views: dict[tuple[date, str], ModelView] | None = {}
         yardstick = rules_replays = None

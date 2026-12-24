@@ -1691,12 +1691,13 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # ModelView per "From" month and row set, and backtester.model_results_problems,
 # the layout's one shape check). A model here forecasts the chance that a
 # time-series pair pays, from the pair database's columns. The backtester
-# binds thirteen model constants by value:
-# for the results' layout, the seven below, MODEL_FILE_PATTERN, and
-# MODEL_CALIBRATION_BINS and MODEL_IMPORTANCE_TOP in the "Model training"
-# block; for the models' replays and scores, MODEL_FIXED_TOGGLES (model
-# mode's block), and MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model
-# training" block). A test that patches one patches the backtester's
+# binds its model constants by value:
+# for the results' layout, the eight below, MODEL_FILE_PATTERN, and
+# MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_CHANGES in the
+# "Model training" block; for the models' replays and scores,
+# MODEL_RULES_CHOICES and its two values (model mode's block), and
+# MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model training" block). A test
+# that patches one patches the backtester's
 # binding. A change to any of them, a page name included, changes the
 # backtest's code fingerprint: the next --dashboard-only then refuses the
 # saved sweep until a full backtest run saves a new one (or
@@ -1706,11 +1707,19 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # trees) and a small neural network. ModelResults names each kind by these
 # words in its final_models, not_trained and per-kind tables
 MODEL_KINDS: tuple[str, ...] = ("logit", "random_forest", "xgboost", "neural_network")
+# The fifth forecast MODEL_EQUAL_AVERAGE adds: the plain average of the four
+# kinds' chances. It is trained on nothing itself, so it is not in MODEL_KINDS
+MODEL_AVERAGE_KIND = "equal_average"
+# Every kind a model file, a saved choice of one or a run's results may name,
+# in the order every table and menu shows them. The average is here whether or
+# not it is switched on: a choice of it that was saved while it was on must
+# still be read once it is off, or every live run would stop
+MODEL_FILE_KINDS: tuple[str, ...] = (*MODEL_KINDS, MODEL_AVERAGE_KIND)
 # Each kind's name as a page shows it: the header of each trained kind's
 # column in a view (ModelView.columns)
 MODEL_NAMES: dict[str, str] = {
     "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
-    "neural_network": "Neural network"}
+    "neural_network": "Neural network", MODEL_AVERAGE_KIND: "Equal average"}
 # The simple forecasts every model is compared with (backtester.ModelYardstick),
 # in table order, each with the name a page shows. Each is the chance that a
 # pair pays, worked out from the pair's gap (the later contract's middle price
@@ -1820,13 +1829,13 @@ def model_fixed_toggles(model_rules: str) -> dict[str, object]:
 
 # A trained model file's bare name: "<kind>-<when it was trained, in UTC, as
 # YYYYMMDDTHHMMSSZ>-<the first 8 hex digits of the file's SHA-256>.joblib",
-# the kind one of MODEL_KINDS. The one definition of the name: ModelPin checks
+# the kind one of MODEL_FILE_KINDS. The one definition of the name: ModelPin checks
 # a pin's file against it, and the models' results' shape check
 # (backtester.model_results_problems) each final model's file. Its named
 # groups are "kind", "moment" (the YYYYMMDDTHHMMSSZ part) and "prefix" (the 8
 # hex digits). Meant for fullmatch, so nothing may come before or after it
 MODEL_FILE_PATTERN = re.compile(
-    r"(?P<kind>" + "|".join(re.escape(kind) for kind in MODEL_KINDS) + r")"
+    r"(?P<kind>" + "|".join(re.escape(kind) for kind in MODEL_FILE_KINDS) + r")"
     r"-(?P<moment>[0-9]{8}T[0-9]{6}Z)-(?P<prefix>[0-9a-f]{8})\.joblib")
 # How far, in dollars, each of a pair's four asks and its mid spread may have
 # moved between the model's row (the quotes the model scored the pair at) and
@@ -1993,6 +2002,13 @@ MODEL_LAST_STEP_PULL = 8.0
 # the number of events. It gives every model a new key, and its neural network
 # needs scikit-learn 1.7 or later. False, as shipped, changes nothing
 MODEL_SIZED_TO_EVENTS = False
+# Whether a training run adds a fifth forecast, "Equal average": the plain
+# average of the four kinds' chances. With True it is in the results, the
+# replays and the list of models that can be chosen, saved as one file that
+# holds the four models. It needs all four: when one is not trained, neither is
+# it. The four models themselves stay as they were. False, as shipped, changes
+# nothing
+MODEL_EQUAL_AVERAGE = False
 # The changes to training that can be switched on, by the name a training run
 # and the Models page know them by, each with what it does in plain words
 MODEL_CHANGES: dict[str, str] = {
@@ -2003,7 +2019,9 @@ MODEL_CHANGES: dict[str, str] = {
                   "that learned from the other four.",
     "sized_to_events": "Each model has simpler settings, chosen for how many events there are "
                        "and not how many hours, and each pair counts about once however many "
-                       "hours it was open."}
+                       "hours it was open.",
+    "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
+                     "models' chances, each counting the same."}
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings
@@ -2153,7 +2171,7 @@ MODEL_LIBRARY_MISSING = "not installed"
 # that path (every full backtest and every --dashboard-only rebuild writes the
 # page there, unless --no-model-page). The dashboard's Models tab reads it on
 # each request to serve the page. model_page.py and the backtester never read
-# it, so it is not one of the thirteen model constants the backtester binds by
+# it, so it is not one of the model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
 # alone.
 MODEL_PAGE_FILENAME = "model_dashboard.html"
@@ -6115,7 +6133,7 @@ class ModelPin:
     runs included.
 
     Attributes:
-        kind (str): Which kind of model the file holds: one of MODEL_KINDS.
+        kind (str): Which kind of model the file holds: one of MODEL_FILE_KINDS.
         file (str): The file's bare name, no folder: MODEL_FILE_PATTERN,
             "<kind>-<when it was trained, in UTC, as YYYYMMDDTHHMMSSZ>-<the
             first 8 digits of digest>.joblib", for this pin's kind and digest.
@@ -6124,7 +6142,7 @@ class ModelPin:
     Raises:
         ValueError: If a field is not exactly a str (a str subclass, a bool,
             None or a number is refused), the kind is not one of
-            MODEL_KINDS, the digest is not 64 lower-case hex digits, or the
+            MODEL_FILE_KINDS, the digest is not 64 lower-case hex digits, or the
             file is not a bare file name (it holds "/" or "\\", or starts
             with ".") matching MODEL_FILE_PATTERN with this kind and the
             digest's first 8 digits.
@@ -6145,8 +6163,8 @@ class ModelPin:
             # type() refuses a str subclass too, so the pin is plain text
             if type(value) is not str:
                 raise ValueError(f"a model pin's {name} must be text, got {value!r}")
-        if self.kind not in MODEL_KINDS:
-            raise ValueError(f"a model pin's kind must be one of {', '.join(MODEL_KINDS)}, "
+        if self.kind not in MODEL_FILE_KINDS:
+            raise ValueError(f"a model pin's kind must be one of {', '.join(MODEL_FILE_KINDS)}, "
                              f"got {self.kind!r}")
         if re.fullmatch(r"[0-9a-f]{64}", self.digest) is None:
             raise ValueError("a model pin's digest must be 64 lower-case hex digits (the "
@@ -6353,7 +6371,7 @@ class ModelEntry:
     entry's JSON object, the form the manifest holds.
 
     Attributes:
-        kind (str): Which kind of model: one of MODEL_KINDS.
+        kind (str): Which kind of model: one of MODEL_FILE_KINDS.
         file (str): The file's bare name in the models folder, of
             MODEL_FILE_PATTERN's form.
         digest (str): The SHA-256 of the file's bytes, as 64 lower-case hex digits.

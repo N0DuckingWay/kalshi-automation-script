@@ -26599,7 +26599,7 @@ class TestForecastLookup:
             final_models=tuple((pin.kind, pin.file, pin.digest, "2026-12-16T09:30:00Z",
                                 date(2026, 12, 15)) for pin in pins.values()))
         lookups = backtester._forecast_lookups(run)
-        # Logit comes before XGBoost in config.MODEL_KINDS
+        # Logit comes before XGBoost in config.MODEL_FILE_KINDS
         assert list(lookups) == ["logit", "xgboost"]
         assert [lookups[kind].pin for kind in lookups] == [pins["logit"], pins["xgboost"]]
         assert lookups["logit"]("A", "B", 100) == 0.6 and lookups["xgboost"]("A", "B", 100) == 0.8

@@ -83,7 +83,9 @@ def test_the_versions_are_today_all_together_and_each_alone():
     # Each is exactly one of the bot's own switches, turned on
     base = model_lab._constants_now()
     on = [replace(base, **version.settings).changes for version in versions.values()]
-    assert on == [(), tuple(config.MODEL_CHANGES), *((name,) for name in config.MODEL_CHANGES)]
+    # The average trains nothing: it has a try of its own
+    names = tuple(name for name in config.MODEL_CHANGES if name != "equal_average")
+    assert on == [(), names, *((name,) for name in names)]
 
 
 def test_only_the_deciding_model_has_more_than_one_seed():
@@ -303,8 +305,8 @@ def test_it_writes_only_to_its_own_folder(files, main_run):
     read = {name: files[name] for name in ("db", "forecasts", "settings")}
     assert _digests(read, files["home"]) == files["before"]
     assert {path.name for path in main_run.iterdir()} == {
-        "pair_data.sqlite", "forecasts", "main_try.md", "purchases.csv", "settings.json",
-        "test.log", "tries.json"}
+        "pair_data.sqlite", "forecasts", "main_try.md", "main_try.json", "purchases.csv",
+        "settings.json", "test.log", "tries.json"}
 
 
 def _live_hours(files: dict):
@@ -404,6 +406,8 @@ def test_a_version_that_knows_the_answers_passes(files, tmp_path, monkeypatch, c
     assert "**Yes: the random forest with changes 1, 2 and 4 passes.**" in report
     assert "trade it only with Model rules on \"My rules\"" in report
     assert f"`--new-since {datetime.now(UTC).date()}`" in report
+    assert "by adding `--average` to this command. That is another try." in report
+    assert json.loads((tmp_path / "main_try.json").read_text())["passed"] is True
 
 
 def test_a_second_run_trains_nothing_and_says_the_same(files, main_run, tmp_path, monkeypatch):
@@ -416,7 +420,7 @@ def test_a_second_run_trains_nothing_and_says_the_same(files, main_run, tmp_path
 
     monkeypatch.setattr(model_lab, "_fit", refuse)
     assert _run(files, folder) == 0
-    for name in ("main_try.md", "purchases.csv", "tries.json"):
+    for name in ("main_try.md", "main_try.json", "purchases.csv", "tries.json"):
         assert (folder / name).read_text() == (main_run / name).read_text()
 
 
@@ -433,6 +437,158 @@ def test_a_model_s_key_changes_with_everything_its_forecasts_depend_on(files, mo
     monkeypatch.setattr(config, "installed_model_libraries", lambda: {"numpy": "0"})
     keys.add(script.model_key(**usual))
     assert len(keys) == 9
+
+
+# ── The average ───────────────────────────────────────────────────────────────
+
+_AVERAGE = ("together", "equal_average")
+
+
+def _passed(main_run: pathlib.Path, folder: pathlib.Path) -> pathlib.Path:
+    """A copy of the main try's folder whose answer says that it passed."""
+    shutil.copytree(main_run, folder)
+    answer = json.loads((folder / "main_try.json").read_text())
+    assert answer["passed"] is False
+    (folder / "main_try.json").write_text(json.dumps({**answer, "passed": True}))
+    return folder
+
+
+@pytest.fixture(scope="module")
+def average_run(files, main_run) -> pathlib.Path:
+    """The folder a try of the average leaves, after a main try taken to have passed."""
+    folder = _passed(main_run, files["home"] / "average")
+    assert _run(files, folder, "--average") == 0
+    return folder
+
+
+def _average_rows(folder: pathlib.Path) -> list[dict]:
+    """The rows of the average try's saved purchases."""
+    with open(folder / "purchases_average.csv", newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_the_average_is_the_four_models_of_one_seed(average_run, main_run):
+    """Averaged before any chance is held within the bounds, on the main try's own purchases."""
+    rows = _average_rows(average_run)
+    kept = average_run / "forecasts"
+    assert rows
+    for month in _MONTHS:
+        for kind in config.MODEL_KINDS:
+            with np.load(kept / month / f"together-{kind}-2.npz") as held:
+                assert len(held["told"]) == 2
+    for row in rows:
+        for seed in ("1", "2"):
+            four = [float(row[f"p_together-{kind}_{seed}"]) for kind in config.MODEL_KINDS]
+            # No made-up forecast is beyond the bounds, so the held ones average the same
+            assert float(row[f"p_together-equal_average_{seed}"]) == pytest.approx(np.mean(four))
+    shared = [[row for row in told if row["picked_by"] == "saved k"]
+              for told in (rows, _purchases(main_run))]
+    names = ("contract_a", "contract_b", "ts", "paid", "p_price_1", "p_month_k_1",
+             *(f"p_together-{_FOREST}_{seed}" for seed in (1, 2)))
+    assert [[row[name] for name in names] for row in shared[0]] == [
+        [row[name] for name in names] for row in shared[1]]
+
+
+def test_a_chance_beyond_the_bounds_is_averaged_as_it_is():
+    """As a live run forecasts: the average of the raw chances, then held within the bounds."""
+    told = {("together", kind): np.array([[chance]]) for kind, chance in zip(
+        config.MODEL_KINDS, (1.0, 0.0, 0.0, 0.0), strict=True)}
+    found = script.within_bounds(script.with_average(told))
+    assert found[_AVERAGE].tolist() == [[0.25]]
+    assert found[("together", "logit")].tolist() == [[0.999]]
+
+
+def test_the_average_s_report_decides_and_counts_a_try(average_run, main_run):
+    report = (average_run / "average.md").read_text()
+    # So few purchases can never pass
+    assert "**Keep the random forest.** The average does not pass." in report
+    assert "Tries used so far on these months: 4 of 6" in report
+    assert "| Against the random forest |" in report
+    for kind in config.MODEL_FILE_KINDS:
+        assert report.count(f"| Changes 1, 2 and 4 together: {config.MODEL_NAMES[kind]} |") == 2
+    rows = [row for row in _average_rows(average_run) if row["picked_by"] == "saved k"]
+    paid = np.array([int(row["paid"]) for row in rows])
+    mine, forest = (-np.log(np.where(paid == 1, told, 1 - told)).mean() for told in (
+        np.array([[float(row[f"p_together-{kind}_{seed}"]) for row in rows] for seed in (1, 2)])
+        for kind in ("equal_average", _FOREST)))
+    line = next(line for line in report.splitlines()
+                if line.startswith("| Changes 1, 2 and 4 together: Equal average | "))
+    cells = [cell.strip() for cell in line.split("|")[1:-1]]
+    assert cells[1] == f"{mine:.4f}" and cells[4].startswith(f"{mine - forest:+.4f} (")
+    # The main try's own files stay as they were
+    for name in ("main_try.md", "purchases.csv"):
+        assert (average_run / name).read_text() == (main_run / name).read_text()
+
+
+def _decision(forest, *, against=()) -> tuple[str, str]:
+    """The average's answer and report, with this range of its difference from the forest."""
+    scores, own = _passing()
+    scores = replace(scores, against={**scores.against, ("together", _FOREST): forest})
+    return script.average_report(
+        scores={_AVERAGE: scores, ("together", _FOREST): scores}, own={_AVERAGE: own},
+        shared_profit=0.1, shared_cash=1_000.0, against=against, purchases=200,
+        months=[date(2026, 1, 1), date(2026, 11, 1)], tries=4, facts={},
+        today=date(2026, 12, 24))
+
+
+def test_the_average_is_used_only_when_it_passes_and_clearly_beats_the_forest():
+    answer, report = _decision(_range(-0.02, -0.03, -0.01))
+    assert answer == "use the average of the four changed models"
+    assert "**Use the average.**" in report and "`--new-since 2026-12-24`" in report
+    # A range that reaches 0 is not clearly below it
+    answer, report = _decision(_range(-0.02, -0.04, 0.0))
+    assert answer == "keep the changed random forest"
+    assert "passes, but it did not clearly beat the random forest" in report
+    answer, report = _decision(_range(-0.02, -0.03, -0.01), against=["It lost."])
+    assert answer == "keep the changed random forest"
+    assert "The average does not pass." in report and "- It lost." in report
+
+
+def test_the_average_waits_for_a_main_try_that_passed(files, main_run, tmp_path, capsys,
+                                                      monkeypatch):
+    def refuse(*_args):
+        """Stand in for the training, which must not start."""
+        raise AssertionError("a model was trained")
+
+    monkeypatch.setattr(model_lab, "_fit", refuse)
+    told = _stopped(files, tmp_path / "none", capsys, "--average")
+    assert "has not been run. Run this command without --average first" in told
+    lost = tmp_path / "lost"
+    shutil.copytree(main_run, lost)
+    assert "the main try did not pass" in _stopped(files, lost, capsys, "--average")
+    # A main try on other months, or on other data, is another one
+    passed = _passed(main_run, tmp_path / "passed")
+    months = ("--first-month", "2026-08", "--last-month", "2026-08")
+    assert "has not been run" in _stopped(files, passed, capsys, "--average", *months)
+    answer = json.loads((passed / "main_try.json").read_text())
+    (passed / "main_try.json").write_text(json.dumps({**answer, "database": "0" * 64}))
+    assert "has not been run" in _stopped(files, passed, capsys, "--average")
+    assert not any((folder / "average.md").exists() for folder in (lost, passed))
+
+
+def test_a_stopped_main_try_leaves_no_answer(files, main_run, tmp_path, capsys, monkeypatch):
+    folder = _passed(main_run, tmp_path / "again")
+    monkeypatch.setattr(script, "score_all", None)
+    with pytest.raises(TypeError):
+        _run(files, folder)
+    assert not (folder / "main_try.json").exists()
+
+
+def test_the_bot_s_own_average_changes_no_try(files, main_run, tmp_path, monkeypatch):
+    """Switched on in config.py, it asks for no new training and is not another try."""
+    folder = tmp_path / "again"
+    shutil.copytree(main_run, folder)
+    monkeypatch.setattr(model_lab, "_fit", None)
+    monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
+    assert _run(files, folder) == 0
+    assert (folder / "tries.json").read_text() == (main_run / "tries.json").read_text()
+
+
+def test_the_average_and_the_blend_cannot_be_asked_for_together(files, tmp_path, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        _run(files, tmp_path, "--average", "--blend-only")
+    assert stopped.value.code == 2
+    assert "use one of them" in capsys.readouterr().err
 
 
 # ── The blend ─────────────────────────────────────────────────────────────────
@@ -544,6 +700,20 @@ def test_the_later_check_scores_new_events_only(files, inputs, tmp_path, capsys)
     report = (tmp_path / "new_events.md").read_text()
     assert len(bought) > 5
     assert f"{len(bought)} purchases on events whose results came in after 05 August 2026" in report
+
+
+def test_the_later_check_can_score_the_average(files, tmp_path, capsys):
+    assert _run(files, tmp_path, "--average", "--new-since", str(_DAY), "--first-month",
+                "2026-08", "--last-month", "2026-09") == 0
+    assert "Answer: too early to say" in capsys.readouterr().out
+    report = (tmp_path / "new_events.md").read_text()
+    for kind in config.MODEL_FILE_KINDS:
+        assert f"| Changes 1, 2 and 4 together: {config.MODEL_NAMES[kind]} |" in report
+    # The bullets judge the average: its gap is the one in its own row of the table
+    line = next(line for line in report.splitlines()
+                if line.startswith("| Changes 1, 2 and 4 together: Equal average | "))
+    gap = line.split("|")[-2].strip()
+    assert f"Its average forecast is {gap} points from what happened" in report
 
 
 # ── What stops it ─────────────────────────────────────────────────────────────

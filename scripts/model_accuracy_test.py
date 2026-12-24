@@ -18,15 +18,19 @@ Purpose:
             --db pair_data.sqlite --settings live_defaults.json \\
             --forecasts models/predictions.sqlite
 
-    It does one of three things:
+    It does one of four things:
     - The main try (no option): trains today's models and the changed ones on
       the same past months, and scores both on the same purchases, those the
       saved settings would have made with their single k. It says whether the
       changed random forest passes.
+    - --average: only after the main try passed. Averages the four changed
+      models, scores the average on the same purchases, and says whether to use
+      it or keep the random forest.
     - --blend-only: trains nothing. Asks how much of the kept models' own
       opinion would have helped, for information only.
     - --new-since DAY: scores the changed random forest on events whose
-      results came in after that day, the check a winner waits for.
+      results came in after that day, the check a winner waits for. With
+      --average it scores the average instead.
 
     It reads the three files and writes only to its own folder,
     config.MODEL_ACCURACY_TEST_DIR. It sends no request to Kalshi, changes no
@@ -36,7 +40,8 @@ Dependencies:
     kalshi_betting's backtester.py (the shared purchases and simple
     forecasts, the ones the Models page shows), config.py, model_lab.py
     (training, forecasting and the scores), model_wrappers.py (the last step
-    --blend-only fits) and pair_features.py (when a stated deadline ends),
+    --blend-only fits, and the plain average) and pair_features.py (when a
+    stated deadline ends),
     plus numpy; and scripts/model_weight_test.py for what the two tests share
     (the copy of the database, the saved settings, the redrawing of events,
     the cash replay and the report's tables). Imported by nothing; tests load
@@ -48,6 +53,8 @@ Notes:
       both out of anything public. The reports hold scores, never a setting.
     - Each month's forecasts are kept, so a run that was stopped carries on
       with what it had not finished.
+    - The main try's answer is kept in main_try.json, where --average reads
+      whether it passed.
     - A yes can only come from the shared purchases. What a model would have
       bought itself can turn a yes into a no, never the other way round.
 """
@@ -144,15 +151,22 @@ CHANGES = {
 # The model that decides, and the forecasts it must beat
 DECIDER = "random_forest"
 RIVALS = ("price", "month_k")
+# The changed random forest, and the plain average of the four changed models,
+# which must beat it too before it is used
+FOREST_RUN = (TOGETHER, DECIDER)
+AVERAGE_RUN = (TOGETHER, config.MODEL_AVERAGE_KIND)
 
 # What the test leaves in its folder
 FORECASTS_NAME = "forecasts"
 NEW_FORECASTS_NAME = "forecasts_new_events"
 PURCHASES_NAME = "purchases.csv"
+AVERAGE_PURCHASES_NAME = "purchases_average.csv"
 SETTINGS_NAME = "settings.json"
 TRIES_NAME = "tries.json"
 LOG_NAME = "test.log"
 MAIN_REPORT = "main_try.md"
+MAIN_ANSWER = "main_try.json"
+AVERAGE_REPORT = "average.md"
 BLEND_REPORT = "blend.md"
 NEW_REPORT = "new_events.md"
 
@@ -275,8 +289,9 @@ def read_inputs(path: Path, forecasts: Path, saved: config.LiveSettings,
     place = {names: at for at, names in enumerate(zip(db.ticker_a, db.ticker_b, strict=True))}
     return Inputs(hours=hours, settings=saved, path=path, db=db,
                   index=np.array([place[names] for names in hours.tickers], dtype=np.int64),
-                  # Training's settings, checked by training itself
-                  base=model_lab._constants_now())
+                  # Training's settings, checked by training itself. The bot's own average
+                  # is left out: it changes no model, and --average works out its own
+                  base=replace(model_lab._constants_now(), equal_average=False))
 
 
 def only(hours: "model_lab.YardstickHours", keep: np.ndarray) -> "model_lab.YardstickHours":
@@ -479,9 +494,8 @@ def make_forecasts(inputs: Inputs, hours: "model_lab.YardstickHours", wanted: Ma
             not depend on it.
 
     Returns:
-        dict[Run, np.ndarray]: One row per seed and one column per hour, each
-            chance held within config.MODEL_PROBABILITY_BOUNDS as model mode
-            holds it.
+        dict[Run, np.ndarray]: One row per seed and one column per hour, as
+            the models gave them (within_bounds holds them as model mode does).
     """
     jobs, places = [], {}
     for number in np.unique(hours.month):
@@ -530,8 +544,40 @@ def make_forecasts(inputs: Inputs, hours: "model_lab.YardstickHours", wanted: Ma
                 raise AccuracyTestError(f"{month:%B %Y}'s forecasts could not be read back from "
                                         f"{file}")
             told[(version, kind)][:, rows] = found
+    return told
+
+
+def within_bounds(told: Mapping[Run, np.ndarray]) -> dict[Run, np.ndarray]:
+    """
+    Hold every chance within config.MODEL_PROBABILITY_BOUNDS, as model mode holds it.
+
+    Args:
+        told (Mapping[Run, np.ndarray]): Each model's forecasts.
+
+    Returns:
+        dict[Run, np.ndarray]: The same, none below or above the bounds.
+    """
     return {run: np.clip(chances, *config.MODEL_PROBABILITY_BOUNDS)
             for run, chances in told.items()}
+
+
+def with_average(told: Mapping[Run, np.ndarray]) -> dict[Run, np.ndarray]:
+    """
+    Add the plain average of the four changed models, seed by seed.
+
+    Each seed's four models are averaged as a final file of the average
+    does it, before any chance is held within the bounds.
+
+    Args:
+        told (Mapping[Run, np.ndarray]): The four's forecasts, as
+            make_forecasts gives them, one row per seed.
+
+    Returns:
+        dict[Run, np.ndarray]: The same, then AVERAGE_RUN's.
+    """
+    four = [told[(TOGETHER, kind)] for kind in config.MODEL_KINDS]
+    # The bot's own way of averaging, which its saved file uses too
+    return {**told, AVERAGE_RUN: model_wrappers.plain_average(four)}
 
 
 # ── Scoring ───────────────────────────────────────────────────────────────────
@@ -585,18 +631,18 @@ class Scores:
             paid was ranked above every one that lost, 0 for a coin; None
             when every pair had one result.
         average_gap (float): Its average forecast less the share that paid.
-        against (dict[str, weight_test.Range]): Each of RIVALS -> its log
-            loss less theirs, below 0 when it did better.
+        against (dict[object, weight_test.Range]): Each rival -> its log loss
+            less theirs, below 0 when it did better.
     """
     log_loss: float
     brier: float
     ranking: float | None
     average_gap: float
-    against: dict[str, "weight_test.Range"]
+    against: dict[object, "weight_test.Range"]
 
 
 def score_all(hours: "model_lab.YardstickHours", chances: Mapping[object, np.ndarray],
-              bought: np.ndarray) -> dict[object, Scores]:
+              bought: np.ndarray, rivals: Sequence[object] = RIVALS) -> dict[object, Scores]:
     """
     Score every forecast on the same purchases.
 
@@ -606,8 +652,9 @@ def score_all(hours: "model_lab.YardstickHours", chances: Mapping[object, np.nda
     Args:
         hours (model_lab.YardstickHours): The hours.
         chances (Mapping): Name -> its forecasts, one row per seed and one
-            column per hour. It must hold RIVALS.
+            column per hour. It must hold every rival.
         bought (np.ndarray): The purchases, as places in hours.
+        rivals (Sequence[object]): The forecasts each one is compared with.
 
     Returns:
         dict: Name -> its scores.
@@ -627,7 +674,7 @@ def score_all(hours: "model_lab.YardstickHours", chances: Mapping[object, np.nda
             ranking=None if None in areas else float(2 * np.mean(areas) - 1),
             average_gap=float(told.mean() - paid.mean()),
             against={rival: range_of(events.mean(bought, losses[name] - losses[rival]),
-                                     DECIDING_LEVEL) for rival in RIVALS})
+                                     DECIDING_LEVEL) for rival in rivals})
     return found
 
 
@@ -740,6 +787,53 @@ def reasons_against(scores: Scores, own: Own, purchases: int, tries: int) -> lis
     return found
 
 
+def try_facts(name: str, inputs: Inputs, months: Sequence[date]) -> dict:
+    """
+    List what makes a try the one it is.
+
+    Args:
+        name (str): "main" or "average".
+        inputs (Inputs): What the test reads.
+        months (Sequence[date]): The months tested.
+
+    Returns:
+        dict: Its name, months, last day of data and training settings.
+    """
+    return {"try": name, "months": [f"{months[0]:%Y-%m}", f"{months[-1]:%Y-%m}"],
+            "last_day_of_data": inputs.db.data_through.isoformat(),
+            "training": repr(replace(inputs.base, **versions()[TOGETHER].settings))}
+
+
+def check_main_try(folder: Path, facts: dict, digest: str) -> None:
+    """
+    Stop unless the main try passed on these months, this database and this training.
+
+    The average is only worth a try of its own on top of a model that beat
+    the price.
+
+    Args:
+        folder (Path): The test's folder.
+        facts (dict): The main try's facts, as they would be now (try_facts).
+        digest (str): The database copy's SHA-256.
+
+    Raises:
+        AccuracyTestError: If it has no answer yet, was another try or did
+            not pass.
+    """
+    try:
+        answer = json.loads((folder / MAIN_ANSWER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        answer = {}
+    if answer.get("facts") != facts or answer.get("database") != digest:
+        raise AccuracyTestError(
+            "the average is tried only after the main try has passed on the same months and the "
+            "same data, and that has not been run. Run this command without --average first")
+    if answer.get("passed") is not True:
+        raise AccuracyTestError(
+            "the main try did not pass, so the average is not tried. Keep the simple rule, and "
+            "leave the switches off")
+
+
 def count_tries(folder: Path, facts: dict) -> int:
     """
     Record this try and count how many the same past months have now had.
@@ -778,12 +872,13 @@ def name_of(forecast: object) -> str:
     return config.MODEL_YARDSTICK_NAMES[forecast]
 
 
-def scores_lines(scores: Mapping[object, Scores]) -> list[str]:
+def scores_lines(scores: Mapping[object, Scores], rivals: Sequence[object] = RIVALS) -> list[str]:
     """
     Lay out every forecast's scores on the shared purchases.
 
     Args:
         scores (Mapping[object, Scores]): score_all's answer.
+        rivals (Sequence[object]): The forecasts each one was compared with.
 
     Returns:
         list[str]: A Markdown table's lines.
@@ -793,13 +888,63 @@ def scores_lines(scores: Mapping[object, Scores]) -> list[str]:
         return (f"{weight_test.shown(told.value, '+.4f')} "
                 f"({weight_test.shown_range(told, '+.4f')})")
 
+    headings = {"price": "Against the price", "month_k": "Against the monthly k",
+                FOREST_RUN: "Against the random forest"}
     return weight_test.table(
-        ["Forecast", "Log loss", "Against the price", "Against the monthly k", "Brier score",
+        ["Forecast", "Log loss", *(headings[rival] for rival in rivals), "Brier score",
          "Ranking", "Forecast − result, points"],
         ([name_of(name), f"{one.log_loss:.4f}",
-          *("–" if name == rival else cells(one.against[rival]) for rival in RIVALS),
+          *("–" if name == rival else cells(one.against[rival]) for rival in rivals),
           f"{one.brier:.4f}", weight_test.shown(one.ranking, "+.2f"),
           f"{one.average_gap * 100:+.1f}"] for name, one in scores.items()))
+
+
+def tries_line(tries: int) -> str:
+    """
+    Say how many tries the same past months have had.
+
+    Args:
+        tries (int): The tries used, this one included.
+
+    Returns:
+        str: A sentence.
+    """
+    return (f"Tries used so far on these months: {tries} of {TRY_LIMIT}: "
+            f"{', '.join(EARLIER_TRIES)}, and {tries - len(EARLIER_TRIES)} here.")
+
+
+def own_lines(own: Mapping[Run, Own], purchases: int, shared_profit: float, shared_cash: float
+              ) -> list[str]:
+    """
+    Lay out what each model would have bought itself, below the shared purchases.
+
+    Args:
+        own (Mapping[Run, Own]): Each model's purchases and their figures.
+        purchases (int): How many shared purchases there are.
+        shared_profit (float): Their profit per dollar.
+        shared_cash (float): What the cash replay of them ends with.
+
+    Returns:
+        list[str]: The section's Markdown lines.
+    """
+    shown, shown_range = weight_test.shown, weight_test.shown_range
+    return ["## What each model would have bought itself", "",
+            "The same rules, with the model's own chance in place of your k's. This can stop a "
+            "winner, never make one. Profit is for each dollar spent, after fees, and its ranges "
+            f"cover {PROFIT_LEVEL:.0%} of the redraws. The last column follows "
+            f"${weight_test.START_CASH:,.0f} through the purchases, sized as the bot sizes them, "
+            "with no limit on how many contracts were for sale.", "",
+            *weight_test.table(
+                ["Picked by", "Purchases", "Profit per $1", "Against the shared ones",
+                 "Cash at the end"],
+                [["Your saved k (the shared ones)", f"{purchases:,}",
+                  shown(shared_profit, "+.1%"), "–", f"${shared_cash:,.0f}"],
+                 *([name_of(run), f"{np.mean([len(one) for one in found.purchases]):,.0f}",
+                    f"{shown(found.profit.value, '+.1%')} "
+                    f"({shown_range(found.profit, '+.1%')})",
+                    f"{shown(found.against.value, '+.1%')} "
+                    f"({shown_range(found.against, '+.1%')})", f"${found.cash:,.0f}"]
+                   for run, found in own.items())])]
 
 
 def main_report(*, scores: Mapping[object, Scores], rest: Mapping[object, Scores] | None,
@@ -827,7 +972,6 @@ def main_report(*, scores: Mapping[object, Scores], rest: Mapping[object, Scores
     Returns:
         str: Markdown.
     """
-    shown, shown_range = weight_test.shown, weight_test.shown_range
     passed = not against
     lines = ["# Do the changed models beat Kalshi's price?", "",
              "**Yes: the random forest with changes 1, 2 and 4 passes.**" if passed else
@@ -837,13 +981,14 @@ def main_report(*, scores: Mapping[object, Scores], rest: Mapping[object, Scores
         lines += ["It covers only pairs your saved rules would buy, so trade it only with Model "
                   f"rules on \"My rules\". First wait for about {NEW_EVENTS} newly settled events, "
                   f"roughly {NEW_PURCHASES} purchases, and check it on those by adding "
-                  f"`--new-since {today}` to this command.", ""]
+                  f"`--new-since {today}` to this command.", "",
+                  "Before that, the average of the four changed models may be tried, by adding "
+                  "`--average` to this command. That is another try.", ""]
     else:
         lines += ["That is the expected answer. On made-up data with about 150 purchases, even a "
                   "model that knew something modest the price missed passed only about 6 times in "
                   "100.", ""]
-    lines += [f"Tries used so far on these months: {tries} of {TRY_LIMIT}: "
-              f"{', '.join(EARLIER_TRIES)}, and {tries - len(EARLIER_TRIES)} here.",
+    lines += [tries_line(tries),
               f"Tested on {months[0]:%B %Y} to {months[-1]:%B %Y}, on {purchases:,} purchases.", "",
               "## On the shared purchases", "",
               "Your saved settings with their single k picked these purchases, one for each event, "
@@ -857,26 +1002,66 @@ def main_report(*, scores: Mapping[object, Scores], rest: Mapping[object, Scores
               f"{first_hour:,} of the purchases were made in the test's first live run hour, when "
               "every event already running could be bought at once. These scores leave them out.",
               "", *(scores_lines(rest) if rest else ["Fewer than two purchases are left.", ""]),
-              "## What each model would have bought itself", "",
-              "The same rules, with the model's own chance in place of your k's. This can stop a "
-              "winner, never make one. Profit is for each dollar spent, after fees, and its ranges "
-              f"cover {PROFIT_LEVEL:.0%} of the redraws. The last column follows "
-              f"${weight_test.START_CASH:,.0f} through the purchases, sized as the bot sizes them, "
-              "with no limit on how many contracts were for sale.", "",
-              *weight_test.table(
-                  ["Picked by", "Purchases", "Profit per $1", "Against the shared ones",
-                   "Cash at the end"],
-                  [["Your saved k (the shared ones)", f"{purchases:,}",
-                    shown(shared_profit, "+.1%"), "–", f"${shared_cash:,.0f}"],
-                   *([name_of(run), f"{np.mean([len(one) for one in found.purchases]):,.0f}",
-                      f"{shown(found.profit.value, '+.1%')} "
-                      f"({shown_range(found.profit, '+.1%')})",
-                      f"{shown(found.against.value, '+.1%')} "
-                      f"({shown_range(found.against, '+.1%')})", f"${found.cash:,.0f}"]
-                     for run, found in own.items())]),
+              *own_lines(own, purchases, shared_profit, shared_cash),
               "## What it ran on", "",
               *weight_test.table(["Fact", "Value"], facts.items())]
     return "\n".join(lines)
+
+
+def average_report(*, scores: Mapping[object, Scores], own: Mapping[Run, Own],
+                   shared_profit: float, shared_cash: float, against: Sequence[str],
+                   purchases: int, months: Sequence[date], tries: int,
+                   facts: Mapping[str, str], today: date) -> tuple[str, str]:
+    """
+    Decide between the average and the random forest, and write the report.
+
+    The average must pass the main try's rules and clearly beat the changed
+    random forest as well: the whole range of their difference must be below
+    zero.
+
+    Args:
+        scores (Mapping[object, Scores]): Every forecast's scores, compared
+            with RIVALS and FOREST_RUN.
+        own (Mapping[Run, Own]): What each model would have bought itself.
+        shared_profit (float): The shared purchases' profit per dollar.
+        shared_cash (float): What the cash replay of them ends with.
+        against (Sequence[str]): The rules the average breaks.
+        purchases (int): How many shared purchases there are.
+        months (Sequence[date]): The months tested.
+        tries (int): The tries used, this one included.
+        facts (Mapping[str, str]): What the test ran on.
+        today (date): The day of this run, which the later check needs.
+
+    Returns:
+        tuple[str, str]: The answer in a line, and the report in Markdown.
+    """
+    beside = scores[AVERAGE_RUN].against[FOREST_RUN]
+    told = weight_test.shown_range(beside, "+.4f")
+    if not against and beside.worse:
+        answer = "use the average of the four changed models"
+        lines = ["**Use the average.** It passes, and it clearly beat the random forest: the whole "
+                 f"range of the difference in log loss is below 0, {told}.", "",
+                 "It covers only pairs your saved rules would buy, so trade it only with Model "
+                 f"rules on \"My rules\". First wait for about {NEW_EVENTS} newly settled events, "
+                 f"roughly {NEW_PURCHASES} purchases, and check it on those by adding "
+                 f"`--new-since {today}` to this command.", ""]
+    else:
+        answer = "keep the changed random forest"
+        lines = ["**Keep the random forest.** The average "
+                 + ("does not pass." if against else "passes, but it did not clearly beat the "
+                    "random forest: the whole range of the difference in log loss must be below "
+                    f"0, and it is {told}."), "",
+                 *(f"- {reason}" for reason in against), *([""] if against else [])]
+    return answer, "\n".join([
+        "# Is the average of the four models better still?", "", *lines, tries_line(tries),
+        f"Tested on {months[0]:%B %Y} to {months[-1]:%B %Y}, on {purchases:,} purchases, the main "
+        "try's own.", "", "## On the shared purchases", "",
+        f"Each of the four models was trained {SEED_COUNT} times, and each average is made from "
+        "the four trained with the same seed. A difference below 0 beat that forecast. Its range, "
+        f"in brackets, is the middle {DECIDING_LEVEL:.2%} of {DRAWS:,} redraws of whole events.",
+        "", *scores_lines(scores, (*RIVALS, FOREST_RUN)),
+        *own_lines(own, purchases, shared_profit, shared_cash), "## What it ran on", "",
+        *weight_test.table(["Fact", "Value"], facts.items())])
 
 
 def write_purchases(path: Path, hours: "model_lab.YardstickHours",
@@ -984,13 +1169,14 @@ def run_main(inputs: Inputs, folder: Path, digest: str, workers: int, first: dat
         str: The answer, in a line.
     """
     # An earlier run's results go before anything new is written
-    for name in (PURCHASES_NAME, MAIN_REPORT):
+    for name in (PURCHASES_NAME, MAIN_REPORT, MAIN_ANSWER):
         (folder / name).unlink(missing_ok=True)
     hours, settings = live_hours(inputs, first, last), inputs.settings
     shared = shared_purchases(hours, settings)
     wanted = {(version, kind): seeds_of(version, kind) for version in versions()
               for kind in (DECIDER, *(kind for kind in config.MODEL_KINDS if kind != DECIDER))}
-    trained = make_forecasts(inputs, hours, wanted, folder / FORECASTS_NAME, digest, workers)
+    trained = within_bounds(make_forecasts(inputs, hours, wanted, folder / FORECASTS_NAME, digest,
+                                           workers))
 
     logger.info("Scoring %s purchases", f"{len(shared):,}")
     chances = {**simple_forecasts(hours, settings), **trained}
@@ -1001,12 +1187,9 @@ def run_main(inputs: Inputs, folder: Path, digest: str, workers: int, first: dat
     early = hours.ts[shared] == hours.ts.min()
     later = shared[~early]
     months = [hours.months[number] for number in np.unique(hours.month)]
-    decider = (TOGETHER, DECIDER)
-    tries = count_tries(folder, {
-        "try": "main", "months": [f"{months[0]:%Y-%m}", f"{months[-1]:%Y-%m}"],
-        "last_day_of_data": inputs.db.data_through.isoformat(),
-        "training": repr(replace(inputs.base, **versions()[TOGETHER].settings))})
-    against = reasons_against(scores[decider], own[decider], len(shared), tries)
+    this_try = try_facts("main", inputs, months)
+    tries = count_tries(folder, this_try)
+    against = reasons_against(scores[FOREST_RUN], own[FOREST_RUN], len(shared), tries)
     write_purchases(folder / PURCHASES_NAME, hours, chances, {
         "saved k": shared, **{f"{'-'.join(run)} {number}": places for run, found in own.items()
                               for number, places in enumerate(found.purchases, 1)}})
@@ -1015,13 +1198,88 @@ def run_main(inputs: Inputs, folder: Path, digest: str, workers: int, first: dat
         shared_profit=float((hours.paid / hours.break_even - 1)[shared].mean()),
         shared_cash=weight_test.replay(rows, chances["saved_k"][0], shared, settings.size_cap),
         against=against, purchases=len(shared), first_hour=int(early.sum()), months=months,
-        tries=tries, today=datetime.now(UTC).date(),
-        facts={"Last day of data": inputs.db.data_through.isoformat(),
-               "Pairs": f"{len(inputs.db.pair_id):,}", "Database SHA-256": digest,
-               **config.installed_model_libraries()}), encoding="utf-8")
+        tries=tries, today=datetime.now(UTC).date(), facts=ran_on(inputs, digest)),
+        encoding="utf-8")
+    # Kept last, for --average: only a finished try has an answer
+    (folder / MAIN_ANSWER).write_text(json.dumps(
+        {"passed": not against, "facts": this_try, "database": digest}, indent=2) + "\n",
+        encoding="utf-8")
     logger.info("Tries used: %d of %d", tries, TRY_LIMIT)
     return ("the changed random forest does not pass" if against else
             "the changed random forest passes")
+
+
+def ran_on(inputs: Inputs, digest: str) -> dict[str, str]:
+    """
+    List what a try ran on, for its report.
+
+    Args:
+        inputs (Inputs): What the test reads.
+        digest (str): The database copy's SHA-256.
+
+    Returns:
+        dict[str, str]: Each fact's name -> its value.
+    """
+    return {"Last day of data": inputs.db.data_through.isoformat(),
+            "Pairs": f"{len(inputs.db.pair_id):,}", "Database SHA-256": digest,
+            **config.installed_model_libraries()}
+
+
+# ── The average of the four ───────────────────────────────────────────────────
+
+def run_average(inputs: Inputs, folder: Path, digest: str, workers: int, first: date, last: date
+                ) -> str:
+    """
+    Try the plain average of the four changed models, once the main try has passed.
+
+    Every model is trained with the same seeds. The random forest's
+    forecasts are the main try's own, kept in the same folder.
+
+    Args:
+        inputs (Inputs): What the test reads.
+        folder (Path): The test's folder.
+        digest (str): The database copy's SHA-256.
+        workers (int): How many months to train at once.
+        first (date): The first month's first day.
+        last (date): The last month's.
+
+    Returns:
+        str: The answer, in a line.
+
+    Raises:
+        AccuracyTestError: If the main try did not pass on the same months
+            and data.
+    """
+    hours, settings = live_hours(inputs, first, last), inputs.settings
+    months = [hours.months[number] for number in np.unique(hours.month)]
+    check_main_try(folder, try_facts("main", inputs, months), digest)
+    for name in (AVERAGE_PURCHASES_NAME, AVERAGE_REPORT):
+        (folder / name).unlink(missing_ok=True)
+    shared = shared_purchases(hours, settings)
+    trained = within_bounds(with_average(make_forecasts(
+        inputs, hours, {(TOGETHER, kind): SEED_COUNT for kind in config.MODEL_KINDS},
+        folder / FORECASTS_NAME, digest, workers)))
+
+    logger.info("Scoring %s purchases", f"{len(shared):,}")
+    chances = {**simple_forecasts(hours, settings), **trained}
+    scores = score_all(hours, chances, shared, (*RIVALS, FOREST_RUN))
+    rows = rows_of(hours)
+    own = {run: own_purchases(hours, settings, told, shared, rows)
+           for run, told in trained.items()}
+    tries = count_tries(folder, try_facts("average", inputs, months))
+    write_purchases(folder / AVERAGE_PURCHASES_NAME, hours, chances, {
+        "saved k": shared, **{f"{'-'.join(run)} {number}": places for run, found in own.items()
+                              for number, places in enumerate(found.purchases, 1)}})
+    answer, report = average_report(
+        scores=scores, own=own,
+        shared_profit=float((hours.paid / hours.break_even - 1)[shared].mean()),
+        shared_cash=weight_test.replay(rows, chances["saved_k"][0], shared, settings.size_cap),
+        against=reasons_against(scores[AVERAGE_RUN], own[AVERAGE_RUN], len(shared), tries),
+        purchases=len(shared), months=months, tries=tries, today=datetime.now(UTC).date(),
+        facts=ran_on(inputs, digest))
+    (folder / AVERAGE_REPORT).write_text(report, encoding="utf-8")
+    logger.info("Tries used: %d of %d", tries, TRY_LIMIT)
+    return answer
 
 
 # ── The blend, which trains nothing ───────────────────────────────────────────
@@ -1220,9 +1478,9 @@ def new_event_lines(hours: "model_lab.YardstickHours", scores: Mapping[object, S
 
 
 def run_new(inputs: Inputs, folder: Path, digest: str, workers: int, first: date, last: date,
-            day: date) -> str:
+            day: date, average: bool = False) -> str:
     """
-    Score the changed random forest on events settled after a day, and write the report.
+    Score the changed random forest, or the average, on events settled after a day.
 
     Only months in which such an event could be bought are trained. This is
     not a try: it can only stop a version that has already passed.
@@ -1234,7 +1492,9 @@ def run_new(inputs: Inputs, folder: Path, digest: str, workers: int, first: date
         workers (int): How many months to train at once.
         first (date): The first month's first day.
         last (date): The last month's.
-        day (date): The day of the main try.
+        day (date): The day of the try that passed.
+        average (bool): Whether to judge the average of the four changed
+            models instead of the random forest.
 
     Returns:
         str: The answer, in a line.
@@ -1246,9 +1506,11 @@ def run_new(inputs: Inputs, folder: Path, digest: str, workers: int, first: date
     # Only the hours bought need a forecast, and only their months a model
     hours = only(hours, np.isin(np.arange(len(hours.ts)), bought))
     bought = np.arange(len(hours.ts))
-    decider = (TOGETHER, DECIDER)
-    trained = make_forecasts(inputs, hours, {decider: SEED_COUNT}, folder / NEW_FORECASTS_NAME,
-                             digest, workers)
+    decider = AVERAGE_RUN if average else FOREST_RUN
+    wanted = [(TOGETHER, kind) for kind in config.MODEL_KINDS] if average else [FOREST_RUN]
+    trained = make_forecasts(inputs, hours, dict.fromkeys(wanted, SEED_COUNT),
+                             folder / NEW_FORECASTS_NAME, digest, workers)
+    trained = within_bounds(with_average(trained) if average else trained)
     chances = {**simple_forecasts(hours, inputs.settings), **trained}
     safe, lines = new_event_lines(hours, score_all(hours, chances, bought), decider,
                                   trained[decider], bought, day)
@@ -1310,11 +1572,12 @@ def run_test(args: argparse.Namespace) -> tuple[str, Path]:
     logger.info("Data through %s, SHA-256 %s", inputs.db.data_through, digest)
     first = args.first_month or FIRST_MONTH
     if args.new_since is None:
-        return (run_main(inputs, folder, digest, args.workers, first,
-                         args.last_month or LAST_MONTH), folder / MAIN_REPORT)
+        run, report = (run_average, AVERAGE_REPORT) if args.average else (run_main, MAIN_REPORT)
+        return (run(inputs, folder, digest, args.workers, first, args.last_month or LAST_MONTH),
+                folder / report)
     # New events settle after the main try's months, so every tested month counts
     return (run_new(inputs, folder, digest, args.workers, first, args.last_month or date.max,
-                    args.new_since), folder / NEW_REPORT)
+                    args.new_since, args.average), folder / NEW_REPORT)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1350,8 +1613,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "(for information, not a try)")
     parts.add_argument("--new-since", type=date.fromisoformat, metavar="YYYY-MM-DD",
                        help="score the changed random forest only on events whose results came in "
-                            "after this day, the day of the main try")
+                            "after this day, the day of the try that passed")
+    parser.add_argument("--average", action="store_true",
+                        help="after the main try has passed: try the plain average of the four "
+                             "changed models (another try). With --new-since, score the average "
+                             "instead of the random forest")
     args = parser.parse_args(argv)
+    if args.average and args.blend_only:
+        parser.error("--average trains models and --blend-only trains none: use one of them")
     try:
         # Before anything is made: the folder below belongs to the code that was loaded
         refuse_other_code()

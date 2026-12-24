@@ -295,3 +295,67 @@ def test_a_saved_network_knows_its_columns_and_its_version(monkeypatch):
     monkeypatch.setattr(model_wrappers.EventStopNetwork, "VERSION", 2)
     with pytest.raises(model_wrappers.OtherVersionError, match="version 1 of EventStopNetwork"):
         pickle.loads(saved)
+
+
+# ── The average of the four ───────────────────────────────────────────────────
+
+class _Says:
+    """A stand-in model that gives every row one chance, and may refuse a list of columns."""
+
+    def __init__(self, chance: float, width: int = 3, problem: str | None = None) -> None:
+        self.chance, self.n_features_in_, self.problem = chance, width, problem
+
+    def predict_proba(self, inputs: np.ndarray) -> np.ndarray:
+        """The chance of losing, then of paying."""
+        return np.tile([1 - self.chance, self.chance], (len(inputs), 1))
+
+    def problem_with(self, columns) -> str | None:
+        """What it was told to say."""
+        return self.problem
+
+
+def _average(**changes) -> model_wrappers.EqualAverage:
+    """An average of four stand-ins, some of them changed."""
+    models = {"logit": _Says(0.2), "random_forest": _Says(0.4), "xgboost": _Says(0.9),
+              "neural_network": _Says(0.7), **changes}
+    return model_wrappers.EqualAverage({kind: model for kind, model in models.items()
+                                        if model is not None}, _COLUMNS).fit()
+
+
+def test_the_average_counts_each_model_the_same():
+    average = _average()
+    told = average.predict_proba(np.zeros((5, 3), dtype=np.float32))
+    assert told[:, 1] == pytest.approx([0.55] * 5) and told.sum(axis=1) == pytest.approx([1] * 5)
+    assert average.classes_.tolist() == [0, 1] and average.n_features_in_ == 3
+    assert average.problem_with(_COLUMNS) is None
+
+
+def test_one_model_without_a_number_leaves_the_average_without_one():
+    told = _average(xgboost=_Says(np.nan)).predict_proba(np.zeros((2, 3), dtype=np.float32))
+    assert np.isnan(told[:, 1]).all()
+
+
+@pytest.mark.parametrize(("changes", "columns", "words"), [
+    ({"xgboost": None}, _COLUMNS,
+     "averages logit, random_forest, neural_network, not the four kinds of model"),
+    ({}, _COLUMNS[::-1], "was built on other columns, or the same ones in another order"),
+    ({"xgboost": _Says(0.5, width=2)}, _COLUMNS, "holds a xgboost model that reads 2 columns"),
+    ({"logit": _Says(0.5, problem="looks elsewhere")}, _COLUMNS,
+     "holds a logit model that looks elsewhere"),
+])
+def test_an_average_that_does_not_fit_its_file_says_why(changes, columns, words):
+    assert words in _average(**changes).problem_with(columns)
+
+
+def test_an_average_of_nothing_is_refused():
+    with pytest.raises(ValueError, match="at least one model"):
+        model_wrappers.EqualAverage({}, _COLUMNS).fit()
+
+
+def test_a_saved_average_of_another_version_is_refused(monkeypatch):
+    import pickle
+    saved = pickle.dumps(_average())
+    assert pickle.loads(saved).columns == _COLUMNS
+    monkeypatch.setattr(model_wrappers.EqualAverage, "VERSION", 2)
+    with pytest.raises(model_wrappers.OtherVersionError, match="version 1 of EqualAverage"):
+        pickle.loads(saved)
