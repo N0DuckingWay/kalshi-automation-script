@@ -1811,7 +1811,8 @@ class TestModelsPage:
         # The same yields the backtest page's Sharpe and Sortino subtract, and the
         # file the live dashboard's Models tab reads
         assert kwargs == {"risk_free_rates": cli["risk_free"],
-                          "out_path": tmp_path / config.MODEL_PAGE_FILENAME}
+                          "out_path": tmp_path / config.MODEL_PAGE_FILENAME,
+                          "reports_dir": tmp_path / config.MODEL_ACCURACY_TEST_DIRNAME}
         assert kwargs["risk_free_rates"] is cli["risk_free"]
         messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
         written = messages.index(
@@ -1906,6 +1907,7 @@ class TestModelsPage:
         assert results is cli["dashboard"][1]["sweep"].models
         assert kwargs["risk_free_rates"] is cli["risk_free"]
         assert kwargs["out_path"] == backtest.PROJECT_ROOT / config.MODEL_PAGE_FILENAME
+        assert kwargs["reports_dir"] == backtest.PROJECT_ROOT / config.MODEL_ACCURACY_TEST_DIRNAME
 
     def test_the_rebuild_honours_no_model_page(self, rebuild, monkeypatch):
         rebuild["pages"].clear()

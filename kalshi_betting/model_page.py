@@ -12,7 +12,7 @@ Purpose:
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.
 
-    The page has eight sections. The first, "Models and your saved settings",
+    The page has ten sections. The first, "Models and your saved settings",
     has two menus, From (the first day of a tested month) and Rows (all
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
@@ -20,9 +20,13 @@ Purpose:
     table that say what was counted and what every column ran with, a second,
     shorter table of each model buying only the pairs the saved settings' own
     rules allow (or why there is none), and two
-    charts side by side (account value and profit). Below it come "Models
+    charts side by side (account value and profit). Below it come "Training
+    choices" (how the models on the page were trained, beside how config.py
+    would train them now), "Models
     against the Kalshi price" (every model and three simple forecasts scored on
-    the same purchases and hours, beside the price's own forecast), "Old events
+    the same purchases and hours, beside the price's own forecast), "Accuracy
+    tests" (the reports scripts/model_accuracy_test.py wrote, when there are
+    any: changed models on past purchases), "Old events
     against new events" (each month's model on the hours it learned from and on
     the new month, which shows a model that memorized its events), "Hourly
     entry check" (would each model have bought a pair at some hour, and did
@@ -84,11 +88,15 @@ Notes:
       a title attribute and Plotly's text included.
     - The page is written beside its final name and renamed into place, in a
       folder that must already exist.
-    - The eight sections are the rows of _SECTIONS, in page order, each with
+    - When the models on the page were trained with other choices than config.py
+      holds now, a warning under the title says so. A page is a file, so this
+      compares with the settings as they were when the page was built.
+    - The ten sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
       first has menus; the rest are plain tables, notes and one chart. A
       page with no tested month builds only the sections marked
-      without_views: the first (which says no month was tested) and the last
+      without_views: the first (which says no month was tested), "Accuracy
+      tests" (whose reports come from a test of its own) and the last
       (which still lists the kinds of model with no results).
     - To add a section: write build(ctx, reg) -> str, add its _Section to
       _SECTIONS in page order and, if it has no use for a page with no
@@ -100,9 +108,10 @@ import logging
 import math
 import numbers
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -129,10 +138,12 @@ NOTHING_TESTED = "No month was tested, so there are no results to compare."
 NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
 
 # The sections, in page order: each has an id ("sec-<id>") and a heading. All
-# eight are listed here so each id and heading has one definition; _SECTIONS says
+# ten are listed here so each id and heading has one definition; _SECTIONS says
 # which of them the page builds
 SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
+SEC_CHOICES, HEADING_CHOICES = "choices", "Training choices"
 SEC_PRICE, HEADING_PRICE = "price", "Models against the Kalshi price"
+SEC_TESTS, HEADING_TESTS = "tests", "Accuracy tests"
 SEC_LEARNED, HEADING_LEARNED = "learned", "Old events against new events"
 SEC_ENTRY, HEADING_ENTRY = "entry", "Hourly entry check"
 SEC_CALIBRATION, HEADING_CALIBRATION = "calibration", "Calibration"
@@ -458,6 +469,32 @@ LEFT_OUT_NOTE = ("For each tested month, these pairs' later deadline passed at l
                  "it settled.")
 YES_NO = {True: "Yes", False: "No"}
 
+# Training choices
+CHOICES_LEAD = ("How the models on this page were trained, beside your settings when the page was "
+                "built. Only a new backtest gives results for changed settings.")
+CHOICES_HEADERS = ("Choice", "These results", "Your settings")
+CHOICES_STALE = ("These results are out of date. Your training settings have changed since these "
+                 "models were trained: {what}. Run a full backtest to update this page.")
+CHOICES_CHANGED = "{name}, was \u201c{then}\u201d, now \u201c{now}\u201d"
+CHOICES_START = ("Starts from", "Nothing", "Kalshi's price")
+CHOICES_CALIBRATED = ("Calibrated on", "Newest events", "Every event")
+CHOICES_SETTINGS = ("Model settings", "Standard", "Simpler, for few events")
+CHOICES_AVERAGE = ("Average of the four", "Off", "On")
+CHOICES_ROWS = "Training rows"
+CHOICES_ROW_LABELS = {"hour": "Every hour equal", "pair_planned": "One vote a pair",
+                      "pair_event_root": "One vote a pair, less if its event has more",
+                      "pair_event": "One vote a pair, shared by its event",
+                      "pair_capped": "A few rows a pair",
+                      "pair_leaf": "One vote a pair, larger forest leaves"}
+
+# Accuracy tests
+TESTS_LEAD = ("Tests of changed models on past purchases, newest first. They are separate from "
+              "the backtest: the figures above and below come from the models as they are trained "
+              "now, and these can cover other months and changes that are switched off.")
+TESTS_EMPTY = "No accuracy test has been run, so there is nothing to show here."
+TESTS_WRITTEN = "Written {day}"
+TESTS_UNREADABLE = "The report {name} could not be read ({reason})."
+
 # How to read this page
 NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tested month on "
               "the pairs whose later deadline passed at least {days} days before that month "
@@ -466,8 +503,6 @@ NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tes
               "cover only hours in which the pair could be bought.")
 NOTES_NEWEST = "its newest events"
 NOTES_EVERY = "every event it learned from"
-NOTES_ROWS = "Every row counts equally"
-NOTES_PAIRS = "Each pair counts about once, however many hours it was open"
 NOTES_CHANGE = "Switched on when these models were trained: {what}"
 NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own simulator, "
                 "which buys new pairs at the weekly Monday 9am Pacific checkpoint. Every "
@@ -542,6 +577,8 @@ th.group { text-align: center; border-left: 1px solid #ffffff; }
 .chart-grid > div { min-width: 0; }
 @media (max-width: 899px) { .chart-grid { grid-template-columns: 1fr; } }
 .chart-one { max-width: 760px; }
+details { border: 1px solid #E0E0E0; border-radius: 4px; padding: 8px 12px; margin: 10px 0; }
+summary { cursor: pointer; font-size: 14px; line-height: 1.4; }
 ul.how { margin: 8px 0; padding-left: 22px; }
 ul.how li { font-size: 14px; line-height: 1.4; margin: 6px 0; }
 """
@@ -1016,6 +1053,8 @@ class _Build:
             kept so the month's two views share one reading.
         rules_money (dict[date, dict[str, dict]]): The same for the table of
             the models under the saved settings' own rules.
+        reports (Path | None): The folder the accuracy test writes its reports
+            to, or None for none.
         drew (bool): Whether a section drew a chart that is not in one of the
             menus' views, so the page must load Plotly even when no menu has
             a panel.
@@ -1026,6 +1065,7 @@ class _Build:
     starts: list[date]
     money: dict[date, dict[str, dict]] = field(default_factory=dict)
     rules_money: dict[date, dict[str, dict]] = field(default_factory=dict)
+    reports: Path | None = None
     drew: bool = False
 
 
@@ -1945,6 +1985,211 @@ def _price_section(ctx: _Build, reg: _Reg) -> str:
 
 # ── Old events against new events ──
 
+def _rows_choice(changes: tuple[str, ...]) -> str:
+    """
+    Find how much each training row counted.
+
+    Args:
+        changes (tuple[str, ...]): Names from config.MODEL_TRAINING_CHANGES.
+
+    Returns:
+        str: One of config.MODEL_ROW_WEIGHT_CHOICES.
+    """
+    if "sized_to_events" in changes:
+        # That change sets the row weights itself
+        return "pair_planned"
+    return next((name for name in changes if name in config.MODEL_ROW_WEIGHT_NOTES), "hour")
+
+
+def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
+    """
+    Put a set of training choices into words.
+
+    Args:
+        changes (tuple[str, ...]): Names from config.MODEL_TRAINING_CHANGES.
+
+    Returns:
+        list[tuple[str, str]]: Each choice's name and what was chosen, always
+            the same five in the same order.
+    """
+    def pick(texts: tuple[str, str, str], name: str) -> tuple[str, str]:
+        """
+        Give one on-or-off choice its words.
+
+        Args:
+            texts (tuple[str, str, str]): Its name, then its words when off and when on.
+            name (str): Its name in config.MODEL_CHANGES.
+
+        Returns:
+            tuple[str, str]: Its name and the words that apply.
+        """
+        return texts[0], texts[2 if name in changes else 1]
+
+    return [pick(CHOICES_START, "price_start"), pick(CHOICES_CALIBRATED, "all_events"),
+            pick(CHOICES_SETTINGS, "sized_to_events"),
+            (CHOICES_ROWS, CHOICES_ROW_LABELS[_rows_choice(changes)]),
+            pick(CHOICES_AVERAGE, "equal_average")]
+
+
+def _choices_compared(results: Any) -> list[tuple[str, str, str]]:
+    """
+    Set the choices the page's models were trained with beside today's settings.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        list[tuple[str, str, str]]: Each choice's name, what the models were
+            trained with, and what a training run would use now.
+    """
+    # What config.py is set to while this page is built, by the names training records
+    now = _choice_rows(config.model_training_changes_now())
+    return [(name, then, today) for (name, then), (_, today)
+            in zip(_choice_rows(results.changes), now, strict=True)]
+
+
+def _stale_note(results: Any) -> str:
+    """
+    Warn when the page's models were trained with other choices than today's settings.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: HTML for one warning naming the choices that differ, or "" when none does.
+    """
+    differ = [CHOICES_CHANGED.format(name=name, then=then, now=today)
+              for name, then, today in _choices_compared(results) if then != today]
+    return _note(CHOICES_STALE.format(what="; ".join(differ)), "warn") if differ else ""
+
+
+def _choices_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Training choices" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: a note and a table of the choices.
+    """
+    return _note(CHOICES_LEAD) + _table(
+        CHOICES_HEADERS, [list(row) for row in _choices_compared(ctx.results)])
+
+
+def _inline_html(text: str) -> str:
+    """
+    Write one line of a report, with its bold and code marks.
+
+    Args:
+        text (str): The line, in Markdown.
+
+    Returns:
+        str: HTML, with everything else in the line escaped.
+    """
+    marked = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", _esc(text))
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", marked)
+
+
+def _report_html(lines: list[str]) -> str:
+    """
+    Turn a report's Markdown into HTML.
+
+    It reads only what the accuracy test writes: "##" headings, "-" lists,
+    ">" notes, tables and plain lines. Anything else comes out as plain text.
+
+    Args:
+        lines (list[str]): The report's lines, without its title.
+
+    Returns:
+        str: The HTML.
+    """
+    parts, bullets, table = [], [], []
+
+    def finish() -> None:
+        """Write out the list or table that has just ended, if there is one."""
+        if bullets:
+            parts.append('<ul class="how">' + "".join(f"<li>{_inline_html(one)}</li>"
+                                                      for one in bullets) + "</ul>")
+        if table:
+            # The second line of a Markdown table only marks where its header ends
+            parts.append(_table(tuple(table[0]), table[2:]))
+        bullets.clear()
+        table.clear()
+
+    for line in (one.strip() for one in lines):
+        if line.startswith("|"):
+            if bullets:
+                finish()
+            table.append([cell.strip() for cell in line.strip("|").split("|")])
+            continue
+        if line.startswith("- "):
+            if table:
+                finish()
+            bullets.append(line[2:])
+            continue
+        finish()
+        if line.startswith("#"):
+            parts.append(f"<h3>{_inline_html(line.lstrip('#').strip())}</h3>")
+        elif line.startswith(">"):
+            parts.append(f'<p class="warn">{_inline_html(line[1:].strip())}</p>')
+        elif line:
+            parts.append(f"<p>{_inline_html(line)}</p>")
+    finish()
+    return "".join(parts)
+
+
+def _report_block(path: Path, shown: bool) -> str:
+    """
+    Draw one report, which opens and closes with a click.
+
+    Args:
+        path (Path): The report.
+        shown (bool): Whether it starts open.
+
+    Returns:
+        str: HTML: its title, its answer (its first bold words, when it has
+            any) and its day on the line always shown, then the report. One
+            warning when the file cannot be read.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        # The bot's own clock, so the page does not follow the computer's time zone
+        day = datetime.fromtimestamp(path.stat().st_mtime, UTC).astimezone(
+            config.SCHEDULED_RUN.zone()).date()
+    except (OSError, ValueError) as exc:
+        return _note(TESTS_UNREADABLE.format(name=path.name, reason=_one_line(exc)), "warn")
+    titles = [number for number, line in enumerate(lines) if line.startswith("# ")]
+    title = lines.pop(titles[0])[2:].strip() if titles else path.name
+    answer = next((found.group(0) for line in lines
+                   if (found := re.match(r"\*\*.+?\*\*", line))), "")
+    return (f"<details{' open' if shown else ''}><summary>{_esc(title)} {_inline_html(answer)} "
+            f'<span class="sub">{_esc(TESTS_WRITTEN.format(day=_full_day_text(day)))}</span>'
+            f"</summary>{_report_html(lines)}</details>")
+
+
+def _tests_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Accuracy tests" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: a note and every report in the accuracy
+            test's folder, newest first and the newest open; or one line
+            saying no test has been run.
+    """
+    found = [] if ctx.reports is None else sorted(
+        ctx.reports.glob("*.md"), key=lambda path: (-path.stat().st_mtime, path.name))
+    if not found:
+        return _note(TESTS_EMPTY)
+    return _note(TESTS_LEAD) + "".join(_report_block(path, number == 0)
+                                       for number, path in enumerate(found))
+
+
 def _learned_averages(checks: tuple) -> list[float | None]:
     """
     Average a model's log loss less the price's over every month's hours, for each set of hours.
@@ -2351,9 +2596,8 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
                      days=config.MODEL_LABEL_SETTLE_DAYS,
                      calibrated_on=NOTES_EVERY if "all_events" in results.changes
                      else NOTES_NEWEST,
-                     counted=NOTES_PAIRS if "sized_to_events" in results.changes
-                     else NOTES_ROWS),
-                 *(NOTES_CHANGE.format(what=config.MODEL_CHANGES[name])
+                     counted=config.MODEL_ROW_WEIGHT_NOTES[_rows_choice(results.changes)]),
+                 *(NOTES_CHANGE.format(what=config.MODEL_TRAINING_CHANGES[name])
                    for name in results.changes),
                  NOTES_MONDAY, NOTES_EVENTS.format(about=about))
         parts.append('<ul class="how">' + "".join(f"<li>{_esc(text)}</li>" for text in notes)
@@ -2374,12 +2618,14 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
 
 # The sections the page builds, in page order. A page with no tested month
 # builds only the sections marked without_views: the first, which says no
-# month was tested, and the last, which still lists the final model files and
+# month was tested, the accuracy tests, which have months of their own, and the last, which still lists the final model files and
 # the kinds of model with no results. Only the calibration section draws
 # nothing but charts, so it needs the chart library
 _SECTIONS: tuple[_Section, ...] = (
     _Section(SEC_COMPARE, HEADING_COMPARE, _compare_section, False, True),
+    _Section(SEC_CHOICES, HEADING_CHOICES, _choices_section, False, False),
     _Section(SEC_PRICE, HEADING_PRICE, _price_section, False, False),
+    _Section(SEC_TESTS, HEADING_TESTS, _tests_section, False, True),
     _Section(SEC_LEARNED, HEADING_LEARNED, _learned_section, False, False),
     _Section(SEC_ENTRY, HEADING_ENTRY, _entry_section, False, False),
     _Section(SEC_CALIBRATION, HEADING_CALIBRATION, _calibration_section, True, False),
@@ -2540,13 +2786,14 @@ def _tested_months(results: Any) -> list[date]:
                   if all((month, row_set) in results.views for row_set in config.MODEL_ROW_SETS))
 
 
-def _render(results: Any, risk_free: Any) -> str:
+def _render(results: Any, risk_free: Any, reports: Path | None) -> str:
     """
     Draw the whole page from results.
 
     Args:
         results (Any): The backtester.ModelResults, or None.
         risk_free (Any): The treasury.RiskFreeRates, or None.
+        reports (Path | None): The accuracy test's folder, or None.
 
     Returns:
         str: The page's HTML: a message for no results, or for results whose
@@ -2566,10 +2813,14 @@ def _render(results: Any, risk_free: Any) -> str:
         go = _plotly()
     except Exception:
         logging.warning("Models page: plotly could not be imported", exc_info=True)
-    ctx = _Build(results=results, risk_free=risk_free, go=go, starts=_tested_months(results))
+    ctx = _Build(results=results, risk_free=risk_free, go=go, starts=_tested_months(results),
+                 reports=reports)
     reg = _Reg()
     body = "".join(_section_html(section, ctx, reg) for section in _SECTIONS
                    if ctx.starts or section.without_views)
+    if ctx.starts:
+        # Above every figure, since it says they are not about today's settings
+        body = _stale_note(results) + body
     return _page_html(body, facts=_facts_line(results), script=reg.script_html(),
                       plotly=go is not None and (bool(reg.panels) or ctx.drew))
 
@@ -2608,7 +2859,7 @@ def _write_page(out: Path, text: str) -> Path:
 
 def build_model_page(results: "backtester.ModelResults | None", *,
                      risk_free_rates: "treasury.RiskFreeRates | None",
-                     out_path: Path | str) -> Path | None:
+                     out_path: Path | str, reports_dir: Path | None = None) -> Path | None:
     """
     Build the Models page from the models' results and write it.
 
@@ -2629,6 +2880,10 @@ def build_model_page(results: "backtester.ModelResults | None", *,
             yields the Sharpe and Sortino ratios subtract on the money in
             open trades; None subtracts nothing, and the page says so.
         out_path (Path | str): Where to write the page; its folder must exist.
+        reports_dir (Path | None): The folder scripts/model_accuracy_test.py
+            writes its reports to, whose .md files "Accuracy tests" shows. It
+            need not exist; None, or a folder with none, and the section says
+            that no test has been run.
 
     Returns:
         Path | None: The page's path, or None when it could not be written.
@@ -2636,7 +2891,7 @@ def build_model_page(results: "backtester.ModelResults | None", *,
     out: Path | None = None
     try:
         out = Path(out_path)
-        text = _render(results, risk_free_rates)
+        text = _render(results, risk_free_rates, reports_dir)
     except Exception as exc:
         logging.warning("Models page: the page could not be put together", exc_info=True)
         if out is None:

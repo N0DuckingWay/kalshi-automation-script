@@ -1966,9 +1966,7 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 # and needs scikit-learn 1.7 or later: before that its neural network takes no
 # weights. pyproject.toml allows 1.6, since "hour" passes none.
 # scripts/model_weight_test.py compares them on past purchases. The Models page
-# says every row counts equally whatever is set here (model_page.NOTES_ROWS),
-# unless MODEL_SIZED_TO_EVENTS is on, so that sentence has to change with this
-# value
+# says which one its models were trained with, in MODEL_ROW_WEIGHT_NOTES' words
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
@@ -1979,6 +1977,19 @@ MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
 # usual pair keeps about 6
 MODEL_PAIR_ROW_CAP = 16
+# What each choice of MODEL_ROW_WEIGHTS means, in the words the Models page uses
+# (model_page's "How to read this page", which adds the end of the sentence)
+MODEL_ROW_WEIGHT_NOTES: dict[str, str] = {
+    "hour": "Every row counts equally",
+    "pair_planned": "Each pair counts about once, however many hours it was open",
+    "pair_event_root": "Each pair counts about once, and less while other pairs on its event "
+                       "could be bought too",
+    "pair_event": "Each pair counts about once, shared with the other pairs on its event that "
+                  "could be bought at the same hour",
+    "pair_capped": f"Every kept row counts equally, with about {MODEL_PAIR_ROW_CAP} rows kept "
+                   "at most for each pair",
+    "pair_leaf": "Each pair counts about once, and each forecast of the random forest rests on "
+                 "more rows"}
 # Whether each model starts from Kalshi's own price. The price here is the
 # chance the month's single k gives a pair, 1 - k x its gap (model_lab.monthly_k).
 # With True, XGBoost and the logistic regression learn only what to add to that
@@ -2022,6 +2033,53 @@ MODEL_CHANGES: dict[str, str] = {
                        "hours it was open.",
     "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
                      "models' chances, each counting the same."}
+# Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
+# MODEL_ROW_WEIGHTS other than "hour", that choice's own name
+MODEL_TRAINING_CHANGES: dict[str, str] = {
+    **MODEL_CHANGES,
+    **{name: f"{note}." for name, note in MODEL_ROW_WEIGHT_NOTES.items() if name != "hour"}}
+
+
+def model_training_changes(*, price_start: bool, calibration: str, sized_to_events: bool,
+                           equal_average: bool, row_weights: str) -> tuple[str, ...]:
+    """
+    Name every way in which training differs from how it ships.
+
+    The one definition of these names: a training run records them with its
+    results (model_lab), and the Models page compares that record with the
+    settings as they are now (model_training_changes_now).
+
+    Args:
+        price_start (bool): MODEL_PRICE_START's value.
+        calibration (str): MODEL_CALIBRATION's.
+        sized_to_events (bool): MODEL_SIZED_TO_EVENTS'. While it is on it sets
+            the row weights itself, so they are not named beside it.
+        equal_average (bool): MODEL_EQUAL_AVERAGE's.
+        row_weights (str): MODEL_ROW_WEIGHTS'.
+
+    Returns:
+        tuple[str, ...]: Names from MODEL_TRAINING_CHANGES, in its order;
+            empty when training is as shipped.
+    """
+    on = {"price_start": price_start, "all_events": calibration == "all_events",
+          "sized_to_events": sized_to_events, "equal_average": equal_average,
+          row_weights: row_weights != "hour" and not sized_to_events}
+    return tuple(name for name in MODEL_TRAINING_CHANGES if on.get(name))
+
+
+def model_training_changes_now() -> tuple[str, ...]:
+    """
+    Name every way in which training would differ from how it ships if it ran now.
+
+    Returns:
+        tuple[str, ...]: model_training_changes' names for the settings above.
+    """
+    return model_training_changes(
+        price_start=MODEL_PRICE_START, calibration=MODEL_CALIBRATION,
+        sized_to_events=MODEL_SIZED_TO_EVENTS, equal_average=MODEL_EQUAL_AVERAGE,
+        row_weights=MODEL_ROW_WEIGHTS)
+
+
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings

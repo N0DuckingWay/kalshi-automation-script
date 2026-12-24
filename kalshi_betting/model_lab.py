@@ -506,7 +506,7 @@ class TrainingRun:
             config.MODEL_RANKINGS, or None for a model with no calibration.
             Shaped like the backtester's ModelResults.month_checks.
         changes (tuple[str, ...]): The changes to training that were switched
-            on, by their names in config.MODEL_CHANGES; () for none.
+            on, by their names in config.MODEL_TRAINING_CHANGES; () for none.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -747,12 +747,14 @@ class _Constants:
         List the changes to training that are switched on.
 
         Returns:
-            tuple[str, ...]: Their names, from config.MODEL_CHANGES and in its
-                order; empty when training is as shipped.
+            tuple[str, ...]: Their names, from config.MODEL_TRAINING_CHANGES
+                and in its order; empty when training is as shipped.
         """
-        on = {"price_start": self.price_start, "all_events": self.calibration == _ALL_EVENTS,
-              "sized_to_events": self.sized_to_events, "equal_average": self.equal_average}
-        return tuple(name for name, switched in on.items() if switched)
+        # The one definition, which the Models page compares today's settings by too
+        return config.model_training_changes(
+            price_start=self.price_start, calibration=self.calibration,
+            sized_to_events=self.sized_to_events, equal_average=self.equal_average,
+            row_weights=self.row_weights)
 
 
 def kinds_asked_for() -> tuple[str, ...]:

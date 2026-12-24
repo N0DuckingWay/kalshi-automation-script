@@ -117,6 +117,12 @@ def test_every_change_is_off_as_shipped():
     assert replace(off, calibration="all_events").changes == ("all_events",)
     assert replace(off, sized_to_events=True).changes == ("sized_to_events",)
     assert replace(off, equal_average=True).changes == ("equal_average",)
+    # How much each row counts is recorded too, unless the change that sets it itself is on
+    assert replace(off, row_weights="pair_leaf").changes == ("pair_leaf",)
+    assert replace(off, row_weights="pair_leaf", sized_to_events=True).changes == (
+        "sized_to_events",)
+    # What the Models page compares a run's record with
+    assert config.model_training_changes_now() == off.changes
     assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events",
                                          "equal_average"}
 
