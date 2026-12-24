@@ -5871,6 +5871,16 @@ class ModelResults:
         yardstick (ModelYardstick | None): Every trained kind compared with
             Kalshi's own price and two simple forecasts, over the whole test.
             None when no month was tested, or when it could not be worked out.
+        month_checks (dict[str, tuple]): By trained kind: one entry per
+            tested month, in month order, (month, learned, new month, new
+            events): how that month's model scored on the hours it learned
+            from, on the month's own hours, and on those of them whose event
+            it had no pair of in training. Each of the three is (hours,
+            events, the model's scores, Kalshi's price's scores on the same
+            hours): two counts, then two (log loss, Brier score, accuracy
+            ratio) tuples of floats, a score None when it cannot be worked
+            out. A model that beats the price on the hours it learned from
+            and not on new ones has memorized its events.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5891,6 +5901,7 @@ class ModelResults:
     held_rebalance: tuple | None = None
     rank_by: str | None = None
     yardstick: ModelYardstick | None = None
+    month_checks: dict[str, tuple] = field(default_factory=dict)
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6077,6 +6088,7 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
             else:
                 check(f"{name}[{kind!r}]", value, problems)
     _history_problems(results.history, trained, starts, problems)
+    _month_checks_problems(results.month_checks, trained, starts, problems)
     _settle_dropped_problems(results.settle_dropped, starts, problems)
     _model_dates_problems(results, trained, starts, problems)
     if results.rank_by is not None and results.rank_by not in RANK_BY_CHOICES:
@@ -6804,6 +6816,56 @@ def _history_problems(history: Any, trained: tuple[str, ...], starts: list[date]
         if listed != starts:
             problems.append(f"{where}: its months {[m.isoformat() for m in listed]} are not "
                             f"the tested months {[m.isoformat() for m in starts]} in order")
+
+
+def _month_checks_problems(checks: Any, trained: tuple[str, ...], starts: list[date],
+                           problems: list[str]) -> None:
+    """
+    Check month_checks: by trained kind, one well-formed entry per tested month, in order.
+
+    Args:
+        checks (Any): ModelResults.month_checks.
+        trained (tuple[str, ...]): The trained kinds.
+        starts (list[date]): The views' From months, earliest first.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(checks, dict):
+        problems.append(f"month_checks is a {type(checks).__name__}, not a dict")
+        return
+    # The log loss, the Brier score and the accuracy ratio: each one's least and most
+    bounds = ((0.0, math.inf), (0.0, 1.0), (-1.0, 1.0))
+
+    def scores_fit(scores: Any) -> bool:
+        """Whether these are three scores, each None or a float inside its bounds."""
+        return (isinstance(scores, tuple) and len(scores) == len(bounds)
+                and all(score is None or _is_figure(score, low, high)
+                        for score, (low, high) in zip(scores, bounds, strict=True)))
+
+    def part_fits(part: Any) -> bool:
+        """Whether this is one (hours, events, the model's scores, the price's scores) tuple."""
+        return (isinstance(part, tuple) and len(part) == 4 and _is_count(part[0])
+                and _is_count(part[1]) and part[1] <= part[0]
+                and scores_fit(part[2]) and scores_fit(part[3]))
+
+    for kind, months in checks.items():
+        where = f"month_checks[{kind!r}]"
+        if kind not in trained:
+            problems.append(f"month_checks names {kind!r}, which is not a trained kind")
+            continue
+        if not isinstance(months, tuple) or not all(
+                isinstance(entry, tuple) and len(entry) == 4 for entry in months):
+            problems.append(f"{where} is not a tuple of (month, learned, new month, new events) "
+                            f"tuples")
+            continue
+        if [entry[0] for entry in months] != starts:
+            problems.append(f"{where}: its months are not the tested months in order")
+        for month, *parts in months:
+            if not all(part_fits(part) for part in parts):
+                problems.append(f"{where}: {month!r} holds something other than (hours, events, "
+                                f"the model's scores, the price's scores) tuples in their bounds")
+            elif parts[2][0] > parts[1][0]:
+                problems.append(f"{where}: {month!r} counts more hours of new events than hours "
+                                f"in the month")
 
 
 def _settle_dropped_problems(settle_dropped: Any, starts: list[date],
@@ -23360,7 +23422,8 @@ def _model_results(
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
             not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
-            held_rebalance=held_rebalance, rank_by=rank_by, yardstick=yardstick)
+            held_rebalance=held_rebalance, rank_by=rank_by, yardstick=yardstick,
+            month_checks=dict(model_run.month_checks))
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:

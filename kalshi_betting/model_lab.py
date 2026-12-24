@@ -45,7 +45,8 @@ Purpose:
     single k (monthly_k: the share of the month's training pairs that lost
     divided by their average gap) and each test pair's deadlines,
     categories and tags, so the backtest can compare the models with
-    Kalshi's own price. The run scores each tested month (its accuracy ratio
+    Kalshi's own price, and each month's model's scores on the hours it
+    learned from, which show a model that memorized them. The run scores each tested month (its accuracy ratio
     and Brier score) with no ranges; forecast_metrics works out all six
     forecast scores with their 90% ranges for the backtest's views of the
     results (backtester._model_views, which backtester._model_results runs
@@ -364,6 +365,21 @@ _YARDSTICK_TABLES = (
   PRIMARY KEY (ticker_a, ticker_b)
 ) WITHOUT ROWID""",
 )
+# One row per month model (kind, tested month and key): how it scored on the
+# hours it learned from beside the hours it was tested on, each with Kalshi's
+# own price scored on the same hours (_scores_beside_price, as a JSON list).
+# learned is worked out once, when the model is trained or first read; new_month
+# and new_events are worked out again on every run, from the forecasts. Made only
+# where the file has none, since an earlier version wrote none
+_MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
+  kind TEXT NOT NULL,
+  month TEXT NOT NULL,
+  key TEXT NOT NULL,
+  learned TEXT NOT NULL,
+  new_month TEXT,
+  new_events TEXT,
+  PRIMARY KEY (kind, month, key)
+) WITHOUT ROWID"""
 
 
 # ── What a run returns ─────────────────────────────────────────────────────────
@@ -439,6 +455,15 @@ class TrainingRun:
         seconds (float): How long the run took.
         peak_mib (float | None): The process's peak memory by the end, in
             MiB; None when the system does not report it.
+        month_checks (dict[str, tuple]): By trained kind, one entry per
+            tested month in order: (month's first day, learned, new month,
+            new events). Each of the three is (hours, event groups, the
+            model's scores, Kalshi's price's scores), the scores in
+            YARDSTICK_SCORES' order, a score None where it cannot be worked
+            out. "learned" is over the hours the month's model learned from,
+            "new month" over its sampled test hours, and "new events" over
+            those of them on an event group with no pair in its training.
+            Shaped like the backtester's ModelResults.month_checks.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -459,6 +484,7 @@ class TrainingRun:
     finals_trained: tuple[str, ...] = ()
     seconds: float = 0.0
     peak_mib: float | None = None
+    month_checks: dict[str, tuple] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1136,6 +1162,51 @@ def compare_forecasts(forecasts: Mapping[str, np.ndarray], against: str, paid, g
                              for score in (*YARDSTICK_SCORES, "average_gap")},
                           "against": differences}
     return compared
+
+
+def _price_chance(gap: np.ndarray) -> np.ndarray:
+    """
+    Kalshi's own price read as a forecast: the chance each pair pays is 1 less its gap.
+
+    The same rule as config.time_series_profit_prob at a k of 1, for many
+    rows at once: a gap at or below 0 counts as 0.
+
+    Args:
+        gap (np.ndarray): float: each row's mid spread, in dollars.
+
+    Returns:
+        np.ndarray: float64 chances, 0 to 1 (NaN where the gap is).
+    """
+    return np.clip(1.0 - np.maximum(np.asarray(gap, dtype=np.float64), 0.0), 0.0, 1.0)
+
+
+def _scores_beside_price(p: np.ndarray, gap: np.ndarray, paid: np.ndarray, groups: np.ndarray
+                         ) -> tuple:
+    """
+    Score a model's forecasts and Kalshi's own price on the same hours, each hour alike.
+
+    An hour without a gap has no price to compare with, so it is left out of
+    both.
+
+    Args:
+        p (np.ndarray): float64: the model's forecasts.
+        gap (np.ndarray): float: each hour's mid spread, NaN where it has none.
+        paid (np.ndarray): bool: whether each hour's pair paid.
+        groups (np.ndarray): Each hour's event group.
+
+    Returns:
+        tuple: (hours, event groups, the model's scores, the price's scores),
+            each scores a tuple in YARDSTICK_SCORES' order, a score None
+            where it cannot be worked out.
+    """
+    scored = np.isfinite(gap)
+    p, paid, groups = p[scored], paid[scored].astype(bool), groups[scored]
+    bought = np.zeros(len(p), dtype=bool)
+    model, price = (_point_scores(chances, paid, bought)
+                    for chances in (p, _price_chance(gap[scored])))
+    return (int(len(p)), int(len(np.unique(groups))),
+            tuple(model[score] for score in YARDSTICK_SCORES),
+            tuple(price[score] for score in YARDSTICK_SCORES))
 
 
 # ── Reading the pair database ──────────────────────────────────────────────────
@@ -2857,8 +2928,9 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
     its kept forecasts and month records carry over; its test_rows table is
     renamed old_test_rows, for comparing each row's fingerprint, and a new,
     empty test_rows is made. Otherwise the build starts from empty tables.
-    Either way the yardstick's two tables are there and empty: a file an
-    earlier version wrote may have none.
+    Either way the yardstick's two tables are there and empty, and the month
+    models' checks are there with what the old file held: a file an earlier
+    version wrote may have none of the three.
     SQLite's journal is off: on any failure the whole temporary file is
     thrown away.
 
@@ -2893,7 +2965,7 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
         conn.execute(_TEST_ROWS_TABLE.replace("CREATE TABLE test_rows",
                                               "CREATE TABLE old_test_rows"))
     conn.execute(_TEST_ROWS_TABLE)
-    for statement in _YARDSTICK_TABLES:
+    for statement in (*_YARDSTICK_TABLES, _MONTH_CHECKS_TABLE):
         conn.execute(statement)
     # Both are filled afresh by every run, from the pair database
     conn.execute("DELETE FROM month_k")
@@ -3442,6 +3514,113 @@ def _store_forecasts(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows,
          for place, value in zip(places, p, strict=True)))
 
 
+def _learned_scores(model: Any, training: _TrainingSet, db: _Database) -> tuple:
+    """
+    Score a month's model on the hours it learned from, beside Kalshi's price.
+
+    The hours of the event groups kept back to calibrate it are left out:
+    the model did not learn from them. A model that does much better here
+    than on new events has memorized its events rather than found a rule.
+
+    Args:
+        model (Any): The fitted month model.
+        training (_TrainingSet): Its training rows.
+        db (_Database): The database's facts.
+
+    Returns:
+        tuple: _scores_beside_price's figures.
+    """
+    learned = ~training.held
+    inputs = training.inputs[learned]
+    return _scores_beside_price(
+        _forecast(model, inputs), inputs[:, training.plan.columns.index(_GAP_COLUMN)],
+        training.paid[learned], db.group[training.pair[learned]])
+
+
+def _kept_learned_scores(pconn: sqlite3.Connection, kind: str, month: str, key: str
+                         ) -> str | None:
+    """
+    Find a month model's scores on the hours it learned from, when a run has kept them.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        month (str): The tested month (YYYY-MM).
+        key (str): The month model's key.
+
+    Returns:
+        str | None: The scores as JSON (month_checks.learned). Returns None
+            if this month's model has none, as in a file an earlier version
+            wrote.
+    """
+    found = pconn.execute("SELECT learned FROM month_checks WHERE kind = ? AND month = ? "
+                          "AND key = ?", (kind, month, key)).fetchone()
+    return None if found is None else found[0]
+
+
+def _check_new_months(pconn: sqlite3.Connection, kind: str, months: list[date],
+                      seen: dict[date, set[str]]) -> None:
+    """
+    Score a kind's month models on the hours they were tested on, and keep it beside the rest.
+
+    Each month is scored twice on its sampled test hours: on every event, and
+    on the events with no pair in that model's training. An event can have
+    one pair settled early enough to train the model and another in the
+    month, and the model can look too good on the second.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        months (list[date]): The tested months.
+        seen (dict[date, set[str]]): Month -> the event groups with a pair in
+            its training, those kept back to calibrate included.
+    """
+    rows = pconn.execute(
+        "SELECT t.month, f.p, t.pair_paid, t.event_group, t.a_yes_ask, t.a_no_ask, t.b_yes_ask, "
+        "t.b_no_ask FROM forecasts AS f JOIN test_rows AS t ON t.ticker_a = f.ticker_a "
+        "AND t.ticker_b = f.ticker_b AND t.ts = f.ts "
+        "WHERE f.kind = ? AND t.test = 1 AND t.sampled = 1", (kind,)).fetchall()
+    month = np.array([row[0] for row in rows], dtype=object)
+    p = np.array([row[1] for row in rows], dtype=np.float64)
+    paid = np.array([row[2] for row in rows], dtype=bool)
+    group = np.array([row[3] for row in rows], dtype=object)
+    yes_a, no_a, yes_b, no_b = np.array([row[4:] for row in rows],
+                                        dtype=np.float64).reshape(-1, 4).T
+    # The one rule for a pair's gap, from its four asks
+    gap = config.time_series_mid_spread(yes_a, no_a, yes_b, no_b)
+    for start in months:
+        here = month == _month_text(start)
+        unseen = here & np.array([name not in seen[start] for name in group], dtype=bool)
+        found = [json.dumps(_scores_beside_price(p[part], gap[part], paid[part],
+                                                 group[part].astype(str)))
+                 for part in (here, unseen)]
+        pconn.execute("UPDATE month_checks SET new_month = ?, new_events = ? "
+                      "WHERE kind = ? AND month = ?", (*found, kind, _month_text(start)))
+
+
+def _month_checks(pconn: sqlite3.Connection, kind: str) -> tuple:
+    """
+    Read a kind's month checks back, as TrainingRun.month_checks holds them.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file, complete.
+        kind (str): The kind.
+
+    Returns:
+        tuple: One entry per tested month that has a check, in month order.
+    """
+    def part(text: str) -> tuple:
+        """One set of figures from its JSON list."""
+        hours, events, model, price = json.loads(text)
+        return hours, events, tuple(model), tuple(price)
+
+    return tuple(
+        (datetime.strptime(month, _MONTH_FORMAT).date(), part(learned), part(new), part(unseen))
+        for month, learned, new, unseen in pconn.execute(
+            "SELECT month, learned, new_month, new_events FROM month_checks WHERE kind = ? "
+            "ORDER BY month", (kind,)))
+
+
 # ── The run ────────────────────────────────────────────────────────────────────
 
 def _one_line(exc: BaseException) -> str:
@@ -3592,10 +3771,11 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
     Make the forecasts file agree with this run: drop what no longer applies, and list first buys.
 
     It removes everything of a kind with no results this run (its month
-    records, forecasts and final model record), the month records of months
-    no longer tested, every forecast whose row is no longer listed or whose
-    key is not its month model's key, and the old rows; then lists each
-    kind's first buys afresh from the forecasts, and writes the meta values.
+    records and checks, forecasts and final model record), the month records
+    of months no longer tested, every forecast whose row is no longer listed
+    or whose key is not its month model's key, every check of a month model
+    no longer listed, and the old rows; then lists each kind's first buys
+    afresh from the forecasts, and writes the meta values.
 
     Args:
         pconn (sqlite3.Connection): The forecasts file being built.
@@ -3605,7 +3785,7 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         kinds (Iterable[str]): The kinds with results this run (a final model).
     """
     kept = list(kinds)
-    for table in ("months", "forecasts", "finals"):
+    for table in ("months", "month_checks", "forecasts", "finals"):
         pconn.execute(f"DELETE FROM {table} WHERE kind NOT IN ({', '.join('?' * len(kept))})",
                       kept)
     tested = [_month_text(month) for month in months]
@@ -3616,6 +3796,10 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         "JOIN months AS m ON m.month = t.month WHERE t.ticker_a = forecasts.ticker_a "
         "AND t.ticker_b = forecasts.ticker_b AND t.ts = forecasts.ts "
         "AND m.kind = forecasts.kind AND m.key = forecasts.key)")
+    pconn.execute(
+        "DELETE FROM month_checks WHERE NOT EXISTS (SELECT 1 FROM months AS m "
+        "WHERE m.kind = month_checks.kind AND m.month = month_checks.month "
+        "AND m.key = month_checks.key)")
     pconn.execute("DROP TABLE old_test_rows")
     pconn.execute("DELETE FROM first_buys")
     # SQLite gives a MIN() query's other columns from the row the minimum
@@ -3740,7 +3924,7 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         months_trained={kind: tuple(value) for kind, value in run["trained"].items()},
         months_reused={kind: tuple(value) for kind, value in run["reused"].items()},
         rows_scored=dict(run["scored"]), finals_trained=tuple(run["finals_trained"]),
-        seconds=seconds, peak_mib=peak)
+        seconds=seconds, peak_mib=peak, month_checks=parts["month_checks"])
 
 
 def _empty_run(db: _Database, out_dir: Path, trained_at: datetime, started: float,
@@ -3775,6 +3959,10 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     """
     Train or reuse each tested month's model of each kind, forecast its rows, then the final models.
 
+    Each month's model is also scored on the hours it learned from, once: a
+    kept model whose scores this file does not hold yet is read for them,
+    without training it or forecasting any row again.
+
     Args:
         conn (sqlite3.Connection): The pair database, read-only.
         pconn (sqlite3.Connection): The forecasts file being built.
@@ -3803,6 +3991,7 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     draws: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     totals: dict[int, tuple[int, float]] = {}
     tested_pairs: set[int] = set()
+    seen_groups: dict[date, set[str]] = {}
     old_months = {(kind, month): (key, stamp) for kind, month, key, stamp in pconn.execute(
         "SELECT kind, month, key, trained_at FROM months")}
     for month in months:
@@ -3811,6 +4000,7 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         tested_pairs.update(rows.pair[rows.test].tolist())
         plan = _plan(db, month, constants)
         settle_dropped[month] = dict(plan.dropped)
+        seen_groups[month] = {db.groups[int(group)] for group in np.unique(db.group[plan.pairs])}
         # On every training pair, before any row is left out by the sampling
         _store_month_k(pconn, _month_text(month),
                        _plan_k(conn, db, plan.pairs, month, constants, totals))
@@ -3831,11 +4021,13 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             status = "reused"
             places = np.zeros(0, dtype=np.int64)
             stamp = old_stamp if old_key == key else None
+            learned = _kept_learned_scores(pconn, kind, _month_text(month), key)
             if path.is_file():
                 places = _unscored(pconn, db, rows, kind, key)
-                if len(places) or stamp is None:
+                if len(places) or stamp is None or learned is None:
                     # The kept model is read only when it has rows to forecast,
-                    # or when this file does not yet say when it was trained
+                    # or when this file does not yet say when it was trained or
+                    # how it scored on the hours it learned from
                     payload = _load_month_model(path, kind, key)
                     if payload is None:
                         status = "trained"
@@ -3861,6 +4053,11 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                 if len(places):
                     p = _forecast(model, rows.inputs[places][:, training.plan.column_index])
                     _store_forecasts(pconn, db, rows, places, kind, key, p)
+                if learned is None:
+                    pconn.execute("INSERT INTO month_checks (kind, month, key, learned) "
+                                  "VALUES (?, ?, ?, ?)", (
+                                      kind, _month_text(month), key,
+                                      json.dumps(_learned_scores(model, training, db))))
             except Exception as exc:
                 not_trained[kind] = _not_trained_reason(
                     kind, f"its training failed in {_month_text(month)} ({_one_line(exc)})")
@@ -3894,6 +4091,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     # models, whose files hold them
     scores = {kind: _history_and_calibration(pconn, kind, months, records[kind], constants)
               for kind in active}
+    for kind in active:
+        _check_new_months(pconn, kind, months, seen_groups)
     finals, finals_trained = _final_models(
         conn, pconn, db, out_dir, active, constants, versions, not_trained, draws,
         {kind: scores[kind][0] for kind in active}, totals)
@@ -4052,13 +4251,13 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
 
     Returns:
         dict: "entry_check", "calibration", "importance", "history",
-            "final_models", "entries" (manifest entries) and "trained" (the
-            trained kinds, in config.MODEL_KINDS order).
+            "month_checks", "final_models", "entries" (manifest entries) and
+            "trained" (the trained kinds, in config.MODEL_KINDS order).
     """
     finals = run["finals"]
     trained = [kind for kind in config.MODEL_KINDS if kind in finals]
     out = {"entry_check": {}, "calibration": {}, "importance": {}, "history": {},
-           "final_models": (), "entries": [], "trained": trained}
+           "month_checks": {}, "final_models": (), "entries": [], "trained": trained}
     final_models = []
     for kind in trained:
         history, slices, pooled, hours = run["scores"][kind]
@@ -4068,6 +4267,7 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
         if finals[kind]["importance"]:
             out["importance"][kind] = finals[kind]["importance"]
         out["entry_check"][kind] = _entry_check(pconn, kind)
+        out["month_checks"][kind] = _month_checks(pconn, kind)
         final = finals[kind]
         final_models.append((kind, final["file"], final["digest"], final["trained_at"],
                              db.data_through))

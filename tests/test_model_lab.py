@@ -1678,8 +1678,8 @@ def test_every_test_pairs_facts_are_kept(base_db, base_run):
         "ca.category, ca.tags, cb.category, cb.tags, p.label_known_ts FROM pairs AS p "
         "JOIN contracts AS ca ON ca.ticker = p.ticker_a "
         "JOIN contracts AS cb ON cb.ticker = p.ticker_b"))}
-    groups = dict(((a, b), group) for a, b, group in _rows(
-        base_run.predictions_file, "SELECT DISTINCT ticker_a, ticker_b, event_group FROM test_rows"))
+    groups = {(a, b): group for a, b, group in _rows(
+        base_run.predictions_file, "SELECT DISTINCT ticker_a, ticker_b, event_group FROM test_rows")}
     for row in kept:
         assert (*row[2:5], *row[6:]) == source[row[:2]] and row[5] == groups[row[:2]]
     # A cross pair's two contracts are filed differently, so neither stands for the other
@@ -1772,6 +1772,173 @@ def test_a_forecasts_file_from_before_the_yardstick_gains_its_tables(base_db, ba
     for table in ("month_k", "pair_facts"):
         assert _rows(again.predictions_file, f"SELECT * FROM {table}") == _rows(
             base_run.predictions_file, f"SELECT * FROM {table}")
+
+
+# ── Each month's model on the hours it learned from and on new ones ───────────
+
+def _by_hand(p, gap, paid, groups) -> tuple:
+    """
+    Score forecasts and Kalshi's price as a month check does, with forecast_metrics' own scores.
+
+    Args:
+        p: The model's forecasts.
+        gap: Each hour's gap.
+        paid: 1 for an hour whose pair paid.
+        groups: Each hour's event group.
+
+    Returns:
+        tuple: (hours, event groups, the model's scores, the price's), each
+            score rounded so the two ways of adding up agree.
+    """
+    nobody = np.zeros(len(p), dtype=bool)
+    scores = [tuple(_metrics(chance, paid, nobody, groups)[score][0]
+                    for score in model_lab.YARDSTICK_SCORES)
+              for chance in (np.asarray(p), 1.0 - np.asarray(gap, dtype=np.float64))]
+    return (len(p), len(set(groups)), *(pytest.approx(one) for one in scores))
+
+
+def test_kalshis_price_is_one_less_the_gap_like_the_one_forecast_rule():
+    """The many-rows form agrees with the bot's own forecast rule at a k of 1, below 0 and above 1 included."""
+    gaps = np.array([0.0, 0.05, 0.3, 0.99, 1.0, -0.02])
+    assert model_lab._price_chance(gaps).tolist() == [
+        config.time_series_profit_prob(gap, k=1.0) for gap in gaps.tolist()]
+    assert model_lab._price_chance(np.array([1.2])).tolist() == [0.0]
+
+
+def test_a_month_check_leaves_out_an_hour_with_no_gap():
+    """An hour with no gap has no price, so neither forecast is scored on it."""
+    found = model_lab._scores_beside_price(
+        np.array([0.8, 0.4, 0.1]), np.array([0.3, 0.5, np.nan]), np.array([True, False, True]),
+        np.array([4, 4, 9]))
+    assert found == _by_hand([0.8, 0.4], [0.3, 0.5], [1, 0], ["x", "x"])
+    empty = model_lab._scores_beside_price(np.zeros(0), np.zeros(0), np.zeros(0, bool),
+                                           np.zeros(0, int))
+    assert empty == (0, 0, (None,) * 3, (None,) * 3)
+
+
+def test_each_month_model_is_scored_on_the_hours_it_learned_from(base_db, base_run, facts):
+    """month_checks scores the kept model on its own training rows, those kept back to calibrate it left out."""
+    import joblib
+    assert set(base_run.month_checks) == set(base_run.history)
+    constants = model_lab._constants_now()
+    conn = pair_db.open_read_only(base_db)
+    try:
+        for month in (base_run.tested_months[0], base_run.tested_months[-1]):
+            plan = model_lab._plan(facts, month, constants)
+            training = model_lab._training_set(conn, facts, plan, constants)
+            assert training.calibrated and 0 < training.held.sum() < len(training.held)
+            learned = ~training.held
+            gap = training.inputs[learned][:, plan.columns.index("gate_mid_spread")]
+            groups = [facts.groups[facts.group[pair]] for pair in training.pair[learned]]
+            for kind, checks in base_run.month_checks.items():
+                assert [check[0] for check in checks] == list(base_run.tested_months)
+                [name] = [row[0] for row in _rows(
+                    base_run.predictions_file, "SELECT model_file FROM months WHERE kind = ? "
+                    "AND month = ?", (kind, month.strftime("%Y-%m")))]
+                model = joblib.load(base_run.out_dir / config.MODEL_WALK_FORWARD_DIRNAME / name
+                                    )["model"]
+                p = model.predict_proba(training.inputs[learned])[:, 1].astype(np.float64)
+                [found] = [check[1] for check in checks if check[0] == month]
+                assert found == _by_hand(p, gap, training.paid[learned], groups)
+    finally:
+        conn.close()
+
+
+def test_each_new_month_is_scored_twice(base_run, tmp_path):
+    """The new month's hours are the ones the month table scores; new events leave out every event trained on."""
+    path = tmp_path / "predictions.sqlite"
+    shutil.copyfile(base_run.predictions_file, path)
+    kind, months = "logit", list(base_run.tested_months[:3])
+    by_month = {month: _rows(path, (
+        "SELECT f.p, t.pair_paid, t.event_group, t.a_yes_ask, t.a_no_ask, t.b_yes_ask, "
+        "t.b_no_ask FROM forecasts AS f JOIN test_rows AS t USING (ticker_a, ticker_b, ts) "
+        "WHERE f.kind = ? AND t.month = ? AND t.test = 1 AND t.sampled = 1"),
+        (kind, month.strftime("%Y-%m"))) for month in months}
+    # As if each month's model had learned from the first event tested in it
+    seen = {month: {min(row[2] for row in rows), "elsewhere"} for month, rows in by_month.items()}
+    conn = sqlite3.connect(path)
+    with conn:
+        model_lab._check_new_months(conn, kind, months, seen)
+        checks = {check[0]: check for check in model_lab._month_checks(conn, kind)}
+    conn.close()
+    assert list(checks) == list(base_run.tested_months)
+    records = {record[0]: record for record in base_run.history[kind]}
+    for month, rows in by_month.items():
+        _, learned, new, unseen = checks[month]
+        for found, kept in ((new, rows),
+                            (unseen, [row for row in rows if row[2] not in seen[month]])):
+            assert found == _by_hand(
+                [row[0] for row in kept], [config.time_series_mid_spread(*row[3:]) for row in kept],
+                np.array([row[1] for row in kept], dtype=bool), [row[2] for row in kept])
+        assert 0 < unseen[0] < new[0] and unseen[1] == new[1] - 1
+        # (month, accuracy ratio, Brier score, hours, ...)
+        assert new[0] == records[month][3]
+        assert new[2][1:] == pytest.approx((records[month][2], records[month][1]))
+
+
+def test_new_events_are_those_the_month_trained_no_pair_of(base_db, base_run, facts, tmp_path,
+                                                          monkeypatch):
+    """A run hands the check every event group with a training pair, those kept back to calibrate included."""
+    asked = {}
+    real = model_lab._check_new_months
+    monkeypatch.setattr(model_lab, "_check_new_months", lambda conn, kind, months, seen: (
+        asked.update({kind: seen}), real(conn, kind, months, seen)))
+    model_lab.train(base_db, _copy_models(base_run, tmp_path / "models"),
+                    log_file=tmp_path / "lab.log")
+    constants = model_lab._constants_now()
+    plans = {month: model_lab._plan(facts, month, constants) for month in base_run.tested_months}
+    want = {month: {facts.groups[group] for group in facts.group[plan.pairs]}
+            for month, plan in plans.items()}
+    assert asked == dict.fromkeys(config.MODEL_KINDS, want)
+    # The groups kept back are among them
+    assert all(plan.held_groups.any() and len(want[month]) == plan.events
+               for month, plan in plans.items())
+
+
+def test_a_kept_model_with_no_check_is_read_once_for_it(base_db, base_run, tmp_path, monkeypatch):
+    """A folder from before the checks gains them with nothing trained and no row forecast again."""
+    folder = _copy_models(base_run, tmp_path / "models")
+    conn = sqlite3.connect(folder / config.MODEL_PREDICTIONS_FILENAME)
+    with conn:
+        conn.execute("DROP TABLE month_checks")
+    conn.close()
+    read = []
+    load = model_lab._load_month_model
+    monkeypatch.setattr(model_lab, "_load_month_model",
+                        lambda path, kind, key: read.append(kind) or load(path, kind, key))
+    again = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
+    assert again.month_checks == base_run.month_checks
+    assert again.rows_scored == dict.fromkeys(config.MODEL_KINDS, 0)
+    assert all(months == base_run.tested_months for months in again.months_reused.values())
+    assert again.final_models == base_run.final_models
+    assert len(read) == len(config.MODEL_KINDS) * len(base_run.tested_months)
+    # Once they are kept, no later run reads a model for them
+    read.clear()
+    third = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
+    assert not read and third.month_checks == base_run.month_checks
+
+
+def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path, monkeypatch):
+    """A new key, a month no longer tested and a kind with no results leave no check behind."""
+    folder = _copy_models(base_run, tmp_path / "models")
+    path = folder / config.MODEL_PREDICTIONS_FILENAME
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute("INSERT INTO month_checks VALUES ('logit', '2020-01', 'x', '[]', '[]', '[]')")
+    conn.close()
+    before = dict(_rows(path, "SELECT kind || month, key FROM months"))
+    params = {**config.MODEL_PARAMS, "logit": {**config.MODEL_PARAMS["logit"], "C": 0.5}}
+    monkeypatch.setattr(config, "MODEL_PARAMS", params)
+    monkeypatch.setattr(model_lab, "_libraries_missing", lambda kinds: {"xgboost": "gone"})
+    again = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
+    kept = _rows(path, "SELECT kind, month, key FROM month_checks")
+    assert sorted(kept) == sorted(_rows(path, "SELECT kind, month, key FROM months"))
+    assert {kind for kind, _, _ in kept} == set(config.MODEL_KINDS) - {"xgboost"}
+    assert set(again.month_checks) == set(again.history)
+    # Logit's own settings changed, so each of its months has a new model and a new check
+    assert all((before[kind + month] == key) == (kind != "logit") for kind, month, key in kept)
+    assert again.month_checks["logit"] != base_run.month_checks["logit"]
+    assert again.month_checks["random_forest"] == base_run.month_checks["random_forest"]
 
 
 # ── Comparing forecasts with one of them ──────────────────────────────────────

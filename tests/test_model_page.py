@@ -780,7 +780,7 @@ class TestCharts:
 
 # ─── The lower sections ───────────────────────────────────────────────────────
 
-_SECTION_IDS = ["compare", "price", "entry", "calibration", "inputs", "months", "notes"]
+_SECTION_IDS = ["compare", "price", "learned", "entry", "calibration", "inputs", "months", "notes"]
 _ENTRY_SETS = [("all", "All pairs"), ("monday_eligible", "Open at a Monday 9am checkpoint"),
                ("short_lived", "Open only between checkpoints")]
 _MONTH_TEXT = {date(2026, 9, 1): "Sep 2026", date(2026, 10, 1): "Oct 2026",
@@ -897,6 +897,49 @@ class TestLowerSections:
         section = _section(_build(tmp_path / "x.html", results), "price")
         assert _notes(section) == ["The models were not compared with Kalshi's price, so there "
                                    "is nothing to show here."]
+
+    # ── Old events against new events ──
+
+    def test_the_learned_section_shows_each_month_three_ways(self, pages):
+        results = fx.model_results(saved="band")
+        section = _section(pages["band"], "learned")
+        assert _headings(section) == ["Every month together", "Logit", "Random forest", "XGBoost",
+                                      "Neural network"]
+        total, *tables = _tables(section)
+        assert len(tables) == len(config.MODEL_KINDS)
+        assert [c.text for c in total[0]] == ["Model", "Learned from", "New month", "New events"]
+        for row, table, kind in zip(total[1:], tables, config.MODEL_KINDS, strict=True):
+            checks = results.month_checks[kind]
+            # Every hour counts the same, so the average is that of all the hours together
+            for at, cell in enumerate(row[1:], start=1):
+                hours = sum(check[at][0] for check in checks)
+                want = sum(check[at][0] * (check[at][2][0] - check[at][3][0])
+                           for check in checks if check[at][0]) / hours
+                assert cell.text == f"{want:+.3f}"
+            assert [c.text for c in table[0]] == [
+                "Month", "Hours scored", "Hours", "Events", "Log loss", "Price's log loss",
+                "Brier score", "Price's Brier score", "Accuracy ratio", "Price's accuracy ratio"]
+            assert len(table) == 1 + 3 * len(fx.MONTHS)
+            assert [r[1].text for r in table[1:4]] == ["Learned from", "New month", "New events"]
+            month, learned, new, _unseen = checks[0]
+            assert [c.text for c in table[1]] == [
+                "Sep 2026", "Learned from", f"{learned[0]:,}", f"{learned[1]:,}",
+                f"{learned[2][0]:.3f}", "0.548", "0.094", "0.183", "0.81", "0.12"]
+            assert table[2][2].text == f"{new[0]:,}" and month == fx.MONTHS[0]
+            # December has no hour on a new event, and a score that cannot be worked out is n/a
+            assert [c.text for c in table[-1][2:]] == ["0", "0"] + ["n/a"] * 6
+            assert table[3][8].text == "n/a"
+        assert total[1][1].text.startswith("-") and total[1][3].text.startswith("+")
+
+    def test_the_learned_section_names_a_kind_with_no_checks_and_says_when_there_are_none(
+            self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.month_checks["xgboost"]
+        text = _visible_text(_section(_build(tmp_path / "x.html", results), "learned"))
+        assert "No scores on the hours it learned from for XGBoost." in text
+        results.month_checks = {}
+        assert _notes(_section(_build(tmp_path / "y.html", results), "learned")) == [
+            "No model was scored on the hours it learned from, so there is nothing to show here."]
 
     # ── Hourly entry check ──
 
@@ -1206,6 +1249,7 @@ class TestLowerSections:
         results.first_month = None
         results.history = dict.fromkeys(results.history, ())
         results.settle_dropped = {}
+        results.month_checks = {}
         # With no tested month nothing was replayed for the Backtest tab, or
         # compared with Kalshi's price, either
         results.cap_replays = results.held_rebalance = results.yardstick = None

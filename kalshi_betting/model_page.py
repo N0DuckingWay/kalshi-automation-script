@@ -11,7 +11,7 @@ Purpose:
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.
 
-    The page has seven sections. The first, "Models and your saved settings",
+    The page has eight sections. The first, "Models and your saved settings",
     has two menus, From (the first day of a tested month) and Rows (all
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
@@ -19,7 +19,9 @@ Purpose:
     table that say what was counted and what every column ran with, and two
     charts side by side (account value and profit). Below it come "Models
     against the Kalshi price" (every model and three simple forecasts scored on
-    the same purchases and hours, beside the price's own forecast), "Hourly
+    the same purchases and hours, beside the price's own forecast), "Old events
+    against new events" (each month's model on the hours it learned from and on
+    the new month, which shows a model that memorized its events), "Hourly
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
     its pairs paid, as a chart), "Top 20 input columns" (what each model
@@ -59,7 +61,8 @@ Dependencies:
 
 Notes:
     - The figures are never worked out here, except for the profit chart's
-      percent (a replay's value over its first value) and the page's text.
+      percent (a replay's value over its first value), the average over the
+      months that opens "Old events against new events", and the page's text.
       The forecast scores are read from the results; the money figures come
       from each column's replay through dashboard._point_kpis, the function
       the backtest page uses, so the two pages define them once.
@@ -78,7 +81,7 @@ Notes:
       a title attribute and Plotly's text included.
     - The page is written beside its final name and renamed into place, in a
       folder that must already exist.
-    - The seven sections are the rows of _SECTIONS, in page order, each with
+    - The eight sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
       first has menus; the rest are plain tables, notes and one chart. A
       page with no tested month builds only the sections marked
@@ -123,10 +126,11 @@ NOTHING_TESTED = "No month was tested, so there are no results to compare."
 NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
 
 # The sections, in page order: each has an id ("sec-<id>") and a heading. All
-# seven are listed here so each id and heading has one definition; _SECTIONS says
+# eight are listed here so each id and heading has one definition; _SECTIONS says
 # which of them the page builds
 SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
 SEC_PRICE, HEADING_PRICE = "price", "Models against the Kalshi price"
+SEC_LEARNED, HEADING_LEARNED = "learned", "Old events against new events"
 SEC_ENTRY, HEADING_ENTRY = "entry", "Hourly entry check"
 SEC_CALIBRATION, HEADING_CALIBRATION = "calibration", "Calibration"
 SEC_INPUTS = "inputs"
@@ -287,6 +291,39 @@ PRICE_MONTHS_HEADERS = ("Month", "Monthly k", "Average gap", "Share lost", "Trai
                         "Note")
 PRICE_MONTHS_WHY = "Set to 1: {why}"
 PRICE_NOT_TRAINED = "Not compared, because they have no results: {models}."
+
+# Old events against new events: each month's model on what it learned from
+LEARNED_EMPTY = ("No model was scored on the hours it learned from, so there is nothing to show "
+                 "here.")
+LEARNED_LEAD = ("A model can memorize its training events instead of finding a rule that also "
+                "works on new ones. Each month's model is scored here on the hours it learned "
+                "from and on the hours of the month it was tested on, beside Kalshi's price on "
+                "the same hours. A model that beats the price on the old events and not on the "
+                "new ones has memorized them.")
+LEARNED_PARTS_NOTE = ("Learned from: the hours the model learned from, without the events kept "
+                      "back to calibrate it. New month: the tested month's hours. New events: "
+                      "those of them whose event had no pair in the model's training. One event "
+                      "can have an early pair in training and a later one in the month, and the "
+                      "model can look too good on the later one.")
+LEARNED_ALL_HEADING = "Every month together"
+LEARNED_ALL = ("The model's log loss less the price's, averaged over every month's hours. Below "
+               "0, the model beat the price.")
+# What the three sets of hours are called, in the order the results hold them
+LEARNED_PARTS = ("Learned from", "New month", "New events")
+LEARNED_ALL_HEADERS = ("Model", *LEARNED_PARTS)
+LEARNED_HEADERS = ("Month", "Hours scored", "Hours", "Events", "Log loss", "Price's log loss",
+                   "Brier score", "Price's Brier score", "Accuracy ratio",
+                   "Price's accuracy ratio")
+LEARNED_TIPS = {
+    2: "How many hours were scored, each counting the same.",
+    3: "The events those hours belong to.",
+    4: "How far the forecasts were from what happened. Lower is better, and one very wrong "
+       "forecast costs a lot.",
+    6: "The average squared miss. Lower is better.",
+    8: "How well the forecasts rank pairs that paid above pairs that lost: 1 is perfect, 0 is "
+       "no better than chance.",
+}
+LEARNED_MISSING = "scores on the hours it learned from"
 
 # The hourly entry check
 ENTRY_EMPTY = "No hourly entry check was saved for any model, so there is nothing to show here."
@@ -1806,6 +1843,77 @@ def _price_section(ctx: _Build, reg: _Reg) -> str:
     return "".join(parts)
 
 
+# ── Old events against new events ──
+
+def _learned_averages(checks: tuple) -> list[float | None]:
+    """
+    Average a model's log loss less the price's over every month's hours, for each set of hours.
+
+    A month counts by its hours, so the average is the log loss of all those
+    hours together. A month whose log loss is missing is left out.
+
+    Args:
+        checks (tuple): One kind's entries (backtester.ModelResults.month_checks).
+
+    Returns:
+        list[float | None]: The averages in LEARNED_PARTS' order, None for a
+            set with no hour scored.
+    """
+    averages: list[float | None] = []
+    for place in range(1, 1 + len(LEARNED_PARTS)):
+        hours, total = 0, 0.0
+        for entry in checks:
+            count, _events, model, price = entry[place]
+            if model[0] is not None and price[0] is not None:
+                hours += count
+                total += count * (model[0] - price[0])
+        averages.append(total / hours if hours else None)
+    return averages
+
+
+def _learned_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Old events against new events" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: a row for each model over every month
+            together, then a table for each model with three rows a month
+            (the hours it learned from, the new month, and the new month's
+            new events); or one line saying there is nothing to show.
+    """
+    results = ctx.results
+    kinds = _kinds_with(results, results.month_checks)
+    if not kinds:
+        return _note(LEARNED_EMPTY)
+    parts = [_note(LEARNED_LEAD), _note(LEARNED_PARTS_NOTE),
+             f"<h3>{_esc(LEARNED_ALL_HEADING)}</h3>", _note(LEARNED_ALL),
+             _table(LEARNED_ALL_HEADERS,
+                    [[config.MODEL_NAMES[kind],
+                      *(NOT_AVAILABLE if average is None else _signed(average)
+                        for average in _learned_averages(results.month_checks[kind]))]
+                     for kind in kinds], numeric=(1, 2, 3))]
+    for kind in kinds:
+        rows = []
+        for month, *sets in results.month_checks[kind]:
+            for name, (hours, events, model, price) in zip(LEARNED_PARTS, sets, strict=True):
+                # Each score of the model's beside the price's: log loss, Brier, accuracy ratio
+                scores = [_figure_text(score, write)
+                          for pair, write in zip(zip(model, price, strict=True),
+                                                 (_three, _three, _two), strict=True)
+                          for score in pair]
+                rows.append([_month_text(month), name, _count_text(hours), _count_text(events),
+                             *scores])
+        parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
+        parts.append(_table(LEARNED_HEADERS, rows,
+                            numeric=tuple(range(2, len(LEARNED_HEADERS))), tips=LEARNED_TIPS))
+    parts.append(_missing_note(results, kinds, LEARNED_MISSING))
+    return "".join(parts)
+
+
 # ── Hourly entry check ──
 
 def _entry_rows(results: Any, kinds: list[str]) -> tuple[list[list[str]], tuple]:
@@ -2152,6 +2260,7 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
 _SECTIONS: tuple[_Section, ...] = (
     _Section(SEC_COMPARE, HEADING_COMPARE, _compare_section, False, True),
     _Section(SEC_PRICE, HEADING_PRICE, _price_section, False, False),
+    _Section(SEC_LEARNED, HEADING_LEARNED, _learned_section, False, False),
     _Section(SEC_ENTRY, HEADING_ENTRY, _entry_section, False, False),
     _Section(SEC_CALIBRATION, HEADING_CALIBRATION, _calibration_section, True, False),
     _Section(SEC_INPUTS, HEADING_INPUTS, _inputs_section, False, False),

@@ -796,6 +796,35 @@ def _history(kind: str, slot: int) -> tuple:
         for month, start in enumerate(MONTHS))
 
 
+def _month_checks(kind: str, slot: int) -> tuple:
+    """
+    Make up one kind's scores on the hours it learned from and on each new month.
+
+    The model is far better than the price on the hours it learned from and
+    a little worse on new events, as a model that memorizes its events is.
+
+    Args:
+        kind (str): The kind.
+        slot (int): Its place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.month_checks[kind].
+    """
+    entries = []
+    for (start, ratio, brier, rows, _pairs, events, *_rest) in _history(kind, slot):
+        # The first month has no event that was also trained on
+        unseen = rows if start == MONTHS[0] else rows - 1_200 if rows > 1_200 else 0
+        loss = round(0.52 + 0.01 * slot, 4)
+        entries.append((
+            start, (150_000 + 10 * slot, events, (round(0.31 - 0.02 * slot, 4), 0.094, 0.81),
+                    (0.548, 0.183, 0.12)),
+            (rows, 96, (loss, brier, ratio), (0.531, 0.171, 0.14)),
+            (unseen, 71 if unseen else 0,
+             (round(loss + 0.03, 4), round(brier + 0.01, 4), None) if unseen else (None,) * 3,
+             (0.534, 0.172, 0.13) if unseen else (None,) * 3)))
+    return tuple(entries)
+
+
 # Each forecast's made-up scores on the yardstick's purchases: the log loss,
 # the Brier score, the accuracy ratio and the average forecast less the share paid
 _YARDSTICK_BASES = {
@@ -952,4 +981,5 @@ def model_results(*, saved: str | None = "band",
         cap_replays=_cap_replays(kinds, kept) if filled else None,
         held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
                         else None),
-        yardstick=_yardstick(kinds, saved) if kinds else None)
+        yardstick=_yardstick(kinds, saved) if kinds else None,
+        month_checks={kind: _month_checks(kind, slot[kind]) for kind in kinds})

@@ -207,6 +207,20 @@ def _month(results: ModelResults, number: int, kind: str = "logit", **changes) -
     results.history[kind] = tuple(months)
 
 
+def _check(results, **changes) -> None:
+    """
+    Change logit's first month check.
+
+    Args:
+        results (backtester.ModelResults): The results, changed in place.
+        **changes: Any of month, learned, new and unseen -> its new value.
+    """
+    first, *rest = results.month_checks["logit"]
+    names = ("month", "learned", "new", "unseen")
+    results.month_checks["logit"] = (
+        tuple(changes.get(name, value) for name, value in zip(names, first, strict=True)), *rest)
+
+
 def _drop_view(results: ModelResults) -> None:
     """Remove September's Monday view."""
     del results.views[(SEPTEMBER, "monday")]
@@ -625,6 +639,18 @@ _RULES = [
     ({}, lambda r: r.history.update(logit=r.history["logit"][::-1]),
      "are not the tested months"),
     ({}, lambda r: r.history.update(logit=r.history["logit"][:3]), "are not the tested months"),
+    # Each month's model on the hours it learned from and on new ones
+    ({}, lambda r: setattr(r, "month_checks", []), "month_checks is a list, not a dict"),
+    ({"trained": ("random_forest",)}, lambda r: r.month_checks.update(logit=()),
+     "month_checks names 'logit', which is not a trained kind"),
+    ({}, lambda r: r.month_checks.update(logit=[]), "month_checks['logit'] is not a tuple of"),
+    ({}, lambda r: r.month_checks.update(logit=r.month_checks["logit"][:3]),
+     "month_checks['logit']: its months are not the tested months in order"),
+    ({}, lambda r: _check(r, learned=(5, 6, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))), "in their bounds"),
+    ({}, lambda r: _check(r, learned=(5, 2, (0.1, 1.1, 0.1), (0.1, 0.1, 0.1))), "in their bounds"),
+    ({}, lambda r: _check(r, learned=(5, 2, (0.1, 0.1, 0.1), (0.1, 0.1))), "in their bounds"),
+    ({}, lambda r: _check(r, unseen=(10**9, 2, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))),
+     "counts more hours of new events than hours in the month"),
     ({}, lambda r: setattr(r, "settle_dropped", []), "settle_dropped is a list, not a dict"),
     ({}, lambda r: r.settle_dropped.update({date(2026, 8, 1): {}}),
      "settle_dropped names datetime.date(2026, 8, 1), which is not a tested month"),

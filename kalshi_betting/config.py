@@ -1306,8 +1306,9 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
 # refused rather than misread. v15 adds ModelResults.yardstick, every trained
-# model compared with Kalshi's own price (backtester.ModelYardstick); a v14
-# file's results lack it. (v14 added what the pairs were ranked by
+# model compared with Kalshi's own price (backtester.ModelYardstick), and
+# ModelResults.month_checks, each month's model scored on the hours it
+# learned from; a v14 file's results lack both. (v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1814,7 +1815,8 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # be bought in that month, and for every pair's row at each day's 9am
 # Pacific checkpoint, with each row's facts beside it (its pair's outcome,
 # break-even price, event group and four asks). It also holds each month's
-# single k and each test pair's deadlines, categories and tags. Outside
+# single k, each test pair's deadlines, categories and tags, and how each
+# month's model scored on the hours it learned from. Outside
 # model_lab's own training, its three readers daily_forecasts, scored_rows
 # and yardstick_hours are the only code that reads its tables; no other
 # module reads its SQL

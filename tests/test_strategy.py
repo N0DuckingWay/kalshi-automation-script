@@ -2778,6 +2778,8 @@ class TestTimeSeriesKellyParity:
             ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # ... and so do the simple forecasts the models are compared with
             ("backtester", "yardstick_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
+            # Training scores Kalshi's own price on each month's test hours
+            ("model_lab", "_check_new_months"): [["yes_a", "no_a", "yes_b", "no_b"]],
             ("backtester", "_calibration_observation"): [["entry['pA']", "entry['nA']",
                                                            "entry['pB']", "entry['nB']"]],
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
