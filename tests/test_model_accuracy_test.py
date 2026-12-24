@@ -13,7 +13,8 @@ Purpose:
     from it: the main try, the blend that trains nothing, and the later check
     on new events. The runs are worked out again here: the models' forecasts
     by the bot's own training, the purchases by the backtest's own picker,
-    and every score from the saved purchases.
+    and every score from the saved purchases. It also checks that a run that
+    fails, or is stopped with Ctrl-C, leaves none of its processes running.
 
 Dependencies:
     The script, loaded from its path; kalshi_betting's backtester, config,
@@ -23,16 +24,28 @@ Dependencies:
 
 Notes:
     The whole runs train one month at a time in this process: fresh
-    processes would not see the small settings patched here.
+    processes would not see the small settings patched here. The tests of a
+    run that stops do start fresh processes, which sleep in place of
+    training, so they need nothing but Python itself.
 """
+import concurrent.futures
+import contextlib
 import csv
 import hashlib
 import importlib.util
 import json
+import multiprocessing
+import os
 import pathlib
 import re
+import runpy
 import shutil
+import signal
 import sqlite3
+import subprocess
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
@@ -862,3 +875,145 @@ def test_a_month_that_cannot_be_trained_stops_it(files, tmp_path, capsys, monkey
     monkeypatch.undo()
     monkeypatch.setattr(model_lab, "_forecast", lambda _model, rows: np.full(len(rows), np.nan))
     assert "gave a forecast that is not a number" in _stopped(files, tmp_path, capsys)
+
+
+# ── Stopping it while its processes train ─────────────────────────────────────
+
+class _Asleep(ProcessPoolExecutor):
+    """
+    The real pool of fresh processes, given other work in place of a month's training.
+
+    Attributes:
+        jobs (tuple): What to run for the first months, each a function and
+            its arguments. Every later month sleeps.
+        sleep (float): For how many seconds.
+        presses (bool): Whether Ctrl-C is pressed again as the pool is shut down.
+    """
+    jobs, sleep, presses = (), 20.0, False
+
+    def submit(self, _train, *_month):
+        """Hand a process the next job in place of the month."""
+        job, *arguments = self.jobs[0] if self.jobs else (time.sleep, self.sleep)
+        self.jobs = self.jobs[1:]
+        return super().submit(job, *arguments)
+
+    def shutdown(self, *args, **options):
+        """Shut the pool down, after another Ctrl-C if one is wanted."""
+        if self.presses:
+            signal.raise_signal(signal.SIGINT)
+        super().shutdown(*args, **options)
+
+
+def _three_months(module, folder: pathlib.Path) -> None:
+    """Have the script, as this module, forecast three made-up months, two at a time, none kept."""
+    hours = SimpleNamespace(month=np.arange(3), months=[date(2026, at, 1) for at in (6, 7, 8)],
+                            pair=np.zeros(3, dtype=np.int64), ts=np.arange(3))
+    inputs = SimpleNamespace(index=np.zeros(1, dtype=np.int64), path=folder / "none.sqlite",
+                             base=model_lab._constants_now())
+    module.make_forecasts(inputs, hours, {("today", "logit"): 1}, folder, "", 2)
+
+
+@pytest.mark.parametrize("ending, error", [
+    ("every month done", script.AccuracyTestError), ("a month fails", ZeroDivisionError),
+    ("Ctrl-C", KeyboardInterrupt), ("Ctrl-C twice", KeyboardInterrupt)])
+def test_no_process_is_left_training_however_a_run_ends(tmp_path, monkeypatch, ending, error):
+    """
+    The children are killed before anything waits for them, and Ctrl-C works again afterwards.
+
+    A child that was waited for would sleep to its end and leave with exit
+    code 0. With every month "done", the run still stops: nothing was kept.
+    """
+    children = []
+
+    def waited(running):
+        """Note the children, press Ctrl-C if this run is stopped with it, and wait as usual."""
+        children.extend(multiprocessing.active_children())
+        if error is KeyboardInterrupt:
+            try:
+                signal.raise_signal(signal.SIGINT)
+            finally:
+                # From the first one on, so that no second one can cut the ending short
+                assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        return as_completed(running)
+
+    class Pool(_Asleep):
+        """The pool this ending needs."""
+        jobs = {"every month done": ((list, "a"),) * 3, "a month fails": ((divmod, 1, 0),)
+                }.get(ending, ())
+        presses = ending == "Ctrl-C twice"
+
+    monkeypatch.setattr(script, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(script, "as_completed", waited)
+    usual = signal.getsignal(signal.SIGINT)
+    try:
+        with pytest.raises(error):
+            _three_months(script, tmp_path)
+        assert signal.getsignal(signal.SIGINT) is usual
+        assert len(children) == 2
+        codes = [child.exitcode for child in children]
+        assert None not in codes
+        if ending != "every month done":
+            assert codes == [-signal.SIGKILL] * 2
+    finally:
+        signal.signal(signal.SIGINT, usual)
+        for child in children:
+            child.kill()
+
+
+# What each process of the test below does: take a lock, as training does, say so, and sleep
+_WORK = """
+import multiprocessing, os, signal, time
+lock = multiprocessing.get_context("spawn").Lock()
+print("asleep", os.getpid(), signal.getsignal(signal.SIGINT) == signal.SIG_IGN, flush=True)
+time.sleep(600)
+"""
+
+
+def _run_asleep(folder: str) -> None:
+    """
+    Run the script as its command does, with processes that sleep for ten minutes.
+
+    The test below calls it in a Python of its own.
+    """
+    config.MODEL_ACCURACY_TEST_DIR = pathlib.Path(folder)
+    _Asleep.jobs = ((exec, _WORK),) * 3
+    concurrent.futures.ProcessPoolExecutor = _Asleep
+    # The script reads the saved settings first, and here goes straight on to the forecasts
+    shared_code.read_settings = lambda _path: _three_months(sys.modules["__main__"],
+                                                            pathlib.Path(folder))
+    sys.argv = ["model_accuracy_test", "--db", "none", "--settings", "none", "--forecasts", "none"]
+    runpy.run_module("scripts.model_accuracy_test", run_name="__main__", alter_sys=True)
+
+
+def test_ctrl_c_twice_in_a_terminal_ends_the_run_and_its_processes(tmp_path):
+    """
+    A terminal's Ctrl-C reaches the run and its processes alike: one plain line, and all are gone.
+
+    Only the run acts on it, and ends the others. The minute it may take is
+    for a busy machine: waiting for the sleeping processes would take ten.
+    """
+    code = f"from tests import test_model_accuracy_test as test; test._run_asleep({str(tmp_path)!r})"
+    run = subprocess.Popen([sys.executable, "-c", code], cwd=_SCRIPT.parent.parent, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           start_new_session=True)
+    try:
+        asleep = [next(line for line in run.stdout if line.startswith("asleep ")).split()
+                  for _ in range(2)]
+        os.killpg(run.pid, signal.SIGINT)
+        time.sleep(0.1)
+        # Gone already, perhaps
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(run.pid, signal.SIGINT)
+        told, _ = run.communicate(timeout=60)
+    finally:
+        # Whatever is left of the run, which has a process group of its own
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(run.pid, signal.SIGKILL)
+        run.communicate()
+    assert run.returncode == 130
+    assert re.fullmatch(r"\d\d:\d\d:\d\d  Stopped: .* the same command carries on from there\.\n",
+                        told)
+    for _, child, ignores_ctrl_c in asleep:
+        assert ignores_ctrl_c == "True"
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(child), 0)

@@ -678,9 +678,10 @@ caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.s
 # model_accuracy_test/ in the repo root (gitignored; about 1 GB, most of it the copy of the
 # database). Keep five files there out of anything public: settings.json, tries.json and
 # main_try.json (they name your own settings), and purchases.csv and purchases_average.csv (every
-# purchase). The reports name no setting. No request to Kalshi, no order, and no saved model or setting changes. A stopped
-# run carries on with what it had not finished. Exits 0 when it finished, whatever the answer, and
-# 1 when it could not. Its time on the real database has not been measured.
+# purchase). The reports name no setting. No request to Kalshi, no order, and no saved model or setting changes.
+# Ctrl-C stops it at once, together with the processes that train for it, and the same command
+# carries on with what it had not finished. Exits 0 when it finished, whatever the answer, 1 when
+# it could not, and 130 after Ctrl-C. Its time on the real database has not been measured.
 # 1. For information only, not a try: train nothing and ask what the kept models would have added
 #    to the price (blend.md)
 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite --blend-only

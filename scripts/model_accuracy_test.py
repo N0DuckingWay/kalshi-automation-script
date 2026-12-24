@@ -57,7 +57,8 @@ Notes:
       other purchases, so running again on them is another try, and --average
       goes on only from a main try on the same ones.
     - Each month's forecasts are kept, so a run that was stopped carries on
-      with what it had not finished.
+      with what it had not finished. Ctrl-C stops it at once, together with
+      the processes that train for it.
     - The main try's answer is kept in main_try.json, where --average reads
       whether it passed.
     - A yes can only come from the shared purchases. What a model would have
@@ -73,6 +74,7 @@ import logging
 import math
 import multiprocessing
 import os
+import signal
 import sqlite3
 import sys
 import time
@@ -503,8 +505,10 @@ def make_forecasts(inputs: Inputs, hours: "model_lab.YardstickHours", wanted: Ma
             the models gave them (within_bounds holds them as model mode does).
 
     Raises:
-        AccuracyTestError: If a month's forecasts, just kept, cannot be read
-            back.
+        AccuracyTestError: If a month cannot be trained (forecast_month), or
+            its forecasts, just kept, cannot be read back.
+        KeyboardInterrupt: If Ctrl-C is pressed. The processes that train
+            other months are ended first, as they are after an error.
     """
     jobs, places = [], {}
     for number in np.unique(hours.month):
@@ -541,16 +545,43 @@ def make_forecasts(inputs: Inputs, hours: "model_lab.YardstickHours", wanted: Ma
             finished(job.month, forecast_month(inputs.path, job, inputs.base))
     else:
         # Fresh processes, never forked ones: the libraries run threads of their own
-        with ProcessPoolExecutor(min(workers, len(jobs)),
-                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+        pool = ProcessPoolExecutor(min(workers, len(jobs)),
+                                   mp_context=multiprocessing.get_context("spawn"))
+        # A process started while Ctrl-C is ignored never acts on one, so the children leave it
+        # to this process, which ends them below
+        usual = signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+        def first_press(number: int, frame: object) -> None:
+            """
+            Ignore any later Ctrl-C, then do what a Ctrl-C usually does.
+
+            A second one could cut the ending of the children short, and
+            leave them running with this process waiting for them.
+
+            Args:
+                number (int): The signal's number.
+                frame (object): Where this process was.
+            """
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            usual(number, frame)
+
+        try:
             running = {pool.submit(forecast_month, inputs.path, job, inputs.base): job.month
                        for job in jobs}
-            try:
-                for done in as_completed(running):
-                    finished(running[done], done.result())
-            except BaseException:
-                pool.shutdown(cancel_futures=True)
-                raise
+            # Left ignored if whatever started this script had it ignored
+            if callable(usual):
+                signal.signal(signal.SIGINT, first_press)
+            for done in as_completed(running):
+                finished(running[done], done.result())
+        finally:
+            # Every month is done, one failed or Ctrl-C was pressed. Ending the children at once
+            # loses no kept model: a file gets its name only when it is whole. The next run
+            # trains what they had not finished
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            for child in multiprocessing.active_children():
+                child.kill()
+            pool.shutdown(cancel_futures=True)
+            signal.signal(signal.SIGINT, usual)
     told = {run: np.empty((seeds, len(hours.ts))) for run, seeds in wanted.items()}
     for month, (rows, runs) in places.items():
         for version, kind, _, file, key in runs:
@@ -1641,6 +1672,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Returns:
         int: 0 when the test finished, whatever its answer; 1 when it could not.
+
+    Raises:
+        KeyboardInterrupt: If Ctrl-C is pressed, once a line has said so. The
+            command then exits with 130.
     """
     parser = argparse.ArgumentParser(
         prog="python3 -m scripts.model_accuracy_test",
@@ -1693,6 +1728,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_lab.ModelLabError, config.LiveDefaultsError, sqlite3.Error) as exc:
         logger.error("Stopped: %s", exc)
         return 1
+    except KeyboardInterrupt:
+        logger.error("Stopped: Ctrl-C was pressed. The models already trained are kept, and the "
+                     "same command carries on from there.")
+        raise
     finally:
         for path in list(weight_test._open_database):
             weight_test.close_database(path)
@@ -1705,6 +1744,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A process killed while it trains cannot give back its locks. Python then does, with a
+    # warning that would look like a fault
+    os.environ.setdefault("PYTHONWARNINGS", "ignore:resource_tracker")
     with contextlib.suppress(KeyboardInterrupt):
         sys.exit(main())
+    # Stopped with Ctrl-C: Python has only to close, which another one would litter with warnings
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     sys.exit(130)
