@@ -288,8 +288,15 @@ def test_switching_it_off_again_keeps_its_file_and_drops_its_results(base_db, of
 
 @pytest.mark.parametrize("kind", ["logit", AVERAGE])
 def test_a_row_without_a_forecast_is_averaged_again(base_db, average_run, folder, kind):
-    """Whichever forecast was missing, only those rows are done again."""
+    """
+    Whichever forecast was missing, only those rows are done again.
+
+    A model adds up its score in 32-bit numbers. Asked for seven rows on
+    their own it can round them a little differently than among a month's,
+    and by how much depends on the machine.
+    """
     path = folder / config.MODEL_PREDICTIONS_FILENAME
+    redone = _rows(path, "SELECT ticker_a, ticker_b, ts FROM test_rows LIMIT 7")
     assert _change(path, "DELETE FROM forecasts WHERE kind = ? AND (ticker_a, ticker_b, ts) IN "
                          "(SELECT ticker_a, ticker_b, ts FROM test_rows LIMIT 7)", (kind,)) == 7
     if kind == "logit":
@@ -302,7 +309,10 @@ def test_a_row_without_a_forecast_is_averaged_again(base_db, average_run, folder
     assert set(after) == set(before)
     for row, chances in after.items():
         assert chances[AVERAGE] == _mean(chances[one] for one in FOUR)
-        assert chances == pytest.approx(before[row], abs=1e-12)
+        if row in redone:
+            assert chances == pytest.approx(before[row], abs=1e-5)
+        else:
+            assert chances == before[row]
 
 
 def test_a_change_to_one_model_gives_a_new_average(base_db, average_run, folder, monkeypatch):
