@@ -13282,13 +13282,14 @@ class TestLiveRuleLine:
         assert messages[-1].startswith(self._PREFIX)
         assert any(m.startswith("Size-cap sweep:") for m in messages[:-1])
 
-    # The eighteen fields a saved-defaults read records, all or none
+    # The nineteen fields a saved-defaults read records, all or none
     _LIVE_FIELDS = ("live_tier_floors", "live_spread_band", "live_exclude_categories", "live_exclude_tags",
                     "live_origin", "live_interval_discount", "live_size_cap",
                     "live_rebalance", "live_min_price_move",
                     "live_rebalance_min_days_to_maturity", "live_rebalance_wait_days",
                     "live_sell_at", "live_sell_min_days", "live_buy_min_days_to_close",
-                    "live_category_k", "live_model", "live_pair_choice", "live_k_by_days")
+                    "live_category_k", "live_model", "live_model_rules", "live_pair_choice",
+                    "live_k_by_days")
     # A model pin a saved file may hold (model mode): a valid kind, file and digest
     _PIN = ("xgboost", "xgboost-20261216T093000Z-1a2b3c4d.joblib", "1a2b3c4d" + "e" * 56)
 
@@ -13344,7 +13345,7 @@ class TestLiveRuleLine:
             "when this run started, and live runs refuse to start without them")
         assert bool(res.calibrations_by_band) is feasible
 
-    def test_the_eighteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
+    def test_the_nineteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
         from kalshi_betting import config
         days = make_k_by_days(tier_floors=False, spread_band=(0.1, 0.8), buy_min_days_to_close=14,
                               exclude_categories=("Economics",), exclude_tags=("Fed",))
@@ -13383,16 +13384,17 @@ class TestLiveRuleLine:
             "live_rebalance_min_days_to_maturity": 7,
             "live_sell_at": 0.85, "live_sell_min_days": 3,
             "live_buy_min_days_to_close": 14, "live_rebalance_wait_days": 2,
-            "live_category_k": None, "live_model": None, "live_pair_choice": "expected",
+            "live_category_k": None, "live_model": None, "live_model_rules": "all_pairs",
+            "live_pair_choice": "expected",
             "live_k_by_days": days}
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
-    def test_the_live_rule_fields_are_eighteen_keys_or_none(self):
+    def test_the_live_rule_fields_are_nineteen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
         fields = backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED)
-        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 18
+        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 19
         assert fields["live_k_by_days"] is None
         # One per live toggle, and where the defaults were read
         assert len(fields) == len(config.LIVE_TOGGLE_FIELDS) + 1
@@ -13447,6 +13449,11 @@ class TestLiveRuleLine:
             config.LIVE_DEFAULTS_SEED, model=config.ModelPin(*self._PIN),
             **config.MODEL_FIXED_TOGGLES))
         assert modelled["live_model"] == self._PIN and type(modelled["live_model"]) is tuple
+        assert (fields["live_model_rules"], modelled["live_model_rules"]) == ("all_pairs",) * 2
+        # ... and whether that model keeps the saved band and closing rule
+        mine = backtester._live_rule_fields(_my_rules(make_model_pin()))
+        assert (mine["live_model_rules"], mine["live_spread_band"],
+                mine["live_buy_min_days_to_close"]) == ("my_rules", (0.2, 0.8), 7)
 
     def test_ast_no_simulation_is_handed_a_model(self):
         # The saved live defaults reach a simulation only as numbers (the
@@ -13457,8 +13464,9 @@ class TestLiveRuleLine:
         # Models-tab replay's: the walk's own settings with the pin of the
         # trained model whose forecasts it reads (model.pin, from the
         # training run, never the saved file's), so a saved model-mode file
-        # fills live_model and nothing else. K by days' comparison names the
-        # model only to turn it off
+        # fills live_model and nothing else. K by days' comparison, and the
+        # rules a model could keep from the saved settings, name the model
+        # only to turn it off
         tree = ast.parse(inspect.getsource(backtester))
         built = [call for call in ast.walk(tree) if isinstance(call, ast.Call)
                  and getattr(call.func, "id", None) in ("LiveSettings", "replace")]
@@ -13469,10 +13477,15 @@ class TestLiveRuleLine:
             if "model" in [kw.arg for kw in call.keywords]:
                 pinned.append(ast.unparse(call))
             unpacked += [ast.unparse(kw.value) for kw in call.keywords if kw.arg is None]
-        [turned_off] = [text for text in pinned if "model=None" in text]
-        assert turned_off.startswith("replace(live, category_k=None, model=None, ")
-        pinned.remove(turned_off)
-        assert pinned == ["replace(settings, model=model.pin)"]
+        turned_off = [text for text in pinned if "model=None" in text]
+        assert sorted(turned_off) == [
+            "replace(live, category_k=None, model=None, model_rules=MODEL_RULES_ALL, "
+            "k_by_days=None, pair_choice=PAIR_CHOICE_EXPECTED)",
+            "replace(live, model=None, model_rules=MODEL_RULES_ALL, category_k=None, "
+            "k_by_days=None, tier_floors=False)"]
+        pinned = [text for text in pinned if text not in turned_off]
+        assert pinned == ["replace(settings, model=model.pin, model_rules=model_rules, "
+                          "buy_min_days_to_close=buy_min_days_to_close or None)"]
         walk = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
                     and node.name == "_simulate_at_discount")
         assert [ast.unparse(call) for call in ast.walk(walk) if isinstance(call, ast.Call)
@@ -26967,6 +26980,60 @@ class TestModelReplayWalk:
                 [], self._START, self._BALANCE, end_date=self._END,
                 model=_lookup({}), **options)
 
+    @pytest.mark.parametrize("rule, value", [
+        ("tier_floors", {"tier_floors": True}), ("sell_at", {"sell_at": 0.5}),
+        # At the band and closing rule a table needs, so only the model refuses it
+        ("day_tables", {"day_tables": SimpleNamespace(table_on=lambda day: None,
+                                                      all_time=make_k_table(0.5)),
+                        "spread_band": (0.0, 1.0), "buy_min_days_to_close": None}),
+    ])
+    def test_under_my_rules_every_other_rule_is_still_held(self, rule, value):
+        options = {"tier_floors": False, "spread_band": (0.2, 0.8), "buy_min_days_to_close": 7,
+                   **value}
+        with pytest.raises(ValueError, match=rf"under model mode's rules only: {rule} must be"):
+            backtester._simulate_at_discount(
+                [], self._START, self._BALANCE, end_date=self._END, model=_lookup({}),
+                model_rules="my_rules", **options)
+
+    def test_my_rules_takes_entries_found_in_a_band_and_only_with_a_model(self):
+        options = {"tier_floors": False, "spread_band": (0.2, 0.8), "buy_min_days_to_close": 7,
+                   "model_rules": "my_rules", "end_date": self._END}
+        records = TestTrimToKelly()._records()
+        rows = _forecast_rows({(r["entry"]["mA"]["ticker"], r["entry"]["mB"]["ticker"]): 0.9
+                               for r in records})
+        mine = backtester._simulate_at_discount(records, self._START, self._BALANCE,
+                                                model=_lookup(rows), **options)
+        assert mine.spread_band == (0.2, 0.8) and mine.trades
+        # Handed the same entries, a replay on all pairs makes the same trades:
+        # the rules decide which entries it is handed, and nothing after that
+        every = backtester._simulate_at_discount(
+            records, self._START, self._BALANCE, model=_lookup(rows), end_date=self._END,
+            tier_floors=False, spread_band=(0.0, 1.0))
+        assert [astuple(t) for t in mine.trades] == [astuple(t) for t in every.trades]
+        with pytest.raises(ValueError, match="model_rules 'my_rules' needs a model replay"):
+            backtester._simulate_at_discount(records, self._START, self._BALANCE, **options)
+        with pytest.raises(ValueError, match="model_rules"):
+            backtester._simulate_at_discount(records, self._START, self._BALANCE,
+                                             model=_lookup(rows),
+                                             **{**options, "model_rules": "some_pairs"})
+
+
+def _my_rules(pin, **changes) -> config.LiveSettings:
+    """
+    Saved settings that trade a model on only the pairs their own rules allow.
+
+    Args:
+        pin (config.ModelPin): The model they trade.
+        **changes: Any other live setting.
+
+    Returns:
+        config.LiveSettings: config's own settings at Model rules "My rules",
+            with a spread band of 0.2 to 0.8 and "Skip if closing within" 7 days.
+    """
+    return dc_replace(config.live_settings(), **{
+        **config.model_fixed_toggles("my_rules"), "model": pin, "model_rules": "my_rules",
+        "spread_band": (0.2, 0.8), "buy_min_days_to_close": 7, **changes})
+
 
 def _kept_problems(kept: dict, saved: bool) -> list[str]:
     """What the models' results' shape check finds wrong with kept settings."""
@@ -27036,6 +27103,38 @@ class TestSavedRule:
             None, "random_forest", self._READ_ON, None)
         assert rule.kept["size_cap"] == 0.30 and rule.kept["source"] == "saved live defaults"
         assert _kept_problems(rule.kept, saved=True) == []
+
+    @pytest.mark.parametrize("live, band, close, dropped", [
+        (lambda: dc_replace(config.live_settings(), spread_band=(0.2, 0.8),
+                            buy_min_days_to_close=14, tier_floors=True), (0.2, 0.8), 14, True),
+        (lambda: dc_replace(config.live_settings(), spread_band=(0.2, 0.8), tier_floors=False),
+         (0.2, 0.8), None, False),
+        (lambda: dc_replace(config.live_settings(), pair_choice=config.PAIR_CHOICE_EXPECTED,
+                            k_by_days=make_k_by_days(tier_floors=False), tier_floors=False),
+         (0.0, 1.0), None, False),
+        (lambda: dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                            category_k=make_k_table()), (0.0, 1.0), None, False),
+        (lambda: _my_rules(make_model_pin()), (0.2, 0.8), 7, False)],
+        ids=["tier floors on", "tier floors off", "K by days", "per-category k", "my rules"])
+    def test_the_rules_a_model_could_keep_are_the_band_and_the_closing_rule(
+            self, live, band, close, dropped):
+        settings = live()
+        rule = backtester._saved_rule(settings, self._READ_ON, 0.20)
+        own = rule.own_rules
+        assert (own.spread_band, own.buy_min_days_to_close, own.tier_floors) == (band, close, False)
+        assert (own.model, own.category_k, own.k_by_days, own.model_rules) == (
+            None, None, None, "all_pairs")
+        assert rule.tier_floors_dropped is dropped
+        assert rule.trades_own_rules is (settings.model_rules == "my_rules")
+        assert rule.model_rules == settings.model_rules
+
+    def test_a_model_on_all_pairs_or_nothing_saved_leaves_no_rules_to_keep(self):
+        live = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                          model=make_model_pin())
+        for saved in (None, live):
+            rule = backtester._saved_rule(saved, self._READ_ON, 0.20)
+            assert (rule.own_rules, rule.trades_own_rules, rule.model_rules) == (
+                None, False, "all_pairs")
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
@@ -27366,7 +27465,67 @@ class TestModelReplays:
             "settlement rule; replaying 3 column(s) to 2026-03-31",
             "Models tab: From 2026-02: 1 pair(s) kept and 1 set aside by the 14-day "
             "settlement rule; replaying 3 column(s) to 2026-03-31"]
-        assert len(_miss_lines(caplog)) == 4
+        # ... two models in two months, on all pairs and under the saved rules
+        assert len(_miss_lines(caplog)) == 8
+
+    @pytest.mark.parametrize("saved", ["a k", "a model"])
+    def test_each_model_is_replayed_once_more_under_the_saved_rules(self, monkeypatch, saved):
+        settings = (self._saved(spread_band=(0.2, 0.8), buy_min_days_to_close=7, tier_floors=True,
+                                size_cap=0.30, rebalance=True, rebalance_wait_days=3)
+                    if saved == "a k" else
+                    _my_rules(make_model_pin("logit"), size_cap=0.30, rebalance=True,
+                              rebalance_wait_days=3))
+        # The saved rules find K alone; every pair is K and S
+        (k_record, s_record) = self._records()
+        out = self._replays(monkeypatch, settings, rules_entries=[k_record, s_record])
+        found = out.rules_replays
+        assert (found.spread_band, found.buy_min_days_to_close, found.tier_floors_dropped) == (
+            (0.2, 0.8), 7, saved == "a k")
+        assert set(found.replays) == set(found.trades_excluded) == {self._JAN, self._FEB}
+        for month, row in found.replays.items():
+            assert list(row) == ["Logit", "XGBoost"]
+            assert found.trades_excluded[month] == {"Logit": 0, "XGBoost": 0}
+            for name, point in row.items():
+                # At the saved size cap and rebalancing, on K alone: S is
+                # set aside by the 14-day settlement rule here too
+                assert (point.spread_band, point.tier_floors, point.size_cap,
+                        point.add_to_held, point.rebalance_wait_days) == (
+                    (0.2, 0.8), False, 0.30, True, 3)
+                assert {t.ticker_a for t in point.trades} == {"KA"}
+                # Handed the pairs the model's own column buys, the same trades
+                assert [astuple(t) for t in point.trades] == [
+                    astuple(t) for t in out.replays[month][name].trades]
+
+    def test_a_pair_the_saved_rules_leave_out_is_bought_only_on_all_pairs(self, monkeypatch):
+        out = self._replays(monkeypatch, self._saved(spread_band=(0.5, 0.8)), rules_entries=[])
+        for month in out.months:
+            assert all(point.trades == [] for point in out.rules_replays.replays[month].values())
+            assert out.replays[month]["Logit"].trades
+
+    def test_the_saved_exclusions_reach_the_replays_under_the_saved_rules(self, monkeypatch):
+        listing = {historical.series_ticker("EVK-1"): ("Economics", ()),
+                   historical.series_ticker("EVS-1"): ("Sports", ())}
+        out = self._replays(monkeypatch, self._saved(exclude_categories=("Economics",)),
+                            listing=listing, rules_entries=self._records())
+        for month in out.months:
+            assert out.rules_replays.trades_excluded[month] == {"Logit": 1, "XGBoost": 1}
+            assert all(point.trades == [] for point in out.rules_replays.replays[month].values())
+
+    def test_with_no_saved_rules_to_keep_there_is_a_reason_and_no_replay(self, monkeypatch,
+                                                                         caplog):
+        every = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                           model=make_model_pin("logit"))
+        for saved, why in ((None, "no live settings are saved, so there are no rules of yours "
+                                  "to keep"),
+                           (every, "your saved settings trade a model that buys from all pairs, "
+                                   "so they hold no spread band or closing rule to keep")):
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                out = self._replays(monkeypatch, saved)
+            assert out.rules_replays == why
+            assert f'Models tab: no replay under "My rules": {why}' in caplog.text
+            # One forecast line per model and month: nothing was replayed twice
+            assert len(_miss_lines(caplog)) == 4
 
     @pytest.mark.parametrize("model_run, wanted", [
         (None, False), ("training failed: no data", False),
@@ -27490,6 +27649,123 @@ class TestSweepModelReplays:
         assert (models.views[(date(2026, 1, 1), "all")].rows,
                 models.views[(date(2026, 1, 1), "monday")].rows) == (2, 1)
         assert models.kept_settings == kw["saved"].kept and models.saved_name is None
+
+    @staticmethod
+    def _band_scans(monkeypatch) -> list:
+        """
+        Record every scan of the run's candidates.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+
+        Returns:
+            list: (band, tier floors, "Skip if closing within" days, tickers
+                found) of each scan, filled as they run.
+        """
+        scans = []
+        real = backtester._entries_for_band
+
+        def spy(candidates, band, **kw):
+            found = real(candidates, band, **kw)
+            scans.append((band, kw.get("tier_floors"), kw.get("_close_days"),
+                          [rec["entry"]["mA"]["ticker"] for rec in found]))
+            return found
+
+        monkeypatch.setattr(backtester, "_entries_for_band", spy)
+        return scans
+
+    @pytest.mark.parametrize("changes, bought", [
+        # EA/EB: YES asks 30 cents apart, both contracts open past 7 days
+        ({"spread_band": (0.10, 0.80), "buy_min_days_to_close": 7}, ["EA"]),
+        ({"spread_band": (0.35, 0.80), "buy_min_days_to_close": 7}, []),
+        ({"spread_band": (0.10, 0.80), "buy_min_days_to_close": 60}, [])],
+        ids=["allowed", "outside the band", "closing too soon"])
+    @pytest.mark.parametrize("mine", [False, True], ids=["a k saved", "my rules saved"])
+    def test_the_saved_band_and_closing_rule_pick_the_pairs_with_no_tier_floors(
+            self, monkeypatch, mine, changes, bought):
+        # 60 days is on no menu; it is allowed here so the closing rule bites
+        monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE_CHOICES", (0, 3, 7, 14, 60))
+        saved = (_my_rules(make_model_pin(), **changes) if mine
+                 else dc_replace(config.live_settings(), tier_floors=True, **changes))
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        scans, calls = self._band_scans(monkeypatch), self._spied(monkeypatch)
+        ranked, measured = [], []
+        real_rank = backtester._ranking_replays
+
+        def rank(live, **kw):
+            ranked.append(kw["entries"])
+            return real_rank(live, **kw)
+
+        def measure(live, **kw):
+            measured.append(kw["entries"])
+            return "a reason"
+
+        monkeypatch.setattr(backtester, "_ranking_replays", rank)
+        monkeypatch.setattr(backtester, "_k_by_days_results", measure)
+        result = TestRunBacktestSweep()._sweep(
+            monkeypatch, sweep=False, model_run=self._model_run(monkeypatch),
+            compare_rankings=True, measure_k_by_days=True)
+        ((kw, _out),) = calls
+        assert (changes["spread_band"], False, changes["buy_min_days_to_close"], bought) in scans
+        assert [rec["entry"]["mA"]["ticker"] for rec in kw["rules_entries"]] == bought
+        assert all(rec["leg_quotes"] for rec in kw["rules_entries"])
+        # The model's own column still buys from every pair
+        assert [rec["entry"]["mA"]["ticker"] for rec in kw["entries"]] == ["EA"]
+        models = result.models
+        assert backtester.model_results_problems(models) == []
+        month = date(2026, 1, 1)
+        assert [t.ticker_a for t in models.views[(month, "all")].replays["XGBoost"].trades] == ["EA"]
+        assert [t.ticker_a for t in models.rules_replays.replays[month]["XGBoost"].trades] == bought
+        assert models.saved_model_rules == ("my_rules" if mine else "all_pairs")
+        assert models.rules_replays.tier_floors_dropped is not mine
+        # The rankings and K by days trade what the saved settings buy: with
+        # My rules the pairs above, else the saved rules' own, tier floors on
+        ((of_rankings,), (of_days,)) = ranked, measured
+        assert of_rankings is of_days
+        if mine:
+            assert of_rankings == kw["rules_entries"] and of_rankings is not kw["entries"]
+            assert result.ranking_replays.rule == "XGBoost (my rules)"
+            assert result.ranking_replays.pairs == len(bought)
+        else:
+            assert of_rankings is kw["saved_entries"] and of_rankings is not kw["rules_entries"]
+
+    def test_settings_with_no_tier_floors_are_not_scanned_for_twice(self, monkeypatch):
+        saved = dc_replace(config.live_settings(), tier_floors=False, spread_band=(0.10, 0.80))
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        scans, calls = self._band_scans(monkeypatch), self._spied(monkeypatch)
+        TestRunBacktestSweep()._sweep(monkeypatch, sweep=False,
+                                      model_run=self._model_run(monkeypatch))
+        ((kw, _out),) = calls
+        assert kw["rules_entries"] is kw["saved_entries"]
+        assert [scan[:2] for scan in scans].count(((0.10, 0.80), False)) == 1
+
+    def test_entries_found_with_tier_floors_on_never_stand_for_my_rules(self, monkeypatch):
+        # Saved at the run's own band and closing rule with the tier floors on:
+        # the run already holds those entries, but a model trades without the
+        # floors, so its own are looked for again
+        band, close = (0.10, 0.80), config.live_settings().buy_min_days_to_close
+        monkeypatch.setattr(config, "BACKTEST_DEFAULT_SPREAD_BAND", band)
+        assert backtester._tier_floors_bind(band)
+        saved = dc_replace(config.live_settings(), tier_floors=True, spread_band=band)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        scans, calls = self._band_scans(monkeypatch), self._spied(monkeypatch)
+        TestRunBacktestSweep()._sweep(monkeypatch, sweep=False,
+                                      model_run=self._model_run(monkeypatch))
+        ((kw, _out),) = calls
+        assert kw["rules_entries"] is not kw["saved_entries"]
+        assert (band, False, close or 0) in [scan[:3] for scan in scans]
+
+    def test_a_saved_model_on_all_pairs_has_no_entries_under_its_own_rules(self, monkeypatch):
+        saved = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                           model=make_model_pin())
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        calls = self._spied(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, sweep=False,
+                                               model_run=self._model_run(monkeypatch))
+        ((kw, _out),) = calls
+        assert kw["rules_entries"] is None
+        assert "buys from all pairs" in result.models.rules_replays
+        assert backtester.model_results_problems(result.models) == []
 
     def test_a_training_failure_runs_no_replay(self, monkeypatch):
         calls = self._spied(monkeypatch)

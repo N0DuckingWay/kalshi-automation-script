@@ -12,7 +12,7 @@
   },
   "cases": {
     "size_cap_sweep": {
-      "page": "161af7ad672b41e3d92c75b468ec4b7b8d9ac3efea75fd16d08546306d432356",
+      "page": "dd4e7db7a36a7e0358e4df81ce7333edf71a8bb4c3fb3bad7d280424f9be133a",
       "entries": [
         ".lock",
         "build",
@@ -30,7 +30,7 @@
       }
     },
     "tier_floors_off": {
-      "page": "5e082fd674291833d046eeaabfb45b402c8b0e0c415c9736d64cf75cf6a7922c",
+      "page": "00e348baa8b028a94de3c523a233d2c7701332e46cf32c85b43141f78c62436d",
       "entries": [
         ".lock",
         "build",
@@ -52,7 +52,7 @@
       }
     },
     "tier_floors_off_every_cap": {
-      "page": "771e83c6131f227f38de81b6849f128676072276b95cd1dbd8ee487def1accd4",
+      "page": "d7b6ecf23074bf55e2959e8b77aacb2c91e66a555dfa6a63bc2373e2204b1217",
       "entries": [
         ".lock",
         "build",
@@ -78,7 +78,7 @@
       }
     },
     "rebalance": {
-      "page": "1223072a8f04601ddca639d23638c69f6a382b28246c564aa066db5c82c3765e",
+      "page": "e538357236d156a9fcc4075461852d1b729cc478b0dea1b49d873743ea2044b1",
       "entries": [
         ".lock",
         "build",
@@ -110,7 +110,7 @@
       }
     },
     "price_movement": {
-      "page": "0896d3cfba51605e55b1ca8d51041348f53de13e95d26bc159e35879d9ce0b6d",
+      "page": "ad7ad5100db5fdd588eaa75eb969c9ba4fd209f427a08f1d28f9450be4ea85bc",
       "entries": [
         ".lock",
         "build",
@@ -146,7 +146,7 @@
       }
     },
     "rebalance_until": {
-      "page": "12132d1c95906f4e64e8d62e6f7a6ad24281f0200b3f45dc570fd4308cdfc6b5",
+      "page": "87f2db50937d0a9773c1e59e4d2899a4f429042934b01a1d8f1fa05bed5d657a",
       "entries": [
         ".lock",
         "build",
@@ -186,7 +186,7 @@
       }
     },
     "sell": {
-      "page": "b84d0f5a6ec6e04f80c7b7424b391e3da2f52c8d418d5aa8e2c852ac9a5f61e5",
+      "page": "c9d77cc8713bb4b9e89029ab06f7f13eba6a74fcc77daf33d6d3401c6ea70544",
       "entries": [
         ".lock",
         "build",
@@ -216,7 +216,7 @@
       }
     },
     "sell_and_every_view": {
-      "page": "f3015ab2472241c540d61877d9c6f7a26c6b988f18aa370154e0fac1e3a61e3c",
+      "page": "6520f6c7fbb39d01e82a05b31fe85f607a24a59f7f8646c146bc49034dd7b3cc",
       "entries": [
         ".lock",
         "build",
@@ -270,7 +270,7 @@
       }
     },
     "rebalance_cell_raises": {
-      "page": "3551a15fd192f202aa7a6eda23418178346ceb6dbf40e32593441954d0250274",
+      "page": "36858e15f57eea7a05322694afd9c3306cbfc57d14cd1ae149432ae712cc3135",
       "entries": [
         ".lock",
         "build",
@@ -292,7 +292,7 @@
       }
     },
     "price_movement_cell_raises": {
-      "page": "56f06749f1f5f28fb3defdc09e3b19f3d7d57ba5190d567274a41bcbd1328745",
+      "page": "4e3775bd710cba9bc5c4499444c121d89e230e7d13d581630fea4124272ae223",
       "entries": [
         ".lock",
         "build",
@@ -324,7 +324,7 @@
       }
     },
     "rebalance_until_cell_raises": {
-      "page": "1552d0885fc599aea6a6f85765d35d7c4afcfe3eea59b57d83517c0431e999a7",
+      "page": "c745a394e889c718e50c7dc92c2e8514d436376c88bb230c8a17c344dfeece46",
       "entries": [
         ".lock",
         "build",
@@ -360,7 +360,7 @@
       }
     },
     "tier_floors_off_fallback": {
-      "page": "0665e61a2ac4f6e3dd7f7cedbbf517e3e94fceaaf582224bac71645f23f9050b",
+      "page": "ef068871a5d4d06785b03970a1d6b979f85a937b585b91bbad2d72ff00b42bee",
       "entries": [
         ".lock",
         "build",
@@ -382,7 +382,7 @@
       }
     },
     "size_cap_fallback": {
-      "page": "567cd265f57304df7241c162d8a319c1c0f6989b5397d438cf660fac6e2ab942",
+      "page": "b50584670f8ab6bae45c4b477fab4b6816fcac094d666a2cac4043edf613104c",
       "entries": [
         ".lock",
         "build",
@@ -396,7 +396,7 @@
       }
     },
     "off_cell_fails_without_fallback": {
-      "page": "e8dcd2d46cecc28e702da82e26045f3bfca184eb61602304592ab99a1d812b22",
+      "page": "27770813fd1109bdabc65640e691934702e2a3d7a816f981d96cd703469b26a9",
       "entries": [
         ".lock",
         "build",
@@ -424,12 +424,12 @@
       "files": {}
     },
     "folder_cannot_be_made": {
-      "page": "880b8456139089aa47c8af3c9268ca4d8541044dfdaedf7d32acc4ab3ce854b7",
+      "page": "ab63e391d250ffd771ab12e391585a5666209efd1f45802f5ff6aa5c16a7d1e0",
       "entries": null,
       "files": {}
     },
     "sell_build_fails": {
-      "page": "96775acbb33bb5c1f5e5aa298907f50baf4430fc80a2099fa1a940f49300453e",
+      "page": "4124afc20d6b9311995fece986b9425557fadb5b3e8dc9b677533f2f2fdb4dbb",
       "entries": [
         ".lock",
         "build",
@@ -447,7 +447,7 @@
       }
     },
     "sell_view_only": {
-      "page": "7c44a7fe1c1e8f367b4241b2be751d913ef5d0f8f5f1a9ead4a8d2eb22ea5b94",
+      "page": "09745afa853fe7c6966f3628a707a9fa5e0666d6a26f65523e0dc1fc87315d3e",
       "entries": [
         ".lock",
         "build",
@@ -469,7 +469,7 @@
       }
     },
     "one_chunk": {
-      "page": "a888ef11d3ed0dfd8af53227a8246615689087e3f80caeefd84b49165d691e41",
+      "page": "d5cf66dbc3b28c035b862a9dfc7e20faa6978049de3351aac3ef04ed23bfd3fa",
       "entries": null,
       "files": {}
     }
@@ -1249,6 +1249,49 @@
         "tier_floors_off": "c63c537fa0e2bf51d30f9cbf0b630da0c5892baaa148f1c6c72da576c83b8237",
         "tier_floors_off_every_cap": "70b810fa5c401b60db3aade66ff8b8b866b14c56bf7209cbea95a015bd03d3c8",
         "tier_floors_off_fallback": "3c0eb35c958f2e92383ed662e7d87c7a1f72195ff31e0284fc2a787ba7f1c868"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The filter bar passes one more live setting, \"Model rules\" (model_rules: whether a model buys from all pairs or only those the person's own spread band and \"Skip if closing within\" allow), on as the Trading tab has it, though it has no menu for it: the page script gains the entry in its list of fields it passes on, the function that says whether a proposal's model keeps the person's own two rules, the lines that then leave both as the Trading tab has them, the lines that send it as all pairs beside no model or a per-category k table, the red note's item for it, and the comments beside them. The hover text of the \"Model based trading\" menu now says its replays cover all pairs. Each case was built by the tree before and the tree after and compared: every chunk file and each folder's entries are byte-identical, and the moved pages differ in those script lines and that one hover text alone, the same way in every case. No figure moved. Amended by hand: each moved digest replaced by the one the same module computes for the tree after; source_sha, source_tree and rendering_env are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "880b8456139089aa47c8af3c9268ca4d8541044dfdaedf7d32acc4ab3ce854b7",
+        "off_cell_fails_without_fallback": "e8dcd2d46cecc28e702da82e26045f3bfca184eb61602304592ab99a1d812b22",
+        "one_chunk": "a888ef11d3ed0dfd8af53227a8246615689087e3f80caeefd84b49165d691e41",
+        "price_movement": "0896d3cfba51605e55b1ca8d51041348f53de13e95d26bc159e35879d9ce0b6d",
+        "price_movement_cell_raises": "56f06749f1f5f28fb3defdc09e3b19f3d7d57ba5190d567274a41bcbd1328745",
+        "rebalance": "1223072a8f04601ddca639d23638c69f6a382b28246c564aa066db5c82c3765e",
+        "rebalance_cell_raises": "3551a15fd192f202aa7a6eda23418178346ceb6dbf40e32593441954d0250274",
+        "rebalance_until": "12132d1c95906f4e64e8d62e6f7a6ad24281f0200b3f45dc570fd4308cdfc6b5",
+        "rebalance_until_cell_raises": "1552d0885fc599aea6a6f85765d35d7c4afcfe3eea59b57d83517c0431e999a7",
+        "sell": "b84d0f5a6ec6e04f80c7b7424b391e3da2f52c8d418d5aa8e2c852ac9a5f61e5",
+        "sell_and_every_view": "f3015ab2472241c540d61877d9c6f7a26c6b988f18aa370154e0fac1e3a61e3c",
+        "sell_build_fails": "96775acbb33bb5c1f5e5aa298907f50baf4430fc80a2099fa1a940f49300453e",
+        "sell_view_only": "7c44a7fe1c1e8f367b4241b2be751d913ef5d0f8f5f1a9ead4a8d2eb22ea5b94",
+        "size_cap_fallback": "567cd265f57304df7241c162d8a319c1c0f6989b5397d438cf660fac6e2ab942",
+        "size_cap_sweep": "161af7ad672b41e3d92c75b468ec4b7b8d9ac3efea75fd16d08546306d432356",
+        "tier_floors_off": "5e082fd674291833d046eeaabfb45b402c8b0e0c415c9736d64cf75cf6a7922c",
+        "tier_floors_off_every_cap": "771e83c6131f227f38de81b6849f128676072276b95cd1dbd8ee487def1accd4",
+        "tier_floors_off_fallback": "0665e61a2ac4f6e3dd7f7cedbbf517e3e94fceaaf582224bac71645f23f9050b"
       }
     }
   ]

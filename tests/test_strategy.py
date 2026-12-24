@@ -3758,6 +3758,7 @@ class TestTimeSeriesKellyParity:
             "BUY_MIN_DAYS_TO_CLOSE",
             "CATEGORY_K",
             "MODEL",
+            "MODEL_RULES",
             "PAIR_CHOICE",
             "K_BY_DAYS",
         } | self._SAVED_FILE_INTERNALS
@@ -5525,13 +5526,15 @@ class TestTimeSeriesKellyParity:
         # smallest k on a run given tables), with the rules K by days was
         # measured under (its entries were found and filtered under them), and, in
         # a model replay, with the pin of the model whose forecasts it reads
-        # (model mode on). None is ever built with category_k=None (the
+        # (model mode on), its Model rules and the closing rule its entries
+        # were found under. None is ever built with category_k=None (the
         # option off), or from settings built anywhere else
         copies = sorted(ast.unparse(call) for call in _calls_to(func, "replace")
                         if call.args and "settings" in ast.unparse(call.args[0]))
         assert copies == ["replace(settings, category_k=table)",
                           "replace(settings, k_by_days=table)",
-                          "replace(settings, model=model.pin)",
+                          "replace(settings, model=model.pin, model_rules=model_rules, "
+                          "buy_min_days_to_close=buy_min_days_to_close or None)",
                           "replace(settings, pair_choice=PAIR_CHOICE_EXPECTED, "
                           "buy_min_days_to_close=measured.buy_min_days_to_close, "
                           "exclude_categories=measured.exclude_categories, "
@@ -6035,10 +6038,11 @@ class TestTimeSeriesKellyParity:
         # setting) and _sweep_from_candidates' branch for a run without a
         # band sweep, per-category k's own scan in _sweep_from_candidates
         # (its fixed rules: "off", the tier floors off, band 0-1), and the
-        # two scans there for the Models tab and the side-by-side rankings
-        # (model mode's fixed rules, the same as per-category k's, and the
-        # saved settings' own rules), each when no family already holds its
-        # entries. Every other pass, the run's own included, leaves it out
+        # three scans there for the Models tab and the side-by-side rankings
+        # (model mode's fixed rules, the same as per-category k's, the saved
+        # settings' own rules, and their band and closing rule with the tier
+        # floors off, which a model at "My rules" buys by), each when no
+        # family already holds its entries. Every other pass, the run's own included, leaves it out
         # and applies the run's minimum
         functions = {node.name: node for node in ast.walk(ast.parse(inspect.getsource(backtester)))
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
@@ -6066,12 +6070,12 @@ class TestTimeSeriesKellyParity:
                     and ast.unparse(n.test) == "close_days and (not band_sweep)"]
         [loop] = [n for n in branch.body if isinstance(n, ast.For)]
         assert (ast.unparse(loop.target), ast.unparse(loop.iter)) == ("days", "close_days")
-        call, own_scan, model_scan, saved_scan = naming["_sweep_from_candidates"]
+        call, own_scan, model_scan, saved_scan, rules_scan = naming["_sweep_from_candidates"]
         # ... the two for the Models tab and the side-by-side rankings, each
         # inside the branch those replays open: model mode's entries
         # (per-category k's fixed rules), which saved settings with a table
         # trade too, and which K by days is measured on when the saved
-        # settings trade a model, and the saved settings' own, each scanned only
+        # settings trade a model that buys from all pairs, and the saved settings' own, each scanned only
         # when no list already holds them
         by_test = {ast.unparse(n.test): _calls_to(n, "_entries_for_band") for n in sweep.body
                    if isinstance(n, ast.If) and _calls_to(n, "_entries_for_band")}
@@ -6081,7 +6085,8 @@ class TestTimeSeriesKellyParity:
         assert ast.unparse(table.value) == (
             "(rankings_wanted or days_wanted) and saved_rule.settings is not None "
             "and (saved_rule.settings.category_k is not None) "
-            "or (days_wanted and saved_rule.settings is None)")
+            "or (days_wanted and saved_rule.settings is None and "
+            "(not saved_rule.trades_own_rules))")
         assert by_test["(replays_wanted or rankings_wanted or days_wanted) "
                        "and saved_rule.settings is not None"] == [saved_scan]
         assert ast.unparse(model_scan) == ("_entries_for_band(candidates, no_band, "
@@ -6089,6 +6094,14 @@ class TestTimeSeriesKellyParity:
         assert ast.unparse(saved_scan) == (
             "_entries_for_band(candidates, band, tier_floors=saved_rule.settings.tier_floors, "
             "_close_days=close or 0)")
+        # ... and a model's at "My rules", which exists only where there are
+        # rules of the person's own to keep: their band and closing rule, and
+        # never their tier floors
+        assert by_test["saved_rule is not None and saved_rule.own_rules is not None and "
+                       "(replays_wanted or (saved_rule.trades_own_rules and "
+                       "(rankings_wanted or days_wanted)))"] == [rules_scan]
+        assert ast.unparse(rules_scan) == ("_entries_for_band(candidates, band, "
+                                           "tier_floors=False, _close_days=close or 0)")
         assert call in [c for stmt in loop.body for c in _calls_to(stmt, "_entries_for_band")]
         assert chosen(call) == "days"
         # ... and per-category k's one scan of its own, inside the branch

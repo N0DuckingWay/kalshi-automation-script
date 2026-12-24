@@ -708,11 +708,11 @@ KELLY_TRIM_MAX_BID_DROP = 0.20
 
 # ── Live trading toggles ──────────────────────────────────────────────────────
 #
-# Seventeen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
+# Eighteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
 # TRADE_EXCLUDE_CATEGORIES, TRADE_EXCLUDE_TAGS, REBALANCE, MIN_PRICE_MOVE,
 # REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS,
-# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K, MODEL, PAIR_CHOICE and K_BY_DAYS below; k
-# and BUDGET_FRACTION above;
+# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K, MODEL, MODEL_RULES, PAIR_CHOICE and
+# K_BY_DAYS below; k and BUDGET_FRACTION above;
 # REBALANCE_MIN_DAYS_SINCE_TRADE, the wait after a trade, above).
 # They are NOT the live defaults: a live run starts only from the saved ones
 # (LIVE_DEFAULTS_FILE, below) and never falls back to these. k and
@@ -961,8 +961,24 @@ CATEGORY_K: "KTable | None" = None
 # with, in place of k), read only by live_settings() (tests and direct
 # library calls): off. Live runs read the saved live defaults, where model
 # mode trades real money once saved. Setting it also needs the toggles model
-# mode holds fixed at MODEL_FIXED_TOGGLES' values
+# mode holds fixed (model_fixed_toggles) at their values
 MODEL: "ModelPin | None" = None
+# "Model rules": which pairs a run in model mode may buy:
+#   - MODEL_RULES_ALL: every pair the model gives a chance, at any gap between
+#     its prices and however soon it closes;
+#   - MODEL_RULES_MINE: only pairs inside the run's own spread band whose
+#     markets stop trading late enough for its own "Skip if closing within".
+# Either way the model's chance prices every pair in place of k, and the tier
+# floors, selling, per-category k and K by days stay off (model_fixed_toggles).
+# It exists only with a model: LiveSettings refuses MODEL_RULES_MINE without one
+MODEL_RULES_ALL     = "all_pairs"
+MODEL_RULES_MINE    = "my_rules"
+MODEL_RULES_CHOICES = (MODEL_RULES_ALL, MODEL_RULES_MINE)
+# What the Trading tab and the log lines call each one
+MODEL_RULES_LABELS  = {MODEL_RULES_ALL: "All pairs", MODEL_RULES_MINE: "My rules"}
+# config.py's own value of the toggle, read only by live_settings() (tests and
+# direct library calls). Live runs read the saved live defaults
+MODEL_RULES = MODEL_RULES_ALL
 # "Pair choice": which of one question's pairs a live run prices from their
 # order books, and the order it buys the pairs it sized in, best first, while
 # the cash and the ladders last:
@@ -1026,9 +1042,9 @@ K_BY_DAYS_MAX_BYTES = 32_768
 
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
-# The live defaults every live run starts from: one JSON record of the seventeen
+# The live defaults every live run starts from: one JSON record of the eighteen
 # live toggles (any of _OPTIONAL_TOGGLES may be left out, and then reads as off,
-# pair_choice as PAIR_CHOICE_WIDEST,
+# pair_choice as PAIR_CHOICE_WIDEST, model_rules as MODEL_RULES_ALL,
 # except buy_min_days_to_close, which then reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
 # 7 days, and rebalance_wait_days, which then reads as REBALANCE_WAIT_DAYS_DEFAULT,
 # 7 days: _UNSAVED_TOGGLE_VALUES),
@@ -1309,8 +1325,12 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
 # learned from, with what calibration did to its ranking, and
-# ModelResults.changes, the changes to training that were switched on; a v14
-# file's results lack all three. (v14 added what the pairs were ranked by
+# ModelResults.changes, the changes to training that were switched on, and
+# "Model rules" (LiveSettings.model_rules): BacktestSweep.live_model_rules, the
+# saved live defaults' choice as recorded, and ModelResults.saved_model_rules
+# and ModelResults.rules_replays, that choice and the replays of each model on
+# only the pairs the saved spread band and closing rule allow; a v14
+# file lacks them all. (v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1749,19 +1769,55 @@ MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 # a pair: 0.1% and 99.9%, so no forecast reads a pair as certain to pay
 # (which would make its k 0, a riskless bet) or certain to lose
 MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (0.001, 0.999)
-# What model mode holds fixed, whatever was saved: tier floors off, the spread
+# What model mode holds fixed with Model rules at "All pairs", whatever was
+# saved: tier floors off, the spread
 # band 0-100%, no selling at a level (and so no minimum of days for it), no
 # "Skip if closing within", no per-category k and no K by days (the model
 # replaces k).
 # LiveSettings refuses a model with any other value here, naming each. The
 # size cap, the four rebalance settings (Rebalance, Min. price movement,
 # Rebalance until, Wait after a trade) and both exclusions stay the run's own;
-# k is kept but unused
+# k is kept but unused. Read it through model_fixed_toggles, which leaves out
+# the two "My rules" keeps
 MODEL_FIXED_TOGGLES = {
     "tier_floors": False, "spread_band": (0.0, 1.0), "sell_at": None,
     "sell_min_days": None, "buy_min_days_to_close": None, "category_k": None,
     "k_by_days": None,
 }
+# The toggles of the run's own that "My rules" keeps in model mode: the spread
+# band and "Skip if closing within"
+MODEL_KEPT_TOGGLES = ("spread_band", "buy_min_days_to_close")
+
+
+def model_fixed_toggles(model_rules: str) -> dict[str, object]:
+    """
+    Name what model mode holds fixed under one choice of "Model rules", with each value.
+
+    The one answer for everything that turns a model on or checks a run that
+    has one: LiveSettings, main.py's --model, the Trading tab's page and
+    script, the Backtest tab's link to it, and the backtest's model replays.
+    So a place that should keep a person's own spread band and closing rule
+    can never overwrite them by reading the longer list.
+
+    Args:
+        model_rules (str): One of MODEL_RULES_CHOICES.
+
+    Returns:
+        dict[str, object]: A new dict of toggle name -> the value model mode
+            needs it at. All seven of MODEL_FIXED_TOGGLES for "All pairs";
+            the five without MODEL_KEPT_TOGGLES for "My rules".
+
+    Raises:
+        ValueError: If model_rules is no such choice.
+    """
+    # isinstance first: a JSON list or object is refused here by name
+    if not isinstance(model_rules, str) or model_rules not in MODEL_RULES_CHOICES:
+        raise ValueError(f"model_rules must be {' or '.join(map(repr, MODEL_RULES_CHOICES))}, "
+                         f"got {model_rules!r}")
+    kept = MODEL_KEPT_TOGGLES if model_rules == MODEL_RULES_MINE else ()
+    return {name: value for name, value in MODEL_FIXED_TOGGLES.items() if name not in kept}
+
+
 # A trained model file's bare name: "<kind>-<when it was trained, in UTC, as
 # YYYYMMDDTHHMMSSZ>-<the first 8 hex digits of the file's SHA-256>.joblib",
 # the kind one of MODEL_KINDS. The one definition of the name: ModelPin checks
@@ -6873,15 +6929,23 @@ class LiveSettings:
             whose forecast of the chance a pair pays each time-series pair
             is sized, added to and trimmed at, in place of k
             (pair_interval_discount, through model_interval_discount); None
-            (default) is off. While it is on, the toggles in
-            MODEL_FIXED_TOGGLES must hold their values there (tier floors
-            off, band 0-1, no selling, "Skip if closing within" off,
-            per-category k and K by days off), and any other value is
+            (default) is off. While it is on, the toggles
+            model_fixed_toggles(model_rules) names must hold their values
+            there (tier floors off, no selling, per-category k and K by days
+            off, and, unless model_rules is "my_rules", band 0-1 and "Skip
+            if closing within" off), and any other value is
             refused, naming each; the size cap, the four rebalance settings and both
             exclusions stay free, and k is kept but unused. Anything but a
             ModelPin or None is refused. A saved file that leaves it out
             reads it as off. Every run mode takes model mode, real-money
             runs included.
+        model_rules (str): "Model rules", one of MODEL_RULES_CHOICES: which
+            pairs a run in model mode may buy. "all_pairs" (MODEL_RULES_ALL,
+            the default): every pair the model gives a chance. "my_rules"
+            (MODEL_RULES_MINE): only pairs inside spread_band that pass
+            buy_min_days_to_close, which then keep the run's own values.
+            "my_rules" is refused without a model. A saved file that leaves
+            it out reads it as "all_pairs".
         pair_choice (str): "Pair choice", one of PAIR_CHOICES. "widest"
             (PAIR_CHOICE_WIDEST, the default): the time-series finder keeps
             each question's widest tradeable pair alone, and the picker
@@ -6916,7 +6980,8 @@ class LiveSettings:
             (_check_category_names); if a tied tag has a blank half or
             names "any" as its tag (_check_tied_tags); or if per-category k
             or model mode is on while a toggle it holds fixed has another
-            value (K by days on is one); or if K by days is on with the
+            value (K by days on is one); or if model_rules is "my_rules" with
+            no model; or if K by days is on with the
             widest gap, or under rules it was not measured with.
     """
     tier_floors: bool
@@ -6934,6 +6999,7 @@ class LiveSettings:
     buy_min_days_to_close: int | None = None
     category_k: KTable | None = None
     model: ModelPin | None = None
+    model_rules: str = MODEL_RULES_ALL
     pair_choice: str = PAIR_CHOICE_WIDEST
     k_by_days: KByDays | None = None
     origin: str = field(default=LIVE_DEFAULTS_FROM_CONFIG, compare=False)
@@ -7040,21 +7106,26 @@ class LiveSettings:
                 raise ValueError("per-category k needs " + ", ".join(
                     f"{n} {v!r}" for n, v in CATEGORY_K_FIXED_TOGGLES.items())
                     + f"; got {', '.join(wrong)}")
+        # Whether or not a model is on: a value that is no choice is refused
+        model_fixed = model_fixed_toggles(self.model_rules)
         if self.model is not None:
             # type() refuses a test double built to pass for a pin
             if type(self.model) is not ModelPin:
                 raise ValueError(f"model must be a model pin or None, got {self.model!r}")
-            # Model mode holds tier floors, the band, selling, "Skip if
-            # closing within" and per-category k at one value; a mix is
-            # refused, naming each (read after the checks above, so each
-            # value is in its normal form)
+            # Model mode holds tier floors, selling, per-category k, K by days
+            # and, but for "My rules", the band and "Skip if closing within"
+            # at one value; a mix is refused, naming each (read after the
+            # checks above, so each value is in its normal form)
             wrong = [f"{name} {getattr(self, name)!r}"
-                     for name, value in MODEL_FIXED_TOGGLES.items()
+                     for name, value in model_fixed.items()
                      if getattr(self, name) != value]
             if wrong:
                 raise ValueError("model mode needs " + ", ".join(
-                    f"{n} {v!r}" for n, v in MODEL_FIXED_TOGGLES.items())
+                    f"{n} {v!r}" for n, v in model_fixed.items())
                     + f"; got {', '.join(wrong)}")
+        elif self.model_rules != MODEL_RULES_ALL:
+            raise ValueError(f"model_rules {self.model_rules!r} needs a model, got it with "
+                             "model None")
         # isinstance first: a JSON list or object is refused here by name
         if not isinstance(self.pair_choice, str) or self.pair_choice not in PAIR_CHOICES:
             raise ValueError(f"pair_choice must be {' or '.join(map(repr, PAIR_CHOICES))}, "
@@ -7082,7 +7153,7 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The seventeen toggles by field name: every LiveSettings field except origin,
+# The eighteen toggles by field name: every LiveSettings field except origin,
 # the one that is not compared
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 
@@ -7127,17 +7198,18 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
 
 
 # Toggles a saved file may leave out. A missing one reads as its LiveSettings
-# default (all off, or for pair_choice the widest gap, whatever config.py
+# default (all off, or for pair_choice the widest gap and for model_rules all
+# pairs, whatever config.py
 # ships), since nobody confirmed a value for it in that file, except a toggle
 # in _UNSAVED_TOGGLE_VALUES.
 # save_live_defaults leaves one out while it is at its default, except those.
 # So a file saved with per-category k off (category_k), with model mode off
-# (model), at the widest gap (pair_choice) or with K by days off (k_by_days)
-# holds no key for it
+# (model), at the widest gap (pair_choice), with K by days off (k_by_days) or
+# with Model rules at all pairs (model_rules) holds no key for it
 _OPTIONAL_TOGGLES = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
                      "rebalance_wait_days", "sell_at", "sell_min_days",
-                     "buy_min_days_to_close", "category_k", "model", "pair_choice",
-                     "k_by_days")
+                     "buy_min_days_to_close", "category_k", "model", "model_rules",
+                     "pair_choice", "k_by_days")
 # The optional toggles a file that leaves them out reads as something other
 # than off, and what each then reads as: "Skip if closing within" and "Wait
 # after a trade" each read as 7 days in a file saved before the setting
@@ -7194,7 +7266,7 @@ class LiveDefaultsMissing(LiveDefaultsError):
 
 def live_settings() -> LiveSettings:
     """
-    Return config.py's own seventeen toggle constants as LiveSettings, validated.
+    Return config.py's own eighteen toggle constants as LiveSettings, validated.
 
     Read at call time, so a test that monkeypatches a constant here takes
     effect. It is NOT the live defaults: a live run starts only from the saved
@@ -7205,16 +7277,18 @@ def live_settings() -> LiveSettings:
     k (CATEGORY_K) ships off; a table set there needs the toggles it holds
     fixed (CATEGORY_K_FIXED_TOGGLES) set to match, or LiveSettings refuses it.
     Model mode (MODEL) ships off too, and a pin set there needs the toggles
-    MODEL_FIXED_TOGGLES holds fixed set to match. So does K by days
-    (K_BY_DAYS), whose table needs the settings it was measured with.
+    it holds fixed (model_fixed_toggles, at MODEL_RULES) set to match. So
+    does K by days (K_BY_DAYS), whose table needs the settings it was
+    measured with.
 
     Returns:
         LiveSettings: Built from this module's toggle constants; its origin is
             LIVE_DEFAULTS_FROM_CONFIG.
 
     Raises:
-        ValueError: If any constant is out of range, or CATEGORY_K, MODEL or
-            K_BY_DAYS is set while a toggle it needs at one value has another.
+        ValueError: If any constant is out of range, if CATEGORY_K, MODEL or
+            K_BY_DAYS is set while a toggle it needs at one value has another,
+            or if MODEL_RULES is "my_rules" with no MODEL.
     """
     return LiveSettings(
         tier_floors=TIME_SERIES_TIER_FLOORS,
@@ -7232,6 +7306,7 @@ def live_settings() -> LiveSettings:
         buy_min_days_to_close=BUY_MIN_DAYS_TO_CLOSE,
         category_k=CATEGORY_K,
         model=MODEL,
+        model_rules=MODEL_RULES,
         pair_choice=PAIR_CHOICE,
         k_by_days=K_BY_DAYS,
     )
@@ -7356,9 +7431,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     """
     Turn a saved file's "settings" object into LiveSettings, or refuse it.
 
-    Checks what LiveSettings cannot see in JSON: exactly the seventeen toggle
+    Checks what LiveSettings cannot see in JSON: exactly the eighteen toggle
     names (a toggle in _OPTIONAL_TOGGLES may be left out, and then takes its
-    LiveSettings default (off, or for pair_choice the widest gap), except
+    LiveSettings default (off, or for pair_choice the widest gap and for
+    model_rules all pairs), except
     buy_min_days_to_close and
     rebalance_wait_days, which a file saved before each existed leaves out
     and which then read as BUY_MIN_DAYS_TO_CLOSE_DEFAULT and
@@ -7385,7 +7461,7 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
 
     Raises:
         ValueError: Naming the first rule the settings break, and any setting
-            that is none of the seventeen.
+            that is none of the eighteen.
     """
     # Every toggle but the optional ones is required; nothing else is allowed
     required = set(LIVE_TOGGLE_FIELDS) - set(_OPTIONAL_TOGGLES)
@@ -7397,7 +7473,7 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
                       if value is not None and value is not False]
         exceptions = ", and ".join([", ".join(exceptions[:-1]), exceptions[-1]]
                                    if len(exceptions) > 1 else exceptions)
-        # The settings the file holds that are none of the seventeen, as a file
+        # The settings the file holds that are none of the eighteen, as a file
         # an older version saved can, by name, so its reader sees what to take out
         extra = [repr(name) for name in raw if name not in LIVE_TOGGLE_FIELDS] \
             if isinstance(raw, dict) else []
@@ -7527,7 +7603,7 @@ def read_saved_live_defaults() -> LiveSettings | None:
     - "format": LIVE_DEFAULTS_FORMAT;
     - "saved_at": UTC, e.g. 2026-09-27T21:05:13Z;
     - "source": a note (live_defaults_source's rules);
-    - "settings": the seventeen toggles by LiveSettings field name. tier_floors is
+    - "settings": the eighteen toggles by LiveSettings field name. tier_floors is
       true/false, spread_band is [floor, ceiling], interval_discount and
       size_cap are numbers (the cap as a fraction),
       exclude_categories is null (none excluded) or a list of names,
@@ -7547,11 +7623,12 @@ def read_saved_live_defaults() -> LiveSettings | None:
       or null or left out for off. pair_choice is one of PAIR_CHOICES'
       words; left out it reads as "widest" (PAIR_CHOICE_WIDEST). k_by_days is
       a K by days table (k_by_days_to_json's object), or null or left out for
-      off.
+      off. model_rules is one of MODEL_RULES_CHOICES' words; left out it reads
+      as "all_pairs" (MODEL_RULES_ALL), and "my_rules" needs a model.
 
     Refused on top of that: a repeated key, NaN or Infinity, a file over
     LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, any setting
-    but the seventeen (a file an older version of the bot saved can hold
+    but the eighteen (a file an older version of the bot saved can hold
     one this version does not have), and anything at the path that is not a
     regular file (a directory or a FIFO, say, which is refused without
     waiting on it, or a link to a file that does not exist). A link to a
@@ -7793,20 +7870,23 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     this process id, flushed, and renamed over the file, so a reader at the
     same moment sees the old file or the new one, never part of one. The
     directory is flushed too, so the rename survives a power cut. The file is
-    then read back from disk and must equal settings (the seventeen toggles;
+    then read back from disk and must equal settings (the eighteen toggles;
     origin is not compared). A toggle in _OPTIONAL_TOGGLES is written only
     when it is not at its default, except one in _UNSAVED_TOGGLE_VALUES
     (buy_min_days_to_close, always written, as null for off, since a file
     that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days; and
     rebalance_wait_days, always written); if the text ever left that null
     out, the check of the text above would read it back as 7 and refuse the
-    save. So a file with the other nine optional toggles at their defaults
+    save. So a file with the other ten optional toggles at their defaults
     holds the six required toggles, rebalance_wait_days and
     buy_min_days_to_close, and one saved with per-category k off holds no
     category_k key, as one saved with model mode off holds no model key,
-    one saved at the widest gap no pair_choice key and one saved with K by
-    days off no k_by_days key. Only the seventeen
+    one saved at the widest gap no pair_choice key, one saved with K by
+    days off no k_by_days key and one saved with Model rules at all pairs no
+    model_rules key. Only the eighteen
     toggles' names are written.
+    The version before Model rules reads a file saved at all pairs as this one
+    does, and refuses one saved at "my_rules" (model_rules is an extra key there).
     The version before Pair choice and K by days reads a file saved at the
     widest gap with K by days off as this one does, and refuses one that names
     the other choice or holds a K by days table (pair_choice and k_by_days are
@@ -9300,6 +9380,7 @@ _LIVE_SETTING_FIELDS = (
      lambda v: "off" if v is None else f"{v} days"),
     ("per-category k", "category_k", _k_table_text),
     ("model", "model", _model_text),
+    ("model rules", "model_rules", MODEL_RULES_LABELS.__getitem__),
     ("pair choice", "pair_choice", PAIR_CHOICE_LABELS.__getitem__),
     (K_BY_DAYS_LABEL, "k_by_days", _k_by_days_text),
 )
@@ -9455,7 +9536,7 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
             rebalance yes | min price movement any | rebalance until maturity |
             wait after a trade 7 days | sell at off | min days to maturity any |
             skip if closing within off | per-category k off | model off |
-            pair choice Widest gap | K by days off",
+            model rules All pairs | pair choice Widest gap | K by days off",
             with " (default: X)" after each field that differs from reference's
             when reference is the saved live defaults (its origin is anything
             but LIVE_DEFAULTS_FROM_CONFIG), " (config: X)" when it was built
@@ -9589,7 +9670,7 @@ def live_setting_label(field: str) -> str:
 
 def live_settings_argv(settings: LiveSettings) -> list[str]:
     """
-    Spell a run's settings as main.py's toggle flags, all seventeen toggles.
+    Spell a run's settings as main.py's toggle flags, all eighteen toggles.
 
     A program that starts main.py with these flags gets a run that trades
     exactly these settings, whatever the saved live defaults say:
@@ -9621,7 +9702,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     from it (pair_interval_discount), and the --interval-discount written
     beside it is kept but unused. Model mode comes last: --model= followed by
     the pin's compact JSON (model_pin_to_json's object, which main.py reads
-    back through model_pin_from_json as an equal pin), or --no-model. A
+    back through model_pin_from_json as an equal pin), or --no-model; then
+    "Model rules" (--model-rules=all_pairs or --model-rules=my_rules, always
+    written, so a saved "my_rules" never decides it). A
     real-money run started with --model=... trades real money at that
     model's forecasts.
 
@@ -9635,7 +9718,7 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
             maturity and its wait after a trade, the two sell flags, the
             skip-if-closing-within flag, the pair-choice flag, the K by days
             flag, the excluded-category flags and the excluded-tag flags, then
-            the per-category k flag and the model flag.
+            the per-category k flag, the model flag and the model-rules flag.
     """
     argv = ["--tier-floors" if settings.tier_floors else "--no-tier-floors",
             f"--spread-min={settings.spread_band[0]!r}",
@@ -9673,6 +9756,7 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     # The pin as one argument too, its compact JSON on one line
     argv += ([f"--model={json.dumps(model_pin_to_json(settings.model), separators=(',', ':'))}"]
              if settings.model is not None else ["--no-model"])
+    argv.append(f"--model-rules={settings.model_rules}")
     return argv
 
 
@@ -9700,6 +9784,9 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
           so it is 0 only when every k the table gives is 1, and the
           sentence says that instead of naming the run's own k. K by days'
           table (KByDays.smallest_k) is read and named the same way.
+      MY RULES THAT KEEP EVERYTHING: Model rules is "My rules" while the
+          band is 0-1 and "Skip if closing within" is off, so every pair
+          passes and the run buys as it would at "All pairs".
 
     Rebalancing (rebalance) adds no sentence. Kelly sizes an add-on on the
     held pair's whole position, which stays within max_kelly_fraction of the
@@ -9765,6 +9852,16 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
         else:
             out.append(f"k = {settings.interval_discount!r}: time-series Kelly cannot be "
                        "positive, so no time-series trade can size")
+    if settings.model_rules == MODEL_RULES_MINE and all(
+            getattr(settings, name) == MODEL_FIXED_TOGGLES[name] for name in MODEL_KEPT_TOGGLES):
+        # A saved "My rules" can meet these two values by a link or a flag that
+        # sets them for a model, so the person who chose it is told
+        kept = " and ".join(f"{live_setting_label(name)} is "
+                            f"{live_setting_text(name, getattr(settings, name))}"
+                            for name in MODEL_KEPT_TOGGLES)
+        out.append(f"model rules is {MODEL_RULES_LABELS[MODEL_RULES_MINE]}, but {kept}, so it "
+                   "leaves no pair out: the model buys from every pair, as with "
+                   f"{MODEL_RULES_LABELS[MODEL_RULES_ALL]}")
     return out
 
 

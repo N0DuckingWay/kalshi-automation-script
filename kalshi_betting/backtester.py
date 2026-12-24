@@ -183,7 +183,7 @@ Dependencies:
     list of; pair_db never imports this module). Exports PotentialPairList
     and potential_pairs, which backtest.py's _refresh_pair_data calls.
     For the Models tab's replays and scores (_model_replays and
-    _model_results) it reads MODEL_FIXED_TOGGLES, MODEL_LABEL_SETTLE_DAYS,
+    _model_results) it reads model_fixed_toggles, MODEL_LABEL_SETTLE_DAYS,
     MODEL_SEED, ModelPin and trade_filter_for from config.py, and
     series_labels from historical.py (the filing the saved exclusions
     read, there, in the side-by-side rankings, _ranking_replays, and where
@@ -606,7 +606,6 @@ from .config import (
     MODEL_CALIBRATION_BINS,
     MODEL_CHANGES,
     MODEL_FILE_PATTERN,
-    MODEL_FIXED_TOGGLES,
     MODEL_IMPORTANCE_TOP,
     MODEL_KINDS,
     MODEL_LABEL_SETTLE_DAYS,
@@ -615,6 +614,9 @@ from .config import (
     MODEL_OUTCOMES,
     MODEL_RANKINGS,
     MODEL_ROW_SETS,
+    MODEL_RULES_ALL,
+    MODEL_RULES_CHOICES,
+    MODEL_RULES_MINE,
     MODEL_SEED,
     MODEL_YARDSTICK_NAMES,
     PAIR_CHOICE_EXPECTED,
@@ -674,6 +676,7 @@ from .config import (
     live_defaults,
     max_kelly_fraction,
     min_price_diff_for_gap,
+    model_fixed_toggles,
     pair_interval_discount,
     pair_price_move,
     pair_size_cap,
@@ -5666,6 +5669,36 @@ class ModelYardstick:
     why_no_purchases: str | None = None
 
 
+@dataclass(frozen=True)
+class ModelRulesReplays:
+    """
+    Every trained model replayed under "My rules": buying only the pairs the saved rules allow.
+
+    The other model replays may buy any pair. These keep the saved live
+    settings' spread band and "Skip if closing within", as a live run with
+    Model rules at "My rules" does, and never their tier floors. They run
+    with the kept settings' size cap and rebalancing alone, from the same
+    months, on the same dates and with the same balance as the replays in
+    ModelResults.views, so the two can be read side by side.
+
+    Attributes:
+        spread_band (tuple[float, float]): The saved band's two edges, in dollars.
+        buy_min_days_to_close (int | None): The saved "Skip if closing
+            within", in whole days; None for off.
+        tier_floors_dropped (bool): Whether the saved settings use tier
+            floors, which these replays leave out.
+        replays (dict[date, dict[str, SweepPoint]]): Each From month of the
+            views -> each trained kind's name (config.MODEL_NAMES) -> its replay.
+        trades_excluded (dict[date, dict[str, int]]): The same keys -> how
+            many of its trades the saved exclusions dropped.
+    """
+    spread_band: tuple[float, float]
+    buy_min_days_to_close: int | None
+    tier_floors_dropped: bool
+    replays: dict[date, dict[str, SweepPoint]]
+    trades_excluded: dict[date, dict[str, int]]
+
+
 @dataclass
 class ModelResults:
     """
@@ -5715,7 +5748,9 @@ class ModelResults:
             their own.
         saved_model_kind (str | None): The kind (one of config.MODEL_KINDS)
             the saved settings trade in model mode: that kind's column stands
-            for the saved settings, so a page showing it marks it "(saved)".
+            for the saved settings, so a page showing it marks it "(saved)"
+            (with saved_model_rules at "my_rules", its column in
+            rules_replays does, and never the one in views).
             It may name a kind that was not trained (one in not_trained):
             then no column stands for the saved settings, and a page showing
             the results says so, with that kind's not_trained reason. None
@@ -5889,6 +5924,14 @@ class ModelResults:
         changes (tuple[str, ...]): The changes to training that were switched
             on when the models were trained, by their names in
             config.MODEL_CHANGES, each once; () for none.
+        saved_model_rules (str): Which pairs the saved settings let their
+            model buy, one of config.MODEL_RULES_CHOICES; "my_rules" only
+            with saved_model_kind set.
+        rules_replays (ModelRulesReplays | str | None): Every trained model
+            replayed on only the pairs the saved rules allow; or one line
+            that says why there are none (nothing is saved, or the saved
+            settings are a model that buys from all pairs, so there are no
+            rules to keep); None exactly when views is empty.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5911,6 +5954,8 @@ class ModelResults:
     yardstick: ModelYardstick | None = None
     month_checks: dict[str, tuple] = field(default_factory=dict)
     changes: tuple[str, ...] = ()
+    saved_model_rules: str = MODEL_RULES_ALL
+    rules_replays: ModelRulesReplays | str | None = None
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6109,6 +6154,7 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
         problems.append(f"rank_by {results.rank_by!r} is not one of "
                         f"{', '.join(map(repr, RANK_BY_CHOICES))}, or None")
     _cap_replays_problems(results, trained, problems)
+    _rules_replays_problems(results, trained, problems)
     if results.yardstick is not None:
         _yardstick_problems(results.yardstick, trained, starts, problems)
 
@@ -6224,6 +6270,12 @@ def _saved_settings_problems(results: ModelResults, problems: list[str]) -> tupl
     if name is not None and kind is not None:
         problems.append("saved_name and saved_model_kind are both set: saved settings either "
                         "have a column of their own or trade in model mode, never both")
+    rules = results.saved_model_rules
+    if rules not in MODEL_RULES_CHOICES:
+        problems.append(f"saved_model_rules {rules!r} is not one of {MODEL_RULES_CHOICES}")
+    elif rules == MODEL_RULES_MINE and kind is None:
+        problems.append("saved_model_rules is 'my_rules', though the saved settings trade no "
+                        "model")
     saved = name is not None or kind is not None
     if saved and not _is_day(results.saved_read_on):
         problems.append("saved_read_on is not a date, though settings were saved")
@@ -7059,6 +7111,55 @@ def _model_dates_problems(results: ModelResults, trained: tuple[str, ...],
         problems.append("trained_at is None, though final_models holds a file")
 
 
+def _rules_replays_problems(results: ModelResults, trained: tuple[str, ...],
+                            problems: list[str]) -> None:
+    """
+    Check rules_replays: every From month and trained kind, or why there are none.
+
+    Args:
+        results (ModelResults): The results.
+        trained (tuple[str, ...]): The trained kinds.
+        problems (list[str]): Where each problem is added.
+    """
+    found, views = results.rules_replays, results.views
+    if not isinstance(views, dict) or not views:
+        if found is not None:
+            problems.append("rules_replays is set, though views holds no view")
+        return
+    if isinstance(found, str) and found.strip():
+        if results.saved_model_rules == MODEL_RULES_MINE:
+            problems.append("rules_replays gives a reason for no replays, though the saved "
+                            "settings trade a model under their own rules")
+        return
+    if not isinstance(found, ModelRulesReplays):
+        problems.append(f"rules_replays is {found!r}, neither replays nor why there are none")
+        return
+    if results.saved_read_on is None:
+        problems.append("rules_replays holds replays, though no settings were saved")
+    band, close = found.spread_band, found.buy_min_days_to_close
+    if not (isinstance(band, tuple) and len(band) == 2
+            and all(_is_figure(edge, 0.0, 1.0) for edge in band) and band[0] < band[1]):
+        problems.append(f"rules_replays' spread_band is {band!r}, not two rising floats from 0 to 1")
+    if close is not None and not (_is_count(close) and close > 0):
+        problems.append(f"rules_replays' buy_min_days_to_close is {close!r}, neither None nor a "
+                        f"whole number of at least 1")
+    if not isinstance(found.tier_floors_dropped, bool):
+        problems.append("rules_replays' tier_floors_dropped is not True or False")
+    months = {key[0] for key in views if isinstance(key, tuple) and len(key) == 2}
+    names = {MODEL_NAMES[kind] for kind in trained}
+    for field_name, right, wanted in (
+            ("replays", lambda x: (isinstance(x, SweepPoint) and isinstance(x.trades, list)
+                                   and x.spread_band == band), "a replay at its spread band"),
+            ("trades_excluded", _is_count, "a whole number of at least 0")):
+        table = getattr(found, field_name)
+        if not isinstance(table, dict) or set(table) != months or not all(
+                isinstance(row, dict) and set(row) == names for row in table.values()):
+            problems.append(f"rules_replays' {field_name} does not hold every From month of the "
+                            f"views with every trained kind's name, and nothing else")
+        elif not all(right(value) for row in table.values() for value in row.values()):
+            problems.append(f"rules_replays' {field_name} holds something that is not {wanted}")
+
+
 def _cap_replays_problems(results: ModelResults, trained: tuple[str, ...],
                           problems: list[str]) -> None:
     """
@@ -7435,6 +7536,10 @@ class BacktestSweep:
             config.PAIR_CHOICES; None when not recorded. Reporting only:
             this run weighed every pair of a question and ranked them by
             rank_by, whatever live runs do.
+        live_model_rules (str | None): Their "Model rules", one of
+            config.MODEL_RULES_CHOICES: whether their model buys from all
+            pairs or only those their spread band and "Skip if closing
+            within" allow; None when not recorded.
         live_k_by_days (KByDays | None): Their K by days values (one k for
             each group of days between a pair's deadlines); None = they had
             none saved, or were not recorded. A live run that holds them
@@ -7534,6 +7639,8 @@ class BacktestSweep:
     live_model: tuple[str, str, str] | None = None
     # The saved live defaults' "Pair choice" (None: not recorded)
     live_pair_choice: str | None = None
+    # The saved live defaults' "Model rules" (None: not recorded)
+    live_model_rules: str | None = None
     # The saved live defaults' K by days values (None: off, or not recorded)
     live_k_by_days: KByDays | None = None
     # The Models tab's results (None: no training run handed in)
@@ -15449,7 +15556,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the eighteen
+    Both production BacktestSweep constructions spread this, so the nineteen
     fields (one per live toggle, and where the defaults were read) are
     recorded together from one read or not at all. The model pin
     (live_model) is recorded as a plain (kind, file, digest) tuple, so the
@@ -15459,7 +15566,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The eighteen live_* keywords from live; {} when live is None.
+        dict: The nineteen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -15475,6 +15582,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_category_k": live.category_k,
             "live_model": (None if live.model is None
                            else (live.model.kind, live.model.file, live.model.digest)),
+            "live_model_rules": live.model_rules,
             "live_pair_choice": live.pair_choice, "live_k_by_days": live.k_by_days}
 
 
@@ -16659,6 +16767,7 @@ def _simulate_at_discount(
     series_categories: Mapping | None = None,
     buy_min_days_to_close: int | None = None,
     model: Any = None,
+    model_rules: str = MODEL_RULES_ALL,
     rank_by: str = RANK_BY_DEFAULT,
     k_by_days_tables: Any = None,
 ) -> SweepPoint:
@@ -16780,10 +16889,11 @@ def _simulate_at_discount(
         lone leg has passed the trim's "Rebalance until", wait and price
         move tests (so the count is the trims a run at k would have
         weighed), an add-on as soon as the new pair is found beside it.
-    Model mode holds the toggles config.MODEL_FIXED_TOGGLES names at one
+    Model mode holds the toggles config.model_fixed_toggles names at one
     value, as a live run's LiveSettings does: the entries must have been
-    found with the tier floors off, in the band 0-1 and with "Skip if
-    closing within" off, and the run never sells at a profit level and
+    found with the tier floors off and, unless model_rules is "my_rules", in
+    the band 0-1 and with "Skip if closing within" off, and the run never
+    sells at a profit level and
     takes no per-category k tables, so a model replay under any other rule
     is refused before any work. Rebalancing (with its minimum price move,
     "Rebalance until" and wait) and the size cap stay free.
@@ -17178,29 +17288,33 @@ def _simulate_at_discount(
             raise ValueError("per-category k (day_tables) takes entries found under its own "
                              "rules only: " + "; ".join(broken))
     if model is not None:
-        # Model mode holds the toggles config.MODEL_FIXED_TOGGLES names at
-        # one value, so a model replay takes entries found under those values
+        # Model mode holds the toggles config.model_fixed_toggles names at
+        # one value (under "my_rules" not the band and the closing rule), so
+        # a model replay takes entries found under those values
         # alone, and neither sells at a profit level nor reads a k table:
         # anything else is refused here, before any entry is scored, each
-        # rule broken named. Each rule: (this function's argument, the value
-        # model mode holds it at, the value this run resolved it to)
-        model_fixed = MODEL_FIXED_TOGGLES
-        rules = (("tier_floors", model_fixed["tier_floors"], tier_floors is not False),
-                 ("spread_band", model_fixed["spread_band"], (band_lo, band_hi)),
-                 ("buy_min_days_to_close", model_fixed["buy_min_days_to_close"],
-                  buy_min_days_to_close),
-                 ("sell_at", model_fixed["sell_at"], sell_level),
-                 ("sell_min_days", model_fixed["sell_min_days"], min_days),
-                 ("day_tables", model_fixed["category_k"], day_tables))
-        broken = [f"{name} must be {needed!r}, got {value!r}"
-                  for name, needed, value in rules if value != needed]
+        # rule broken named. Each rule: (this function's argument, the
+        # toggle, the value this run resolved it to)
+        model_fixed = model_fixed_toggles(model_rules)
+        rules = (("tier_floors", "tier_floors", tier_floors is not False),
+                 ("spread_band", "spread_band", (band_lo, band_hi)),
+                 ("buy_min_days_to_close", "buy_min_days_to_close", buy_min_days_to_close),
+                 ("sell_at", "sell_at", sell_level),
+                 ("sell_min_days", "sell_min_days", min_days),
+                 ("day_tables", "category_k", day_tables))
+        broken = [f"{name} must be {model_fixed[toggle]!r}, got {value!r}"
+                  for name, toggle, value in rules
+                  if toggle in model_fixed and value != model_fixed[toggle]]
         if broken:
             raise ValueError("a model replay (model) takes entries found under model mode's "
                              "rules only: " + "; ".join(broken))
         # The run's settings with the model's pin in them: it turns model
         # pricing on (config.pair_interval_discount reads each day's forecast,
         # never the run's k); LiveSettings checks the values model mode holds
-        settings = replace(settings, model=model.pin)
+        settings = replace(settings, model=model.pin, model_rules=model_rules,
+                           buy_min_days_to_close=buy_min_days_to_close or None)
+    elif model_rules != MODEL_RULES_ALL:
+        raise ValueError(f"model_rules {model_rules!r} needs a model replay (model)")
 
     if k_by_days_tables is not None:
         # K by days holds only for the kind of pair it was measured on, so a
@@ -21371,12 +21485,36 @@ class _SavedRule:
         settings (LiveSettings | None): The saved settings themselves when
             they have a column of their own (its replay reads every rule
             from them); None otherwise.
+        model_rules (str): Which pairs their model may buy
+            (ModelResults.saved_model_rules); "all_pairs" with no model.
+        own_rules (LiveSettings | None): The rules a model at "My rules"
+            keeps from them, for the replays that show it: their spread band
+            and "Skip if closing within", with the tier floors off as model
+            mode has them, and no model, table or values of k. None when
+            there are none to keep: nothing saved, or a model that buys from
+            all pairs, which holds no band or closing rule of its own.
+        tier_floors_dropped (bool): Whether own_rules leaves out tier floors
+            the saved settings use.
     """
     name: str | None
     model_kind: str | None
     read_on: date | None
     kept: dict
     settings: LiveSettings | None
+    model_rules: str = MODEL_RULES_ALL
+    own_rules: LiveSettings | None = None
+    tier_floors_dropped: bool = False
+
+    @property
+    def trades_own_rules(self) -> bool:
+        """
+        Say whether the saved settings are a model at "My rules".
+
+        Returns:
+            bool: True when every replay that stands for the saved settings
+                must trade the pairs own_rules finds.
+        """
+        return self.model_rules == MODEL_RULES_MINE
 
 
 def _percent_text(share: float) -> str:
@@ -21452,12 +21590,17 @@ def _saved_rule(live: LiveSettings | None, read_on: date | None, run_cap: float)
             "rebalance_wait_days": int(live.rebalance_wait_days),
             "exclude_categories": tuple(live.exclude_categories or ()),
             "exclude_tags": tuple(live.exclude_tags or ()), "source": _LIVE_RULE_LABEL}
+    own_rules = None
+    if live.model is None or live.model_rules == MODEL_RULES_MINE:
+        own_rules = replace(live, model=None, model_rules=MODEL_RULES_ALL, category_k=None,
+                            k_by_days=None, tier_floors=False)
     if live.model is not None:
         # Model mode: that kind's column stands for the saved settings
         return _SavedRule(name=None, model_kind=live.model.kind, read_on=read_on, kept=kept,
-                          settings=None)
+                          settings=None, model_rules=live.model_rules, own_rules=own_rules)
     return _SavedRule(name=_saved_column_name(live), model_kind=None, read_on=read_on,
-                      kept=kept, settings=live)
+                      kept=kept, settings=live, own_rules=own_rules,
+                      tier_floors_dropped=live.tier_floors)
 
 
 def _saved_entries_found(
@@ -21526,15 +21669,17 @@ def _saved_entries_found(
 
 def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
                         min_move: float | None, until: int | None,
-                        wait: int | None, rank_by: str = RANK_BY_DEFAULT) -> dict:
+                        wait: int | None, rank_by: str = RANK_BY_DEFAULT,
+                        own_rules: LiveSettings | None = None) -> dict:
     """
     Name the _simulate_at_discount keywords of one replay in model mode.
 
     The one definition of a model replay's walk keywords, for the Models
     tab's columns (_model_replay_options) and the Backtest tab's replays at
     each size cap and rebalancing choice (_model_cap_replays). Model mode's
-    fixed rules (config.MODEL_FIXED_TOGGLES: tier floors off, band 0-1, no
-    selling, no "Skip if closing within"), the given size cap, and
+    fixed rules (config.model_fixed_toggles: tier floors off, no selling and,
+    but for a replay under "My rules", band 0-1 and no "Skip if closing
+    within"), the given size cap, and
     rebalancing: adding to held pairs and trimming them together, as a live
     run with rebalance on does both, with the given minimum price move,
     "Rebalance until" and wait after a trade. The walk refuses each of those
@@ -21557,24 +21702,29 @@ def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
         rank_by (str): What each day's candidates are ranked by, the run's
             own ranking; named only when it is not config.RANK_BY_DEFAULT,
             the default.
+        own_rules (LiveSettings | None): For a replay under "My rules", the
+            settings whose spread band and "Skip if closing within" it keeps
+            (_SavedRule.own_rules); None (default) for all pairs.
 
     Returns:
         dict: The keywords, without the entries, start, balance, end and model.
     """
-    model_fixed = MODEL_FIXED_TOGGLES
-    return {"k": run_k, "spread_band": model_fixed["spread_band"], "population": "all",
+    model_fixed = model_fixed_toggles(MODEL_RULES_ALL)
+    pairs = {name: model_fixed[name] if own_rules is None else getattr(own_rules, name)
+             for name in ("spread_band", "buy_min_days_to_close")}
+    return {"k": run_k, **pairs, "population": "all",
+            **({} if own_rules is None else {"model_rules": MODEL_RULES_MINE}),
             "tier_floors": model_fixed["tier_floors"], "size_cap": size_cap,
             "add_to_held": rebalance, "trim_to_kelly": rebalance,
             # Each refused on a run that does not rebalance
             "min_move": min_move if rebalance else None,
             "rebalance_min_days_to_maturity": until if rebalance else None,
             "rebalance_wait_days": wait if rebalance else None,
-            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"],
             **_rank_option(rank_by)}
 
 
-def _model_replay_options(kept: dict, run_k: float, *,
-                          rank_by: str = RANK_BY_DEFAULT) -> dict:
+def _model_replay_options(kept: dict, run_k: float, *, rank_by: str = RANK_BY_DEFAULT,
+                          own_rules: LiveSettings | None = None) -> dict:
     """
     Name the _simulate_at_discount keywords every model column's replay runs with.
 
@@ -21587,6 +21737,8 @@ def _model_replay_options(kept: dict, run_k: float, *,
         run_k (float): The run's own k, in (0, 1].
         rank_by (str): Keyword-only. The run's ranking, as
             _model_mode_options takes it.
+        own_rules (LiveSettings | None): Keyword-only. The saved rules a
+            replay under "My rules" keeps, as _model_mode_options takes them.
 
     Returns:
         dict: The keywords, without the entries, start, balance and end.
@@ -21594,7 +21746,7 @@ def _model_replay_options(kept: dict, run_k: float, *,
     return _model_mode_options(
         run_k=run_k, size_cap=kept["size_cap"], rebalance=kept["rebalance"],
         min_move=kept["min_price_move"], until=kept["rebalance_min_days_to_maturity"],
-        wait=kept["rebalance_wait_days"], rank_by=rank_by)
+        wait=kept["rebalance_wait_days"], rank_by=rank_by, own_rules=own_rules)
 
 
 def _saved_replay_options(live: LiveSettings, day_tables: Any, *,
@@ -21749,6 +21901,9 @@ class _ModelReplays:
             prices its forecast. With K by days saved, the values each day
             may use (_KByDaysTables), never the saved ones, or None when
             nothing could be measured. None otherwise.
+        rules_replays (ModelRulesReplays | str): Every trained kind under the
+            saved spread band and closing rule, or why there are none
+            (ModelResults.rules_replays).
     """
     saved: _SavedRule
     data_through: date
@@ -21759,6 +21914,7 @@ class _ModelReplays:
     set_aside_pairs: dict[date, int]
     saved_trades_set_aside: dict[date, int | None]
     day_tables: Any = None
+    rules_replays: ModelRulesReplays | str = ""
 
 
 # Why a run whose dates hold no Monday to trade on has no side-by-side rankings
@@ -21844,7 +22000,8 @@ def _ranking_replays(
         saved (_SavedRule): Keyword-only, like everything after it. What
             _saved_rule made of them.
         entries (list[dict]): The entries their own rules find (model mode's
-            entries when they trade on a model or per-category k).
+            entries when they trade on a model that buys from all pairs, or
+            on per-category k).
         model_run (Any): The training run (or its failure reason, or None),
             read only when the saved settings trade on a model.
         start_date (date): The run's first day.
@@ -21873,18 +22030,19 @@ def _ranking_replays(
         rule = _saved_column_name(live)
     if saved.model_kind is not None:
         from . import model_lab
-        rule = MODEL_NAMES[saved.model_kind]
+        name = MODEL_NAMES[saved.model_kind]
+        rule = f"{name} (my rules)" if saved.trades_own_rules else name
         if not _replays_wanted(model_run):
-            why = f"the saved live settings trade on the {rule} model, and this run trained none"
+            why = f"the saved live settings trade on the {name} model, and this run trained none"
         else:
             try:
                 # The forecasts each day would have had, for this kind alone
                 lookup = _forecast_lookups(model_run, only=saved.model_kind).get(saved.model_kind)
             except (model_lab.ModelLabError, sqlite3.Error) as exc:
-                why = f"the {rule} model's forecasts could not be read ({exc})"
+                why = f"the {name} model's forecasts could not be read ({exc})"
             else:
                 if lookup is None:
-                    why = (f"the saved live settings trade on the {rule} model, which this "
+                    why = (f"the saved live settings trade on the {name} model, which this "
                            "run did not train")
         if lookup is not None:
             start = max(start_date, model_run.first_month)
@@ -21916,7 +22074,9 @@ def _ranking_replays(
             runs[rank_by] = _simulate_at_discount(
                 records, start, initial_balance, quiet=True, end_date=last_day,
                 series_categories=series_categories, model=lookup,
-                **_model_replay_options(saved.kept, run_k, rank_by=rank_by))
+                **_model_replay_options(
+                    saved.kept, run_k, rank_by=rank_by,
+                    own_rules=saved.own_rules if saved.trades_own_rules else None))
     results = RankingReplays(rule=rule, start=start, end=last_day, pairs=len(records),
                              pairs_excluded=len(whole) - len(records), runs=runs)
     logging.info(
@@ -22255,8 +22415,8 @@ def _k_by_days_results(
     try:
         # The saved settings with one k, then with each day's values: any other
         # source of k they hold is set aside, and both rank as K by days must
-        base = replace(live, category_k=None, model=None, k_by_days=None,
-                       pair_choice=PAIR_CHOICE_EXPECTED)
+        base = replace(live, category_k=None, model=None, model_rules=MODEL_RULES_ALL,
+                       k_by_days=None, pair_choice=PAIR_CHOICE_EXPECTED)
         records = _entries_from(pairs.kept, first)
         final = pairs.tables.table_on(last_day)
         runs = {key: _saved_replay(records, first, initial_balance, last_day,
@@ -22331,6 +22491,7 @@ def _model_replays(
     initial_balance: float,
     run_k: float,
     series_categories: Mapping | None,
+    rules_entries: list[dict] | None = None,
     lookups: Mapping[str, _ForecastLookup] | None = None,
     rank_by: str = RANK_BY_DEFAULT,
 ) -> _ModelReplays:
@@ -22352,6 +22513,10 @@ def _model_replays(
         those rules find (`saved_entries`); with per-category k each day
         reads the walk-forward table built as per-category k's own runs
         build theirs (_category_k_day_tables).
+    With saved rules a model could keep (_SavedRule.own_rules), each trained
+    kind is replayed once more from each month under "My rules": on the
+    entries those rules find (`rules_entries`), everything else as in its
+    own column (rules_replays).
     Every column trades only the pairs the 14-day settlement rule keeps
     (_settles_by); each From month counts the pairs it sets aside. The
     saved settings' column is also replayed without the rule, which is not
@@ -22380,6 +22545,8 @@ def _model_replays(
         run_k (float): The run's own k, stamped on each model replay's point.
         series_categories (Mapping | None): Kalshi's /series listing, which
             files each trade for the exclusions and the per-category k tables.
+        rules_entries (list[dict] | None): The entries saved.own_rules
+            finds, with their quotes; None (default) when it is None.
         lookups (Mapping[str, _ForecastLookup] | None): Keyword-only. Each
             trained kind's forecasts (_forecast_lookups' dict), when the
             caller has read them already, so the forecasts file is read once
@@ -22455,6 +22622,22 @@ def _model_replays(
     excluded = (saved.kept["exclude_categories"], saved.kept["exclude_tags"])
     keeps = trade_filter_for(*excluded) if any(excluded) else None
     model_options = _model_replay_options(saved.kept, run_k, rank_by=rank_by)
+    rules_replays: ModelRulesReplays | str = (
+        "no live settings are saved, so there are no rules of yours to keep"
+        if saved.read_on is None else
+        "your saved settings trade a model that buys from all pairs, so they hold no spread "
+        "band or closing rule to keep")
+    rules_options, rules_kept = None, []
+    if saved.own_rules is not None:
+        rules_replays = ModelRulesReplays(
+            spread_band=tuple(float(edge) for edge in saved.own_rules.spread_band),
+            buy_min_days_to_close=saved.own_rules.buy_min_days_to_close,
+            tier_floors_dropped=saved.tier_floors_dropped, replays={}, trades_excluded={})
+        rules_options = _model_replay_options(saved.kept, run_k, rank_by=rank_by,
+                                              own_rules=saved.own_rules)
+        rules_kept = [rec for rec in rules_entries or [] if _settles_by(rec, data_through)]
+    else:
+        logging.info("Models tab: no replay under \"My rules\": %s", rules_replays)
     saved_options = (None if saved.name is None
                      else _saved_replay_options(saved.settings, day_tables, rank_by=rank_by))
     columns = (*(MODEL_NAMES[kind] for kind in lookups),
@@ -22478,6 +22661,18 @@ def _model_replays(
             name = MODEL_NAMES[kind]
             row[name], dropped[name] = _without_excluded(
                 point, keeps, series_categories, month, initial_balance, data_through)
+        if rules_options is not None:
+            # The same models, buying only the pairs the saved rules allow
+            mine = _entries_from(rules_kept, month, through=data_through)
+            found = {MODEL_NAMES[kind]: _without_excluded(
+                _simulate_at_discount(
+                    mine, month, initial_balance, quiet=True, end_date=data_through,
+                    series_categories=series_categories, model=lookup, **rules_options),
+                keeps, series_categories, month, initial_balance, data_through)
+                for kind, lookup in lookups.items()}
+            rules_replays.replays[month] = {name: point for name, (point, _) in found.items()}
+            rules_replays.trades_excluded[month] = {name: count
+                                                    for name, (_, count) in found.items()}
         if saved.name is None:
             saved_trades_set_aside[month] = None
         elif by_days and (day_tables is None or day_tables.table_on(month) is None):
@@ -22508,7 +22703,8 @@ def _model_replays(
     return _ModelReplays(saved=saved, data_through=data_through, months=months,
                          columns=columns, replays=replays, trades_excluded=trades_excluded,
                          set_aside_pairs=set_aside_pairs,
-                         saved_trades_set_aside=saved_trades_set_aside, day_tables=day_tables)
+                         saved_trades_set_aside=saved_trades_set_aside, day_tables=day_tables,
+                         rules_replays=rules_replays)
 
 
 def _model_cap_replays(
@@ -23275,6 +23471,7 @@ def _model_results(
     initial_balance: float,
     run_k: float,
     series_categories: Mapping | None,
+    rules_entries: list[dict] | None = None,
     caps: tuple[float, ...] | None = None,
     end_date: date | None = None,
     rank_by: str = RANK_BY_DEFAULT,
@@ -23322,6 +23519,10 @@ def _model_results(
             every replay's.
         run_k (float): The run's own k, stamped on each model replay's point.
         series_categories (Mapping | None): Kalshi's /series listing.
+        rules_entries (list[dict] | None): Keyword-only. The entries the
+            saved rules a model could keep find (_SavedRule.own_rules), for
+            the replays under "My rules"; None (default) when there are none
+            to keep or nothing to replay.
         caps (tuple[float, ...] | None): Keyword-only. The size caps the
             Backtest tab's Size cap menu offers (each above 0 and at most
             1), at which the Backtest tab's model replays run; None
@@ -23353,13 +23554,14 @@ def _model_results(
                      "settings alone", reason)
         results = ModelResults(
             saved_name=saved.name, saved_model_kind=saved.model_kind,
+            saved_model_rules=saved.model_rules,
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views={},
             entry_check={}, calibration={}, importance={}, history={}, settle_dropped={},
             first_month=None, data_through=None, trained_at=None, final_models=(),
             not_trained=dict.fromkeys(MODEL_KINDS, reason), rank_by=rank_by)
     else:
         views: dict[tuple[date, str], ModelView] | None = {}
-        yardstick = None
+        yardstick = rules_replays = None
         if not _replays_wanted(model_run):
             logging.info("Models tab: the training run left nothing to replay (no forecasts "
                          "file, no tested month or no kind trained); the results hold its "
@@ -23372,7 +23574,8 @@ def _model_results(
                 replayed = _model_replays(
                     model_run, entries=entries, saved=saved, saved_entries=saved_entries,
                     start_date=start_date, initial_balance=initial_balance, run_k=run_k,
-                    series_categories=series_categories, lookups=lookups, rank_by=rank_by)
+                    series_categories=series_categories, rules_entries=rules_entries,
+                    lookups=lookups, rank_by=rank_by)
                 if replayed is None:
                     return None
                 logging.info("Models tab: replayed %d From month(s) x %d column(s) (%s) to %s",
@@ -23406,6 +23609,7 @@ def _model_results(
                 return None
             if views is None:
                 return None
+            rules_replays = replayed.rules_replays if views else None
             try:
                 yardstick = _model_yardstick(model_run, live)
             except (model_lab.ModelLabError, sqlite3.Error) as exc:
@@ -23432,6 +23636,7 @@ def _model_results(
                 series_categories=series_categories, rank_by=rank_by)
         results = ModelResults(
             saved_name=saved.name, saved_model_kind=saved.model_kind,
+            saved_model_rules=saved.model_rules, rules_replays=rules_replays,
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views=views,
             entry_check=dict(model_run.entry_check), calibration=dict(model_run.calibration),
             importance=dict(model_run.importance), history=dict(model_run.history),
@@ -23663,12 +23868,16 @@ def _sweep_from_candidates(
     run checks held pairs every day, whatever the saved settings say (three
     of the Backtest tab's four rebalancing choices rebalance), and Phase 1
     takes the entries model mode's fixed
-    rules find (config.MODEL_FIXED_TOGGLES: the same rules as per-category
+    rules find (config.model_fixed_toggles for all pairs: the same rules as per-category
     k's) from per-category k's entries, the close family's or the tier-off
     family's when one holds them, else one more full entry pass; and, when
     the saved settings are at a k, the entries their own band, tier floors
     and "Skip if closing within" find, from the family that holds them, the
-    model entries when those are their rules, else one more pass. Records
+    model entries when those are their rules, else one more pass; and, when
+    the saved settings hold rules a model could keep (_SavedRule.own_rules),
+    the entries those find with the tier floors off, from the same places.
+    When the saved settings are a model at "My rules", the side-by-side
+    rankings and K by days trade those entries too. Records
     from those extra passes join the one _attach_leg_quotes call (its report
     lines still count only the run's own records' markets). In Phase 2,
     after per-category k, _model_results builds the Models tab's results:
@@ -23878,7 +24087,8 @@ def _sweep_from_candidates(
     # when the settings trade on a model, whose fixed rules are the same
     table_wanted = ((rankings_wanted or days_wanted) and saved_rule.settings is not None
                     and saved_rule.settings.category_k is not None
-                    or days_wanted and saved_rule.settings is None)
+                    or days_wanted and saved_rule.settings is None
+                    and not saved_rule.trades_own_rules)
     # A run with the Rebalance family, or with per-category k (three of its
     # four runs rebalance), or with model replays (three of the Backtest
     # tab's four rebalancing choices rebalance, whatever the saved settings
@@ -24142,6 +24352,37 @@ def _sweep_from_candidates(
                 candidates, band, tier_floors=saved_rule.settings.tier_floors,
                 _close_days=close or 0)
             saved_scanned = True
+    # The entries a model at "My rules" may trade: the saved spread band and
+    # closing rule, with the tier floors off (None: no such replay)
+    rules_entries: list[dict] | None = None
+    rules_scanned = False
+    if saved_rule is not None and saved_rule.own_rules is not None and (
+            replays_wanted
+            or saved_rule.trades_own_rules and (rankings_wanted or days_wanted)):
+        if saved_entries is not None and not saved_rule.settings.tier_floors:
+            # Settings with no tier floors already found exactly these
+            rules_entries = saved_entries
+        else:
+            rules_entries = _saved_entries_found(
+                saved_rule.own_rules, model_entries=model_entries, no_band=no_band,
+                entries_by_band=entries_by_band, tier_off_entries=tier_off_entries,
+                close_entries=close_entries, close_off_entries=close_off_entries,
+                own_close=candidates.buy_min_days_to_close)
+        if rules_entries is None:
+            band = time_series_spread_band(saved_rule.own_rules.spread_band)
+            close = saved_rule.own_rules.buy_min_days_to_close
+            logging.info("Model replays under \"My rules\": scanning every time-series pair at %s "
+                         "with the tier floors off and \"Skip if closing within\" %s",
+                         _band_label(band), _close_choice_label(close or 0))
+            rules_entries = _entries_for_band(candidates, band, tier_floors=False,
+                                              _close_days=close or 0)
+            rules_scanned = True
+    # What the side-by-side rankings and K by days trade: the entries the
+    # saved settings' own rules find, whichever kind of settings they are
+    settings_entries = (saved_entries if saved_entries is not None
+                        else (rules_entries or [])
+                        if saved_rule is not None and saved_rule.trades_own_rules
+                        else model_entries or [])
 
     # The prices that value every entry's trades at market while open (every
     # band's records, tier floors on and off, every closing choice's and
@@ -24159,7 +24400,8 @@ def _sweep_from_candidates(
         [*own_records, *(rec for entries in choice_entries for rec in entries),
          *(category_k_entries if category_k_scanned else ()),
          *(model_entries if model_scanned else ()),
-         *(saved_entries if saved_scanned else ())],
+         *(saved_entries if saved_scanned else ()),
+         *(rules_entries if rules_scanned else ())],
         candidates.candles_by_ticker, candidates.start_date, depth_model,
         stale_max_age=candidates.stale_quote_max_age,
         volume_share=candidates.max_volume_share,
@@ -24509,7 +24751,7 @@ def _sweep_from_candidates(
         # ends. Nothing else of the sweep reads them
         models = _model_results(
             model_run, saved=saved_rule, entries=model_entries or [],
-            saved_entries=saved_entries,
+            saved_entries=saved_entries, rules_entries=rules_entries,
             start_date=start_date, initial_balance=initial_balance, run_k=effective_k,
             series_categories=series_categories,
             caps=tuple(float(cap) for cap in (caps if cap_sweep else (primary.size_cap,))),
@@ -24519,11 +24761,9 @@ def _sweep_from_candidates(
     ranking_replays = None
     if compare_rankings:
         # The saved live settings under each ranking, or why there is none:
-        # handed no ranking of the run's, since it replays both. Settings in
-        # model mode trade model mode's entries
+        # handed no ranking of the run's, since it replays both
         ranking_replays = _ranking_replays(
-            live if rankings_wanted else None, saved=saved_rule,
-            entries=(model_entries or []) if saved_entries is None else saved_entries,
+            live if rankings_wanted else None, saved=saved_rule, entries=settings_entries,
             model_run=model_run, start_date=start_date, initial_balance=initial_balance,
             end_date=_curve_end_date(primary), run_k=effective_k,
             series_categories=series_categories)
@@ -24533,8 +24773,7 @@ def _sweep_from_candidates(
         # The k of each group of days, measured on the pairs the saved live
         # settings would buy and compared with the k they hold, or why not
         k_by_days = _k_by_days_results(
-            live if days_wanted else None,
-            entries=(model_entries or []) if saved_entries is None else saved_entries,
+            live if days_wanted else None, entries=settings_entries,
             start_date=start_date, initial_balance=initial_balance,
             end_date=_curve_end_date(primary), same_event_ladders=ladders,
             series_categories=series_categories)
@@ -25291,6 +25530,7 @@ def run_backtest_sweep(
             models = _model_results(
                 model_run, saved=saved_rule, entries=[],
                 saved_entries=None if saved_rule.name is None else [],
+                rules_entries=None if saved_rule.own_rules is None else [],
                 start_date=start_date, initial_balance=initial_balance, run_k=empty.k,
                 series_categories=series_categories,
                 live=live if isinstance(live, LiveSettings) else None, **_rank_option(rank_by))

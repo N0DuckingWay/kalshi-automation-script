@@ -220,7 +220,9 @@ from .config import (
     LIVE_DEFAULTS_FROM_CONFIG,
     LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
-    MODEL_FIXED_TOGGLES,
+    MODEL_RULES_ALL,
+    MODEL_RULES_CHOICES,
+    MODEL_RULES_MINE,
     PAIR_CHOICE_EXPECTED,
     PAIR_CHOICE_WIDEST,
     PAIR_CHOICES,
@@ -252,6 +254,7 @@ from .config import (
     live_settings,
     load_k_by_days_json,
     load_k_table_json,
+    model_fixed_toggles,
     model_pin_from_json,
     order_api_version_error,
     pair_k_text,
@@ -1893,26 +1896,32 @@ _LIVE_FLAGS = (
     ("no_category_k", "--no-category-k"),
     ("model", "--model"),
     ("no_model", "--no-model"),
+    ("model_rules", "--model-rules"),
 )
 
 # The cap flag, which takes a whole percent where LiveSettings holds a fraction
 _LIVE_PERCENT_FLAGS = frozenset({"size_cap"})
 
 
-def _model_held_text() -> str:
+def _model_held_text(model_rules: str) -> str:
     """
     Name each toggle model mode holds fixed, with its value, as the "Live settings:" line does.
 
     --model's help names them, since that flag sets them for the run
     before the other flags.
 
+    Args:
+        model_rules (str): "Model rules", one of config.MODEL_RULES_CHOICES,
+            which decides whether the spread band and "Skip if closing
+            within" are among them.
+
     Returns:
         str: E.g. "tier floors off, spread band none, ..." for
-            config.MODEL_FIXED_TOGGLES, in its order.
+            config.model_fixed_toggles(model_rules), in its order.
     """
     # Cross-module: each toggle's label and value in the "Live settings:" line's words
     return ", ".join(f"{live_setting_label(name)} {live_setting_text(name, value)}"
-                     for name, value in MODEL_FIXED_TOGGLES.items())
+                     for name, value in model_fixed_toggles(model_rules).items())
 
 
 def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
@@ -1955,12 +1964,19 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     given, so one laid over saved defaults that break them is refused,
     naming each. --model JSON turns model mode on for this run with that
     model pin (config.model_pin_from_json; a refused pin is exit 2, naming
-    the problem): every value config.MODEL_FIXED_TOGGLES holds fixed is laid
+    the problem): every value config.model_fixed_toggles holds fixed is laid
     over the saved defaults first, with the pin, and every other flag after
     them, so the saved size cap, rebalance settings and exclusions carry
     over, and a flag whose value differs from a fixed one is refused by
     LiveSettings, naming each. --interval-discount is kept but unused in
-    model mode. --no-model turns model mode off. A saved file that holds a
+    model mode. --no-model turns model mode off, and Model rules back to
+    "all_pairs". --model-rules sets which pairs a model may buy (one of
+    config.MODEL_RULES_CHOICES); left out, the saved choice stands. With
+    "my_rules" the saved spread band and "Skip if closing within" are not
+    among the values laid over, so --model never replaces them. With
+    "all_pairs" given over a saved model that keeps them, they are laid over
+    as --model lays them. "my_rules" with no model is refused by
+    LiveSettings. A saved file that holds a
     setting this version does not have, as one an older version saved can, is
     refused like any other bad file. Runs before logging is set up, so a
     refusal logs nothing and sends no request.
@@ -2030,8 +2046,19 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     # LiveSettings, naming each (a run the Trading tab starts passes every
     # toggle as a flag). --no-model turns model mode off for this run
     # (argparse keeps the two exclusive)
+    # "Model rules" decides which toggles those are, by the flag's choice or
+    # else the saved one
+    rules = getattr(args, "model_rules", None)
+    if rules is not None:
+        overrides["model_rules"] = rules
     if getattr(args, "no_model", None):
         overrides["model"] = None
+        # My rules exists only with a model, so it goes with the model
+        overrides.setdefault("model_rules", MODEL_RULES_ALL)
+    elif rules is not None and reference.model is not None:
+        # The saved model under the choice given: at all pairs, a spread band
+        # and closing rule that a saved "My rules" kept are lifted
+        overrides.update(model_fixed_toggles(rules))
     if getattr(args, "model", None) is not None:
         try:
             # The one strict reader of a pin's text, which the saved file's
@@ -2039,7 +2066,8 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
             pin = model_pin_from_json(args.model)
         except ValueError as exc:
             parser.error(f"--model: {exc}")   # exit 2, before any market data is read
-        overrides.update(MODEL_FIXED_TOGGLES)
+        overrides.update(model_fixed_toggles(
+            overrides.get("model_rules", reference.model_rules)))
         overrides["model"] = pin
     if getattr(args, "tier_floors", None) is not None:
         overrides["tier_floors"] = args.tier_floors
@@ -3617,15 +3645,29 @@ def _build_parser() -> argparse.ArgumentParser:
              "Give the pin's JSON text, {\"kind\": ..., \"file\": ..., \"digest\": ...} "
              "(the kind of model, the file's bare name and the SHA-256 fingerprint of its "
              "bytes), in one argument (quote it in a shell). Text that is not such a pin is "
-             "refused. Sets " + _model_held_text() + " for this run, before the other "
-             "flags; a flag that gives "
+             "refused. Sets " + _model_held_text(MODEL_RULES_ALL) + " for this run, before "
+             "the other flags, but with Model rules at " + MODEL_RULES_MINE + " (saved, or "
+             "given with --model-rules) only " + _model_held_text(MODEL_RULES_MINE)
+             + "; a flag that gives "
              "one of those another value is refused. A real-money run in model mode "
              "trades real money at the model's chances; a run whose model file is missing "
              "or refused exits 2 before any request (default: the saved live defaults)",
     )
     model.add_argument(
         "--no-model", action="store_true", default=None,
-        help="Turn model mode off this run, whatever the saved live defaults say",
+        help="Turn model mode off this run, whatever the saved live defaults say, and "
+             f"Model rules back to {MODEL_RULES_ALL}",
+    )
+    # "Model rules": which pairs a run in model mode may buy
+    live.add_argument(
+        "--model-rules", choices=MODEL_RULES_CHOICES, default=None,
+        help=f"Which pairs a model may buy: {MODEL_RULES_ALL} = every pair it gives a "
+             f"chance; {MODEL_RULES_MINE} = only pairs inside the run's spread band whose "
+             "markets stop trading late enough for its \"Skip if closing within\", saved or "
+             "given. Either way the model's chance prices each pair and the tier floors "
+             f"stay off. {MODEL_RULES_MINE} needs a model, saved or given with --model "
+             "(default: the saved live defaults; a saved file that leaves it out reads "
+             f"{MODEL_RULES_ALL})",
     )
     # No flag, but a near miss of --no-exclude-category and --no-category-k:
     # hidden, and refused naming both (_resolve_live_settings). Without it,

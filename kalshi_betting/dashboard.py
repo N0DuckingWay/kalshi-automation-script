@@ -923,7 +923,9 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_PRICE_DIFF_LONG_GAP,
     MIN_PRICE_DIFF_SHORT_GAP,
-    MODEL_FIXED_TOGGLES,
+    MODEL_RULES_ALL,
+    MODEL_RULES_LABELS,
+    MODEL_RULES_MINE,
     PRICE_EPSILON,
     PROJECT_ROOT,
     RANK_BY_CHOICES,
@@ -944,6 +946,7 @@ from .config import (
     k_by_days_text,
     k_table_text,
     live_setting_text,
+    model_fixed_toggles,
     split_tag,
     time_series_mid_spread,
     time_series_profit_prob,
@@ -8840,18 +8843,21 @@ _CATK_SINGLE_FIGURES = ("total_return", "sharpe", "max_drawdown", "win_rate", "t
 # script opens them
 _MODEL_OPTION_NO = "No"
 _MODEL_OPTION_YES = "Yes"
-# The spread band model mode trades in (config.MODEL_FIXED_TOGGLES), as the
+# The values the models' replays on this page held (config.model_fixed_toggles
+# for all pairs, which every one of them covers), and their spread band as the
 # page's tier-floors-off band options name it: "0-1"
-_MODEL_BAND = _band_label(MODEL_FIXED_TOGGLES["spread_band"])
+_MODEL_FIXED = model_fixed_toggles(MODEL_RULES_ALL)
+_MODEL_BAND = _band_label(_MODEL_FIXED["spread_band"])
 # The Model select's one option on a page with no replay to pick, shut
 _MODEL_NONE_TRAINED = "none trained"
 # The menu's hover text: what "Yes" shows and which menus it holds still
 _MODEL_TITLE = (
     "Yes shows a trained model's replay: each pair is bought, added to and sold down at the "
-    "model's forecast that it pays, in place of k. The Model menu picks the model. Model "
-    f"mode always trades spread band {_MODEL_BAND} with the tier floors off, Skip if closing "
-    "within off and no selling, and the replays kept your saved minimum price movement and "
-    "wait after a trade, so Yes holds those menus at those values and shuts k and "
+    "model's forecast that it pays, in place of k. The Model menu picks the model. The "
+    f"replays cover all pairs: spread band {_MODEL_BAND} with the tier floors off, Skip if "
+    "closing within off and no selling, whatever Model rules says on the Trading tab. They "
+    "kept your saved minimum price movement and wait after a trade, so Yes holds those menus "
+    "at those values and shuts k and "
     "Per-category k; the size cap, Rebalance, Rebalance until and the exclusions stay "
     "yours to pick. No shows the scenarios the other menus pick.")
 _MODEL_SELECT_TITLE = (
@@ -18616,7 +18622,7 @@ def _model_why(source: _GridSource, ids: dict | None, band_index: int | None, *,
 
     "Yes" shows a trained model's replay, which held the spread band, the
     tier floors, "Skip if closing within" and selling at model mode's fixed
-    values (config.MODEL_FIXED_TOGGLES) and the minimum price movement and
+    values (config.model_fixed_toggles for all pairs) and the minimum price movement and
     the wait after a trade at the saved values (ModelResults.held_rebalance),
     and differs from the other replays only by its size cap and Rebalance
     choice. The bar sets the held values at "Yes", so it is offered only on
@@ -18714,6 +18720,8 @@ def _model_text(source: _GridSource) -> dict:
             Trading tab at "Yes"), "model_proposal" (the red note's item for
             each setting of a Trading tab proposal the bar holds at "Yes":
             {field} the setting's name, {value} the proposal's value),
+            "model_rules_mine" (that note's item for a proposal whose model
+            buys only the pairs its own {band} and {close} allow),
             "model_close" (the name of "Skip if closing within" in those
             items) and "model_notes" (the section notes at "Yes", by section:
             "khat", "kd", "catk" and "explorer").
@@ -18731,15 +18739,20 @@ def _model_text(source: _GridSource) -> dict:
         "model_rebalance": {key: _category_k_runs_text((key,)) for key in keys},
         "model_from": ("This model trades from {month}: before then its account value stays "
                        "flat, so Sharpe and Sortino count those flat months. The Models tab's "
-                       "From menu gives figures over the months it traded."),
+                       "From menu gives figures over the months it traded. These model "
+                       "figures cover all pairs; the Models tab also shows each model on "
+                       "only the pairs your own rules allow."),
         "model_held": ("(Min. price movement and Wait after a trade held at your saved "
                        "values in model mode)"),
         "model_saved_note": ("While Model based trading is Yes, this bar proposes model mode "
                              "on the Trading tab with the model shown (the Trading tab's own "
                              "file of that kind, else this backtest's), your size cap, "
-                             "Rebalance, Rebalance until and exclusions; k, Min. price "
-                             "movement and Wait after a trade stay as the Trading tab has "
-                             "them."),
+                             "Rebalance, Rebalance until and exclusions; Model rules, k, "
+                             "Min. price movement and Wait after a trade stay as the "
+                             "Trading tab has them."),
+        "model_rules_mine": (f"Model rules {MODEL_RULES_LABELS[MODEL_RULES_MINE]}: the live "
+                             "model buys only pairs in Spread band {band} with Skip if closing "
+                             "within {close} (this page's model figures cover all pairs)"),
         "model_proposal": ("{field} {value} (live runs use the Trading tab's; this page's "
                            "model figures hold the value saved when the backtest ran)"),
         "model_close": _CLOSE_LABEL,
@@ -19143,7 +19156,7 @@ def _filter_payload(
     # bar's, the minimum and wait the replays kept on their menus, and
     # whether the bar's Model based trading menu offers "Yes" (None) or why not
     model_band = next((i for i, band in enumerate(source.bands)
-                       if band == MODEL_FIXED_TOGGLES["spread_band"]), None)
+                       if band == _MODEL_FIXED["spread_band"]), None)
     model_move = _model_move_place(source, move_view=move_view)
     model_wait = _model_wait_place(source, wait_view=wait_view)
     model_why = _model_why(source, models, model_band, off_view=off_view, close_off=close_off,
@@ -20707,11 +20720,15 @@ _FILTER_JS = r"""
   // out when the bar knows no proposal that names it. The live pair choice
   // (pair_choice, setting "pair") has no control on this bar, so no reader
   // picks it here and it always goes as the Trading tab has it: a change made
-  // on the bar never drops one picked there and not yet saved. K by days
+  // on the bar never drops one picked there and not yet saved. Model rules
+  // (model_rules, setting "rules": whether a model buys from all pairs or
+  // only those the band and closing rule allow) has none either and goes the
+  // same way, but as all pairs beside no model. K by days
   // (k_by_days, setting "kdays") has none either and goes the same way, but
   // for a choice that would break what its values were measured with
   // (breaksDays), per-category k and a model, beside which it goes as off
-  var SYNC_FIELDS = [['category_k', 'catk'], ['model', 'modelon'], ['tier_floors', 'tier'],
+  var SYNC_FIELDS = [['category_k', 'catk'], ['model', 'modelon'], ['model_rules', 'rules'],
+                     ['tier_floors', 'tier'],
                      ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
@@ -21110,10 +21127,12 @@ _FILTER_JS = r"""
   // At Model based trading "Yes" (SHOWN[14]) the model goes as the file
   // modelDigest picks for the kind the Model select shows (the query cannot
   // be drawn without one), and every value model mode holds
-  // (config.MODEL_FIXED_TOGGLES, as the trading page spells them) as model
+  // (config.model_fixed_toggles, as the trading page spells them) as model
   // mode holds it: per-category k off, no tier floors, the spread band 0 to
   // 1, and "Skip if closing within", the sell level and its minimum of days
-  // off. Only the size cap, Rebalance and its "Rebalance until" days
+  // off. While the Trading tab's Model rules is at my rules, the band and
+  // "Skip if closing within" go as it has them instead, so a choice made here
+  // never turns that model loose on all pairs. Only the size cap, Rebalance and its "Rebalance until" days
   // (MODEL_SYNCED) go as the bar shows them, by the same rule, with the
   // categories and tags. k, the minimum price movement and the wait after a
   // trade go as the Trading tab has them, never as the bar's held selects
@@ -21149,14 +21168,18 @@ _FILTER_JS = r"""
       out.category_k = 'off';
       out.model = digest;
       out.tier_floors = 'off';
-      out.spread_min = heldBand[0];
-      out.spread_max = heldBand[1];
-      out.buy_min_days_to_close = 'off';
+      if (!ownRules(TRADING)) {
+        out.spread_min = heldBand[0];
+        out.spread_max = heldBand[1];
+        out.buy_min_days_to_close = 'off';
+      }
       out.sell_at = 'off';
       out.sell_min_days = 'off';
       out.k_by_days = 'off';
       if (out.k === undefined) { out.k = k; }
     }
+    // My rules exists only with a model
+    if (out.model === 'off' && out.model_rules !== undefined) { out.model_rules = 'all_pairs'; }
     if (out.rebalance === 'off') {
       if (out.min_price_move !== undefined) { out.min_price_move = 'off'; }
       if (out.rebalance_min_days_to_maturity !== undefined) {
@@ -21217,6 +21240,11 @@ _FILTER_JS = r"""
       || !is('min_price_move', ['off']) || !is('sell_at', ['off'])
       || !is('sell_min_days', ['off']);
   }
+  // Whether a proposal (parseQuery's fields, or null) has a model that keeps
+  // the person's own spread band and closing rule (Model rules at my rules)
+  function ownRules(q) {
+    return q !== null && !!q.model_rules && q.model_rules[0] === 'my_rules';
+  }
   // Whether a proposal (parseQuery's fields, or null) has K by days on
   function daysOn(q) {
     return q !== null && !!q.k_by_days && q.k_by_days[0] !== 'off';
@@ -21252,7 +21280,7 @@ _FILTER_JS = r"""
   // The query's [field, value] pairs at Per-category k "Yes", whatever the
   // reader picked: category_k as the digest of the table this page's runs
   // read (D.catk_digest); model mode off (the server refuses a table beside
-  // a model); every value those runs held, as they held it —
+  // a model), and Model rules with it at all pairs; every value those runs held, as they held it —
   // no tier floors, spread band 0 to 1, "Skip if closing within" off,
   // no minimum price movement, no sell level and no minimum of days, and no
   // category or tag excluded; the Rebalance choice and its "Rebalance until"
@@ -21268,7 +21296,8 @@ _FILTER_JS = r"""
   function catkPairs() {
     var band = D.bands[D.catk_band].value, theirs = TRADING || {};
     var ui = untilAt(SHOWN[6], SHOWN[10]);
-    var out = {category_k: D.catk_digest, model: 'off', tier_floors: 'off', spread_min: band[0],
+    var out = {category_k: D.catk_digest, model: 'off', model_rules: 'all_pairs',
+               tier_floors: 'off', spread_min: band[0],
                spread_max: band[1], buy_min_days_to_close: 'off', min_price_move: 'off',
                sell_at: 'off', sell_min_days: 'off', k_by_days: 'off',
                rebalance: rebalanceOn(SHOWN[6]) ? 'on' : 'off',
@@ -23985,8 +24014,8 @@ _FILTER_JS = r"""
       w.s = 'none';
       w.m = String(D.model_move);
       w.wt = String(D.model_wait);
-      var low = one('spread_min'), high = one('spread_max');
-      if (low !== null && high !== null
+      var low = one('spread_min'), high = one('spread_max'), mine = ownRules(q);
+      if (!mine && low !== null && high !== null
           && placeOf(D.bands, queryNumber(low), queryNumber(high)) !== D.model_band) {
         miss(T.model_proposal, 'band', bandText(low, high));
       }
@@ -23996,12 +24025,21 @@ _FILTER_JS = r"""
         var ci = placeOf(D.caps, queryNumber(cap));
         if (ci >= 0) { w.c = ci; } else { miss(T.sync_off_grid, 'cap', capText(cap)); }
       }
-      var close = one('buy_min_days_to_close');
+      var close = one('buy_min_days_to_close'), words = T.sync_off;
       if (close !== null && close !== 'off' && close !== '0') {
         var days = closeDays(close), CT = D.close_text;
-        var words = CT && days !== null && CT.values[String(days)] !== undefined
+        words = CT && days !== null && CT.values[String(days)] !== undefined
           ? CT.values[String(days)] : close;
-        missing.push(fill(T.model_proposal, {field: T.model_close, value: words}));
+        if (!mine) {
+          missing.push(fill(T.model_proposal, {field: T.model_close, value: words}));
+        }
+      }
+      // A model that keeps the person's own band and closing rule: named once,
+      // since no replay on this page applies them
+      if (mine) {
+        missing.push(fill(T.model_rules_mine, {
+          band: low === null || high === null ? T.sync_band_none : bandText(low, high),
+          close: words === close && days ? days + ' days' : words}));
       }
       var sell = one('sell_at');
       if (sell !== null && sell !== 'off') {

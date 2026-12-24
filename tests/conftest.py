@@ -426,15 +426,16 @@ def _isolate_event_title_accumulator(tmp_path, monkeypatch):
 
 def apply_pre_toggle_defaults(mp) -> None:
     """
-    Pin every binding of the seventeen live toggles to fixed values.
+    Pin every binding of the eighteen live toggles to fixed values.
 
     Tier floors on, no spread band, k 0.75, a 20% per-trade cap, no category
     or tag filter, no rebalancing (no adding to held pairs, no trimming), a
     7-day wait after a trade, no selling, no "Skip if closing within", no
-    per-category k, no K by days, no model mode and the "Widest gap" pair
-    choice. A file saved from these values holds the six required toggles,
-    "rebalance_wait_days": 7 and "buy_min_days_to_close": null, since the
-    writer leaves the other nine optional ones out while they are at their
+    per-category k, no K by days, no model mode, Model rules at "All pairs"
+    and the "Widest gap" pair choice. A file saved from these values holds the
+    six required toggles, "rebalance_wait_days": 7 and
+    "buy_min_days_to_close": null, since the
+    writer leaves the other ten optional ones out while they are at their
     defaults and always writes those two (a file that leaves either out
     reads it as 7 days). Patches
     config's constants, read at call time, AND the by-value copies backtester
@@ -462,6 +463,7 @@ def apply_pre_toggle_defaults(mp) -> None:
     mp.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", None)
     mp.setattr(config, "CATEGORY_K", None)
     mp.setattr(config, "MODEL", None)
+    mp.setattr(config, "MODEL_RULES", config.MODEL_RULES_ALL)
     mp.setattr(config, "PAIR_CHOICE", config.PAIR_CHOICE_WIDEST)
     mp.setattr(config, "K_BY_DAYS", None)
     mp.setattr(backtester, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.75)

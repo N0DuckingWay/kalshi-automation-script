@@ -221,7 +221,7 @@ def read_settings(path: Path) -> config.LiveSettings:
     saved = config.read_saved_live_defaults()
     if saved is None:
         raise WeightTestError(f"no saved live settings at {path}")
-    return replace(saved, model=None)
+    return replace(saved, model=None, model_rules=config.MODEL_RULES_ALL)
 
 
 def settings_record(saved: config.LiveSettings) -> dict:
@@ -760,8 +760,8 @@ def model_rules(saved: config.LiveSettings) -> config.LiveSettings:
     Returns:
         config.LiveSettings: A copy with those values.
     """
-    return replace(saved, **{name: value for name, value in config.MODEL_FIXED_TOGGLES.items()
-                             if name != "model"})
+    fixed = config.model_fixed_toggles(config.MODEL_RULES_ALL)
+    return replace(saved, **{name: value for name, value in fixed.items() if name != "model"})
 
 
 def rules_allow(rows: Rows, db: "model_lab._Database", gap_days: np.ndarray, kept: np.ndarray,

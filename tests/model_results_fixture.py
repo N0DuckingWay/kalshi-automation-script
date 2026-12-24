@@ -26,8 +26,14 @@ Purpose:
         "Band 20–80% · k 0.75", the spread band 20% to 80% with tier floors
         off and k 0.75), "category_k" ("Per-category k"), "model" (model
         mode with the XGBoost model, so XGBoost's column is the saved
-        settings and there is no column of their own) or None (nothing
+        settings and there is no column of their own), "my_rules" (the same
+        model at Model rules "My rules": it buys only the pairs the saved
+        band, 20% to 80%, and closing rule, 7 days, allow) or None (nothing
         saved, no column of their own).
+      - The models under the saved settings' own rules (rules_replays): each
+        trained kind from each month, on the pairs whose YES-ask gap lies in
+        the saved band. With "model" or None there are no rules to keep, so
+        it is the reason in words; with nothing trained it is None.
       - Kept settings: with settings saved, a 10% size cap, rebalancing on
         with a 5-cent minimum price movement, until 7 days before maturity
         and a 3-day wait after a trade, and the Sports category excluded;
@@ -132,8 +138,11 @@ START_BALANCE = 1_000.0
 BAND_NAME = "Band 20–80% · k 0.75"
 CATEGORY_K_NAME = "Per-category k"
 SAVED_MODEL_KIND = "xgboost"
-# The four choices of `saved`
-SAVED_CHOICES = ("band", "category_k", "model", None)
+# The choices of `saved`
+SAVED_CHOICES = ("band", "category_k", "model", "my_rules", None)
+# The band and closing rule a model at "My rules" keeps, by the saved choice
+OWN_RULES = {"band": ((0.2, 0.8), 7), "category_k": ((0.0, 1.0), None),
+             "my_rules": ((0.2, 0.8), 7)}
 # The Kalshi category the saved settings exclude
 EXCLUDED_CATEGORY = "Sports"
 # The run's single k, which every replay records (SweepPoint.k)
@@ -422,7 +431,8 @@ def _trade(bet: Bet, size: float, *, kalshi_category: str | None,
         interval_discount=interval_discount)
 
 
-def _replay(column: str, start: date, kept: dict, saved: str | None
+def _replay(column: str, start: date, kept: dict, saved: str | None,
+            own_band: tuple[float, float] | None = None
             ) -> tuple[backtester.SweepPoint, int]:
     """
     Build one column's replay from a From month's first day, the saved exclusions applied.
@@ -433,13 +443,18 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
         kept (dict): The kept settings (ModelResults.kept_settings).
         saved (str | None): The saved choice, which sets the saved column's
             band, k and category k.
+        own_band (tuple[float, float] | None): For a model under the saved
+            settings' own rules, the YES-ask gaps it may buy at; None
+            (default) for all pairs.
 
     Returns:
         tuple[backtester.SweepPoint, int]: The replay, and how many trades
             the exclusions dropped from it.
     """
     bets = [bet for number, bet in enumerate(BETS)
-            if number not in COLUMN_SKIPS[column] and bet.entry >= start]
+            if number not in COLUMN_SKIPS[column] and bet.entry >= start
+            and (own_band is None
+                 or own_band[0] <= round(bet.yes_ask_b - bet.yes_ask_a, 4) <= own_band[1])]
     kept_bets = [bet for bet in bets if bet.category not in kept["exclude_categories"]]
     per_category = column == "saved" and saved == "category_k"
     trades = []
@@ -461,7 +476,8 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
                           t.total_cost / value_on[t.entry_date - timedelta(days=1)], 4))
               for t in trades]
     rebalance = kept["rebalance"]
-    band = (0.2, 0.8) if column == "saved" and saved == "band" else (0.0, 1.0)
+    band = own_band or (
+        (0.2, 0.8) if column == "saved" and saved == "band" else (0.0, 1.0))
     digest = (hashlib.sha256(b"model_results_fixture per-category k table").hexdigest()
               if per_category else None)
     # The backtest's own record of one simulated run, which a view's replays hold
@@ -476,6 +492,35 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
         rebalance_waits=() if rebalance else None, daily_rebalance=rebalance,
         category_k_digest=digest)
     return point, len(bets) - len(kept_bets)
+
+
+def _rules_replays(trained: tuple[str, ...], saved: str | None, kept: dict
+                   ) -> backtester.ModelRulesReplays | str | None:
+    """
+    Build every trained kind's replay under the saved settings' own rules, or say why there is none.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        saved (str | None): The saved choice.
+        kept (dict): The kept settings.
+
+    Returns:
+        backtester.ModelRulesReplays | str | None: ModelResults.rules_replays.
+    """
+    if not trained:
+        return None
+    if saved not in OWN_RULES:
+        return "nothing is saved" if saved is None else "the saved model buys from all pairs"
+    band, close = OWN_RULES[saved]
+    built = {start: {config.MODEL_NAMES[kind]: _replay(kind, start, kept, saved, band)
+                     for kind in trained} for start in MONTHS}
+    # The layout's own record of these replays, by From month and column
+    return backtester.ModelRulesReplays(
+        spread_band=band, buy_min_days_to_close=close, tier_floors_dropped=False,
+        replays={start: {name: point for name, (point, _) in row.items()}
+                 for start, row in built.items()},
+        trades_excluded={start: {name: count for name, (_, count) in row.items()}
+                         for start, row in built.items()})
 
 
 def _cap_replay(kind: str, cap: float, choice: tuple[str, bool, int | None], kept: dict
@@ -905,7 +950,8 @@ def _yardstick(kinds: tuple[str, ...], saved: str | None) -> backtester.ModelYar
         without_first=_comparison(forecasts, 156, 156, 3, 0.002), first_hour_purchases=24,
         rules={"k": RUN_K, "spread_band": (0.0, 1.0) if model else (0.2, 0.8),
                "tier_floors": False, "buy_min_days_to_close": None if model else 7,
-               "not_used": {"category_k": "category_k", "model": SAVED_MODEL_KIND}.get(saved)})
+               "not_used": {"category_k": "category_k", "model": SAVED_MODEL_KIND,
+                            "my_rules": SAVED_MODEL_KIND}.get(saved)})
 
 
 def _final_model(kind: str) -> tuple:
@@ -933,7 +979,8 @@ def model_results(*, saved: str | None = "band",
         saved (str | None): The saved settings: "band" (a column named
             BAND_NAME), "category_k" (a column named CATEGORY_K_NAME),
             "model" (model mode with SAVED_MODEL_KIND, no column of their
-            own) or None (nothing saved).
+            own), "my_rules" (the same under the saved band and closing
+            rule) or None (nothing saved).
         trained (tuple[str, ...]): The kinds that were trained, any of
             config.MODEL_KINDS in any order; the rest go to not_trained with
             a reason. () trains nothing: no views and no tested month.
@@ -965,7 +1012,10 @@ def model_results(*, saved: str | None = "band",
     # The layout's whole results, which backtester.model_results_problems checks
     return backtester.ModelResults(
         saved_name=saved_name,
-        saved_model_kind=SAVED_MODEL_KIND if saved == "model" else None,
+        saved_model_kind=SAVED_MODEL_KIND if saved in ("model", "my_rules") else None,
+        saved_model_rules=(config.MODEL_RULES_MINE if saved == "my_rules"
+                           else config.MODEL_RULES_ALL),
+        rules_replays=_rules_replays(kinds, saved, kept),
         saved_read_on=None if saved is None else SAVED_READ_ON,
         kept_settings=kept, views=views,
         entry_check={kind: _entry_check(slot[kind]) for kind in kinds},

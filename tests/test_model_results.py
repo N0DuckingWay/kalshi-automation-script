@@ -99,6 +99,17 @@ class TestTheFixture:
             assert view.saved_trades_set_aside is None
 
 
+def _rules_field(results: ModelResults, **changes) -> None:
+    """
+    Change fields of the results' replays under the saved settings' own rules.
+
+    Args:
+        results (ModelResults): The results, changed in place.
+        **changes: Fields of ModelRulesReplays and their new values.
+    """
+    results.rules_replays = replace(results.rules_replays, **changes)
+
+
 def _view(results: ModelResults, month: date = SEPTEMBER, row_set: str = "all") -> ModelView:
     """
     One view of the results.
@@ -434,6 +445,10 @@ _RULES = [
      "saved_model_kind 'svm' is not a model kind"),
     ({}, lambda r: setattr(r, "saved_model_kind", "xgboost"),
      "saved_name and saved_model_kind are both set"),
+    ({}, lambda r: setattr(r, "saved_model_rules", "some_pairs"),
+     "saved_model_rules 'some_pairs' is not one of"),
+    ({}, lambda r: setattr(r, "saved_model_rules", "my_rules"),
+     "saved_model_rules is 'my_rules', though the saved settings trade no model"),
     ({"saved": "model"}, lambda r: setattr(r, "saved_read_on", None),
      "saved_read_on is not a date, though settings were saved"),
     ({}, lambda r: setattr(r, "saved_read_on", datetime(2026, 12, 17)),
@@ -744,6 +759,30 @@ _RULES = [
      "cap_replays has no replay at Rebalance yes until 7 day(s) before the close for 'logit' "
      "at the cap 0.05: every cap has every"),
     ({}, lambda r: setattr(r, "cap_replays", {}), "cap_replays holds no replay, though it is set"),
+    # The models under the saved settings' own rules
+    ({}, lambda r: setattr(r, "rules_replays", None),
+     "rules_replays is None, neither replays nor why there are none"),
+    ({"saved": None}, lambda r: setattr(r, "rules_replays", " "),
+     "rules_replays is ' ', neither replays nor why there are none"),
+    ({"trained": ()}, lambda r: setattr(r, "rules_replays", "nothing is saved"),
+     "rules_replays is set, though views holds no view"),
+    ({"saved": "my_rules"}, lambda r: setattr(r, "rules_replays", "a reason"),
+     "rules_replays gives a reason for no replays, though the saved settings trade a model"),
+    ({"saved": None}, lambda r: setattr(r, "rules_replays", fx.model_results().rules_replays),
+     "rules_replays holds replays, though no settings were saved"),
+    ({}, lambda r: _rules_field(r, spread_band=(0.8, 0.2)), "rules_replays' spread_band"),
+    ({}, lambda r: _rules_field(r, spread_band=(0.2, 0.7)),
+     "rules_replays' replays holds something that is not a replay at its spread band"),
+    ({}, lambda r: _rules_field(r, buy_min_days_to_close=0),
+     "rules_replays' buy_min_days_to_close is 0"),
+    ({}, lambda r: _rules_field(r, tier_floors_dropped=None),
+     "rules_replays' tier_floors_dropped is not True or False"),
+    ({}, lambda r: r.rules_replays.replays.pop(OCTOBER),
+     "rules_replays' replays does not hold every From month"),
+    ({}, lambda r: r.rules_replays.replays[OCTOBER].pop("Logit"),
+     "rules_replays' replays does not hold every From month"),
+    ({}, lambda r: r.rules_replays.trades_excluded[OCTOBER].update(Logit=-1),
+     "rules_replays' trades_excluded holds something that is not a whole number"),
     # The last guard: a shape no rule foresaw is reported, not raised
     ({}, lambda r: setattr(_view(r), "start", _Unequal()),
      "the results could not be checked to the end (RuntimeError: cannot compare)"),

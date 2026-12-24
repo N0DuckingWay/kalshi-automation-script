@@ -16,7 +16,9 @@ Purpose:
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
     first, then the money a replay of each column made), notes under the
-    table that say what was counted and what every column ran with, and two
+    table that say what was counted and what every column ran with, a second,
+    shorter table of each model buying only the pairs the saved settings' own
+    rules allow (or why there is none), and two
     charts side by side (account value and profit). Below it come "Models
     against the Kalshi price" (every model and three simple forecasts scored on
     the same purchases and hours, beside the price's own forecast), "Old events
@@ -200,8 +202,21 @@ SAVED_MODEL_NOTE = ("{model} is your saved model. Its money rows replay each mon
                     "file, which was trained on later data.")
 SAVED_MODEL_MISSING = ("Your saved settings trade the {model} model, which has no results here. "
                        "Reason: {why}")
+SAVED_RULES_NOTE = ("Your saved settings trade the {model} model on only the pairs your own rules "
+                    "allow, so the second table's {model} column stands for them, not this "
+                    "one's. Its money rows replay each month's walk-forward model (see How to "
+                    "read this page), not the saved model file, which was trained on later data.")
 NOTHING_SAVED = ("No live settings are saved, so there is no saved-settings column. Save them "
                  "on the Trading tab, and the next full backtest adds a column for them.")
+# The second table: every model under the saved settings' own rules
+RULES_HEAD = "Each model under your own rules"
+RULES_INTRO = ("Each model again, buying only the pairs your saved rules allow: Spread band {band}, "
+               "Skip if closing within {close}. Everything else is as in the table above. This is "
+               f"what Model rules “{config.MODEL_RULES_LABELS[config.MODEL_RULES_MINE]}” does on "
+               "the Trading tab.")
+RULES_TIERS = ("Your Tier floors are left out: a model trades without them.")
+RULES_NONE = "There is no table of the models under your own rules: {why}."
+
 TBILL_NET = ("Sharpe and Sortino are net of the 8-week Treasury bill yield on the money in open "
              "trades.")
 TBILL_NONE = ("Sharpe and Sortino are not net of any Treasury bill yield: no rates were "
@@ -990,6 +1005,8 @@ class _Build:
         money (dict[date, dict[str, dict]]): For each From month already
             worked out, each column's money figures (dashboard._point_kpis),
             kept so the month's two views share one reading.
+        rules_money (dict[date, dict[str, dict]]): The same for the table of
+            the models under the saved settings' own rules.
         drew (bool): Whether a section drew a chart that is not in one of the
             menus' views, so the page must load Plotly even when no menu has
             a panel.
@@ -999,6 +1016,7 @@ class _Build:
     go: Any
     starts: list[date]
     money: dict[date, dict[str, dict]] = field(default_factory=dict)
+    rules_money: dict[date, dict[str, dict]] = field(default_factory=dict)
     drew: bool = False
 
 
@@ -1114,7 +1132,7 @@ def _money_figures(ctx: _Build, start: date) -> dict[str, dict | None]:
 
 def _saved_kind_column(results: Any, columns: tuple) -> str | None:
     """
-    The column that stands for the saved settings when they trade a model.
+    The column of a view that stands for the saved settings when they trade a model.
 
     Args:
         results (Any): The backtester.ModelResults.
@@ -1122,8 +1140,13 @@ def _saved_kind_column(results: Any, columns: tuple) -> str | None:
 
     Returns:
         str | None: The saved model's column name, or None when the saved
-            settings do not trade a model, or trade one that has no column.
+            settings do not trade a model, trade one that has no column, or
+            trade it under their own rules: a view's columns cover all
+            pairs, so the saved column is then in the second table
+            (_rules_block).
     """
+    if results.saved_model_rules == config.MODEL_RULES_MINE:
+        return None
     name = config.MODEL_NAMES.get(results.saved_model_kind)
     return name if name in columns else None
 
@@ -1237,6 +1260,49 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
     return f'<div class="scroll"><table><tr>{head}</tr>{"".join(lines)}</table></div>'
 
 
+def _rules_block(ctx: _Build, start: date) -> str:
+    """
+    The second table: each model's money rows under the saved settings' own rules.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+
+    Returns:
+        str: HTML: a heading, the table (the saved model's column marked when
+            the saved settings trade it under these rules) and what the rules
+            are; one line saying why there is no table; or "" when the
+            results hold neither.
+    """
+    results = ctx.results
+    found = results.rules_replays
+    if found is None:
+        return ""
+    if isinstance(found, str):
+        return _note(RULES_NONE.format(why=found))
+    replays = found.replays[start]
+    if start not in ctx.rules_money:
+        # The backtest page's own figures, as in the first table
+        ctx.rules_money[start] = {name: dashboard._point_kpis(point, risk_free=ctx.risk_free)
+                                  for name, point in replays.items()}
+    money = ctx.rules_money[start]
+    marked = (config.MODEL_NAMES.get(results.saved_model_kind)
+              if results.saved_model_rules == config.MODEL_RULES_MINE else None)
+    head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
+            + "".join(_header_cell(results, name, marked) for name in replays))
+    lines = "".join(
+        f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
+        + "".join(_money_cell(row, money[name]) for name in replays) + "</tr>"
+        for row in _MONEY_ROWS)
+    # The rules in the words of the Trading tab's own table
+    rules = RULES_INTRO.format(
+        band=config.live_setting_text("spread_band", found.spread_band),
+        close=config.live_setting_text("buy_min_days_to_close", found.buy_min_days_to_close))
+    return (f"<h3>{_esc(RULES_HEAD)}</h3>"
+            f'<div class="scroll"><table><tr>{head}</tr>{lines}</table></div>'
+            + _note(rules + (" " + RULES_TIERS if found.tier_floors_dropped else "")))
+
+
 def _times(count: int, unit: str) -> str:
     """
     Write a number of days or cents with its unit.
@@ -1309,9 +1375,10 @@ def _saved_note(results: Any, columns: tuple) -> str:
         columns (tuple): The view's columns.
 
     Returns:
-        str: One of four sentences: the saved settings have a column of their
-            own, they trade a model that has a column, they trade a model that
-            has no results, or nothing is saved.
+        str: One of five sentences: the saved settings have a column of their
+            own, they trade a model that has a column, they trade one under
+            their own rules (its column is in the second table), they trade a
+            model that has no results, or nothing is saved.
     """
     if results.saved_name is not None:
         day = _day_text(results.saved_read_on, results.data_through)
@@ -1320,7 +1387,8 @@ def _saved_note(results: Any, columns: tuple) -> str:
     if kind is not None:
         model = config.MODEL_NAMES[kind]
         if model in columns:
-            return SAVED_MODEL_NOTE.format(model=model)
+            return (SAVED_RULES_NOTE if results.saved_model_rules == config.MODEL_RULES_MINE
+                    else SAVED_MODEL_NOTE).format(model=model)
         why = str(results.not_trained[kind]).strip()
         # The reason is a sentence of its own: close this one with a full stop
         # only when the reason does not already end with one
@@ -1358,7 +1426,7 @@ def _view_notes(ctx: _Build, view: Any) -> str:
 
 def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[str, dict]:
     """
-    One view: its table and the notes under it.
+    One view: its table, the notes under it, and the models under the saved settings' own rules.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1373,7 +1441,8 @@ def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[st
     """
     view = _view_at(ctx, start, row_set)
     div = f"view-{start.isoformat()}-{row_set}"
-    body = _metrics_table(ctx, view, _money_figures(ctx, start)) + _view_notes(ctx, view)
+    body = (_metrics_table(ctx, view, _money_figures(ctx, start)) + _view_notes(ctx, view)
+            + _rules_block(ctx, start))
     hidden = "" if shown else " hidden"
     entry = {"div": div, "use": [0, 1], "key": [start.isoformat(), row_set], "charts": []}
     return f'<div id="{div}" class="view"{hidden}>{body}</div>', entry

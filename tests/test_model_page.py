@@ -219,6 +219,7 @@ def pages(tmp_path_factory):
                              rates=RATES),
         "category_k": _build(folder / "category_k.html", fx.model_results(saved="category_k")),
         "model": _build(folder / "model.html", fx.model_results(saved="model")),
+        "my_rules": _build(folder / "my_rules.html", fx.model_results(saved="my_rules")),
         "none": _build(folder / "none.html", fx.model_results(saved=None)),
         "two": _build(folder / "two.html",
                       fx.model_results(saved="band", trained=("logit", "random_forest"))),
@@ -488,7 +489,8 @@ class TestPage:
         def saved_note(page):
             notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
             matches = [n for n in notes if "saved" in n.lower() and "Every column" not in n
-                       and "Sharpe" not in n and "forecast rows" not in n]
+                       and "Sharpe" not in n and "forecast rows" not in n
+                       and "under your own rules" not in n and "Each model again" not in n]
             assert len(matches) == 1, matches
             return matches[0]
 
@@ -498,6 +500,10 @@ class TestPage:
         model = saved_note(pages["model"])
         assert model.startswith("XGBoost is your saved model.")
         assert "walk-forward model" in model and "not the saved model file" in model
+        mine = saved_note(pages["my_rules"])
+        assert mine.startswith("Your saved settings trade the XGBoost model on only the pairs "
+                               "your own rules allow, so the second table's XGBoost column")
+        assert "not the saved model file" in mine
         assert saved_note(pages["missing_saved_kind"]) == (
             "Your saved settings trade the XGBoost model, which has no results here. "
             "Reason: The XGBoost model was not trained: its library could not be loaded.")
@@ -526,6 +532,55 @@ class TestPage:
     def test_a_saved_model_that_was_not_trained_marks_no_column(self, pages):
         header = _rows(_blocks(pages["missing_saved_kind"])[("view", "2026-09-01", "all")].html)[0]
         assert [c.parts for c in header[1:]] == [("Logit",), ("Random forest",)]
+
+    @pytest.mark.parametrize("month", fx.MONTHS)
+    def test_the_second_table_is_each_model_under_the_saved_rules(self, pages, month):
+        # The same money rows, worked out from the replays on those pairs alone
+        for name in ("band", "my_rules"):
+            results = fx.model_results(saved=name)
+            replays = results.rules_replays.replays[month]
+            for row_set in config.MODEL_ROW_SETS:
+                block = _blocks(pages[name])[("view", month.isoformat(), row_set)].html
+                first, second = _tables(block)
+                assert [cell.parts[0].removesuffix(" (saved)") for cell in second[0]] == [
+                    "Metric", *replays]
+                assert [row[0].text for row in second[1:]] == [
+                    row.label for row in model_page._MONEY_ROWS]
+                figures = [dashboard._point_kpis(point, risk_free=None)
+                           for point in replays.values()]
+                assert [cell.text for cell in second[1][1:]] == [
+                    f"{len(point.trades):,}" for point in replays.values()]
+                assert [cell.text for cell in second[4][1:]] == [
+                    f"${kpis['final_balance']:,.0f}" for kpis in figures]
+        assert "Spread band 0.2-0.8, Skip if closing within 7 days" in block
+        assert "Your Tier floors are left out" not in block
+
+    def test_a_model_saved_with_my_rules_is_marked_in_the_second_table_alone(self, pages):
+        first, second = _tables(_blocks(pages["my_rules"])[("view", "2026-09-01", "all")].html)
+        assert [cell.parts for cell in first[0][1:]] == [
+            ("Logit",), ("Random forest",), ("XGBoost",), ("Neural network",)]
+        assert [cell.parts for cell in second[0][1:]] == [
+            ("Logit",), ("Random forest",),
+            ("XGBoost (saved)", "Your saved settings trade this model"), ("Neural network",)]
+        # With the settings' own column on the page, no model's is marked
+        _first, second = _tables(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)
+        assert not any("(saved)" in cell.text for cell in second[0])
+
+    def test_dropped_tier_floors_are_said(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.rules_replays = dataclasses.replace(results.rules_replays,
+                                                    tier_floors_dropped=True)
+        page = _build(tmp_path / "x.html", results)
+        assert "Your Tier floors are left out: a model trades without them." in _blocks(page)[
+            ("view", "2026-09-01", "all")].html
+
+    @pytest.mark.parametrize("name", ["model", "none"])
+    def test_with_no_rules_to_keep_the_page_says_why_there_is_no_second_table(self, pages, name):
+        block = _blocks(pages[name])[("view", "2026-09-01", "all")].html
+        assert len(_tables(block)) == 1
+        why = fx.model_results(saved="model" if name == "model" else None).rules_replays
+        assert _notes(block)[-1] == (
+            f"There is no table of the models under your own rules: {why}.")
 
     def test_the_saved_read_day_names_its_year_when_it_is_not_the_data_s(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -1289,6 +1344,7 @@ class TestLowerSections:
         # With no tested month nothing was replayed for the Backtest tab, or
         # compared with Kalshi's price, either
         results.cap_replays = results.held_rebalance = results.yardstick = None
+        results.rules_replays = None
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
         assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]

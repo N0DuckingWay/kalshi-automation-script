@@ -27,15 +27,18 @@ Purpose:
         live defaults in force, exactly as they are, a saved model included
         (with none saved, the seed values, config.LIVE_DEFAULTS_SEED); with
         fields in its address (from a link, --seed, or its own dropdown bar) it
-        proposes those. At its top, a bar of eighteen controls, the backtest
+        proposes those. At its top, a bar of nineteen controls, the backtest
         page's filter bar's in that
-        bar's order and words, Pair choice (which that bar has not, since
+        bar's order and words, Model rules (which that bar has not, since its
+        model figures cover all pairs), Pair choice (which it has not, since
         a backtest always weighs every pair) and K by days (which it has not
         either, since a backtest measures its own values), shows the
         proposal: first
-        model mode's two dropdowns, Model based trading and Model (whether
-        to trade at a trained model's forecast of the chance a pair pays, in
-        place of k, and which model file), then the other sixteen;
+        model mode's three dropdowns, Model based trading, Model and Model
+        rules (whether to trade at a trained model's forecast of the chance a
+        pair pays, in place of k, which model file, and whether it buys from
+        all pairs or only those the spread band and "Skip if closing within"
+        allow), then the other sixteen;
         choosing another value shows the page again proposing it, and
         nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
@@ -95,7 +98,7 @@ Purpose:
     or press its buttons.
 
     Each run is its own `python -m kalshi_betting.main --mode prod` process,
-    started with all seventeen toggles as explicit flags (config.live_settings_argv)
+    started with all eighteen toggles as explicit flags (config.live_settings_argv)
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
@@ -135,8 +138,9 @@ Dependencies:
     SALE_KIND_KELLY_TRIM (a run page marks a Kelly trim), and model mode's
     pieces: ModelPin (the pin a model field's fingerprint is turned back
     into), ModelEntry (one entry of the models folder's list),
-    MODEL_FIXED_TOGGLES (the toggles model mode holds fixed, which the bar
-    holds at Yes), MODEL_KINDS and MODEL_NAMES (the Model menu's order of
+    model_fixed_toggles (the toggles model mode holds fixed under each choice
+    of Model rules, which the bar holds at Yes), MODEL_RULES_* (those
+    choices), MODEL_KINDS and MODEL_NAMES (the Model menu's order of
     kinds and each kind's name), MODEL_FILE_PATTERN (when a model file not
     in the list was trained, read from its name),
     read_model_manifest (the one reader of that list, which this server
@@ -229,7 +233,10 @@ Notes:
     fingerprint. A fingerprint neither has proposes nothing, as a gone
     table does, with a banner of its own. A link that leaves the field out
     keeps the saved choice, and with a model saved it may not move a toggle
-    model mode holds fixed (config.MODEL_FIXED_TOGGLES). No save, trade or
+    model mode holds fixed (config.model_fixed_toggles). Its model_rules
+    field ("all_pairs" or "my_rules": which pairs a model may buy) left out
+    keeps the saved choice too, but for a link with no model, which has all
+    pairs. No save, trade or
     dry run with a model goes ahead unless the model is exactly an entry of
     that list and its file passes config.check_model_pin (its fingerprint,
     its place in the list and the library versions it was trained under);
@@ -250,7 +257,11 @@ Notes:
     would be taken); picking Yes makes the bar script set every toggle model
     mode holds fixed to its fixed value, and the page for it offers each of
     those toggles that value alone and k its own, while the size cap, the
-    pair choice, the four rebalance settings and both exclusions stay free. The dropdown
+    pair choice, the four rebalance settings and both exclusions stay free.
+    The third, Model rules, is at All pairs whenever a model is turned on;
+    picking My rules there puts the saved spread band and "Skip if closing
+    within" back and leaves both menus open, and turning the model off sets
+    it back to All pairs. The dropdown
     bar's Per-category k menu
     offers No, Yes (the saved table, or with none saved the proposal's own
     or else the backtest's latest) and Yes (new table)
@@ -396,9 +407,12 @@ from .config import (
     LIVE_RUN_RESULT_FORMAT,
     MIN_PRICE_MOVES,
     MODEL_FILE_PATTERN,
-    MODEL_FIXED_TOGGLES,
     MODEL_KINDS,
     MODEL_NAMES,
+    MODEL_RULES_ALL,
+    MODEL_RULES_CHOICES,
+    MODEL_RULES_LABELS,
+    MODEL_RULES_MINE,
     PAIR_CHOICE_EXPECTED,
     PAIR_CHOICE_LABELS,
     PAIR_CHOICES,
@@ -432,6 +446,7 @@ from .config import (
     live_settings_argv,
     live_settings_changes,
     live_toggle_values,
+    model_fixed_toggles,
     read_k_by_days_file,
     read_k_table_file,
     read_saved_live_defaults,
@@ -449,8 +464,10 @@ from .config import (
 # the same way. model
 # (model mode) follows it, since both choose what prices a pair: "off", or the
 # fingerprint of the model file to trade with (config.ModelPin.digest, the
-# file's SHA-256), which _proposal turns back into that file's pin
-_FIELDS = ("category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
+# file's SHA-256), which _proposal turns back into that file's pin. model_rules
+# (which pairs a model may buy) follows the model, which it exists only with
+_FIELDS = ("category_k", "model", "model_rules", "tier_floors", "spread_min", "spread_max",
+           "k", "size_cap",
            "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
            "rebalance_wait_days", "sell_at", "sell_min_days", "buy_min_days_to_close",
            "pair_choice", "k_by_days", "exclude_category", "exclude_tag", "source")
@@ -467,13 +484,13 @@ _RETIRED_FIELDS = ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "categ
 _REQUIRED = ("tier_floors", "spread_min", "spread_max", "k", "size_cap")
 # The fields a request may give more than once: one per excluded category or tag named
 _REPEATABLE = ("exclude_category", "exclude_tag")
-# The largest number of fields a query or form may hold: the seventeen of its
-# nineteen fields given once (the two name lists, exclude_category and
+# The largest number of fields a query or form may hold: the eighteen of its
+# twenty fields given once (the two name lists, exclude_category and
 # exclude_tag, are counted below), the fingerprint, nonce, token, action,
 # acknowledgement and the model file name a page in model mode signs
 # (model_file), with one to spare, plus the most categories and tags a link
 # may name; more is refused unread
-_MAX_FIELDS = 24 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
+_MAX_FIELDS = 25 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
 # A plain decimal number in ASCII digits: no underscores, spaces, digits of
 # other scripts, "nan" or "inf"
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", re.ASCII)
@@ -646,9 +663,9 @@ def _query_value(name: str, value: object) -> str:
     its table's digest (config.KTable.digest, which _proposal turns back into
     the table), K by days the same way (config.KByDays.digest), model mode as off or the pinned file's fingerprint
     (config.ModelPin.digest, its 64 hex digits, which _proposal turns back
-    into the pin), the pair choice as its own word (one of
-    config.PAIR_CHOICES), and every other number as its repr (the exact
-    float).
+    into the pin), Model rules and the pair choice each as its own word (one
+    of config.MODEL_RULES_CHOICES, one of config.PAIR_CHOICES), and every
+    other number as its repr (the exact float).
 
     Args:
         name (str): A proposal field's name (one of _FIELDS, but for
@@ -669,7 +686,8 @@ def _query_value(name: str, value: object) -> str:
         return "off"
     if name in ("category_k", "k_by_days", "model"):
         return value.digest
-    if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days", "pair_choice"):
+    if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days", "pair_choice",
+                "model_rules"):
         return str(value)
     return repr(value)
 
@@ -703,20 +721,21 @@ _HELD_FIELDS = {
        if name not in ("spread_band", "exclude_categories", "exclude_tags")},
 }
 
-# The dropdowns model mode holds fixed (config.MODEL_FIXED_TOGGLES: per-category
-# k and K by days off, tier floors off, the spread band 0-1, no "Skip if
-# closing within", no
-# sell level and so no minimum of days for it), by the name the bar gives each
-# (the Spread band by its id), with the fixed value as the query spells it. The
-# bar script sets each to this value whenever Model based trading reads Yes, so
-# the bar never asks for a model with any other value, which the server would
-# refuse. k, the size cap, the pair choice, the four rebalance dropdowns and
-# both Exclude menus are not here: model mode leaves them as picked
+# The dropdowns model mode holds fixed under each choice of Model rules
+# (config.model_fixed_toggles: per-category k and K by days off, tier floors
+# off, no sell level and so no minimum of days for it, and, at all pairs only,
+# the spread band 0-1 and no "Skip if closing within"), by the name the bar
+# gives each (the Spread band by its id), with the fixed value as the query
+# spells it. The bar script sets each to this value whenever Model based
+# trading reads Yes, so the bar never asks for a model with any other value,
+# which the server would refuse. k, the size cap, the pair choice, the four
+# rebalance dropdowns and both Exclude menus are not here: model mode leaves
+# them as picked
 _MODEL_HELD_FIELDS = {
-    "tb-band": _band_value(MODEL_FIXED_TOGGLES["spread_band"]),
-    **{name: _query_value(name, value) for name, value in MODEL_FIXED_TOGGLES.items()
-       if name != "spread_band"},
-}
+    rules: {"tb-band" if name == "spread_band" else name:
+            _band_value(value) if name == "spread_band" else _query_value(name, value)
+            for name, value in model_fixed_toggles(rules).items()}
+    for rules in MODEL_RULES_CHOICES}
 
 # The bar script, the trading page's too: it sends the dropdown bar (the form
 # tb-form, which asks for the trading page again by GET and never posts) as
@@ -725,10 +744,19 @@ _MODEL_HELD_FIELDS = {
 # sent, it first reads Model based trading (tb-modelon, a dropdown that sends
 # no field of its own): at Yes it copies the Model menu's choice (tb-model, the
 # chosen file's fingerprint; it too sends no field) into the hidden model field
-# the server reads, and sets each dropdown model mode holds fixed to its fixed
+# the server reads, and sets each dropdown model mode holds fixed under the
+# Model rules shown to its fixed
 # value (_MODEL_HELD_FIELDS, written into the script as JSON; Per-category k and
 # K by days to No among them), leaving k, the size cap, the pair choice, the four rebalance
-# dropdowns and every Exclude tick as they are; at No it sets the model field to off. Then,
+# dropdowns and every Exclude tick as they are; at No it sets the model field
+# to off and Model rules to all pairs, since my rules exists only with a
+# model. A page that shows a model at all pairs, whose band and "Skip if
+# closing within" menus offer the held values alone, carries the saved band in
+# a hidden field that sends nothing (tb-rules-band). When Model rules is moved
+# to my rules on such a page, the script sends that band in place of the held
+# one and turns the "Skip if closing within" menu off, which leaves it out of
+# the form, so the server keeps the saved days: both saved rules are back.
+# Then,
 # while its Per-category k menu reads anything but No (a table's
 # digest), it sets each dropdown a table holds fixed to its fixed value
 # (_HELD_FIELDS, written into the script as JSON) and unticks every box of
@@ -759,12 +787,15 @@ _BAR_JS = """
     for (var i = 0; i < boxes.length; i++) { boxes[i].checked = false; }
   }
   function settle() {
-    var modelOn = f['tb-modelon'];
+    var modelOn = f['tb-modelon'], rules = f['model_rules'], saved = null;
     if (modelOn && modelOn.value === 'on') {
+      var held = MODEL_HELD[rules.value];
       f['model'].value = f['tb-model'].value;
-      Object.keys(MODEL_HELD).forEach(function (name) { f[name].value = MODEL_HELD[name]; });
+      Object.keys(held).forEach(function (name) { f[name].value = held[name]; });
+      if (rules.value === '__MY_RULES__') { saved = f['tb-rules-band']; }
     } else if (modelOn) {
       f['model'].value = 'off';
+      rules.value = '__ALL_PAIRS__';
     }
     var table = f['category_k'];
     if (table && table.value !== 'off') {
@@ -772,7 +803,8 @@ _BAR_JS = """
       untick('exclude_category');
       untick('exclude_tag');
     }
-    var band = f['tb-band'].value.split('|');
+    var band = (saved || f['tb-band']).value.split('|');
+    if (saved) { f['buy_min_days_to_close'].disabled = true; }
     f['spread_min'].value = band[0];
     f['spread_max'].value = band[1];
     if (f['rebalance'].value === 'off') {
@@ -792,7 +824,8 @@ _BAR_JS = """
   }
 })();
 """.replace("__HELD__", json.dumps(_HELD_FIELDS)).replace(
-    "__MODEL_HELD__", json.dumps(_MODEL_HELD_FIELDS))
+    "__MODEL_HELD__", json.dumps(_MODEL_HELD_FIELDS)).replace(
+    "__MY_RULES__", MODEL_RULES_MINE).replace("__ALL_PAIRS__", MODEL_RULES_ALL)
 
 # The notifier, the trading page's and every run page's: when the page is
 # shown in a frame, it sends the page's message (its body's
@@ -1018,12 +1051,15 @@ _K_BY_DAYS_HELD_NOTE = (
 # What each Exclude menu says while K by days holds it
 _K_BY_DAYS_EXCLUDED_NOTE = f"Held while {K_BY_DAYS_LABEL} is on."
 
-# The bar's two model mode dropdowns, first on the bar as on the backtest
+# The bar's three model mode dropdowns, first on the bar. The first two are as
+# on the backtest
 # page's filter bar, in that bar's words: "Model based trading" (No or Yes: size, add to and trim
 # each pair at a trained model's forecast of the chance it pays, in place of
-# k) and "Model" (which trained model file to trade with)
+# k) and "Model" (which trained model file to trade with). "Model rules"
+# (which pairs that model may buy: config.MODEL_RULES_LABELS) is this bar's own
 _BAR_MODEL_ON_LABEL = "Model based trading"
 _BAR_MODEL_LABEL = "Model"
+_BAR_MODEL_RULES_LABEL = "Model rules"
 # The two choices of Model based trading, each with the value its dropdown
 # gives (the bar script reads it; the dropdown itself sends no field)
 _MODEL_ON_CHOICES = (("off", "No"), ("on", "Yes"))
@@ -1057,14 +1093,25 @@ _MODEL_NOT_OFFERED = "Model: {choice} is not offered: {why}."
 # the bar sends only the fingerprint, which then picks the saved model
 _MODEL_SAME_AS_SAVED = ("the saved model has the same contents (fingerprint {prefix}) under "
                         "another file name, so picking this one would pick the saved one")
-# The grey note beside the two switches while model mode is on: which menus it
-# holds (each offers its one value) and why, and which stay as picked
+# The grey note beside the model dropdowns while model mode is on: which menus it
+# holds (each offers its one value) and why, and which stay as picked. The first
+# is for Model rules at all pairs, the second at my rules, which leaves the
+# spread band and the closing rule open
 _MODEL_HELD_NOTE = (
     "Per-category k, Spread band, Tier floors, Skip if closing within, K by days, Sell and "
     "Min. days to maturity are held while model-based trading is on, at the values it needs: the model's "
     "forecast of the chance a pair pays replaces k and those settings. k is kept but not "
     "used. Size cap, Pair choice, Rebalance, Min. price movement, Rebalance until, Wait after "
-    "a trade and both Exclude menus stay as you pick them. Pick No to change the held ones.")
+    "a trade and both Exclude menus stay as you pick them. Pick No to change the held ones, or "
+    f"Model rules at “{MODEL_RULES_LABELS[MODEL_RULES_MINE]}” to put your saved Spread band and "
+    "Skip if closing within back.")
+_MODEL_MINE_NOTE = (
+    f"Model rules is at “{MODEL_RULES_LABELS[MODEL_RULES_MINE]}”: the model buys only pairs "
+    "inside your Spread band that Skip if closing within allows, and both stay as you pick "
+    "them. Per-category k, Tier floors, K by days, Sell and Min. days to maturity are held "
+    "while model-based trading is on, at the values it needs: the model's forecast of the "
+    "chance a pair pays replaces k and those settings. k is kept but not used. Every other "
+    "menu stays as you pick it. Pick No to change the held ones.")
 
 # The confirmation page's view of a per-category k table that a proposal turns
 # on, or puts in place of the saved one (_k_table_html): its heading, the line
@@ -1182,6 +1229,12 @@ _MODEL_FULL_CAP = ("in model mode one trade can reach your full size cap ({cap})
                    "a model's forecast has no ceiling the way a fixed k has (with a fixed "
                    "k, Kelly never asks for more than 1 − k of the account), and with "
                    "Rebalance yes, add-ons can top a held pair up to it")
+# The red line when a proposal keeps the saved rules for a model (Model rules at
+# my rules) and those rules use tier floors, which model mode always drops
+_MODEL_DROPS_TIERS = (f"Model rules at “{MODEL_RULES_LABELS[MODEL_RULES_MINE]}” keeps your "
+                      "Spread band and Skip if closing within, but not your Tier floors (the "
+                      "smallest gap your saved rules ask for, by days apart): the model may "
+                      "buy pairs those floors would refuse")
 # The red line when the saved defaults' model and the proposal's differ
 # ({before} and {after}: each as the settings table names it)
 _MODEL_CHANGES = "the model changes from {before} to {after}"
@@ -2108,6 +2161,27 @@ def _model_refusal(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str | None:
     return config.check_model_pin(pin)
 
 
+def _rules_named(value: dict[str, str], model: ModelPin | None,
+                 current: LiveSettings | None, source: str) -> str:
+    """
+    Read a request's "Model rules", or the choice that stands when it names none.
+
+    Args:
+        value (dict[str, str]): The request's single-valued fields.
+        model (ModelPin | None): The model the proposal trades with; None for none.
+        current (LiveSettings | None): The live defaults in force; None when
+            none are saved.
+        source (str): The request's source note ("" when it has none).
+
+    Returns:
+        str: The word the request names, whatever it is; else, with a model,
+            the saved choice (or the seed's); else config.MODEL_RULES_ALL.
+    """
+    if "model_rules" in value:
+        return value["model_rules"]
+    return _kept("model_rules", current, source) if model is not None else MODEL_RULES_ALL
+
+
 def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
               table_file: _TableFile | None = None,
               days_file: _TableFile | None = None,
@@ -2183,13 +2257,23 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     refusal (_TableGone) would be the one raised, but no link reaches that:
     one naming both is refused first. A model turns model mode on,
     and LiveSettings then refuses any value but the fixed one of each
-    toggle model mode holds fixed (config.MODEL_FIXED_TOGGLES), naming each.
+    toggle model mode holds fixed (config.model_fixed_toggles), naming each.
     Left out, the proposal keeps the saved choice, or the seed's (off) when
     none is saved or the link carries the seed's note. With a model kept
     that way, a link that moves any toggle model mode holds fixed (naming a
     per-category k table among them) is refused with a message of its own
     (pick No under Model based trading on the Trading tab first), before
     LiveSettings' own check, as for a kept table.
+
+    model_rules ("Model rules": which pairs a model may buy) is "all_pairs"
+    or "my_rules" (only those inside spread_min to spread_max that pass
+    buy_min_days_to_close). Left out, a proposal with a model keeps the saved
+    choice, so a link made without the option (one from a backtest page built
+    before it, say) never turns the saved "my_rules" into all pairs; when
+    such a link also sets the band 0 to 1 and the closing rule off, the page
+    warns that my rules then leaves no pair out (config.live_rule_warnings).
+    Left out with no model, it is "all_pairs", since "my_rules" exists only
+    with one: a link that names "my_rules" with the model off is refused.
 
     k_by_days (K by days: a k for each group of days between a pair's two
     deadlines) is "off" or the digest of its values (_days_named): the saved
@@ -2363,7 +2447,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     # applies them
     if live_defaults_source(source) != source:
         raise ValueError(f"source must have no spaces around it, got {source!r}")
-    # Every toggle but the three that give a pair its k, as LiveSettings takes them
+    # Every toggle but the three that give a pair its k, and Model rules, which
+    # goes with one of them, as LiveSettings takes them
     toggles = {
         "tier_floors": value["tier_floors"] == "on",
         "spread_band": (_number(value["spread_min"], "spread_min"),
@@ -2381,6 +2466,11 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
         "buy_min_days_to_close": buy_min_days_to_close,
         "pair_choice": pair_choice,
     }
+    # "Model rules": one of config.MODEL_RULES_CHOICES. Cross-module: the one
+    # list of what model mode holds fixed refuses any other word here, before
+    # a model that cannot be found is reported
+    if "model_rules" in value:
+        model_fixed_toggles(value["model_rules"])
     # Model mode: "off", or a model file's fingerprint, turned back into the
     # saved pin or the pin of the list's entry with it. A fingerprint neither
     # has is held back until every other rule has passed
@@ -2392,9 +2482,14 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             # The other rules are checked with model mode off, so a proposal
             # that breaks one is refused for it, not for the model
             model, model_gone = None, exc
+        model_rules = _rules_named(value, model, current, source)
+        if model_gone is not None:
+            # My rules needs a model, and this one is reported below as gone
+            model_rules = MODEL_RULES_ALL
     else:
         # Left out: the saved choice (or the seed's off) is kept
         model = _kept("model", current, source)
+        model_rules = _rules_named(value, model, current, source)
         if model is not None:
             # A link that does not name the option may not move what the kept
             # model holds fixed: checked on the values LiveSettings reads every
@@ -2406,7 +2501,7 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             # own check, naming the field)
             held = LiveSettings(**toggles)
             moved = [f"{name} {getattr(held, name)!r}"
-                     for name, fixed in MODEL_FIXED_TOGGLES.items()
+                     for name, fixed in model_fixed_toggles(model_rules).items()
                      if name != "category_k" and getattr(held, name) != fixed]
             moved += [f"{name} {value[name]}" for name in ("category_k", "k_by_days")
                       if _TABLE_DIGEST.fullmatch(value.get(name, "off"))]
@@ -2495,7 +2590,7 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     # values a per-category k table or a model holds fixed, the settings K by
     # days was measured with) and names the field it refuses
     settings = LiveSettings(**toggles, category_k=category_k, model=model,
-                            k_by_days=k_by_days)
+                            model_rules=model_rules, k_by_days=k_by_days)
     # The seed's note names the seed values, so it may label nothing else
     if source == LIVE_DEFAULTS_SEED_SOURCE and settings != LIVE_DEFAULTS_SEED:
         raise ValueError("the seed values' note may label only the seed values "
@@ -2527,7 +2622,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     back as the same number), switches as on or off, an unset minimum price
     movement, sell level, minimum of days or "Skip if closing within" days as
     off, an unset days-to-maturity limit ("maturity") as 0, the wait after a
-    trade as its days, the pair choice as its own word, K by days as off or
+    trade as its days, Model rules and the pair choice each as its own word, K by days as off or
     its values' digest (config.KByDays.digest), and each excluded
     category and each excluded tag as a field of its own, in the values'
     order. Every field is named, so the page proposes these settings whatever
@@ -2545,6 +2640,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     pairs = [(name, _query_value(name, value)) for name, value in (
         ("category_k", values.category_k),
         ("model", values.model),
+        ("model_rules", values.model_rules),
         ("tier_floors", values.tier_floors),
         ("spread_min", values.spread_band[0]),
         ("spread_max", values.spread_band[1]),
@@ -2642,7 +2738,7 @@ def _fingerprint(current: LiveSettings | None) -> str:
 
     Returns:
         str: The SHA-256 hex digest of "none", or of the origin and the
-            seventeen toggles as JSON, each toggle as the saved file writes it
+            eighteen toggles as JSON, each toggle as the saved file writes it
             (config.live_toggle_values: a per-category k table, K by days
             values, or a model pin, as its JSON object), so a change to one of
             those alone changes the fingerprint.
@@ -3274,7 +3370,7 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
     which words a table by its digest and cannot tell "Yes" from "Yes (new
     table)"; its markup is the one _bar_select writes for every other
     dropdown. While the proposal is in model mode (a model holds per-category
-    k off, config.MODEL_FIXED_TOGGLES), the menu offers No alone and gives no
+    k off, config.model_fixed_toggles), the menu offers No alone and gives no
     note: the note beside the model switches says why (_MODEL_HELD_NOTE).
     With K by days on it offers No alone too (_K_BY_DAYS_HELD_NOTE).
 
@@ -3458,7 +3554,9 @@ def _model_offer_refusal(settings: LiveSettings, pin: ModelPin, source: str,
     sends is not the proposal as it stands: the bar script sets the hidden
     model field to the file's fingerprint and every toggle model mode holds
     fixed to its fixed value before it sends the bar, so the save is this
-    proposal with the pin and those values (config.MODEL_FIXED_TOGGLES), its
+    proposal with the pin and those values (config.model_fixed_toggles, under
+    the proposal's own Model rules, so a band and closing rule that my rules
+    keeps stay as they are), its
     k, size cap, pair choice, four rebalance settings and exclusions as they are. In
     order: the pin must be exactly an entry of the models folder's list as
     this request read it, and its file must pass config.check_model_pin
@@ -3492,7 +3590,7 @@ def _model_offer_refusal(settings: LiveSettings, pin: ModelPin, source: str,
         # The proposal as the bar sends it once this file is picked. It keeps
         # the name settings, since tests/test_strategy.py checks that every
         # settings argument of the package is passed by that name
-        settings = dc_replace(settings, model=pin, **MODEL_FIXED_TOGGLES)
+        settings = dc_replace(settings, model=pin, **model_fixed_toggles(settings.model_rules))
         # Cross-module: save_live_defaults' own check, run alone (it builds and
         # reads back the file a save would write, and writes nothing)
         stage_live_defaults(settings, source=source)
@@ -3702,10 +3800,10 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     """
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
-    Eighteen controls, the backtest page's filter bar's in that bar's order
-    and words, and Pair choice and K by days, which that bar has not: first
-    model mode's two dropdowns, Model based trading and
-    Model (_model_menus), then Per-category k, Spread band, Tier floors, k,
+    Nineteen controls, the backtest page's filter bar's in that bar's order
+    and words, and Model rules, Pair choice and K by days, which that bar has
+    not: first model mode's three dropdowns, Model based trading and
+    Model (_model_menus) and Model rules, then Per-category k, Spread band, Tier floors, k,
     Size cap, Skip if closing within, Pair choice, K by days
     (_k_by_days_menu), Rebalance, Min. price movement,
     Rebalance until, Wait after a trade, Sell, Min. days to maturity, then
@@ -3731,7 +3829,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     trade" has no off and is saved with Rebalance no as well (it then changes
     nothing), so with per-category k off it too offers every choice. Every grid a per-category k
     table or model mode holds a value from holds that fixed value
-    (config.CATEGORY_K_FIXED_TOGGLES, config.MODEL_FIXED_TOGGLES), so the
+    (config.CATEGORY_K_FIXED_TOGGLES, config.model_fixed_toggles), so the
     bar script can set each to it when Yes is picked on either menu.
 
     With per-category k on (the proposal has a table), the page draws what
@@ -3751,8 +3849,13 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     alone, and k the proposal's own alone (kept but unused); Size cap,
     Rebalance, Min. price movement, Rebalance until and Wait after a trade
     offer their usual choices, and both menus list every name with the
-    proposal's ticks, as with model mode off; a grey note beside the two
-    model dropdowns says why (_MODEL_HELD_NOTE). With K by days on, what its
+    proposal's ticks, as with model mode off; a grey note beside the
+    model dropdowns says why (_MODEL_HELD_NOTE). Model rules offers both its
+    choices then, and All pairs alone with model mode off. At My rules,
+    Spread band and Skip if closing within offer every choice, and the note
+    is _MODEL_MINE_NOTE. At All pairs with a model on, a hidden field that
+    sends nothing (tb-rules-band) holds the spread band a move to My rules
+    puts back: the saved one, or the seed's with none saved. With K by days on, what its
     values were measured with is held at the proposal's own: Spread band,
     Tier floors, Skip if closing within and Pair choice offer that value
     alone, as k does (kept but unused), both menus list the excluded names
@@ -3815,21 +3918,36 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     # its fixed value alone, and k its own alone
     table_on = settings.category_k is not None
     model_on = settings.model is not None
-    # Held by either: tier floors, the band, "Skip if closing within", Sell
-    # and its minimum of days, at the same values in both
+    # Held by either: tier floors, Sell and its minimum of days, at the same
+    # values in both
     held = table_on or model_on
     # K by days holds what its values were measured with, and the pair choice,
     # at the proposal's own values: each such dropdown is given no grid, so
     # _bar_choices offers the value shown alone
     days_on = settings.k_by_days is not None
-    fixed = MODEL_FIXED_TOGGLES if model_on else CATEGORY_K_FIXED_TOGGLES
-    bands = ((fixed["spread_band"],) if held else () if days_on
+    fixed = (model_fixed_toggles(settings.model_rules) if model_on
+             else CATEGORY_K_FIXED_TOGGLES)
+    # The band and "Skip if closing within" are held too, unless Model rules
+    # keeps the person's own
+    held_pairs = held and settings.model_rules != MODEL_RULES_MINE
+    bands = ((fixed["spread_band"],) if held_pairs else () if days_on
              else DEFAULTS_SERVER_SPREAD_BANDS)
     model_menus, offers_model = _model_menus(settings, source, saved_model, current, models)
     parts = ["<form id=\"tb-form\" method=\"get\" action=\"/confirm\" autocomplete=\"off\">",
-             model_menus]
+             model_menus,
+             # My rules exists only with a model, so it is offered only with one
+             _bar_select(_BAR_MODEL_RULES_LABEL, "model_rules",
+                         _bar_choices(MODEL_RULES_CHOICES if model_on else (MODEL_RULES_ALL,),
+                                      settings.model_rules, ordered=False),
+                         settings.model_rules, "model_rules")]
+    if model_on and settings.model_rules == MODEL_RULES_ALL:
+        # The band a move to My rules puts back. It has no name, so the form
+        # never sends it; the bar script reads it by its id
+        back = _band_value(_kept("spread_band", current, source))
+        parts.append(f"<input type=\"hidden\" id=\"tb-rules-band\" value=\"{back}\">")
     if model_on:
-        parts.append(f"<span class=\"note\">{html.escape(_MODEL_HELD_NOTE)}</span>")
+        note = _MODEL_MINE_NOTE if settings.model_rules == MODEL_RULES_MINE else _MODEL_HELD_NOTE
+        parts.append(f"<span class=\"note\">{html.escape(note)}</span>")
     parts.append(_category_k_menu(settings, source, saved_table, latest))
     if table_on:
         # The held note ends by saying Yes under Model based trading turns
@@ -3864,7 +3982,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
                      settings.size_cap, "size_cap"),
         # Every choice applies unless one is held: the rule reads no other setting
         "buy_min_days_to_close": (
-            _bar_choices((fixed["buy_min_days_to_close"],) if held else () if days_on
+            _bar_choices((fixed["buy_min_days_to_close"],) if held_pairs else () if days_on
                          else tuple(days or None for days in BUY_MIN_DAYS_TO_CLOSE_CHOICES),
                          skip_days),
             skip_days, "buy_min_days_to_close"),
@@ -4082,7 +4200,7 @@ def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) 
         in the bar's order: the bar's label, then the value in the words its
         dropdowns use (config.live_setting_text), so each is easy to find
         there. When the proposal turns model mode on instead, the line
-        leaves out the toggles model mode holds (config.MODEL_FIXED_TOGGLES:
+        leaves out the toggles model mode holds (config.model_fixed_toggles:
         the bar holds them, and _model_warnings' line names them), so it
         names only Min. price movement and the two Exclude menus, and is
         not shown when none of those is still at the table's value.
@@ -4118,7 +4236,8 @@ def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) 
         # holds itself (the bar holds them and _model_warnings names them).
         # Cross-module: config's words for each value, which the bar's
         # dropdowns show too
-        model_holds = MODEL_FIXED_TOGGLES if settings.model is not None else {}
+        model_holds = (model_fixed_toggles(settings.model_rules) if settings.model is not None
+                       else {})
         held = [f"{label}: {live_setting_text(name, getattr(settings, name))}"
                 for name, label in labels
                 if name in CATEGORY_K_FIXED_TOGGLES and name not in model_holds
@@ -4215,13 +4334,13 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
     """
     Say what model mode switches off, what it lets one trade reach, and what turning it off or changing the model leaves.
 
-    Up to three lines at once (the first three kinds below need model mode
+    Up to four lines at once (the first four kinds below need model mode
     on, the last needs it off), each shown in red on the confirmation page beside
     config.rebalance_change_warnings (whose own model lines say what turning
     model mode on or off, or changing the model, can sell with Rebalance
     yes; none of these repeats them):
       - with the proposal in model mode: each toggle model mode holds fixed
-        (config.MODEL_FIXED_TOGGLES), by the bar's label and in the bar's
+        (config.model_fixed_toggles), by the bar's label and in the bar's
         order, each value in the settings table's words (config.
         live_setting_text: Per-category k reads "off" where its menu says
         No), whatever was saved, and that k is kept but not used;
@@ -4229,12 +4348,16 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
         cap, since a model's forecast has no ceiling (with a fixed k, Kelly
         never asks for more than 1 − k of the account), and with Rebalance
         yes add-ons can top a held pair up to it;
+      - with Model rules at my rules over settings that use tier floors: that
+        the model keeps their spread band and closing rule but not those
+        floors;
       - when the settings a save replaces hold a model and the proposal
         another: the change of model, each as the settings table names it;
       - when the settings a save replaces hold a model and the proposal
         turns model mode off without a per-category k table: each toggle
         model mode held fixed that the proposal still holds at that value
-        (Spread band, Tier floors, Skip if closing within and Sell; not
+        (Tier floors, Sell and, unless Model rules was at my rules, Spread
+        band and Skip if closing within; not
         Per-category k or K by days, whose off is everyone's usual value, nor
         Min. days to maturity, which follows Sell), so they are not saved for a
         fixed-k run without anything pointing at them. With a table on, the
@@ -4257,13 +4380,17 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
     if settings.model is not None:
         # Cross-module: the settings table's words for each value, which the
         # bar's dropdowns show too, but for Per-category k's No ("off" there)
-        held = [f"{label}: {live_setting_text(name, MODEL_FIXED_TOGGLES[name])}"
-                for name, label in labels if name in MODEL_FIXED_TOGGLES]
+        fixed = model_fixed_toggles(settings.model_rules)
+        held = [f"{label}: {live_setting_text(name, fixed[name])}"
+                for name, label in labels if name in fixed]
         lines.append(_MODEL_HOLDS_OFF.format(
             held="; ".join(held),
             k=live_setting_text("interval_discount", settings.interval_discount)))
         lines.append(_MODEL_FULL_CAP.format(cap=live_setting_text("size_cap",
                                                                   settings.size_cap)))
+        if (settings.model_rules == MODEL_RULES_MINE and replaced is not None
+                and replaced.tier_floors):
+            lines.append(_MODEL_DROPS_TIERS)
     if replaced is None or replaced.model is None:
         return lines
     if settings.model is not None and settings.model != replaced.model:
@@ -4272,11 +4399,12 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
     if settings.model is None and settings.category_k is None:
         # Each toggle model mode held fixed that the proposal still holds
         # there, but Per-category k, K by days and Min. days to maturity
+        fixed = model_fixed_toggles(replaced.model_rules)
         held = [f"{label}: {live_setting_text(name, getattr(settings, name))}"
                 for name, label in labels
-                if name in MODEL_FIXED_TOGGLES
+                if name in fixed
                 and name not in ("category_k", "k_by_days", "sell_min_days")
-                and getattr(settings, name) == MODEL_FIXED_TOGGLES[name]]
+                and getattr(settings, name) == fixed[name]]
         if held:
             lines.append(_MODEL_OFF_HELD.format(held="; ".join(held)))
     return lines
@@ -4309,8 +4437,9 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     (per-category k turned off while the proposal keeps values its table
     held fixed, naming them, or turned on with Rebalance yes over a minimum
     price move, which the table lifts); and _model_warnings' against the
-    same settings (in model mode, what it switches off and that one trade
-    can reach the whole size cap; a change of model; model mode turned off
+    same settings (in model mode, what it switches off, that one trade
+    can reach the whole size cap and that my rules drops the saved tier
+    floors; a change of model; model mode turned off
     while the proposal keeps values it held fixed, naming them). With model
     mode on, the model to trade with is shown under those lines, with its
     scores (_model_section_html), and when its file may not be saved,
@@ -7205,7 +7334,7 @@ class _App:
         The one place the server starts a process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
-        `python -m kalshi_betting.main --mode prod` with all seventeen toggles as
+        `python -m kalshi_betting.main --mode prod` with all eighteen toggles as
         flags (config.live_settings_argv), --result-file in the folder and,
         for a dry run, --dry-run, from config.PROJECT_ROOT, its output going
         to output.log. The process inherits the lock through its output, so
@@ -7235,7 +7364,7 @@ class _App:
         started = datetime.now(UTC)
         folder = config.LIVE_RUNS_DIR / f"{started.strftime(_FOLDER_TIME)}-{run_id}"
         folder.mkdir(parents=True)
-        # All seventeen toggles as flags, so the run trades exactly these settings
+        # All eighteen toggles as flags, so the run trades exactly these settings
         argv = [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
                 *live_settings_argv(settings), "--result-file", str(folder / _RESULT_NAME)]
         if dry_run:
