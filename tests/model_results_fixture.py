@@ -79,6 +79,11 @@ Purpose:
         deadline plus 14 days falls after the last day of data), at a size
         set by the cap and the choice. held_rebalance is the kept settings'
         minimum price movement and wait after a trade.
+      - The yardstick, whenever something was trained: every forecast
+        compared with Kalshi's price on all the test hours and, unless
+        nothing is saved, on 180 purchases, 24 of them in the test's first
+        live run hour. December's k is 1, as if none of its training pairs
+        had lost.
 
 Dependencies:
     Imports kalshi_betting.backtester (BacktestTrade, SweepPoint,
@@ -791,6 +796,86 @@ def _history(kind: str, slot: int) -> tuple:
         for month, start in enumerate(MONTHS))
 
 
+# Each forecast's made-up scores on the yardstick's purchases: the log loss,
+# the Brier score, the accuracy ratio and the average forecast less the share paid
+_YARDSTICK_BASES = {
+    "price": (0.552, 0.186, 0.110, -0.021), "month_k": (0.541, 0.182, 0.114, 0.034),
+    "saved_k": (0.546, 0.184, 0.110, 0.048), "logit": (0.561, 0.189, 0.171, 0.012),
+    "random_forest": (0.533, 0.179, 0.236, -0.008), "xgboost": (0.571, 0.193, 0.204, 0.027),
+    "neural_network": (0.598, 0.201, 0.095, 0.061)}
+
+
+def _comparison(forecasts: tuple[str, ...], rows: int, events: int, left_out: int,
+                worse: float = 0.0) -> backtester.ForecastComparison:
+    """
+    Make up one comparison of the yardstick's forecasts.
+
+    Args:
+        forecasts (tuple[str, ...]): The forecasts, in order.
+        rows (int): The rows scored.
+        events (int): Their events.
+        left_out (int): The rows left out for every forecast.
+        worse (float): Added to every log loss and Brier score.
+
+    Returns:
+        backtester.ForecastComparison: The comparison, each difference taken
+            from its own scores.
+    """
+    price = _YARDSTICK_BASES["price"]
+    scores = {}
+    for name in forecasts:
+        loss, brier, ratio, gap = _YARDSTICK_BASES[name]
+        against = {}
+        for score, value, base, width in (("log_loss", loss, price[0], 0.03),
+                                          ("brier_score", brier, price[1], 0.01),
+                                          ("accuracy_ratio", ratio, price[2], 0.12)):
+            # The price's difference from itself is 0, with nothing either side
+            width = 0.0 if name == "price" else width
+            difference = round(value - base, 4)
+            against[score] = (difference, round(difference - width, 4),
+                              round(difference + width, 4))
+        scores[name] = {"log_loss": round(loss + worse, 4),
+                        "brier_score": round(brier + worse, 4), "accuracy_ratio": ratio,
+                        "average_gap": gap, "against": against}
+    return backtester.ForecastComparison(rows=rows, events=events, left_out=left_out,
+                                         share_paid=0.744, scores=scores)
+
+
+def _yardstick(kinds: tuple[str, ...], saved: str | None) -> backtester.ModelYardstick:
+    """
+    Make up the yardstick: every forecast compared with Kalshi's price.
+
+    Args:
+        kinds (tuple[str, ...]): The trained kinds.
+        saved (str | None): The saved choice.
+
+    Returns:
+        backtester.ModelYardstick: Its months' ks, every test hour and,
+            unless nothing is saved, the purchases.
+    """
+    forecasts = tuple(name for name in config.MODEL_YARDSTICK_NAMES
+                      if saved is not None or name != "saved_k") + kinds
+    months = tuple(
+        (start, k, 0.31, share, pairs, hours, why) for start, (k, share, pairs, hours, why)
+        in zip(MONTHS, ((0.79, 0.2449, 1_812, 402_118, None), (0.76, 0.2356, 1_955, 440_902, None),
+                        (0.81, 0.2511, 2_104, 481_377, None),
+                        (1.0, 0.0, 2_236, 520_016, "no training pair lost")), strict=True))
+    hours = _comparison(forecasts, 45_880, 212, 0, 0.004)
+    if saved is None:
+        return backtester.ModelYardstick(
+            forecasts=forecasts, months=months, hours=hours,
+            why_no_purchases="no live settings are saved, so there are no rules to pick "
+                             "purchases by")
+    model = saved == "model"
+    return backtester.ModelYardstick(
+        forecasts=forecasts, months=months, hours=hours,
+        purchases=_comparison(forecasts, 180, 180, 3),
+        without_first=_comparison(forecasts, 156, 156, 3, 0.002), first_hour_purchases=24,
+        rules={"k": RUN_K, "spread_band": (0.0, 1.0) if model else (0.2, 0.8),
+               "tier_floors": False, "buy_min_days_to_close": None if model else 7,
+               "not_used": {"category_k": "category_k", "model": SAVED_MODEL_KIND}.get(saved)})
+
+
 def _final_model(kind: str) -> tuple:
     """
     Name one kind's final model file: its name, a SHA-256 of fixed text, and its dates.
@@ -866,4 +951,5 @@ def model_results(*, saved: str | None = "band",
                      for kind in config.MODEL_KINDS if kind not in kinds},
         cap_replays=_cap_replays(kinds, kept) if filled else None,
         held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
-                        else None))
+                        else None),
+        yardstick=_yardstick(kinds, saved) if kinds else None)

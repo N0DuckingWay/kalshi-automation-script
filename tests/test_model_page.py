@@ -780,7 +780,7 @@ class TestCharts:
 
 # ─── The lower sections ───────────────────────────────────────────────────────
 
-_SECTION_IDS = ["compare", "entry", "calibration", "inputs", "months", "notes"]
+_SECTION_IDS = ["compare", "price", "entry", "calibration", "inputs", "months", "notes"]
 _ENTRY_SETS = [("all", "All pairs"), ("monday_eligible", "Open at a Monday 9am checkpoint"),
                ("short_lived", "Open only between checkpoints")]
 _MONTH_TEXT = {date(2026, 9, 1): "Sep 2026", date(2026, 10, 1): "Oct 2026",
@@ -817,6 +817,86 @@ class TestLowerSections:
     def test_every_section_is_on_the_page_in_order(self, pages):
         for name in ("band", "model", "none", "two"):
             assert re.findall(r'<section id="sec-([a-z]+)">', pages[name]) == _SECTION_IDS
+
+    # ── Models against Kalshi's price ──
+
+    def test_the_price_section_scores_every_forecast_on_the_purchases_and_the_hours(self, pages):
+        found = fx.model_results(saved="band").yardstick
+        section = _section(pages["band"], "price")
+        assert _headings(section) == [
+            "On the purchases your settings would have made",
+            "Without the first hour's purchases", "On every tested hour", "Monthly k"]
+        tables = _tables(section)
+        assert len(tables) == 4
+        names = ["Kalshi's price", "Monthly k", "Your saved k", "Logit", "Random forest",
+                 "XGBoost", "Neural network"]
+        for table, comparison in zip(
+                tables, (found.purchases, found.without_first, found.hours), strict=False):
+            assert [c.text for c in table[0]] == [
+                "Forecast", "Log loss", "Against the price", "Brier score", "Against the price",
+                "Accuracy ratio", "Against the price", "Average miss"]
+            assert [row[0].text for row in table[1:]] == names
+            # The price is what the others are compared with, so it has no difference
+            assert [table[1][at].text for at in (2, 4, 6)] == ["", "", ""]
+            for row, forecast in zip(table[2:], found.forecasts[1:], strict=True):
+                scores = comparison.scores[forecast]
+                assert row[1].text == f"{scores['log_loss']:.3f}"
+                value, low, high = scores["against"]["log_loss"]
+                assert row[2].text == f"{value:+.3f} ({low:+.3f} to {high:+.3f})"
+                assert row[7].text == f"{100 * scores['average_gap']:+.1f}%"
+        text = _visible_text(section)
+        assert "Scored: 180 rows from 180 events; 74.4% of them paid." in text
+        assert "Left out for every forecast, because a model had none there: 3." in text
+        assert "24 of them fall in the first hour of the test" in text
+
+    def test_the_price_section_says_what_picked_the_purchases(self, pages):
+        band = _visible_text(_section(pages["band"], "price"))
+        assert ("a k of 0.75, a gap between the YES asks of 20 to 80 cents and no contract "
+                "closing within 7 days, and the exclusions you saved") in band
+        assert "Your saved k is the same with the single k you saved, 0.75." in band
+        assert "is saved, but the single k" not in band
+        model = _visible_text(_section(pages["model"], "price"))
+        assert ("a gap between the YES asks of 0 to 100 cents and no limit on how soon a "
+                "contract closes") in model
+        assert "A model (XGBoost) is saved, but the single k of 0.75 picks these" in model
+        assert "The gap limits and closing rule are the ones model mode trades with" in model
+
+    def test_the_tier_floors_and_k_by_days_are_named(self, tmp_path):
+        results = fx.model_results(saved="band")
+        rules = {**results.yardstick.rules, "tier_floors": True, "not_used": "k_by_days"}
+        results.yardstick = dataclasses.replace(results.yardstick, rules=rules)
+        text = _visible_text(_section(_build(tmp_path / "x.html", results), "price"))
+        assert "20 to 80 cents, the tier floors and no contract closing within 7 days" in text
+        assert "K by days is saved, but the single k of 0.75 picks these purchases" in text
+
+    def test_with_nothing_saved_the_price_section_says_why_there_are_no_purchases(self, pages):
+        section = _section(pages["none"], "price")
+        assert _headings(section) == ["On the purchases your settings would have made",
+                                      "On every tested hour", "Monthly k"]
+        text = _visible_text(section)
+        assert ("There are no purchases to score: no live settings are saved, so there are no "
+                "rules to pick purchases by.") in text
+        assert "Your saved k" not in text
+
+    def test_each_month_s_k_and_why_it_is_1(self, pages):
+        months = _tables(_section(pages["band"], "price"))[-1]
+        assert [c.text for c in months[0]] == ["Month", "Monthly k", "Average gap", "Share lost",
+                                               "Training pairs", "Note"]
+        assert [c.text for c in months[1]] == ["Sep 2026", "0.79", "0.310", "24.5%", "1,812", ""]
+        assert [c.text for c in months[-1]] == [
+            "Dec 2026", "1.00", "0.310", "0.0%", "2,236", "Set to 1: no training pair lost"]
+
+    def test_the_kinds_with_no_results_are_named_as_not_compared(self, pages):
+        text = _visible_text(_section(pages["two"], "price"))
+        assert ("Not compared, because they have no results: XGBoost, Neural network." in text)
+        assert "Not compared" not in _visible_text(_section(pages["band"], "price"))
+
+    def test_without_a_comparison_the_price_section_says_so(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.yardstick = None
+        section = _section(_build(tmp_path / "x.html", results), "price")
+        assert _notes(section) == ["The models were not compared with Kalshi's price, so there "
+                                   "is nothing to show here."]
 
     # ── Hourly entry check ──
 
@@ -1126,8 +1206,9 @@ class TestLowerSections:
         results.first_month = None
         results.history = dict.fromkeys(results.history, ())
         results.settle_dropped = {}
-        # With no tested month nothing was replayed for the Backtest tab either
-        results.cap_replays = results.held_rebalance = None
+        # With no tested month nothing was replayed for the Backtest tab, or
+        # compared with Kalshi's price, either
+        results.cap_replays = results.held_rebalance = results.yardstick = None
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
         assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]

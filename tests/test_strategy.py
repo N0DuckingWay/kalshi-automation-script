@@ -2734,6 +2734,9 @@ class TestTimeSeriesKellyParity:
         assert sorted(found) == [("backtester", "_in_between_forecast"),
                                  ("backtester", "_saved_forecasts"),
                                  ("backtester", "_simulate_at_discount"),
+                                 # The simple forecasts the models are
+                                 # compared with on the Models page
+                                 ("backtester", "yardstick_forecasts"),
                                  ("config", "held_pair_win_prob"),
                                  ("dashboard", "_kelly_fraction"),
                                  # A model replay's calibration: the forecast
@@ -2773,6 +2776,8 @@ class TestTimeSeriesKellyParity:
             # scored hour's four asks as the pair database holds them (the
             # NO asks as the candles store them, as the Kelly gate reads them)
             ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
+            # ... and so do the simple forecasts the models are compared with
+            ("backtester", "yardstick_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             ("backtester", "_calibration_observation"): [["entry['pA']", "entry['nA']",
                                                            "entry['pB']", "entry['nB']"]],
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
@@ -5994,7 +5999,9 @@ class TestTimeSeriesKellyParity:
                  and any(isinstance(n, ast.Name) and n.id == "BUY_MIN_DAYS_TO_CLOSE_DEFAULT"
                          for n in ast.walk(func))}
         assert named == {"_resolve_buy_min_days_to_close"}
-        # ... and _find_entry is the only place the backtest applies it: no
+        # ... and _find_entry is the only place the backtest applies it to a
+        # trade (_yardstick_rules_allow applies it to the test purchases the
+        # models are compared on, which nothing trades): no
         # other backtester code names closes_far_enough or _buy_rule_close
         # (as a call or as a value), and only _buy_rule_close names
         # _wording_close, so the rule cannot be applied a second time
@@ -6014,7 +6021,7 @@ class TestTimeSeriesKellyParity:
                     found.add("<module>" if owner is None else owner.name)
             return found
 
-        assert users("closes_far_enough") == {"_find_entry"}
+        assert users("closes_far_enough") == {"_find_entry", "_yardstick_rules_allow"}
         assert users("_buy_rule_close") == {"_find_entry"}
         assert users("_wording_close") == {"_buy_rule_close"}
 

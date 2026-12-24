@@ -1305,7 +1305,9 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v14 adds what the pairs were ranked by
+# refused rather than misread. v15 adds ModelResults.yardstick, every trained
+# model compared with Kalshi's own price (backtester.ModelYardstick); a v14
+# file's results lack it. (v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1315,7 +1317,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # saved live defaults' two settings, as recorded. A v13 file's
 # sweep lacks them, and its lazy families would simulate under this code's
 # default ranking beside results made under the old one, so it is refused.
-# (v13 added BacktestSweep.live_model, the saved
+# v13 added BacktestSweep.live_model, the saved
 # live defaults' model pin (model mode) as a plain (kind, file, digest)
 # tuple, or None with model mode off, and BacktestSweep.models, the models'
 # results (backtester.ModelResults, None unless the run was handed a
@@ -1338,7 +1340,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v14"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v15"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1666,8 +1668,8 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # ModelView per "From" month and row set, and backtester.model_results_problems,
 # the layout's one shape check). A model here forecasts the chance that a
 # time-series pair pays, from the pair database's columns. The backtester
-# binds eleven model constants by value:
-# for the results' layout, the five below, MODEL_FILE_PATTERN, and
+# binds twelve model constants by value:
+# for the results' layout, the six below, MODEL_FILE_PATTERN, and
 # MODEL_CALIBRATION_BINS and MODEL_IMPORTANCE_TOP in the "Model training"
 # block; for the models' replays and scores, MODEL_FIXED_TOGGLES (model
 # mode's block), and MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model
@@ -1686,6 +1688,15 @@ MODEL_KINDS: tuple[str, ...] = ("logit", "random_forest", "xgboost", "neural_net
 MODEL_NAMES: dict[str, str] = {
     "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
     "neural_network": "Neural network"}
+# The simple forecasts every model is compared with (backtester.ModelYardstick),
+# in table order, each with the name a page shows. Each is the chance that a
+# pair pays, worked out from the pair's gap (the later contract's middle price
+# less the earlier one's) as 1 - k x gap:
+#   price: Kalshi's own price, a k of 1
+#   month_k: the k that month's training pairs give (model_lab.monthly_k)
+#   saved_k: the single k saved on the Trading tab
+MODEL_YARDSTICK_NAMES: dict[str, str] = {
+    "price": "Kalshi's price", "month_k": "Monthly k", "saved_k": "Your saved k"}
 # The forecast rows of a Models-tab view (ModelView.metrics), in table order.
 # "Would buy" means the forecast beats the pair's cost plus fee (its break-even):
 #   accuracy_ratio: 2 x AUC - 1, AUC (short for "area under the curve")
@@ -1802,14 +1813,18 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # each tested month's model's forecast for every hour its test pairs could
 # be bought in that month, and for every pair's row at each day's 9am
 # Pacific checkpoint, with each row's facts beside it (its pair's outcome,
-# break-even price, event group and four asks). Outside model_lab's own
-# training, its two readers daily_forecasts and scored_rows are the only
-# code that reads its tables; no other module reads its SQL
+# break-even price, event group and four asks). It also holds each month's
+# single k and each test pair's deadlines, categories and tags. Outside
+# model_lab's own training, its three readers daily_forecasts, scored_rows
+# and yardstick_hours are the only code that reads its tables; no other
+# module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file
-# instead of reusing one. A change to its tables, or to what a value in them
-# means, needs a new text
+# instead of reusing one. Changing a table's columns, or what a value in one
+# means, needs a new text. A new table does not: a run adds the table to the
+# file it carries on with, and a reader that needs it says to train again
+# when it is missing
 MODEL_PREDICTIONS_FORMAT = "model-predictions-v1"
 # The list of final model files, inside the models folder: a JSON object
 # holding MODEL_MANIFEST_FORMAT and one entry per final model file
@@ -1982,7 +1997,7 @@ MODEL_LIBRARY_MISSING = "not installed"
 # that path (every full backtest and every --dashboard-only rebuild writes the
 # page there, unless --no-model-page). The dashboard's Models tab reads it on
 # each request to serve the page. model_page.py and the backtester never read
-# it, so it is not one of the eleven model constants the backtester binds by
+# it, so it is not one of the twelve model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
 # alone.
 MODEL_PAGE_FILENAME = "model_dashboard.html"

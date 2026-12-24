@@ -22219,7 +22219,7 @@ class TestCategoryKResults:
                 assert settings.category_k is table
 
     def test_a_sweep_holding_the_results_pickles_and_loads(self, monkeypatch):
-        # The saved sweep (BACKTEST_SWEEP_FORMAT v14) carries the results,
+        # The saved sweep (BACKTEST_SWEEP_FORMAT v15) carries the results,
         # the four runs included
         results, _table, _listing = self._rebalanced_results(monkeypatch)
         point = results.runs["no"]
@@ -22233,7 +22233,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v14"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v15"
 
     # ── In the sweep: the entries' three sources ──
 

@@ -3221,6 +3221,7 @@ class TestDashboardOnly:
                                         "before daily rebalancing", "before per-category k",
                                         "before exact payout times", "before the saved model",
                                         "before the pair ranking",
+                                        "before the yardstick",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
@@ -3287,6 +3288,10 @@ class TestDashboardOnly:
             # would simulate under this code's default beside results made
             # under the old ranking
             _rewrite_header(path, format="backtest-sweep-v13")
+        elif damage == "before the yardstick":
+            # The format a run saved before ModelResults held yardstick, the
+            # models compared with Kalshi's own price
+            _rewrite_header(path, format="backtest-sweep-v14")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3300,7 +3305,7 @@ class TestDashboardOnly:
                       "before skip if closing within", "before the other closing choices",
                       "before daily rebalancing", "before per-category k",
                       "before exact payout times", "before the saved model",
-                      "before the pair ranking"):
+                      "before the pair ranking", "before the yardstick"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3310,10 +3315,11 @@ class TestDashboardOnly:
                    "before per-category k": "v10",
                    "before exact payout times": "v11",
                    "before the saved model": "v12",
-                   "before the pair ranking": "v13"}[damage]
+                   "before the pair ranking": "v13",
+                   "before the yardstick": "v14"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v14"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v15"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

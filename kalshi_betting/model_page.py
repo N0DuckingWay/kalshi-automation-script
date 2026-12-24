@@ -11,13 +11,15 @@ Purpose:
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.
 
-    The page has six sections. The first, "Models and your saved settings",
+    The page has seven sections. The first, "Models and your saved settings",
     has two menus, From (the first day of a tested month) and Rows (all
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
     first, then the money a replay of each column made), notes under the
     table that say what was counted and what every column ran with, and two
-    charts side by side (account value and profit). Below it come "Hourly
+    charts side by side (account value and profit). Below it come "Models
+    against the Kalshi price" (every model and three simple forecasts scored on
+    the same purchases and hours, beside the price's own forecast), "Hourly
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
     its pairs paid, as a chart), "Top 20 input columns" (what each model
@@ -76,7 +78,7 @@ Notes:
       a title attribute and Plotly's text included.
     - The page is written beside its final name and renamed into place, in a
       folder that must already exist.
-    - The six sections are the rows of _SECTIONS, in page order, each with
+    - The seven sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
       first has menus; the rest are plain tables, notes and one chart. A
       page with no tested month builds only the sections marked
@@ -121,9 +123,10 @@ NOTHING_TESTED = "No month was tested, so there are no results to compare."
 NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
 
 # The sections, in page order: each has an id ("sec-<id>") and a heading. All
-# six are listed here so each id and heading has one definition; _SECTIONS says
+# seven are listed here so each id and heading has one definition; _SECTIONS says
 # which of them the page builds
 SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
+SEC_PRICE, HEADING_PRICE = "price", "Models against the Kalshi price"
 SEC_ENTRY, HEADING_ENTRY = "entry", "Hourly entry check"
 SEC_CALIBRATION, HEADING_CALIBRATION = "calibration", "Calibration"
 SEC_INPUTS = "inputs"
@@ -224,6 +227,66 @@ PROFIT_MISSING = "Profit is not drawn for {columns}: its account started with no
 
 # The lower sections: what a section says when a kind of model has nothing in it
 NO_FIGURES_FOR = "No {what} for {models}."
+
+# The models against Kalshi's price
+PRICE_EMPTY = "The models were not compared with Kalshi's price, so there is nothing to show here."
+PRICE_LEAD = ("Kalshi's price is already a forecast: a pair whose two contracts are 30 cents "
+              "apart (middle price to middle price) is priced to lose about 30 times in 100. A "
+              "model is worth trading only if it beats that. Every forecast below is scored on "
+              "the same rows. Log loss decides: it is the average penalty for the chance a "
+              "forecast gave to what really happened, and lower is better.")
+# What the three simple forecasts are; the saved k's only when one is saved
+PRICE_SIMPLE = ("Kalshi's price is 1 minus the pair's gap. Monthly k is 1 minus k times the gap, "
+                "with the one k that month's training pairs give (the table at the end).{saved}")
+PRICE_SIMPLE_SAVED = " Your saved k is the same with the single k you saved, {k}."
+PRICE_BOUGHT_HEADING = "On the purchases your settings would have made"
+PRICE_BOUGHT = ("One purchase for each event in the whole test: the first hour at which a live "
+                "run starts and your saved rules would have bought one of its pairs. The rules "
+                "are {rules}, and the exclusions you saved. Every forecast is scored on these "
+                "same purchases, whatever it would have bought itself.")
+PRICE_RULE_BAND = "a gap between the YES asks of {low} to {high} cents"
+PRICE_RULE_TIERS = "the tier floors"
+PRICE_RULE_CLOSE = "no contract closing within {days} days"
+PRICE_RULE_NO_CLOSE = "no limit on how soon a contract closes"
+PRICE_RULE_K = "a k of {k}"
+# Said when something is saved in place of the single k, which still picks
+PRICE_NOT_USED = ("{name} is saved, but the single k of {k} picks these purchases: what it "
+                  "learned may come from these same months, which would tilt the test.")
+PRICE_NOT_USED_MODEL = (" The gap limits and closing rule are the ones model mode trades with, "
+                        "which allow every gap and any closing day.")
+PRICE_NONE = "There are no purchases to score: {why}."
+PRICE_FIRST = ("{first} of them fall in the first hour of the test at which a live run starts, "
+               "when every event already running can be bought at once. The next table leaves "
+               "them out.")
+PRICE_FIRST_HEADING = "Without the first hour's purchases"
+PRICE_HOURS_HEADING = "On every tested hour"
+PRICE_HOURS = ("Every hour of the tested months at which a pair could be bought, each counting "
+               "the same, so events that ran for long count for more here.")
+PRICE_COUNTED = "Scored: {rows} from {events}; {paid} of them paid.{left_out}"
+PRICE_LEFT_OUT = " Left out for every forecast, because a model had none there: {left_out:,}."
+PRICE_HEADERS = ("Forecast", "Log loss", "Against the price", "Brier score",
+                 "Against the price", "Accuracy ratio", "Against the price", "Average miss")
+PRICE_TIPS = {
+    1: "The average penalty for the chance the forecast gave to what happened. Lower is better.",
+    2: "The forecast's log loss less the price's, and its 90% range. Below 0 is better than "
+       "the price; a range that holds 0 may be luck.",
+    3: "The average of (forecast less outcome) squared. Lower is better.",
+    4: "The forecast's Brier score less the price's, and its 90% range. Below 0 is better.",
+    5: "How well the forecast ranks pairs that paid above pairs that lost: 1 is perfect, 0 a "
+       "coin flip.",
+    6: "The forecast's accuracy ratio less the price's, and its 90% range. Above 0 is better.",
+    7: "The average forecast less the share that paid. Above 0 is too hopeful, below 0 too "
+       "gloomy.",
+}
+PRICE_DIFFERENCE = "{value} ({low} to {high})"
+PRICE_MONTHS_HEADING = "Monthly k"
+PRICE_MONTHS = ("The k that each tested month's training pairs give: the share that lost "
+                "divided by the average gap, held between 0 and 1. Each pair counts about once, "
+                "however many hours it ran. A k of 1 is Kalshi's price.")
+PRICE_MONTHS_HEADERS = ("Month", "Monthly k", "Average gap", "Share lost", "Training pairs",
+                        "Note")
+PRICE_MONTHS_WHY = "Set to 1: {why}"
+PRICE_NOT_TRAINED = "Not compared, because they have no results: {models}."
 
 # The hourly entry check
 ENTRY_EMPTY = "No hourly entry check was saved for any model, so there is nothing to show here."
@@ -1592,6 +1655,157 @@ def _figure_text(value: Any, write: Callable[[float], str]) -> str:
     return NOT_AVAILABLE if number is None else write(number)
 
 
+# ── The models against Kalshi's price ──
+
+def _forecast_name(forecast: str) -> str:
+    """
+    A forecast's name on the page.
+
+    Args:
+        forecast (str): A key of config.MODEL_YARDSTICK_NAMES or a model kind.
+
+    Returns:
+        str: For example "Kalshi's price" or "Random forest".
+    """
+    return {**config.MODEL_YARDSTICK_NAMES, **config.MODEL_NAMES}[forecast]
+
+
+def _signed(value: float) -> str:
+    """
+    Write a difference with its sign and 3 decimals.
+
+    Args:
+        value (float): The difference.
+
+    Returns:
+        str: For example "+0.012" or "-0.019"; "0.000" for no difference.
+    """
+    rounded = _rounded(value, 3)
+    return "0.000" if rounded == 0 else f"{rounded:+.3f}"
+
+
+def _difference_text(figures: tuple) -> str:
+    """
+    Write a score's difference from Kalshi's price, with its 90% range.
+
+    Args:
+        figures (tuple): (difference, low, high); low and high are None with
+            too few events for a range.
+
+    Returns:
+        str: For example "-0.019 (-0.049 to +0.011)", the difference alone
+            without a range, or "n/a" without a difference.
+    """
+    value, low, high = figures
+    if _real(low) is None or _real(high) is None:
+        return _figure_text(value, _signed)
+    return PRICE_DIFFERENCE.format(value=_signed(value), low=_signed(low), high=_signed(high))
+
+
+def _comparison_html(comparison: Any, forecasts: tuple[str, ...]) -> str:
+    """
+    One comparison: what was scored, and a row for each forecast.
+
+    Args:
+        comparison (Any): A backtester.ForecastComparison.
+        forecasts (tuple[str, ...]): The forecasts, in table order.
+
+    Returns:
+        str: HTML for the table and the line under it.
+    """
+    rows = []
+    for forecast in forecasts:
+        scores = comparison.scores[forecast]
+        cells = [_forecast_name(forecast)]
+        for score, write in (("log_loss", _three), ("brier_score", _three),
+                             ("accuracy_ratio", _two)):
+            cells.append(_figure_text(scores[score], write))
+            # The price's own difference is always 0, so its cells stay empty
+            cells.append("" if forecast == "price" else _difference_text(scores["against"][score]))
+        rows.append([*cells, _figure_text(scores["average_gap"], _signed_share)])
+    left_out = PRICE_LEFT_OUT.format(left_out=comparison.left_out) if comparison.left_out else ""
+    counted = PRICE_COUNTED.format(
+        rows=_noun(comparison.rows, "row"), events=_noun(comparison.events, "event"),
+        paid=_figure_text(comparison.share_paid, _share), left_out=left_out)
+    return (_table(PRICE_HEADERS, rows, numeric=tuple(range(1, len(PRICE_HEADERS))),
+                   tips=PRICE_TIPS) + _note(counted))
+
+
+def _picking_words(rules: dict) -> tuple[str, str]:
+    """
+    Say in words what picked the purchases.
+
+    Args:
+        rules (dict): backtester.ModelYardstick.rules.
+
+    Returns:
+        tuple[str, str]: The rules in one phrase, and the line about a saved
+            choice that was not used ("" when the single k is what is saved).
+    """
+    k = f"{rules['k']:g}"
+    low, high = (f"{100 * edge:g}" for edge in rules["spread_band"])
+    days = rules["buy_min_days_to_close"]
+    parts = [PRICE_RULE_K.format(k=k), PRICE_RULE_BAND.format(low=low, high=high)]
+    if rules["tier_floors"]:
+        parts.append(PRICE_RULE_TIERS)
+    parts.append(PRICE_RULE_NO_CLOSE if days is None else PRICE_RULE_CLOSE.format(days=days))
+    words = f"{', '.join(parts[:-1])} and {parts[-1]}"
+    not_used = rules["not_used"]
+    if not_used is None:
+        return words, ""
+    model = not_used in config.MODEL_NAMES
+    name = (f"A model ({config.MODEL_NAMES[not_used]})" if model
+            else {"category_k": "Per-category k", "k_by_days": "K by days"}[not_used])
+    return words, PRICE_NOT_USED.format(name=name, k=k) + (PRICE_NOT_USED_MODEL if model else "")
+
+
+def _price_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Models against the Kalshi price" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: what the comparison is, the purchases (all of
+            them, then without the test's first live run hour) or why there
+            are none, every tested hour, and each month's k; or one line
+            saying there is no comparison.
+    """
+    results = ctx.results
+    found = results.yardstick
+    if found is None:
+        return _note(PRICE_EMPTY)
+    saved = "" if found.rules is None else PRICE_SIMPLE_SAVED.format(k=f"{found.rules['k']:g}")
+    parts = [_note(PRICE_LEAD), _note(PRICE_SIMPLE.format(saved=saved)),
+             f"<h3>{_esc(PRICE_BOUGHT_HEADING)}</h3>"]
+    if found.purchases is None:
+        parts.append(_note(PRICE_NONE.format(why=found.why_no_purchases)))
+    else:
+        words, not_used = _picking_words(found.rules)
+        parts.append(_note(PRICE_BOUGHT.format(rules=words)))
+        if not_used:
+            parts.append(_note(not_used))
+        parts.append(_comparison_html(found.purchases, found.forecasts))
+        parts.append(_note(PRICE_FIRST.format(first=_count_text(found.first_hour_purchases))))
+        parts.append(f"<h3>{_esc(PRICE_FIRST_HEADING)}</h3>")
+        parts.append(_comparison_html(found.without_first, found.forecasts))
+    parts.append(f"<h3>{_esc(PRICE_HOURS_HEADING)}</h3>" + _note(PRICE_HOURS))
+    parts.append(_comparison_html(found.hours, found.forecasts))
+    absent = [config.MODEL_NAMES[kind] for kind in config.MODEL_KINDS
+              if kind in results.not_trained]
+    if absent:
+        parts.append(_note(PRICE_NOT_TRAINED.format(models=", ".join(absent))))
+    rows = [[_month_text(month), _figure_text(k, _two), _figure_text(gap, _three),
+             _figure_text(share, _share), _count_text(pairs),
+             "" if why is None else PRICE_MONTHS_WHY.format(why=why)]
+            for month, k, gap, share, pairs, _hours, why in found.months]
+    parts.append(f"<h3>{_esc(PRICE_MONTHS_HEADING)}</h3>" + _note(PRICE_MONTHS)
+                 + _table(PRICE_MONTHS_HEADERS, rows, numeric=(1, 2, 3, 4)))
+    return "".join(parts)
+
+
 # ── Hourly entry check ──
 
 def _entry_rows(results: Any, kinds: list[str]) -> tuple[list[list[str]], tuple]:
@@ -1937,6 +2151,7 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
 # nothing but charts, so it needs the chart library
 _SECTIONS: tuple[_Section, ...] = (
     _Section(SEC_COMPARE, HEADING_COMPARE, _compare_section, False, True),
+    _Section(SEC_PRICE, HEADING_PRICE, _price_section, False, False),
     _Section(SEC_ENTRY, HEADING_ENTRY, _entry_section, False, False),
     _Section(SEC_CALIBRATION, HEADING_CALIBRATION, _calibration_section, True, False),
     _Section(SEC_INPUTS, HEADING_INPUTS, _inputs_section, False, False),

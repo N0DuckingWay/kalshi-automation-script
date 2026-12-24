@@ -40,8 +40,12 @@ Purpose:
     config.MODEL_WALK_FORWARD_DIRNAME, each kind's final model file, named by
     config.MODEL_FILE_PATTERN, the manifest listing those files
     (config.MODEL_MANIFEST_FILENAME), and the forecasts it kept
-    (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts and
-    scored_rows read. The run scores each tested month (its accuracy ratio
+    (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts,
+    scored_rows and yardstick_hours read. That file also holds each month's
+    single k (monthly_k: the share of the month's training pairs that lost
+    divided by their average gap) and each test pair's deadlines,
+    categories and tags, so the backtest can compare the models with
+    Kalshi's own price. The run scores each tested month (its accuracy ratio
     and Brier score) with no ranges; forecast_metrics works out all six
     forecast scores with their 90% ranges for the backtest's views of the
     results (backtester._model_views, which backtester._model_results runs
@@ -77,9 +81,11 @@ Dependencies:
     (pair_features and model_live bring in scanner and historical, never
     trader or strategy), and nothing on the live trading path imports it. The
     backtester imports it inside the functions that build the Models tab's
-    results (backtester._forecast_lookups, _model_views and _model_results),
-    which read daily_forecasts, scored_rows, would_buy, forecast_metrics and
-    the TrainingRun a backtest is handed. Every full backtest run calls
+    results (backtester._forecast_lookups, _model_views, yardstick_purchases,
+    compare_on, _model_yardstick and _model_results), which read
+    daily_forecasts, scored_rows, yardstick_hours, would_buy,
+    forecast_metrics, compare_forecasts and the TrainingRun a backtest is
+    handed. Every full backtest run calls
     train_in_process (backtest._train_models, after the pair database's
     rebuild and before the sweep, unless --no-models) and hands the
     TrainingRun it returns, or its one-line failure reason, to the
@@ -116,6 +122,10 @@ Notes:
       contract) that its pairs carry on fewer than
       config.MODEL_MIN_ONEHOT_EVENTS event groups. Each model keeps its own
       list. Values are read as 32-bit floats; an empty value is NaN.
+    - The monthly k. monthly_k is its one definition. It reads every hour a
+      pair of the month's training could be bought in, before the sampling
+      above and with the calibration pairs in, and weights each hour 1 / the
+      pair's planned hours. It is a yardstick only: no model reads it.
     - Calibration. The month's training groups are put in order of their
       newest later deadline, and the newest are kept back until they hold
       config.MODEL_CALIBRATION_SHARE of the pairs and
@@ -196,6 +206,9 @@ _ASK_COLUMNS = ("a_yes_ask", "a_no_ask", "b_yes_ask", "b_no_ask")
 # The snapshot column a row's break-even price (cost plus fee of one pair at
 # the asks) is in, and the one that says whether the pair could be bought
 _BREAK_EVEN_COLUMN = "break_even"
+# The snapshot column holding the gap the size rule reads: contract B's mid
+# price less contract A's, on the NO asks as the candles store them
+_GAP_COLUMN = "gate_mid_spread"
 _BUYABLE_COLUMN = "buyable"
 # The label a final model's key is made under, in place of a month
 _FINAL_LABEL = "final"
@@ -314,6 +327,43 @@ _TEST_ROWS_TABLE = """CREATE TABLE test_rows (
   row_digest TEXT NOT NULL,
   PRIMARY KEY (ticker_a, ticker_b, ts)
 ) WITHOUT ROWID"""
+# The tables the yardstick reads (backtester's comparison of every forecast
+# with Kalshi's price), filled afresh on every run. Each is made only where the
+# file has none, since a run starts from a copy of the last run's file
+_YARDSTICK_TABLES = (
+    # One row per tested month (YYYY-MM), and one under _FINAL_LABEL for the
+    # final models: the single k its training pairs give (monthly_k) and what
+    # it was worked out from. why_one says why k is 1, Kalshi's own price,
+    # when the pairs could not give one
+    """CREATE TABLE IF NOT EXISTS month_k (
+  month TEXT PRIMARY KEY,
+  k REAL NOT NULL,
+  mean_gap REAL,
+  share_lost REAL,
+  pairs INTEGER NOT NULL,
+  hours INTEGER NOT NULL,
+  why_one TEXT
+) WITHOUT ROWID""",
+    # One row per test pair with a test hour: what a live run would need to
+    # know to decide whether the saved settings allow it (both stated
+    # deadlines, the days between them, each contract's Kalshi category and
+    # tags as the pair database holds them), its event group, and when both
+    # results were known
+    """CREATE TABLE IF NOT EXISTS pair_facts (
+  ticker_a TEXT NOT NULL,
+  ticker_b TEXT NOT NULL,
+  deadline_a TEXT NOT NULL,
+  deadline_b TEXT NOT NULL,
+  gap_days INTEGER NOT NULL,
+  event_group TEXT NOT NULL,
+  category_a TEXT,
+  tags_a TEXT NOT NULL,
+  category_b TEXT,
+  tags_b TEXT NOT NULL,
+  label_known_ts INTEGER NOT NULL,
+  PRIMARY KEY (ticker_a, ticker_b)
+) WITHOUT ROWID""",
+)
 
 
 # ── What a run returns ─────────────────────────────────────────────────────────
@@ -444,6 +494,101 @@ class ScoredRows:
     break_even: np.ndarray
     group: np.ndarray
     asks: np.ndarray
+
+
+@dataclass(frozen=True)
+class MonthlyK:
+    """
+    The single k a set of training pairs gives, and what it was worked out from (monthly_k).
+
+    k is the share of the gap between the two contracts' prices that is a
+    real chance of losing: a pair with a gap g pays with a chance of
+    1 - k x g. A k of 1 takes Kalshi's price as it is.
+
+    Attributes:
+        k (float): The k, 0 to 1.
+        mean_gap (float | None): The pairs' weighted average gap, in dollars;
+            None when no hour has a gap.
+        share_lost (float | None): The weighted share of their hours whose
+            pair lost; None when no hour has a gap.
+        pairs (int): How many pairs have an hour with a gap.
+        hours (int): How many such hours they have.
+        why_one (str | None): Why k is 1 without having been measured, in
+            plain words; None when it was measured.
+    """
+    k: float
+    mean_gap: float | None
+    share_lost: float | None
+    pairs: int
+    hours: int
+    why_one: str | None = None
+
+
+@dataclass(frozen=True)
+class YardstickHours:
+    """
+    Every test hour of a training run, with each model's forecast and what the saved rules read.
+
+    yardstick_hours returns it. The arrays named "by hour" have one entry per
+    test hour (an hour in which a test pair could be bought), in the order
+    (ticker A, ticker B, hour); those named "by pair" have one per pair, and
+    `pair` says which pair an hour belongs to. Pairs are numbered in the order
+    of their two contracts' names.
+
+    Attributes:
+        tickers (tuple[tuple[str, str], ...]): By pair: (ticker A, ticker B).
+        groups (tuple[str, ...]): Each event group's name; `group` indexes it.
+        months (tuple[date, ...]): The tested months' first days, in order.
+        month_k (tuple[MonthlyK, ...]): Each of those months' own k.
+        final_k (MonthlyK | None): The final models' k; None when no final
+            model could be built.
+        deadline_a (np.ndarray): int64 by pair: contract A's stated deadline
+            as a date ordinal (date.toordinal).
+        deadline_b (np.ndarray): int64 by pair: contract B's.
+        gap_days (np.ndarray): int64 by pair: the days between them.
+        category_a (tuple[str | None, ...]): By pair: contract A's Kalshi
+            category; None where Kalshi lists none.
+        tag_a (tuple[str, ...]): By pair: contract A's first tag ("General"
+            when it has none), the one the exclusions read.
+        category_b (tuple[str | None, ...]): By pair: contract B's category.
+        tag_b (tuple[str, ...]): By pair: contract B's first tag.
+        label_known_ts (np.ndarray): int64 by pair: when both results were
+            known, in Unix seconds.
+        pair (np.ndarray): int64 by hour: the hour's pair.
+        ts (np.ndarray): int64 by hour: the hour, in Unix seconds (UTC).
+        month (np.ndarray): int64 by hour: its month, indexing months.
+        group (np.ndarray): int64 by hour: its event group.
+        live_run (np.ndarray): bool by hour: whether a scheduled live run
+            starts then (config.SCHEDULER_RUN_TIMES, 1 AM to 11 PM Pacific).
+        paid (np.ndarray): int8 by hour: 1 when the pair paid $1, 0 when $0.
+        break_even (np.ndarray): float64 by hour: cost plus fee, in dollars.
+        asks (np.ndarray): float64, one row of four per hour: A's YES ask,
+            A's NO ask, B's YES ask and B's NO ask, in dollars.
+        forecasts (dict[str, np.ndarray]): Kind -> float64 by hour: the
+            forecast its month's model made; NaN where the file holds none.
+    """
+    tickers: tuple[tuple[str, str], ...]
+    groups: tuple[str, ...]
+    months: tuple[date, ...]
+    month_k: tuple[MonthlyK, ...]
+    final_k: MonthlyK | None
+    deadline_a: np.ndarray
+    deadline_b: np.ndarray
+    gap_days: np.ndarray
+    category_a: tuple[str | None, ...]
+    tag_a: tuple[str, ...]
+    category_b: tuple[str | None, ...]
+    tag_b: tuple[str, ...]
+    label_known_ts: np.ndarray
+    pair: np.ndarray
+    ts: np.ndarray
+    month: np.ndarray
+    group: np.ndarray
+    live_run: np.ndarray
+    paid: np.ndarray
+    break_even: np.ndarray
+    asks: np.ndarray
+    forecasts: dict[str, np.ndarray]
 
 
 # ── The constants a run trains with ────────────────────────────────────────────
@@ -905,6 +1050,94 @@ def forecast_metrics(p, paid, would_buy, groups, *, seed: int
                              bins=config.MODEL_METRIC_BINS)
 
 
+# The scores the yardstick compares forecasts by, the one that decides first
+YARDSTICK_SCORES = ("log_loss", "brier_score", "accuracy_ratio")
+
+
+def compare_forecasts(forecasts: Mapping[str, np.ndarray], against: str, paid, groups, *,
+                      seed: int) -> dict[str, dict]:
+    """
+    Score several forecasts of the same rows, and each one's difference from one of them.
+
+    Every forecast is scored on the same rows with the scores
+    forecast_metrics uses (the log loss, the Brier score and the accuracy
+    ratio), plus its average less the share that paid, which shows a forecast
+    that is too hopeful (above 0) or too gloomy (below 0). Each score is then
+    compared with the same score of the forecast named by `against`: for the
+    log loss and the Brier score a difference below 0 is better, for the
+    accuracy ratio one above 0.
+
+    The range beside a difference is the middle config.MODEL_RANGE_LEVEL
+    (90%) of it over config.MODEL_BOOTSTRAP_RESAMPLES resamples that each
+    draw whole event groups, since pairs on one event settle together. Every
+    forecast is resampled with the same draws, so a range is that of the
+    difference itself.
+
+    Args:
+        forecasts (Mapping[str, np.ndarray]): Name -> its forecasts that each
+            row's pair pays (0 to 1), one per row.
+        against (str): The name in forecasts every other one is compared with.
+        paid: 1 (or True) for a row whose pair paid $1, else 0.
+        groups: Each row's event group, any values that compare equal within
+            a group.
+        seed (int): The resamples' seed, so the same rows give the same ranges.
+
+    Returns:
+        dict[str, dict]: Name -> {"log_loss", "brier_score",
+            "accuracy_ratio" and "average_gap" (its average forecast less the
+            share paid), each a float or None where it cannot be worked out,
+            and "against": score -> (difference, low, high)}, the low and high
+            None with fewer than two groups. The difference of `against` from
+            itself is 0.
+
+    Raises:
+        KeyError: If `against` is not one of the forecasts.
+        ValueError: If a forecast's length differs from paid's, or it is not
+            a number from 0 to 1.
+    """
+    paid = np.asarray(paid).astype(bool).reshape(-1)
+    groups = np.asarray(groups).reshape(-1)
+    bought = np.zeros(len(paid), dtype=bool)
+    several = len(np.unique(groups)) >= 2
+    group = np.unique(groups, return_inverse=True)[1].astype(np.int64)
+    points, draws = {}, {}
+    for name in dict.fromkeys((against, *forecasts)):
+        p = np.asarray(forecasts[name], dtype=np.float64).reshape(-1)
+        if not len(p) == len(paid) == len(groups):
+            raise ValueError("compare_forecasts needs one forecast, outcome and group per row")
+        if len(p) and not (np.all(np.isfinite(p)) and p.min() >= 0.0 and p.max() <= 1.0):
+            raise ValueError(f"the forecasts of {name!r} are not all numbers from 0 to 1")
+        points[name] = _point_scores(p, paid, bought)
+        points[name]["average_gap"] = float(p.mean() - paid.mean()) if len(p) else None
+        if several:
+            draws[name] = _resampled_scores(p, paid, bought, group, seed=seed,
+                                            resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
+                                            bins=config.MODEL_METRIC_BINS)
+    tail = (1.0 - config.MODEL_RANGE_LEVEL) / 2.0 * 100.0
+    compared = {}
+    for name in forecasts:
+        differences = {}
+        for score in YARDSTICK_SCORES:
+            here, there = points[name][score], points[against][score]
+            if here is None or there is None:
+                differences[score] = (None, None, None)
+                continue
+            value = here - there
+            low = high = None
+            if several:
+                drawn = draws[name][score] - draws[against][score]
+                drawn = drawn[np.isfinite(drawn)]
+                if len(drawn):
+                    low, high = np.percentile(drawn, [tail, 100.0 - tail])
+                    # The range always holds the figure itself, as forecast_metrics' do
+                    low, high = float(min(low, value)), float(max(high, value))
+            differences[score] = (value, low, high)
+        compared[name] = {**{score: points[name][score]
+                             for score in (*YARDSTICK_SCORES, "average_gap")},
+                          "against": differences}
+    return compared
+
+
 # ── Reading the pair database ──────────────────────────────────────────────────
 
 @dataclass
@@ -946,6 +1179,13 @@ class _Database:
             fingerprint: ladder and gap_days, and the names of the one-hot
             columns it carries.
         buyable_rows (np.ndarray): int64: each pair's buyable hourly rows.
+        gap_days (np.ndarray): int64: the days between the two stated deadlines.
+        category_a (tuple[str | None, ...]): Contract A's Kalshi category;
+            None where Kalshi lists none.
+        tags_a (tuple[str, ...]): Contract A's tags, as the JSON list the
+            pair database holds.
+        category_b (tuple[str | None, ...]): Contract B's category.
+        tags_b (tuple[str, ...]): Contract B's tags, the same way.
     """
     data_through: date
     built_at: str
@@ -966,6 +1206,11 @@ class _Database:
     pair_inputs: np.ndarray
     pair_signature: tuple[bytes, ...]
     buyable_rows: np.ndarray
+    gap_days: np.ndarray
+    category_a: tuple[str | None, ...]
+    tags_a: tuple[str, ...]
+    category_b: tuple[str | None, ...]
+    tags_b: tuple[str, ...]
 
 
 def _quoted(name: str) -> str:
@@ -1091,7 +1336,8 @@ def _read_database(conn: sqlite3.Connection, path: Path) -> _Database:
     rows = conn.execute(
         """SELECT p.pair_id, p.ticker_a, p.ticker_b, p.ladder, p.gap_days, p.pair_paid,
   p.a_resolved_yes, p.b_resolved_yes, p.label_known_ts, p.first_ts, p.last_ts,
-  ca.event_ticker, cb.event_ticker, cb.stated_deadline, ca.stated_deadline
+  ca.event_ticker, cb.event_ticker, cb.stated_deadline, ca.stated_deadline,
+  ca.category, ca.tags, cb.category, cb.tags
 FROM pairs AS p
 JOIN contracts AS ca ON ca.ticker = p.ticker_a
 JOIN contracts AS cb ON cb.ticker = p.ticker_b
@@ -1135,7 +1381,10 @@ ORDER BY p.ticker_a, p.ticker_b""").fetchall()
         outcome=tuple(_outcome_text(row[6], row[7]) for row in rows),
         group=group, groups=groups, pair_inputs=pair_inputs,
         pair_signature=tuple(signatures),
-        buyable_rows=np.array([int(buyable.get(row[0]) or 0) for row in rows], dtype=np.int64))
+        buyable_rows=np.array([int(buyable.get(row[0]) or 0) for row in rows], dtype=np.int64),
+        gap_days=np.array([row[4] for row in rows], dtype=np.int64),
+        category_a=tuple(row[15] for row in rows), tags_a=tuple(row[16] for row in rows),
+        category_b=tuple(row[17] for row in rows), tags_b=tuple(row[18] for row in rows))
 
 
 def _snapshot_select() -> str:
@@ -1555,6 +1804,111 @@ def _row_weights(db: _Database, pair: np.ndarray, ts: np.ndarray, constants: _Co
         sharing = count[place].astype(np.float64)
         weights /= np.sqrt(sharing) if constants.row_weights == "pair_event_root" else sharing
     return weights
+
+
+def monthly_k(planned_hours: np.ndarray, hours: np.ndarray, gap_sums: np.ndarray,
+              lost: np.ndarray) -> MonthlyK:
+    """
+    Measure the single k a set of pairs gives: how much of the price gap was a real chance to lose.
+
+    The gap between the two contracts' prices is the market's chance that a
+    pair loses. k is the weighted share of the pairs' hours whose pair lost,
+    over the weighted average gap in those hours, held between 0 and 1. Each
+    hour counts 1 / its pair's planned hours, so each pair has about one vote.
+    Never weight by the hours a pair really lasted: a market closes early when
+    its event happens, which would give the result away.
+
+    When no pair lost, or the average gap is not above 0, the pairs cannot
+    give a k. It is then 1, which is Kalshi's own price: a k of 0 would call
+    every pair a near-certain win.
+
+    This is the one definition of the monthly k. Training stores one for each
+    tested month and one for the final models, each measured on every hour of
+    its training pairs before any row is left out.
+
+    Args:
+        planned_hours (np.ndarray): One per pair: its planned hours
+            (_planned_hours), above 0.
+        hours (np.ndarray): One per pair: its buyable hours that have a gap.
+        gap_sums (np.ndarray): One per pair: those hours' gaps added up, in
+            dollars.
+        lost (np.ndarray): One per pair: True when it lost (paid $0).
+
+    Returns:
+        MonthlyK: The k, and what it was worked out from.
+    """
+    hours = np.asarray(hours, dtype=np.float64)
+    votes = 1.0 / np.asarray(planned_hours, dtype=np.float64)
+    pairs, total = int((hours > 0).sum()), float((votes * hours).sum())
+    if not total > 0.0:
+        return MonthlyK(1.0, None, None, 0, 0, "no training pair has an hour with a gap")
+    share_lost = float((votes * hours)[np.asarray(lost, dtype=bool)].sum()) / total
+    mean_gap = float((votes * np.asarray(gap_sums, dtype=np.float64)).sum()) / total
+    why, k = None, 1.0
+    if not mean_gap > 0.0:
+        why = "the training pairs' average gap is not above 0"
+    elif not share_lost > 0.0:
+        why = "no training pair lost"
+    else:
+        k = min(1.0, share_lost / mean_gap)
+    return MonthlyK(k, mean_gap, share_lost, pairs, int(hours.sum()), why)
+
+
+def _gap_totals(conn: sqlite3.Connection, db: _Database, index: int, cutoff_ts: int,
+                totals: dict[int, tuple[int, float]]) -> tuple[int, float]:
+    """
+    Count one pair's buyable hours that have a gap, and add those gaps up.
+
+    The gap is the hour's gate_mid_spread, the one the backtest's own size
+    rule reads. A pair's totals are read once in a run: every month that
+    learns from a pair does so after its last hour.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        db (_Database): The database's facts.
+        index (int): The pair.
+        cutoff_ts (int): Read hours strictly before this (Unix seconds).
+        totals (dict): Pair -> its totals, read and added to.
+
+    Returns:
+        tuple[int, float]: (how many hours, their gaps' sum in dollars).
+    """
+    whole = int(db.last_ts[index]) < cutoff_ts
+    if whole and index in totals:
+        return totals[index]
+    gaps = np.array([row[0] for row in conn.execute(
+        f"SELECT {_quoted(_GAP_COLUMN)} FROM snapshots WHERE pair_id = ? "
+        f"AND {_quoted(_BUYABLE_COLUMN)} = 1 AND {_quoted(_GAP_COLUMN)} IS NOT NULL AND ts < ? "
+        "ORDER BY ts", (int(db.pair_id[index]), int(cutoff_ts)))], dtype=np.float64)
+    found = (len(gaps), float(gaps.sum()))
+    if whole:
+        totals[index] = found
+    return found
+
+
+def _plan_k(conn: sqlite3.Connection, db: _Database, pairs: np.ndarray, cutoff: date,
+            constants: _Constants, totals: dict[int, tuple[int, float]]) -> MonthlyK:
+    """
+    Measure the monthly k on some of a plan's training pairs (monthly_k).
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        db (_Database): The database's facts.
+        pairs (np.ndarray): int64: the pairs, all known before the cutoff.
+            A month's own k is measured on every one of its training pairs.
+        cutoff (date): The first day the model knows nothing of.
+        constants (_Constants): The run's constants (weight_min_life_hours).
+        totals (dict): The run's kept hour totals (_gap_totals).
+
+    Returns:
+        MonthlyK: Their k.
+    """
+    cutoff_ts = _utc_ts(cutoff)
+    found = [_gap_totals(conn, db, int(index), cutoff_ts, totals) for index in pairs]
+    return monthly_k(_planned_hours(db, constants)[pairs],
+                     np.array([hours for hours, _ in found], dtype=np.float64),
+                     np.array([gaps for _, gaps in found], dtype=np.float64),
+                     db.paid[pairs] == 0)
 
 
 def _keep_multiplier(weights: np.ndarray, max_rows: int) -> float:
@@ -2503,6 +2857,8 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
     its kept forecasts and month records carry over; its test_rows table is
     renamed old_test_rows, for comparing each row's fingerprint, and a new,
     empty test_rows is made. Otherwise the build starts from empty tables.
+    Either way the yardstick's two tables are there and empty: a file an
+    earlier version wrote may have none.
     SQLite's journal is off: on any failure the whole temporary file is
     thrown away.
 
@@ -2537,6 +2893,11 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
         conn.execute(_TEST_ROWS_TABLE.replace("CREATE TABLE test_rows",
                                               "CREATE TABLE old_test_rows"))
     conn.execute(_TEST_ROWS_TABLE)
+    for statement in _YARDSTICK_TABLES:
+        conn.execute(statement)
+    # Both are filled afresh by every run, from the pair database
+    conn.execute("DELETE FROM month_k")
+    conn.execute("DELETE FROM pair_facts")
     conn.commit()
     return conn, temporary, carried
 
@@ -2668,6 +3029,134 @@ ORDER BY f.ticker_a, f.ticker_b, f.ts""", (kind, int(start_ts))).fetchall()
         group=group,
         asks=(np.stack([column(place) for place in range(7, 11)], axis=1) if rows
               else np.zeros((0, 4), dtype=np.float64)))
+
+
+def _live_run_hours(first: date, last: date) -> np.ndarray:
+    """
+    List the moments scheduled live runs start, over whole days in the schedule's own time zone.
+
+    Args:
+        first (date): The first day.
+        last (date): The last day, included.
+
+    Returns:
+        np.ndarray: int64 Unix seconds, in order, each once (on the day the
+            clocks go forward two run times are the same moment).
+    """
+    found = set()
+    day = first
+    while day <= last:
+        # The scheduler's own run times, and each one's moment on this day
+        found.update(int(run.instant(day).timestamp())
+                     for run in config.SCHEDULER_RUN_TIMES.on(day))
+        day += timedelta(days=1)
+    return np.array(sorted(found), dtype=np.int64)
+
+
+def _first_tag(tags: str) -> str:
+    """
+    Give the tag the saved exclusions read: a contract's first, or "General" when it has none.
+
+    Args:
+        tags (str): The contract's tags, as a JSON list.
+
+    Returns:
+        str: The tag.
+    """
+    return (json.loads(tags) or ["General"])[0]
+
+
+def yardstick_hours(predictions_file: Path | str, kinds: Iterable[str]) -> YardstickHours:
+    """
+    Read every test hour with each kind's forecast, its pair's facts and its month's own k.
+
+    Unlike scored_rows it reads every test hour rather than a sample, and it
+    adds what the saved rules need to say whether a live run could have
+    bought the pair then. The backtest's yardstick reads it
+    (backtester._model_yardstick), and so does scripts/model_accuracy_test.py.
+    Rows are read a part at a time, so a long test needs only the finished
+    arrays' memory.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+        kinds (Iterable[str]): The kinds whose forecasts to read.
+
+    Returns:
+        YardstickHours: The hours; every array empty when there are none.
+
+    Raises:
+        ModelLabError: If the file is missing or not a forecasts file of this
+            format, was written before its yardstick tables were added, or
+            lacks a test pair's facts or a tested month's k.
+    """
+    conn = _open_predictions(predictions_file)
+    try:
+        held = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        if not {"month_k", "pair_facts"} <= held:
+            raise ModelLabError(f"{predictions_file} was written before training kept each "
+                                "month's k and each pair's facts; train again to add them")
+        ks = {month: MonthlyK(float(k), gap, share, int(pairs), int(hours), why)
+              for month, k, gap, share, pairs, hours, why in conn.execute(
+                  "SELECT month, k, mean_gap, share_lost, pairs, hours, why_one FROM month_k")}
+        facts = conn.execute(
+            "SELECT ticker_a, ticker_b, deadline_a, deadline_b, gap_days, event_group, "
+            "category_a, tags_a, category_b, tags_b, label_known_ts FROM pair_facts "
+            "ORDER BY ticker_a, ticker_b").fetchall()
+        number = {(row[0], row[1]): index for index, row in enumerate(facts)}
+        groups = tuple(sorted({row[5] for row in facts}))
+        group_number = {name: index for index, name in enumerate(groups)}
+        months = [text for (text,) in conn.execute(
+            "SELECT DISTINCT month FROM test_rows ORDER BY month")]
+        month_number = {text: index for index, text in enumerate(months)}
+        size = conn.execute("SELECT COUNT(*) FROM test_rows WHERE test = 1").fetchone()[0]
+        pair, ts, month = (np.empty(size, dtype=np.int64) for _ in range(3))
+        paid = np.empty(size, dtype=np.int8)
+        prices = np.empty((size, 5), dtype=np.float64)
+        rows = conn.execute(
+            "SELECT ticker_a, ticker_b, ts, month, pair_paid, break_even, a_yes_ask, a_no_ask, "
+            "b_yes_ask, b_no_ask FROM test_rows WHERE test = 1 "
+            "ORDER BY ticker_a, ticker_b, ts")
+        try:
+            for place, row in enumerate(rows):
+                pair[place] = number[(row[0], row[1])]
+                ts[place], month[place], paid[place] = row[2], month_number[row[3]], row[4]
+                prices[place] = [np.nan if value is None else value for value in row[5:]]
+            month_k = tuple(ks[text] for text in months)
+        except KeyError as exc:
+            raise ModelLabError(f"{predictions_file} holds no facts for {exc.args[0]!r}, "
+                                "though it holds its test hours") from exc
+        forecasts = {
+            kind: np.fromiter(
+                (math.nan if p is None else p for (p,) in conn.execute(
+                    "SELECT f.p FROM test_rows AS t LEFT JOIN forecasts AS f ON f.kind = ? "
+                    "AND f.ticker_a = t.ticker_a AND f.ticker_b = t.ticker_b AND f.ts = t.ts "
+                    "WHERE t.test = 1 ORDER BY t.ticker_a, t.ticker_b, t.ts", (kind,))),
+                dtype=np.float64, count=size)
+            for kind in kinds}
+    finally:
+        conn.close()
+    first_days = tuple(datetime.strptime(text, _MONTH_FORMAT).date() for text in months)
+    live = np.zeros(size, dtype=bool)
+    if size:
+        # A UTC month can begin on the Pacific day before it
+        live = np.isin(ts, _live_run_hours(first_days[0] - timedelta(days=1),
+                                           _next_month(first_days[-1])))
+    group = np.array([group_number[row[5]] for row in facts], dtype=np.int64)
+    return YardstickHours(
+        tickers=tuple(number), groups=groups, months=first_days, month_k=month_k,
+        final_k=ks.get(_FINAL_LABEL),
+        deadline_a=np.array([date.fromisoformat(row[2]).toordinal() for row in facts],
+                            dtype=np.int64),
+        deadline_b=np.array([date.fromisoformat(row[3]).toordinal() for row in facts],
+                            dtype=np.int64),
+        gap_days=np.array([row[4] for row in facts], dtype=np.int64),
+        category_a=tuple(row[6] for row in facts),
+        tag_a=tuple(_first_tag(row[7]) for row in facts),
+        category_b=tuple(row[8] for row in facts),
+        tag_b=tuple(_first_tag(row[9]) for row in facts),
+        label_known_ts=np.array([row[10] for row in facts], dtype=np.int64),
+        pair=pair, ts=ts, month=month, group=group[pair], live_run=live, paid=paid,
+        break_even=prices[:, 0].copy(), asks=prices[:, 1:].copy(), forecasts=forecasts)
 
 
 # ── One month's scored rows ────────────────────────────────────────────────────
@@ -2864,6 +3353,43 @@ def _store_month_rows(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows
         pconn.executemany(
             "DELETE FROM forecasts WHERE kind = ? AND ticker_a = ? AND ticker_b = ? AND ts = ?",
             ((kind, *key) for key in changed))
+
+
+def _store_month_k(pconn: sqlite3.Connection, label: str, found: MonthlyK) -> None:
+    """
+    Keep the k one set of training pairs gave, and say it in the log.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        label (str): The tested month (YYYY-MM), or _FINAL_LABEL.
+        found (MonthlyK): Its k (_plan_k).
+    """
+    pconn.execute("INSERT OR REPLACE INTO month_k VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (label, found.k, found.mean_gap, found.share_lost, found.pairs, found.hours,
+                   found.why_one))
+    logger.info("Model training: %s monthly k %.3f from %d pairs over %d hours%s", label,
+                found.k, found.pairs, found.hours,
+                f": {found.why_one}, so it is Kalshi's price" if found.why_one else
+                f" (share lost {found.share_lost:.3f}, average gap {found.mean_gap:.3f})")
+
+
+def _store_pair_facts(pconn: sqlite3.Connection, db: _Database, pairs: Iterable[int]) -> None:
+    """
+    Keep what the saved rules need to know of each pair with a test hour.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        pairs (Iterable[int]): The pairs, each once.
+    """
+    pconn.executemany(
+        "INSERT INTO pair_facts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ((db.ticker_a[index], db.ticker_b[index],
+          date.fromordinal(int(db.deadline_a[index])).isoformat(),
+          date.fromordinal(int(db.deadline_b[index])).isoformat(), int(db.gap_days[index]),
+          db.groups[int(db.group[index])], db.category_a[index], db.tags_a[index],
+          db.category_b[index], db.tags_b[index], int(db.label_known_ts[index]))
+         for index in pairs))
 
 
 def _unscored(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows, kind: str, key: str
@@ -3275,13 +3801,19 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     records: dict[str, dict[date, tuple[int, int, int, bool]]] = {kind: {} for kind in active}
     settle_dropped: dict[date, dict[str, int]] = {}
     draws: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    totals: dict[int, tuple[int, float]] = {}
+    tested_pairs: set[int] = set()
     old_months = {(kind, month): (key, stamp) for kind, month, key, stamp in pconn.execute(
         "SELECT kind, month, key, trained_at FROM months")}
     for month in months:
         rows = _month_rows(conn, db, month, test_pair, constants)
         _store_month_rows(pconn, db, rows, config.MODEL_KINDS)
+        tested_pairs.update(rows.pair[rows.test].tolist())
         plan = _plan(db, month, constants)
         settle_dropped[month] = dict(plan.dropped)
+        # On every training pair, before any row is left out by the sampling
+        _store_month_k(pconn, _month_text(month),
+                       _plan_k(conn, db, plan.pairs, month, constants, totals))
         try:
             training = _training_set(conn, db, plan, constants, draws)
         except _Untrainable as exc:
@@ -3357,13 +3889,14 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         f"; {warned} warnings from the library" if warned else "")
         pconn.commit()
         del rows, training
+    _store_pair_facts(pconn, db, sorted(tested_pairs))
     # Each kind's months scored on their sampled test hours, before the final
     # models, whose files hold them
     scores = {kind: _history_and_calibration(pconn, kind, months, records[kind], constants)
               for kind in active}
     finals, finals_trained = _final_models(
         conn, pconn, db, out_dir, active, constants, versions, not_trained, draws,
-        {kind: scores[kind][0] for kind in active})
+        {kind: scores[kind][0] for kind in active}, totals)
     return {"not_trained": not_trained, "settle_dropped": settle_dropped, "records": records,
             "versions": versions, "scores": scores,
             "trained": {kind: trained[kind] for kind in trained if kind in finals},
@@ -3391,7 +3924,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                   out_dir: Path, kinds: list[str], constants: _Constants,
                   versions: dict[str, str], not_trained: dict[str, str],
                   draws: dict[int, tuple[np.ndarray, np.ndarray]],
-                  histories: dict[str, tuple]) -> tuple[dict, list[str]]:
+                  histories: dict[str, tuple], totals: dict[int, tuple[int, float]]
+                  ) -> tuple[dict, list[str]]:
     """
     Build or reuse each kind's final model: learned from every pair known by the day after the data.
 
@@ -3413,6 +3947,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         draws (dict): The run's kept row draws (_training_set).
         histories (dict[str, tuple]): Each kind's history entries
             (TrainingRun.history), which its file holds.
+        totals (dict): The run's kept hour totals (_gap_totals), for the
+            final models' own k.
 
     Returns:
         tuple[dict, list[str]]: kind -> {"file", "digest", "trained_at",
@@ -3428,6 +3964,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                 kind, f"its final model would learn from only {len(plan.pairs)} pairs on "
                       f"{plan.events} event groups")
         return {}, []
+    _store_month_k(pconn, _FINAL_LABEL,
+                   _plan_k(conn, db, plan.pairs, plan.cutoff, constants, totals))
     try:
         training = _training_set(conn, db, plan, constants, draws)
     except _Untrainable as exc:

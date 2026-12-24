@@ -190,8 +190,11 @@ Dependencies:
     K by days is measured, _k_by_days_results); it
     imports model_lab (the forecasts file's readers, the one
     would-buy rule and the forecast scores) only inside the functions that
-    read it (_forecast_lookups, _model_views and _model_results), and
-    model_lab never imports this module. (backtest.py imports model_lab on
+    read it (_forecast_lookups, _model_views, yardstick_purchases,
+    compare_on, _model_yardstick and _model_results), and
+    model_lab never imports this module. yardstick_purchases is the one
+    place the purchases every forecast is compared on are picked.
+    (backtest.py imports model_lab on
     every run, so a backtest process always has it loaded; its readers need
     neither scikit-learn nor XGBoost.)
 
@@ -611,6 +614,7 @@ from .config import (
     MODEL_OUTCOMES,
     MODEL_ROW_SETS,
     MODEL_SEED,
+    MODEL_YARDSTICK_NAMES,
     PAIR_CHOICE_EXPECTED,
     PAIR_CHOICE_LABELS,
     PAIR_DATA_PREFILTER_TAG,
@@ -680,6 +684,7 @@ from .config import (
     time_series_mid_spread,
     time_series_profit_prob,
     time_series_spread_band,
+    time_series_spread_refusal,
     time_series_spread_too_wide,
     trade_filter_for,
     unconfirmed_fee_multipliers_text,
@@ -5588,6 +5593,77 @@ class ModelView:
     not_measured: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class ForecastComparison:
+    """
+    Several forecasts scored on the same rows, each beside its difference from Kalshi's price.
+
+    Attributes:
+        rows (int): The rows scored (test hours, or purchases).
+        events (int): The distinct event groups behind them: pairs on one
+            event settle together, so this is the count of separate outcomes.
+        left_out (int): Rows left out for every forecast because at least one
+            had none there.
+        share_paid (float | None): The share of the rows whose pair paid, 0
+            to 1; None with no rows.
+        scores (dict[str, dict]): Forecast -> model_lab.compare_forecasts'
+            figures: "log_loss" (the one that decides), "brier_score",
+            "accuracy_ratio" and "average_gap" (the average forecast less the
+            share paid), each a float or None, and "against": each of the
+            first three -> (its difference from Kalshi's price, low, high),
+            the low and high being the difference's 90% range, None when
+            there are too few events for one.
+    """
+    rows: int
+    events: int
+    left_out: int
+    share_paid: float | None
+    scores: dict[str, dict]
+
+
+@dataclass(frozen=True)
+class ModelYardstick:
+    """
+    How every trained model did against Kalshi's own price, over the whole test.
+
+    Kalshi's price is already a forecast: a pair whose two contracts are 30
+    cents apart is priced to lose about 30 times in 100. A model is worth
+    trading only if it beats that. _model_yardstick builds this, and
+    _yardstick_problems checks its shape.
+
+    Attributes:
+        forecasts (tuple[str, ...]): The forecasts compared, in table order:
+            the simple ones (config.MODEL_YARDSTICK_NAMES' keys; "saved_k"
+            only when live settings are saved), then every trained kind.
+        months (tuple): One (month, k, average gap, share lost, pairs, hours,
+            why 1) for each tested month, in order: the k its training pairs
+            give and what it was worked out from (model_lab.MonthlyK). "Why
+            1" is None, or why the k is 1 without having been measured.
+        hours (ForecastComparison): Every test hour, each counting the same.
+        purchases (ForecastComparison | None): The purchases the saved
+            settings would have made (yardstick_purchases); None when nothing
+            is saved.
+        without_first (ForecastComparison | None): Those purchases again,
+            without the ones in the first live run hour of the test.
+        first_hour_purchases (int | None): How many purchases fell in that hour.
+        rules (dict | None): What picked the purchases: "k" (the single saved
+            k), "spread_band" (its two edges, in dollars), "tier_floors"
+            (bool), "buy_min_days_to_close" (whole days, or None) and
+            "not_used" (what is saved in place of the single k and was not
+            used: "category_k", "k_by_days", a model's kind, or None).
+        why_no_purchases (str | None): Why there are none, in plain words;
+            None when there are.
+    """
+    forecasts: tuple[str, ...]
+    months: tuple
+    hours: ForecastComparison
+    purchases: ForecastComparison | None = None
+    without_first: ForecastComparison | None = None
+    first_hour_purchases: int | None = None
+    rules: dict | None = None
+    why_no_purchases: str | None = None
+
+
 @dataclass
 class ModelResults:
     """
@@ -5792,6 +5868,9 @@ class ModelResults:
         rank_by (str | None): What every replay here ranked each day's pairs
             by, one of config.RANK_BY_CHOICES: the run's own ranking. None =
             not recorded (hand-built results).
+        yardstick (ModelYardstick | None): Every trained kind compared with
+            Kalshi's own price and two simple forecasts, over the whole test.
+            None when no month was tested, or when it could not be worked out.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5811,6 +5890,7 @@ class ModelResults:
     cap_replays: dict | None = None
     held_rebalance: tuple | None = None
     rank_by: str | None = None
+    yardstick: ModelYardstick | None = None
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6003,6 +6083,8 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
         problems.append(f"rank_by {results.rank_by!r} is not one of "
                         f"{', '.join(map(repr, RANK_BY_CHOICES))}, or None")
     _cap_replays_problems(results, trained, problems)
+    if results.yardstick is not None:
+        _yardstick_problems(results.yardstick, trained, starts, problems)
 
 
 def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[str, ...]:
@@ -6751,6 +6833,121 @@ def _settle_dropped_problems(settle_dropped: Any, starts: list[date],
             if not _is_count(count):
                 problems.append(f"settle_dropped[{month!r}][{outcome!r}] is {count!r}, not a "
                                 f"whole number of at least 0")
+
+
+def _comparison_problems(where: str, comparison: Any, forecasts: tuple[str, ...],
+                         problems: list[str]) -> None:
+    """
+    Check one ForecastComparison: its counts, and every forecast's scores.
+
+    Args:
+        where (str): The field it is in, for the problems' words.
+        comparison (Any): The comparison.
+        forecasts (tuple[str, ...]): The forecasts it must score, in order.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(comparison, ForecastComparison):
+        problems.append(f"{where} is a {type(comparison).__name__}, not a ForecastComparison")
+        return
+    counts = (comparison.rows, comparison.events, comparison.left_out)
+    if not all(_is_count(count) for count in counts):
+        problems.append(f"{where}: its rows, events and left_out are not all whole numbers of "
+                        f"at least 0")
+    elif comparison.events > comparison.rows or (comparison.rows and not comparison.events):
+        problems.append(f"{where} has {comparison.events} events in {comparison.rows} rows")
+    if not (comparison.share_paid is None or _is_figure(comparison.share_paid, 0.0, 1.0)):
+        problems.append(f"{where}: its share_paid {comparison.share_paid!r} is neither None nor "
+                        f"a float from 0 to 1")
+    scores = comparison.scores
+    if not isinstance(scores, dict) or tuple(scores) != forecasts:
+        problems.append(f"{where}: its scores do not name {', '.join(forecasts)} in that order")
+        return
+    # Each score's least and most: the log loss, the Brier score, the accuracy
+    # ratio and the average forecast less the share paid
+    bounds = {"log_loss": (0.0, math.inf), "brier_score": (0.0, 1.0),
+              "accuracy_ratio": (-1.0, 1.0), "average_gap": (-1.0, 1.0)}
+    for name, one in scores.items():
+        here = f"{where}: {name}'s"
+        if not isinstance(one, dict) or set(one) != {*bounds, "against"}:
+            problems.append(f"{here} scores are not {', '.join(bounds)} and against")
+            continue
+        for score, (low, high) in bounds.items():
+            if not (one[score] is None or _is_figure(one[score], low, high)):
+                problems.append(f"{here} {score} is {one[score]!r}, neither None nor a float "
+                                f"from {low:g} to {high:g}")
+        against = one["against"]
+        if not isinstance(against, dict) or set(against) != set(bounds) - {"average_gap"}:
+            problems.append(f"{here} against does not name the log loss, the Brier score and the "
+                            f"accuracy ratio")
+            continue
+        for score, figures in against.items():
+            if not isinstance(figures, tuple) or len(figures) != 3:
+                problems.append(f"{here} {score} against the price is not a (difference, low, "
+                                f"high) tuple")
+                continue
+            value, low, high = figures
+            whole = all(_is_figure(figure, -math.inf, math.inf) for figure in figures)
+            if not (whole and low <= value <= high) and not (
+                    low is None and high is None
+                    and (value is None or _is_figure(value, -math.inf, math.inf))):
+                problems.append(f"{here} {score} against the price is {figures!r}, not a "
+                                f"difference inside its range")
+
+
+def _yardstick_problems(yardstick: Any, trained: tuple[str, ...], starts: list[date],
+                        problems: list[str]) -> None:
+    """
+    Check the yardstick: its months, its forecasts and each of its comparisons.
+
+    Args:
+        yardstick (Any): ModelResults.yardstick, not None.
+        trained (tuple[str, ...]): The trained kinds.
+        starts (list[date]): The views' From months, the tested months.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(yardstick, ModelYardstick):
+        problems.append(f"yardstick is a {type(yardstick).__name__}, not a ModelYardstick")
+        return
+    simple = tuple(MODEL_YARDSTICK_NAMES)
+    if yardstick.forecasts not in ((*simple, *trained), (*simple[:2], *trained)):
+        problems.append(f"yardstick's forecasts {yardstick.forecasts!r} are not the simple ones "
+                        f"and then every trained kind")
+        return
+    months = yardstick.months
+    if not isinstance(months, tuple) or not all(
+            isinstance(entry, tuple) and len(entry) == 7 for entry in months):
+        problems.append("yardstick's months are not (month, k, average gap, share lost, pairs, "
+                        "hours, why 1) tuples")
+    else:
+        if [entry[0] for entry in months] != starts:
+            problems.append("yardstick's months are not the tested months in order")
+        for month, k, gap, share, pairs, hours, why in months:
+            if not (_is_figure(k, 0.0, 1.0) and (gap is None or _is_figure(gap, -1.0, 1.0))
+                    and (share is None or _is_figure(share, 0.0, 1.0))
+                    and _is_count(pairs) and _is_count(hours)
+                    and (why is None or (isinstance(why, str) and why and k == 1.0))):
+                problems.append(f"yardstick's month {month!r} holds a k, an average gap, a share "
+                                f"lost, a count or a reason out of its bounds")
+    _comparison_problems("yardstick's hours", yardstick.hours, yardstick.forecasts, problems)
+    bought = (yardstick.purchases, yardstick.without_first, yardstick.rules,
+              yardstick.first_hour_purchases)
+    if yardstick.why_no_purchases is not None:
+        if not isinstance(yardstick.why_no_purchases, str) or not yardstick.why_no_purchases:
+            problems.append("yardstick's why_no_purchases is not a reason in words")
+        if any(part is not None for part in bought):
+            problems.append("yardstick holds purchases and says why it has none")
+        return
+    _comparison_problems("yardstick's purchases", yardstick.purchases, yardstick.forecasts,
+                         problems)
+    _comparison_problems("yardstick's without_first", yardstick.without_first,
+                         yardstick.forecasts, problems)
+    if not _is_count(yardstick.first_hour_purchases):
+        problems.append("yardstick's first_hour_purchases is not a whole number of at least 0")
+    rules = yardstick.rules
+    if not isinstance(rules, dict) or set(rules) != {
+            "k", "spread_band", "tier_floors", "buy_min_days_to_close", "not_used"}:
+        problems.append("yardstick's rules do not name the k, the band, the tier floors, the "
+                        "closing rule and what was not used")
 
 
 def _model_dates_problems(results: ModelResults, trained: tuple[str, ...],
@@ -22727,6 +22924,268 @@ def _model_views(
             for month, _moment in starts for row_set in MODEL_ROW_SETS}
 
 
+def yardstick_forecasts(hours: Any, saved_k: float | None) -> dict[str, np.ndarray]:
+    """
+    Work out the simple forecasts of every test hour, beside the models' own.
+
+    Each is the chance that the hour's pair pays: 1 - k x the gap between
+    the two contracts' middle prices, worked out from the hour's four stored
+    asks as the backtest's own size rule reads them. Kalshi's price is a k of
+    1, the monthly k is the hour's month's own (model_lab.monthly_k), and the
+    saved k is the user's.
+
+    scripts/model_accuracy_test.py calls it too, so the Models page and that
+    test compare the models with the same forecasts.
+
+    Args:
+        hours (Any): The test hours (model_lab.YardstickHours).
+        saved_k (float | None): The single k saved on the Trading tab; None
+            when nothing is saved, which leaves that forecast out.
+
+    Returns:
+        dict[str, np.ndarray]: The simple forecasts, by
+            config.MODEL_YARDSTICK_NAMES' keys and in their order, and then
+            each kind's own: float64, one per hour, a kind's NaN where the
+            forecasts file holds none.
+    """
+    month_k = [month.k for month in hours.month_k]
+    names = [name for name in MODEL_YARDSTICK_NAMES
+             if name != "saved_k" or saved_k is not None]
+    simple = {name: np.empty(len(hours.ts), dtype=np.float64) for name in names}
+    for place, ((yes_a, no_a, yes_b, no_b), month) in enumerate(
+            zip(hours.asks.tolist(), hours.month.tolist(), strict=True)):
+        spread = time_series_mid_spread(yes_a, no_a, yes_b, no_b)
+        ks = {"price": 1.0, "month_k": month_k[month], "saved_k": saved_k}
+        for name in names:
+            # The one rule for a pair's chance of paying at a k, as live runs size it
+            simple[name][place] = time_series_profit_prob(spread, k=ks[name])
+    return {**simple, **hours.forecasts}
+
+
+def _yardstick_pairs_kept(hours: Any, settings: LiveSettings) -> np.ndarray:
+    """
+    Say which test pairs the saved category and tag exclusions leave in.
+
+    Both contracts must pass, each judged by its own category and first tag,
+    as a live run judges each market. While anything is excluded, a contract
+    with no category is left out, since what it is cannot be known.
+
+    Args:
+        hours (Any): The test hours (model_lab.YardstickHours).
+        settings (LiveSettings): The saved settings.
+
+    Returns:
+        np.ndarray: bool, one per pair.
+    """
+    if settings.exclude_categories is None and settings.exclude_tags is None:
+        return np.ones(len(hours.tickers), dtype=bool)
+    # The one definition of the category and tag filter, which live runs read too
+    keeps = trade_filter_for(settings.exclude_categories, settings.exclude_tags)
+    return np.array([
+        all(category is not None and keeps(category, tag)
+            for category, tag in ((category_a, tag_a), (category_b, tag_b)))
+        for category_a, tag_a, category_b, tag_b in zip(
+            hours.category_a, hours.tag_a, hours.category_b, hours.tag_b, strict=True)],
+        dtype=bool)
+
+
+def _yardstick_rules_allow(hours: Any, place: int, settings: LiveSettings) -> bool:
+    """
+    Say whether the saved price band, tier floors and closing rule allow a pair at one hour.
+
+    Args:
+        hours (Any): The test hours (model_lab.YardstickHours).
+        place (int): The hour's place in them.
+        settings (LiveSettings): The saved settings.
+
+    Returns:
+        bool: True when a live run with these settings could buy the pair
+            then, its forecast aside.
+    """
+    pair = hours.pair[place]
+    # Each contract is taken to close when its stated deadline's day starts
+    closes = [datetime.combine(date.fromordinal(int(day)), datetime.min.time(), UTC)
+              for day in (hours.deadline_a[pair], hours.deadline_b[pair])]
+    ask_gap = float(hours.asks[place, 2] - hours.asks[place, 0])
+    # The live spread rule, then the live closing rule
+    return (time_series_spread_refusal(ask_gap, int(hours.gap_days[pair]), settings) is None
+            and closes_far_enough(closes, datetime.fromtimestamp(int(hours.ts[place]), UTC),
+                                  settings.buy_min_days_to_close))
+
+
+def yardstick_purchases(hours: Any, settings: LiveSettings, *,
+                        chance: np.ndarray | None = None,
+                        among: np.ndarray | None = None) -> np.ndarray:
+    """
+    Pick one purchase for each event: the first the saved settings would have made in the test.
+
+    This is the one place the test's purchases are picked, for the Models page
+    and for scripts/model_accuracy_test.py. Every forecast is then scored on
+    the same purchases, so none can look better by choosing its own.
+
+    It goes through the hours at which a scheduled live run starts, in order.
+    For each event it stops at the first hour with a pair the saved settings
+    allow (their price band and tier floors, "Skip if closing within", and
+    the excluded categories and tags of both contracts) and whose chance of
+    paying beats its cost plus fee. When several of the event's pairs qualify
+    in that hour it takes the one with the highest expected monthly return,
+    then the widest gap between the YES asks, then the first by its
+    contracts' names. An event is bought once in the whole test.
+
+    The chance is the single saved k's. K by days, per-category k and a saved
+    model are not used even when they are on: their values may have been
+    measured on these same months. For "Skip if closing within" each contract
+    is taken to close when its stated deadline's day starts (00:00 UTC), as
+    the backtest takes it; days to close run to the end of the later one.
+
+    Args:
+        hours (Any): The test hours (model_lab.YardstickHours).
+        settings (LiveSettings): The saved settings. In model mode they
+            already hold the price band and closing rule model mode trades.
+        chance (np.ndarray | None): Keyword-only. float64 by hour: another
+            chance that each pair pays, such as a model's own, NaN never
+            buying; None (default) reads the single saved k.
+        among (np.ndarray | None): Keyword-only. bool by hour: only these
+            hours are looked at; None (default) looks at them all.
+
+    Returns:
+        np.ndarray: int64: the hours bought (their places in `hours`), one
+            per event at most, in order of time and then of place.
+    """
+    from . import model_lab
+    from .pair_features import deadline_end_ts
+    if chance is None:
+        chance = yardstick_forecasts(hours, settings.interval_discount)["saved_k"]
+    # The models' one rule for whether a forecast beats a pair's break-even
+    open_hours = (hours.live_run & model_lab.would_buy(chance, hours.break_even)
+                  & _yardstick_pairs_kept(hours, settings)[hours.pair])
+    if among is not None:
+        open_hours &= among
+    places = np.flatnonzero(open_hours)
+    places = places[np.lexsort((places, hours.ts[places], hours.group[places]))]
+    ask_gap = hours.asks[:, 2] - hours.asks[:, 0]
+    cost = hours.asks[:, 0] + hours.asks[:, 3]
+
+    def order(place: int) -> tuple:
+        """This hour's place among an event's choices, the best one's smallest."""
+        pair = int(hours.pair[place])
+        ends = deadline_end_ts(date.fromordinal(int(hours.deadline_b[pair])))
+        # The one score live runs and the backtest rank pairs by
+        score = expected_monthly_return(
+            float(chance[place]), float(cost[place]),
+            float(hours.break_even[place] - cost[place]),
+            max(1, int(ends - hours.ts[place]) // 86_400))
+        return -score, -float(ask_gap[place]), hours.tickers[pair]
+
+    bought: list[int] = []
+    group, when, choices = None, None, []
+    for place in places.tolist():
+        if hours.group[place] != group:
+            if choices:
+                bought.append(min(choices, key=order))
+            group, when, choices = hours.group[place], None, []
+        elif when is not None and hours.ts[place] != when:
+            # The event was bought at an earlier hour
+            continue
+        if _yardstick_rules_allow(hours, place, settings):
+            when = hours.ts[place]
+            choices.append(place)
+    if choices:
+        bought.append(min(choices, key=order))
+    return np.array(sorted(bought, key=lambda place: (int(hours.ts[place]), place)),
+                    dtype=np.int64)
+
+
+def compare_on(hours: Any, forecasts: Mapping[str, np.ndarray],
+               places: np.ndarray) -> ForecastComparison:
+    """
+    Score every forecast on the same rows, each beside its difference from Kalshi's price.
+
+    A row for which any forecast is missing is left out for all of them, so
+    they are always compared on the same outcomes.
+
+    Args:
+        hours (Any): The test hours (model_lab.YardstickHours).
+        forecasts (Mapping[str, np.ndarray]): Name -> one forecast per test
+            hour (yardstick_forecasts); one must be "price".
+        places (np.ndarray): int64: the rows to score (their places in hours).
+
+    Returns:
+        ForecastComparison: The scores and what was counted.
+    """
+    from . import model_lab
+    told = np.ones(len(places), dtype=bool)
+    for p in forecasts.values():
+        told &= np.isfinite(p[places])
+    used = places[told]
+    paid = hours.paid[used]
+    return ForecastComparison(
+        rows=len(used), events=len(np.unique(hours.group[used])),
+        left_out=int((~told).sum()), share_paid=float(paid.mean()) if len(used) else None,
+        # The training's own scores, with ranges that redraw whole event groups
+        scores=model_lab.compare_forecasts({name: p[used] for name, p in forecasts.items()},
+                                           "price", paid, hours.group[used], seed=MODEL_SEED))
+
+
+def _model_yardstick(model_run: Any, settings: LiveSettings | None) -> ModelYardstick:
+    """
+    Compare every trained kind with Kalshi's own price over the whole test.
+
+    Two sets of rows are scored: every test hour, and the purchases the saved
+    settings would have made (yardstick_purchases). The purchases are scored
+    again without those of the first live run hour of the test: every event
+    already running then qualifies at once, so that hour holds far more of
+    them than a usual one.
+
+    Args:
+        model_run (Any): The training run (model_lab.TrainingRun), with a
+            forecasts file and at least one trained kind.
+        settings (LiveSettings | None): The saved live settings themselves,
+            in whatever mode; None when none usable are saved, and the
+            purchases are then left out.
+
+    Returns:
+        ModelYardstick: The comparison.
+
+    Raises:
+        model_lab.ModelLabError: If the forecasts file cannot be read or
+            holds no yardstick tables.
+        sqlite3.Error: If its tables are damaged.
+    """
+    from . import model_lab
+    kinds = tuple(kind for kind, *_ in model_run.final_models)
+    # Every test hour with each pair's facts, its month's k and each model's forecast
+    hours = model_lab.yardstick_hours(model_run.predictions_file, kinds)
+    forecasts = yardstick_forecasts(hours,
+                                    None if settings is None else settings.interval_discount)
+    by_hour = ModelYardstick(
+        forecasts=tuple(forecasts),
+        months=tuple((month, k.k, k.mean_gap, k.share_lost, k.pairs, k.hours, k.why_one)
+                     for month, k in zip(hours.months, hours.month_k, strict=True)),
+        hours=compare_on(hours, forecasts, np.arange(len(hours.ts))))
+    if settings is None:
+        return replace(by_hour, why_no_purchases=(
+            "no live settings are saved, so there are no rules to pick purchases by"))
+    bought = yardstick_purchases(hours, settings)
+    live_hours = hours.ts[hours.live_run]
+    first = hours.ts[bought] == (live_hours.min() if len(live_hours) else -1)
+    not_used = ("category_k" if settings.category_k is not None
+                else "k_by_days" if settings.k_by_days is not None
+                else settings.model.kind if settings.model is not None else None)
+    found = replace(
+        by_hour, purchases=compare_on(hours, forecasts, bought),
+        without_first=compare_on(hours, forecasts, bought[~first]),
+        first_hour_purchases=int(first.sum()),
+        rules={"k": float(settings.interval_discount),
+               "spread_band": tuple(float(edge) for edge in settings.spread_band),
+               "tier_floors": bool(settings.tier_floors),
+               "buy_min_days_to_close": settings.buy_min_days_to_close, "not_used": not_used})
+    logging.info("Models tab: compared %d forecast(s) with Kalshi's price on %d test hour(s) and "
+                 "%d purchase(s), %d of them in the test's first live run hour",
+                 len(forecasts) - 1, found.hours.rows, len(bought), int(first.sum()))
+    return found
+
+
 def _model_results(
     model_run: Any,
     *,
@@ -22740,6 +23199,7 @@ def _model_results(
     caps: tuple[float, ...] | None = None,
     end_date: date | None = None,
     rank_by: str = RANK_BY_DEFAULT,
+    live: LiveSettings | None = None,
 ) -> ModelResults | None:
     """
     Build the models' results from a training run (or its failure) and the saved settings.
@@ -22794,6 +23254,10 @@ def _model_results(
         rank_by (str): Keyword-only. What every replay ranks each day's
             candidates by, the run's own ranking; config.RANK_BY_DEFAULT by
             default.
+        live (LiveSettings | None): Keyword-only. The saved live settings
+            themselves, which the yardstick's purchases are picked by
+            (_model_yardstick). `saved` does not hold them in model mode. None
+            (default) when none usable are saved.
 
     Returns:
         ModelResults | None: The results; None when the forecasts file
@@ -22816,6 +23280,7 @@ def _model_results(
             not_trained=dict.fromkeys(MODEL_KINDS, reason), rank_by=rank_by)
     else:
         views: dict[tuple[date, str], ModelView] | None = {}
+        yardstick = None
         if not _replays_wanted(model_run):
             logging.info("Models tab: the training run left nothing to replay (no forecasts "
                          "file, no tested month or no kind trained); the results hold its "
@@ -22862,6 +23327,12 @@ def _model_results(
                 return None
             if views is None:
                 return None
+            try:
+                yardstick = _model_yardstick(model_run, live)
+            except (model_lab.ModelLabError, sqlite3.Error) as exc:
+                # Only this comparison is lost; the replays and scores above stand
+                logging.warning("Models tab: the models could not be compared with Kalshi's "
+                                "price (%s)", exc)
         cap_replays = held_rebalance = None
         if caps is not None and _replays_wanted(model_run):
             # The Backtest tab's model replays: every trained kind at every
@@ -22889,7 +23360,7 @@ def _model_results(
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
             not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
-            held_rebalance=held_rebalance, rank_by=rank_by)
+            held_rebalance=held_rebalance, rank_by=rank_by, yardstick=yardstick)
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:
@@ -23962,7 +24433,8 @@ def _sweep_from_candidates(
             start_date=start_date, initial_balance=initial_balance, run_k=effective_k,
             series_categories=series_categories,
             caps=tuple(float(cap) for cap in (caps if cap_sweep else (primary.size_cap,))),
-            end_date=_curve_end_date(primary), **ranked)
+            end_date=_curve_end_date(primary),
+            live=live if isinstance(live, LiveSettings) else None, **ranked)
 
     ranking_replays = None
     if compare_rankings:
@@ -24740,7 +25212,8 @@ def run_backtest_sweep(
                 model_run, saved=saved_rule, entries=[],
                 saved_entries=None if saved_rule.name is None else [],
                 start_date=start_date, initial_balance=initial_balance, run_k=empty.k,
-                series_categories=series_categories, **_rank_option(rank_by))
+                series_categories=series_categories,
+                live=live if isinstance(live, LiveSettings) else None, **_rank_option(rank_by))
         # label_coverage is None on this path by construction — the fetch was
         # skipped, so nothing was censused. The dashboard renders that as "not
         # measured" rather than as healthy coverage, and it is what tells an
