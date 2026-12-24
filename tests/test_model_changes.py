@@ -23,10 +23,12 @@ Notes:
 """
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -1049,15 +1051,16 @@ def sized_run(base_db, tmp_path_factory) -> tuple[Path, str]:
     return folder / "models", (folder / "lab.log").read_text()
 
 
+# Every change switched on
+_TOGETHER = {**_SMALL, "MODEL_PRICE_START": True, "MODEL_CALIBRATION": "all_events",
+             "MODEL_SIZED_TO_EVENTS": True, "MODEL_EQUAL_AVERAGE": True}
+
+
 @pytest.fixture(scope="module")
 def together_run(base_db, tmp_path_factory) -> tuple[Path, str]:
     """The same for every change at once."""
     folder = tmp_path_factory.mktemp("together_run")
-    _python(_TRAIN, json.dumps({**_SMALL, "MODEL_PRICE_START": True,
-                                "MODEL_CALIBRATION": "all_events",
-                                "MODEL_SIZED_TO_EVENTS": True,
-                                "MODEL_EQUAL_AVERAGE": True}), folder / "lab.log",
-            base_db, folder / "models")
+    _python(_TRAIN, json.dumps(_TOGETHER), folder / "lab.log", base_db, folder / "models")
     return folder / "models", (folder / "lab.log").read_text()
 
 
@@ -1137,6 +1140,59 @@ def test_every_change_at_once_trains_every_kind(together_run):
             # was kept
             assert model.events_ == held["training_events"] - 1
     assert "not trained" not in log
+
+
+def _by_month(folder: Path) -> dict[str, tuple[list, dict]]:
+    """Each tested month -> what its models were built from, and its scores and forecasts."""
+    conn = sqlite3.connect(folder / config.MODEL_PREDICTIONS_FILENAME)
+    try:
+        months = [month for month, in conn.execute("SELECT DISTINCT month FROM months")]
+        return {month: (
+            [conn.execute(f"SELECT {columns} FROM {table} WHERE month = ? ORDER BY 1", (month,)
+                          ).fetchall() for columns, table in (
+                ("kind, key, training_pairs, calibration_events, columns", "months"),
+                ("kind, ranking", "month_checks"),
+                ("k, mean_gap, share_lost, pairs, hours, why_one", "month_k"))],
+            {(kind, place): score for kind, learned in conn.execute(
+                "SELECT kind, learned FROM month_checks WHERE month = ?", (month,))
+             for place, score in enumerate(np.hstack(json.loads(learned)))}
+            | {row[:4]: row[4] for row in conn.execute(
+                "SELECT f.kind, f.ticker_a, f.ticker_b, f.ts, f.p FROM forecasts AS f "
+                "JOIN test_rows AS t ON t.ticker_a = f.ticker_a AND t.ticker_b = f.ticker_b "
+                "AND t.ts = f.ts WHERE t.month = ?", (month,))}) for month in sorted(months)}
+    finally:
+        conn.close()
+
+
+def test_results_known_later_never_reach_an_earlier_month(together_run, base_db, tmp_path):
+    """With every change on, flip what was only known from August on: nothing up to August moves."""
+    changed = tmp_path / "pairs.sqlite"
+    shutil.copyfile(base_db, changed)
+    conn = sqlite3.connect(changed)
+    with conn:
+        # The last contract of a ladder turns over while the ones before it stay NO, so each
+        # of its pairs that paid now lost and the reverse
+        last = [(ticker,) for ticker, in conn.execute(
+            "SELECT DISTINCT ticker_b FROM pairs WHERE ticker_b NOT IN (SELECT ticker_a FROM "
+            "pairs) AND ticker_b NOT IN (SELECT ticker_b FROM pairs WHERE a_resolved_yes = 1 "
+            "OR label_known_ts < ?)", (datetime(2026, 8, 1, tzinfo=UTC).timestamp(),))]
+        conn.executemany("UPDATE contracts SET resolved_yes = 1 - resolved_yes, result = CASE "
+                         "result WHEN 'yes' THEN 'no' ELSE 'yes' END WHERE ticker = ?", last)
+        flipped = conn.executemany("UPDATE pairs SET pair_paid = 1 - pair_paid, b_resolved_yes "
+                                   "= 1 - b_resolved_yes WHERE ticker_b = ?", last).rowcount
+    conn.close()
+    assert flipped > 20
+    _python(_TRAIN, json.dumps(_TOGETHER), tmp_path / "lab.log", changed, tmp_path / "models")
+    before, after = _by_month(together_run[0]), _by_month(tmp_path / "models")
+    assert list(before) == list(after)
+    early = [month for month in before if month <= "2026-08"]
+    assert len(early) > 3 and len(early) < len(before)
+    for month in early:
+        assert before[month][0] == after[month][0], month
+        assert before[month][1] and after[month][1] == pytest.approx(before[month][1], abs=1e-9)
+    # The later months did learn from them
+    assert before["2026-11"][0][0] != after["2026-11"][0][0]
+    assert before["2026-11"][1] != pytest.approx(after["2026-11"][1], abs=1e-3)
 
 
 @pytest.mark.parametrize("run", ["price_run", "every_run", "sized_run", "together_run"])
