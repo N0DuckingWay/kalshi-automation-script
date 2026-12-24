@@ -1864,7 +1864,7 @@ def test_each_new_month_is_scored_twice(base_run, tmp_path):
     assert list(checks) == list(base_run.tested_months)
     records = {record[0]: record for record in base_run.history[kind]}
     for month, rows in by_month.items():
-        _, learned, new, unseen = checks[month]
+        _, learned, new, unseen, _ranking = checks[month]
         for found, kept in ((new, rows),
                             (unseen, [row for row in rows if row[2] not in seen[month]])):
             assert found == _by_hand(
@@ -1874,6 +1874,52 @@ def test_each_new_month_is_scored_twice(base_run, tmp_path):
         # (month, accuracy ratio, Brier score, hours, ...)
         assert new[0] == records[month][3]
         assert new[2][1:] == pytest.approx((records[month][2], records[month][1]))
+
+
+@pytest.mark.parametrize("kind", ["logit", "xgboost"])
+def test_a_model_wrong_on_the_events_kept_back_is_marked_reversed(base_db, base_run, facts, kind):
+    """With the kept-back results flipped, calibration turns the order around and the check says so."""
+    constants = model_lab._constants_now()
+    conn = pair_db.open_read_only(base_db)
+    try:
+        plan = model_lab._plan(facts, base_run.tested_months[-1], constants)
+        training = model_lab._training_set(conn, facts, plan, constants)
+    finally:
+        conn.close()
+    held = training.held
+    first, _ = model_lab._fit(kind, training, constants)
+    own = first.estimator.predict_proba(training.inputs)[:, 1]
+    # The kept-back pairs the model ranks in its upper half all pay, or none of them does
+    agrees = (own > np.median(own[held])).astype(training.paid.dtype)
+    for results, ranking in ((agrees, "kept"), (1 - agrees, "reversed")):
+        model, _ = model_lab._fit(kind, replace(
+            training, paid=np.where(held, results, training.paid)), constants)
+        # Only the kept-back results changed, so the model inside is the same one
+        assert model.estimator.predict_proba(training.inputs)[:, 1].tolist() == own.tolist()
+        after = model.predict_proba(training.inputs[held])[:, 1]
+        best, worst = after[own[held].argmax()], after[own[held].argmin()]
+        assert (best > worst) == (ranking == "kept") and best != worst
+        assert model_lab._ranking(model) == ranking
+    # A model that was never calibrated has no order to turn around
+    assert model_lab._ranking(model_lab._base_model(first)) is None
+
+
+def test_every_month_says_what_calibration_did_to_its_ranking(base_run):
+    """Each month's mark agrees with its kept model file: which way the calibrated forecast moves."""
+    import joblib
+    for kind, checks in base_run.month_checks.items():
+        for month, *_parts, ranking in checks:
+            [(name, calibrated)] = _rows(
+                base_run.predictions_file, "SELECT model_file, calibrated FROM months "
+                "WHERE kind = ? AND month = ?", (kind, month.strftime("%Y-%m")))
+            model = joblib.load(base_run.out_dir / config.MODEL_WALK_FORWARD_DIRNAME / name
+                                )["model"]
+            if not calibrated:
+                assert ranking is None
+                continue
+            low, high = model.calibrated_classifiers_[0].calibrators[0].predict(
+                np.array([0.2, 0.8]))
+            assert ranking == ("reversed" if high < low else "kept")
 
 
 def test_new_events_are_those_the_month_trained_no_pair_of(base_db, base_run, facts, tmp_path,
@@ -1924,7 +1970,7 @@ def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path
     path = folder / config.MODEL_PREDICTIONS_FILENAME
     conn = sqlite3.connect(path)
     with conn:
-        conn.execute("INSERT INTO month_checks VALUES ('logit', '2020-01', 'x', '[]', '[]', '[]')")
+        conn.execute("INSERT INTO month_checks VALUES ('logit', '2020-01', 'x', '[]', NULL, '[]', '[]')")
     conn.close()
     before = dict(_rows(path, "SELECT kind || month, key FROM months"))
     params = {**config.MODEL_PARAMS, "logit": {**config.MODEL_PARAMS["logit"], "C": 0.5}}

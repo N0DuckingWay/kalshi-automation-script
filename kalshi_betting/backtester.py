@@ -612,6 +612,7 @@ from .config import (
     MODEL_METRICS,
     MODEL_NAMES,
     MODEL_OUTCOMES,
+    MODEL_RANKINGS,
     MODEL_ROW_SETS,
     MODEL_SEED,
     MODEL_YARDSTICK_NAMES,
@@ -5873,9 +5874,11 @@ class ModelResults:
             None when no month was tested, or when it could not be worked out.
         month_checks (dict[str, tuple]): By trained kind: one entry per
             tested month, in month order, (month, learned, new month, new
-            events): how that month's model scored on the hours it learned
-            from, on the month's own hours, and on those of them whose event
-            it had no pair of in training. Each of the three is (hours,
+            events, ranking): how that month's model scored on the hours it
+            learned from, on the month's own hours, and on those of them
+            whose event it had no pair of in training, then what calibration
+            did to the order it ranks pairs in (config.MODEL_RANKINGS, None
+            for a model with no calibration). Each of the three is (hours,
             events, the model's scores, Kalshi's price's scores on the same
             hours): two counts, then two (log loss, Brier score, accuracy
             ratio) tuples of floats, a score None when it cannot be worked
@@ -6853,13 +6856,16 @@ def _month_checks_problems(checks: Any, trained: tuple[str, ...], starts: list[d
             problems.append(f"month_checks names {kind!r}, which is not a trained kind")
             continue
         if not isinstance(months, tuple) or not all(
-                isinstance(entry, tuple) and len(entry) == 4 for entry in months):
-            problems.append(f"{where} is not a tuple of (month, learned, new month, new events) "
-                            f"tuples")
+                isinstance(entry, tuple) and len(entry) == 5 for entry in months):
+            problems.append(f"{where} is not a tuple of (month, learned, new month, new events, "
+                            f"ranking) tuples")
             continue
         if [entry[0] for entry in months] != starts:
             problems.append(f"{where}: its months are not the tested months in order")
-        for month, *parts in months:
+        for month, *parts, ranking in months:
+            if ranking is not None and ranking not in MODEL_RANKINGS:
+                problems.append(f"{where}: {month!r}'s ranking {ranking!r} is not one of "
+                                f"{MODEL_RANKINGS} or None")
             if not all(part_fits(part) for part in parts):
                 problems.append(f"{where}: {month!r} holds something other than (hours, events, "
                                 f"the model's scores, the price's scores) tuples in their bounds")

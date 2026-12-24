@@ -213,10 +213,11 @@ def _check(results, **changes) -> None:
 
     Args:
         results (backtester.ModelResults): The results, changed in place.
-        **changes: Any of month, learned, new and unseen -> its new value.
+        **changes: Any of month, learned, new, unseen and ranking -> its new
+            value.
     """
     first, *rest = results.month_checks["logit"]
-    names = ("month", "learned", "new", "unseen")
+    names = ("month", "learned", "new", "unseen", "ranking")
     results.month_checks["logit"] = (
         tuple(changes.get(name, value) for name, value in zip(names, first, strict=True)), *rest)
 
@@ -651,6 +652,7 @@ _RULES = [
     ({}, lambda r: _check(r, learned=(5, 2, (0.1, 0.1, 0.1), (0.1, 0.1))), "in their bounds"),
     ({}, lambda r: _check(r, unseen=(10**9, 2, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))),
      "counts more hours of new events than hours in the month"),
+    ({}, lambda r: _check(r, ranking="upside down"), "'upside down' is not one of"),
     ({}, lambda r: setattr(r, "settle_dropped", []), "settle_dropped is a list, not a dict"),
     ({}, lambda r: r.settle_dropped.update({date(2026, 8, 1): {}}),
      "settle_dropped names datetime.date(2026, 8, 1), which is not a tested month"),

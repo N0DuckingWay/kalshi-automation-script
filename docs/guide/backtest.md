@@ -859,6 +859,8 @@ The Models page is `model_dashboard.html` (in the repo root, gitignored; the liv
 
 **Old events against new events** shows whether a model memorized its training events instead of finding a rule that works on new ones. Each month's model is scored on the hours it learned from, on the month it was tested on, and on that month's events it had never seen, beside Kalshi's price on the same hours. A model that beats the price on the first and not on the last has memorized. The first run after this was added reads each kept model once to fill the section in; nothing is trained again.
 
+**By month** marks the months whose ranking calibration reversed. Calibration turns a model's own numbers into chances with a curve fitted on its newest events. When the model was wrong on those, the curve slopes the other way, and the pairs it liked best get its lowest chances.
+
 The page is for reporting only: nothing in trading, sizing or the backtest reads it, and the dashboard only serves the file. `docs/claude/known-gotchas/pair-data-and-models.md` has the detail.
 
 ### Models

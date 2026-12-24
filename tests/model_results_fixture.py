@@ -811,7 +811,7 @@ def _month_checks(kind: str, slot: int) -> tuple:
         tuple: ModelResults.month_checks[kind].
     """
     entries = []
-    for (start, ratio, brier, rows, _pairs, events, *_rest) in _history(kind, slot):
+    for (start, ratio, brier, rows, _pairs, events, _kept, calibrated) in _history(kind, slot):
         # The first month has no event that was also trained on
         unseen = rows if start == MONTHS[0] else rows - 1_200 if rows > 1_200 else 0
         loss = round(0.52 + 0.01 * slot, 4)
@@ -821,7 +821,10 @@ def _month_checks(kind: str, slot: int) -> tuple:
             (rows, 96, (loss, brier, ratio), (0.531, 0.171, 0.14)),
             (unseen, 71 if unseen else 0,
              (round(loss + 0.03, 4), round(brier + 0.01, 4), None) if unseen else (None,) * 3,
-             (0.534, 0.172, 0.13) if unseen else (None,) * 3)))
+             (0.534, 0.172, 0.13) if unseen else (None,) * 3),
+            # Random forest's November model was wrong on the events kept back
+            None if not calibrated else
+            "reversed" if kind == "random_forest" and start == MONTHS[2] else "kept"))
     return tuple(entries)
 
 

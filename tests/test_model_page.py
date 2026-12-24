@@ -805,11 +805,13 @@ def _expected_entry_rows(results, kinds) -> list[list[str]]:
 def _expected_history(results, kind) -> list[list[str]]:
     """One model's month-by-month rows, worked out from the fixture's own entries."""
     rows = []
-    for month, ratio, brier, hours, pairs, events, calibration, calibrated in \
-            results.history[kind]:
+    reversed_text = {"kept": "No", "reversed": "Yes", "fixed": "Can't reverse", None: ""}
+    for (month, ratio, brier, hours, pairs, events, calibration, calibrated), check in zip(
+            results.history[kind], results.month_checks[kind], strict=True):
         rows.append([_MONTH_TEXT[month], "n/a" if ratio is None else f"{ratio:.2f}",
                      "n/a" if brier is None else f"{brier:.3f}", f"{hours:,}", f"{pairs:,}",
-                     f"{events:,}", f"{calibration:,}", "Yes" if calibrated else "No"])
+                     f"{events:,}", f"{calibration:,}", "Yes" if calibrated else "No",
+                     reversed_text[check[4]]])
     return rows
 
 
@@ -921,7 +923,7 @@ class TestLowerSections:
                 "Brier score", "Price's Brier score", "Accuracy ratio", "Price's accuracy ratio"]
             assert len(table) == 1 + 3 * len(fx.MONTHS)
             assert [r[1].text for r in table[1:4]] == ["Learned from", "New month", "New events"]
-            month, learned, new, _unseen = checks[0]
+            month, learned, new, _unseen, _ranking = checks[0]
             assert [c.text for c in table[1]] == [
                 "Sep 2026", "Learned from", f"{learned[0]:,}", f"{learned[1]:,}",
                 f"{learned[2][0]:.3f}", "0.548", "0.094", "0.183", "0.81", "0.12"]
@@ -1127,17 +1129,32 @@ class TestLowerSections:
         for rows, kind in zip(tables, config.MODEL_KINDS, strict=False):
             assert [c.text for c in rows[0]] == [
                 "Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
-                "Training events", "Calibration events", "Calibrated"]
+                "Training events", "Calibration events", "Calibrated", "Ranking reversed"]
             assert [[c.text for c in row] for row in rows[1:]] == _expected_history(results,
                                                                                     kind)
-            assert [c.css for c in rows[0]] == [""] + ["num"] * 6 + [""]
+            assert [c.css for c in rows[0]] == [""] + ["num"] * 6 + ["", ""]
         # Neural network's September model was not calibrated
-        assert tables[3][1][-1].text == "No" and tables[3][2][-1].text == "Yes"
+        assert [c.text for c in tables[3][1][-2:]] == ["No", ""]
+        assert [c.text for c in tables[3][2][-2:]] == ["Yes", "No"]
+
+    def test_a_month_whose_ranking_calibration_reversed_is_marked(self, pages, tmp_path):
+        section = _section(pages["band"], "months")
+        assert [row[-1].text for row in _tables(section)[1][1:]] == ["No", "No", "Yes", "No"]
+        marked = [note for note in _notes(section) if "Calibration reversed" in note]
+        assert len(marked) == 1 and "ranking in: Nov 2026." in marked[0]
+        results = fx.model_results(saved="band")
+        results.month_checks["logit"] = tuple(
+            (*check[:4], "fixed") for check in results.month_checks["logit"])
+        del results.month_checks["xgboost"]
+        assert not backtester.model_results_problems(results)
+        tables = _tables(_section(_build(tmp_path / "x.html", results), "months"))
+        assert {row[-1].text for row in tables[0][1:]} == {"Can't reverse"}
+        assert {row[-1].text for row in tables[2][1:]} == {"n/a"}
 
     def test_by_month_headers_say_what_the_training_counts_are(self, pages):
         rows = _tables(_section(pages["band"], "months"))[0]
         assert [bool(c.title) for c in rows[0]] == [False, False, False, True, True, True, True,
-                                                   True]
+                                                   True, True]
         notes = _notes(_section(pages["band"], "months"))
         assert "newest events kept back from its training to calibrate it" in notes[0]
 

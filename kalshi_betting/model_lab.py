@@ -367,15 +367,17 @@ _YARDSTICK_TABLES = (
 )
 # One row per month model (kind, tested month and key): how it scored on the
 # hours it learned from beside the hours it was tested on, each with Kalshi's
-# own price scored on the same hours (_scores_beside_price, as a JSON list).
-# learned is worked out once, when the model is trained or first read; new_month
-# and new_events are worked out again on every run, from the forecasts. Made only
-# where the file has none, since an earlier version wrote none
+# own price scored on the same hours (_scores_beside_price, as a JSON list), and
+# what calibration did to its ranking (_ranking, empty for a model with none).
+# learned and ranking are worked out once, when the model is trained or first
+# read; new_month and new_events are worked out again on every run, from the
+# forecasts. Made only where the file has none, since an earlier version wrote none
 _MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
   kind TEXT NOT NULL,
   month TEXT NOT NULL,
   key TEXT NOT NULL,
   learned TEXT NOT NULL,
+  ranking TEXT,
   new_month TEXT,
   new_events TEXT,
   PRIMARY KEY (kind, month, key)
@@ -457,12 +459,14 @@ class TrainingRun:
             MiB; None when the system does not report it.
         month_checks (dict[str, tuple]): By trained kind, one entry per
             tested month in order: (month's first day, learned, new month,
-            new events). Each of the three is (hours, event groups, the
-            model's scores, Kalshi's price's scores), the scores in
-            YARDSTICK_SCORES' order, a score None where it cannot be worked
-            out. "learned" is over the hours the month's model learned from,
+            new events, ranking). The middle three are each (hours, event
+            groups, the model's scores, Kalshi's price's scores), the scores
+            in YARDSTICK_SCORES' order, a score None where it cannot be
+            worked out. "learned" is over the hours the month's model learned from,
             "new month" over its sampled test hours, and "new events" over
             those of them on an event group with no pair in its training.
+            ranking is what calibration did to the model's ranking, one of
+            config.MODEL_RANKINGS, or None for a model with no calibration.
             Shaped like the backtester's ModelResults.month_checks.
     """
     entry_check: dict[str, dict]
@@ -2503,6 +2507,31 @@ def _base_model(model: Any) -> Any:
     return model
 
 
+def _ranking(model: Any) -> str | None:
+    """
+    Say what calibration did to the order a model ranks pairs in.
+
+    Calibration turns the model's own chance f into 1 / (1 + exp(a x f + b)).
+    With a below 0 a higher f still gives a higher chance. With a above 0 the
+    order is turned around: the pairs the model ranked highest get the lowest
+    chances, which happens when the model was wrong on the events kept back
+    to calibrate it.
+
+    Args:
+        model (Any): A fitted model of _fit.
+
+    Returns:
+        str | None: "reversed" or "kept" (config.MODEL_RANKINGS). Returns
+            None for a model that was not calibrated.
+    """
+    from sklearn.calibration import CalibratedClassifierCV
+    if not isinstance(model, CalibratedClassifierCV):
+        return None
+    # One split and two outcomes, so there is one sigmoid, and a_ is its slope
+    slope = float(model.calibrated_classifiers_[0].calibrators[0].a_)
+    return "reversed" if slope > 0.0 else "kept"
+
+
 def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Constants
                 ) -> tuple[tuple[str, float], ...]:
     """
@@ -3615,10 +3644,11 @@ def _month_checks(pconn: sqlite3.Connection, kind: str) -> tuple:
         return hours, events, tuple(model), tuple(price)
 
     return tuple(
-        (datetime.strptime(month, _MONTH_FORMAT).date(), part(learned), part(new), part(unseen))
-        for month, learned, new, unseen in pconn.execute(
-            "SELECT month, learned, new_month, new_events FROM month_checks WHERE kind = ? "
-            "ORDER BY month", (kind,)))
+        (datetime.strptime(month, _MONTH_FORMAT).date(), part(learned), part(new), part(unseen),
+         ranking)
+        for month, learned, new, unseen, ranking in pconn.execute(
+            "SELECT month, learned, new_month, new_events, ranking FROM month_checks "
+            "WHERE kind = ? ORDER BY month", (kind,)))
 
 
 # ── The run ────────────────────────────────────────────────────────────────────
@@ -4054,10 +4084,11 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                     p = _forecast(model, rows.inputs[places][:, training.plan.column_index])
                     _store_forecasts(pconn, db, rows, places, kind, key, p)
                 if learned is None:
-                    pconn.execute("INSERT INTO month_checks (kind, month, key, learned) "
-                                  "VALUES (?, ?, ?, ?)", (
+                    pconn.execute("INSERT INTO month_checks (kind, month, key, learned, ranking) "
+                                  "VALUES (?, ?, ?, ?, ?)", (
                                       kind, _month_text(month), key,
-                                      json.dumps(_learned_scores(model, training, db))))
+                                      json.dumps(_learned_scores(model, training, db)),
+                                      _ranking(model)))
             except Exception as exc:
                 not_trained[kind] = _not_trained_reason(
                     kind, f"its training failed in {_month_text(month)} ({_one_line(exc)})")

@@ -394,16 +394,25 @@ MONTHS_EMPTY = ("No month-by-month figures were saved for any model, so there is
 MONTHS_LEAD = ("For each model, the model trained for each tested month, scored on that month's "
                "own hours, and what it learned from. Calibration events are the newest events "
                "kept back from its training to calibrate it, and Calibrated says whether it "
-               "was calibrated on them.")
+               "was calibrated on them. Ranking reversed says whether calibration turned the "
+               "model's order around, so the pairs it ranked highest got its lowest forecasts.")
 MONTHS_HEADERS = ("Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
-                  "Training events", "Calibration events", "Calibrated")
+                  "Training events", "Calibration events", "Calibrated", "Ranking reversed")
 MONTHS_TIPS = {
     3: "The hours of the month the model was scored on.",
     4: "The settled pairs the model learned from.",
     5: "The events those pairs belong to.",
     6: "The newest events kept back from training to calibrate the model.",
     7: "Whether the model was calibrated on its calibration events.",
+    8: "Whether calibration turned the model's order of the pairs around. Empty when the model "
+       "was not calibrated.",
 }
+# What the last column says for each of config.MODEL_RANKINGS; None is a model
+# with no calibration
+MONTHS_REVERSED = {"kept": "No", "reversed": "Yes", "fixed": "Can't reverse", None: ""}
+MONTHS_REVERSED_NOTE = ("Calibration reversed this model's ranking in: {months}. On the newest "
+                        "events, kept back from its training, the pairs it ranked highest did "
+                        "worse than the pairs it ranked lowest.")
 MONTHS_MISSING = "month-by-month figures"
 LEFT_OUT_HEADING = "Pairs left out of training"
 LEFT_OUT_EMPTY = "No pairs were left out of any month's training."
@@ -1898,7 +1907,7 @@ def _learned_section(ctx: _Build, reg: _Reg) -> str:
                      for kind in kinds], numeric=(1, 2, 3))]
     for kind in kinds:
         rows = []
-        for month, *sets in results.month_checks[kind]:
+        for month, *sets, _ranking in results.month_checks[kind]:
             for name, (hours, events, model, price) in zip(LEARNED_PARTS, sets, strict=True):
                 # Each score of the model's beside the price's: log loss, Brier, accuracy ratio
                 scores = [_figure_text(score, write)
@@ -2096,13 +2105,15 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
 
 # ── By month ──
 
-def _history_row(entry: tuple) -> list[str]:
+def _history_row(entry: tuple, rankings: dict) -> list[str]:
     """
     One tested month of one model's history, as table cells.
 
     Args:
         entry (tuple): (month, accuracy ratio, Brier score, rows, training
             pairs, training events, calibration events, calibrated).
+        rankings (dict): Month -> what calibration did to that month's
+            model's ranking (backtester.ModelResults.month_checks).
 
     Returns:
         list[str]: The cells, "n/a" for a figure that is missing.
@@ -2111,7 +2122,8 @@ def _history_row(entry: tuple) -> list[str]:
     return [_month_text(month) if _is_day(month) else NOT_AVAILABLE,
             _figure_text(ratio, _two), _figure_text(brier, _three), _count_text(rows),
             _count_text(pairs), _count_text(events), _count_text(calibration_events),
-            YES_NO.get(calibrated, NOT_AVAILABLE)]
+            YES_NO.get(calibrated, NOT_AVAILABLE),
+            MONTHS_REVERSED[rankings[month]] if month in rankings else NOT_AVAILABLE]
 
 
 def _left_out_table(results: Any) -> str:
@@ -2156,9 +2168,15 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
         parts = [_note(MONTHS_LEAD)]
         for kind in kinds:
             parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
+            # What calibration did to each month's model, kept with its scores
+            rankings = {entry[0]: entry[-1] for entry in results.month_checks.get(kind, ())}
             parts.append(_table(MONTHS_HEADERS,
-                                [_history_row(entry) for entry in results.history[kind]],
+                                [_history_row(entry, rankings) for entry in results.history[kind]],
                                 numeric=tuple(range(1, 7)), tips=MONTHS_TIPS))
+            reversed_in = [_month_text(month) for month, ranking in rankings.items()
+                           if ranking == "reversed"]
+            if reversed_in:
+                parts.append(_note(MONTHS_REVERSED_NOTE.format(months=", ".join(reversed_in))))
         parts.append(_missing_note(results, kinds, MONTHS_MISSING))
     else:
         parts = [_note(MONTHS_EMPTY)]

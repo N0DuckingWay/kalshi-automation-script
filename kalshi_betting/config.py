@@ -1308,7 +1308,8 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # refused rather than misread. v15 adds ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
-# learned from; a v14 file's results lack both. (v14 added what the pairs were ranked by
+# learned from, with what calibration did to its ranking; a v14 file's
+# results lack both. (v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1669,8 +1670,8 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # ModelView per "From" month and row set, and backtester.model_results_problems,
 # the layout's one shape check). A model here forecasts the chance that a
 # time-series pair pays, from the pair database's columns. The backtester
-# binds twelve model constants by value:
-# for the results' layout, the six below, MODEL_FILE_PATTERN, and
+# binds thirteen model constants by value:
+# for the results' layout, the seven below, MODEL_FILE_PATTERN, and
 # MODEL_CALIBRATION_BINS and MODEL_IMPORTANCE_TOP in the "Model training"
 # block; for the models' replays and scores, MODEL_FIXED_TOGGLES (model
 # mode's block), and MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model
@@ -1698,6 +1699,13 @@ MODEL_NAMES: dict[str, str] = {
 #   saved_k: the single k saved on the Trading tab
 MODEL_YARDSTICK_NAMES: dict[str, str] = {
     "price": "Kalshi's price", "month_k": "Monthly k", "saved_k": "Your saved k"}
+# What the last step of a month's model, which turns its own forecasts into
+# chances, did to the order it ranks pairs in (ModelResults.month_checks). A
+# model with no such step has None instead:
+#   kept: the pairs it ranked highest still have the highest chances
+#   reversed: the pairs it ranked highest have the lowest chances
+#   fixed: the step is built so that it cannot reverse the order
+MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 # The forecast rows of a Models-tab view (ModelView.metrics), in table order.
 # "Would buy" means the forecast beats the pair's cost plus fee (its break-even):
 #   accuracy_ratio: 2 x AUC - 1, AUC (short for "area under the curve")
@@ -1999,7 +2007,7 @@ MODEL_LIBRARY_MISSING = "not installed"
 # that path (every full backtest and every --dashboard-only rebuild writes the
 # page there, unless --no-model-page). The dashboard's Models tab reads it on
 # each request to serve the page. model_page.py and the backtester never read
-# it, so it is not one of the twelve model constants the backtester binds by
+# it, so it is not one of the thirteen model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
 # alone.
 MODEL_PAGE_FILENAME = "model_dashboard.html"
