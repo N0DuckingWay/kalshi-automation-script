@@ -5801,8 +5801,9 @@ class ModelResults:
             out); rows is the hours scored; training pairs and training
             events are what that month's model learned from; calibration
             events are the newest events kept back from its training to
-            calibrate it; calibrated (bool) says whether it was calibrated
-            on them. The four counts are whole numbers of at least 0.
+            calibrate it, or every one of its training events when changes
+            names "all_events" (below); calibrated (bool) says whether it was
+            calibrated on them. The four counts are whole numbers of at least 0.
         settle_dropped (dict[date, dict[str, int]]): Tested month (its first
             day, one of the views' From months) -> outcome (any of
             config.MODEL_OUTCOMES) -> how many pairs were left out of that

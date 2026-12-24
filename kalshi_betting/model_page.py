@@ -392,17 +392,22 @@ INPUTS_MISSING = "input columns"
 MONTHS_EMPTY = ("No month-by-month figures were saved for any model, so there is nothing to "
                 "show here.")
 MONTHS_LEAD = ("For each model, the model trained for each tested month, scored on that month's "
-               "own hours, and what it learned from. Calibration events are the newest events "
-               "kept back from its training to calibrate it, and Calibrated says whether it "
-               "was calibrated on them. Ranking reversed says whether calibration turned the "
-               "model's order around, so the pairs it ranked highest got its lowest forecasts.")
+               "own hours, and what it learned from. Calibration events are "
+               "{calibrated_on}, and Calibrated says whether it was calibrated on them. Ranking "
+               "reversed says whether calibration turned the model's order around, so the pairs "
+               "it ranked highest got its lowest forecasts.")
+# Which events calibrate a model: the newest, or every one with the change
+# "all_events" of config.MODEL_CHANGES
+MONTHS_NEWEST = "the newest events kept back from its training to calibrate it"
+MONTHS_EVERY = ("every event it learned from (or, in a month with too few, the newest ones, kept "
+                "back from its training)")
 MONTHS_HEADERS = ("Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
                   "Training events", "Calibration events", "Calibrated", "Ranking reversed")
 MONTHS_TIPS = {
     3: "The hours of the month the model was scored on.",
     4: "The settled pairs the model learned from.",
     5: "The events those pairs belong to.",
-    6: "The newest events kept back from training to calibrate the model.",
+    6: "The events that calibrated the model.",
     7: "Whether the model was calibrated on its calibration events.",
     8: "Whether calibration turned the model's order of the pairs around. Empty when the model "
        "was not calibrated.",
@@ -434,9 +439,11 @@ YES_NO = {True: "Yes", False: "No"}
 # How to read this page
 NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tested month on "
               "the pairs whose later deadline passed at least {days} days before that month "
-              "began, with both contracts settled. It is calibrated on its newest events, then "
+              "began, with both contracts settled. It is calibrated on {calibrated_on}, then "
               "tested on that month's hours only. Every row counts equally, and the rows "
               "cover only hours in which the pair could be bought.")
+NOTES_NEWEST = "its newest events"
+NOTES_EVERY = "every event it learned from"
 NOTES_CHANGE = "Switched on when these models were trained: {what}"
 NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own simulator, "
                 "which buys new pairs at the weekly Monday 9am Pacific checkpoint. Every "
@@ -2166,7 +2173,8 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
     results = ctx.results
     kinds = _kinds_with(results, results.history)
     if kinds:
-        parts = [_note(MONTHS_LEAD)]
+        parts = [_note(MONTHS_LEAD.format(
+            calibrated_on=MONTHS_EVERY if "all_events" in results.changes else MONTHS_NEWEST))]
         for kind in kinds:
             parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
             # What calibration did to each month's model, kept with its scores
@@ -2254,7 +2262,10 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     if ctx.starts:
         events = _latest_training_events(results)
         about = "" if events is None else NOTES_EVENTS_ABOUT.format(events=events)
-        notes = (NOTES_WALK.format(days=config.MODEL_LABEL_SETTLE_DAYS),
+        notes = (NOTES_WALK.format(
+                     days=config.MODEL_LABEL_SETTLE_DAYS,
+                     calibrated_on=NOTES_EVERY if "all_events" in results.changes
+                     else NOTES_NEWEST),
                  *(NOTES_CHANGE.format(what=config.MODEL_CHANGES[name])
                    for name in results.changes),
                  NOTES_MONDAY, NOTES_EVENTS.format(about=about))

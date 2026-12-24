@@ -401,9 +401,12 @@ def forecast_month(path: Path, job: Job, base: "model_lab._Constants") -> list[s
                 np.savez(handle, key=np.array(key), told=np.array(told))
             partial.replace(file)
         held = int(training.held.sum())
+        # With every event calibrating the model, none is kept back
+        calibrated_on = (f"{held:,} kept back to calibrate on" if training.folds is None
+                         else f"calibrated on every one, in {len(training.fold_k)} parts")
         lines.append(
             f"{job.month:%Y-%m}  {versions()[version].label}: {len(training.paid) - held:,} hours "
-            f"learned from, {held:,} kept back to calibrate on"
+            f"learned from, {calibrated_on}"
             + ("" if training.calibrated else f"; NOT calibrated: {training.why_uncalibrated}"))
     return lines
 

@@ -10,8 +10,9 @@ Purpose:
 
     PriceStart keeps a model close to Kalshi's own price: a forecast moves
     away from the price only as far as past events say the model deserves
-    (fit_last_step, last_step). OffsetLogit is a logistic regression that
-    learns only what to add to that price.
+    (fit_last_step, last_step). EveryEvent calibrates a model on every event
+    it learned from (fit_level_and_slope), and OffsetLogit is a logistic
+    regression that learns only what to add to the price.
 
 Dependencies:
     kalshi_betting's config.py (the bounds every chance is held within) and
@@ -48,6 +49,9 @@ GAP_COLUMN = "gate_mid_spread"
 # is the price itself: 8 x each one squared is added to the misses it is fitted
 # on, one miss per event. Fixed, never chosen from the data
 LAST_STEP_PULL = 8.0
+# The least slope a calibration on every event may have. Above 0, so it keeps
+# the model's order
+LEAST_SLOPE = 0.1
 
 
 # ── Chances, log-odds and the last step ───────────────────────────────────────
@@ -162,6 +166,43 @@ def fit_last_step(price: np.ndarray, own: np.ndarray, paid: np.ndarray, weight: 
     if not 0.0 <= share <= 1.0:
         level, share = lowest(np.array([0.0, min(max(share, 0.0), 1.0)]), [0])
     return float(level), float(share)
+
+
+def fit_level_and_slope(own: np.ndarray, paid: np.ndarray, weight: np.ndarray
+                        ) -> tuple[float, float]:
+    """
+    Find the level and the slope that best turn a model's forecasts into chances.
+
+    The two numbers make each row's log loss at level + slope x its log-odds,
+    times its weight, add up to the least. The slope is held at LEAST_SLOPE or
+    more, so the forecasts can be drawn together but never turned around.
+    Nothing pulls the two toward any value.
+
+    Args:
+        own (np.ndarray): float64: each row's log-odds, from a model that did
+            not learn from the row's event.
+        paid (np.ndarray): 1 for a row whose pair paid $1, else 0; both must
+            appear.
+        weight (np.ndarray): float64: how much each row counts, above 0.
+
+    Returns:
+        tuple[float, float]: (level, slope).
+    """
+    own, paid = np.asarray(own, dtype=np.float64), np.asarray(paid, dtype=np.float64)
+    weight = np.asarray(weight, dtype=np.float64)
+    weight = weight / weight.sum()
+
+    def misses(found: np.ndarray) -> tuple[float, np.ndarray]:
+        """The sum to make smallest at one level and slope, and which way it falls there."""
+        odds = found[0] + found[1] * own
+        slope = weight * (chance_of(odds) - paid)
+        return (float(weight @ (np.logaddexp(0.0, odds) - paid * odds)),
+                np.array([slope.sum(), slope @ own]))
+
+    found = optimize.minimize(misses, np.array([0.0, 1.0]), jac=True, method="L-BFGS-B",
+                              bounds=[(None, None), (LEAST_SLOPE, None)],
+                              options={"maxiter": 500, "gtol": 1e-9, "ftol": 1e-15})
+    return float(found.x[0]), float(found.x[1])
 
 
 # ── The model classes ─────────────────────────────────────────────────────────
@@ -327,53 +368,42 @@ class OffsetLogit(_SavedPart):
         return _both_chances(chance_of(odds))
 
 
-class PriceStart(_SavedPart):
+class LastStepModel(_SavedPart):
     """
-    A fitted model held close to Kalshi's own price by a last step.
+    A fitted model whose forecasts one last step corrects, on events it did not learn from.
 
-    The price is the chance the month's single k gives the pair: 1 - k x its
-    gap. In log-odds a forecast is the price + a level + a share of the
-    model's difference from the price (last_step). fit finds the level and
-    the share on events the model did not learn from. Without such events both
-    are 0 and every forecast is the price.
-
-    The final order of the pairs never goes against both the price and the
-    model: of two rows with one price, the one the model likes more is never
-    ranked lower.
-
-    Args:
-        model (Any): The fitted model (a scikit-learn pipeline, or an XGBoost
-            classifier).
-        columns (Sequence[str]): The columns of a row, in order; one is
-            GAP_COLUMN.
-        k (float): The k of the pairs the model learned from, 0 to 1.
-        usual_gap (float): Their average gap, in dollars, used for a row that
-            has none.
-        start (str | None): For a model that learned what to add to the price:
-            the keyword its predict_proba takes the price by. None for a
-            model that reads the columns alone.
+    In log-odds a forecast is a starting value + a level + a share of the
+    model's difference from that value (last_step). PriceStart starts from
+    Kalshi's price, and EveryEvent from nothing. Each finds the level and the
+    share in its own way (_find), and in both the share is never below 0, so
+    the step never turns the model's order around.
 
     Attributes:
         level_ (float): What the last step adds to every forecast.
-        share_ (float): How much of the model's difference it keeps, 0 to 1.
+        share_ (float): How much of the model's difference it keeps.
         events_ (int): How many events it was fitted on; 0 when it was not.
-        gap_place_ (int): Where GAP_COLUMN is among the columns.
     """
 
-    def __init__(self, model: Any = None, columns: Sequence[str] = (), k: float = 1.0,
-                 usual_gap: float = 0.0, start: str | None = None) -> None:
-        self.model = model
-        self.columns = columns
-        self.k = k
-        self.usual_gap = usual_gap
-        self.start = start
+    def _find(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray, votes: np.ndarray,
+              events: np.ndarray) -> tuple[float, float]:
+        """
+        Find the level and the share.
+
+        Args:
+            price (np.ndarray): Each row's starting value, in log-odds.
+            own (np.ndarray): Each row's own forecast, in log-odds.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            votes (np.ndarray): How much each row counts.
+            events (np.ndarray): Each row's event.
+
+        Returns:
+            tuple[float, float]: (level, share).
+        """
+        raise NotImplementedError
 
     def price_odds(self, inputs: np.ndarray) -> np.ndarray:
         """
-        Give the log-odds of each row's price: the chance 1 - k x its gap.
-
-        The rule of config.time_series_profit_prob for many rows at once: a
-        gap below 0 counts as 0. A row with no gap gets the usual one.
+        Give each row's starting value: 0, an even chance, unless a class says otherwise.
 
         Args:
             inputs (np.ndarray): Rows in the columns' order.
@@ -381,9 +411,7 @@ class PriceStart(_SavedPart):
         Returns:
             np.ndarray: float64 log-odds, every one a number.
         """
-        gap = np.asarray(inputs[:, list(self.columns).index(GAP_COLUMN)], dtype=np.float64)
-        gap = np.where(np.isfinite(gap), gap, self.usual_gap)
-        return log_odds(1.0 - self.k * np.maximum(gap, 0.0))
+        return np.zeros(len(inputs))
 
     def own_odds(self, inputs: np.ndarray, price: np.ndarray) -> np.ndarray:
         """
@@ -399,16 +427,17 @@ class PriceStart(_SavedPart):
         """
         if not len(inputs):
             return np.zeros(0)
-        given = {} if self.start is None else {self.start: price}
+        start = getattr(self, "start", None)
+        given = {} if start is None else {start: price}
         return log_odds(self.model.predict_proba(inputs, **given)[:, 1])
 
     def fit(self, inputs: np.ndarray, paid: np.ndarray, votes: np.ndarray | None = None,
-            events: np.ndarray | None = None) -> "PriceStart":
+            events: np.ndarray | None = None) -> "LastStepModel":
         """
         Fit the last step on rows of events the model did not learn from. The model stays as it is.
 
         Args:
-            inputs (np.ndarray): The rows; none leaves every forecast the price.
+            inputs (np.ndarray): The rows; none leaves the step unfitted.
             paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
             votes (np.ndarray | None): How much each row counts; None counts
                 every row alike.
@@ -416,33 +445,32 @@ class PriceStart(_SavedPart):
                 its own.
 
         Returns:
-            PriceStart: Itself.
+            LastStepModel: Itself.
         """
         price = self.price_odds(inputs)
         return self.fit_to(price, self.own_odds(inputs, price), paid, votes, events)
 
     def fit_to(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray,
                votes: np.ndarray | None = None, events: np.ndarray | None = None
-               ) -> "PriceStart":
+               ) -> "LastStepModel":
         """
         Fit the last step on forecasts already made, by this model or by others built like it.
 
         Args:
-            price (np.ndarray): Each row's price, in log-odds.
+            price (np.ndarray): Each row's starting value, in log-odds.
             own (np.ndarray): Each row's own forecast, in log-odds.
             paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
             votes (np.ndarray | None): As in fit.
             events (np.ndarray | None): As in fit.
 
         Returns:
-            PriceStart: Itself.
+            LastStepModel: Itself.
         """
         paid = np.asarray(paid)
         votes = np.ones(len(paid)) if votes is None else votes
         events = np.arange(len(paid)) if events is None else events
-        self.level_, self.share_ = fit_last_step(price, own, paid, votes, events)
+        self.level_, self.share_ = self._find(price, own, paid, votes, events)
         self.events_ = int(len(np.unique(events))) if len(np.unique(paid)) == 2 else 0
-        self.gap_place_ = list(self.columns).index(GAP_COLUMN)
         self._fitted_on(len(self.columns))
         return self
 
@@ -462,7 +490,7 @@ class PriceStart(_SavedPart):
 
     def problem_with(self, columns: Sequence[str]) -> str | None:
         """
-        Check that a model file lists the columns this model was built on, the gap in its place.
+        Check that a model file lists the columns this model was built on, in order.
 
         Args:
             columns (Sequence[str]): The columns the file lists.
@@ -473,6 +501,107 @@ class PriceStart(_SavedPart):
         """
         if list(self.columns) != list(columns):
             return "was built on other columns, or the same ones in another order, than the file lists"
-        if columns[self.gap_place_] != GAP_COLUMN:
-            return f"looks for the price gap in the column {columns[self.gap_place_]}"
         return None
+
+
+class EveryEvent(LastStepModel):
+    """
+    A fitted model calibrated on every event it learned from.
+
+    In log-odds a forecast is a level + a slope x the model's own
+    (fit_level_and_slope; share_ holds the slope). The two are fitted with
+    fit_to on forecasts made by other models built like this one, each for
+    events it had not learned from, so this model can learn from every event.
+
+    Args:
+        model (Any): The fitted model (a scikit-learn pipeline, or an XGBoost
+            classifier).
+        columns (Sequence[str]): The columns of a row, in order.
+    """
+
+    def __init__(self, model: Any = None, columns: Sequence[str] = ()) -> None:
+        self.model = model
+        self.columns = columns
+
+    def _find(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray, votes: np.ndarray,
+              events: np.ndarray) -> tuple[float, float]:
+        """The level and the slope (LastStepModel._find); events and price are not needed."""
+        return fit_level_and_slope(own, paid, votes)
+
+
+class PriceStart(LastStepModel):
+    """
+    A fitted model held close to Kalshi's own price by a last step.
+
+    The price is the chance the month's single k gives the pair: 1 - k x its
+    gap. In log-odds a forecast is the price + a level + a share of the
+    model's difference from the price, the two found by fit_last_step on
+    events the model did not learn from. Without such events both are 0 and
+    every forecast is the price.
+
+    The final order of the pairs never goes against both the price and the
+    model: of two rows with one price, the one the model likes more is never
+    ranked lower.
+
+    Args:
+        model (Any): The fitted model (a scikit-learn pipeline, or an XGBoost
+            classifier).
+        columns (Sequence[str]): The columns of a row, in order; one is
+            GAP_COLUMN.
+        k (float): The k of the pairs the model learned from, 0 to 1.
+        usual_gap (float): Their average gap, in dollars, used for a row that
+            has none.
+        start (str | None): For a model that learned what to add to the price:
+            the keyword its predict_proba takes the price by. None for a
+            model that reads the columns alone.
+
+    Attributes:
+        gap_place_ (int): Where GAP_COLUMN is among the columns.
+    """
+
+    def __init__(self, model: Any = None, columns: Sequence[str] = (), k: float = 1.0,
+                 usual_gap: float = 0.0, start: str | None = None) -> None:
+        self.model = model
+        self.columns = columns
+        self.k = k
+        self.usual_gap = usual_gap
+        self.start = start
+
+    def _find(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray, votes: np.ndarray,
+              events: np.ndarray) -> tuple[float, float]:
+        """The level and the share that past events support (LastStepModel._find)."""
+        self.gap_place_ = list(self.columns).index(GAP_COLUMN)
+        return fit_last_step(price, own, paid, votes, events)
+
+    def price_odds(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Give the log-odds of each row's price: the chance 1 - k x its gap.
+
+        The rule of config.time_series_profit_prob for many rows at once: a
+        gap below 0 counts as 0. A row with no gap gets the usual one.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: float64 log-odds, every one a number.
+        """
+        gap = np.asarray(inputs[:, list(self.columns).index(GAP_COLUMN)], dtype=np.float64)
+        gap = np.where(np.isfinite(gap), gap, self.usual_gap)
+        return log_odds(1.0 - self.k * np.maximum(gap, 0.0))
+
+    def problem_with(self, columns: Sequence[str]) -> str | None:
+        """
+        Check that a model file lists this model's columns, with the gap where it looks for it.
+
+        Args:
+            columns (Sequence[str]): The columns the file lists.
+
+        Returns:
+            str | None: What is wrong, to follow "the model in <file>"; None
+                when nothing is.
+        """
+        problem = super().problem_with(columns)
+        if problem is None and columns[self.gap_place_] != GAP_COLUMN:
+            return f"looks for the price gap in the column {columns[self.gap_place_]}"
+        return problem

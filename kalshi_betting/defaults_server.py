@@ -1127,9 +1127,9 @@ _DAYS_FACTS = ("A group with fewer than {needed} settled pairs, or none that los
 
 # The confirmation page's view of the model a proposal in model mode trades
 # with (_model_section_html): its heading, one row per fact (label, then the
-# words; {first} is the first tested month, {cal} the groups kept back to
-# calibrate it), and what it says instead of the scores when the models
-# folder's list no longer names the file
+# words; {first} is the first tested month, {cal} the groups that calibrated
+# it), and what it says instead of the scores when the models folder's list no
+# longer names the file
 _MODEL_SECTION_HEADING = "Model to trade with"
 _MODEL_FACT_KIND = "Kind"
 _MODEL_FACT_FILE = "File"
@@ -1150,6 +1150,8 @@ _MODEL_FACT_TRAINING = "Learned from"
 _MODEL_FACT_TRAINING_TEXT = "{pairs} pairs on {events} events"
 _MODEL_FACT_CALIBRATED = "Calibrated"
 _MODEL_FACT_CALIBRATED_YES = "yes, on {cal} events kept back from its first fit"
+_MODEL_FACT_CALIBRATED_ALL = ("yes, on all {cal} events, each forecast by models that had not "
+                              "learned from it")
 _MODEL_FACT_CALIBRATED_NO = "no"
 _MODEL_UNLISTED = ("The models folder's list of trained model files no longer names this "
                    "file, so the data it learned from and how its kind scored cannot be "
@@ -4145,10 +4147,10 @@ def _model_section_html(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str:
     list (exactly this kind, file and fingerprint), how its kind scored when
     tested month by month (how many months and from when, its accuracy
     ratio and Brier score with what each number means, the hours they
-    count) and what the file learned from (pairs, events, and whether part
-    was kept back to calibrate it), with a line under the table saying the
-    scores are its kind's: each tested month was scored by a model of this
-    kind that learned only from the months before it. A pin the list no
+    count) and what the file learned from (pairs, events, and which of them
+    calibrated it: some kept back, or every one), with a line under the
+    table saying the scores are its kind's: each tested month was scored by a
+    model of this kind that learned only from the months before it. A pin the list no
     longer names gets its kind, file and fingerprint and a line saying the
     rest cannot be shown.
 
@@ -4189,8 +4191,10 @@ def _model_section_html(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str:
         months = (_MODEL_FACT_NO_MONTHS if entry.first_month is None
                   else _MODEL_FACT_MONTHS_TEXT.format(
                       count=entry.tested_months, first=f"{entry.first_month:%B %Y}"))
-        calibrated = (_MODEL_FACT_CALIBRATED_YES.format(cal=f"{entry.calibration_events:,}")
-                      if entry.calibrated else _MODEL_FACT_CALIBRATED_NO)
+        yes = (_MODEL_FACT_CALIBRATED_ALL if entry.calibrated_on_every_event
+               else _MODEL_FACT_CALIBRATED_YES)
+        calibrated = (yes.format(cal=f"{entry.calibration_events:,}") if entry.calibrated
+                      else _MODEL_FACT_CALIBRATED_NO)
         rows += [(_MODEL_FACT_MONTHS, months),
                  (_MODEL_FACT_ACCURACY, score(entry.accuracy_ratio, _MODEL_FACT_ACCURACY_TEXT)),
                  (_MODEL_FACT_BRIER, score(entry.brier_score, _MODEL_FACT_BRIER_TEXT)),

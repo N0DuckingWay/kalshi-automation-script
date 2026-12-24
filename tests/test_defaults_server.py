@@ -5823,6 +5823,14 @@ class TestModelConfirmation:
             ("Brier score", "0.150 (0 is perfect)"), ("Test hours", "1,000"),
             ("Learned from", "50 pairs on 10 events"),
             ("Calibrated", "yes, on 3 events kept back from its first fit")]
+        # A model that every event it learned from calibrated had none kept back
+        entry = _model_entry(_PIN)
+        entry["training"]["calibration_events"] = entry["training"]["events"]
+        _write_manifest(entry)
+        every = _get(_app(), "/confirm?" + _model_query(_MODEL_FULL_BASE)).body
+        assert _model_facts(every)[-1] == (
+            "Calibrated",
+            "yes, on all 10 events, each forecast by models that had not learned from it")
         assert html.escape(defaults_server._MODEL_UNLISTED) not in body
         # ... and the line under them saying the scores are its kind's, from
         # the month-by-month test, not this file's

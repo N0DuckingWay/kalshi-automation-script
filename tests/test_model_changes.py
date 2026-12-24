@@ -98,15 +98,26 @@ def price_models(price_rows, price_constants) -> dict[str, model_wrappers.PriceS
 def test_every_change_is_off_as_shipped():
     source = Path(config.__file__).read_text(encoding="utf-8")
     assert "\nMODEL_PRICE_START = False\n" in source
-    assert model_lab._constants_now().changes == ()
-    assert replace(model_lab._constants_now(), price_start=True).changes == ("price_start",)
-    assert set(config.MODEL_CHANGES) == {"price_start"}
+    assert '\nMODEL_CALIBRATION = "newest_events"\n' in source
+    off = model_lab._constants_now()
+    assert off.changes == ()
+    assert replace(off, price_start=True).changes == ("price_start",)
+    assert replace(off, calibration="all_events").changes == ("all_events",)
+    assert set(config.MODEL_CHANGES) == {"price_start", "all_events"}
 
 
 @pytest.mark.parametrize("value", [None, 1, "yes"])
 def test_a_switch_that_is_neither_on_nor_off_is_refused(monkeypatch, value):
     monkeypatch.setattr(config, "MODEL_PRICE_START", value)
     with pytest.raises(ValueError, match="MODEL_PRICE_START must be True or False"):
+        model_lab._constants_now()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("MODEL_CALIBRATION", "all"), ("MODEL_CALIBRATION", True), ("MODEL_CALIBRATION_FOLDS", 1)])
+def test_an_unknown_way_to_calibrate_is_refused(monkeypatch, name, value):
+    monkeypatch.setattr(config, name, value)
+    with pytest.raises(ValueError, match=f"{name} must be"):
         model_lab._constants_now()
 
 
@@ -333,6 +344,287 @@ def test_useless_models_give_the_price_back():
     assert abs(np.mean(extra)) < 0.01
 
 
+# ── Calibrating on every event ────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def facts(base_db) -> model_lab._Database:
+    """The made-up database's facts."""
+    conn = pair_db.open_read_only(base_db)
+    try:
+        return model_lab._read_database(conn, base_db)
+    finally:
+        conn.close()
+
+
+def _rows_with(path: Path, facts: model_lab._Database, constants: model_lab._Constants
+               ) -> model_lab._TrainingSet:
+    """The month's training rows, from facts a test may have changed."""
+    conn = pair_db.open_read_only(path)
+    try:
+        return model_lab._training_set(conn, facts, model_lab._plan(facts, _MONTH, constants),
+                                       constants)
+    finally:
+        conn.close()
+
+
+@pytest.fixture(scope="module")
+def every_constants() -> model_lab._Constants:
+    """The run's constants with every event calibrating the models."""
+    return replace(model_lab._constants_now(), calibration="all_events")
+
+
+@pytest.fixture(scope="module")
+def every_rows(base_db, facts, every_constants) -> model_lab._TrainingSet:
+    """The month's training rows, their events dealt into parts."""
+    return _rows_with(base_db, facts, every_constants)
+
+
+@pytest.fixture(scope="module")
+def every_models(every_rows, every_constants) -> dict[str, model_wrappers.EveryEvent]:
+    """Each kind of model, calibrated on every event."""
+    return {kind: model_lab._fit(kind, every_rows, every_constants)[0]
+            for kind in config.MODEL_KINDS}
+
+
+def _told_each_part(kind: str, training: model_lab._TrainingSet, constants: model_lab._Constants
+                    ) -> list[model_wrappers.LastStepModel]:
+    """The model that forecasts each part, trained as _fit trains it, then the final one."""
+    made, real = [], model_lab._own_model
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(model_lab, "_own_model",
+                        lambda *given: made.append(real(*given)) or made[-1])
+        model_lab._fit(kind, training, constants)
+    return made
+
+
+def test_the_events_are_dealt_out_by_their_newest_deadline(facts, every_constants):
+    """1, 2, 3, 4, 5, 1, 2 ... in the order of (newest later deadline, name), each event once."""
+    plan = model_lab._plan(facts, _MONTH, every_constants)
+    dealt = model_lab._deal_events(facts, plan, 5)
+    newest: dict[str, int] = {}
+    for pair in plan.pairs:
+        name = facts.groups[facts.group[pair]]
+        newest[name] = max(newest.get(name, 0), int(facts.deadline_b[pair]))
+    order = sorted(newest, key=lambda name: (newest[name], name))
+    assert len(order) == plan.events > 10
+    for place, name in enumerate(order):
+        assert dealt[facts.groups.index(name)] == place % 5
+    assert (np.delete(dealt, [facts.groups.index(name) for name in order]) == -1).all()
+
+
+def test_no_event_is_kept_back_and_every_one_calibrates(base_db, facts, every_rows,
+                                                        every_constants):
+    """The same rows as ever, every event counted, and no event in two parts."""
+    usual = _rows_with(base_db, facts, replace(every_constants, calibration="newest_events"))
+    np.testing.assert_array_equal(every_rows.inputs, usual.inputs)
+    np.testing.assert_array_equal(every_rows.pair, usual.pair)
+    assert usual.held.any() and usual.folds is None and usual.fold_k == ()
+    assert not every_rows.held.any() and every_rows.calibrated
+    assert every_rows.plan.calibration_events == every_rows.plan.events == usual.plan.events
+    assert every_rows.fold_k == (None,) * 5 and every_rows.month_k is None
+    for event in np.unique(every_rows.events):
+        assert len(set(every_rows.folds[every_rows.events == event])) == 1
+    assert set(every_rows.folds) == set(range(5))
+
+
+@pytest.mark.parametrize("price_start", [False, True])
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_a_parts_results_never_reach_the_model_that_forecasts_it(base_db, facts, every_constants,
+                                                                 kind, price_start):
+    """Its fill values, scaling, stopping point and k included; the other parts' models do change."""
+    constants = replace(every_constants, price_start=price_start)
+    plan = model_lab._plan(facts, _MONTH, constants)
+    first = model_lab._deal_events(facts, plan, 5)[facts.group] == 0
+    turned = replace(facts, paid=np.where(first, 1 - facts.paid, facts.paid).astype(np.int8))
+    before, after = (_rows_with(base_db, told, constants) for told in (facts, turned))
+    assert (before.paid != after.paid).tolist() == (before.folds == 0).tolist()
+    if price_start:
+        # The made-up k's are all held at 1; what they are made from is not
+        assert before.fold_k[0] == after.fold_k[0]
+        assert all(one.share_lost != other.share_lost for one, other in
+                   zip(before.fold_k[1:], after.fold_k[1:], strict=True))
+        assert before.month_k.share_lost != after.month_k.share_lost
+    told = _told_each_part(kind, before, constants), _told_each_part(kind, after, constants)
+    assert len(told[0]) == 6
+    # A part's own quotes never reach its model either
+    moved = before.inputs.copy()
+    moved[before.folds == 0] += 7.0
+    third = _told_each_part(kind, replace(before, inputs=moved), constants)[0]
+    rows = before.inputs[before.folds == 0]
+    price = told[0][0].price_odds(rows)
+    kept = told[0][0].own_odds(rows, price).tolist()
+    assert kept == told[1][0].own_odds(rows, price).tolist() == third.own_odds(rows, price).tolist()
+    for one, other in zip(told[0][1:], told[1][1:], strict=True):
+        assert one.own_odds(rows, price).tolist() != other.own_odds(rows, price).tolist()
+
+
+def test_each_part_is_forecast_from_the_price_of_the_others_k(base_db, facts, every_constants):
+    """The made-up pairs' own k's are all 1, so each part is given one of its own here."""
+    constants = replace(every_constants, price_start=True)
+    training = _rows_with(base_db, facts, constants)
+    ks = tuple(replace(k, k=0.5 + part / 10) for part, k in enumerate(training.fold_k))
+    made = _told_each_part("xgboost", replace(training, fold_k=ks), constants)
+    assert [model.k for model in made] == [*(k.k for k in ks), training.month_k.k]
+    assert [model.usual_gap for model in made] == [
+        *(k.mean_gap for k in ks), training.month_k.mean_gap]
+
+
+@pytest.mark.parametrize("price_start", [False, True])
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_the_last_step_is_fitted_on_every_parts_forecasts(base_db, facts, every_constants, kind,
+                                                          price_start):
+    """On all of them at once by their votes, and the final model learns from every row."""
+    constants = replace(every_constants, price_start=price_start)
+    training = _rows_with(base_db, facts, constants)
+    *parts, final = _told_each_part(kind, training, constants)
+    price, own = np.empty(len(training.paid)), np.empty(len(training.paid))
+    for part, model in enumerate(parts):
+        here = training.folds == part
+        price[here] = model.price_odds(training.inputs[here])
+        own[here] = model.own_odds(training.inputs[here], price[here])
+    expected = (model_wrappers.fit_last_step(price, own, training.paid, training.votes,
+                                             training.events) if price_start else
+                model_wrappers.fit_level_and_slope(own, training.paid, training.votes))
+    assert (final.level_, final.share_) == pytest.approx(expected)
+    assert final.events_ == training.plan.events
+    alone = model_lab._own_model(kind, training, np.ones(len(training.paid), dtype=bool),
+                                 training.month_k, constants)
+    start = final.price_odds(training.inputs)
+    assert final.own_odds(training.inputs, start).tolist() == alone.own_odds(
+        training.inputs, start).tolist()
+    assert model_lab._ranking(final) == "fixed"
+    assert model_lab._base_model(final) is final.model
+
+
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_the_forecast_is_a_level_and_a_slope_of_the_models_own(every_models, every_rows, kind):
+    model, inputs = every_models[kind], every_rows.inputs
+    low, high = config.MODEL_PROBABILITY_BOUNDS
+    own = np.clip(model.model.predict_proba(inputs)[:, 1].astype(np.float64), low, high)
+    odds = model.level_ + model.share_ * np.log(own / (1 - own))
+    np.testing.assert_allclose(model.predict_proba(inputs)[:, 1], 1 / (1 + np.exp(-odds)))
+    empty = np.full((2, inputs.shape[1]), np.nan, dtype=np.float32)
+    forecasts = model_live.forecast(model, empty)
+    assert np.isfinite(forecasts).all() and (0 < forecasts).all() and (forecasts < 1).all()
+
+
+def _forecasts_and_results(seed: int = 3) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Made-up log-odds, results that follow them at half their size, and weights."""
+    rng = np.random.default_rng(seed)
+    own = rng.normal(0.5, 1.5, 600)
+    return own, (rng.random(600) < 1 / (1 + np.exp(-0.5 * own - 0.4))).astype(np.int8), (
+        rng.uniform(0.2, 3.0, 600))
+
+
+def test_the_level_and_slope_make_the_weighted_misses_smallest():
+    own, paid, weight = _forecasts_and_results()
+    level, slope = model_wrappers.fit_level_and_slope(own, paid, weight)
+
+    def total(level, slope):
+        """The weighted log loss at one level and slope."""
+        chance = 1 / (1 + np.exp(-(level + slope * own)))
+        return -(weight * np.log(np.where(paid == 1, chance, 1 - chance))).sum()
+
+    best = total(level, slope)
+    for moved in ((level + 1e-3, slope), (level - 1e-3, slope), (level, slope + 1e-3),
+                  (level, slope - 1e-3)):
+        assert total(*moved) > best
+    # Nothing pulls the two, so how the weights are scaled or how often a row is copied is no matter
+    copied = model_wrappers.fit_level_and_slope(np.repeat(own, 10), np.repeat(paid, 10),
+                                                np.repeat(weight, 10))
+    assert copied == pytest.approx((level, slope), abs=1e-5)
+    assert model_wrappers.fit_level_and_slope(own, paid, weight * 40) == pytest.approx(
+        (level, slope), abs=1e-5)
+
+
+def test_the_slope_can_never_turn_the_order_around(every_rows, every_constants):
+    """Forecasts that were wrong throughout keep a slope of 0.1, and the log says so."""
+    own, paid, weight = _forecasts_and_results()
+    level, slope = model_wrappers.fit_level_and_slope(-own, paid, weight)
+    assert slope == model_wrappers.LEAST_SLOPE == 0.1 and np.isfinite(level)
+    model = model_wrappers.EveryEvent(None, ("a",))
+    model.fit_to(np.zeros(len(own)), -own, paid, weight)
+    assert "slope 0.10, the least allowed" in model_lab._change_text(model)
+    assert model_lab._ranking(model) == "fixed"
+    model.fit_to(np.zeros(len(own)), own, paid, weight)
+    assert "the least allowed" not in model_lab._change_text(model)
+    assert "fitted on 600 events" in model_lab._change_text(model)
+
+
+def _same_rows(one: model_lab._TrainingSet, other: model_lab._TrainingSet) -> bool:
+    """Whether two training sets would train the same model."""
+    return (one.digest == other.digest and one.calibrated == other.calibrated
+            and one.held.tolist() == other.held.tolist() and one.folds is other.folds is None
+            and one.why_uncalibrated == other.why_uncalibrated
+            and one.plan.calibration_events == other.plan.calibration_events)
+
+
+@pytest.mark.parametrize("price_start", [False, True])
+def test_a_month_whose_parts_hold_one_outcome_does_as_before(base_db, facts, every_constants,
+                                                             caplog, price_start):
+    """Only the first part's pairs lost, so its model would have nothing to tell apart."""
+    constants = replace(every_constants, price_start=price_start)
+    plan = model_lab._plan(facts, _MONTH, constants)
+    first = model_lab._deal_events(facts, plan, 5)[facts.group] == 0
+    turned = replace(facts, paid=(~first).astype(np.int8))
+    with caplog.at_level("INFO", logger=model_lab.logger.name):
+        training = _rows_with(base_db, turned, constants)
+    assert _same_rows(training, _rows_with(
+        base_db, turned, replace(constants, calibration="newest_events")))
+    assert "outside part 1 of its events hold one outcome only" in caplog.text
+    if price_start:
+        # The last step of a model started from the price is then fitted on the newest events
+        model, _ = model_lab._fit("logit", training, constants)
+        assert model.events_ == len(set(training.events[training.held].tolist())) > 0
+
+
+def test_a_month_with_too_few_events_does_as_before(base_db, facts, every_constants, caplog):
+    constants = replace(every_constants, min_calibration_events=1_000)
+    with caplog.at_level("INFO", logger=model_lab.logger.name):
+        training = _rows_with(base_db, facts, constants)
+    assert not training.calibrated and not training.held.any() and training.folds is None
+    assert _same_rows(training, _rows_with(
+        base_db, facts, replace(constants, calibration="newest_events")))
+    assert "too few event groups" in caplog.text
+
+
+def test_a_part_with_no_price_gap_outside_it_does_as_before(base_db, facts, every_constants,
+                                                            monkeypatch, caplog):
+    real = model_lab._plan_k
+
+    def none_for_some(conn, db, pairs, *rest):
+        """No k for a part; the month's own as ever."""
+        found = real(conn, db, pairs, *rest)
+        whole = len(pairs) == len(model_lab._plan(db, _MONTH, every_constants).pairs)
+        return found if whole else replace(found, mean_gap=None)
+
+    monkeypatch.setattr(model_lab, "_plan_k", none_for_some)
+    with caplog.at_level("INFO", logger=model_lab.logger.name):
+        training = _rows_with(base_db, facts, replace(every_constants, price_start=True))
+    assert training.folds is None and training.held.any()
+    assert "no pair outside part 1 of its events has a price gap" in caplog.text
+
+
+def test_weights_average_1_over_the_rows_each_model_learns_from(base_db, facts, every_constants,
+                                                                monkeypatch):
+    """With one vote per pair, whichever part is left out."""
+    from xgboost import XGBClassifier
+    constants = replace(every_constants, row_weights="pair_planned")
+    training = _rows_with(base_db, facts, constants)
+    # The made-up pairs all have one life, so one weight; real ones differ
+    weights = np.random.default_rng(0).uniform(0.2, 3.0, len(training.paid)) * (
+        1 + training.folds)
+    training = replace(training, weights=weights / weights.mean())
+    seen, real = [], XGBClassifier.fit
+    monkeypatch.setattr(XGBClassifier, "fit", lambda self, *given, **named: (
+        seen.append(named["sample_weight"]), real(self, *given, **named))[1])
+    model_lab._fit("xgboost", training, constants)
+    assert [len(weights) for weights in seen] == [
+        *(int((training.folds != part).sum()) for part in range(5)), len(training.paid)]
+    for weights in seen:
+        assert weights.mean() == pytest.approx(1.0) and weights.std() > 0.1
+
+
 # ── The logistic regression that starts from a value ──────────────────────────
 
 def _logit_rows(seed: int = 1) -> tuple[np.ndarray, ...]:
@@ -411,6 +703,21 @@ def test_a_models_key_covers_what_starting_from_the_price_adds(price_rows, price
     assert key(replace(price_rows, votes=votes, month_k=None), off) == keys[1]
 
 
+def test_a_models_key_covers_what_calibrating_on_every_event_adds(every_rows, every_constants):
+    """The choice, each event's part and each part's k; a month that did as before has a key of its own."""
+    def key(training=every_rows, constants=every_constants):
+        """The month's logit key."""
+        return model_lab._model_key("logit", "2026-08", training, constants, {})
+
+    k = model_lab.MonthlyK(0.8, 0.2, 0.16, 40, 900)
+    ks = replace(every_rows, fold_k=(k,) * 5)
+    keys = [key(), key(constants=replace(every_constants, calibration="newest_events")),
+            key(replace(every_rows, folds=(every_rows.folds + 1) % 5)), key(ks),
+            key(replace(ks, fold_k=(replace(k, k=0.7), *ks.fold_k[1:]))),
+            key(replace(every_rows, folds=None, fold_k=()))]
+    assert len(set(keys)) == len(keys)
+
+
 # ── A whole run, its files and a live run's loading of them ───────────────────
 
 # Trains as "python3 -m kalshi_betting.model_lab" does, after making the settings small
@@ -458,6 +765,15 @@ def price_run(base_db, tmp_path_factory) -> tuple[Path, str]:
     return folder / "models", (folder / "lab.log").read_text()
 
 
+@pytest.fixture(scope="module")
+def every_run(base_db, tmp_path_factory) -> tuple[Path, str]:
+    """The same for models calibrated on every event."""
+    folder = tmp_path_factory.mktemp("every_run")
+    _python(_TRAIN, json.dumps({**_SMALL, "MODEL_CALIBRATION": "all_events"}), folder / "lab.log",
+            base_db, folder / "models")
+    return folder / "models", (folder / "lab.log").read_text()
+
+
 def _finals(folder: Path) -> list[tuple[str, str, str]]:
     """Each final model's kind, file and SHA-256, from the manifest."""
     manifest = json.loads((folder / config.MODEL_MANIFEST_FILENAME).read_text())
@@ -481,10 +797,30 @@ def test_a_run_trains_every_kind_and_says_what_was_on(price_run, base_db):
     assert log.count("starts from the price (k 1.000") == len(months) + len(finals)
 
 
-def test_a_live_run_loads_each_kind_without_the_training_code(price_run, tmp_path):
+def test_a_run_calibrates_on_every_event_and_says_so(every_run, monkeypatch):
+    import joblib
+    folder, log = every_run
+    monkeypatch.setattr(config, "MODELS_DIR", folder)
+    entries = config.read_model_manifest()
+    assert {entry.kind for entry in entries} == set(config.MODEL_KINDS)
+    for entry in entries:
+        held = joblib.load(folder / entry.file)
+        assert held["changes"]["all_events"] == {"version": "all-events-1", "parts": 5,
+                                                 "k": [None] * 5}
+        assert isinstance(held["model"], model_wrappers.EveryEvent)
+        assert entry.calibrated_on_every_event
+        assert entry.calibration_events == entry.training_events == held["model"].events_ > 0
+    months = [joblib.load(path) for path in
+              (folder / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib")]
+    dealt = [held for held in months if held["changes"]["all_events"]["parts"] == 5]
+    assert dealt and log.count("on every event (level") == len(dealt) + len(entries)
+
+
+@pytest.mark.parametrize("run", ["price_run", "every_run"])
+def test_a_live_run_loads_each_kind_without_the_training_code(run, request, tmp_path):
     """In a process that never imported model_lab, with the same forecasts."""
     import joblib
-    folder, _ = price_run
+    folder, _ = request.getfixturevalue(run)
     finals = _finals(folder)
     width = max(len(joblib.load(folder / file)["columns"]) for _, file, _ in finals)
     rng = np.random.default_rng(5)

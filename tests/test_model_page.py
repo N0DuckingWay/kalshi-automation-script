@@ -1239,6 +1239,15 @@ class TestLowerSections:
         for what in config.MODEL_CHANGES.values():
             assert f"Switched on when these models were trained: {what}" in section
 
+    def test_the_page_says_which_events_calibrate_the_models(self, tmp_path, pages):
+        assert "It is calibrated on its newest events, then" in _section(pages["band"], "notes")
+        results = fx.model_results(saved="band")
+        results.changes = ("all_events",)
+        page = _build(tmp_path / "x.html", results)
+        assert "It is calibrated on every event it learned from, then" in _section(page, "notes")
+        assert ("Calibration events are every event it learned from (or, in a month with too few, "
+                "the newest ones" in _notes(_section(page, "months"))[0])
+
     def test_the_final_model_files_are_listed_and_not_said_to_trade(self, pages):
         results = fx.model_results(saved="band")
         section = _section(pages["band"], "notes")

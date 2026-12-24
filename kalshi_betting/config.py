@@ -1927,7 +1927,10 @@ MODEL_PRICE_START = False
 # and the Models page know them by, each with what it does in plain words
 MODEL_CHANGES: dict[str, str] = {
     "price_start": "Each forecast starts from Kalshi's own price for the pair and moves toward "
-                   "the model's own chance only as far as events it had not learned from support."}
+                   "the model's own chance only as far as events it had not learned from support.",
+    "all_events": "Each model is calibrated on every event it learned from, not only the newest: "
+                  "the events are dealt into five parts, and each part is forecast by a model "
+                  "that learned from the other four."}
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings
@@ -1953,7 +1956,17 @@ MODEL_MIN_ONEHOT_EVENTS = 5
 # its newest ones, which it never learned from. The newest groups are kept
 # back until they hold at least 20% of the month's pairs and at least 30
 # groups; with too few groups the month's model learns from them all and is
-# not calibrated
+# not calibrated. MODEL_CALIBRATION picks the events:
+#   newest_events: as above, the shipped choice
+#   all_events: every one of them. The month's events are dealt into
+#     MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a model that
+#     learned from the other four, and the month's model is calibrated on all
+#     those forecasts and then learns from every event. It trains six models
+#     in place of one, and gives every model a new key. A month whose events
+#     cannot be dealt out so does as newest_events
+MODEL_CALIBRATION = "newest_events"
+MODEL_CALIBRATION_CHOICES: tuple[str, ...] = ("newest_events", "all_events")
+MODEL_CALIBRATION_FOLDS = 5
 MODEL_CALIBRATION_SHARE = 0.20
 MODEL_MIN_CALIBRATION_EVENTS = 30
 # The seed every model and every random choice of training starts from (any
@@ -6254,8 +6267,10 @@ class ModelEntry:
         test_hours (int): How many test hours those two scores count.
         training_pairs (int): How many pairs the file learned from.
         training_events (int): How many event groups those pairs are on.
-        calibration_events (int): How many of those groups were kept back
-            from its first fit to calibrate it; 0 when it was not calibrated.
+        calibration_events (int): How many of those groups calibrated it:
+            those kept back from its first fit, or every one of them when it
+            was trained with MODEL_CALIBRATION at "all_events"; 0 when it was
+            not calibrated.
         calibrated (bool): Whether it was calibrated on those groups.
     """
     kind: str
@@ -6273,6 +6288,11 @@ class ModelEntry:
     training_events: int
     calibration_events: int
     calibrated: bool
+
+    @property
+    def calibrated_on_every_event(self) -> bool:
+        """Whether every event it learned from calibrated it: groups kept back are never them all."""
+        return self.calibrated and self.calibration_events == self.training_events
 
 
 def model_entry_to_json(entry: ModelEntry) -> dict:
