@@ -309,10 +309,12 @@ def test_a_row_without_a_forecast_is_averaged_again(base_db, average_run, folder
     assert set(after) == set(before)
     for row, chances in after.items():
         assert chances[AVERAGE] == _mean(chances[one] for one in FOUR)
-        if row in redone:
-            assert chances == pytest.approx(before[row], abs=1e-5)
-        else:
-            assert chances == before[row]
+        for one, chance in chances.items():
+            if row in redone and kind == "logit" and one in ("logit", AVERAGE):
+                # These seven are all so close to 1 that rounding moves them far less than this
+                assert chance == pytest.approx(before[row][one], abs=1e-8)
+            else:
+                assert chance == before[row][one]
 
 
 def test_a_change_to_one_model_gives_a_new_average(base_db, average_run, folder, monkeypatch):
