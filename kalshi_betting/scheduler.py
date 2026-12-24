@@ -20,13 +20,17 @@ Dependencies:
     subprocess's exit code to a distinct log level/message rather than
     treating every nonzero code identically — and read_saved_live_defaults,
     which _check_live_defaults reads once at daemon start, with
-    check_model_pin and MODEL_NAMES for saved defaults in model mode. Imports run_lock,
+    check_model_pin and MODEL_NAMES for saved defaults in model mode. Also
+    reads the hourly data pull's settings and file names from config when it
+    uses them. Imports run_lock,
     whose holder record names the run that stopped a scheduled run with
     EXIT_RUN_IN_PROGRESS. Spawns kalshi_betting.main as a
     subprocess (via sys.executable, in a session of its own) rather than
     importing it directly, to isolate run-time errors and capture
     stdout/stderr separately. Entry point for
-    `python3 -m kalshi_betting.scheduler`.
+    `python3 -m kalshi_betting.scheduler`. It starts kalshi_betting.data_pull
+    the same way after a successful run, when config.HOURLY_DATA_PULL_ENABLED
+    is on (_start_data_pull), and never imports it.
 
     Each run it starts is recorded in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME and
     writes its result beside the record (main.py --result-file); the
@@ -154,6 +158,15 @@ Notes:
     something else (the dashboard's Run tab, or by hand), not by this
     scheduler.
 
+    Data pulls: with config.HOURLY_DATA_PULL_ENABLED on (read when the daemon
+    starts, so a change needs a restart), a run that ended with exit code 0 is
+    followed by one hourly data pull, a separate program that saves settled
+    markets for the backtest and places no trades. It starts once the run is
+    recorded, and not at all when a stop is held. The scheduler does not wait
+    for it: it looks at how the last one ended only when it is about to start
+    the next, and stops one that is still running then. Nothing about a pull
+    can stop the daemon or change a run's record (_start_data_pull).
+
     Subprocess quirks: TimeoutExpired's .stdout/.stderr are bytes even with
     text=True, so _decode() normalizes both before logging; an OSError from
     starting the run (subprocess.Popen: a missing interpreter, a fork
@@ -181,7 +194,7 @@ from typing import Any
 
 import schedule
 
-from . import run_lock
+from . import config, run_lock
 from .config import (
     EXIT_NO_TRADEABLE_SHARDS,
     EXIT_OK,
@@ -245,6 +258,14 @@ _HOST_CLOCK_POLL_DAYS = 2
 # _host_clock_keeps_runs()' last answer (None before its first call), so it
 # logs only when the answer changes, not on every poll.
 _host_clock_kept: bool | None = None
+
+# The hourly data pull started last (_start_data_pull), or None before the
+# first one and after one that could not be started.
+_data_pull: subprocess.Popen | None = None
+
+# How much of what a failed data pull printed goes into this daemon's log, in
+# characters from the end.
+_PRINTED_ERRORS_LOGGED = 2000
 
 
 def _state_file_path() -> Path:
@@ -1417,6 +1438,70 @@ def _skipped_run_due_at(slot: datetime) -> str | None:
         return None
 
 
+def _check_last_data_pull(pull: subprocess.Popen) -> None:
+    """
+    Log a WARNING if the last data pull failed, and stop it if it still runs.
+
+    A pull ends itself after config.DATA_PULL_TIME_LIMIT_SECONDS, long before
+    the next one is due, so one still running is stuck. It only reads from
+    Kalshi and puts whole files in place, so killing it loses nothing but
+    its unfinished download. The wait for it to end is
+    config.DATA_PULL_KILL_WAIT_SECONDS at most.
+
+    Args:
+        pull (subprocess.Popen): The pull, as _start_data_pull started it.
+    """
+    ended = pull.poll()
+    if ended is None:
+        pull.kill()
+        try:
+            pull.wait(timeout=config.DATA_PULL_KILL_WAIT_SECONDS)
+            stopped = "it was stopped"
+        except subprocess.TimeoutExpired:
+            stopped = "it has been told to stop but has not yet"
+        logging.warning("The last data pull (process %d) was still running: %s", pull.pid, stopped)
+    elif ended != 0:
+        try:
+            printed = config.DATA_PULL_ERRORS_FILE.read_text(errors="replace")
+        except OSError:
+            printed = ""
+        logging.warning(
+            "The last data pull failed (exit %d); %s says why. Live runs are not affected.%s",
+            ended, config.DATA_PULL_LOG_FILE.name,
+            f" It printed:\n{printed[-_PRINTED_ERRORS_LOGGED:]}" if printed else "")
+
+
+def _start_data_pull() -> None:
+    """
+    Start one hourly data pull (data_pull.py), if config.HOURLY_DATA_PULL_ENABLED is on.
+
+    run_job() calls this last, after a run that ended with exit code 0 has
+    been recorded. The pull is a program of its own, in a session of its own:
+    the scheduler does not wait for it, reads nothing from it, and goes back
+    to its schedule. Whatever goes wrong here is one WARNING, never an error
+    in the scheduler.
+    """
+    global _data_pull
+    if not config.HOURLY_DATA_PULL_ENABLED:
+        return
+    try:
+        last, _data_pull = _data_pull, None
+        if last is not None:
+            _check_last_data_pull(last)
+        # What the pull prints as it crashes; its own log is a separate file.
+        # The file starts empty, and the pull keeps it open after this block
+        with open(config.DATA_PULL_ERRORS_FILE, "wb") as errors:
+            _data_pull = subprocess.Popen(
+                [sys.executable, "-m", "kalshi_betting.data_pull"],
+                cwd=str(PROJECT_ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=errors, start_new_session=True)
+        logging.info("Started a data pull (process %d); its log is %s",
+                     _data_pull.pid, config.DATA_PULL_LOG_FILE.name)
+    except Exception as exc:
+        logging.warning("Could not start a data pull (%s: %s). Live runs are not affected",
+                        type(exc).__name__, exc)
+
+
 def run_job(retries: int = 0) -> None:
     """
     Execute a single production arbitrage bot run as an isolated subprocess.
@@ -1502,6 +1587,10 @@ def run_job(retries: int = 0) -> None:
     _guarded_job with on_error=schedule.CancelJob, so an attempt that RAISES
     still deregisters itself instead of becoming a recurring job that never
     advances the count (DR-59).
+
+    Last, once a run that ended with exit code 0 is recorded, and unless a
+    stop is held, it starts one hourly data pull when that setting is on
+    (_start_data_pull, which never raises and does not wait for the pull).
 
     This function may raise: the slot CLAIM's _save_state() comes before the
     run starts, the finalizing _save_state() after it ends, and
@@ -1711,6 +1800,8 @@ def run_job(retries: int = 0) -> None:
             last_slot=slot, started_at=started_at,
             finished_at=datetime.now(), exit_code=end.exit_code, retries=retries,
         )
+        if end.exit_code == EXIT_OK and not held.signals:
+            _start_data_pull()
 
 
 def _blind_retry(retries: int) -> type[schedule.CancelJob]:

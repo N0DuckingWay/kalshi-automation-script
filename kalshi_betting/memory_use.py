@@ -19,9 +19,11 @@ Dependencies:
     Imports the standard library only. Imported by main.py (the live run's
     lines), backtester.py (the backtest's lines and the two of the pair
     database's list of potential pairs), pair_db.py (the pair database
-    writer's line) and model_lab.py (a training run's peak memory, in its
-    log and its results); it imports nothing from the project, so a live
-    module can use it without pulling in the backtest.
+    writer's line), data_pull.py (the hourly data pull's line), model_lab.py
+    (a training run's peak memory, in its log and its results), and step_log.py
+    and parallel.py (the peak memory of a backtest's steps and of its worker
+    processes); it imports nothing from the project, so a live module can use
+    it without pulling in the backtest.
 
 Notes:
     resource.getrusage reports ru_maxrss in BYTES on macOS and in KILOBYTES

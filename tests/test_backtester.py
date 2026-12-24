@@ -2721,6 +2721,21 @@ class TestPrefilterCacheTag:
         assert seen == ["checkpoint-v3-mon0900-America-Los_Angeles",
                         "checkpoint-v3-thu0930-America-Los_Angeles"]
 
+    @pytest.mark.parametrize("asked", [{}, {"latest_data": True}], ids=["as usual", "latest"])
+    def test_latest_data_reaches_the_market_download(self, monkeypatch, asked):
+        # A sweep and the pair database's list each hand it to their own download
+        seen = []
+
+        def fetch(*_a, **k):
+            seen.append(k["latest"])
+            return []
+
+        monkeypatch.setattr(backtester, "fetch_all_settled_markets", fetch)
+        backtester.run_backtest_sweep(MagicMock(), MagicMock(), date(2026, 1, 1), sweep=False,
+                                      **asked)
+        backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True, **asked)
+        assert seen == [bool(asked)] * 2
+
     def test_the_bare_version_is_read_only_by_the_tag_builder(self):
         # Any other reader of the bare version would name a corpus without its schedule
         tree = ast.parse(inspect.getsource(backtester))

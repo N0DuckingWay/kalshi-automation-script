@@ -3146,10 +3146,11 @@ class TestCorpusProvenanceHeader:
 
     def test_a_cache_that_could_not_be_brought_up_to_date_says_so(
             self, monkeypatch, tmp_path):
-        # An earlier day's cache served as it was after its extension failed
+        # A cache served as it was after bringing it up to date failed: from an
+        # earlier day, or from today itself under --latest-data
         line = self._corpus_line(self._page(monkeypatch, tmp_path,
                                             self._prov(from_cache=True, stale=True)))
-        assert ("(served as an earlier day&#x27;s cache: it could not be brought up "
+        assert ("(served as an earlier version: it could not be brought up "
                 "to date this run (see the log); --no-cache re-assembles it in full)"
                 ) in line
         assert "earlier today" not in line

@@ -21,7 +21,9 @@ Purpose:
 
     It also holds a second lock of the same kind for the scheduler daemon
     (config.SCHEDULER_LOCK_FILE, acquire_scheduler / scheduler_held /
-    scheduler_holder), so only one scheduler runs on this machine.
+    scheduler_holder), so only one scheduler runs on this machine, and a third
+    for the hourly data pull (config.DATA_PULL_LOCK_FILE, acquire_data_pull),
+    so only one pull at a time saves files into this checkout's cache.
 
 Dependencies:
     Imports config (the lock files' paths, the waits, and PROJECT_ROOT, which
@@ -30,7 +32,8 @@ Dependencies:
     scheduler lock while it runs; and defaults_server.py checks the live-run
     lock with held() before it offers a real-money run, naming the run in the
     way with holder(), and the scheduler lock with scheduler_held() before it
-    offers to start a scheduler.
+    offers to start a scheduler. data_pull.py takes its own lock, and asks
+    held() before each request, to stop when a live run is going.
 
 Notes:
     The lock is an flock on config.LIVE_RUN_LOCK_FILE, read at call time so
@@ -41,10 +44,10 @@ Notes:
     and start time, and what it is when the caller names it (the V2 probe
     does), for messages only: whether a run may trade is decided by
     the flock, never by the record. held() is for a caller that only wants
-    to know whether a run is trading (the defaults server): it takes a shared
-    lock and drops it at once. acquire() keeps retrying for
-    config.LIVE_RUN_LOCK_WAIT_SECONDS before it gives up, so such a momentary
-    check can never make a starting run stop. An flock belongs to one open
+    to know whether a run is trading (the defaults server, and the data pull
+    before each request): it takes a shared lock and drops it at once.
+    acquire() keeps retrying for config.LIVE_RUN_LOCK_WAIT_SECONDS before it
+    gives up, so such a momentary check can never make a starting run stop. An flock belongs to one open
     file, so two opens of the lock file in one process also exclude each
     other, which is what lets the tests hold the lock in-process.
 """
@@ -172,6 +175,24 @@ def acquire_scheduler() -> int | None:
         OSError: When the lock file cannot be made, opened, locked or written.
     """
     return _acquire(config.SCHEDULER_LOCK_FILE)
+
+
+def acquire_data_pull() -> int | None:
+    """
+    Take the hourly data pull's own lock (config.DATA_PULL_LOCK_FILE); see _acquire.
+
+    data_pull.main() holds it while a pull works, so a second pull in the
+    same checkout finds it taken and does nothing. It has no bearing on
+    whether a live run may start.
+
+    Returns:
+        int | None: The open file descriptor holding the lock, or None when
+            another pull holds it.
+
+    Raises:
+        OSError: When the lock file cannot be made, opened, locked or written.
+    """
+    return _acquire(config.DATA_PULL_LOCK_FILE)
 
 
 def _acquire(path, what: str | None = None) -> int | None:

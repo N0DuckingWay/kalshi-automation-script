@@ -15,6 +15,7 @@ Options:
 ```bash
 python3 -m kalshi_betting.backtest --start-date 2023-01-01 --balance 50000   # start from $50,000 instead of the account's value (no balance read)
 python3 -m kalshi_betting.backtest --no-cache   # instead of reading the disk cache, put the assembled market list together again and fetch every candle again, and the same for the pair database's rebuild (its own market list and candles, so the candles of markets both use are fetched twice)
+python3 -m kalshi_betting.backtest --latest-data   # bring a market list put together earlier today up to the minute first (a second backtest on one UTC day otherwise reuses the first one's list); it replaces the saved list, which can stop another backtest still reading it; not with --no-cache
 python3 -m kalshi_betting.backtest --max-horizon-days 14
 python3 -m kalshi_betting.backtest --interval-discount 0.60   # override k for this run only
 python3 -m kalshi_betting.backtest --rank-by win-profit      # buy each Monday's pairs in order of what a win earns, as backtests did before 2026-12-23 (default: expected, the expected return on the money at risk; docs/claude/known-gotchas/pair-choice-and-k-by-days.md)
@@ -42,7 +43,7 @@ python3 -m kalshi_betting.backtest --workers 4               # simulate the dash
 python3 -m kalshi_betting.backtest --dashboard-only --no-resume  # rebuild the page from the last run, simulating every menu again even if an earlier build of it stopped partway (without --no-resume, --dashboard-only goes on from where that build stopped)
 python3 -m kalshi_betting.backtest --no-pair-data            # skip rebuilding the pair database (pair_data.sqlite), which every full run otherwise does before its sweep
 python3 -m kalshi_betting.backtest --no-models               # skip training the four models (and the replays of them that the Models page draws), which every full run otherwise does after the pair database's step and before its sweep
-python3 -m kalshi_betting.backtest --pair-data-only          # rebuild the pair database, then the Pairs page, and stop: no account read, no backtest, no backtest page, no Data page, no Models page (exit 0 when written, 1 when not; --no-cache and --no-pair-page are the only other flags it uses, and the others are still checked for a valid value, then ignored)
+python3 -m kalshi_betting.backtest --pair-data-only          # rebuild the pair database, then the Pairs page, and stop: no account read, no backtest, no backtest page, no Data page, no Models page (exit 0 when written, 1 when not; --no-cache, --latest-data and --no-pair-page are the only other flags it uses, and the others are still checked for a valid value, then ignored)
 python3 -m kalshi_betting.backtest --dashboard-only           # rebuild backtest_dashboard.html from the last full run, without running the backtest again
 python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalance-sweep   # the same, quickly: each --no-*-sweep flag drops that family from the saved run
 python3 -m kalshi_betting.backtest --dashboard-only --accept-changed-simulator        # rebuild even though the simulator's code changed since the run (see below)
@@ -65,7 +66,7 @@ rebuild takes as long as the run's own dashboard step; `--no-sell-sweep`, `--no-
 whose table the page's Per-category k Table section shows; the run simulated their four runs
 already, so no size-cap flag narrows them, and since a rebuild never removes `k_table.json`, an
 earlier one is left beside the page, while a rebuild whose saved run holds the four runs writes
-it again); and `--workers` applies. The flags that shape a run (`--start-date`, `--balance`, `--no-cache`,
+it again); and `--workers` applies. The flags that shape a run (`--start-date`, `--balance`, `--no-cache`, `--latest-data`,
 `--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`,
 `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 within" flags, `--no-pair-data`, `--pair-data-only` and `--no-models`) are refused with it; it never trains the models,
@@ -94,7 +95,7 @@ more than 5% of its markets (`config.PAIR_DATA_MAX_FAILED_SHARE`; most likely Ka
 limiting the requests), or a build that would keep fewer than 90% of the old file's pairs
 (`config.PAIR_DATA_MIN_KEPT_SHARE`). `--no-pair-data` skips the rebuild. `--pair-data-only`
 builds the two clients, reads the series listing, rebuilds the database and stops, exiting 0 when
-it was written and 1 when not; it uses no other flag but `--no-cache` (the others are still
+it was written and 1 when not; it uses no other flag but `--no-cache` and `--latest-data` (the others are still
 checked for a valid value, then ignored). `--no-cache` reaches the rebuild too: its market list is
 put together again in full and its candles fetched again, so the candles of markets both the
 rebuild and the backtest use are downloaded twice. No live run reads the database, and the
@@ -156,16 +157,18 @@ reported, as information, in the log and under the dashboard's "Period:" line.
 (`backtest_cache/settled_markets_*.jsonl.gz`) holds no market that settled after
 it was assembled, while the report's period always runs to today. A run on the
 UTC day the cache was assembled (or last extended) reuses it with no network
-call. A run on a later day extends it instead: one read of the archive cutoff,
+call, unless it is given `--latest-data`, which brings it up to the minute. A run
+on a later day always extends it: one read of the archive cutoff,
 then the live endpoint's settled days from the cache's last, partial day through
-today are fetched — reusing every day slice already on disk — and spliced in, in
+today are fetched — reusing every day slice already on disk, and today's
+markets so far when an [hourly data pull](scheduler.md#hourly-data-pull) saved them — and spliced in, in
 the order a fresh assembly gives, and only the new markets' event titles are
 resolved. A cache whose archive cutoff has since moved past its last day, one
 that records no cutoff (assembled before that was recorded) and a legacy
 `settled_markets_*.json` are re-assembled in full; a failed cutoff read or a
 failed extension is a WARNING, and the cache is then served as it was. The log's
 closing lines and the dashboard's header say whether the corpus was assembled,
-extended, reused from earlier the same day, or served as an earlier day's cache
+extended, reused from earlier the same day, or served as an earlier version
 that could not be brought up to date. `--no-cache` still forces a full
 re-assembly. An extension costs every newly completed settled day once (an
 estimate, measured while combo markets were still read: an hour or two of
@@ -694,7 +697,8 @@ own completed slice to `backtest_cache/archive_days/` / `backtest_cache/live_day
 and then releases it, so the day slices cost no memory however many days the
 run spans. The current (partial) UTC day, which is never saved as a slice, is
 filtered as it arrives and written to a private temporary file that disappears
-with the run. The market records are never assembled in memory either: once
+with the run; when an [hourly data pull](scheduler.md#hourly-data-pull) saved the day so far, only what settled
+since is downloaded, and the list is the same as without that file. The market records are never assembled in memory either: once
 every slice is present, the slices are streamed off disk twice (once to count
 the markets and collect the event tickers whose titles are resolved, once to
 write every market into the assembled `settled_markets_*.jsonl.gz` cache), and

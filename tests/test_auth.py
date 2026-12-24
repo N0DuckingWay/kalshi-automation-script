@@ -51,16 +51,16 @@ Purpose:
 
 Dependencies:
     Imports the kalshi_betting.auth, kalshi_betting._http,
-    kalshi_betting.config, kalshi_betting.live_dashboard and
-    kalshi_betting.trader modules (build_client is called as
+    kalshi_betting.config, kalshi_betting.data_pull,
+    kalshi_betting.live_dashboard and kalshi_betting.trader modules (build_client is called as
     auth.build_client, and its _HandshakeCheckedConnection and
     _HandshakeCheckedPool are checked and built on; _http.time.sleep is
     patched in the retry tests; the retry counts are read from config, and
     auth.KALSHI_REQUEST_TIMEOUT_SECONDS is patched to make a stall short; the
     position reads trader._position_count and _position_count_once, the
-    unwind trader._rollback_no_leg, a whole pair through trader._execute_one
-    and the live dashboard's live_dashboard._with_timeouts run on the
-    scripted connections), make_spec from tests/test_trader.py, the
+    unwind trader._rollback_no_leg, a whole pair through trader._execute_one,
+    the live dashboard's live_dashboard._with_timeouts and the hourly data
+    pull's data_pull._gate run on the scripted connections), make_spec from tests/test_trader.py, the
     names verify_auth, read_account_balance, AccountBalance,
     _balance_cents_by_shard, _positions_value_cents and _dollar_str_to_cents
     from kalshi_betting.auth, TLSHandshakeError from kalshi_betting._http,
@@ -136,7 +136,7 @@ from urllib3.exceptions import SSLError as Urllib3SSLError
 from urllib3.util import Retry
 from urllib3.util import connection as urllib3_socket_connect
 
-from kalshi_betting import _http, auth, config, live_dashboard, trader
+from kalshi_betting import _http, auth, config, data_pull, live_dashboard, trader
 from kalshi_betting._http import TLSHandshakeError
 from kalshi_betting.auth import (
     AccountBalance,
@@ -1451,6 +1451,27 @@ class TestEveryRequestHasATimeLimit:
         assert [_limits(t) for t in wire.pool_timeouts] == [(4, 9, None)]
         assert wire.connect_timeouts == [4]
         assert wire.read_timeouts == [9]
+
+    def test_the_data_pull_can_read_but_never_send_an_order(
+        self, built_client, wire_for, monkeypatch,
+    ):
+        """Through the data pull's gate a read goes out with the pull's own limit, and no order or cancel does."""
+        monkeypatch.setattr(config, "DATA_PULL_REQUEST_TIMEOUT_SECONDS", (4, 9))
+        monkeypatch.setattr(config, "DATA_PULL_REQUEST_PAUSE_SECONDS", 0)
+        data_pull._gate(built_client, time.monotonic() + 60)
+        wire = wire_for(built_client, [_reply("200 OK", {"markets": [], "cursor": ""})])
+        _http.fetch_json_page(built_client.get_markets_without_preload_content, status="settled")
+        assert [_limits(t) for t in wire.pool_timeouts] == [(4, 9, None)]
+        assert wire.requests() == ["GET /trade-api/v2/markets?status=settled"]
+        for send in (
+            lambda: _http.signed_request_json(built_client, "POST", V2_ORDER_PATH,
+                                              body={"count": "1"}),
+            lambda: built_client.cancel_order_without_preload_content("an-order"),
+        ):
+            with pytest.raises(RuntimeError, match="only reads"):
+                send()
+        # Each call gives what was sent since the last one
+        assert wire.requests() == []
 
     def test_an_order_whose_reply_stalls_raises_after_one_send(self, built_client, wire_for, monkeypatch):
         """The POST goes out once, the reply never comes, and the limit ends the wait with no second send."""
