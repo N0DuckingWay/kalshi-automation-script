@@ -52,8 +52,8 @@ from kalshi_betting import backtester, config, dashboard, glossary, model_page, 
 
 from . import model_results_fixture as fx
 
-FORECAST_LABELS = ["Accuracy ratio", "Precision", "Recall", "Brier score", "Log loss",
-                   "Share paid"]
+FORECAST_LABELS = ["Accuracy ratio", "Precision", "Recall", "F1 score", "F0.5 score",
+                   "Brier score", "Log loss", "Share paid"]
 MONEY_LABELS = ["Trades", "Win rate", "Return", "End value", "Max drawdown", "Sharpe ratio",
                 "Sortino ratio"]
 ALL_LABELS = FORECAST_LABELS + MONEY_LABELS
@@ -178,7 +178,7 @@ def _three(value): return f"{value:.3f}"
 def _pct(value): return f"{value * 100:.1f}%"
 
 
-_FORECAST_WRITE = {"accuracy_ratio": _two, "precision": _pct, "recall": _pct,
+_FORECAST_WRITE = {"accuracy_ratio": _two, "precision": _pct, "recall": _pct, "f1": _pct, "f0_5": _pct,
                    "brier_score": _three, "log_loss": _three, "share_paid": _pct}
 
 
@@ -331,7 +331,7 @@ class TestPage:
             view = results.views[(month, row_set)]
             block = _blocks(pages["band"])[("view", month.isoformat(), row_set)]
             rows = _rows(block.html)
-            for row, key in zip(rows[1:7], config.MODEL_METRICS, strict=True):
+            for row, key in zip(rows[1:len(FORECAST_LABELS) + 1], config.MODEL_METRICS, strict=True):
                 for cell, column in zip(row[1:], view.columns, strict=True):
                     value, low, high = view.metrics[key][column]
                     if value is None:
@@ -357,7 +357,7 @@ class TestPage:
         # With no rows at all every forecast cell says so
         monday = _rows(_blocks(pages["band"])[("view", "2026-12-01", "monday")].html)
         assert all(cell.text == "n/a" and cell.title == "n/a: not enough rows"
-                   for row in monday[1:7] for cell in row[1:])
+                   for row in monday[1:len(FORECAST_LABELS) + 1] for cell in row[1:])
 
     @pytest.mark.parametrize("name, rates", [("band", None), ("band_rates", RATES)])
     @pytest.mark.parametrize("month", fx.MONTHS)
@@ -368,7 +368,7 @@ class TestPage:
             rows = _rows(_blocks(pages[name])[("view", month.isoformat(), row_set)].html)
             for index, column in enumerate(view.columns, start=1):
                 kpis = dashboard._point_kpis(view.replays[column], risk_free=rates)
-                got = [row[index].text for row in rows[7:]]
+                got = [row[index].text for row in rows[len(FORECAST_LABELS) + 1:]]
                 assert got == _expected_money(kpis), (month, row_set, column)
 
     def test_treasury_rates_change_the_ratios_but_not_the_rest(self, pages):
@@ -395,7 +395,7 @@ class TestPage:
         monkeypatch.setattr(dashboard, "_point_kpis", lambda point, *, risk_free=None: dict(flat))
         page = _build(tmp_path / "flat.html", fx.model_results(saved="band"))
         rows = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
-        got = {row[0].text: {c.text for c in row[1:]} for row in rows[7:]}
+        got = {row[0].text: {c.text for c in row[1:]} for row in rows[len(FORECAST_LABELS) + 1:]}
         assert got == {"Trades": {"0"}, "Win rate": {"n/a"}, "Return": {"0.0%"},
                        "End value": {"$1,000"}, "Max drawdown": {"n/a"},
                        "Sharpe ratio": {"n/a"}, "Sortino ratio": {"n/a"}}
@@ -407,7 +407,7 @@ class TestPage:
         monkeypatch.setattr(dashboard, "_point_kpis", lambda point, *, risk_free=None: dict(odd))
         page = _build(tmp_path / "odd.html", fx.model_results(saved="band"))
         rows = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
-        got = {row[0].text: {c.text for c in row[1:]} for row in rows[7:]}
+        got = {row[0].text: {c.text for c in row[1:]} for row in rows[len(FORECAST_LABELS) + 1:]}
         assert got == {"Trades": {"3"}, "Win rate": {"n/a"}, "Return": {"n/a"},
                        "End value": {"n/a"}, "Max drawdown": {"0.0%"},
                        "Sharpe ratio": {"n/a"}, "Sortino ratio": {"0.00"}}
@@ -654,7 +654,7 @@ class TestPage:
                                                  "Neural network"]
         assert all(row[1].text.endswith("its library could not be loaded.")
                    for row in rows[1:])
-        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]
+        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "tests", "notes"]
         # No menus, no charts, no script and no chart library
         assert "sel-from" not in page and "model-page-script" not in page
         assert "Plotly.newPlot" not in page and config.LIVE_DASHBOARD_PLOTLY_URL not in page
@@ -838,7 +838,8 @@ class TestCharts:
 
 # ─── The lower sections ───────────────────────────────────────────────────────
 
-_SECTION_IDS = ["compare", "price", "learned", "entry", "calibration", "inputs", "months", "notes"]
+_SECTION_IDS = ["compare", "choices", "price", "tests", "learned", "entry", "calibration",
+                "inputs", "months", "notes"]
 _ENTRY_SETS = [("all", "All pairs"), ("monday_eligible", "Open at a Monday 9am checkpoint"),
                ("short_lived", "Open only between checkpoints")]
 _MONTH_TEXT = {date(2026, 9, 1): "Sep 2026", date(2026, 10, 1): "Oct 2026",
@@ -1311,10 +1312,10 @@ class TestLowerSections:
     def test_each_change_to_training_that_was_on_is_named(self, tmp_path, pages):
         results = fx.model_results(saved="band")
         assert "Switched on when" not in pages["band"]
-        results.changes = tuple(config.MODEL_CHANGES)
+        results.changes = tuple(config.MODEL_TRAINING_CHANGES)
         assert not backtester.model_results_problems(results)
         section = html.unescape(_section(_build(tmp_path / "x.html", results), "notes"))
-        for what in config.MODEL_CHANGES.values():
+        for what in config.MODEL_TRAINING_CHANGES.values():
             assert f"Switched on when these models were trained: {what}" in section
 
     def test_the_page_says_which_events_calibrate_the_models(self, tmp_path, pages):
@@ -1333,6 +1334,14 @@ class TestLowerSections:
         section = _section(_build(tmp_path / "x.html", results), "notes")
         assert "Each pair counts about once, however many hours it was open, and" in section
         assert "Every row counts equally" not in section
+
+    @pytest.mark.parametrize("choice", config.MODEL_ROW_WEIGHT_CHOICES)
+    def test_the_page_says_how_much_each_row_counted(self, tmp_path, choice):
+        results = fx.model_results(saved="band")
+        results.changes = () if choice == "hour" else (choice,)
+        assert not backtester.model_results_problems(results)
+        section = html.unescape(_section(_build(tmp_path / "x.html", results), "notes"))
+        assert f"hours only. {config.MODEL_ROW_WEIGHT_NOTES[choice]}, and the rows" in section
 
     def test_the_final_model_files_are_listed_and_not_said_to_trade(self, pages):
         results = fx.model_results(saved="band")
@@ -1411,7 +1420,7 @@ class TestLowerSections:
         results.rules_replays = None
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
-        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]
+        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "tests", "notes"]
         assert "No month was tested" in _section(page, "compare")
         section = _section(page, "notes")
         assert "<li>" not in section
@@ -1786,7 +1795,7 @@ class TestNeverRaises:
 
     def test_a_failure_in_the_whole_build_gives_a_page_that_says_so(self, tmp_path, monkeypatch,
                                                                     caplog):
-        def boom(results, risk_free):
+        def boom(results, risk_free, reports):
             raise RuntimeError("nothing works")
         monkeypatch.setattr(model_page, "_render", boom)
         with caplog.at_level(logging.WARNING):
@@ -1794,6 +1803,180 @@ class TestNeverRaises:
         assert "The page could not be put together (RuntimeError: nothing works)." in \
             _visible_text(page)
         assert len(_warnings(caplog)) == 1
+
+
+# ─── Training choices ─────────────────────────────────────────────────────────
+
+_STALE = "These results are out of date"
+
+
+class TestTrainingChoices:
+    """The page sets how its models were trained beside today's settings, and
+    warns at the top when they differ."""
+
+    @staticmethod
+    def _choices(page: str) -> list[list[str]]:
+        """The rows of the choices table, without its header."""
+        return [[cell.text for cell in row]
+                for row in _tables(_section(page, "choices"))[0][1:]]
+
+    def test_results_trained_as_config_is_now_carry_no_warning(self, pages):
+        assert self._choices(pages["band"]) == [
+            ["Starts from", "Nothing", "Nothing"],
+            ["Calibrated on", "Newest events", "Newest events"],
+            ["Model settings", "Standard", "Standard"],
+            ["Training rows", "Every hour equal", "Every hour equal"],
+            ["Average of the four", "Off", "Off"]]
+        assert _STALE not in _visible_text(pages["band"])
+
+    @pytest.mark.parametrize("name, value, row, then, now", [
+        ("MODEL_PRICE_START", True, "Starts from", "Nothing", "Kalshi's price"),
+        ("MODEL_CALIBRATION", "all_events", "Calibrated on", "Newest events", "Every event"),
+        ("MODEL_ROW_WEIGHTS", "pair_planned", "Training rows", "Every hour equal",
+         "One vote a pair"),
+        ("MODEL_EQUAL_AVERAGE", True, "Average of the four", "Off", "On")])
+    def test_each_setting_changed_since_is_shown_and_warned_about(
+            self, tmp_path, monkeypatch, name, value, row, then, now):
+        monkeypatch.setattr(config, name, value)
+        page = _build(tmp_path / "x.html", fx.model_results(saved="band"))
+        assert [one for one in self._choices(page) if one[1] != one[2]] == [[row, then, now]]
+        text = _visible_text(page)
+        assert f"models were trained: {row}, was “{then}”, now “{now}”. Run a full" in text
+        # Above every figure
+        assert text.index(_STALE) < text.index("Models and your saved settings")
+
+    def test_settings_sized_to_events_bring_their_own_row_weights(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "MODEL_SIZED_TO_EVENTS", True)
+        monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", "pair_event")
+        results = fx.model_results(saved="band")
+        page = _build(tmp_path / "x.html", results)
+        assert [one for one in self._choices(page) if one[1] != one[2]] == [
+            ["Model settings", "Standard", "Simpler, for few events"],
+            ["Training rows", "Every hour equal", "One vote a pair"]]
+        # Trained that way too, there is nothing to warn about
+        results.changes = ("sized_to_events",)
+        assert _STALE not in _visible_text(_build(tmp_path / "y.html", results))
+
+    def test_every_row_weight_has_its_words(self):
+        assert tuple(config.MODEL_ROW_WEIGHT_NOTES) == config.MODEL_ROW_WEIGHT_CHOICES
+        assert tuple(model_page.CHOICES_ROW_LABELS) == config.MODEL_ROW_WEIGHT_CHOICES
+
+    def test_a_page_with_no_tested_month_has_no_warning(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "MODEL_PRICE_START", True)
+        page = _build(tmp_path / "x.html", fx.model_results(saved="band", trained=()))
+        assert _STALE not in _visible_text(page) and 'id="sec-choices"' not in page
+
+
+# ─── The accuracy test's reports ──────────────────────────────────────────────
+
+_REPORT = """# Did it <work>?
+
+> **Note:** made-up <i>figures</i>.
+
+**It does <i>not</i> pass.** Keep the <i>simple</i> rule.
+
+- Rule one, `--average`.
+- Rule <i>two</i>.
+
+## On the purchases
+
+| Forecast | Log loss |
+| --- | --- |
+| Kalshi's price | 0.7000 |
+| Made <b>up</b> | 0.6900 |
+
+The end."""
+
+
+class TestAccuracyTests:
+    """The page shows every report in the folder it is given, newest first."""
+
+    @staticmethod
+    def _page(tmp_path, reports, **given) -> str:
+        """Build a page that reads its reports from `reports`."""
+        out = tmp_path / "page.html"
+        assert model_page.build_model_page(fx.model_results(saved="band", **given),
+                                           risk_free_rates=None, out_path=out,
+                                           reports_dir=reports) == out
+        return out.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _write(folder, name: str, text: str, day: datetime) -> None:
+        """Write one report as if on `day`."""
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_text(text, encoding="utf-8")
+        os.utime(folder / name, (day.timestamp(), day.timestamp()))
+
+    def test_no_folder_and_an_empty_one_both_say_no_test_was_run(self, tmp_path, pages):
+        (tmp_path / "empty").mkdir()
+        for page in (pages["band"], self._page(tmp_path, tmp_path / "missing"),
+                     self._page(tmp_path, tmp_path / "empty")):
+            assert _notes(_section(page, "tests")) == [model_page.TESTS_EMPTY]
+
+    def test_a_report_is_drawn_whole_and_escaped(self, tmp_path):
+        folder = tmp_path / "reports"
+        # Still December 23 in the bot's own time zone, Pacific
+        self._write(folder, "one.md", _REPORT, datetime(2026, 12, 24, 3, tzinfo=UTC))
+        section = _section(self._page(tmp_path, folder), "tests")
+        summary = re.search(r"<summary>(.*?)</summary>", section).group(1)
+        assert "Did it &lt;work&gt;?" in summary and "Written Dec 23, 2026" in summary
+        assert "<strong>It does &lt;i&gt;not&lt;/i&gt; pass.</strong>" in summary
+        assert '<p class="warn"><strong>Note:</strong> made-up &lt;i&gt;figures&lt;/i&gt;.</p>' in section
+        assert "<li>Rule one, <code>--average</code>.</li><li>Rule &lt;i&gt;two&lt;/i&gt;.</li>" in section
+        assert "<h3>On the purchases</h3>" in section and "<p>The end.</p>" in section
+        assert [[cell.text for cell in row] for row in _tables(section)[0]] == [
+            ["Forecast", "Log loss"], ["Kalshi's price", "0.7000"], ["Made <b>up</b>", "0.6900"]]
+        assert "<b>" not in section and "<i>" not in section and "---" not in section
+
+    def test_a_list_and_a_table_side_by_side_are_kept_apart(self):
+        drawn = model_page._report_html(
+            ["- One", "| A |", "| --- |", "| 1 |", "- Two", "Text"])
+        kinds = re.findall(r"<(ul|table|p)\b", drawn)
+        assert kinds == ["ul", "table", "ul", "p"]
+        assert "<li>One</li></ul>" in drawn and "<li>Two</li></ul>" in drawn
+
+    def test_the_newest_comes_first_and_only_it_starts_open(self, tmp_path):
+        folder = tmp_path / "reports"
+        self._write(folder, "a.md", "# Older\n\nText.", datetime(2026, 12, 1, tzinfo=UTC))
+        self._write(folder, "b.md", "# Newer\n\nText.", datetime(2026, 12, 2, tzinfo=UTC))
+        # The test's other files hold the user's own settings, and never show
+        self._write(folder, "settings.json", "private", datetime(2026, 12, 3, tzinfo=UTC))
+        page = self._page(tmp_path, folder)
+        assert re.findall(r"<details( open)?><summary>(\w+)", page) == [
+            (" open", "Newer"), ("", "Older")]
+        assert "private" not in page
+
+    def test_a_report_that_cannot_be_read_leaves_the_others(self, tmp_path):
+        folder = tmp_path / "reports"
+        self._write(folder, "good.md", "# Good", datetime(2026, 12, 1, tzinfo=UTC))
+        (folder / "bad.md").write_bytes(b"\xff\xfe\xff")
+        section = _section(self._page(tmp_path, folder), "tests")
+        assert "The report bad.md could not be read (UnicodeDecodeError" in _visible_text(section)
+        assert "Good" in section
+
+    def test_a_report_that_has_gone_leaves_the_others(self, tmp_path):
+        folder = tmp_path / "reports"
+        self._write(folder, "good.md", "# Good", datetime(2026, 12, 1, tzinfo=UTC))
+        # As if removed just after the folder was listed; and a folder named like a report
+        (folder / "gone.md").symlink_to(folder / "nothing")
+        (folder / "folder.md").mkdir()
+        (folder / "._good.md").write_bytes(b"\xff")
+        section = _section(self._page(tmp_path, folder), "tests")
+        assert "Good" in section and "could not be built" not in section
+        assert "The report gone.md could not be read (FileNotFoundError" in section
+        assert "The report folder.md could not be read (IsADirectoryError" in section
+        assert "._good.md" not in section
+
+    def test_a_folder_that_cannot_be_listed_is_not_called_empty(self, tmp_path):
+        (tmp_path / "file").write_text("not a folder", encoding="utf-8")
+        section = _section(self._page(tmp_path, tmp_path / "file"), "tests")
+        assert "folder could not be read (NotADirectoryError" in section
+        assert model_page.TESTS_EMPTY not in section
+
+    def test_reports_show_even_when_no_month_was_tested(self, tmp_path):
+        folder = tmp_path / "reports"
+        self._write(folder, "one.md", _REPORT, datetime(2026, 12, 24, tzinfo=UTC))
+        assert "Rule one," in _section(self._page(tmp_path, folder, trained=()), "tests")
 
 
 # ─── Isolation ────────────────────────────────────────────────────────────────

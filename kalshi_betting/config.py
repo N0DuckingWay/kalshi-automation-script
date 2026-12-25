@@ -1321,7 +1321,9 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v15 adds ModelResults.yardstick, every trained
+# refused rather than misread. v16 adds the F1 and F0.5 scores to each view's
+# forecast rows (ModelView.metrics, config.MODEL_METRICS); a v15 file's views
+# lack both. (v15 added ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
 # learned from, with what calibration did to its ranking, and
@@ -1330,7 +1332,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # saved live defaults' choice as recorded, and ModelResults.saved_model_rules
 # and ModelResults.rules_replays, that choice and the replays of each model on
 # only the pairs the saved spread band and closing rule allow; a v14
-# file lacks them all. (v14 added what the pairs were ranked by
+# file lacks them all. v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1363,7 +1365,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v15"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v16"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1693,7 +1695,7 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # time-series pair pays, from the pair database's columns. The backtester
 # binds its model constants by value:
 # for the results' layout, the eight below, MODEL_FILE_PATTERN, and
-# MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_CHANGES in the
+# MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_TRAINING_CHANGE_NAMES in the
 # "Model training" block; for the models' replays and scores,
 # MODEL_RULES_CHOICES and its two values (model mode's block), and
 # MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model training" block). A test
@@ -1744,6 +1746,10 @@ MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 #     than one (-1 to 1)
 #   precision: of the hours the forecast would buy, the share whose pair paid
 #   recall: of the hours whose pair paid, the share the forecast would buy
+#   f1: precision and recall in one figure, counted alike (their harmonic
+#     mean, which is near the lower of the two): 1 is perfect (0 to 1)
+#   f0_5: the same with precision counted for more (the F-score whose beta is
+#     0.5): a buy that loses costs money, a missed one does not (0 to 1)
 #   brier_score: the mean of (forecast - outcome) squared, the outcome being 1
 #     for a pair that paid and 0 for one that did not: 0 is perfect (0 to 1)
 #   log_loss: the mean of minus the natural log of the chance the forecast gave
@@ -1754,7 +1760,8 @@ MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 # and Sortino ratios) are not stored: they are worked out from each column's
 # replay (ModelView.replays)
 MODEL_METRICS: tuple[str, ...] = (
-    "accuracy_ratio", "precision", "recall", "brier_score", "log_loss", "share_paid")
+    "accuracy_ratio", "precision", "recall", "f1", "f0_5", "brier_score", "log_loss",
+    "share_paid")
 # Which hours a view's forecast rows count: "all", every hour of the view's
 # pairs in which the pair could be bought (the scores read a fixed-rate
 # sample of them), or "monday", only the weekly checkpoint hour the backtest
@@ -1966,9 +1973,7 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 # and needs scikit-learn 1.7 or later: before that its neural network takes no
 # weights. pyproject.toml allows 1.6, since "hour" passes none.
 # scripts/model_weight_test.py compares them on past purchases. The Models page
-# says every row counts equally whatever is set here (model_page.NOTES_ROWS),
-# unless MODEL_SIZED_TO_EVENTS is on, so that sentence has to change with this
-# value
+# says which one its models were trained with, in MODEL_ROW_WEIGHT_NOTES' words
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
@@ -1979,6 +1984,19 @@ MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
 # usual pair keeps about 6
 MODEL_PAIR_ROW_CAP = 16
+# What each choice of MODEL_ROW_WEIGHTS means, in the words the Models page uses
+# (model_page's "How to read this page", which adds the end of the sentence)
+MODEL_ROW_WEIGHT_NOTES: dict[str, str] = {
+    "hour": "Every row counts equally",
+    "pair_planned": "Each pair counts about once, however many hours it was open",
+    "pair_event_root": "Each pair counts about once, and less while other pairs on its event "
+                       "could be bought too",
+    "pair_event": "Each pair counts about once, shared with the other pairs on its event that "
+                  "could be bought at the same hour",
+    "pair_capped": f"Every kept row counts equally, with about {MODEL_PAIR_ROW_CAP} rows kept "
+                   "at most for each pair",
+    "pair_leaf": "Each pair counts about once, and each forecast of the random forest rests on "
+                 "more rows"}
 # Whether each model starts from Kalshi's own price. The price here is the
 # chance the month's single k gives a pair, 1 - k x its gap (model_lab.monthly_k).
 # With True, XGBoost and the logistic regression learn only what to add to that
@@ -2022,6 +2040,59 @@ MODEL_CHANGES: dict[str, str] = {
                        "hours it was open.",
     "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
                      "models' chances, each counting the same."}
+# Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
+# MODEL_ROW_WEIGHTS other than "hour", that choice's own name. The backtester
+# reads only these names: a rebuild refuses a saved run when any value the
+# backtester reads has changed, and new wording must not do that
+MODEL_TRAINING_CHANGE_NAMES: tuple[str, ...] = (
+    "price_start", "all_events", "sized_to_events", "equal_average",
+    *(name for name in MODEL_ROW_WEIGHT_CHOICES if name != "hour"))
+# The same names, each with what it does in plain words, for the Models page
+MODEL_TRAINING_CHANGES: dict[str, str] = {
+    **MODEL_CHANGES,
+    **{name: f"{note}." for name, note in MODEL_ROW_WEIGHT_NOTES.items() if name != "hour"}}
+
+
+def model_training_changes(*, price_start: bool, calibration: str, sized_to_events: bool,
+                           equal_average: bool, row_weights: str) -> tuple[str, ...]:
+    """
+    Name every way in which training differs from how it ships.
+
+    The one definition of these names: a training run records them with its
+    results (model_lab), and the Models page compares that record with the
+    settings as they are now (model_training_changes_now).
+
+    Args:
+        price_start (bool): MODEL_PRICE_START's value.
+        calibration (str): MODEL_CALIBRATION's.
+        sized_to_events (bool): MODEL_SIZED_TO_EVENTS'. While it is on it sets
+            the row weights itself, so they are not named beside it.
+        equal_average (bool): MODEL_EQUAL_AVERAGE's.
+        row_weights (str): MODEL_ROW_WEIGHTS'.
+
+    Returns:
+        tuple[str, ...]: Names from MODEL_TRAINING_CHANGE_NAMES, in its order;
+            empty when training is as shipped.
+    """
+    on = {"price_start": price_start, "all_events": calibration == "all_events",
+          "sized_to_events": sized_to_events, "equal_average": equal_average,
+          row_weights: row_weights != "hour" and not sized_to_events}
+    return tuple(name for name in MODEL_TRAINING_CHANGE_NAMES if on.get(name))
+
+
+def model_training_changes_now() -> tuple[str, ...]:
+    """
+    Name every way in which training would differ from how it ships if it ran now.
+
+    Returns:
+        tuple[str, ...]: model_training_changes' names for the settings above.
+    """
+    return model_training_changes(
+        price_start=MODEL_PRICE_START, calibration=MODEL_CALIBRATION,
+        sized_to_events=MODEL_SIZED_TO_EVENTS, equal_average=MODEL_EQUAL_AVERAGE,
+        row_weights=MODEL_ROW_WEIGHTS)
+
+
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
 # of the pair database, its forecasts, its table of purchases, its report and
 # its log. Gitignored, since it also holds a record of the user's own settings

@@ -867,6 +867,34 @@ def test_forecast_metrics_accuracy_ratio_counts_ties_half():
     assert scores["accuracy_ratio"][0] == pytest.approx(2 * roc_auc_score(paid, p) - 1)
 
 
+def test_forecast_metrics_f_scores():
+    """The F1 and F0.5 scores are scikit-learn's, and F0.5 is nearer to precision."""
+    from sklearn.metrics import fbeta_score
+    rng = np.random.default_rng(11)
+    p = rng.random(400)
+    paid = (rng.random(400) < p).astype(int)
+    buy = p > 0.8
+    scores = _metrics(p, paid, buy, np.arange(400) // 4)
+    precision, recall = scores["precision"][0], scores["recall"][0]
+    assert precision > recall
+    for name, beta in (("f1", 1.0), ("f0_5", 0.5)):
+        value, low, high = scores[name]
+        assert value == pytest.approx(fbeta_score(paid, buy, beta=beta))
+        assert low < value < high
+    assert recall < scores["f1"][0] < scores["f0_5"][0] < precision
+
+
+def test_forecast_metrics_f_scores_with_nothing_bought_or_paid():
+    """Buying nothing scores 0 while some pair paid; with none bought or paid there is no score."""
+    none = [False] * 4
+    bought_none = _metrics([0.5] * 4, [1, 0, 1, 0], none, [1, 2, 3, 4])
+    assert bought_none["f1"][0] == bought_none["f0_5"][0] == 0.0
+    neither = _metrics([0.5] * 4, [0] * 4, none, [1, 2, 3, 4])
+    assert neither["f1"] == neither["f0_5"] == (None, None, None)
+    all_lost = _metrics([0.5] * 4, [0] * 4, [True] * 4, [1, 2, 3, 4])
+    assert all_lost["f1"][0] == all_lost["f0_5"][0] == 0.0
+
+
 def test_forecast_metrics_ranges_hold_the_value_and_narrow_with_more_groups():
     """Each range holds its value within the score's bounds and narrows as groups grow."""
     def widths(groups: int) -> dict[str, float]:

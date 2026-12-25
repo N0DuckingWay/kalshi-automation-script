@@ -506,7 +506,7 @@ class TrainingRun:
             config.MODEL_RANKINGS, or None for a model with no calibration.
             Shaped like the backtester's ModelResults.month_checks.
         changes (tuple[str, ...]): The changes to training that were switched
-            on, by their names in config.MODEL_CHANGES; () for none.
+            on, by their names in config.MODEL_TRAINING_CHANGES; () for none.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -747,12 +747,14 @@ class _Constants:
         List the changes to training that are switched on.
 
         Returns:
-            tuple[str, ...]: Their names, from config.MODEL_CHANGES and in its
-                order; empty when training is as shipped.
+            tuple[str, ...]: Their names, from config.MODEL_TRAINING_CHANGES
+                and in its order; empty when training is as shipped.
         """
-        on = {"price_start": self.price_start, "all_events": self.calibration == _ALL_EVENTS,
-              "sized_to_events": self.sized_to_events, "equal_average": self.equal_average}
-        return tuple(name for name, switched in on.items() if switched)
+        # The one definition, which the Models page compares today's settings by too
+        return config.model_training_changes(
+            price_start=self.price_start, calibration=self.calibration,
+            sized_to_events=self.sized_to_events, equal_average=self.equal_average,
+            row_weights=self.row_weights)
 
 
 def kinds_asked_for() -> tuple[str, ...]:
@@ -930,6 +932,11 @@ def would_buy(p: np.ndarray, break_even: np.ndarray) -> np.ndarray:
 
 # ── Forecast scores ────────────────────────────────────────────────────────────
 
+# The scores that put precision and recall in one figure -> the beta each is
+# worked out at, how many times as much recall counts as precision
+F_SCORE_BETAS = {"f1": 1.0, "f0_5": 0.5}
+
+
 def _bounds(metric: str) -> tuple[float, float]:
     """
     The least and most one forecast score can be.
@@ -973,6 +980,28 @@ def _auc(p: np.ndarray, paid: np.ndarray) -> float | None:
                  / (positives * negatives))
 
 
+def _f_score(bought_paid, bought, paid_rows, beta: float) -> np.ndarray:
+    """
+    Combine precision and recall into one F-score, from counts of rows.
+
+    Args:
+        bought_paid: Rows the forecast would buy whose pair paid.
+        bought: Rows the forecast would buy.
+        paid_rows: Rows whose pair paid.
+        beta (float): How many times as much recall counts as precision: 1
+            counts them alike, 0.5 counts precision for more.
+
+    Returns:
+        np.ndarray: (1 + beta^2) x bought_paid / (bought + beta^2 x
+            paid_rows), 0 to 1: 0 when no row bought paid, a forecast that
+            buys nothing included, and NaN with no row bought and none paid.
+    """
+    weight = beta * beta
+    below = np.asarray(bought + weight * paid_rows, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(below > 0, (1.0 + weight) * bought_paid / below, np.nan)
+
+
 def _point_scores(p: np.ndarray, paid: np.ndarray, buy: np.ndarray
                   ) -> dict[str, float | None]:
     """
@@ -987,7 +1016,8 @@ def _point_scores(p: np.ndarray, paid: np.ndarray, buy: np.ndarray
         dict[str, float | None]: Each of config.MODEL_METRICS -> its value,
             or None where it cannot be worked out: every one with no rows,
             the accuracy ratio with one outcome only, precision with no row
-            bought and recall with no row paid.
+            bought, recall with no row paid, and the F1 and F0.5 scores
+            with neither.
     """
     if len(p) == 0:
         return dict.fromkeys(config.MODEL_METRICS)
@@ -995,7 +1025,11 @@ def _point_scores(p: np.ndarray, paid: np.ndarray, buy: np.ndarray
     clipped = np.clip(p, low, high)
     outcome = paid.astype(np.float64)
     auc = _auc(p, paid)
+    counts = int((buy & paid).sum()), int(buy.sum()), int(paid.sum())
+    f_scores = {name: float(_f_score(*counts, beta)) if counts[1] or counts[2] else None
+                for name, beta in F_SCORE_BETAS.items()}
     scores = {
+        **f_scores,
         "accuracy_ratio": None if auc is None else 2.0 * auc - 1.0,
         "precision": float(paid[buy].mean()) if buy.any() else None,
         "recall": float(buy[paid].mean()) if paid.any() else None,
@@ -1068,6 +1102,8 @@ def _resampled_scores(p: np.ndarray, paid: np.ndarray, buy: np.ndarray, group: n
                                        np.nan),
             "precision": np.where(bought > 0, bought_paid / bought, np.nan),
             "recall": np.where(paid_rows > 0, bought_paid / paid_rows, np.nan),
+            **{name: _f_score(bought_paid, bought, paid_rows, beta)
+               for name, beta in F_SCORE_BETAS.items()},
             "brier_score": np.where(rows > 0, squared / rows, np.nan),
             "log_loss": np.where(rows > 0, logs / rows, np.nan),
             "share_paid": np.where(rows > 0, paid_rows / rows, np.nan),
@@ -1147,7 +1183,9 @@ def forecast_metrics(p, paid, would_buy, groups, *, seed: int
     accuracy_ratio (2 x AUC - 1, the AUC being the chance a random paying
     row's forecast is above a random losing row's, ties counting half),
     precision (the share paid among the rows the forecast would buy),
-    recall (the share of paying rows it would buy), brier_score (the mean
+    recall (the share of paying rows it would buy), f1 and f0_5 (precision
+    and recall in one figure, counted alike and with precision counted for
+    more), brier_score (the mean
     squared gap between forecast and outcome), log_loss (the mean of minus
     the natural log of the chance the forecast gave what happened, each
     forecast held within config.MODEL_PROBABILITY_BOUNDS first) and
@@ -1176,7 +1214,8 @@ def forecast_metrics(p, paid, would_buy, groups, *, seed: int
             config.MODEL_METRICS, in order -> (value, low, high), Python
             floats or None. The value is None where it cannot be worked out
             (no rows; one outcome only for the accuracy ratio; no row bought
-            for precision; no row paid for recall), and low and high are
+            for precision; no row paid for recall; neither for f1 and
+            f0_5), and low and high are
             both None then, and when there are fewer than 2 groups.
 
     Raises:

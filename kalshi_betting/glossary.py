@@ -409,6 +409,19 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "buys every hour has a recall of 100% and a precision no better than the share "
      "paid.",
      _MODELS),
+    ("F1 score",
+     "Precision and recall in one figure, counted alike: 2 × precision × recall ÷ "
+     "(precision + recall). A forecast that would never have bought scores 0.",
+     "Shows whether a model has both: the figure is near the lower of the two. 100% is "
+     "perfect and higher is better. A forecast that buys every hour can score well when "
+     "most pairs paid, so read it beside the share paid.",
+     _MODELS),
+    ("F0.5 score",
+     "Like the F1 score, with precision counted for more: 1.25 × precision × recall ÷ "
+     "(0.25 × precision + recall). A forecast that would never have bought scores 0.",
+     "Suits a bot that pays for its mistakes: buying a pair that loses costs money, and "
+     "missing one that pays does not. 100% is perfect and higher is better.",
+     _MODELS),
     ("Brier score (models)",
      "The average of (forecast − result) squared over the hours counted, the "
      "forecast being the chance the model gave and the result 1 for a pair that "
@@ -433,7 +446,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "A pair's cost plus its fee, in dollars, for a pair that pays $1. A forecast "
      "chance above it says buying the pair would make money on average, so the "
      "forecast would buy.",
-     "Decides which hours a forecast would buy, which Precision and Recall count.",
+     "Decides which hours a forecast would buy, which Precision, Recall, F1 and F0.5 count.",
      _MODELS),
     ("Event",
      "A group of Kalshi events that pairs join together: pairs that share an event "
