@@ -22232,7 +22232,7 @@ class TestCategoryKResults:
                 assert settings.category_k is table
 
     def test_a_sweep_holding_the_results_pickles_and_loads(self, monkeypatch):
-        # The saved sweep (BACKTEST_SWEEP_FORMAT v15) carries the results,
+        # The saved sweep (BACKTEST_SWEEP_FORMAT) carries the results,
         # the four runs included
         results, _table, _listing = self._rebalanced_results(monkeypatch)
         point = results.runs["no"]
@@ -22246,7 +22246,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v16"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v17"
 
     # ── In the sweep: the entries' three sources ──
 
@@ -26538,16 +26538,31 @@ def _scored(hours: list[tuple]):
               else np.zeros((0, 4), dtype=np.float64)))
 
 
-def _stub_scored(monkeypatch, hours: dict[str, list[tuple]], monday: set[int]) -> None:
+def _stub_scored(monkeypatch, hours: dict[str, list[tuple]], monday: set[int],
+                 facts: dict[str, dict] | None = None) -> None:
     """
-    Stub model_lab.scored_rows: each kind's hours from start_ts on, "monday" only those in `monday`.
+    Stub model_lab.scored_rows (each kind's hours from start_ts on, "monday" only those in `monday`) and pair_facts.
 
     Args:
         monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
         hours (dict[str, list[tuple]]): Kind -> its hours (_scored's shape).
         monday (set[int]): The hours at a Monday checkpoint.
+        facts (dict[str, dict] | None): Ticker A -> what differs for its pair
+            from deadlines of 1 December and 31 December 2026, both contracts
+            Economics with no tag (model_lab.PairFacts' names, one value each).
     """
     from kalshi_betting import model_lab
+    pairs = sorted({(hour[0], hour[1]) for rows in hours.values() for hour in rows})
+    plain = {"deadline_a": date(2026, 12, 1), "deadline_b": date(2026, 12, 31),
+             "category_a": "Economics", "tag_a": "General",
+             "category_b": "Economics", "tag_b": "General"}
+    each = [{**plain, **(facts or {}).get(pair[0], {})} for pair in pairs]
+    first, second = (np.array([one[name].toordinal() for one in each], dtype=np.int64)
+                     for name in ("deadline_a", "deadline_b"))
+    monkeypatch.setattr(model_lab, "pair_facts", lambda _file: model_lab.PairFacts(
+        tickers=tuple(pairs), deadline_a=first, deadline_b=second, gap_days=second - first,
+        **{name: tuple(one[name] for one in each)
+           for name in ("category_a", "tag_a", "category_b", "tag_b")}))
 
     def scored_rows(_file, kind, start_ts, row_set):
         """The kind's hours from start_ts on, in the row set."""
@@ -28142,7 +28157,7 @@ class TestModelResults:
         from kalshi_betting import model_lab
         rows = sorted(self._HOURS, key=lambda h: (h[0], h[1], h[2]))
         keep = np.array([h[2] >= backtester._day_start_ts(start)
-                         and (row_set == "all" or h[2] in self._MONDAYS) for h in rows])
+                         and (row_set != "monday" or h[2] in self._MONDAYS) for h in rows])
         p = np.asarray(column_p, dtype=np.float64)[keep]
         be = np.array([h[6] for h in rows])[keep]
         return model_lab.forecast_metrics(
@@ -28159,8 +28174,9 @@ class TestModelResults:
         assert (results.saved_name, results.saved_model_kind, results.saved_read_on) == (
             columns[-1], None, date(2026, 12, 17))
         assert results.kept_settings["source"] == "saved live defaults"
-        assert list(results.views) == [(self._JAN, "all"), (self._JAN, "monday"),
-                                       (self._FEB, "all"), (self._FEB, "monday")]
+        assert list(results.views) == [
+            (month, row_set) for month in (self._JAN, self._FEB)
+            for row_set in ("all", "monday", "my_rules")]
         # The training run's own tables, as it filled them
         run = self._run(monkeypatch)
         for name in ("entry_check", "calibration", "importance", "history", "settle_dropped",
@@ -28186,7 +28202,10 @@ class TestModelResults:
         forecast = {"Logit": np.array([h[3] for h in rows]),
                     "XGBoost": np.array([h[4] for h in rows]), columns[-1]: saved_p}
         counts = {(self._JAN, "all"): (10, 4), (self._JAN, "monday"): (6, 4),
-                  (self._FEB, "all"): (5, 4), (self._FEB, "monday"): (3, 3)}
+                  (self._FEB, "all"): (5, 4), (self._FEB, "monday"): (3, 3),
+                  # These settings' band is 0 to 1 and they have no other
+                  # rule, so their rules allow every hour
+                  (self._JAN, "my_rules"): (10, 4), (self._FEB, "my_rules"): (5, 4)}
         for (month, row_set), view in results.views.items():
             assert (view.start, view.end, view.row_set) == (month, self._THROUGH, row_set)
             assert (view.rows, view.events) == counts[(month, row_set)]
@@ -28211,6 +28230,71 @@ class TestModelResults:
             assert view.trades_excluded == dict.fromkeys(columns, 0)
         assert ("Models tab: replayed 2 From month(s) x 3 column(s) (Logit, XGBoost, Band "
                 "0–100% · k 0.75) to 2026-03-31") in caplog.text
+
+    @pytest.mark.parametrize("changes, facts, kept", [
+        # YES-ask gaps: K 0.40, Q 0.25, R 0.30 and T 0.20
+        ({"spread_band": (0.25, 0.35)}, {}, "QR"),
+        ({"spread_band": (0.0, 0.25)}, {}, "QT"),
+        # Tier floors play no part, though 30 days apart asks for a wider gap
+        ({"tier_floors": True}, {}, "KQRT"),
+        # T's first deadline is over by its February hour, and 5 days off in January
+        ({"buy_min_days_to_close": 7}, {"TA": {"deadline_a": date(2026, 1, 31)}}, "KQR"),
+        ({"buy_min_days_to_close": None}, {"TA": {"deadline_a": date(2026, 1, 31)}}, "KQRT"),
+        # Either contract's category or tag leaves the pair out
+        ({"exclude_categories": ("Sports",)}, {"KA": {"category_b": "Sports"}}, "QRT"),
+        ({"exclude_tags": ("Economics · Fed",)}, {"RA": {"tag_a": "Fed"}}, "KQT"),
+        # A contract Kalshi lists no category for is left out only while something is
+        ({"exclude_categories": ("Sports",)}, {"QA": {"category_a": None}}, "KRT"),
+        ({}, {"QA": {"category_a": None}}, "KQRT"),
+        # No pair at all: a view with no hour in it
+        ({"spread_band": (0.8, 1.0)}, {}, "")])
+    def test_my_rules_scores_every_column_on_the_hours_the_saved_rules_allow(
+            self, monkeypatch, changes, facts, kept):
+        from kalshi_betting import model_lab
+        run = self._run(monkeypatch)
+        place = {"logit": 3, "xgboost": 4}
+        _stub_scored(monkeypatch, {kind: [(h[0], h[1], h[2], h[place[kind]], *h[5:])
+                                          for h in self._HOURS] for kind in place},
+                     self._MONDAYS, facts)
+        saved = dc_replace(TestModelReplays._saved(), **changes)
+        listing = {"KA": ("Economics", ()), "SA": ("Economics", ())}
+        results = self._results(monkeypatch, saved, model_run=run, listing=listing)
+        assert backtester.model_results_problems(results) == []
+        for month in (self._JAN, self._FEB):
+            view = results.views[(month, "my_rules")]
+            hours = sorted((h for h in self._HOURS if h[0][0] in kept
+                            and h[2] >= backtester._day_start_ts(month)),
+                           key=lambda h: (h[0], h[1], h[2]))
+            assert (view.rows, view.events) == (len(hours), len({h[7] for h in hours}))
+            for column, slot in (("Logit", 3), ("XGBoost", 4)):
+                p = np.array([h[slot] for h in hours], dtype=np.float64)
+                want = model_lab.forecast_metrics(
+                    p, np.array([h[5] for h in hours]),
+                    model_lab.would_buy(p, np.array([h[6] for h in hours], dtype=np.float64)),
+                    np.array([h[7] for h in hours], dtype=object), seed=config.MODEL_SEED)
+                assert {metric: view.metrics[metric][column] for metric in config.MODEL_METRICS
+                        if metric != "share_paid"} == {
+                    metric: value for metric, value in want.items() if metric != "share_paid"}
+            # The other two choices never change with the rules
+            assert results.views[(month, "all")].rows == (10 if month == self._JAN else 5)
+
+    @pytest.mark.parametrize("saved", ["nothing", "a model on all pairs"])
+    def test_with_no_rules_to_keep_there_is_no_my_rules_view(self, monkeypatch, saved):
+        settings = None if saved == "nothing" else dc_replace(
+            TestModelReplays._saved(), model=make_model_pin("xgboost"))
+        results = self._results(monkeypatch, settings)
+        assert isinstance(results.rules_replays, str)
+        assert {row_set for _month, row_set in results.views} == set(config.MODEL_ROW_SETS)
+
+    def test_a_pair_with_no_facts_keeps_no_results(self, monkeypatch, caplog):
+        from kalshi_betting import model_lab
+        run = self._run(monkeypatch)
+        whole = model_lab.pair_facts("predictions.sqlite")
+        monkeypatch.setattr(model_lab, "pair_facts", lambda _file: dc_replace(
+            whole, tickers=(("OTHER-A", "OTHER-B"), *whole.tickers[1:])))
+        with caplog.at_level(logging.WARNING):
+            assert self._results(monkeypatch, TestModelReplays._saved(), model_run=run) is None
+        assert "holds no facts for ('KA', 'KB')" in caplog.text
 
     def test_model_mode_saved_stands_for_its_kind_s_column(self, monkeypatch):
         saved = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,

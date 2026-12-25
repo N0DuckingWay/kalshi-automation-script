@@ -6005,9 +6005,10 @@ class TestTimeSeriesKellyParity:
                          for n in ast.walk(func))}
         assert named == {"_resolve_buy_min_days_to_close"}
         # ... and _find_entry is the only place the backtest applies it to a
-        # trade (_yardstick_rules_allow applies it to the test purchases the
-        # models are compared on, which nothing trades): no
-        # other backtester code names closes_far_enough or _buy_rule_close
+        # trade (_pair_rules_allow applies it to the test purchases the models
+        # are compared on and to the hours the Models tab's "My rules" rows
+        # count, neither of which anything trades, and only the code of those
+        # two calls it): no other backtester code names closes_far_enough or _buy_rule_close
         # (as a call or as a value), and only _buy_rule_close names
         # _wording_close, so the rule cannot be applied a second time
         # elsewhere, on some other close
@@ -6026,7 +6027,10 @@ class TestTimeSeriesKellyParity:
                     found.add("<module>" if owner is None else owner.name)
             return found
 
-        assert users("closes_far_enough") == {"_find_entry", "_yardstick_rules_allow"}
+        assert users("closes_far_enough") == {"_find_entry", "_pair_rules_allow"}
+        assert users("_pair_rules_allow") == {"_yardstick_rules_allow", "_rows_under_rules"}
+        assert users("_yardstick_rules_allow") == {"yardstick_purchases"}
+        assert users("_rows_under_rules") == {"_model_views"}
         assert users("_buy_rule_close") == {"_find_entry"}
         assert users("_wording_close") == {"_buy_rule_close"}
 

@@ -1854,7 +1854,7 @@ class TestDataPageMain:
         assert not (tmp_path / "kalshi_eda.log").exists()        # delay=True
 
 
-# ─── The page script, run under the live tab's JavaScript stand-in ────────────
+# ─── The page script, run under the Portfolio tab's JavaScript stand-in ────────────
 
 _HARNESS = Path(__file__).parent / "js" / "live_harness.js"
 _JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
