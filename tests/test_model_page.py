@@ -48,7 +48,15 @@ from typing import NamedTuple
 import pandas as pd
 import pytest
 
-from kalshi_betting import backtester, config, dashboard, glossary, model_page, treasury
+from kalshi_betting import (
+    backtester,
+    config,
+    dashboard,
+    glossary,
+    live_dashboard,
+    model_page,
+    treasury,
+)
 
 from . import model_results_fixture as fx
 
@@ -1798,6 +1806,24 @@ class TestNeverRaises:
         _build(tmp_path / "model_dashboard.html", None)
         assert seen == [f".model_dashboard.html.{os.getpid()}.tmp"]
 
+    def test_the_page_keeps_the_saved_settings_it_was_given_near_its_start(self, tmp_path):
+        # The live dashboard reads them back with its own reader, from the first bytes alone
+        used = {"exclude_tags": 'A "quoted" <tag> & more', "interval_discount": "0.5"}
+        results = fx.model_results(saved="band")
+        for given in (used, None):
+            out = tmp_path / "s.html"
+            assert model_page.build_model_page(results, risk_free_rates=None, out_path=out,
+                                               settings_used=given) == out
+            assert live_dashboard._page_settings(out) == {
+                "read_on": model_page._full_day_text(results.saved_read_on), "settings": given}
+        assert out.read_text(encoding="utf-8").index(config.MODEL_PAGE_SETTINGS_META) < 200
+
+    def test_a_page_with_no_results_has_no_settings_to_compare(self, tmp_path):
+        out = tmp_path / "s.html"
+        model_page.build_model_page(None, risk_free_rates=None, out_path=out,
+                                    settings_used={"interval_discount": "0.5"})
+        assert live_dashboard._page_settings(out) is None
+
     def test_the_output_path_may_be_a_string(self, tmp_path):
         out = tmp_path / "s.html"
         assert model_page.build_model_page(None, risk_free_rates=None,
@@ -1844,7 +1870,7 @@ class TestNeverRaises:
 
     def test_a_failure_in_the_whole_build_gives_a_page_that_says_so(self, tmp_path, monkeypatch,
                                                                     caplog):
-        def boom(results, risk_free, reports):
+        def boom(results, risk_free, reports, settings_used):
             raise RuntimeError("nothing works")
         monkeypatch.setattr(model_page, "_render", boom)
         with caplog.at_level(logging.WARNING):
