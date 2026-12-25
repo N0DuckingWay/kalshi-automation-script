@@ -1547,14 +1547,14 @@ class TestModelsSettingsOnThePage:
         assert snaps["rebuilt"]["el"]["models-settings"]["hidden"]
 
     def test_only_the_latest_check_is_shown(self, tmp_path):
-        # Two visits before either answer. The second check fails at once, before the
-        # first one's answer has been read, which must then not replace it
+        # Two visits before either answer. An answer that cannot be read takes the script
+        # longer to give up on than a good one takes to show, so the first visit's failure
+        # comes last, and must not replace what the second visit found
         snaps = self._run(
-            tmp_path, [{"status": 200, "body": self._CHANGED}, {"network_error": True}],
+            tmp_path, [{"status": 200, "bad_json": True}, {"status": 200, "body": self._CHANGED}],
             [["click", "tab-models"], ["click", "tab-live"], ["click", "tab-models"],
              ["settle"], ["snap", "end"]])
-        assert snaps["end"]["el"]["models-settings-note"]["text"] == live_dashboard._SCRIPT_TEXT[
-            "settings_unchecked"]
+        assert snaps["end"]["el"]["models-settings-note"]["text"] == "They changed."
 
     @pytest.mark.parametrize("answer", [
         {"network_error": True}, {"status": 500, "body": {"error": "x"}},
@@ -3227,11 +3227,11 @@ class TestTradingAndRunTabs:
         assert Counter(re.findall(r"\.src = ([^;]+);", script)) == Counter({
             "FRAMES[name][1]": 1, "TRADING_URL": 1, "url": 1})
         # point() is given only the trading page's address (with a checked query, through
-        # tradingPage) and a run page's (with a checked id); nothing else from a message
-        # reaches an address
+        # tradingPage), a run page's (with a checked id) and the scheduler's and Models
+        # pages' own fixed ones; nothing else from a message reaches an address
         assert re.findall(r"\bpoint\('([\w-]+)', ([^;]+)\);", script) == [
-            ("scheduler-frame", "SCHEDULER_URL"), ("trading-frame", "tradingPage()"),
-            ("run-frame", "RUN_URL + m.run"), ("scheduler-frame", "SCHEDULER_URL")]
+            ("models-frame", "MODELS_URL"), ("scheduler-frame", "SCHEDULER_URL"),
+            ("trading-frame", "tradingPage()"), ("run-frame", "RUN_URL + m.run"), ("scheduler-frame", "SCHEDULER_URL")]
         assert ("function tradingPage() { return TRADING_URL + (QUERY === null ? '' : '?' + "
                 "QUERY); }") in script
         # QUERY is set only from a query goodQuery passed, RUN only from an id RUN_ID passed
