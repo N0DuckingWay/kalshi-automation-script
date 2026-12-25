@@ -112,7 +112,7 @@ Dependencies:
     entries it is handed with per-category k tables, and at which
     _category_k_results runs its four runs and builds its scores'
     settings), and MODEL_KINDS, MODEL_AVERAGE_KIND, MODEL_FILE_KINDS,
-    MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS,
+    MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS, MODEL_ROW_SET_RULES,
     MODEL_OUTCOMES, MODEL_FILE_PATTERN, MODEL_CALIBRATION_BINS and
     MODEL_IMPORTANCE_TOP (the four model kinds, their average's, all five in
     order, the name a page shows for each,
@@ -616,6 +616,7 @@ from .config import (
     MODEL_NAMES,
     MODEL_OUTCOMES,
     MODEL_RANKINGS,
+    MODEL_ROW_SET_RULES,
     MODEL_ROW_SETS,
     MODEL_RULES_ALL,
     MODEL_RULES_CHOICES,
@@ -5497,11 +5498,11 @@ class ModelView:
     pairs whose event happened early. set_aside_pairs counts the pairs it
     leaves out.
 
-    The two views of one From month, one per row set, hold the same replays
+    The views of one From month, one per row set, hold the same replays
     (the same SweepPoint objects, so each is kept once) and the same end,
     columns, set_aside_pairs, saved_trades_set_aside and trades_excluded;
-    only rows, events and metrics differ. ModelResults.views holds both for
-    every tested month. model_results_problems checks every shape given
+    only rows, events and metrics differ. ModelResults.views holds them all
+    for every tested month. model_results_problems checks every shape given
     below (each type, key, bound and order, and the sharing of the
     replays), though not how a figure was worked out, nor whether the
     "monday" rows are fewer than the "all" ones (the "all" rows are a
@@ -5515,12 +5516,17 @@ class ModelView:
             data_through. Every replay's daily equity curve ends on it.
         row_set (str): One of config.MODEL_ROW_SETS: "all" (every hour in
             which one of the view's pairs could be bought) or "monday" (only
-            the Monday 9am Pacific checkpoint hour the backtest buys at).
+            the Monday 9am Pacific checkpoint hour the backtest buys at); or
+            config.MODEL_ROW_SET_RULES, "my_rules" (the "all" hours at which
+            the saved spread band, "Skip if closing within" and exclusions
+            allowed the pair; tier floors play no part, as in
+            ModelResults.rules_replays).
         rows (int): The hourly rows the forecast scores count (at least 0):
             hours of the view's pairs from start to end in which the pair
             could be bought. For "all", a fixed-rate sample of every such
             hour (a fixed hash of the two tickers and the hour picks each
-            row); for "monday", the Monday 9am Pacific checkpoint hours. The
+            row); for "monday", the Monday 9am Pacific checkpoint hours; for
+            "my_rules", the hours of that sample the saved rules allow. The
             same rows for every column.
         events (int): The distinct event groups behind those rows, from 0
             to rows, and at least 1 when rows is. An event group is the
@@ -5567,8 +5573,8 @@ class ModelView:
             -> its replay from start to end, with the saved exclusions
             (ModelResults.kept_settings) applied: the trades they drop are
             not in it, and its equity curve is without them. Each column has
-            its own replay (no SweepPoint serves two columns), and both row
-            sets of one From month hold the same object for a column. Every
+            its own replay (no SweepPoint serves two columns), and every row
+            set of one From month holds the same object for a column. Every
             trade entered from start to end. Its equity_df is the daily
             equity curve backtester._build_equity_curve builds from start:
             the columns date, portfolio_value and daily_return, one row on
@@ -5587,7 +5593,7 @@ class ModelView:
             Such a column's replay is None, its forecast rows but share_paid
             are (None, None, None) and saved_trades_set_aside is None, so no
             page can read its missing trades as a return of zero. The same in
-            both row sets. () when every column was measured.
+            every row set. () when every column was measured.
     """
     start: date
     end: date
@@ -5789,7 +5795,9 @@ class ModelResults:
             uses).
         views (dict[tuple[date, str], ModelView]): (From month's first day,
             row set) -> its view, with both row sets of
-            config.MODEL_ROW_SETS for every tested month; {} when no month
+            config.MODEL_ROW_SETS for every tested month, and
+            config.MODEL_ROW_SET_RULES too exactly when rules_replays holds
+            replays (there are saved rules to keep); {} when no month
             was tested, which is always so when no kind was trained (every
             view has at least one trained kind's column).
         entry_check (dict[str, dict]): The hourly first-buy check, by
@@ -6373,7 +6381,7 @@ def _kept_settings_problems(kept: Any, saved: bool, problems: list[str]) -> None
 def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
                           problems: list[str]) -> list[date]:
     """
-    Check every view and the two row sets of each From month together.
+    Check every view and the row sets of each From month together.
 
     Args:
         results (ModelResults): The results.
@@ -6393,12 +6401,15 @@ def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
     kept = results.kept_settings
     nothing_excluded = (isinstance(kept, dict) and kept.get("exclude_categories") == ()
                         and kept.get("exclude_tags") == ())
+    # The hours the saved rules allow have a view exactly when there are such rules
+    row_sets = (*MODEL_ROW_SETS, *((MODEL_ROW_SET_RULES,) if isinstance(
+        results.rules_replays, ModelRulesReplays) else ()))
     by_start: dict[date, dict[str, ModelView]] = {}
     for key, view in views.items():
         if not (isinstance(key, tuple) and len(key) == 2 and _is_month_start(key[0])
-                and key[1] in MODEL_ROW_SETS):
+                and key[1] in row_sets):
             problems.append(f"views has the key {key!r}, which is not (a month's first day, "
-                            f"one of {MODEL_ROW_SETS})")
+                            f"one of {row_sets})")
             continue
         start, row_set = key
         where = f"the view from {start.isoformat()} ({row_set} hours)"
@@ -6419,12 +6430,12 @@ def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
                            nothing_excluded=nothing_excluded, problems=problems)
     for start in sorted(by_start):
         pair = by_start[start]
-        missing = [row_set for row_set in MODEL_ROW_SETS if row_set not in pair]
+        missing = [row_set for row_set in row_sets if row_set not in pair]
         if missing:
             problems.append(f"the views from {start.isoformat()} lack the row set "
                             f"{', '.join(missing)}")
             continue
-        first, *others = MODEL_ROW_SETS
+        first, *others = row_sets
         for row_set in others:
             for name in ("end", "columns", "set_aside_pairs", "saved_trades_set_aside",
                          "trades_excluded", "not_measured"):
@@ -23110,8 +23121,14 @@ def _model_views(
     (_group_ranks), and share_paid's cell, which no forecast changes, is
     the first column's in every column. rows counts the view's hours and
     events its distinct event groups. The replays and counts are
-    _model_replays': the two views of a month hold the same replay objects
+    _model_replays': the views of a month hold the same replay objects
     and each view its own dicts.
+
+    When the saved settings hold rules a model could keep
+    (_SavedRule.own_rules), each month has one more view,
+    config.MODEL_ROW_SET_RULES: every column scored again on only the "all"
+    hours those rules allow (_rows_under_rules). It is the forecasts' side
+    of what the replays under "My rules" (rules_replays) show in money.
 
     Args:
         model_run (model_lab.TrainingRun): The training run (_replays_wanted
@@ -23127,13 +23144,13 @@ def _model_views(
 
     Returns:
         dict[tuple[date, str], ModelView] | None: (From month, row set) ->
-            its view, months in order and both row sets of each month; None
+            its view, months in order and every row set of each month; None
             when the kinds' hours differ or the saved settings' forecast
             could not be worked out, each with one WARNING.
 
     Raises:
         model_lab.ModelLabError: If the forecasts file is missing or not of
-            its format.
+            its format, or lacks a fact the saved rules read.
         sqlite3.Error: If its tables cannot be read.
     """
     from . import model_lab
@@ -23195,8 +23212,15 @@ def _model_views(
                 return None
             forecasts[saved.name] = saved_p
         group = _group_ranks(base.groups, base.group)
-        for month, moment in starts:
-            mask = base.ts >= moment
+        # The hours each view counts: the row set's own, and beside "all" the
+        # ones of them the saved rules allow, when there are rules to keep
+        counted = [(row_set, np.ones(len(base.ts), dtype=bool))]
+        if row_set == MODEL_ROW_SETS[0] and saved.own_rules is not None:
+            counted.append((MODEL_ROW_SET_RULES, _rows_under_rules(
+                base, model_lab.pair_facts(model_run.predictions_file), saved.own_rules)))
+        for name, allowed, month, moment in [
+                (name, allowed, *start) for name, allowed in counted for start in starts]:
+            mask = allowed & (base.ts >= moment)
             # A column with no replay from this month was not measured (K by
             # days had no values yet). Where it was, every column is scored on
             # the same hours: those whose pair K by days gives a k
@@ -23222,8 +23246,8 @@ def _model_views(
             share_paid = metrics["share_paid"][replays.columns[0]]
             metrics["share_paid"] = dict.fromkeys(replays.columns, share_paid)
             set_aside_trades = replays.saved_trades_set_aside[month]
-            built[(month, row_set)] = ModelView(
-                start=month, end=replays.data_through, row_set=row_set, rows=int(mask.sum()),
+            built[(month, name)] = ModelView(
+                start=month, end=replays.data_through, row_set=name, rows=int(mask.sum()),
                 events=len(np.unique(groups)),
                 set_aside_pairs=int(replays.set_aside_pairs[month]),
                 saved_trades_set_aside=(None if set_aside_trades is None
@@ -23232,8 +23256,8 @@ def _model_views(
                 replays=dict(replays.replays[month]), not_measured=missing,
                 trades_excluded={column: int(count) for column, count
                                  in replays.trades_excluded[month].items()})
-    return {(month, row_set): built[(month, row_set)]
-            for month, _moment in starts for row_set in MODEL_ROW_SETS}
+    return {(month, name): built[(month, name)] for month, _moment in starts
+            for name in (*MODEL_ROW_SETS, MODEL_ROW_SET_RULES) if (month, name) in built}
 
 
 def yardstick_forecasts(hours: Any, saved_k: float | None) -> dict[str, np.ndarray]:
@@ -23283,7 +23307,8 @@ def _yardstick_pairs_kept(hours: Any, settings: LiveSettings) -> np.ndarray:
     with no category is left out, since what it is cannot be known.
 
     Args:
-        hours (Any): The test hours (model_lab.YardstickHours).
+        hours (Any): The test hours (model_lab.YardstickHours), or the pairs'
+            facts alone (model_lab.PairFacts).
         settings (LiveSettings): The saved settings.
 
     Returns:
@@ -23301,6 +23326,72 @@ def _yardstick_pairs_kept(hours: Any, settings: LiveSettings) -> np.ndarray:
         dtype=bool)
 
 
+def _pair_rules_allow(facts: Any, pair: int, ask_gap: float, ts: int,
+                      settings: LiveSettings) -> bool:
+    """
+    Say whether the saved price band, tier floors and closing rule allow one pair at one hour.
+
+    The one place the Models tab asks this, for the purchases it scores
+    (_yardstick_rules_allow) and for the hours its "My rules" rows count
+    (_rows_under_rules).
+
+    Args:
+        facts (Any): The pairs' facts (model_lab.PairFacts, or
+            model_lab.YardstickHours, which has the same fields).
+        pair (int): The pair's place in them.
+        ask_gap (float): Contract B's YES ask less contract A's, in dollars.
+        ts (int): The hour, in Unix seconds.
+        settings (LiveSettings): The settings whose rules are asked.
+
+    Returns:
+        bool: True when they allow the pair then.
+    """
+    # Each contract is taken to close when its stated deadline's day starts
+    closes = [datetime.combine(date.fromordinal(int(day)), datetime.min.time(), UTC)
+              for day in (facts.deadline_a[pair], facts.deadline_b[pair])]
+    # The live spread rule, then the live closing rule
+    return (time_series_spread_refusal(ask_gap, int(facts.gap_days[pair]), settings) is None
+            and closes_far_enough(closes, datetime.fromtimestamp(ts, UTC),
+                                  settings.buy_min_days_to_close))
+
+
+def _rows_under_rules(rows: Any, facts: Any, settings: LiveSettings) -> np.ndarray:
+    """
+    Say which scored hours the saved rules allow the pair at.
+
+    These are the hours the Models tab's "My rules" choice counts: the
+    pair's gap between YES asks lies in the saved spread band, neither
+    contract closes too soon for "Skip if closing within", and neither is in
+    an excluded category or tag. What a forecast says plays no part, so every
+    column is scored on the same hours.
+
+    Args:
+        rows (Any): The hours (model_lab.ScoredRows).
+        facts (Any): Every test pair's facts (model_lab.PairFacts).
+        settings (LiveSettings): The rules (_SavedRule.own_rules).
+
+    Returns:
+        np.ndarray: bool, one per hour.
+
+    Raises:
+        model_lab.ModelLabError: If a pair of the hours has no facts.
+    """
+    from . import model_lab
+    number = {tickers: place for place, tickers in enumerate(facts.tickers)}
+    try:
+        # The scored rows number their pairs their own way
+        places = [number[tickers] for tickers in rows.tickers]
+    except KeyError as exc:
+        raise model_lab.ModelLabError(f"the forecasts file holds no facts for {exc.args[0]!r}, "
+                                      "though it holds its test hours") from exc
+    kept = _yardstick_pairs_kept(facts, settings)
+    ask_gap = rows.asks[:, 2] - rows.asks[:, 0]
+    return np.array([
+        bool(kept[places[pair]]) and _pair_rules_allow(facts, places[pair], gap, ts, settings)
+        for pair, gap, ts in zip(rows.pair.tolist(), ask_gap.tolist(), rows.ts.tolist(),
+                                 strict=True)], dtype=bool)
+
+
 def _yardstick_rules_allow(hours: Any, place: int, settings: LiveSettings) -> bool:
     """
     Say whether the saved price band, tier floors and closing rule allow a pair at one hour.
@@ -23314,15 +23405,9 @@ def _yardstick_rules_allow(hours: Any, place: int, settings: LiveSettings) -> bo
         bool: True when a live run with these settings could buy the pair
             then, its forecast aside.
     """
-    pair = hours.pair[place]
-    # Each contract is taken to close when its stated deadline's day starts
-    closes = [datetime.combine(date.fromordinal(int(day)), datetime.min.time(), UTC)
-              for day in (hours.deadline_a[pair], hours.deadline_b[pair])]
-    ask_gap = float(hours.asks[place, 2] - hours.asks[place, 0])
-    # The live spread rule, then the live closing rule
-    return (time_series_spread_refusal(ask_gap, int(hours.gap_days[pair]), settings) is None
-            and closes_far_enough(closes, datetime.fromtimestamp(int(hours.ts[place]), UTC),
-                                  settings.buy_min_days_to_close))
+    return _pair_rules_allow(hours, int(hours.pair[place]),
+                             float(hours.asks[place, 2] - hours.asks[place, 0]),
+                             int(hours.ts[place]), settings)
 
 
 def yardstick_purchases(hours: Any, settings: LiveSettings, *,
