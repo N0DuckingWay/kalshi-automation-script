@@ -4,8 +4,8 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Works out how the live account is doing, for the live dashboard's Live
-    trading tab. Reads the account from Kalshi with read-only GETs (every
+    Works out how the live account is doing, for the live dashboard's Portfolio
+    tab. Reads the account from Kalshi with read-only GETs (every
     fill, settlement, deposit, withdrawal and credit, then the balance and
     the positions) and reads the bot's trade log, which lists the purchases
     the bot made. A credit is money Kalshi pays into the account outside any
@@ -47,7 +47,7 @@ Dependencies:
     called); dashboard (_sharpe and _sortino, the backtest page's own ratios,
     looked up when called); treasury (RiskFreeRates, the 8-week T-bill
     yields); _http (api_error_summary, one line per failed request).
-    Imported by live_dashboard (the Live trading tab's server) only; nothing
+    Imported by live_dashboard (the Portfolio tab's server) only; nothing
     in the trading pipeline imports this module: it only reads.
 
 Notes:
@@ -2448,7 +2448,7 @@ class HoldingReturn:
 @dataclass(frozen=True)
 class PeriodStats:
     """
-    The Live trading tab's figures for one period.
+    The Portfolio tab's figures for one period.
 
     Attributes:
         label (str): The period, e.g. "All" or "1M".
@@ -2853,7 +2853,7 @@ class Holding:
 @dataclass(frozen=True)
 class LiveView:
     """
-    Everything the Live trading tab shows, from one read of the account.
+    Everything the Portfolio tab shows, from one read of the account.
 
     Attributes:
         read_at (datetime): When the account was read (UTC).
@@ -3057,7 +3057,7 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
                     series_categories: dict[str, tuple[str, tuple[str, ...]]] | None,
                     trade_logs: Iterable[Path]) -> LiveView:
     """
-    Read the account and work out everything the Live trading tab shows.
+    Read the account and work out everything the Portfolio tab shows.
 
     In order: read the account and the trade logs; match the bot's orders;
     look up the markets (those held now, those traded since the bot's first

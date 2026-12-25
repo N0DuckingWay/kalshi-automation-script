@@ -1,4 +1,4 @@
-"""Tests for live_dashboard.py: what the Live trading tab shows (payload), the
+"""Tests for live_dashboard.py: what the Portfolio tab shows (payload), the
 tab page's server (one read of the account at a time, refusals of every
 request not from its own page), the backtest page's server (the page and its
 chunk files, and nothing outside them, the Data page at /eda/, the Pairs page
@@ -508,11 +508,12 @@ class TestHoldings:
     def test_the_headings_and_the_second_row_of_buttons(self):
         page = live_dashboard._SHELL
         head = page.split('<table id="holdings-table"><thead><tr>', 1)[1].split("</tr>", 1)[0]
-        assert re.findall(r">([^<]+)</th>", head) == [name for name, _
-                                                      in live_dashboard.HOLDINGS_COLUMNS]
+        assert re.findall(r">([^<]+)</button></th>", head) == [
+            name for name, _ in live_dashboard.HOLDINGS_COLUMNS]
         assert head.count('title="') == 2
-        assert ('<th title="Dollars gained or lost on this holding over the period chosen, '
-                'sales and fees included">Return $</th>') in head
+        assert ('<th id="holdings-head-6" title="Dollars gained or lost on this holding over the '
+                'period chosen, sales and fees included"><button type="button" '
+                'id="holdings-sort-6">Return $</button></th>') in head
         # The buttons sit between the heading and the table, labelled as the top row
         between = page.split("<h2>Holdings now</h2>", 1)[1].split('<table id="holdings-table">')[0]
         assert 'id="live-holdings-periods"' in between and 'id="live-holdings-range"' in between
@@ -590,6 +591,43 @@ class TestNotes:
         none = treasury.RiskFreeRates((), treasury.SOURCE_UNAVAILABLE, None)
         assert "could not be downloaded" in note(none)
         assert "not been downloaded yet" in note(None)
+
+
+class TestSortValues:
+    """What the page sorts each table by: each row's own values, not the text its cells show."""
+
+    def test_the_holdings_sort_by_their_own_numbers(self):
+        held = (_holding("A1", "Crypto", "yes", "1300", "0.45", "3.90"),
+                _holding("X", OTHER_BETS, "no", "5", None, "1.00"))
+        view = _view(holdings=held)
+        a1 = live_portfolio.HoldingReturn("A1", "Crypto", "yes", D("-1.95"), D("39"), D("78"))
+        view = dataclasses.replace(view, periods=(
+            dataclasses.replace(view.periods[0], holdings=(a1,)), *view.periods[1:]))
+        rows = payload(view)["periods"][0]["holdings"]["rows"]
+        assert rows[0]["sort"] == ["Will A1?", "YES", 1300.0, 0.45, 585.0, 3.9, -1.95, 0.5,
+                                   "Crypto"]
+        # A cell that shows "—" has no value to sort by
+        assert rows[1]["sort"] == ["Will X?", "NO", 5.0, None, 1.0, 1.0, None, None, OTHER_BETS]
+
+    def test_the_categories_and_the_chart_s_figures(self):
+        view = _view()
+        out = payload(view)
+        stats = view.periods[0]
+        crypto = next(g for g in stats.groups if g.group == "Crypto")
+        assert out["periods"][0]["group_rows"][0]["sort"] == ["Crypto", crypto.ret, crypto.pnl,
+                                                              crypto.put_in]
+        history = view.history
+        assert out["area_table"]["rows"][1]["sort"] == [
+            history.times[1].timestamp(), history.cash[1], history.value["Crypto"][1],
+            history.value["Climate"][1], history.value[OTHER_BETS][1], history.total(1)]
+
+    def test_every_row_has_one_value_per_cell(self):
+        out = payload(_with_returns(_view()))
+        tables = [out["holdings"]["rows"], out["area_table"]["rows"]]
+        tables += [p["holdings"]["rows"] for p in out["periods"]]
+        tables += [p["group_rows"] for p in out["periods"]]
+        for row in (row for table in tables for row in table):
+            assert len(row["sort"]) == len(row["cells"])
 
 
 class TestPayload:
@@ -744,13 +782,14 @@ class TestPageApp:
         # Eight tab buttons, in order (Pairs right after Data, Models right after Pairs, Run
         # last), and nothing else in the tab list
         assert re.findall(r'role="tab"[^>]*>([^<]+)</button>', page) == [
-            "Live trading", "Backtest", "Trading", "Scheduler", "Data", "Pairs", "Models", "Run"]
+            "Portfolio", "Backtest", "Trading", "Scheduler", "Data", "Pairs", "Models", "Run"]
+        assert '<div class="head"><h1>Portfolio</h1>' in page
         tablist = page.split('<div class="tabs" role="tablist">', 1)[1].split("</div>", 1)[0]
         assert re.findall(r"<(\w+)", tablist) == ["button"] * 8
         for name in ("backtest", "trading", "scheduler", "data", "pairs", "models", "run"):
             assert re.search(rf'<section id="panel-{name}" role="tabpanel" '
                              rf'aria-labelledby="tab-{name}" hidden>', page)
-        # Only the Run tab button starts hidden; the page opens on Live trading
+        # Only the Run tab button starts hidden; the page opens on Portfolio
         assert _hidden_at_start() == ["tab-run", "live-warnings", "live-empty",
                                       "live-holdings-empty", "panel-backtest", "panel-trading",
                                       "panel-scheduler", "panel-data", "panel-pairs",
@@ -1748,7 +1787,7 @@ class TestMain:
         assert run_main["rates"].wait(5)
         assert f"Live dashboard at {self.BASE}/" in log and "Live dashboard stopped" in log
         # The line that gives the page's address names every tab the page has but Run
-        assert (f"Open {self.BASE}/ for the Live trading, Backtest, Trading, Scheduler, Data, "
+        assert (f"Open {self.BASE}/ for the Portfolio, Backtest, Trading, Scheduler, Data, "
                 "Pairs and Models tabs") in log
         assert run_main["asked"] == []
 
@@ -2064,6 +2103,101 @@ class TestPageScript:
         for i in range(n):
             check(snaps[f"lower-{i}"], i)
             check(snaps[f"upper-{i}"], i)
+
+    def test_a_heading_click_sorts_the_holdings(self, tmp_path):
+        held = (_holding("B", "Crypto", contracts="9", price="0.50"),
+                _holding("A", "Tech", contracts="1000", price=None, cost="7"),
+                _holding("c10", "Climate", contracts="80", price="0.05"),
+                _holding("c9", "Climate", contracts="80", price="0.20"))
+        data = payload(_view(holdings=held))
+        steps = [["settle"], ["snap", "start"]]
+        for name, clicked in (("largest", 2), ("smallest", 2), ("price", 3), ("price_up", 3),
+                              ("market", 0), ("market_z", 0)):
+            steps += [["click", f"holdings-sort-{clicked}"], ["snap", name]]
+        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], steps)
+
+        def shown(name):
+            return [row[0] for row in _cells(snaps[name], "live-holdings")]
+
+        def marks(name):
+            return [snaps[name]["el"][f"holdings-head-{i}"]["attrs"].get("aria-sort")
+                    for i in range(len(live_dashboard.HOLDINGS_COLUMNS))]
+
+        # The order the server sends until a heading is clicked
+        assert shown("start") == ["Will B?", "Will A?", "Will c10?", "Will c9?"]
+        assert set(marks("start")) == {"none"}
+        # Numbers: largest first, then smallest first; equal ones keep the server's order
+        assert shown("largest") == ["Will A?", "Will c10?", "Will c9?", "Will B?"]
+        assert marks("largest") == ["none", "none", "descending"] + ["none"] * 6
+        assert shown("smallest") == ["Will B?", "Will c10?", "Will c9?", "Will A?"]
+        assert marks("smallest")[2] == "ascending"
+        # A holding with no price stays last either way
+        assert shown("price") == ["Will B?", "Will c9?", "Will c10?", "Will A?"]
+        assert shown("price_up") == ["Will c10?", "Will c9?", "Will B?", "Will A?"]
+        assert marks("price_up") == ["none"] * 3 + ["ascending"] + ["none"] * 5
+        # Words: A to Z whatever the case, the numbers in them by size, then Z to A
+        assert shown("market") == ["Will A?", "Will B?", "Will c9?", "Will c10?"]
+        assert marks("market")[0] == "ascending"
+        assert shown("market_z") == ["Will c10?", "Will c9?", "Will B?", "Will A?"]
+        # The totals stay under the table, a row keeps its tooltip, and nothing is read again
+        last = snaps["market_z"]
+        assert _cells(last, "live-holdings-foot") == [
+            r["cells"] for r in data["periods"][0]["holdings"]["foot"]]
+        assert last["el"]["live-holdings"]["rows"][0]["cells"][0]["title"] == "c10"
+        assert all(snaps[name]["fetches"] == [] and snaps[name]["plots"] == []
+                   for name in ("largest", "market_z"))
+
+    def test_the_order_chosen_outlasts_a_period_click_and_a_refresh(self, tmp_path):
+        data = payload(_view(holdings=(_holding("A", "Crypto", contracts="1"),
+                                       _holding("B", "Crypto", contracts="2"))))
+        later = payload(_view(holdings=(_holding("A", "Crypto", contracts="1"),
+                                        _holding("B", "Crypto", contracts="2"),
+                                        _holding("C", "Crypto", contracts="3"))))
+        snaps = _run_live_script(
+            tmp_path, [{"status": 200, "body": data}, {"status": 200, "body": later}],
+            [["settle"], ["click", "holdings-sort-2"], ["click", "period-1"], ["snap", "period"],
+             ["click", "live-refresh"], ["settle"], ["snap", "refreshed"]])
+        assert [r[0] for r in _cells(snaps["period"], "live-holdings")] == ["Will B?", "Will A?"]
+        assert [r[0] for r in _cells(snaps["refreshed"], "live-holdings")] == [
+            "Will C?", "Will B?", "Will A?"]
+        assert snaps["refreshed"]["el"]["holdings-head-2"]["attrs"]["aria-sort"] == "descending"
+
+    def test_the_category_table_sorts_on_its_own(self, tmp_path):
+        view = _view()
+        groups = (GroupReturn("Crypto", 1.0, 10.0, 0.1), GroupReturn("Climate", 9.0, 10.0, 0.9),
+                  GroupReturn(OTHER_BETS, -2.0, 0.0, None))
+        view = dataclasses.replace(view, periods=tuple(
+            dataclasses.replace(p, groups=groups) for p in view.periods))
+        data = payload(view)
+        snap = _run_live_script(tmp_path, [{"status": 200, "body": data}],
+                                [["settle"], ["click", "group-sort-1"], ["snap", "sorted"]])[
+                                    "sorted"]
+        assert [r[0] for r in _cells(snap, "live-group-rows")] == ["Climate", "Crypto", OTHER_BETS]
+        assert snap["el"]["group-head-1"]["attrs"]["aria-sort"] == "descending"
+        # Each row keeps its color, and the holdings keep their own order
+        assert snap["el"]["live-group-rows"]["rows"][0]["cells"][0]["border"] == (
+            f"4px solid {live_dashboard._PALETTE[1]}")
+        assert _cells(snap, "live-holdings") == [
+            r["cells"] for r in data["periods"][0]["holdings"]["rows"]]
+
+    def test_the_chart_s_figures_sort_and_follow_their_column(self, tmp_path):
+        data = payload(_view())
+        # A category that appears later moves the columns after it one place along
+        later = payload(_view({"Crypto": 20.0, "Climate": 10.0, "Tech": 500.0, OTHER_BETS: 5.0}))
+        total, moved = (d["area_table"]["head"].index("Total") for d in (data, later))
+        assert moved == total + 1
+        snaps = _run_live_script(
+            tmp_path, [{"status": 200, "body": data}, {"status": 200, "body": later}],
+            [["settle"], ["heading", "live-area-head", 0], ["snap", "newest"],
+             ["heading", "live-area-head", total], ["heading", "live-area-head", total],
+             ["snap", "total"], ["click", "live-refresh"], ["settle"], ["snap", "refreshed"]])
+        rows = [r["cells"] for r in data["area_table"]["rows"]]
+        # Times sort as moments, the newest first
+        assert _cells(snaps["newest"], "live-area-rows") == rows[::-1]
+        # The history grows at every point, so its smallest total is its first
+        assert _cells(snaps["total"], "live-area-rows") == rows
+        marks = [r["sort"] for r in snaps["refreshed"]["el"]["live-area-head"]["rows"]]
+        assert marks == ["none"] * moved + ["ascending"]
 
     def test_no_period_hides_the_second_row_and_keeps_the_table(self, tmp_path):
         data = payload(_view({OTHER_BETS: 5.0}, history=False))
@@ -2478,7 +2612,7 @@ class TestTradingAndRunTabs:
             ["click", "tab-live"],
             _message("old:trading-frame", _DEFAULTS, {"type": "kalshi-trading", "query": _Q}),
             ["click", "tab-trading"], ["snap", "old"]])
-        # The page loaded at start, while the Live trading tab was shown: loaded again, for
+        # The page loaded at start, while the Portfolio tab was shown: loaded again, for
         # the proposal it reported, in a fresh copy of the frame
         first = snaps["first"]
         assert first["el"]["trading-frame"]["src"] == f"{_TRADING_URL}?{_Q}"

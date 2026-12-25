@@ -7,7 +7,7 @@ Purpose:
     Tests for treasury.py: parsing the auction records, paging the download,
     load_risk_free_rates()'s never-raising cache fallback, the per-day lookup
     (annual_on, annual_on_days, day_numbers), and that no order-path module
-    imports this reporting-only module (the Live trading tab's
+    imports this reporting-only module (the Portfolio tab's
     live_portfolio and live_dashboard, which only read, do).
 
 Dependencies:

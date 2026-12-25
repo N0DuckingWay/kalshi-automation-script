@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Start the dashboard: the live dashboard and the live-defaults server, then
-# open the page on its Live trading tab.
+# open the page on its Portfolio tab.
 #
 # Two servers start from this checkout, each in the background. The live
 # dashboard (kalshi_betting.live_dashboard, read-only) serves the page and its
-# tabs: Live trading, which reads the account from Kalshi on every load;
+# tabs: Portfolio, which reads the account from Kalshi on every load;
 # Backtest, backtest_dashboard.html as it is; Trading, the live-defaults
 # server's trading page, where the live defaults are saved and live runs are
 # started; Scheduler, the live-defaults server's scheduler page, which starts
@@ -27,7 +27,7 @@
 # alone; stop them when you are done. A trading run the defaults server
 # started keeps going until it finishes.
 #
-#   ./start_dashboard.sh                start both and open the Live trading tab
+#   ./start_dashboard.sh                start both and open the Portfolio tab
 #   ./start_dashboard.sh --seed         start both and open the trading page
 #                                       proposing the seed values instead
 #   ./start_dashboard.sh --no-browser   start both, open nothing, only log the addresses
@@ -49,10 +49,10 @@ usage() {
   cat <<'EOF'
 usage: start_dashboard.sh [--seed] [--no-browser]
 
-Start the live dashboard (its Live trading, Backtest, Trading, Scheduler, Data,
+Start the live dashboard (its Portfolio, Backtest, Trading, Scheduler, Data,
 Pairs and Models tabs) and the live-defaults server (the Trading tab's pages,
 where the live defaults are saved and live runs are started) from this checkout,
-and open the page on its Live trading tab.
+and open the page on its Portfolio tab.
 
   --seed        open the trading page proposing the seed values instead
   --no-browser  open nothing; only log the addresses

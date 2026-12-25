@@ -34,7 +34,7 @@ Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-ca
 | `module-map/backtest-modules.md` | Module Map rows for `historical`, `treasury`, `depth_model`, `eda`, `pair_page`, `model_page`, `glossary`, `market_details`, `backtester`, `dashboard`, `backtest`, `data_pull`, `pair_features`, `pair_db`, `model_lab` |
 | `module-map/tools-modules.md` | Module Map rows for `v2_probe`, `defaults_server`, `live_portfolio`, `live_dashboard` |
 | `module-map/dependencies.md` | The dependency order: which module imports which |
-| `key-patterns/live-defaults-and-dashboard.md` | The saved live defaults, trading from the defaults server, the Live trading tab, the 2026-09-27 decision record and its addendum |
+| `key-patterns/live-defaults-and-dashboard.md` | The saved live defaults, trading from the defaults server, the Portfolio tab, the 2026-09-27 decision record and its addendum |
 | `key-patterns/code-rules.md` | The constants rule and its list of values never to type, dataclasses, returning `None`, the two fee stages and fee multipliers, the retry rule, order and transfer pacing, `PRICE_EPSILON`, `pathlib`, money units, the exit-code contract |
 | `key-patterns/selling-and-rebalancing.md` | Live selling and its sale orders, live Kelly trimming, the first-run orders for selling and for rebalancing |
 | `key-patterns/pair-finding.md` | Dedup, the live category/tag filter, the live spread rule and its residual, the time-series legs and submission order |
@@ -165,7 +165,7 @@ python3 -m kalshi_betting.eda
 # Scheduler daemon (prod every hour 01:00-23:00 Pacific, on the host's clock, config.SCHEDULER_RUN_TIMES)
 python3 -m kalshi_betting.scheduler
 
-# The dashboard (Live trading, Backtest, Trading, Scheduler, Data, Pairs and Models tabs, and Run once a run starts) and the
+# The dashboard (Portfolio, Backtest, Trading, Scheduler, Data, Pairs and Models tabs, and Run once a run starts) and the
 # defaults server, whose pages (the Trading and Run tabs) save the live defaults every live run
 # trades and can start real-money runs
 ./start_dashboard.sh [--seed] [--no-browser]

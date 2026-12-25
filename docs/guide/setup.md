@@ -62,11 +62,11 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     crashed; empty after a normal one
   scheduler_state.json            ← Scheduler's claimed-slot record (auto-created)
   start_dashboard.sh              ← Starts the live dashboard and the defaults server and opens the
-                                    page on its Live trading tab; its Trading tab saves the live
+                                    page on its Portfolio tab; its Trading tab saves the live
                                     defaults and starts live runs (./start_dashboard.sh [--seed]
                                     [--no-browser]; KALSHI_PYTHON picks the Python)
   kalshi_live_dashboard.log       ← The live dashboard's log (auto-created; rotates 5 MB x 3)
-  live_portfolio_log.jsonl        ← One line per load of the Live trading tab: the cash and every
+  live_portfolio_log.jsonl        ← One line per load of the Portfolio tab: the cash and every
                                     holding with its value (gitignored)
   live_defaults.json              ← The saved live defaults every live run starts from (gitignored;
                                     written only by Confirm and save or Confirm and trade on the
@@ -135,7 +135,7 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     live category/tag filter and per-category k's filing, live and
                                     in the backtest), plus each series' fee type and fee
                                     multiplier; fetched again by every production
-                                    run, backtest and Live trading tab load
+                                    run, backtest and Portfolio tab load
     event_competitions.json       ← Each event's competition label, left by an earlier backtest:
                                     nothing reads or writes it, and it may be deleted
     treasury_bill_rates.json      ← The 8-week T-bill's auction yields (Treasury Fiscal Data), the
@@ -172,7 +172,7 @@ falls back to `kalshi_private_key.pem` when it's absent.
     trades/                       ← Every trade of each pair market, one gzipped file per ticker
     scheduled_closes/             ← Captures of live markets' close times
                                     (`market_details capture-closes`), one file per run
-    live_marks/                   ← The Live trading tab's daily prices of finalized markets read
+    live_marks/                   ← The Portfolio tab's daily prices of finalized markets read
                                     from Kalshi's archive (they never change), one file per market
   kalshi_betting/                 ← Python package
 
@@ -189,7 +189,7 @@ python3 -m pytest tests/ -v      # run the test suite
 python3 -m ruff check kalshi_betting/   # lint check
 ```
 
-Tests run fully offline against `unittest.mock.MagicMock` clients — no real Kalshi API calls. The defaults server's socket tests (`tests/test_defaults_server.py::TestOverASocket` and `::TestBusyPortOverASocket`, which points the server's port at a listener of its own and never asks the real port anything) bind a loopback port and skip where a sandbox refuses that; CI binds. One of them starts a tiny Python child through the real `subprocess.Popen` in place of `main.py` (a dry run's round trip); every other test that starts a run hands the server a stand-in that starts nothing, and no test starts `main.py`. Its page-script tests (`::TestConfirmScript`, `::TestBarScript` and `::TestNotifyScript`) run the trading page's scripts under node or macOS's `jsc`, and skip when neither is present. `tests/test_launcher.py` runs `start_dashboard.sh` with a stand-in for Python that records each call and starts neither server (each server it plays either exits, or keeps running and, like the real ones, stops cleanly on Ctrl-C), checking the flags it refuses before starting anything, which arguments each server gets, the warnings when the live dashboard stops early or late, the exit code, that Ctrl-C, SIGTERM or SIGHUP to the script or its process group, or a failing defaults server, stops both servers, and that a server that has already ended is never signalled (and runs the script's own import check once under the real Python, which imports the live bot and the live dashboard and starts nothing); it skips where there is no bash. The Live trading tab's tests (`tests/test_live_portfolio.py`, `tests/test_live_dashboard.py`) read stand-ins for Kalshi's replies, never the network; the live dashboard's socket tests skip where a sandbox refuses binding a port, and its page-script tests run under node or `jsc` and skip when neither is present. `.github/workflows/ci.yml` runs both commands on every push to `main` and on EVERY pull request, whatever its base branch — the `pull_request:` trigger carries no branch filter. Both must pass before merging.
+Tests run fully offline against `unittest.mock.MagicMock` clients — no real Kalshi API calls. The defaults server's socket tests (`tests/test_defaults_server.py::TestOverASocket` and `::TestBusyPortOverASocket`, which points the server's port at a listener of its own and never asks the real port anything) bind a loopback port and skip where a sandbox refuses that; CI binds. One of them starts a tiny Python child through the real `subprocess.Popen` in place of `main.py` (a dry run's round trip); every other test that starts a run hands the server a stand-in that starts nothing, and no test starts `main.py`. Its page-script tests (`::TestConfirmScript`, `::TestBarScript` and `::TestNotifyScript`) run the trading page's scripts under node or macOS's `jsc`, and skip when neither is present. `tests/test_launcher.py` runs `start_dashboard.sh` with a stand-in for Python that records each call and starts neither server (each server it plays either exits, or keeps running and, like the real ones, stops cleanly on Ctrl-C), checking the flags it refuses before starting anything, which arguments each server gets, the warnings when the live dashboard stops early or late, the exit code, that Ctrl-C, SIGTERM or SIGHUP to the script or its process group, or a failing defaults server, stops both servers, and that a server that has already ended is never signalled (and runs the script's own import check once under the real Python, which imports the live bot and the live dashboard and starts nothing); it skips where there is no bash. The Portfolio tab's tests (`tests/test_live_portfolio.py`, `tests/test_live_dashboard.py`) read stand-ins for Kalshi's replies, never the network; the live dashboard's socket tests skip where a sandbox refuses binding a port, and its page-script tests run under node or `jsc` and skip when neither is present. `.github/workflows/ci.yml` runs both commands on every push to `main` and on EVERY pull request, whatever its base branch — the `pull_request:` trigger carries no branch filter. Both must pass before merging.
 
 ---
 

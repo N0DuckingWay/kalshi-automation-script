@@ -748,11 +748,11 @@ python3 -m kalshi_betting.scheduler
 python3 -m kalshi_betting.data_pull --ignore-setting
 
 # The dashboard, the live defaults and trading from a browser. ./start_dashboard.sh starts two
-# servers from this checkout and opens http://127.0.0.1:8766/ on the Live trading tab. The
-# live dashboard (127.0.0.1:8766 and :8767, read-only) serves the tab page: Live trading,
+# servers from this checkout and opens http://127.0.0.1:8766/ on the Portfolio tab. The
+# live dashboard (127.0.0.1:8766 and :8767, read-only) serves the tab page: Portfolio,
 # the account read from Kalshi on every load (value by category over time, returns
 # by category, the portfolio value now, Total return, Profit, Sharpe, Sortino, Mean and Median
-# trade for All, 1Y, 6M, 3M, 1M, 1W and 1D, and the holdings now; see "The Live trading tab" under Key Patterns),
+# trade for All, 1Y, 6M, 3M, 1M, 1W and 1D, and the holdings now; see "The Portfolio tab" under Key Patterns),
 # Backtest, backtest_dashboard.html as it is, Trading, the defaults server's trading page
 # (127.0.0.1:8765/confirm, where the live defaults are saved and live runs are started),
 # Scheduler, the defaults server's scheduler page (127.0.0.1:8765/scheduler, which starts
@@ -777,7 +777,7 @@ python3 -m kalshi_betting.data_pull --ignore-setting
 # dashboard from that folder (it refuses a link to the script, or PYTHONSAFEPATH, which
 # would import another checkout's copy), then starts the live dashboard and, 2 s later,
 # the defaults server, both in the background. --seed opens the trading page proposing the
-# seed values instead of the Live trading tab; --no-browser opens nothing and only logs
+# seed values instead of the Portfolio tab; --no-browser opens nothing and only logs
 # the addresses. When the live dashboard cannot start (its port held by another program, or
 # by this checkout's dashboard running older code) and stops within those 2 s, a warning
 # says so and the defaults server opens its own trading page (on the seed values with

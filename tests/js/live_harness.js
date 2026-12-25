@@ -200,6 +200,10 @@ function __snapshot() {
       attrs: JSON.parse(JSON.stringify(el._attrs)), src: el.src, disabled: el.disabled,
       rows: el.children.map(function(child) {
         if (!child.children.length) { return {text: child._text}; }
+        // A heading the script made: the text of the button in it, and how it sorts
+        if (child.tagName === 'th') {
+          return {text: child.children[0]._text, sort: child.getAttribute('aria-sort')};
+        }
         return {cells: child.children.map(function(cell) {
           return {text: cell._text, title: cell.title, border: cell.style.borderLeft || ''};
         })};
@@ -219,6 +223,8 @@ function __spin(ticks, next) {
 
 // Steps: ["settle"] (let every pending promise run), ["click", id] (a reader
 // clicking that element: its click listeners run unless it is disabled),
+// ["heading", id, i] (a reader clicking the button in the i-th heading the
+// script put in that heading row, which has no id of its own),
 // ["timers"] (the time passing: every pending timer runs, oldest first, and
 // is cleared), ["message", {origin, source, data}] (a page sending the tab
 // page a message: see above), ["load", id] (a frame's next page loaded: see
@@ -239,6 +245,9 @@ function __step(steps, i) {
     if (!clicked.disabled) {
       (clicked._listeners.click || []).forEach(function(fn) { fn(); });
     }
+  } else if (s[0] === 'heading') {
+    var button = document.getElementById(s[1]).children[s[2]].children[0];
+    (button._listeners.click || []).forEach(function(fn) { fn(); });
   } else if (s[0] === 'timers') {
     var due = __timers;
     __timers = [];

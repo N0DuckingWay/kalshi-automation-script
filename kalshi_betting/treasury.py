@@ -9,7 +9,7 @@ Purpose:
     Sortino subtract, on each day the yield of the latest auction on or
     before it. A download is saved under backtest_cache/; if it fails, the
     saved copy is used, and with none the rate is unavailable (the dashboard
-    subtracts 0% and says so). The live dashboard's Live trading tab
+    subtracts 0% and says so). The live dashboard's Portfolio tab
     subtracts the same yields from its Sharpe and Sortino. Reporting only:
     no order-path module imports this one.
 
@@ -17,8 +17,8 @@ Dependencies:
     config (URL, bill term, rate field, TREASURY_API_* bounds), _http
     (api_call_with_retry) and historical (cache helpers). Imported by
     backtest (load_risk_free_rates), dashboard (RiskFreeRates,
-    SOURCE_CACHE, day_numbers), live_portfolio (RiskFreeRates, for the Live
-    trading tab's ratios), live_dashboard (load_risk_free_rates,
+    SOURCE_CACHE, day_numbers), live_portfolio (RiskFreeRates, for the Portfolio
+    tab's ratios), live_dashboard (load_risk_free_rates,
     RiskFreeRates, SOURCE_CACHE) and model_page (RiskFreeRates, only as the
     type of the yields the Models page is handed), the last three only
     reading.
