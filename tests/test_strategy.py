@@ -3692,7 +3692,7 @@ class TestTimeSeriesKellyParity:
 
         import kalshi_betting
 
-        # live_portfolio is reporting only (the live dashboard's Live trading
+        # live_portfolio is reporting only (the live dashboard's Portfolio
         # tab): it imports dashboard for the backtest page's own Sharpe and
         # Sortino, and nothing on the live trading path imports it; nor does
         # anything import live_dashboard, which serves that tab and imports
@@ -4306,7 +4306,7 @@ class TestTimeSeriesKellyParity:
         # The backtest, its CLI and the dashboard read the saved live defaults for
         # their reports only: none of them names the writer, the file's path, the
         # seed or config's private parse, so none can change what live runs trade.
-        # live_portfolio (the Live trading tab) and live_dashboard (which serves
+        # live_portfolio (the Portfolio tab) and live_dashboard (which serves
         # it) are left out of the live-path walk, since live_portfolio reads the
         # backtest page's ratios, so they are checked here. live_portfolio has
         # no use for the live defaults, so it does not name their readers
@@ -6016,9 +6016,10 @@ class TestTimeSeriesKellyParity:
                          for n in ast.walk(func))}
         assert named == {"_resolve_buy_min_days_to_close"}
         # ... and _find_entry is the only place the backtest applies it to a
-        # trade (_yardstick_rules_allow applies it to the test purchases the
-        # models are compared on, which nothing trades): no
-        # other backtester code names closes_far_enough or _buy_rule_close
+        # trade (_pair_rules_allow applies it to the test purchases the models
+        # are compared on and to the hours the Models tab's "My rules" rows
+        # count, neither of which anything trades, and only the code of those
+        # two calls it): no other backtester code names closes_far_enough or _buy_rule_close
         # (as a call or as a value), and only _buy_rule_close names
         # _wording_close, so the rule cannot be applied a second time
         # elsewhere, on some other close
@@ -6037,7 +6038,10 @@ class TestTimeSeriesKellyParity:
                     found.add("<module>" if owner is None else owner.name)
             return found
 
-        assert users("closes_far_enough") == {"_find_entry", "_yardstick_rules_allow"}
+        assert users("closes_far_enough") == {"_find_entry", "_pair_rules_allow"}
+        assert users("_pair_rules_allow") == {"_yardstick_rules_allow", "_rows_under_rules"}
+        assert users("_yardstick_rules_allow") == {"yardstick_purchases"}
+        assert users("_rows_under_rules") == {"_model_views"}
         assert users("_buy_rule_close") == {"_find_entry"}
         assert users("_wording_close") == {"_buy_rule_close"}
 

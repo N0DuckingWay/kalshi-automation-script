@@ -1714,10 +1714,10 @@ INVENTORY_DESCRIPTIONS = {
                                 "left by an earlier backtest; no longer read, and safe to "
                                 "delete."),
     "series_categories.json": ("Kalshi's category and tags for each series, fetched again by "
-                               "every live run, backtest and Live tab load."),
+                               "every live run, backtest and Portfolio tab load."),
     "treasury_bill_rates.json": ("The 8-week Treasury bill auction yields the dashboards "
                                  "subtract from Sharpe and Sortino."),
-    "live_marks": ("Daily prices of finalized markets the Live trading tab has read, kept so "
+    "live_marks": ("Daily prices of finalized markets the Portfolio tab has read, kept so "
                    "they are not fetched again."),
 }
 # Assembled corpora: settled_markets_<start date>[...].jsonl.gz, and the older

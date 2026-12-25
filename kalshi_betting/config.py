@@ -21,7 +21,7 @@ Dependencies:
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
     live_dashboard.py, the read-only local server of the dashboard's tab page
-    (its Live trading, Backtest, Trading, Scheduler, Data, Pairs and Models
+    (its Portfolio, Backtest, Trading, Scheduler, Data, Pairs and Models
     tabs, and a Run tab once a run starts; the Trading, Scheduler and Run
     tabs frame defaults_server.py's pages).
 
@@ -1321,9 +1321,11 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v16 adds the F1 and F0.5 scores to each view's
-# forecast rows (ModelView.metrics, config.MODEL_METRICS); a v15 file's views
-# lack both. (v15 added ModelResults.yardstick, every trained
+# refused rather than misread. v17 adds a third view to each tested month of
+# ModelResults.views, scored only on the hours the saved rules allow
+# (MODEL_ROW_SET_RULES), when there are such rules; a v16 file lacks it.
+# (v16 added the F1 and F0.5 scores to each view's forecast rows
+# (ModelView.metrics, config.MODEL_METRICS). v15 added ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
 # learned from, with what calibration did to its ranking, and
@@ -1365,7 +1367,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v16"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v17"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1477,7 +1479,7 @@ LIVE_CANDLE_MAX_PER_REQUEST = 10_000
 # read from Kalshi once. Read when used, so tests point it elsewhere.
 LIVE_MARKS_CACHE_DIR = PROJECT_ROOT / "backtest_cache" / "live_marks"
 
-# The periods the Live trading tab shows its statistics for: (label, months
+# The periods the Portfolio tab shows its statistics for: (label, months
 # back from now, days back from now). Both 0 means since the bot's first live
 # trade. A period starts at the first daily close (midnight New York time) at
 # or after that far back, so "1D" is the day so far since the last midnight
@@ -1487,7 +1489,7 @@ LIVE_MARKS_CACHE_DIR = PROJECT_ROOT / "backtest_cache" / "live_marks"
 LIVE_DASHBOARD_PERIODS = (("All", 0, 0), ("1Y", 12, 0), ("6M", 6, 0), ("3M", 3, 0),
                           ("1M", 1, 0), ("1W", 0, 7), ("1D", 0, 1))
 
-# The Live trading tab's Sharpe and Sortino need at least this many whole days
+# The Portfolio tab's Sharpe and Sortino need at least this many whole days
 # (one daily close to the next) in a period; with fewer they show "—".
 LIVE_RATIO_MIN_WHOLE_DAYS = 2
 
@@ -1509,7 +1511,7 @@ LIVE_CASH_CHECK_BELOW_DOLLARS = "0.005"
 # page shows the largest gap beside the count. Text, for decimal.Decimal.
 LIVE_CASH_CHECK_ABOVE_PER_SHARD_DOLLARS = "0.01"
 
-# The largest gap the Live trading tab's cash-check note shows is rounded to
+# The largest gap the Portfolio tab's cash-check note shows is rounded to
 # this: the hundredth of a cent the account keeps its cash to. Text, for
 # decimal.Decimal.
 LIVE_CASH_SHOWN_STEP_DOLLARS = "0.0001"
@@ -1767,6 +1769,11 @@ MODEL_METRICS: tuple[str, ...] = (
 # sample of them), or "monday", only the weekly checkpoint hour the backtest
 # buys at (SCHEDULED_RUN, Monday 9am Pacific)
 MODEL_ROW_SETS: tuple[str, ...] = ("all", "monday")
+# One more set of hours, there only when the saved settings hold rules a model
+# could keep: the "all" hours at which those rules (the spread band, "Skip if
+# closing within" and the excluded categories and tags) allowed the pair. It
+# is not in MODEL_ROW_SETS, whose sets every result has
+MODEL_ROW_SET_RULES = "my_rules"
 # The three ways a time-series pair can settle, written as contract A's result
 # / contract B's result (A is the contract whose wording states the earlier
 # deadline): "yes/yes" and "no/no" pay $1 a pair, "no/yes" (the event happened
@@ -1898,9 +1905,9 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # break-even price, event group and four asks). It also holds each month's
 # single k, each test pair's deadlines, categories and tags, and how each
 # month's model scored on the hours it learned from. Outside
-# model_lab's own training, its three readers daily_forecasts, scored_rows
-# and yardstick_hours are the only code that reads its tables; no other
-# module reads its SQL
+# model_lab's own training, its four readers daily_forecasts, scored_rows,
+# pair_facts and yardstick_hours are the only code that reads its tables; no
+# other module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file
@@ -2264,7 +2271,7 @@ MODEL_PAGE_SETTINGS_MAX_BYTES = 262_144
 # limit, so a slow reader is never cut off part way.
 LIVE_DASHBOARD_SOCKET_TIMEOUT_SECONDS = 30
 
-# The header the Live tab's own script adds when it asks for the account
+# The header the Portfolio tab's own script adds when it asks for the account
 # (GET /api/live, value "1"). A request without it is refused, so another web
 # page cannot make this server read the account.
 LIVE_DASHBOARD_REQUEST_HEADER = "X-Live-Dashboard"
@@ -2309,14 +2316,14 @@ LIVE_DASHBOARD_FILE_BLOCK_BYTES = 1_048_576
 # scenario; going back sooner finds it as it was left.
 LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS = 300
 
-# The chart library the Live tab loads: the same Plotly build the backtest
+# The chart library the Portfolio tab loads: the same Plotly build the backtest
 # page loads, and its integrity hash (the sha384 of that file, so the browser
 # runs it only when it is exactly that file). The Data page (eda.py), the Pairs
 # page (pair_page.py) and the Models page (model_page.py) load the same copy.
 LIVE_DASHBOARD_PLOTLY_URL = "https://cdn.plot.ly/plotly-2.30.0.min.js"
 LIVE_DASHBOARD_PLOTLY_SRI = "sha384-H7GB7Kme/VbPI/0S4LNq7OixFNVRgRGE8kyqTntBuiXle1KBm8KWLQh/Ah6bXCYW"
 
-# The Live tab gives at most this many categories a color of their own; the
+# The Portfolio tab gives at most this many categories a color of their own; the
 # rest are drawn together in gray as "More categories" (or, when only one is
 # left past them, by its own name in that gray).
 LIVE_DASHBOARD_MAX_CATEGORY_BANDS = 6

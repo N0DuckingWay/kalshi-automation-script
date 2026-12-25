@@ -65,6 +65,8 @@ FORECAST_LABELS = ["Accuracy ratio", "Precision", "Recall", "F1 score", "F0.5 sc
 MONEY_LABELS = ["Trades", "Win rate", "Return", "End value", "Max drawdown", "Sharpe ratio",
                 "Sortino ratio"]
 ALL_LABELS = FORECAST_LABELS + MONEY_LABELS
+# The Rows menu's choices when the saved settings hold rules to keep
+ROW_SETS = (*config.MODEL_ROW_SETS, config.MODEL_ROW_SET_RULES)
 # Fixed, so the T-bill rate is high enough to change a Sharpe ratio
 RATES = treasury.RiskFreeRates(((date(2026, 1, 1), 0.60),), treasury.SOURCE_API,
                                datetime(2026, 12, 17, 12, 0, tzinfo=UTC))
@@ -95,7 +97,7 @@ class Block(NamedTuple):
     html: str
 
 
-_BLOCK = re.compile(r'<div id="(view|charts)-(\d{4}-\d\d-\d\d)(?:-(all|monday))?" '
+_BLOCK = re.compile(r'<div id="(view|charts)-(\d{4}-\d\d-\d\d)(?:-(all|monday|my_rules))?" '
                     r'class="view"( hidden)?>')
 
 
@@ -274,7 +276,8 @@ class TestPage:
         rows_select = re.search(r'<select id="sel-rows" autocomplete="off">(.*?)</select>', page)
         assert re.findall(r'<option value="([^"]+)"( selected)?>(.*?)</option>',
                           rows_select.group(1)) == [("all", " selected", "All hours"),
-                                                    ("monday", "", "Mondays 9am")]
+                                                    ("monday", "", "Mondays 9am"),
+                                                    ("my_rules", "", "My rules")]
         # Each menu has a visible label tied to it
         assert '<label for="sel-from">From</label>' in page
         assert '<label for="sel-rows">Rows</label>' in page
@@ -282,12 +285,54 @@ class TestPage:
 
     def test_only_the_default_view_and_charts_are_shown(self, pages):
         blocks = _blocks(pages["band"])
-        assert len(blocks) == 4 * 2 + 4
+        assert len(blocks) == 4 * 3 + 4
         shown = sorted(key for key, block in blocks.items() if not block.hidden)
         assert shown == [("charts", "2026-09-01", None), ("view", "2026-09-01", "all")]
         for month in fx.MONTHS:
-            for row_set in config.MODEL_ROW_SETS:
+            for row_set in ROW_SETS:
                 assert ("view", month.isoformat(), row_set) in blocks
+
+    @pytest.mark.parametrize("name", ["model", "none"])
+    def test_with_no_rules_to_keep_there_is_no_my_rules_choice(self, pages, name):
+        page = pages[name]
+        rows_select = re.search(r'<select id="sel-rows" autocomplete="off">(.*?)</select>', page)
+        assert re.findall(r'value="([^"]+)"', rows_select.group(1)) == ["all", "monday"]
+        assert len(_blocks(page)) == 4 * 2 + 4
+        assert "My rules counts only" not in page
+
+    @pytest.mark.parametrize("band, close, dropped, words", [
+        ((0.2, 0.8), 7, False, "Spread band 0.2-0.8, Skip if closing within 7 days"),
+        ((0.0, 1.0), None, True, "Spread band none, Skip if closing within off")])
+    def test_the_help_names_the_rules_my_rules_counts_by(self, band, close, dropped, words):
+        results = fx.model_results(saved="band")
+        results.rules_replays = dataclasses.replace(
+            results.rules_replays, spread_band=band, buy_min_days_to_close=close,
+            tier_floors_dropped=dropped)
+        ctx = model_page._Build(results=results, risk_free=None, go=None, starts=list(fx.MONTHS))
+        help_text = _notes(model_page._menus_html(ctx))[-1]
+        assert help_text.endswith(
+            " My rules counts only the All hours rows at which your saved rules allow the pair: "
+            f"{words}. Categories and tags you exclude are left out."
+            + (" Your Tier floors are left out: a model trades without them." if dropped else ""))
+
+    def test_the_my_rules_view_shows_its_own_scores_and_the_same_money(self, pages):
+        results = fx.model_results(saved="band")
+        blocks = _blocks(pages["band"])
+        for month in fx.MONTHS:
+            every, mine = (_rows(blocks[("view", month.isoformat(), row_set)].html)
+                           for row_set in ("all", "my_rules"))
+            forecast = len(FORECAST_LABELS) + 1
+            assert [[c.text for c in row] for row in mine[forecast:]] == [
+                [c.text for c in row] for row in every[forecast:]]
+            assert [c.text for c in mine[1]] != [c.text for c in every[1]]
+            view = results.views[(month, "my_rules")]
+            assert mine[1][1].text.startswith(
+                f"{view.metrics['accuracy_ratio']['Logit'][0]:.2f}")
+            # Only this view points to the models' money under the same rules
+            said = "The next table has the models' money rows under your own rules."
+            for row_set in ROW_SETS:
+                notes = " ".join(_notes(blocks[("view", month.isoformat(), row_set)].html))
+                assert (said in notes) is (row_set == "my_rules")
 
     def test_the_metrics_table_rows_and_their_order(self, pages):
         assert [r.key for r in model_page._FORECAST_ROWS] == list(config.MODEL_METRICS)
@@ -335,7 +380,7 @@ class TestPage:
     @pytest.mark.parametrize("month", fx.MONTHS)
     def test_forecast_cells_agree_with_the_fixture_in_every_view(self, pages, month):
         results = fx.model_results(saved="band")
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in ROW_SETS:
             view = results.views[(month, row_set)]
             block = _blocks(pages["band"])[("view", month.isoformat(), row_set)]
             rows = _rows(block.html)
@@ -371,7 +416,7 @@ class TestPage:
     @pytest.mark.parametrize("month", fx.MONTHS)
     def test_money_cells_agree_with_the_backtest_page_s_figures(self, pages, name, rates, month):
         results = fx.model_results(saved="band")
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in ROW_SETS:
             view = results.views[(month, row_set)]
             rows = _rows(_blocks(pages[name])[("view", month.isoformat(), row_set)].html)
             for index, column in enumerate(view.columns, start=1):
@@ -423,7 +468,7 @@ class TestPage:
     def test_the_counted_line_for_every_view(self, pages):
         results = fx.model_results(saved="band")
         for month in fx.MONTHS:
-            for row_set in config.MODEL_ROW_SETS:
+            for row_set in ROW_SETS:
                 view = results.views[(month, row_set)]
                 notes = _notes(_blocks(pages["band"])[("view", month.isoformat(),
                                                        row_set)].html)
@@ -439,7 +484,7 @@ class TestPage:
 
     def test_a_count_of_one_is_not_written_as_a_plural(self, tmp_path):
         results = fx.model_results(saved="band")
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in ROW_SETS:
             view = results.views[(fx.MONTHS[0], row_set)]
             view.rows, view.events = 1, 1
         page = _build(tmp_path / "one.html", results)
@@ -549,7 +594,7 @@ class TestPage:
         for name in ("band", "my_rules"):
             results = fx.model_results(saved=name)
             replays = results.rules_replays.replays[month]
-            for row_set in config.MODEL_ROW_SETS:
+            for row_set in ROW_SETS:
                 block = _blocks(pages[name])[("view", month.isoformat(), row_set)].html
                 first, second = _tables(block)
                 assert [cell.parts[0].removesuffix(" (saved)") for cell in second[0]] == [
@@ -590,7 +635,8 @@ class TestPage:
         assert len(_tables(block)) == 1
         why = fx.model_results(saved="model" if name == "model" else None).rules_replays
         assert _notes(block)[-1] == (
-            f"There is no table of the models under your own rules: {why}.")
+            "There is no table of the models under your own rules, and no My rules choice under "
+            f"Rows: {why}.")
 
     def test_the_saved_read_day_names_its_year_when_it_is_not_the_data_s(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -640,7 +686,7 @@ class TestPage:
          "Your saved settings would have made 1 trade in them.")])
     def test_the_set_aside_lines_for_zero_and_one(self, tmp_path, pairs, trades, first, second):
         results = fx.model_results(saved="band")
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in ROW_SETS:
             view = results.views[(fx.MONTHS[0], row_set)]
             view.set_aside_pairs, view.saved_trades_set_aside = pairs, trades
         page = _build(tmp_path / "aside.html", results)
@@ -800,7 +846,8 @@ class TestCharts:
             # A view's choices say which month, and for a table which rows
             keys = {tuple(v["key"]) for v in panel["views"] if len(v["key"]) == 2}
             assert keys == {(m.isoformat(), r) for m in fx.MONTHS
-                            for r in config.MODEL_ROW_SETS}
+                            for r in (ROW_SETS if name in ("band", "two")
+                                      else config.MODEL_ROW_SETS)}
 
     def test_a_chart_that_cannot_be_drawn_leaves_the_tables_and_says_so(self, tmp_path,
                                                                         monkeypatch, caplog):
@@ -1576,11 +1623,13 @@ class TestScript:
         snaps = _run_page_script(tmp_path, pages["band"], [
             ["choose", "sel-from", "2026-11-01"], ["choose", "sel-rows", "monday"],
             ["snap", "a"], ["choose", "sel-from", "2026-10-01"], ["snap", "b"],
-            ["choose", "sel-rows", "all"], ["snap", "c"]])
+            ["choose", "sel-rows", "all"], ["snap", "c"],
+            ["choose", "sel-rows", "my_rules"], ["snap", "d"]])
         assert _shown(snaps["a"], "view") == ["view-2026-11-01-monday"]
         assert _shown(snaps["b"], "view") == ["view-2026-10-01-monday"]
         assert _shown(snaps["c"], "view") == ["view-2026-10-01-all"]
         assert _shown(snaps["c"], "charts") == ["charts-2026-10-01"]
+        assert _shown(snaps["d"], "view") == ["view-2026-10-01-my_rules"]
 
     def test_a_browser_that_kept_an_old_choice_still_shows_the_matching_view(self, tmp_path,
                                                                              pages):

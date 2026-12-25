@@ -44,7 +44,7 @@ Dependencies:
     Reads a seller.SalePlan by its attributes only; never imports seller.py.
     The trade log it writes (PROD_LOG_PATH, and the fallback copies
     _write_fallback_log puts beside it) is read back by live_portfolio.py,
-    the live dashboard's Live trading tab, which finds the bot's purchases in
+    the live dashboard's Portfolio tab, which finds the bot's purchases in
     it and tells a sale row by its Notes start ("[sale: "): it looks
     PROD_LOG_PATH up when it reads, and matches the fallback copies' name
     pattern, the columns it reads and that Notes start, so those change only
@@ -129,7 +129,7 @@ from .scanner import display_title, leg_prices, leg_sides, market_fee_multiplier
 from .strategy import TradeSpec
 
 # The shared trade log; live_portfolio.trade_log_paths reads it (and the
-# fallback copies beside it) back for the Live trading tab
+# fallback copies beside it) back for the Portfolio tab
 PROD_LOG_PATH = PROJECT_ROOT / "trade_log.xlsx"
 
 # Sidecar lock file coordinating concurrent writers to PROD_LOG_PATH (e.g. the
@@ -304,7 +304,7 @@ def _log_clock() -> datetime:
     the zone its runs and its wait rules keep. Every Date, Time, banner and
     file name written here uses it, whatever time zone this computer is set
     to, so a trip that moves the computer to another zone never moves a
-    logged time. The Live trading tab (live_portfolio._log_readings) reads
+    logged time. The Portfolio tab (live_portfolio._log_readings) reads
     the trade log's times back in the same zone, to match each logged
     purchase to the Kalshi order that made it.
 
@@ -390,7 +390,7 @@ def _result_to_row(result: TradeResult, run_ts: datetime) -> list:
     is the only place nB is recorded (the "nA (NO ask)" column is
     reporting-only for a time-series row). Older rows of the trade log may
     carry a same-title prefix, "[same_title: NO A / YES B fees=$0.10] ",
-    which the Live trading tab (live_portfolio) still reads. No column is
+    which the Portfolio tab (live_portfolio) still reads. No column is
     added for an add-on: every other row is unchanged.
 
     Args:
@@ -810,7 +810,7 @@ def _append_locked(results: list, balance_before: float, balance_after: float, *
         _apply_header_row(ws, _HEADER_FILL_PROD)
 
     # The bot's own clock (Pacific), whatever zone this computer is in, so the
-    # Live trading tab reads these times back right
+    # Portfolio tab reads these times back right
     run_ts = _log_clock()
     _write_separator_row(ws, run_ts, balance_before, balance_after, len(results),
                          run_note=run_note, n_sales=len(sales))

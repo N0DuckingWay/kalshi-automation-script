@@ -42,7 +42,7 @@ Dependencies:
     build_historical_client() and build_prod_live_client(), both called by
     backtest.py (NOT backtester.py, which never builds its own clients;
     build_prod_live_client() also by depth_model.py, market_details.py and
-    data_pull.py, and by live_dashboard.py, whose Live trading tab reads the
+    data_pull.py, and by live_dashboard.py, whose Portfolio tab reads the
     account with it); save_finished_day(), save_open_day(),
     remove_finished_open_days() and remove_old_temporary_files(), called by
     data_pull.py, the hourly data pull; and
@@ -59,8 +59,8 @@ Dependencies:
     load_event_fee_overrides() (each event's fee multiplier override) and
     load_event_facts() (each event's settlement sources and
     mutually_exclusive flag, for the backtest's report only) by
-    backtester.py. live_portfolio.py (the Live
-    trading tab, which only reads) also reads _historical_get with
+    backtester.py. live_portfolio.py (the Portfolio
+    tab, which only reads) also reads _historical_get with
     _API_PREFIX, its only way to Kalshi, _candle_close, and _load_json_cache
     and _save_json_cache for the finalized markets' daily prices it keeps.
     Also exports SettledCorpus — the
@@ -335,7 +335,7 @@ def series_labels(
     The one filing rule behind the backtest dashboard's categories and tags,
     main._filter_by_category's live filter (which states its own matching),
     each trade's category and tag in a production run's result (both through
-    main._pair_labels) and the Live trading tab's categories
+    main._pair_labels) and the Portfolio tab's categories
     (live_portfolio.build_live_view, which takes the category alone). First
     tag only, so every breakdown partitions what it breaks down.
 
@@ -588,7 +588,7 @@ def load_series_categories(
     labels. They file the dashboard's trades, decide which pairs a live
     category/tag filter keeps, file each trade of a production run's result
     (main.py --result-file) and file the bot's purchases on the live
-    dashboard's Live trading tab. With per-category k on they also size: each
+    dashboard's Portfolio tab. With per-category k on they also size: each
     time-series pair's k, for a purchase, an add-on or a Kelly trim, is read
     from the row of its series' listed category (listed_category), so a
     pair whose series the listing lacks (one Kalshi added since an old saved
@@ -598,8 +598,8 @@ def load_series_categories(
     so a series Kalshi added since the last fetch is filed by its real
     labels, and saves it in backtest_cache/series_categories.json: the copy a
     dev run, the Data page and the fee multipliers read, and the fallback
-    when a fetch fails. Every production run, every backtest and every Live
-    trading tab load calls it with a client. It is one read-only GET of about
+    when a fetch fails. Every production run, every backtest and every Portfolio
+    tab load calls it with a client. It is one read-only GET of about
     21 MB, which took 0.2-0.8 s (measured 2026-11-19), retried like every
     other historical read. It never raises: a failed fetch logs a WARNING
     and returns the cached copy however old, or {} — on which the dashboard files
@@ -1081,8 +1081,8 @@ def _historical_get(client: Any, path: str, **params) -> dict:
 
     Composes _signed_raw_get with fetch_json_page (which raises ApiException
     on non-2xx so api_call_with_retry can back off on 429/5xx exactly like the
-    modeled SDK calls did). live_portfolio sends every read of the Live
-    trading tab through this, looked up when it is called.
+    modeled SDK calls did). live_portfolio sends every read of the Portfolio
+    tab through this, looked up when it is called.
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().

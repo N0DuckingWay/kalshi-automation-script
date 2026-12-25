@@ -742,6 +742,14 @@ class TestTheModelsPage:
                 asks=np.tile(np.array([0.20, 0.80, 0.60, 0.40]), (len(chosen), 1)))
 
         monkeypatch.setattr(model_lab, "scored_rows", rows)
+        # The rules' facts of each pair: what these tests save allows every hour
+        pairs = sorted({(h[0], h[1]) for h in hours})
+        labels = {name: ("Economics",) * len(pairs) for name in ("category_a", "category_b")}
+        labels |= {name: ("General",) * len(pairs) for name in ("tag_a", "tag_b")}
+        deadline = np.full(len(pairs), date(2027, 1, 31).toordinal(), dtype=np.int64)
+        monkeypatch.setattr(model_lab, "pair_facts", lambda _file: model_lab.PairFacts(
+            tickers=tuple(pairs), deadline_a=deadline, deadline_b=deadline + 10,
+            gap_days=np.full(len(pairs), 10, dtype=np.int64), **labels))
         pin = make_model_pin("logit")
         trained = datetime(2026, 12, 16, 9, 30, tzinfo=UTC)
         return model_lab.TrainingRun(
@@ -790,7 +798,7 @@ class TestTheModelsPage:
         entries = self._entries()
         assert self._APRIL < _pairs(entries).tables.first_day < self._JUNE
         results = self._results(monkeypatch, entries, self._saved())
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in (*config.MODEL_ROW_SETS, config.MODEL_ROW_SET_RULES):
             view = results.views[(self._APRIL, row_set)]
             assert view.not_measured == (self._NAME,)
             assert view.replays[self._NAME] is None and view.replays["Logit"].trades
@@ -801,7 +809,7 @@ class TestTheModelsPage:
             # Every scored hour from April on, the left-out pair's too
             first = backtester._day_start_ts(self._APRIL)
             hours = [h for h in self._hours(entries) if h[2] >= first]
-            assert view.rows == sum(row_set == "all" or h[5] for h in hours) > 0
+            assert view.rows == sum(row_set != "monday" or h[5] for h in hours) > 0
 
     def test_names_too_long_to_keep_with_a_day_s_values_leave_no_results(self, monkeypatch,
                                                                          caplog):
@@ -876,7 +884,7 @@ class TestTheModelsPage:
         ({"not_measured": ()}, "is a NoneType, not a SweepPoint")])
     def test_a_broken_view_is_named(self, monkeypatch, change, problem):
         results = self._results(monkeypatch, self._entries(), self._saved())
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in (*config.MODEL_ROW_SETS, config.MODEL_ROW_SET_RULES):
             for name, value in change.items():
                 setattr(results.views[(self._APRIL, row_set)], name, value)
         assert any(problem in line for line in backtester.model_results_problems(results))
