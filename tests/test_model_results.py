@@ -254,9 +254,14 @@ def _check(results, **changes) -> None:
         tuple(changes.get(name, value) for name, value in zip(names, first, strict=True)), *rest)
 
 
-def _drop_view(results: ModelResults) -> None:
-    """Remove September's Monday view."""
-    del results.views[(SEPTEMBER, "monday")]
+def _drop_view(results: ModelResults, row_set: str = "monday") -> None:
+    """Remove one of September's views, its Monday one unless another is named."""
+    del results.views[(SEPTEMBER, row_set)]
+
+
+def _rules_view_with_no_rules(results: ModelResults) -> None:
+    """Give September a view of the hours the saved rules allow, though there are no rules."""
+    results.views[(SEPTEMBER, "my_rules")] = replace(_view(results), row_set="my_rules")
 
 
 def _unshare_replay(results: ModelResults) -> None:
@@ -266,8 +271,8 @@ def _unshare_replay(results: ModelResults) -> None:
 
 
 def _share_one_replay(results: ModelResults) -> None:
-    """Make Logit's replay serve as XGBoost's too, in both row sets of September."""
-    for row_set in config.MODEL_ROW_SETS:
+    """Make Logit's replay serve as XGBoost's too, in every row set of September."""
+    for row_set in (*config.MODEL_ROW_SETS, config.MODEL_ROW_SET_RULES):
         replays = _view(results, row_set=row_set).replays
         replays["XGBoost"] = replays["Logit"]
 
@@ -790,6 +795,13 @@ _RULES = [
      "cap_replays has no replay at Rebalance yes until 7 day(s) before the close for 'logit' "
      "at the cap 0.05: every cap has every"),
     ({}, lambda r: setattr(r, "cap_replays", {}), "cap_replays holds no replay, though it is set"),
+    # The hours the saved rules allow: a view exactly when there are rules
+    ({}, lambda r: _drop_view(r, "my_rules"),
+     "the views from 2026-09-01 lack the row set my_rules"),
+    ({"saved": None}, _rules_view_with_no_rules,
+     "views has the key (datetime.date(2026, 9, 1), 'my_rules')"),
+    ({"saved": "model"}, _rules_view_with_no_rules,
+     "views has the key (datetime.date(2026, 9, 1), 'my_rules')"),
     # The models under the saved settings' own rules
     ({}, lambda r: setattr(r, "rules_replays", None),
      "rules_replays is None, neither replays nor why there are none"),

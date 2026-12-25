@@ -1542,15 +1542,19 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
     assert yardstick.hours.rows > yardstick.purchases.rows > 0
     assert yardstick.purchases.events == yardstick.purchases.rows
     columns = (*(config.MODEL_NAMES[kind] for kind in trained), rule.name)
-    assert list(results.views) == [(start, row_set) for start in base_run.tested_months
-                                   for row_set in config.MODEL_ROW_SETS]
+    assert list(results.views) == [
+        (start, row_set) for start in base_run.tested_months
+        for row_set in (*config.MODEL_ROW_SETS, config.MODEL_ROW_SET_RULES)]
     scored = 0
     for (start, row_set), view in results.views.items():
         assert view.columns == columns
         forecasts = {}
         for kind in trained:
             # The same hours a read from the view's own month gives
-            rows = model_lab.scored_rows(base_run.predictions_file, kind, _ts(start), row_set)
+            # (these settings' rules allow every hour, so My rules counts them all)
+            rows = model_lab.scored_rows(
+                base_run.predictions_file, kind, _ts(start),
+                "all" if row_set == config.MODEL_ROW_SET_RULES else row_set)
             forecasts[config.MODEL_NAMES[kind]] = rows.p
         names = np.array(rows.groups, dtype=object)[rows.group]
         assert (view.rows, view.events) == (len(rows.p), len(set(names.tolist())))
@@ -1790,6 +1794,13 @@ def test_the_yardsticks_reader_gives_every_test_hour(base_run):
     assert list(zip(found.category_a, found.tag_a, found.category_b, found.tag_b, strict=True)
                 ) == [(row[6], json.loads(row[7])[0], row[8], json.loads(row[9])[0])
                       for row in facts]
+    # pair_facts gives the same facts without the hours
+    alone = model_lab.pair_facts(path)
+    assert alone.tickers == found.tickers
+    for name in ("deadline_a", "deadline_b", "gap_days"):
+        np.testing.assert_array_equal(getattr(alone, name), getattr(found, name))
+    for name in ("category_a", "tag_a", "category_b", "tag_b"):
+        assert getattr(alone, name) == getattr(found, name), name
 
 
 def test_the_yardsticks_live_run_hours_are_the_schedules_own(base_run):
@@ -1829,6 +1840,8 @@ def test_a_missing_forecast_reads_as_missing_and_a_file_with_no_yardstick_is_ref
     conn.close()
     with pytest.raises(model_lab.ModelLabError, match="train again"):
         model_lab.yardstick_hours(path, ["logit"])
+    with pytest.raises(model_lab.ModelLabError, match="train again"):
+        model_lab.pair_facts(path)
 
 
 def test_a_forecasts_file_from_before_the_yardstick_gains_its_tables(base_db, base_run, tmp_path):

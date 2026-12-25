@@ -73,9 +73,10 @@ Notes:
       The forecast scores are read from the results; the money figures come
       from each column's replay through dashboard._point_kpis, the function
       the backtest page uses, so the two pages define them once.
-    - The two row sets ("all" hours and "monday") hold the same replays, so
-      the money rows and the charts depend on the From menu alone; only the
-      forecast rows and the "Counted" line change with Rows.
+    - The row sets ("all" hours, "monday" and, with saved rules to keep, the
+      hours those rules allow) hold the same replays, so the money rows and
+      the charts depend on the From menu alone; only the forecast rows and
+      the "Counted" line change with Rows.
     - Every view and every From month's charts are written into the page, and
       all but the default are hidden. The page's one script only switches
       them: it writes the hidden attribute, never text, and asks Plotly to
@@ -160,10 +161,15 @@ SEC_NOTES, HEADING_NOTES = "notes", "How to read this page"
 FROM_LABEL = "From"
 ROWS_LABEL = "Rows"
 FROM_ALL_SUFFIX = " (all tested months)"
-ROW_LABELS = {"all": "All hours", "monday": "Mondays 9am"}
+ROW_LABELS = {"all": "All hours", "monday": "Mondays 9am",
+              config.MODEL_ROW_SET_RULES: config.MODEL_RULES_LABELS[config.MODEL_RULES_MINE]}
 ROWS_HELP = ("All hours counts every hour in which a pair could be bought (a fixed-rate sample "
              "of those hours). Mondays 9am counts only the weekly Monday 9am Pacific hour the "
              "backtest buys at.")
+# Added to the help above when that choice is in the menu
+ROWS_HELP_RULES = (" My rules counts only the All hours rows at which your saved rules allow the "
+                   "pair: Spread band {band}, Skip if closing within {close}, and nothing you "
+                   "exclude.{tiers}")
 
 # The metrics table
 METRIC_HEADER = "Metric"
@@ -196,6 +202,9 @@ HOW_COUNTED_DAYS = (" With K by days saved, each day uses the k measured only on
                     "no k.")
 MONEY_ROWS_FIXED = ("The money rows, Trades to Sortino ratio, come from each column's replay "
                     "from the From month on, so they do not change with Rows.")
+# Added to the line above in the My rules view: the models' money under those
+# rules is in the second table
+MONEY_ROWS_RULES = " The next table has the models' money rows under your own rules."
 COUNTED = "Counted: {rows} from {events}."
 COUNTED_WHY = ("Pairs on one event settle together, so the events, not the rows, are the "
                "number of separate outcomes behind each figure.")
@@ -229,7 +238,8 @@ RULES_INTRO = ("Each model again, buying only the pairs your saved rules allow: 
                f"what Model rules “{config.MODEL_RULES_LABELS[config.MODEL_RULES_MINE]}” does on "
                "the Trading tab.")
 RULES_TIERS = ("Your Tier floors are left out: a model trades without them.")
-RULES_NONE = "There is no table of the models under your own rules: {why}."
+RULES_NONE = ("There is no table of the models under your own rules, and no My rules choice under "
+              "Rows: {why}.")
 
 TBILL_NET = ("Sharpe and Sortino are net of the 8-week Treasury bill yield on the money in open "
              "trades.")
@@ -1056,10 +1066,10 @@ class _Build:
             subtract, or None.
         go (Any): plotly.graph_objects, or None when it could not be imported.
         starts (list[date]): The From months, oldest first: each tested
-            month that has a view for every row set.
+            month that has a view for every row set (_row_sets).
         money (dict[date, dict[str, dict]]): For each From month already
             worked out, each column's money figures (dashboard._point_kpis),
-            kept so the month's two views share one reading.
+            kept so the month's views share one reading.
         rules_money (dict[date, dict[str, dict]]): The same for the table of
             the models under the saved settings' own rules.
         reports (Path | None): The folder the accuracy test writes its reports
@@ -1148,6 +1158,22 @@ class _Section:
 
 # ─── The first section: models and your saved settings ────────────────────────
 
+def _row_sets(results: Any) -> tuple[str, ...]:
+    """
+    The choices of the Rows menu, in order, the first the one the page opens on.
+
+    Args:
+        results (Any): The backtester.ModelResults, already checked.
+
+    Returns:
+        tuple[str, ...]: config.MODEL_ROW_SETS, then
+            config.MODEL_ROW_SET_RULES when the saved settings hold rules to
+            keep (the results then have its views).
+    """
+    kept = isinstance(results.rules_replays, backtester.ModelRulesReplays)
+    return (*config.MODEL_ROW_SETS, *((config.MODEL_ROW_SET_RULES,) if kept else ()))
+
+
 def _view_at(ctx: _Build, start: date, row_set: str) -> Any:
     """
     One view of the results.
@@ -1155,7 +1181,7 @@ def _view_at(ctx: _Build, start: date, row_set: str) -> Any:
     Args:
         ctx (_Build): What the build gives every section.
         start (date): The From month's first day.
-        row_set (str): One of config.MODEL_ROW_SETS.
+        row_set (str): One of _row_sets' choices.
 
     Returns:
         backtester.ModelView: The view for that month and row set.
@@ -1167,7 +1193,7 @@ def _money_figures(ctx: _Build, start: date) -> dict[str, dict | None]:
     """
     Work out each column's money figures for one From month.
 
-    Both row sets of a month hold the same replays, so the figures are worked
+    Every row set of a month holds the same replays, so the figures are worked
     out once from the first row set's view and shared.
 
     Args:
@@ -1478,7 +1504,8 @@ def _view_notes(ctx: _Build, view: Any) -> str:
     how = HOW_COUNTED.format(saved="" if saved is None else HOW_COUNTED_SAVED
                              + (HOW_COUNTED_DAYS if saved == config.K_BY_DAYS_LABEL else ""))
     return "".join(_note(text) for text in (
-        how, MONEY_ROWS_FIXED, counted, _settings_note(ctx.results),
+        how, MONEY_ROWS_FIXED + (MONEY_ROWS_RULES if view.row_set == config.MODEL_ROW_SET_RULES
+                                 else ""), counted, _settings_note(ctx.results),
         _saved_note(ctx.results, view.columns), TBILL_NET if rates else TBILL_NONE))
 
 
@@ -1489,7 +1516,7 @@ def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[st
     Args:
         ctx (_Build): What the build gives every section.
         start (date): The From month's first day.
-        row_set (str): One of config.MODEL_ROW_SETS.
+        row_set (str): One of _row_sets' choices.
         shown (bool): True for the view the page opens on; every other view
             is hidden in the markup.
 
@@ -1530,7 +1557,7 @@ def _equity_lines(view: Any) -> list[tuple[str, list[str], list[float]]]:
 
     Args:
         view (backtester.ModelView): A view of the month (the replays are the
-            same in both of its row sets).
+            same in each of its row sets).
 
     Returns:
         list[tuple[str, list[str], list[float]]]: For each column in the
@@ -1648,7 +1675,7 @@ def _set_aside_lines(ctx: _Build, start: date, view: Any) -> list[str]:
     Args:
         ctx (_Build): What the build gives every section.
         start (date): The From month's first day.
-        view (backtester.ModelView): A view of the month (both row sets agree
+        view (backtester.ModelView): A view of the month (its row sets agree
             on the figures read here).
 
     Returns:
@@ -1676,12 +1703,12 @@ def _set_aside_lines(ctx: _Build, start: date, view: Any) -> list[str]:
     return lines + [CHARTS_START, LAST_DAYS.format(end=last)]
 
 
-def _menus_html(starts: list[date]) -> str:
+def _menus_html(ctx: _Build) -> str:
     """
     The two menus and the help under them.
 
     Args:
-        starts (list[date]): The From months, oldest first.
+        ctx (_Build): What the build gives every section.
 
     Returns:
         str: HTML: From (one option for each tested month, the first marked
@@ -1690,18 +1717,27 @@ def _menus_html(starts: list[date]) -> str:
     from_options = "".join(
         f'<option value="{day.isoformat()}"{" selected" if number == 0 else ""}>'
         f"{_esc(_month_text(day) + (FROM_ALL_SUFFIX if number == 0 else ''))}</option>"
-        for number, day in enumerate(starts))
+        for number, day in enumerate(ctx.starts))
+    row_sets = _row_sets(ctx.results)
     row_options = "".join(
         f'<option value="{_esc(row_set)}"{" selected" if number == 0 else ""}>'
         f"{_esc(ROW_LABELS[row_set])}</option>"
-        for number, row_set in enumerate(config.MODEL_ROW_SETS))
+        for number, row_set in enumerate(row_sets))
+    rules_help = ""
+    if config.MODEL_ROW_SET_RULES in row_sets:
+        found = ctx.results.rules_replays
+        # The rules in the words of the Trading tab's own table
+        rules_help = ROWS_HELP_RULES.format(
+            band=config.live_setting_text("spread_band", found.spread_band),
+            close=config.live_setting_text("buy_min_days_to_close", found.buy_min_days_to_close),
+            tiers=" " + RULES_TIERS if found.tier_floors_dropped else "")
     return (
         '<div class="menus">'
         f'<span><label for="sel-from">{_esc(FROM_LABEL)}</label>'
         f'<select id="sel-from" autocomplete="off">{from_options}</select></span>'
         f'<span><label for="sel-rows">{_esc(ROWS_LABEL)}</label>'
         f'<select id="sel-rows" autocomplete="off">{row_options}</select></span></div>'
-        + _note(ROWS_HELP))
+        + _note(ROWS_HELP + rules_help))
 
 
 def _not_trained_table(results: Any) -> str:
@@ -1740,17 +1776,18 @@ def _compare_section(ctx: _Build, reg: _Reg) -> str:
         return _note(NOTHING_TESTED)
     first = ctx.starts[0]
     tables, charts, views = [], [], []
+    row_sets = _row_sets(ctx.results)
     for start in ctx.starts:
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in row_sets:
             html_text, entry = _view_block(ctx, start, row_set,
-                                           start == first and row_set == config.MODEL_ROW_SETS[0])
+                                           start == first and row_set == row_sets[0])
             tables.append(html_text)
             views.append(entry)
         html_text, entry = _charts_block(ctx, start, start == first)
         charts.append(html_text)
         views.append(entry)
     reg.panel(["sel-from", "sel-rows"], views)
-    return _menus_html(ctx.starts) + "".join(tables) + "".join(charts)
+    return _menus_html(ctx) + "".join(tables) + "".join(charts)
 
 
 # ─── The lower sections ───────────────────────────────────────────────────────
@@ -2821,7 +2858,7 @@ def _tested_months(results: Any) -> list[date]:
     """
     months = {key[0] for key in results.views}
     return sorted(month for month in months
-                  if all((month, row_set) in results.views for row_set in config.MODEL_ROW_SETS))
+                  if all((month, row_set) in results.views for row_set in _row_sets(results)))
 
 
 def _render(results: Any, risk_free: Any, reports: Path | None) -> str:

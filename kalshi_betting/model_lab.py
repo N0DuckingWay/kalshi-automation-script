@@ -42,7 +42,7 @@ Purpose:
     config.MODEL_FILE_PATTERN, the manifest listing those files
     (config.MODEL_MANIFEST_FILENAME), and the forecasts it kept
     (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts,
-    scored_rows and yardstick_hours read. That file also holds each month's
+    scored_rows, pair_facts and yardstick_hours read. That file also holds each month's
     single k (monthly_k: the share of the month's training pairs that lost
     divided by their average gap) and each test pair's deadlines,
     categories and tags, so the backtest can compare the models with
@@ -85,7 +85,7 @@ Dependencies:
     backtester imports it inside the functions that build the Models tab's
     results (backtester._forecast_lookups, _model_views, yardstick_purchases,
     compare_on, _model_yardstick and _model_results), which read
-    daily_forecasts, scored_rows, yardstick_hours, would_buy,
+    daily_forecasts, scored_rows, pair_facts, yardstick_hours, would_buy,
     forecast_metrics, compare_forecasts, kinds_asked_for and the TrainingRun
     a backtest is handed. Every full backtest run calls
     train_in_process (backtest._train_models, after the pair database's
@@ -261,6 +261,10 @@ _HOUR = 3_600
 # hour: the first of config.MODEL_ROW_SETS ("all"); the other ("monday")
 # reads the test hours at a Monday checkpoint
 _ROW_SET_ALL = config.MODEL_ROW_SETS[0]
+# The pair_facts columns the saved trading rules read, in the order _facts_from
+# lays them out
+_FACT_COLUMNS = ("ticker_a, ticker_b, deadline_a, deadline_b, gap_days, category_a, tags_a, "
+                 "category_b, tags_b")
 # The file in the models folder a training run holds an flock on while it
 # writes there (_models_folder_lock)
 _LOCK_NAME = ".model_lab.lock"
@@ -564,6 +568,39 @@ class ScoredRows:
     break_even: np.ndarray
     group: np.ndarray
     asks: np.ndarray
+
+
+@dataclass(frozen=True)
+class PairFacts:
+    """
+    What the saved trading rules read about each test pair, beside its prices.
+
+    pair_facts returns it. Every field has one entry per pair, in the order
+    of the pairs' two contracts' names. YardstickHours has the same fields
+    under the same names, so the backtest's rule checks
+    (backtester._pair_rules_allow and _yardstick_pairs_kept) read either.
+
+    Attributes:
+        tickers (tuple[tuple[str, str], ...]): (ticker A, ticker B).
+        deadline_a (np.ndarray): int64: contract A's stated deadline as a
+            date ordinal (date.toordinal).
+        deadline_b (np.ndarray): int64: contract B's.
+        gap_days (np.ndarray): int64: the days between them.
+        category_a (tuple[str | None, ...]): Contract A's Kalshi category;
+            None where Kalshi lists none.
+        tag_a (tuple[str, ...]): Contract A's first tag ("General" when it
+            has none), the one the exclusions read.
+        category_b (tuple[str | None, ...]): Contract B's category.
+        tag_b (tuple[str, ...]): Contract B's first tag.
+    """
+    tickers: tuple[tuple[str, str], ...]
+    deadline_a: np.ndarray
+    deadline_b: np.ndarray
+    gap_days: np.ndarray
+    category_a: tuple[str | None, ...]
+    tag_a: tuple[str, ...]
+    category_b: tuple[str | None, ...]
+    tag_b: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -3750,6 +3787,59 @@ def _first_tag(tags: str) -> str:
     return (json.loads(tags) or ["General"])[0]
 
 
+def _facts_from(rows: list[tuple]) -> PairFacts:
+    """
+    Lay the pair_facts table's rows out as PairFacts.
+
+    Args:
+        rows (list[tuple]): The rows, in ticker order, each starting with the
+            columns _FACT_COLUMNS names; anything after them is left alone.
+
+    Returns:
+        PairFacts: The facts, one entry per row.
+    """
+    return PairFacts(
+        tickers=tuple((row[0], row[1]) for row in rows),
+        deadline_a=np.array([date.fromisoformat(row[2]).toordinal() for row in rows],
+                            dtype=np.int64),
+        deadline_b=np.array([date.fromisoformat(row[3]).toordinal() for row in rows],
+                            dtype=np.int64),
+        gap_days=np.array([row[4] for row in rows], dtype=np.int64),
+        category_a=tuple(row[5] for row in rows),
+        tag_a=tuple(_first_tag(row[6]) for row in rows),
+        category_b=tuple(row[7] for row in rows),
+        tag_b=tuple(_first_tag(row[8]) for row in rows))
+
+
+def pair_facts(predictions_file: Path | str) -> PairFacts:
+    """
+    Read what the saved trading rules need to know about every test pair.
+
+    The backtest reads it to score the forecasts only on the hours those
+    rules allow (backtester._rows_under_rules), beside scored_rows, whose
+    rows hold the prices.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+
+    Returns:
+        PairFacts: Every pair with a test hour.
+
+    Raises:
+        ModelLabError: If the file is missing or not a forecasts file of this
+            format, or was written before training kept the pairs' facts.
+    """
+    conn = _open_predictions(predictions_file)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'pair_facts'").fetchone():
+            raise ModelLabError(f"{predictions_file} was written before training kept each "
+                                "pair's facts; train again to add them")
+        return _facts_from(conn.execute(
+            f"SELECT {_FACT_COLUMNS} FROM pair_facts ORDER BY ticker_a, ticker_b").fetchall())
+    finally:
+        conn.close()
+
+
 def yardstick_hours(predictions_file: Path | str, kinds: Iterable[str]) -> YardstickHours:
     """
     Read every test hour with each kind's forecast, its pair's facts and its month's own k.
@@ -3783,11 +3873,10 @@ def yardstick_hours(predictions_file: Path | str, kinds: Iterable[str]) -> Yards
               for month, k, gap, share, pairs, hours, why in conn.execute(
                   "SELECT month, k, mean_gap, share_lost, pairs, hours, why_one FROM month_k")}
         facts = conn.execute(
-            "SELECT ticker_a, ticker_b, deadline_a, deadline_b, gap_days, event_group, "
-            "category_a, tags_a, category_b, tags_b, label_known_ts FROM pair_facts "
+            f"SELECT {_FACT_COLUMNS}, event_group, label_known_ts FROM pair_facts "
             "ORDER BY ticker_a, ticker_b").fetchall()
         number = {(row[0], row[1]): index for index, row in enumerate(facts)}
-        groups = tuple(sorted({row[5] for row in facts}))
+        groups = tuple(sorted({row[9] for row in facts}))
         group_number = {name: index for index, name in enumerate(groups)}
         # The table holds a k for every tested month, one with no test hour
         # included (the last, when the data ends on its first day), and the
@@ -3827,19 +3916,11 @@ def yardstick_hours(predictions_file: Path | str, kinds: Iterable[str]) -> Yards
         # A UTC month can begin on the Pacific day before it
         live = np.isin(ts, _live_run_hours(first_days[0] - timedelta(days=1),
                                            _next_month(first_days[-1])))
-    group = np.array([group_number[row[5]] for row in facts], dtype=np.int64)
+    group = np.array([group_number[row[9]] for row in facts], dtype=np.int64)
+    # Each pair's facts, under the same names as the fields here
     return YardstickHours(
-        tickers=tuple(number), groups=groups, months=first_days, month_k=month_k,
+        **vars(_facts_from(facts)), groups=groups, months=first_days, month_k=month_k,
         final_k=ks.get(_FINAL_LABEL),
-        deadline_a=np.array([date.fromisoformat(row[2]).toordinal() for row in facts],
-                            dtype=np.int64),
-        deadline_b=np.array([date.fromisoformat(row[3]).toordinal() for row in facts],
-                            dtype=np.int64),
-        gap_days=np.array([row[4] for row in facts], dtype=np.int64),
-        category_a=tuple(row[6] for row in facts),
-        tag_a=tuple(_first_tag(row[7]) for row in facts),
-        category_b=tuple(row[8] for row in facts),
-        tag_b=tuple(_first_tag(row[9]) for row in facts),
         label_known_ts=np.array([row[10] for row in facts], dtype=np.int64),
         pair=pair, ts=ts, month=month, group=group[pair], live_run=live, paid=paid,
         break_even=prices[:, 0].copy(), asks=prices[:, 1:].copy(), forecasts=forecasts)

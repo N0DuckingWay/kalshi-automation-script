@@ -1321,9 +1321,11 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v16 adds the F1 and F0.5 scores to each view's
-# forecast rows (ModelView.metrics, config.MODEL_METRICS); a v15 file's views
-# lack both. (v15 added ModelResults.yardstick, every trained
+# refused rather than misread. v17 adds a third view to each tested month of
+# ModelResults.views, scored only on the hours the saved rules allow
+# (MODEL_ROW_SET_RULES), when there are such rules; a v16 file lacks it.
+# (v16 added the F1 and F0.5 scores to each view's forecast rows
+# (ModelView.metrics, config.MODEL_METRICS). v15 added ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
 # learned from, with what calibration did to its ranking, and
@@ -1365,7 +1367,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v16"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v17"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1767,6 +1769,11 @@ MODEL_METRICS: tuple[str, ...] = (
 # sample of them), or "monday", only the weekly checkpoint hour the backtest
 # buys at (SCHEDULED_RUN, Monday 9am Pacific)
 MODEL_ROW_SETS: tuple[str, ...] = ("all", "monday")
+# One more set of hours, there only when the saved settings hold rules a model
+# could keep: the "all" hours at which those rules (the spread band, "Skip if
+# closing within" and the excluded categories and tags) allowed the pair. It
+# is not in MODEL_ROW_SETS, whose sets every result has
+MODEL_ROW_SET_RULES = "my_rules"
 # The three ways a time-series pair can settle, written as contract A's result
 # / contract B's result (A is the contract whose wording states the earlier
 # deadline): "yes/yes" and "no/no" pay $1 a pair, "no/yes" (the event happened
@@ -1898,9 +1905,9 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # break-even price, event group and four asks). It also holds each month's
 # single k, each test pair's deadlines, categories and tags, and how each
 # month's model scored on the hours it learned from. Outside
-# model_lab's own training, its three readers daily_forecasts, scored_rows
-# and yardstick_hours are the only code that reads its tables; no other
-# module reads its SQL
+# model_lab's own training, its four readers daily_forecasts, scored_rows,
+# pair_facts and yardstick_hours are the only code that reads its tables; no
+# other module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file

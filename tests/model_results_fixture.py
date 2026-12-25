@@ -12,14 +12,16 @@ Purpose:
     model_results(saved=..., trained=...) builds it. Every value is fixed
     here (nothing is random), and each call builds new objects, so a test
     may change what it is handed. Within one call, each view has its own
-    dicts, but the two views of a month hold the very same replays
+    dicts, but the views of a month hold the very same replays
     (SweepPoint objects), as the layout asks, so a change to a replay
     itself shows in both. It holds:
 
       - Data through 17 December 2026, trained at 15:20:00 UTC that day.
         Four tested months, September to December 2026 (first_month is
         1 September 2026), each with both row sets ("all" hours and
-        "monday", the Monday 9am Pacific checkpoint hour): eight views.
+        "monday", the Monday 9am Pacific checkpoint hour): eight views. With
+        "band", "category_k" and "my_rules" each month has a third,
+        "my_rules" (the "all" hours the saved rules allow): twelve.
       - Columns: Logit, Random forest, XGBoost and Neural network (the
         trained kinds, all four by default), then the saved settings'
         column. `saved` picks the saved settings: "band" (the default:
@@ -659,6 +661,8 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
     """
     december = month == len(MONTHS) - 1
     monday = row_set == "monday"
+    # Every score is a little worse on the hours the saved rules allow
+    under_rules = 0.03 if row_set == config.MODEL_ROW_SET_RULES else 0.0
     rows: dict[str, dict[str, tuple[float | None, float | None, float | None]]] = {}
     for metric in config.MODEL_METRICS:
         rows[metric] = {}
@@ -669,10 +673,11 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
                 rows[metric][column] = (None, None, None)
                 continue
             if metric == "share_paid":
-                value, width = 0.772 - 0.006 * month + (0.015 if monday else 0.0), 0.035
+                value = 0.772 - 0.006 * month + (0.015 if monday else 0.0) - under_rules
+                width = 0.035
             else:
                 bases, step, width = _METRIC_BASES[metric]
-                value = bases[slot] + step * month - (0.02 if monday else 0.0)
+                value = bases[slot] + step * month - (0.02 if monday else 0.0) - under_rules
                 width += 0.01 * month + (0.05 if monday else 0.0)
             if december and slot == 3 and metric in ("precision", "recall", "f1", "f0_5"):
                 # Neural network would buy no hour of December: no precision, the rest 0
@@ -688,9 +693,12 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
     return rows
 
 
-# Each view's rows and events, by From month: the "all" hours, then the Monday 9am hours
-_ROWS = {"all": (45_880, 35_440, 20_975, 412), "monday": (318, 244, 141, 0)}
-_EVENTS = {"all": (212, 171, 118, 6), "monday": (64, 51, 33, 0)}
+# Each view's rows and events, by From month: the "all" hours, the Monday 9am hours
+# and the "all" hours the saved rules allow
+_ROWS = {"all": (45_880, 35_440, 20_975, 412), "monday": (318, 244, 141, 0),
+         config.MODEL_ROW_SET_RULES: (15_220, 11_905, 6_840, 95)}
+_EVENTS = {"all": (212, 171, 118, 6), "monday": (64, 51, 33, 0),
+           config.MODEL_ROW_SET_RULES: (131, 104, 70, 4)}
 # By From month: the pairs the 14-day rule set aside, and the saved settings'
 # trades in them
 _SET_ASIDE_PAIRS = (46, 45, 43, 38)
@@ -700,7 +708,7 @@ _SAVED_TRADES_SET_ASIDE = (7, 7, 6, 4)
 def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
            kept: dict) -> dict[tuple[date, str], backtester.ModelView]:
     """
-    Build both row sets' views for every tested month, sharing each month's replays.
+    Build every row set's view for each tested month, sharing each month's replays.
 
     Args:
         trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
@@ -713,6 +721,9 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
     """
     if not trained:
         return {}
+    # The hours the saved rules allow have a view only when there are rules to keep
+    row_sets = (*config.MODEL_ROW_SETS,
+                *(() if saved in (None, "model") else (config.MODEL_ROW_SET_RULES,)))
     keys = trained + (("saved",) if saved_name else ())
     columns = tuple(config.MODEL_NAMES[kind] for kind in trained) + (
         (saved_name,) if saved_name else ())
@@ -724,9 +735,9 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
                  for key, column in zip(keys, columns, strict=True)}
         replays = {column: point for column, (point, _) in built.items()}
         excluded = {column: count for column, (_, count) in built.items()}
-        for row_set in config.MODEL_ROW_SETS:
+        for row_set in row_sets:
             # One view of the layout; each view has its own dicts, while the
-            # two row sets of a month hold the very same SweepPoints
+            # row sets of a month hold the very same SweepPoints
             views[(start, row_set)] = backtester.ModelView(
                 start=start, end=DATA_THROUGH, row_set=row_set, rows=_ROWS[row_set][month],
                 events=_EVENTS[row_set][month], set_aside_pairs=_SET_ASIDE_PAIRS[month],
