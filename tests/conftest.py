@@ -684,7 +684,7 @@ def _isolate_live_dashboard(tmp_path, monkeypatch):
     config.LIVE_MARKS_CACHE_DIR (finalized markets' daily prices) and
     config.LIVE_DASHBOARD_LOG_FILE (the server's log) are all read when they
     are used, so no test writes one into the checkout or reads the
-    operator's own. The trade log the Live trading tab reads,
+    operator's own. The trade log the Portfolio tab reads,
     reporter.PROD_LOG_PATH (looked up when live_portfolio.trade_log_paths
     is called, its fallback copies beside it), and its lock file go there
     too, so no test reads the operator's real trade log or its fallback

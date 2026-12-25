@@ -4,11 +4,11 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Serves the dashboard on this computer: one tab page with the Live
-    trading, Backtest, Trading, Scheduler, Data, Pairs and Models tabs, and
+    Serves the dashboard on this computer: one tab page with the
+    Portfolio, Backtest, Trading, Scheduler, Data, Pairs and Models tabs, and
     a Run tab that appears after the first run started from the Trading tab.
     127.0.0.1:8766 (config.LIVE_DASHBOARD_PORT) serves the tab page and the
-    Live trading tab's data: GET /api/live reads the account from Kalshi
+    Portfolio tab's data: GET /api/live reads the account from Kalshi
     through live_portfolio on every load and answers everything the tab
     shows, as JSON (payload). 127.0.0.1:8767 (config.LIVE_BACKTEST_PORT)
     serves the backtest page, unchanged, with the chunk files beside it, the
@@ -142,7 +142,9 @@ Notes:
     more), and the next page its frame loads, the answer, ends the wait.
 
     Every number and sentence the page shows is formatted here (payload);
-    the page's script only places them. One read of the account runs at a
+    the page's script only places them. A click on a table's heading sorts
+    that table in the browser, by the plain values each row carries beside
+    its text ("sort"), so an amount sorts as a number; nothing is read again. One read of the account runs at a
     time: a request that arrives during a read waits for that read's result
     (_SingleFlight).
 
@@ -246,6 +248,8 @@ HOLDINGS_COLUMNS = (
                  "and by the days it was held in the period"),
     ("Category", None),
 )
+# The columns of the table under "Return by category", in page order
+GROUP_COLUMNS = ("Category", "Return", "Profit", "Put in")
 
 # Kalshi's days close at midnight here; the chart's times are in this zone
 _DAY_ZONE = ZoneInfo(config.LIVE_CANDLE_DAY_ZONE)
@@ -686,7 +690,9 @@ def _area_table(view: live_portfolio.LiveView, bands: _Bands) -> dict | None:
     Returns:
         dict | None: "head" (the column names: the time in New York, each
             band in stack order, then Total) and "rows" (each {"cells",
-            "tip", "swatch"}, oldest first); None without a history.
+            "sort", "tip", "swatch"}, oldest first; "sort" is what the page
+            sorts the row by under each heading: the moment, as seconds
+            since 1970, then each amount); None without a history.
     """
     history = view.history
     if history is None:
@@ -697,7 +703,10 @@ def _area_table(view: live_portfolio.LiveView, bands: _Bands) -> dict | None:
         local = moment.astimezone(_DAY_ZONE)
         when = f"{local:%b} {local.day}, {local.year} {local:%H:%M}"
         rows.append({"cells": [when, *(_money(band.values[i]) for band in area),
-                               _money(history.total(i))], "tip": None, "swatch": None})
+                               _money(history.total(i))],
+                     "sort": [moment.timestamp(), *(_finite(band.values[i]) for band in area),
+                              _finite(history.total(i))],
+                     "tip": None, "swatch": None})
     return {"head": ["Time (New York)", *(band.name for band in area), "Total"], "rows": rows}
 
 
@@ -901,8 +910,9 @@ def _period(view: live_portfolio.LiveView, stats: live_portfolio.PeriodStats,
             the cards), "range" (its first and last moment as the area
             chart's x values), "groups" (the bar chart) and "group_rows" (the
             table under it: band, return, profit, put in, each row with its
-            band's color as a swatch on the first cell, and MORE_CATEGORIES
-            naming its categories as that cell's tooltip) and "holdings" (the
+            band's color as a swatch on the first cell, MORE_CATEGORIES
+            naming its categories as that cell's tooltip, and in "sort" the
+            values the page sorts it by) and "holdings" (the
             holdings table with this period's returns, see _holdings).
     """
     rows = _group_rows(stats.groups, bands)
@@ -915,6 +925,7 @@ def _period(view: live_portfolio.LiveView, stats: live_portfolio.PeriodStats,
         "range": [_chart_time(stats.first), _chart_time(stats.last)],
         "groups": _bars(rows),
         "group_rows": [{"cells": [r.label, _pct(r.ret), _signed_money(r.pnl), _money(r.put_in)],
+                        "sort": [r.label, _finite(r.ret), _finite(r.pnl), _finite(r.put_in)],
                         "tip": _members_text(r.members) or None, "swatch": [0, r.color]}
                        for r in rows],
         "holdings": _holdings(view, bands, stats),
@@ -964,18 +975,24 @@ def _holdings(view: live_portfolio.LiveView, bands: _Bands,
         dict: "rows" and "foot" (each row {"cells", "tip", "swatch"}: the
             cells of HOLDINGS_COLUMNS, the market's ticker as the first
             cell's tooltip, and the category's color on the last cell), and
-            "empty" (a sentence for when nothing is held, else None).
+            "empty" (a sentence for when nothing is held, else None). Each of
+            "rows" also has "sort", what the page sorts it by under each
+            heading: the cell's words or its number, None where the cell
+            shows "—". The rows of "foot" have none: they stay at the bottom.
     """
     returns = {} if stats is None else {(r.ticker, r.group, r.side): r for r in stats.holdings}
     swatch = len(HOLDINGS_COLUMNS) - 1
     rows = []
     for h in view.holdings:
         r = returns.get((h.ticker, h.group, h.side))
+        gained, rate = (None, None) if r is None else (r.pnl, r.ret)
         rows.append({"cells": [_market_label(h), h.side.upper(),
                                config.count_text(float(h.contracts)), _price(h.price),
-                               _money(h.value), _money(h.cost),
-                               _signed_money(None if r is None else r.pnl),
-                               _pct(None if r is None else r.ret), h.group],
+                               _money(h.value), _money(h.cost), _signed_money(gained),
+                               _pct(rate), h.group],
+                     "sort": [_market_label(h), h.side.upper(), _finite(h.contracts),
+                              _finite(h.price), _finite(h.value), _finite(h.cost),
+                              _finite(gained), _finite(rate), h.group],
                      "tip": h.ticker, "swatch": [swatch, bands.colors.get(h.group, _MORE_COLOR)]})
     cost = sum((h.cost for h in view.holdings), Decimal(0))
     pnl = ret = None
@@ -1078,7 +1095,7 @@ def _notes(view: live_portfolio.LiveView) -> list[str]:
 
 def payload(view: live_portfolio.LiveView) -> dict:
     """
-    Everything the Live trading tab shows, as JSON-ready text and Plotly figures.
+    Everything the Portfolio tab shows, as JSON-ready text and Plotly figures.
 
     Every number is formatted here (every Decimal and float), so the page's
     script only places what it is given. Before the bot's first live trade
@@ -1826,6 +1843,19 @@ _SCRIPT_TEMPLATE = """
   var CHART_CONFIG = __CHART_CONFIG__;
   var DATA = null;
   var CHOSEN = 0;
+  // The tables a click on a heading sorts: the id of the body of each, its
+  // headings (names, and heads, their cells), its rows as the server sent
+  // them (list), the heading it is sorted by (by: null for the order the
+  // server sent) and whether from the largest, the latest or Z (down). The
+  // heading is kept by name, so the order chosen outlasts a period click and
+  // a refresh, even one that adds a column for a new category
+  var TABLES = {
+    holdings: {body: 'live-holdings', names: __HOLDINGS_NAMES__, heads: [], list: [],
+               by: null, down: false},
+    group: {body: 'live-group-rows', names: __GROUP_NAMES__, heads: [], list: [],
+            by: null, down: false},
+    area: {body: 'live-area-rows', names: [], heads: [], list: [], by: null, down: false}
+  };
   // The tabs in page order, and the one shown
   var TABS = ['live', 'backtest', 'trading', 'scheduler', 'data', 'pairs', 'models', 'run'];
   var SHOWN = 'live';
@@ -1901,13 +1931,70 @@ _SCRIPT_TEMPLATE = """
     });
   }
 
-  function head(id, names) {
-    var line = byId(id);
+  // Which of two values comes first, smallest or A first: words are
+  // compared whatever their case, with the numbers in them by size
+  function compare(a, b) {
+    if (typeof a === 'string') {
+      return a.localeCompare(b, undefined, {numeric: true, sensitivity: 'base'});
+    }
+    return a - b;
+  }
+
+  // Draw a table in the order its reader chose, and mark the heading it is
+  // sorted by (the mark also draws the arrow). Rows with no value there (a
+  // dash) come last either way, and equal rows keep the order they came in
+  function draw(table) {
+    var j = table.by === null ? -1 : table.names.indexOf(table.by);
+    var list = table.list;
+    if (j >= 0) {
+      list = list.slice().sort(function (a, b) {
+        var x = a.sort[j];
+        var y = b.sort[j];
+        if (x === null || y === null) { return (x === null ? 1 : 0) - (y === null ? 1 : 0); }
+        return table.down ? compare(y, x) : compare(x, y);
+      });
+    }
+    rows(table.body, list);
+    table.heads.forEach(function (cell, i) {
+      cell.setAttribute('aria-sort', i !== j ? 'none' : table.down ? 'descending' : 'ascending');
+    });
+  }
+
+  // Put the rows of a read (or of a period) in a table, in the order chosen
+  function place(table, list) {
+    table.list = list;
+    draw(table);
+  }
+
+  // A click on a heading: sort by it, numbers and times from the largest or
+  // latest and words from A; a click on the heading already sorted by turns
+  // the order round
+  function sortBy(table, name) {
+    if (table.by === name) {
+      table.down = !table.down;
+    } else {
+      var j = table.names.indexOf(name);
+      table.by = name;
+      table.down = table.list.some(function (row) { return typeof row.sort[j] === 'number'; });
+    }
+    draw(table);
+  }
+
+  // The headings of the table under the value chart: a column for each
+  // category, so they are made again on each read
+  function areaHead(names) {
+    var line = byId('live-area-head');
     line.textContent = '';
-    names.forEach(function (text) {
+    TABLES.area.names = names;
+    TABLES.area.heads = names.map(function (text) {
       var cell = document.createElement('th');
-      cell.textContent = text;
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      button.addEventListener('click', function () { sortBy(TABLES.area, text); });
+      cell.appendChild(button);
       line.appendChild(cell);
+      return cell;
     });
   }
 
@@ -1921,7 +2008,7 @@ _SCRIPT_TEMPLATE = """
     }
     byId('live-range').textContent = period.note;
     byId('live-holdings-range').textContent = period.note;
-    rows('live-holdings', period.holdings.rows);
+    place(TABLES.holdings, period.holdings.rows);
     rows('live-holdings-foot', period.holdings.foot);
     CARDS.forEach(function (key) {
       var card = period.cards[key];
@@ -1931,7 +2018,7 @@ _SCRIPT_TEMPLATE = """
       value.title = card.title;
     });
     byId('live-trades').textContent = period.trades;
-    rows('live-group-rows', period.group_rows);
+    place(TABLES.group, period.group_rows);
     var P = charts();
     if (P) {
       P.react('live-groups', period.groups.data, period.groups.layout, CHART_CONFIG);
@@ -1949,7 +2036,7 @@ _SCRIPT_TEMPLATE = """
     empty.hidden = !data.empty;
     byId('live-stats').hidden = !data.periods.length;
     byId('live-holdings-periods').hidden = !data.periods.length;
-    rows('live-holdings', data.holdings.rows);
+    place(TABLES.holdings, data.holdings.rows);
     rows('live-holdings-foot', data.holdings.foot);
     var none = byId('live-holdings-empty');
     none.textContent = data.holdings.empty || '';
@@ -1959,8 +2046,8 @@ _SCRIPT_TEMPLATE = """
     var table = data.area_table;
     byId('live-area-details').hidden = !table;
     if (table) {
-      head('live-area-head', table.head);
-      rows('live-area-rows', table.rows);
+      areaHead(table.head);
+      place(TABLES.area, table.rows);
     }
     var P = charts();
     if (!P) {
@@ -2188,6 +2275,15 @@ _SCRIPT_TEMPLATE = """
       byId('holdings-period-' + i).addEventListener('click', function () { choose(i); });
     })(k);
   }
+  // The headings the page itself holds (those under the value chart are made
+  // by areaHead)
+  ['holdings', 'group'].forEach(function (key) {
+    var table = TABLES[key];
+    table.heads = table.names.map(function (name, i) {
+      byId(key + '-sort-' + i).addEventListener('click', function () { sortBy(table, name); });
+      return byId(key + '-head-' + i);
+    });
+  });
   // Loaded at once, so the trading page and the bar of the backtest page
   // both open on the live defaults in force (the first page a frame loads
   // adds no step to the Back history); it is loaded again when the Trading
@@ -2223,6 +2319,8 @@ def _script() -> str:
         "__HEADERS__": json.dumps({config.LIVE_DASHBOARD_REQUEST_HEADER: "1"}),
         "__PERIODS__": str(len(config.LIVE_DASHBOARD_PERIODS)),
         "__CARDS__": json.dumps([key for key, _ in CARD_LABELS]),
+        "__HOLDINGS_NAMES__": json.dumps([name for name, _ in HOLDINGS_COLUMNS]),
+        "__GROUP_NAMES__": json.dumps(GROUP_COLUMNS),
         "__CHART_CONFIG__": json.dumps(_CHART_CONFIG),
     }
     text = _SCRIPT_TEMPLATE
@@ -2299,6 +2397,12 @@ table {{ border-collapse: collapse; width: 100%; background: var(--surface);
   font-variant-numeric: tabular-nums; font-size: 14px; }}
 th, td {{ text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--grid); }}
 th {{ color: var(--ink-2); font-weight: 600; }}
+th button {{ font: inherit; color: inherit; text-align: inherit; padding: 0; border: 0;
+  background: none; cursor: pointer; }}
+th button:hover {{ color: var(--ink); text-decoration: underline; }}
+th[aria-sort="ascending"] button, th[aria-sort="descending"] button {{ color: var(--ink); }}
+th[aria-sort="ascending"] button::after {{ content: " ▲"; font-size: 10px; }}
+th[aria-sort="descending"] button::after {{ content: " ▼"; font-size: 10px; }}
 tfoot td {{ font-weight: 600; }}
 #holdings-table td:nth-child(n+3):nth-child(-n+8), #holdings-table th:nth-child(n+3):nth-child(-n+8),
 #group-table td:nth-child(n+2), #group-table th:nth-child(n+2),
@@ -2362,11 +2466,35 @@ _TRADING_FRAME_SANDBOX = "allow-scripts allow-same-origin allow-forms"
 _RUN_FRAME_SANDBOX = "allow-scripts allow-same-origin"
 
 
+def _headings(table: str, columns: Iterable[tuple[str, str | None]]) -> str:
+    """
+    A table's heading cells, each holding a button that sorts the table by its column.
+
+    The page's script finds each cell and its button by their ids
+    ("holdings-head-0" and "holdings-sort-0" for the holdings table's first
+    column) and marks the cell with how the table is sorted.
+
+    Args:
+        table (str): The table's name in the script's TABLES ("holdings" or "group").
+        columns (Iterable[tuple[str, str | None]]): Each column's heading and
+            what it says when pointed at (None: no hover text), in page order.
+
+    Returns:
+        str: The cells' HTML.
+    """
+    cells = []
+    for i, (name, hint) in enumerate(columns):
+        tip = f' title="{escape(hint)}"' if hint else ""
+        cells.append(f'<th id="{table}-head-{i}"{tip}><button type="button" '
+                     f'id="{table}-sort-{i}">{escape(name)}</button></th>')
+    return "".join(cells)
+
+
 def _shell() -> str:
     """
-    The tab page: its eight tabs, the Live trading panel's places, the seven frames and the script.
+    The tab page: its eight tabs, the Portfolio panel's places, the seven frames and the script.
 
-    The tabs are Live trading, Backtest, Trading, Scheduler, Data, Pairs, Models and Run;
+    The tabs are Portfolio, Backtest, Trading, Scheduler, Data, Pairs, Models and Run;
     the Run tab starts hidden and the script shows it once the first run is reported.
     The frames are the Backtest, Trading, Scheduler, Data, Pairs, Models and Run tabs' (the Trading
     frame under a one-line note with a Reload button); none is given an
@@ -2387,15 +2515,13 @@ def _shell() -> str:
         f'<div class="card"><div class="card-label" title="{escape(_CARD_HINTS[key])}">'
         f'{escape(label)}</div><div class="card-value flat" id="card-{key}">—</div></div>'
         for key, label in CARD_LABELS)
-    holdings_head = "".join(
-        f'<th title="{escape(hint)}">{escape(name)}</th>' if hint else f"<th>{escape(name)}</th>"
-        for name, hint in HOLDINGS_COLUMNS)
+    holdings_head = _headings("holdings", HOLDINGS_COLUMNS)
     # The same period buttons again, just above the holdings table
     holdings_periods = "".join(
         f'<button type="button" id="holdings-period-{i}" '
         f'aria-pressed="{"true" if i == 0 else "false"}">{escape(label)}</button>'
         for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
-    group_head = "".join(f"<th>{name}</th>" for name in ("Category", "Return", "Profit", "Put in"))
+    group_head = _headings("group", ((name, None) for name in GROUP_COLUMNS))
     # The Trading tab's one line: whose page it shows, and what starts that server
     trading_note = (f"Trading uses the live-defaults server ({config.DEFAULTS_SERVER_HOST}:"
                     f"{config.DEFAULTS_SERVER_PORT}), which ./start_dashboard.sh starts.")
@@ -2411,7 +2537,7 @@ def _shell() -> str:
 </head>
 <body>
 <div class="tabs" role="tablist">
-<button type="button" id="tab-live" role="tab" aria-selected="true" aria-controls="panel-live">Live trading</button>
+<button type="button" id="tab-live" role="tab" aria-selected="true" aria-controls="panel-live">Portfolio</button>
 <button type="button" id="tab-backtest" role="tab" aria-selected="false" aria-controls="panel-backtest">Backtest</button>
 <button type="button" id="tab-trading" role="tab" aria-selected="false" aria-controls="panel-trading">Trading</button>
 <button type="button" id="tab-scheduler" role="tab" aria-selected="false" aria-controls="panel-scheduler">Scheduler</button>
@@ -2421,7 +2547,7 @@ def _shell() -> str:
 <button type="button" id="tab-run" role="tab" aria-selected="false" aria-controls="panel-run" hidden>Run</button>
 </div>
 <section id="panel-live" role="tabpanel" aria-labelledby="tab-live">
-<div class="head"><h1>Live trading</h1><span id="live-status" class="status">{escape(_SCRIPT_TEXT["loading"])}</span>
+<div class="head"><h1>Portfolio</h1><span id="live-status" class="status">{escape(_SCRIPT_TEXT["loading"])}</span>
 <button type="button" class="action" id="live-refresh">Refresh</button></div>
 <ul id="live-warnings" class="warnings" hidden></ul>
 <p id="live-empty" class="empty" hidden></p>
@@ -2994,7 +3120,7 @@ def _open_page(base: str, *, no_browser: bool) -> None:
         base (str): The tab page's address, "http://host:port".
         no_browser (bool): Whether to open nothing.
     """
-    logging.info("Open %s/ for the Live trading, Backtest, Trading, Scheduler, Data, Pairs and "
+    logging.info("Open %s/ for the Portfolio, Backtest, Trading, Scheduler, Data, Pairs and "
                  "Models tabs", base)
     if not no_browser:
         webbrowser.open(f"{base}/")
@@ -3065,7 +3191,7 @@ def main(argv: list[str] | None = None) -> None:
     """
     parser = argparse.ArgumentParser(
         prog="python3 -m kalshi_betting.live_dashboard",
-        description="Serve the dashboard's tab page: its Live trading tab (the account read "
+        description="Serve the dashboard's tab page: its Portfolio tab (the account read "
                     "from Kalshi on every load, read-only), its Backtest, Data, Pairs and "
                     "Models tabs, and its Trading, Scheduler and Run tabs, which show the live-defaults "
                     "server's pages (./start_dashboard.sh starts that server too). When this checkout's "

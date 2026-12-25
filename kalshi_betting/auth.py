@@ -27,7 +27,7 @@ Dependencies:
     Used by main.py (build_client, read_account_balance), historical.py
     (build_client), trader.py (read_shard_balances), backtest.py
     (read_account_balance: a backtest's starting balance when --balance is
-    not given), live_portfolio.py (_positions_value_cents, the Live trading
+    not given), live_portfolio.py (_positions_value_cents, the Portfolio
     tab's reading of Kalshi's positions value; read-only) and the human-run
     verification tool (build_client, verify_auth).
 

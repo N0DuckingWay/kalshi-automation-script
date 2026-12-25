@@ -19,7 +19,7 @@ developer notes (the rules no change may break, every known gotcha, the module m
 |---|---|
 | [How It Profits](docs/guide/strategy.md) | The strategy in full: the three ways a pair can settle, the price-gap rules, fees, sizing, adding to and selling held pairs |
 | [Setup](docs/guide/setup.md) | Installing, credentials, every file the bot writes, running the tests, the Kalshi sandbox |
-| [Live trading](docs/guide/live-trading.md) | Saving the live defaults, the dashboard's Live trading and Trading tabs, the V2 probe, dev and production runs, turning on selling and rebalancing, the run result file, every live toggle |
+| [Live trading](docs/guide/live-trading.md) | Saving the live defaults, the dashboard's Portfolio and Trading tabs, the V2 probe, dev and production runs, turning on selling and rebalancing, the run result file, every live toggle |
 | [Backtest](docs/guide/backtest.md) | Every backtest flag, selling and rebalancing in the backtest, the Data, Pairs and Models pages, model training |
 | [Scheduler](docs/guide/scheduler.md) | The scheduler daemon: run times, catch-up after a missed run, one real-money run at a time, exit codes, the hourly data pull |
 | [Architecture](docs/guide/architecture.md) | The module dependency graph, the live and backtest data flows, a description of every module |
@@ -214,7 +214,7 @@ market history and can take hours; later runs read the cache under `backtest_cac
 
 | Tab | What it shows |
 |---|---|
-| **Live trading** | The account read from Kalshi on each load: portfolio value, return, profit, Sharpe and Sortino, value over time by category, and every holding. Read-only |
+| **Portfolio** | The account read from Kalshi on each load: portfolio value, return, profit, Sharpe and Sortino, value over time by category, and every holding, in tables that sort by the heading you click. Read-only |
 | **Backtest** | The backtest report. Its filter bar and the Trading tab follow each other |
 | **Trading** | The live defaults in force beside a proposal, every change highlighted, and three buttons: **Dry run**, **Confirm and save**, and **Confirm and trade** (real orders) |
 | **Run** | The page of a run started from the Trading tab, once one starts |
@@ -279,7 +279,7 @@ start_dashboard.sh  starts the dashboard and the defaults server
 | `scheduler.py`, `run_lock.py` | The scheduler daemon; the machine-wide lock that allows one real-money run at a time |
 | `data_pull.py` | Saves newly settled markets after a live run, so a later backtest has less to download (off unless turned on) |
 | `defaults_server.py` | The Trading, Scheduler and Run tabs' server: saves the live defaults and starts runs |
-| `live_dashboard.py`, `live_portfolio.py` | The dashboard's tab page and the Live trading tab |
+| `live_dashboard.py`, `live_portfolio.py` | The dashboard's tab page and the Portfolio tab |
 | `v2_probe.py` | The order-path check |
 | `backtest.py`, `backtester.py`, `historical.py` | The backtest's command line, simulation and data download |
 | `dashboard.py`, `eda.py`, `pair_page.py`, `model_page.py`, `glossary.py` | The backtest, Data, Pairs and Models pages and their glossary |

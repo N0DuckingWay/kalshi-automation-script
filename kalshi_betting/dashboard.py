@@ -546,7 +546,7 @@ Dependencies:
     scanner.leg_sides, and RiskFreeRates, SOURCE_CACHE and day_numbers from
     treasury.py. Uses plotly, numpy, pandas, and yfinance (all external).
     Called by backtest.py after run_backtest_sweep() completes;
-    live_portfolio.py imports its _sharpe and _sortino, so the Live trading
+    live_portfolio.py imports its _sharpe and _sortino, so the Portfolio
     tab's ratios are this page's own, and model_page.py calls its
     _point_kpis, so the Models page's money rows are too.
 
@@ -1235,7 +1235,7 @@ def _sharpe(daily_returns: pd.Series, rf: float | np.ndarray = 0.0, *,
     TRADING_DAYS_PER_YEAR explicitly. The parameter is keyword-only so it can
     never be passed positionally into `rf`'s slot. Every call on the page
     passes `rf` (_rf_hurdle, or _rf_hurdle_invested on the ^GSPC row).
-    live_portfolio.period_stats (the live dashboard's Live trading tab) calls
+    live_portfolio.period_stats (the live dashboard's Portfolio tab) calls
     it too, over whole days, passing CALENDAR_DAYS_PER_YEAR explicitly and,
     as `rf`, the yield on the share of the account held in positions.
 
@@ -1287,7 +1287,7 @@ def _sortino(daily_returns: pd.Series, rf: float | np.ndarray = 0.0, *,
     base for the same reason _sharpe does — every in-module caller of this
     helper consumes the calendar-day equity curve — and is keyword-only so it
     can never land in `rf`'s positional slot. live_portfolio.period_stats (the
-    Live trading tab) calls it too, over whole days, as it calls _sharpe.
+    Portfolio tab) calls it too, over whole days, as it calls _sharpe.
 
     Args:
         daily_returns (pd.Series): Series of per-period fractional returns.

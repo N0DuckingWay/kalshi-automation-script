@@ -85,15 +85,15 @@ can be started from anywhere) checks that its Python — `python3`, or the one
 `KALSHI_PYTHON` names — can import the live bot and the live dashboard from this checkout (run it by
 its own path, not through a link, and without `PYTHONSAFEPATH` set; it
 refuses otherwise, since the server would run another checkout's code), then
-starts the live dashboard (the page with the Live trading, Backtest, Trading,
-Scheduler, Data, Pairs and Models tabs, and a Run tab once a run starts, on `127.0.0.1:8766`; see [Live
-trading tab](#live-trading-tab)) and the defaults server, which listens on
+starts the live dashboard (the page with the Portfolio, Backtest, Trading,
+Scheduler, Data, Pairs and Models tabs, and a Run tab once a run starts, on `127.0.0.1:8766`; see [Portfolio
+tab](#portfolio-tab)) and the defaults server, which listens on
 `127.0.0.1:8765` and serves the pages the Trading, Scheduler and Run tabs show. With
 `--seed` it opens the defaults server's trading page proposing the seed values
 (tier floors off, spread band 0–0.5, `k` 0.80, a 10% per-trade cap,
 no category or tag excluded, Rebalance yes with no minimum price movement, selling off,
 "Skip if closing within" 7 days, per-category k off and model mode off)
-instead of the Live trading tab. Click Confirm and save to save them; closing the tab saves nothing. On a first save, follow the order above.
+instead of the Portfolio tab. Click Confirm and save to save them; closing the tab saves nothing. On a first save, follow the order above.
 Ctrl-C stops both servers (so does a SIGTERM or SIGHUP sent to the script);
 stop them when you are done. Running the script
 again while this checkout's servers run starts nothing: it opens the page
@@ -110,7 +110,7 @@ live defaults in force). The script lets the defaults server do that too when
 the live dashboard stops with an error within 2 s of starting, and says so; if
 the live dashboard stops later, the script says so and the defaults server
 keeps running without opening anything. `--no-browser` only logs the
-addresses to open. Without `--seed` the page opens on its Live trading tab;
+addresses to open. Without `--seed` the page opens on its Portfolio tab;
 its Trading tab opens on the live defaults in force, and is where they are
 saved and live runs are started (see [The Trading tab](#the-trading-tab)); its
 Backtest tab shows the backtest dashboard, whose filter bar and the Trading
@@ -120,10 +120,10 @@ a live run would log about the proposed settings (for example, a deadline-gap
 range in which no pair can trade, or one pair staking more than 20% of the
 portfolio value). See [Live trading toggles](#live-trading-toggles).
 
-### Live trading tab
+### Portfolio tab
 
 ```bash
-./start_dashboard.sh                                      # opens http://127.0.0.1:8766/ on the Live trading tab
+./start_dashboard.sh                                      # opens http://127.0.0.1:8766/ on the Portfolio tab
 python3 -m kalshi_betting.live_dashboard [--no-browser]   # the live dashboard alone (read-only; the Trading, Scheduler and Run tabs need the defaults server)
 ```
 
@@ -148,7 +148,7 @@ run starts from the Trading tab, is that run's page.
 A Backtest, Data, Pairs or Models tab left hidden for 5 minutes
 (`LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS`) is emptied so the browser frees its
 page; clicking it again loads the page again, at the backtest's own scenario
-(going back sooner finds the page as you left it). **Live trading** reads the account
+(going back sooner finds the page as you left it). **Portfolio** reads the account
 from Kalshi each time the page loads or Refresh is clicked, and shows, from
 the bot's first live trade (Sep 28, 2026):
 
@@ -165,6 +165,14 @@ the bot's first live trade (Sep 28, 2026):
   percent return over the period chosen. The period buttons appear again just
   above this table, and the two rows always show the same choice.
 - Notes and warnings.
+
+Click a heading of any of its three tables (the holdings, the returns by
+category, and the figures behind the value chart) to sort the table by that
+column: amounts from the largest, times from the latest and words from A to Z.
+Click the same heading again to turn the order round; an arrow marks the
+heading in use. A row that shows "—" there comes last either way, and the
+Holdings, Cash and Total rows stay at the bottom. The order lasts through a
+period button and Refresh, until the page itself is reloaded.
 
 How the figures are worked out:
 
@@ -475,7 +483,7 @@ defaults](#save-the-live-defaults-do-this-first-after-upgrading)): its pages
 have no buttons until the file is fixed or deleted.
 
 ```
-./start_dashboard.sh ─► the live dashboard on 127.0.0.1:8766 (Live trading, Backtest, Trading, Scheduler, Data,
+./start_dashboard.sh ─► the live dashboard on 127.0.0.1:8766 (Portfolio, Backtest, Trading, Scheduler, Data,
                          Pairs and Models tabs, and Run once a run starts; it opens the page) and the defaults server
                          on 127.0.0.1:8765, whose trading page and run pages those tabs show
 
@@ -697,7 +705,7 @@ A live run sizes, adds to and trims each pair at a trained model's chance of pay
 2. **Compare it with the saved settings.** On the dashboard's Models tab, read how each kind scored when tested month by month. On the Backtest tab's filter bar, choose Model based trading Yes and the kind, at the size cap and rebalancing you mean to trade, and compare the replay with the saved live settings.
 3. **Dry-run the model.** Run `main.py` with `--dry-run` and the argument from step 1. It sends no orders and saves nothing. In `kalshi_arb.log` check: the `Live settings:` line names the model (`model XGBoost (file …, fingerprint …)`); each `Model score …` line gives the model's chance for a pair, the mid spread its row read, how old the quotes were and how far they moved, and whether the pair was picked; and the `Model scoring summary:` line counts the pairs scored and why the rest were not. Then check each `[DRY RUN] Pair order …` line (what it would buy) and each `[DRY RUN] Would sell …` line (what it would trim) against the Kalshi UI, as for any dry run. The Trading tab's Dry run button does the same from the page.
 4. **Save the model.** In the dashboard's Trading tab choose Model based trading Yes and the Model in its dropdown bar. Read the red lines (what model mode switches off, and that one trade can reach your whole size cap), then click Confirm and save. Check that the next run's `Live settings:` line names the model. If the scheduler runs, its next run trades with it; the scheduler daemon names the model when it starts.
-5. **Watch the first real run.** Read its `Model score …` lines and its orders in `kalshi_arb.log`, and the run on the Live trading tab. A run whose model file cannot be used (deleted, changed, or trained under library versions other than those installed now, for example after upgrading scikit-learn or XGBoost) stops with exit code 2 before any request, and the Scheduler tab says so in red: train the models again and save the new file, or turn model mode off.
+5. **Watch the first real run.** Read its `Model score …` lines and its orders in `kalshi_arb.log`, and the run on the Portfolio tab. A run whose model file cannot be used (deleted, changed, or trained under library versions other than those installed now, for example after upgrading scikit-learn or XGBoost) stops with exit code 2 before any request, and the Scheduler tab says so in red: train the models again and save the new file, or turn model mode off.
 
 **To turn it off**, choose Model based trading No in the dashboard's Trading tab and click Confirm and save (`--no-model` turns it off for one run). The settings model mode held fixed keep those values until you change them; the page names in red all but the three that are simply off (Per-category k, K by days and Min. days to maturity), so set them back on the same bar before saving if you want your earlier values.
 
