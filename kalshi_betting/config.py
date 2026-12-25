@@ -7758,8 +7758,9 @@ def read_saved_live_defaults() -> LiveSettings | None:
     """
     Read the saved live defaults (LIVE_DEFAULTS_FILE), or None when none are saved.
 
-    live_defaults reads through it; scheduler._check_live_defaults and
-    defaults_server._current_defaults call it directly.
+    live_defaults reads through it; scheduler._check_live_defaults,
+    defaults_server._current_defaults and live_dashboard._models_settings (to
+    show what has changed, never to trade) call it directly.
 
     Strict, because a live run trades what it returns. The file is one JSON
     object with these keys:

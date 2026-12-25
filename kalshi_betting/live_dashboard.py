@@ -1804,7 +1804,7 @@ _NO_PAIRS_HTML = (
 # choosing the tab again would show the note again. The file name in the note
 # is read from config once, when this module loads (the route reads the name
 # again on each request), and the four model names are typed here because this
-# module reads no model constant but the file name; a test checks them against
+# module reads no model constant that holds them; a test checks them against
 # config's, and every flag the note names against the backtest's own options
 _NO_MODELS_HTML = (
     '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>No Models page yet</title>'
@@ -1827,11 +1827,12 @@ _SETTINGS_CHANGED = (
     "below still use the old ones. To compare the models with your settings as they are now, run "
     "a new full backtest.")
 _SETTINGS_FIRST_SAVED = (
-    "No Trading settings were saved when this page's backtest ran, so the figures below do not "
+    "No usable Trading settings were saved when this page's backtest ran, so the figures below do not "
     "use the ones saved now. To compare the models with them, run a new full backtest.")
 _SETTINGS_NO_RECORD = (
     "This page does not say which Trading settings it was built with, so it could not be checked "
-    "against the ones saved now. The next full backtest builds a page that does.")
+    "against the ones saved now. The next full backtest builds a page that does, and so does "
+    "rebuilding the pages (--dashboard-only) if the last backtest is recent enough.")
 _SETTINGS_NONE_SAVED = (
     "No Trading settings are saved now, so this page could not be checked against them.")
 _SETTINGS_UNREADABLE = (
@@ -1875,6 +1876,33 @@ def _page_settings(page: Path) -> dict | None:
     return record
 
 
+def _part_used(name: str, words: str) -> str:
+    """
+    Give the part of a setting's value that the Models page's figures depend on.
+
+    A backtest trains its own models and measures its own k values, so a newer
+    model file of the same kind, or a table with newer values, changes no
+    figure; only the model's kind, and whether a table is on, do. It ranks
+    pairs by its own --rank-by, never by the saved pair choice.
+
+    Args:
+        name (str): The setting's field name (one of config.LIVE_TOGGLE_FIELDS).
+        words (str): Its value, in config.live_setting_text's words.
+
+    Returns:
+        str: What to compare: two values with the same answer give the same
+            figures. "" for a setting no figure depends on.
+    """
+    if name == "pair_choice":
+        return ""
+    if name in ("category_k", "k_by_days"):
+        return "off" if words == "off" else "on"
+    if name == "model":
+        # "XGBoost (file ..., fingerprint ...)": the kind alone
+        return words.split(" (file ", 1)[0]
+    return words
+
+
 def _models_settings() -> dict:
     """
     Compare the settings the Models page was built with with the ones saved now.
@@ -1884,22 +1912,29 @@ def _models_settings() -> dict:
     each time the Models tab is chosen, so it also sees a save made a moment
     ago. It reads the saved settings to show what changed and nothing else: no
     trade depends on it, and it writes nothing. A setting the page has no
-    value for (one added to the bot later) is left out.
+    value for (one added to the bot later) is left out, and so is a change
+    that no figure on the page depends on (_part_used).
 
     Returns:
-        dict: {"note": what to say above the page, or "" to say nothing;
+        dict: {"page": which copy of the page file this is about, or "" when
+            there is none, so the tab can load a page built since it was
+            shown; "note": what to say above the page, or "" to say nothing;
             "rows": one [setting, value on this page, value saved now] for
             each setting that changed, in the order of the settings' line}.
     """
     def says(note: str, rows: list[list[str]] | None = None) -> dict:
         """One answer: the note and the changed settings, if any."""
-        return {"note": note, "rows": rows or []}
+        return {"page": copy, "note": note, "rows": rows or []}
 
+    copy = ""
     page = config.PROJECT_ROOT / config.MODEL_PAGE_FILENAME
     if not page.is_file():
         # The tab's own note says there is no page yet
         return says("")
     try:
+        stat = page.stat()
+        # A page built again is a new file, so one of the two differs
+        copy = f"{stat.st_ino:x}-{stat.st_mtime_ns:x}"
         record = _page_settings(page)
     except (OSError, ValueError) as exc:
         logging.info("Models tab: the page's settings could not be read (%s)", exc)
@@ -1912,16 +1947,17 @@ def _models_settings() -> dict:
     except config.LiveDefaultsError as exc:
         logging.warning("Models tab: the saved live settings could not be read (%s)", exc)
         return says(_SETTINGS_UNREADABLE)
-    if saved is None:
-        return says(_SETTINGS_NONE_SAVED)
     used = record["settings"]
+    if saved is None:
+        # None then and none now: nothing has changed
+        return says("" if used is None else _SETTINGS_NONE_SAVED)
     if used is None:
         return says(_SETTINGS_FIRST_SAVED)
     rows = []
     for name in config.LIVE_TOGGLE_FIELDS:
         # Worded as the page's own values were, so equal words are equal values
         now = config.live_setting_text(name, getattr(saved, name))
-        if name in used and used[name] != now:
+        if name in used and _part_used(name, str(used[name])) != _part_used(name, now):
             label = config.live_setting_label(name)
             # "k" keeps its small letter, as it is written everywhere else
             rows.append([label if label == "k" else label[0].upper() + label[1:],
@@ -2004,6 +2040,9 @@ _SCRIPT_TEMPLATE = """
   // The number of the last check of the settings the Models page was built
   // with, so a slow answer never replaces a newer one
   var CHECK = 0;
+  // Which copy of the Models page its frame holds, as the check names it;
+  // null when that is not known
+  var MODELS_PAGE = null;
 
   function byId(id) { return document.getElementById(id); }
   function charts() { return typeof Plotly === 'undefined' ? null : Plotly; }
@@ -2139,9 +2178,14 @@ _SCRIPT_TEMPLATE = """
 
   // Say above the Models page whether the saved settings have changed since
   // its backtest. Asked on every visit to the tab: the settings can be saved
-  // on the Trading tab at any time, while the page is a file
-  function checkSettings() {
+  // on the Trading tab at any time, while the page is a file. The answer is
+  // about the page file as it is now, so a frame still holding an older copy
+  // (a backtest has ended since) is loaded again: the note and the page shown
+  // are always about the same backtest. fresh says the frame loads on this
+  // very visit
+  function checkSettings(fresh) {
     var mine = ++CHECK;
+    if (fresh) { MODELS_PAGE = null; }
     function say(note, changed) {
       if (mine !== CHECK) { return; }
       byId('models-settings-note').textContent = note;
@@ -2152,7 +2196,14 @@ _SCRIPT_TEMPLATE = """
     function unchecked() { say(TEXT.settings_unchecked, []); }
     fetch('/api/models-settings', {cache: 'no-store', headers: HEADERS}).then(function (answer) {
       return answer.json().then(function (body) {
-        if (answer.ok && body && typeof body.note === 'string') { say(body.note, body.rows); }
+        if (answer.ok && body && typeof body.note === 'string') {
+          say(body.note, body.rows);
+          if (mine !== CHECK) { return; }
+          if (!fresh && OPENED.models && MODELS_PAGE !== body.page) {
+            point('models-frame', MODELS_URL);
+          }
+          MODELS_PAGE = body.page;
+        }
         else { unchecked(); }
       });
     }).then(null, unchecked);
@@ -2177,7 +2228,7 @@ _SCRIPT_TEMPLATE = """
     // The scheduler page too is loaded afresh on each visit: its button arms
     // only on a page the reader has been looking at, and its table is current
     if (name === 'scheduler' && before !== 'scheduler') { point('scheduler-frame', SCHEDULER_URL); }
-    if (name === 'models' && before !== 'models') { checkSettings(); }
+    if (name === 'models' && before !== 'models') { checkSettings(!OPENED.models); }
     Object.keys(FRAMES).forEach(function (t) {
       if (t === name) {
         // Back before the delay: the frame stays as it was left

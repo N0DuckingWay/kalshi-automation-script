@@ -1370,7 +1370,47 @@ class TestModelsSettings:
         response = _get(PageApp(), "/api/models-settings", headers=LIVE_HEADER)
         assert response.status == 200
         assert dict(response.headers)["Cache-Control"] == "no-store"
-        return json.loads(response.body)
+        answer = json.loads(response.body)
+        # Which copy of the page it is about; the copy's own test reads it
+        assert bool(answer.pop("page")) == (
+            config.PROJECT_ROOT / config.MODEL_PAGE_FILENAME).is_file()
+        return answer
+
+    def test_a_page_built_again_is_named_as_another_copy(self, checkout):
+        def named() -> str:
+            return json.loads(_get(PageApp(), "/api/models-settings",
+                                   headers=LIVE_HEADER).body)["page"]
+        self._page(checkout, None)
+        first = named()
+        assert named() == first
+        page = checkout / config.MODEL_PAGE_FILENAME
+        model_page._write_page(page, page.read_text(encoding="utf-8"))
+        assert named() != first
+
+    def test_a_change_no_figure_depends_on_is_not_listed(self, checkout):
+        # The backtest trains its own models, measures its own k values and ranks pairs by
+        # its own flag, so a new backtest would not change a figure for any of these
+        settings = config.live_settings()
+        config.save_live_defaults(settings, source="a test")
+        words = {**self._words(settings), "pair_choice": "something else"}
+        self._page(checkout, {"read_on": "", "settings": words})
+        assert self._answer() == {"note": "", "rows": []}
+
+    @pytest.mark.parametrize("name, one, other, kind", [
+        ("model", "XGBoost (file a.joblib, fingerprint 1a…)",
+         "XGBoost (file b.joblib, fingerprint 2b…)", "Logit (file c.joblib, fingerprint 3c…)"),
+        ("category_k", "on (table 1a, 9 categories)", "on (table 2b, 8 categories)", "off"),
+        ("k_by_days", "on (values 1a, 0-7 days 0.4)", "on (values 2b, 0-7 days 0.5)", "off")])
+    def test_what_counts_as_a_change_of_model_or_table(self, name, one, other, kind):
+        used = live_dashboard._part_used
+        assert used(name, one) == used(name, other) != used(name, kind)
+
+    def test_the_words_that_split_a_model_from_its_file_are_the_ones_config_writes(self):
+        digest = "ab" * 32
+        for model, title in config.MODEL_NAMES.items():
+            pin = config.ModelPin(model, f"{model}-20260101T000000Z-{digest[:8]}.joblib", digest)
+            assert live_dashboard._part_used(
+                "model", config.live_setting_text("model", pin)) == title
 
     def test_nothing_is_said_while_nothing_has_changed(self, checkout):
         settings = dataclasses.replace(
@@ -1396,7 +1436,8 @@ class TestModelsSettings:
         assert "have changed since this page's backtest read them on Jan 2, 2026." in answer["note"]
         assert "run a new full backtest" in answer["note"]
 
-    @pytest.mark.parametrize("name", config.LIVE_TOGGLE_FIELDS)
+    @pytest.mark.parametrize("name", [name for name in config.LIVE_TOGGLE_FIELDS
+                                      if name != "pair_choice"])
     def test_a_change_in_any_one_setting_is_noticed(self, checkout, name):
         settings = config.live_settings()
         config.save_live_defaults(settings, source="a test")
@@ -1412,7 +1453,7 @@ class TestModelsSettings:
         settings = config.live_settings()
         config.save_live_defaults(settings, source="a test")
         words = self._words(settings)
-        del words["pair_choice"]
+        del words["size_cap"]
         self._page(checkout, {"read_on": "", "settings": {**words, "an old setting": "on"}})
         assert self._answer() == {"note": "", "rows": []}
 
@@ -1445,6 +1486,9 @@ class TestModelsSettings:
         config.save_live_defaults(config.live_settings(), source="a test")
         self._page(checkout, {"read_on": "", "settings": None})
         assert self._answer() == {"note": live_dashboard._SETTINGS_FIRST_SAVED, "rows": []}
+        # None saved then and none now: nothing has changed
+        config.LIVE_DEFAULTS_FILE.unlink()
+        assert self._answer() == {"note": "", "rows": []}
 
     def test_only_the_page_s_own_script_may_ask(self, checkout):
         app = PageApp()
@@ -1459,8 +1503,8 @@ class TestModelsSettings:
 class TestModelsSettingsOnThePage:
     """The Models tab shows what /api/models-settings answers, above the page."""
 
-    _CHANGED = {"note": "They changed.", "rows": [["k", "0.5", "0.6"]]}
-    _SAME = {"note": "", "rows": []}
+    _CHANGED = {"page": "one", "note": "They changed.", "rows": [["k", "0.5", "0.6"]]}
+    _SAME = {"page": "one", "note": "", "rows": []}
 
     def _run(self, tmp_path, answers, steps):
         """Load the tab page (its account read fails), then answer each check in turn."""
@@ -1486,6 +1530,31 @@ class TestModelsSettingsOnThePage:
         assert snaps["again"]["fetches"] == []
         assert snaps["same"]["el"]["models-settings"]["hidden"]
         assert _cells(snaps["same"], "models-settings-rows") == []
+
+    def test_a_page_built_since_it_was_shown_is_loaded_with_its_note(self, tmp_path):
+        # Otherwise the note would go away while the old page stayed on screen
+        newer = {**self._SAME, "page": "two"}
+        again = [["click", "tab-live"], ["click", "tab-models"], ["settle"]]
+        snaps = self._run(
+            tmp_path, [{"status": 200, "body": body}
+                       for body in (self._CHANGED, self._CHANGED, newer, newer)],
+            [["click", "tab-models"], ["settle"], ["snap", "first"], *again, ["snap", "kept"],
+             *again, ["snap", "rebuilt"], *again, ["snap", "kept again"]])
+        loads = [snaps[name]["loads"]["models-frame"]
+                 for name in ("first", "kept", "rebuilt", "kept again")]
+        assert loads == [1, 1, 2, 2]
+        assert snaps["rebuilt"]["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
+        assert snaps["rebuilt"]["el"]["models-settings"]["hidden"]
+
+    def test_only_the_latest_check_is_shown(self, tmp_path):
+        # Two visits before either answer. The second check fails at once, before the
+        # first one's answer has been read, which must then not replace it
+        snaps = self._run(
+            tmp_path, [{"status": 200, "body": self._CHANGED}, {"network_error": True}],
+            [["click", "tab-models"], ["click", "tab-live"], ["click", "tab-models"],
+             ["settle"], ["snap", "end"]])
+        assert snaps["end"]["el"]["models-settings-note"]["text"] == live_dashboard._SCRIPT_TEXT[
+            "settings_unchecked"]
 
     @pytest.mark.parametrize("answer", [
         {"network_error": True}, {"status": 500, "body": {"error": "x"}},
