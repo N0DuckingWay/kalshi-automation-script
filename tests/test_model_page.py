@@ -304,7 +304,7 @@ class TestPage:
         help_text = _notes(model_page._menus_html(ctx))[-1]
         assert help_text.endswith(
             " My rules counts only the All hours rows at which your saved rules allow the pair: "
-            f"{words}, and nothing you exclude."
+            f"{words}. Categories and tags you exclude are left out."
             + (" Your Tier floors are left out: a model trades without them." if dropped else ""))
 
     def test_the_my_rules_view_shows_its_own_scores_and_the_same_money(self, pages):

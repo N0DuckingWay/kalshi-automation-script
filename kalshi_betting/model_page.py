@@ -168,8 +168,8 @@ ROWS_HELP = ("All hours counts every hour in which a pair could be bought (a fix
              "backtest buys at.")
 # Added to the help above when that choice is in the menu
 ROWS_HELP_RULES = (" My rules counts only the All hours rows at which your saved rules allow the "
-                   "pair: Spread band {band}, Skip if closing within {close}, and nothing you "
-                   "exclude.{tiers}")
+                   "pair: Spread band {band}, Skip if closing within {close}. Categories "
+                   "and tags you exclude are left out.{tiers}")
 
 # The metrics table
 METRIC_HEADER = "Metric"
