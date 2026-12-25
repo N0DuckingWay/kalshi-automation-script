@@ -2247,6 +2247,18 @@ MODEL_LIBRARY_MISSING = "not installed"
 # alone.
 MODEL_PAGE_FILENAME = "model_dashboard.html"
 
+# The name of the <meta> tag at the top of the Models page that holds the
+# saved live settings its backtest read, each in live_setting_text's words.
+# model_page.py writes the tag; live_dashboard.py reads it back each time the
+# Models tab is chosen and compares it with the settings saved now, so the tab
+# can say when the page is out of date. Reporting only: no trade reads it.
+MODEL_PAGE_SETTINGS_META = "kalshi-settings-used"
+
+# The most bytes of the Models page read to find that tag. The tag is near the
+# start of the page, before its styles and charts, and takes a few thousand
+# bytes, more only with very long lists of excluded categories and tags.
+MODEL_PAGE_SETTINGS_MAX_BYTES = 262_144
+
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
 # limit, so a slow reader is never cut off part way.

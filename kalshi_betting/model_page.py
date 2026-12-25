@@ -91,6 +91,10 @@ Notes:
     - When the models on the page were trained with other choices than config.py
       holds now, a warning under the title says so. A page is a file, so this
       compares with the settings as they were when the page was built.
+    - The page also keeps, in a hidden tag near its start (_settings_tag), the
+      saved live settings its backtest read. This module compares them with
+      nothing: live_dashboard.py does, each time the Models tab is chosen, and
+      shows a warning above the page when they are no longer the saved ones.
     - The ten sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
       first has menus; the rest are plain tables, notes and one chart. A
@@ -109,7 +113,7 @@ import math
 import numbers
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -2724,7 +2728,29 @@ def _facts_line(results: Any) -> str:
     return FACTS_SEPARATOR.join(parts)
 
 
-def _page_html(body: str, *, facts: str = "", script: str = "", plotly: bool = False) -> str:
+def _settings_tag(record: dict | None) -> str:
+    """
+    The hidden tag that says which saved settings the page was built with.
+
+    A reader never sees it. The live dashboard (live_dashboard._page_settings)
+    reads it back each time the Models tab is chosen and warns when the
+    settings saved by then are different.
+
+    Args:
+        record (dict | None): {"read_on": the day the backtest read the saved
+            settings, in words, or ""; "settings": each setting's field name
+            and its value in words, or None when none were saved}. None for a
+            page that shows no results, which has nothing to compare.
+
+    Returns:
+        str: The <meta> tag, its record as escaped JSON (null for None).
+    """
+    return (f'<meta name="{_esc(config.MODEL_PAGE_SETTINGS_META)}" '
+            f'content="{_esc(json.dumps(record))}">')
+
+
+def _page_html(body: str, *, facts: str = "", script: str = "", plotly: bool = False,
+               record: dict | None = None) -> str:
     """
     Wrap a page's body in the page chrome.
 
@@ -2733,9 +2759,11 @@ def _page_html(body: str, *, facts: str = "", script: str = "", plotly: bool = F
         facts (str): The line under the title, or "" for none.
         script (str): The page's script element, or "".
         plotly (bool): Whether the page draws charts, so it loads Plotly.
+        record (dict | None): The saved settings the page was built with
+            (_settings_tag's record), or None when it shows no results.
 
     Returns:
-        str: The whole page: the head (Plotly from the CDN, pinned, when
+        str: The whole page: the head (the settings' tag; Plotly from the CDN, pinned, when
             asked), the title, the facts line and the Terms link, then the
             body, the Terms section and the script.
     """
@@ -2747,6 +2775,8 @@ def _page_html(body: str, *, facts: str = "", script: str = "", plotly: bool = F
     facts_html = f'<p class="note" id="facts">{_esc(facts)}</p>' if facts else ""
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        # Before everything long, so the live dashboard finds it in the first bytes
+        f"{_settings_tag(record)}"
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{_esc(PAGE_TITLE)}</title>{chart_library}<style>{_CSS}</style></head>"
         f"<body><main><h1>{_esc(PAGE_TITLE)}</h1>{facts_html}"
@@ -2804,6 +2834,7 @@ def _fallback_page(reason: str) -> str:
         str: HTML.
     """
     return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            f"{_settings_tag(None)}"
             f"<title>{_esc(PAGE_TITLE)}</title><style>{_CSS}</style></head><body><main>"
             f"<h1>{_esc(PAGE_TITLE)}</h1>{_note(PAGE_FAILED.format(reason=reason), 'warn')}"
             "</main></body></html>\n")
@@ -2824,7 +2855,8 @@ def _tested_months(results: Any) -> list[date]:
                   if all((month, row_set) in results.views for row_set in config.MODEL_ROW_SETS))
 
 
-def _render(results: Any, risk_free: Any, reports: Path | None) -> str:
+def _render(results: Any, risk_free: Any, reports: Path | None,
+            settings_used: Mapping[str, str] | None = None) -> str:
     """
     Draw the whole page from results.
 
@@ -2832,6 +2864,7 @@ def _render(results: Any, risk_free: Any, reports: Path | None) -> str:
         results (Any): The backtester.ModelResults, or None.
         risk_free (Any): The treasury.RiskFreeRates, or None.
         reports (Path | None): The accuracy test's folder, or None.
+        settings_used (Mapping[str, str] | None): As for build_model_page.
 
     Returns:
         str: The page's HTML: a message for no results, or for results whose
@@ -2859,7 +2892,11 @@ def _render(results: Any, risk_free: Any, reports: Path | None) -> str:
     if ctx.starts:
         # Above every figure, since it says they are not about today's settings
         body = _stale_note(results) + body
-    return _page_html(body, facts=_facts_line(results), script=reg.script_html(),
+    read_on = results.saved_read_on
+    # What the live dashboard compares with the settings saved when it is looked at
+    record = {"read_on": _full_day_text(read_on) if _is_day(read_on) else "",
+              "settings": None if settings_used is None else dict(settings_used)}
+    return _page_html(body, facts=_facts_line(results), script=reg.script_html(), record=record,
                       plotly=go is not None and (bool(reg.panels) or ctx.drew))
 
 
@@ -2897,7 +2934,8 @@ def _write_page(out: Path, text: str) -> Path:
 
 def build_model_page(results: "backtester.ModelResults | None", *,
                      risk_free_rates: "treasury.RiskFreeRates | None",
-                     out_path: Path | str, reports_dir: Path | None = None) -> Path | None:
+                     out_path: Path | str, reports_dir: Path | None = None,
+                     settings_used: Mapping[str, str] | None = None) -> Path | None:
     """
     Build the Models page from the models' results and write it.
 
@@ -2923,6 +2961,11 @@ def build_model_page(results: "backtester.ModelResults | None", *,
             need not exist; None, or a folder with none, and the section says
             that no test has been run. With no results the page is only a
             message, and shows no reports.
+        settings_used (Mapping[str, str] | None): Every saved live setting the
+            backtest read, by field name, in config.live_setting_text's words;
+            None (default) when none were saved. The page keeps them in a
+            hidden tag, so the live dashboard can say when the settings saved
+            later are different.
 
     Returns:
         Path | None: The page's path, or None when it could not be written.
@@ -2930,7 +2973,7 @@ def build_model_page(results: "backtester.ModelResults | None", *,
     out: Path | None = None
     try:
         out = Path(out_path)
-        text = _render(results, risk_free_rates, reports_dir)
+        text = _render(results, risk_free_rates, reports_dir, settings_used)
     except Exception as exc:
         logging.warning("Models page: the page could not be put together", exc_info=True)
         if out is None:

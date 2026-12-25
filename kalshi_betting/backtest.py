@@ -524,6 +524,7 @@ from .config import (
     describe_time_series_rule,
     describe_trade_filter,
     live_defaults,
+    live_setting_text,
     time_series_spread_band,
     time_series_spread_too_wide,
 )
@@ -1604,6 +1605,30 @@ def _build_pairs_page(*, k_reference: float | None) -> None:
         logging.info("Pairs page written: %s (the live dashboard's Pairs tab)", page)
 
 
+def _settings_used(sweep: BacktestSweep) -> dict[str, str] | None:
+    """
+    Word every saved live setting this sweep read, for the Models page to keep.
+
+    The live dashboard compares these words with the settings saved when its
+    Models tab is opened, so both sides are worded by config.live_setting_text,
+    which never words two different values alike.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep, or a saved one (its live_* fields).
+
+    Returns:
+        dict[str, str] | None: Each setting's field name (config.LIVE_TOGGLE_FIELDS)
+            and its value in words; None when the sweep read no saved settings.
+    """
+    if sweep.live_origin is None:
+        return None
+    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
+    if values["model"] is not None:
+        # The sweep keeps the chosen model as plain (kind, file, digest)
+        values["model"] = config.ModelPin(*values["model"])
+    return {name: live_setting_text(name, value) for name, value in values.items()}
+
+
 def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
     """
     Write the Models page (the live dashboard's Models tab) from the run's model results, never stopping the run.
@@ -1617,7 +1642,8 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
     results (a run given --no-models, or a saved sweep from before the
     results existed) the page says so itself, and nothing else. With results
     it also shows the reports scripts/model_accuracy_test.py left in its
-    folder, if any. Reporting only: nothing the
+    folder, if any, and keeps the saved live settings the run read
+    (_settings_used). Reporting only: nothing the
     backtest computed is read back, and no model file is opened.
 
     Args:
@@ -1634,7 +1660,9 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
         page = build_model_page(inputs["sweep"].models, risk_free_rates=risk_free,
                                 out_path=PROJECT_ROOT / config.MODEL_PAGE_FILENAME,
                                 # The accuracy test's reports, if one was ever run
-                                reports_dir=PROJECT_ROOT / config.MODEL_ACCURACY_TEST_DIRNAME)
+                                reports_dir=PROJECT_ROOT / config.MODEL_ACCURACY_TEST_DIRNAME,
+                                # So the Models tab can say when they have changed since
+                                settings_used=_settings_used(inputs["sweep"]))
     except Exception as e:
         logging.warning("Models page not built (%s); the pages built before it are unchanged",
                         api_error_summary(e), exc_info=True)

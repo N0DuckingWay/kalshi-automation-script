@@ -3578,7 +3578,9 @@ class TestTimeSeriesKellyParity:
     # The readers of the SAVED live defaults, each called directly once, and
     # only in these functions: main._resolve_live_settings lays the flags over
     # them for a run; scheduler._check_live_defaults warns at daemon start;
-    # defaults_server._current_defaults is the confirmation page's one read.
+    # defaults_server._current_defaults is the confirmation page's one read;
+    # live_dashboard._models_settings only words them, for the Models tab's
+    # warning that they have changed since its page was built.
     # With them, the reader of the backtest's per-category k table file
     # (k_table.json), whose table a save can copy into the saved defaults:
     # defaults_server._backtest_table, the Trading tab's one read of it, is
@@ -3587,7 +3589,8 @@ class TestTimeSeriesKellyParity:
     _DEFAULTS_READERS = {
         "live_defaults": frozenset({("main", "_resolve_live_settings")}),
         "read_saved_live_defaults": frozenset({("scheduler", "_check_live_defaults"),
-                                               ("defaults_server", "_current_defaults")}),
+                                               ("defaults_server", "_current_defaults"),
+                                               ("live_dashboard", "_models_settings")}),
         "read_k_table_file": frozenset({("defaults_server", "_backtest_table")}),
         "read_k_by_days_file": frozenset({("defaults_server", "_backtest_days")}),
     }

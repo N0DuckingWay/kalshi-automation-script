@@ -22,7 +22,11 @@ Purpose:
     tab is chosen, and a frame whose tab stays hidden for
     config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS is emptied, so the browser
     frees the page, and loads again when its tab is chosen. A tab whose page
-    has not been built yet shows a short note saying so. The
+    has not been built yet shows a short note saying so. Each time the Models
+    tab is chosen, GET /api/models-settings compares the saved live settings
+    the page was built with (kept in the page's MODEL_PAGE_SETTINGS_META tag)
+    with the ones saved now, and the tab lists above the page those that have
+    changed. The
     Trading and Run tabs show pages of the live-defaults server
     (defaults_server.py, on
     config.DEFAULTS_SERVER_HOST:DEFAULTS_SERVER_PORT, 127.0.0.1:8765, which
@@ -49,7 +53,11 @@ Dependencies:
     build and its hash, PROJECT_ROOT, DASHBOARD_FILENAME,
     DASHBOARD_FILES_DIRNAME, EDA_DASHBOARD_FILENAME, PAIR_DATA_PAGE_FILENAME,
     PAIR_DATA_FILENAME (only its name, for the note shown when there is no
-    Pairs page), MODEL_PAGE_FILENAME, LIVE_DASHBOARD_PERIODS,
+    Pairs page), MODEL_PAGE_FILENAME, MODEL_PAGE_SETTINGS_META and
+    MODEL_PAGE_SETTINGS_MAX_BYTES (the settings the Models page was built
+    with), read_saved_live_defaults, LIVE_TOGGLE_FIELDS, live_setting_text and
+    live_setting_label (the settings saved now, and their wording),
+    LIVE_DASHBOARD_PERIODS,
     LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS, LIVE_CANDLE_DAY_ZONE,
     RISK_FREE_BILL_TERM, count_text, and DEFAULTS_SERVER_HOST,
     DEFAULTS_SERVER_PORT and TRADING_QUERY_MAX_BYTES: where the live-defaults
@@ -74,8 +82,8 @@ Notes:
     answers only GET and HEAD, only requests addressed to its own host and
     port (so a web page on another name cannot reach it through DNS), sends
     no CORS headers, and its tab page may never be shown in a frame. The
-    account data also needs the page's own request header and, from a
-    browser, a same-origin request, and the tab page itself is refused when
+    account data, and what changed in the saved settings, also need the
+    page's own request header and, from a browser, a same-origin request, and the tab page itself is refused when
     another web site sent the browser to it, so no other web page can make
     it read the account. Its own Kalshi client refuses every method but GET.
     The backtest page, the Data page, the Pairs page and the Models page are
@@ -172,6 +180,7 @@ import logging
 import logging.handlers
 import math
 import os
+import re
 import signal
 import socket
 import threading
@@ -184,7 +193,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from email.utils import formatdate, parsedate_to_datetime
-from html import escape
+from html import escape, unescape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1394,7 +1403,7 @@ def _json(status: int, record: Any) -> _Response:
 
 class PageApp:
     """
-    127.0.0.1:8766: the tab page, the account data (/api/live) and /health.
+    127.0.0.1:8766: the tab page, the account data (/api/live), what changed since the Models page (/api/models-settings) and /health.
 
     One instance lives as long as its server. Its read of the account runs
     through a _SingleFlight, so one read runs at a time.
@@ -1427,8 +1436,10 @@ class PageApp:
         what this server is, which checkout it serves and the fingerprint of
         the code it loaded; "/api/live" reads the account, for the page's own
         script only (its header, and a same-origin request or one with no
-        Sec-Fetch-Site header, sent at most once), never on a HEAD. Anything
-        else is 404.
+        Sec-Fetch-Site header, sent at most once), never on a HEAD;
+        "/api/models-settings" says, under the same rules and without asking
+        Kalshi anything, which saved settings have changed since the Models
+        page was built (_models_settings). Anything else is 404.
 
         Args:
             request (_Request): The request.
@@ -1461,6 +1472,14 @@ class PageApp:
                     None, "same-origin"):
                 return _json(403, {"error": "Only this dashboard's own page may read the account."})
             return self._live()
+        if path == "/api/models-settings":
+            if request.method == "HEAD":
+                return _text(405, "Use GET.", _PLAIN_HEADERS)
+            if request.header(config.LIVE_DASHBOARD_REQUEST_HEADER) != "1" or site not in (
+                    None, "same-origin"):
+                return _json(403, {"error": "Only this dashboard's own page may read the "
+                                            "settings."})
+            return _json(200, _models_settings())
         return self.not_found()
 
     def _live(self) -> _Response:
@@ -1801,6 +1820,118 @@ _NO_MODELS_HTML = (
     "</p></body></html>")
 
 
+# What the Models tab says above its page, by what the check of the settings
+# found (_models_settings). It says nothing when nothing has changed
+_SETTINGS_CHANGED = (
+    "Your Trading settings have changed since this page's backtest read them{day}. The figures "
+    "below still use the old ones. To compare the models with your settings as they are now, run "
+    "a new full backtest.")
+_SETTINGS_FIRST_SAVED = (
+    "No Trading settings were saved when this page's backtest ran, so the figures below do not "
+    "use the ones saved now. To compare the models with them, run a new full backtest.")
+_SETTINGS_NO_RECORD = (
+    "This page does not say which Trading settings it was built with, so it could not be checked "
+    "against the ones saved now. The next full backtest builds a page that does.")
+_SETTINGS_NONE_SAVED = (
+    "No Trading settings are saved now, so this page could not be checked against them.")
+_SETTINGS_UNREADABLE = (
+    "Your saved Trading settings could not be read, so this page could not be checked against "
+    "them. Open the Trading tab to see why.")
+
+
+def _page_settings(page: Path) -> dict | None:
+    """
+    Read the saved settings a Models page says it was built with.
+
+    model_page._settings_tag writes them near the start of the page, so only
+    the first config.MODEL_PAGE_SETTINGS_MAX_BYTES bytes are read, never the
+    whole page.
+
+    Args:
+        page (Path): The Models page.
+
+    Returns:
+        dict | None: {"read_on": the day they were read, in words, or "";
+            "settings": each setting's field name and value in words, or None
+            when none were saved}; None for a page that shows no results.
+
+    Raises:
+        OSError: When the page cannot be read.
+        ValueError: When the page has no such tag (one built before the tag
+            existed) or the tag does not hold what it should.
+    """
+    with page.open("rb") as handle:
+        start = handle.read(config.MODEL_PAGE_SETTINGS_MAX_BYTES).decode("utf-8", "replace")
+    found = re.search(rf'<meta name="{re.escape(config.MODEL_PAGE_SETTINGS_META)}" '
+                      r'content="([^"]*)">', start)
+    if found is None:
+        raise ValueError("the page holds no record of its settings")
+    record = json.loads(unescape(found[1]))
+    if record is None:
+        return None
+    used = record.get("settings") if isinstance(record, dict) else ""
+    if not (used is None or isinstance(used, dict)) or not isinstance(record.get("read_on"), str):
+        raise ValueError("the page's record of its settings is not one")
+    return record
+
+
+def _models_settings() -> dict:
+    """
+    Compare the settings the Models page was built with with the ones saved now.
+
+    The page is a file a backtest writes, so its saved-settings figures stay
+    as they were however the settings change later. This is worked out afresh
+    each time the Models tab is chosen, so it also sees a save made a moment
+    ago. It reads the saved settings to show what changed and nothing else: no
+    trade depends on it, and it writes nothing. A setting the page has no
+    value for (one added to the bot later) is left out.
+
+    Returns:
+        dict: {"note": what to say above the page, or "" to say nothing;
+            "rows": one [setting, value on this page, value saved now] for
+            each setting that changed, in the order of the settings' line}.
+    """
+    def says(note: str, rows: list[list[str]] | None = None) -> dict:
+        """One answer: the note and the changed settings, if any."""
+        return {"note": note, "rows": rows or []}
+
+    page = config.PROJECT_ROOT / config.MODEL_PAGE_FILENAME
+    if not page.is_file():
+        # The tab's own note says there is no page yet
+        return says("")
+    try:
+        record = _page_settings(page)
+    except (OSError, ValueError) as exc:
+        logging.info("Models tab: the page's settings could not be read (%s)", exc)
+        return says(_SETTINGS_NO_RECORD)
+    if record is None:
+        return says("")
+    try:
+        # The file every live run starts from
+        saved = config.read_saved_live_defaults()
+    except config.LiveDefaultsError as exc:
+        logging.warning("Models tab: the saved live settings could not be read (%s)", exc)
+        return says(_SETTINGS_UNREADABLE)
+    if saved is None:
+        return says(_SETTINGS_NONE_SAVED)
+    used = record["settings"]
+    if used is None:
+        return says(_SETTINGS_FIRST_SAVED)
+    rows = []
+    for name in config.LIVE_TOGGLE_FIELDS:
+        # Worded as the page's own values were, so equal words are equal values
+        now = config.live_setting_text(name, getattr(saved, name))
+        if name in used and used[name] != now:
+            label = config.live_setting_label(name)
+            # "k" keeps its small letter, as it is written everywhere else
+            rows.append([label if label == "k" else label[0].upper() + label[1:],
+                         str(used[name]), now])
+    if not rows:
+        return says("")
+    day = f" on {record['read_on']}" if record["read_on"] else ""
+    return says(_SETTINGS_CHANGED.format(day=day), rows)
+
+
 # ---- the tab page ---------------------------------------------------------------
 
 # The page's own sentences, which its script shows (it words nothing itself)
@@ -1810,6 +1941,8 @@ _SCRIPT_TEXT = {
     "unreadable": "The server's answer could not be read.",
     "no_charts": ("The chart library could not be loaded from cdn.plot.ly, so the charts are "
                   "missing; the figures and tables below are complete."),
+    "settings_unchecked": ("Could not check whether your Trading settings have changed since this "
+                           "page was built."),
 }
 
 _SCRIPT_TEMPLATE = """
@@ -1868,6 +2001,9 @@ _SCRIPT_TEMPLATE = """
   var FROM_BAR = false;
   var SENDING = false;
   var TOLD = 0;
+  // The number of the last check of the settings the Models page was built
+  // with, so a slow answer never replaces a newer one
+  var CHECK = 0;
 
   function byId(id) { return document.getElementById(id); }
   function charts() { return typeof Plotly === 'undefined' ? null : Plotly; }
@@ -2001,6 +2137,27 @@ _SCRIPT_TEMPLATE = """
     });
   }
 
+  // Say above the Models page whether the saved settings have changed since
+  // its backtest. Asked on every visit to the tab: the settings can be saved
+  // on the Trading tab at any time, while the page is a file
+  function checkSettings() {
+    var mine = ++CHECK;
+    function say(note, changed) {
+      if (mine !== CHECK) { return; }
+      byId('models-settings-note').textContent = note;
+      rows('models-settings-rows', changed.map(function (cells) { return {cells: cells}; }));
+      byId('models-settings-table').hidden = !changed.length;
+      byId('models-settings').hidden = !note;
+    }
+    function unchecked() { say(TEXT.settings_unchecked, []); }
+    fetch('/api/models-settings', {cache: 'no-store', headers: HEADERS}).then(function (answer) {
+      return answer.json().then(function (body) {
+        if (answer.ok && body && typeof body.note === 'string') { say(body.note, body.rows); }
+        else { unchecked(); }
+      });
+    }).then(null, unchecked);
+  }
+
   function tab(name) {
     var before = SHOWN;
     SHOWN = name;
@@ -2020,6 +2177,7 @@ _SCRIPT_TEMPLATE = """
     // The scheduler page too is loaded afresh on each visit: its button arms
     // only on a page the reader has been looking at, and its table is current
     if (name === 'scheduler' && before !== 'scheduler') { point('scheduler-frame', SCHEDULER_URL); }
+    if (name === 'models' && before !== 'models') { checkSettings(); }
     Object.keys(FRAMES).forEach(function (t) {
       if (t === name) {
         // Back before the delay: the frame stays as it was left
@@ -2319,6 +2477,13 @@ summary {{ color: var(--ink-2); cursor: pointer; }}
 .frame-note span {{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 .frame-note button {{ flex: none; }}
 #panel-trading iframe, #panel-scheduler iframe {{ height: calc(100vh - 88px); }}
+#panel-models {{ display: flex; flex-direction: column; height: calc(100vh - 48px); }}
+#panel-models iframe {{ flex: 1 1 auto; height: auto; min-height: 0; }}
+#models-settings {{ flex: none; max-height: 40vh; overflow-y: auto; padding: 10px 16px;
+  background: #fff4d6; border-bottom: 1px solid var(--axis); font-size: 14px; }}
+#models-settings p {{ margin: 0; }}
+#models-settings table {{ width: auto; margin-top: 8px; }}
+#models-settings td {{ overflow-wrap: anywhere; }}
 """
 
 
@@ -2464,6 +2629,10 @@ def _shell() -> str:
 <iframe id="pairs-frame" title="Pairs" sandbox="{_PAIRS_FRAME_SANDBOX}"></iframe>
 </section>
 <section id="panel-models" role="tabpanel" aria-labelledby="tab-models" hidden>
+<div id="models-settings" role="status" hidden>
+<p id="models-settings-note"></p>
+<table id="models-settings-table" hidden><thead><tr><th>Setting</th><th>On this page</th><th>Saved now</th></tr></thead><tbody id="models-settings-rows"></tbody></table>
+</div>
 <iframe id="models-frame" title="Models" sandbox="{_MODELS_FRAME_SANDBOX}"></iframe>
 </section>
 <section id="panel-run" role="tabpanel" aria-labelledby="tab-run" hidden>

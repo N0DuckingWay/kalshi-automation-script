@@ -1812,7 +1812,9 @@ class TestModelsPage:
         # file the live dashboard's Models tab reads
         assert kwargs == {"risk_free_rates": cli["risk_free"],
                           "out_path": tmp_path / config.MODEL_PAGE_FILENAME,
-                          "reports_dir": tmp_path / config.MODEL_ACCURACY_TEST_DIRNAME}
+                          "reports_dir": tmp_path / config.MODEL_ACCURACY_TEST_DIRNAME,
+                          # This sweep read no saved live settings
+                          "settings_used": None}
         assert kwargs["risk_free_rates"] is cli["risk_free"]
         messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
         written = messages.index(
@@ -1827,6 +1829,23 @@ class TestModelsPage:
             f"Pairs page written: {cli['pairs_result']} (the live dashboard's Pairs tab)"
         ) < building
         assert messages[-1].startswith("To save the filter bar's scenario")
+
+    def test_the_page_is_given_every_saved_setting_the_run_read_in_words(self, cli, monkeypatch):
+        # Worded as the live dashboard words the settings saved now, so the two compare
+        # equal while nothing has changed, a chosen model and excluded names included
+        digest = "ab" * 32
+        pin = config.ModelPin("xgboost", f"xgboost-20260101T000000Z-{digest[:8]}.joblib", digest)
+        live = dataclasses.replace(config.live_settings(), exclude_tags=("Sports · Golf",),
+                                   tier_floors=False, spread_band=(0.0, 1.0), model=pin,
+                                   sell_at=None, sell_min_days=None, buy_min_days_to_close=None)
+        cli["result"] = dataclasses.replace(self._sweep_with_results(),
+                                            **backtester._live_rule_fields(live))
+        _run(monkeypatch)
+        [(_results, kwargs)] = cli["models"]
+        assert kwargs["settings_used"] == {
+            name: config.live_setting_text(name, getattr(live, name))
+            for name in config.LIVE_TOGGLE_FIELDS}
+        assert "XGBoost" in kwargs["settings_used"]["model"]
 
     def test_a_sweep_with_no_model_results_still_builds_the_page(self, cli, monkeypatch):
         # --no-models hands the sweep no results: the builder still runs, and the

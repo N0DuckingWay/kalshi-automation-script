@@ -143,7 +143,10 @@ says how to build it. **Models** is `model_dashboard.html`, the comparison of fo
 kinds of model with your saved live settings that `model_page.build_model_page()`
 writes (see [Models page](backtest.md#models-page)), loaded the same way as Data; each backtest
 (and each `--dashboard-only` rebuild) rebuilds it, and until one has, the tab names
-the command that builds it. **Run**, shown once a
+the command that builds it. That page is a file, so it shows your saved settings as they
+were when its backtest ran. Each time you choose the tab, the dashboard compares them with the
+settings saved now; when any have changed, a note above the page lists each one, as it was and
+as it is, and says a new full backtest is needed. **Run**, shown once a
 run starts from the Trading tab, is that run's page.
 A Backtest, Data, Pairs or Models tab left hidden for 5 minutes
 (`LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS`) is emptied so the browser frees its
