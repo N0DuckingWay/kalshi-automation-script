@@ -1321,7 +1321,9 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v15 adds ModelResults.yardstick, every trained
+# refused rather than misread. v16 adds the F1 and F0.5 scores to each view's
+# forecast rows (ModelView.metrics, config.MODEL_METRICS); a v15 file's views
+# lack both. (v15 added ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
 # learned from, with what calibration did to its ranking, and
@@ -1330,7 +1332,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # saved live defaults' choice as recorded, and ModelResults.saved_model_rules
 # and ModelResults.rules_replays, that choice and the replays of each model on
 # only the pairs the saved spread band and closing rule allow; a v14
-# file lacks them all. (v14 added what the pairs were ranked by
+# file lacks them all. v14 added what the pairs were ranked by
 # (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
 # and BacktestSweep.ranking_replays, the saved live settings under each
 # ranking (backtester.RankingReplays, or why there is none); and
@@ -1363,7 +1365,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v15"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v16"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1744,6 +1746,10 @@ MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 #     than one (-1 to 1)
 #   precision: of the hours the forecast would buy, the share whose pair paid
 #   recall: of the hours whose pair paid, the share the forecast would buy
+#   f1: precision and recall in one figure, counted alike (their harmonic
+#     mean, which is near the lower of the two): 1 is perfect (0 to 1)
+#   f0_5: the same with precision counted for more (the F-score whose beta is
+#     0.5): a buy that loses costs money, a missed one does not (0 to 1)
 #   brier_score: the mean of (forecast - outcome) squared, the outcome being 1
 #     for a pair that paid and 0 for one that did not: 0 is perfect (0 to 1)
 #   log_loss: the mean of minus the natural log of the chance the forecast gave
@@ -1754,7 +1760,8 @@ MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 # and Sortino ratios) are not stored: they are worked out from each column's
 # replay (ModelView.replays)
 MODEL_METRICS: tuple[str, ...] = (
-    "accuracy_ratio", "precision", "recall", "brier_score", "log_loss", "share_paid")
+    "accuracy_ratio", "precision", "recall", "f1", "f0_5", "brier_score", "log_loss",
+    "share_paid")
 # Which hours a view's forecast rows count: "all", every hour of the view's
 # pairs in which the pair could be bought (the scores read a fixed-rate
 # sample of them), or "monday", only the weekly checkpoint hour the backtest

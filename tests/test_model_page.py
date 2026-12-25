@@ -52,8 +52,8 @@ from kalshi_betting import backtester, config, dashboard, glossary, model_page, 
 
 from . import model_results_fixture as fx
 
-FORECAST_LABELS = ["Accuracy ratio", "Precision", "Recall", "Brier score", "Log loss",
-                   "Share paid"]
+FORECAST_LABELS = ["Accuracy ratio", "Precision", "Recall", "F1 score", "F0.5 score",
+                   "Brier score", "Log loss", "Share paid"]
 MONEY_LABELS = ["Trades", "Win rate", "Return", "End value", "Max drawdown", "Sharpe ratio",
                 "Sortino ratio"]
 ALL_LABELS = FORECAST_LABELS + MONEY_LABELS
@@ -178,7 +178,7 @@ def _three(value): return f"{value:.3f}"
 def _pct(value): return f"{value * 100:.1f}%"
 
 
-_FORECAST_WRITE = {"accuracy_ratio": _two, "precision": _pct, "recall": _pct,
+_FORECAST_WRITE = {"accuracy_ratio": _two, "precision": _pct, "recall": _pct, "f1": _pct, "f0_5": _pct,
                    "brier_score": _three, "log_loss": _three, "share_paid": _pct}
 
 
@@ -331,7 +331,7 @@ class TestPage:
             view = results.views[(month, row_set)]
             block = _blocks(pages["band"])[("view", month.isoformat(), row_set)]
             rows = _rows(block.html)
-            for row, key in zip(rows[1:7], config.MODEL_METRICS, strict=True):
+            for row, key in zip(rows[1:len(FORECAST_LABELS) + 1], config.MODEL_METRICS, strict=True):
                 for cell, column in zip(row[1:], view.columns, strict=True):
                     value, low, high = view.metrics[key][column]
                     if value is None:
@@ -357,7 +357,7 @@ class TestPage:
         # With no rows at all every forecast cell says so
         monday = _rows(_blocks(pages["band"])[("view", "2026-12-01", "monday")].html)
         assert all(cell.text == "n/a" and cell.title == "n/a: not enough rows"
-                   for row in monday[1:7] for cell in row[1:])
+                   for row in monday[1:len(FORECAST_LABELS) + 1] for cell in row[1:])
 
     @pytest.mark.parametrize("name, rates", [("band", None), ("band_rates", RATES)])
     @pytest.mark.parametrize("month", fx.MONTHS)
@@ -368,7 +368,7 @@ class TestPage:
             rows = _rows(_blocks(pages[name])[("view", month.isoformat(), row_set)].html)
             for index, column in enumerate(view.columns, start=1):
                 kpis = dashboard._point_kpis(view.replays[column], risk_free=rates)
-                got = [row[index].text for row in rows[7:]]
+                got = [row[index].text for row in rows[len(FORECAST_LABELS) + 1:]]
                 assert got == _expected_money(kpis), (month, row_set, column)
 
     def test_treasury_rates_change_the_ratios_but_not_the_rest(self, pages):
@@ -395,7 +395,7 @@ class TestPage:
         monkeypatch.setattr(dashboard, "_point_kpis", lambda point, *, risk_free=None: dict(flat))
         page = _build(tmp_path / "flat.html", fx.model_results(saved="band"))
         rows = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
-        got = {row[0].text: {c.text for c in row[1:]} for row in rows[7:]}
+        got = {row[0].text: {c.text for c in row[1:]} for row in rows[len(FORECAST_LABELS) + 1:]}
         assert got == {"Trades": {"0"}, "Win rate": {"n/a"}, "Return": {"0.0%"},
                        "End value": {"$1,000"}, "Max drawdown": {"n/a"},
                        "Sharpe ratio": {"n/a"}, "Sortino ratio": {"n/a"}}
@@ -407,7 +407,7 @@ class TestPage:
         monkeypatch.setattr(dashboard, "_point_kpis", lambda point, *, risk_free=None: dict(odd))
         page = _build(tmp_path / "odd.html", fx.model_results(saved="band"))
         rows = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
-        got = {row[0].text: {c.text for c in row[1:]} for row in rows[7:]}
+        got = {row[0].text: {c.text for c in row[1:]} for row in rows[len(FORECAST_LABELS) + 1:]}
         assert got == {"Trades": {"3"}, "Win rate": {"n/a"}, "Return": {"n/a"},
                        "End value": {"n/a"}, "Max drawdown": {"0.0%"},
                        "Sharpe ratio": {"n/a"}, "Sortino ratio": {"0.00"}}

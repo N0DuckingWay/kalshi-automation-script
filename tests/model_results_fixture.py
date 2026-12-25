@@ -633,6 +633,8 @@ _METRIC_BASES = {
     "accuracy_ratio": ((0.24, 0.31, 0.35, 0.28, 0.12), -0.03, 0.09),
     "precision": ((0.84, 0.86, 0.87, 0.85, 0.81), -0.01, 0.04),
     "recall": ((0.62, 0.55, 0.58, 0.49, 0.71), -0.02, 0.06),
+    "f1": ((0.713, 0.671, 0.696, 0.622, 0.757), -0.02, 0.05),
+    "f0_5": ((0.784, 0.773, 0.791, 0.743, 0.788), -0.02, 0.05),
     "brier_score": ((0.168, 0.159, 0.155, 0.163, 0.181), 0.004, 0.02),
     "log_loss": ((0.512, 0.489, 0.481, 0.503, 0.547), 0.01, 0.05),
 }
@@ -672,8 +674,8 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
                 bases, step, width = _METRIC_BASES[metric]
                 value = bases[slot] + step * month - (0.02 if monday else 0.0)
                 width += 0.01 * month + (0.05 if monday else 0.0)
-            if december and slot == 3 and metric in ("precision", "recall"):
-                # Neural network would buy no hour of December: no precision, recall 0
+            if december and slot == 3 and metric in ("precision", "recall", "f1", "f0_5"):
+                # Neural network would buy no hour of December: no precision, the rest 0
                 value = None if metric == "precision" else 0.0
             if december:
                 # Six events: too few for a range

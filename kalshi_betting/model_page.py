@@ -181,8 +181,8 @@ NOT_MEASURED_TITLE = "K by days had no values yet when this month began"
 # The notes under the table
 HOW_COUNTED = ("The forecast rows count the hours of the Rows menu. Each model's forecast comes "
                "from a model trained only on earlier pairs (walk-forward testing, explained "
-               "under How to read this page).{saved} Precision and Recall count an hour as one "
-               "the forecast would buy when it beats the pair's break-even, its cost plus fee. "
+               "under How to read this page).{saved} Precision, Recall, F1 and F0.5 count an "
+               "hour as one the forecast would buy when it beats the pair's break-even, its cost plus fee. "
                "Hover over a forecast figure to see its 90% range.")
 # Added to the line above when the saved settings have a column of their own
 HOW_COUNTED_SAVED = (" The saved settings' column is scored on the chance those settings "
@@ -995,6 +995,14 @@ _FORECAST_ROWS = (
     _Row("recall", "Recall", _share,
          "Of the hours whose pair paid, the share in which the forecast would have bought "
          "the pair.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("f1", "F1 score", _share,
+         "Precision and recall in one figure, counted alike. It is near the lower of the "
+         "two, so a forecast needs both. 100% is perfect; higher is better.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("f0_5", "F0.5 score", _share,
+         "Like the F1 score, but precision counts for more: buying a pair that loses costs "
+         "money, and missing one that pays does not. 100% is perfect; higher is better.",
          NO_FIGURE.format(na=NOT_AVAILABLE)),
     _Row("brier_score", "Brier score", _three,
          "The average squared gap between the forecast chance and the result (1 if the pair "

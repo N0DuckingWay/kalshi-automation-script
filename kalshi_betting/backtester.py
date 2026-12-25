@@ -5548,7 +5548,7 @@ class ModelView:
             ModelResults.saved_name when it is set. Never empty: views exist
             only when some kind was trained.
         metrics (dict[str, dict[str, tuple[float | None, float | None, float | None]]]):
-            Each forecast row of config.MODEL_METRICS (all six, no other) ->
+            Each forecast row of config.MODEL_METRICS (all of them, no other) ->
             each column of columns (all of them, no other) -> (value, low,
             high): the figure over the view's rows and its 90% range, from
             resampling whole event groups (pairs in one group resolve
