@@ -1,0 +1,424 @@
+"""
+File: test_training_versions.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    Makes sure that a change to the code that trains the models is followed by
+    training them again. A trained model is kept and used again for as long as
+    its key is the same, and the key covers its rows, its settings and the
+    libraries' versions, but not the code. So each kind of model has a number
+    (config.MODEL_TRAINING_VERSIONS) and each switched change to training has
+    a version word (model_lab), both part of the key. The tests here fail when
+    the code changes and none of them was raised.
+
+Dependencies:
+    kalshi_betting's config, model_lab, model_live and model_wrappers, whose
+    source code is read from disk, and the made-up pair database of
+    tests/model_lab_fixture.py with the small settings of
+    tests/test_model_lab.py. tests/training_code.json holds the code and the
+    versions as they were last recorded.
+
+Notes:
+    After raising a version, record the code again, from the repo root:
+
+        python3 -m tests.test_training_versions
+
+    It refuses while a version still has to be raised. For a change that
+    cannot alter any model, such as a new name for a variable, add
+    --same-models.
+
+    Comments, docstrings and layout do not count as code here.
+"""
+import argparse
+import ast
+import copy
+import hashlib
+import json
+import shutil
+import sys
+from dataclasses import fields, replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import tests.model_lab_fixture as fixture
+from kalshi_betting import backtest, config, model_lab, pair_db
+
+from .test_model_lab import _SMALL
+
+_RECORD = Path(__file__).with_name("training_code.json")
+_PACKAGE = Path(model_lab.__file__).parent
+# The version word of each change to training that can be switched on, by its name in model_lab
+_WORDS = ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION", "_SIZED_VERSION", "_RESHAPED_VERSION",
+          "_AVERAGE_VERSION")
+_ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_WORDS)
+# The code outside model_wrappers.py that a model, or a score kept with it, comes from, and
+# the versions of which at least one must be raised when it changes. A change that only runs
+# with a switch on raises that switch's word; any other raises the number of each kind it alters
+_TRAINING_CODE = {
+    **{f"model_lab.{name}": _ANY for name in (
+        "_fit", "_estimator", "_untrained", "_own_kind", "_learn", "_forecast", "_month_rows",
+        "_importance", "_base_model", "_last_part", "_ranking", "_learned_scores",
+        "_scores_beside_price", "_price_chance", "_point_scores", "_auc")},
+    "model_live.forecast": _ANY,
+    "model_lab._own_model": ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION"),
+    "model_lab._PRICE_KEYWORDS": ("_PRICE_START_VERSION",),
+    "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
+    "model_lab._LIMITS_COUNT_WEIGHT": ("_SIZED_VERSION",),
+    "model_lab._final_average": ("_AVERAGE_VERSION",)}
+# What each switch uses of model_wrappers.py. Whatever these use in turn counts too, and a
+# change there must raise the word of every switch that reaches it
+_WRAPPERS = {"PriceStart": "_PRICE_START_VERSION", "OffsetLogit": "_PRICE_START_VERSION",
+             "EveryEvent": "_ALL_EVENTS_VERSION", "EventStopNetwork": "_SIZED_VERSION",
+             "ReshapedInputs": "_RESHAPED_VERSION", "EqualAverage": "_AVERAGE_VERSION",
+             "plain_average": "_AVERAGE_VERSION"}
+
+
+# ── Reading the code ──────────────────────────────────────────────────────────
+
+def _trees() -> dict[str, ast.Module]:
+    """The parsed code of the three modules, docstrings left out."""
+    return {name: backtest._without_docstrings(ast.parse(
+        (_PACKAGE / f"{name}.py").read_text(encoding="utf-8")))
+        for name in ("model_lab", "model_live", "model_wrappers")}
+
+
+def _plain(node: object) -> object:
+    """Parsed code as plain lists, without what is empty, so every version of Python gives the same."""
+    if isinstance(node, ast.AST):
+        return [type(node).__name__, *([name, _plain(value)] for name, value
+                                       in ast.iter_fields(node) if value is not None and value != [])]
+    return [_plain(item) for item in node] if isinstance(node, list) else repr(node)
+
+
+def _statements(tree: ast.Module) -> dict[str, ast.stmt]:
+    """Each function, class and setting at a module's top level, by name."""
+    found = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.ClassDef):
+            found[node.name] = node
+        elif isinstance(node, ast.Assign):
+            found |= {target.id: node for target in node.targets if isinstance(target, ast.Name)}
+    return found
+
+
+def _wrapper_versions(tree: ast.Module) -> dict[str, tuple[str, ...]]:
+    """Each part of model_wrappers.py -> the words of every switch that uses it."""
+    parts = _statements(tree)
+    uses = {name: {inner.id for inner in ast.walk(node) if isinstance(inner, ast.Name)} & set(parts)
+            for name, node in parts.items()}
+    words: dict[str, set[str]] = {name: set() for name in parts}
+    for start, word in _WRAPPERS.items():
+        reached, waiting = set(), {start}
+        while waiting:
+            name = waiting.pop()
+            reached.add(name)
+            waiting |= uses[name] - reached
+        for name in reached:
+            words[name].add(word)
+    return {f"model_wrappers.{name}": tuple(sorted(found)) for name, found in words.items()}
+
+
+def _code(trees: dict[str, ast.Module]) -> dict[str, str]:
+    """Each piece of training code -> the first 16 digits of its SHA-256."""
+    found = {}
+    for piece in (*_TRAINING_CODE, *_wrapper_versions(trees["model_wrappers"])):
+        module, name = piece.split(".")
+        told = json.dumps(_plain(_statements(trees[module])[name]))
+        found[piece] = hashlib.sha256(told.encode()).hexdigest()[:16]
+    return found
+
+
+def _versions() -> dict[str, int | str]:
+    """Every version a model's key can hold, by the name it is raised under."""
+    return {**{f"MODEL_TRAINING_VERSIONS[{kind}]": config.MODEL_TRAINING_VERSIONS[kind]
+               for kind in config.MODEL_KINDS},
+            **{word: getattr(model_lab, word) for word in _WORDS}}
+
+
+def _to_raise(record: dict, trees: dict[str, ast.Module], versions: dict) -> list[str]:
+    """What changed since the record with no version raised for it, each as one sentence."""
+    wrappers = _wrapper_versions(trees["model_wrappers"])
+    problems = []
+    for piece, digest in _code(trees).items():
+        if record["code"].get(piece) == digest:
+            continue
+        asked = wrappers.get(piece, _TRAINING_CODE.get(piece, ()))
+        same = [name for name in asked if record["versions"].get(name) == versions[name]]
+        if piece in wrappers and same:
+            problems.append(f"{piece} changed: raise {' and '.join(same)}")
+        elif piece not in wrappers and len(same) == len(asked):
+            problems.append(f"{piece} changed: raise the one it alters of {', '.join(asked)}")
+    return problems
+
+
+def _record_now() -> dict:
+    """The code and the versions as they are now, as tests/training_code.json holds them."""
+    return {"versions": _versions(), "code": _code(_trees())}
+
+
+# ── The code and the record ───────────────────────────────────────────────────
+
+def test_training_code_never_changes_without_a_version_raised():
+    """The check itself: raise a version, then record the code again (the commands are at the top)."""
+    record = json.loads(_RECORD.read_text(encoding="utf-8"))
+    assert _to_raise(record, _trees(), _versions()) == [], (
+        "models trained by the old code would be used again: raise the versions named "
+        "(config.py and the top of model_lab.py), then run python3 -m tests.test_training_versions")
+    assert record == _record_now(), "run python3 -m tests.test_training_versions"
+
+
+def test_every_part_of_the_wrappers_belongs_to_a_switch():
+    """A part no switch uses would change unnoticed, so a new one must be given its word above."""
+    assert [name for name, words in _wrapper_versions(_trees()["model_wrappers"]).items()
+            if not words] == []
+
+
+def _edited(piece: str) -> dict[str, ast.Module]:
+    """The code with one piece changed: a statement added, or its value replaced."""
+    trees = copy.deepcopy(_trees())
+    module, name = piece.split(".")
+    node = _statements(trees[module])[name]
+    if isinstance(node, ast.Assign):
+        node.value = ast.Constant(value="changed")
+    else:
+        node.body.append(ast.parse("changed = 1").body[0])
+    return trees
+
+
+@pytest.mark.parametrize("piece", sorted(_code(_trees())))
+def test_a_change_to_any_piece_asks_for_its_own_version(piece):
+    """Each piece changed alone is named; raising an unrelated version does not settle it, its own does."""
+    record, versions, trees = _record_now(), _versions(), _edited(piece)
+    wrappers = _wrapper_versions(trees["model_wrappers"])
+    asked = wrappers.get(piece) or _TRAINING_CODE[piece]
+    (problem,) = _to_raise(record, trees, versions)
+    assert problem.startswith(f"{piece} changed: raise ")
+    assert all(name in problem for name in asked)
+    others = {name: "raised" for name in versions if name not in asked}
+    assert _to_raise(record, trees, versions | others) == [problem]
+    raised = asked if piece in wrappers else asked[:1]
+    assert _to_raise(record, trees, versions | dict.fromkeys(raised, "raised")) == []
+
+
+def test_comments_docstrings_and_layout_do_not_count():
+    """Rewording what the code says about itself trains nothing again."""
+    text = (_PACKAGE / "model_lab.py").read_text(encoding="utf-8")
+    old = 'raise ValueError(f"not a model kind: {kind!r}")'
+    assert text.count(old) == 1 and text.count("Fit one kind's model on every row,") == 1
+    edited = text.replace(old, 'raise ValueError(  # never happens\n        '
+                               'f"not a model kind: {kind!r}")').replace(
+        "Fit one kind's model on every row,", "Train one kind's model on every row,")
+    trees = _trees()
+    assert _code({**trees, "model_lab": backtest._without_docstrings(ast.parse(edited))}
+                 ) == _code(trees)
+
+
+def test_the_versions_leave_every_saved_backtest_usable():
+    """A saved backtest is refused when a setting the simulator reads changed, and these are not among them."""
+    sources = {name: (_PACKAGE / f"{name}.py").read_text(encoding="utf-8")
+               for name in (*backtest._SIMULATOR_MODULES, "config")}
+    tree = ast.parse(sources["config"])
+    (written,) = [node for node in tree.body if isinstance(node, ast.AnnAssign)
+                  and node.target.id == "MODEL_TRAINING_VERSIONS"]
+    tree.body.remove(written)
+    without = backtest._simulator_fingerprint_parts({**sources, "config": ast.unparse(tree)})
+    assert len(without) == 6
+    assert backtest._simulator_fingerprint_parts(sources) == without
+    raised = {**sources, "config": sources["config"].replace('"logit": 1,', '"logit": 2,')}
+    assert raised != sources and backtest._simulator_fingerprint_parts(raised) == without
+
+
+# ── The versions and a model's key ────────────────────────────────────────────
+
+@pytest.fixture(scope="module", autouse=True)
+def _small_constants():
+    """Patch the training constants small for every test of the module."""
+    with pytest.MonkeyPatch.context() as patcher:
+        for name, value in _SMALL.items():
+            patcher.setattr(config, name, value)
+        yield
+
+
+@pytest.fixture(scope="module")
+def base_db(tmp_path_factory) -> Path:
+    """The made-up pair database, written once for the module."""
+    return fixture.write_model_lab_fixture(tmp_path_factory.mktemp("versions_db") / "pairs.sqlite")
+
+
+@pytest.fixture(scope="module")
+def base_run(base_db, tmp_path_factory) -> tuple[Path, model_lab.TrainingRun]:
+    """A finished training run and its folder."""
+    out = tmp_path_factory.mktemp("versions_run") / "models"
+    return out, model_lab.train(base_db, out, log_file=out.parent / "train.log")
+
+
+def _rows(path: Path, constants: model_lab._Constants) -> model_lab._TrainingSet:
+    """The training rows of the last day of data's final models."""
+    conn = pair_db.open_read_only(path)
+    try:
+        facts = model_lab._read_database(conn, path)
+        return model_lab._training_set(
+            conn, facts, model_lab._plan(facts, facts.data_through, constants), constants)
+    finally:
+        conn.close()
+
+
+def _key(kind: str, training: model_lab._TrainingSet, constants: model_lab._Constants) -> str:
+    """One kind's key for these rows."""
+    return model_lab._model_key(kind, "2026-08", training, constants, {"python": "3"})
+
+
+def test_a_starting_version_leaves_every_key_as_it_was(base_db):
+    """A number of 1 is left out of the key, so adding these numbers trained nothing again."""
+    constants = model_lab._constants_now()
+    assert constants.training_versions == dict.fromkeys(config.MODEL_KINDS, 1)
+    training = _rows(base_db, constants)
+    for kind in config.MODEL_KINDS:
+        plain = hashlib.sha256()
+        for part in (kind, "2026-08", json.dumps(constants.params[kind], sort_keys=True),
+                     str(constants.seed), training.digest, json.dumps({"python": "3"}),
+                     config.MODEL_FILE_FORMAT):
+            plain.update(part.encode() + b"\x00")
+        assert _key(kind, training, constants) == plain.hexdigest()
+
+
+def test_a_raised_version_changes_its_own_kinds_key_alone(base_db):
+    """Each number is part of its kind's key only, and each raise gives another key."""
+    constants = model_lab._constants_now()
+    training = _rows(base_db, constants)
+    before = {kind: _key(kind, training, constants) for kind in config.MODEL_KINDS}
+    for raised in config.MODEL_KINDS:
+        seen = {before[raised]}
+        for number in (2, 3):
+            told = replace(constants, training_versions={**constants.training_versions,
+                                                         raised: number})
+            after = {kind: _key(kind, training, told) for kind in config.MODEL_KINDS}
+            assert [kind for kind in after if after[kind] != before[kind]] == [raised]
+            seen.add(after[raised])
+        assert len(seen) == 3
+
+
+def test_raising_one_number_trains_that_kind_again_and_no_other(base_db, base_run, tmp_path,
+                                                                monkeypatch):
+    """The next run trains every month and the final model of that kind, and reuses the rest."""
+    folder, first = base_run
+    out = tmp_path / "models"
+    shutil.copytree(folder, out)
+    monkeypatch.setitem(config.MODEL_TRAINING_VERSIONS, "xgboost", 2)
+    again = model_lab.train(base_db, out, log_file=tmp_path / "train.log")
+    assert again.finals_trained == ("xgboost",)
+    for kind in config.MODEL_KINDS:
+        months = again.months_trained if kind == "xgboost" else again.months_reused
+        assert months[kind] == first.tested_months
+    old, new = ({kind: (file, digest) for kind, file, digest, *_ in run.final_models}
+                for run in (first, again))
+    assert [kind for kind in new if new[kind] != old[kind]] == ["xgboost"]
+
+
+@pytest.mark.parametrize("versions", [
+    {"logit": 1}, {**dict.fromkeys(config.MODEL_KINDS, 1), "other": 1}, None,
+    *({**dict.fromkeys(config.MODEL_KINDS, 1), "logit": bad} for bad in (0, True, 1.0, "2"))])
+def test_versions_that_are_not_one_whole_number_a_kind_are_refused(monkeypatch, versions):
+    """A missing or extra kind, or a value that is not a whole number of at least 1, stops training."""
+    monkeypatch.setattr(config, "MODEL_TRAINING_VERSIONS", versions)
+    with pytest.raises(ValueError, match="MODEL_TRAINING_VERSIONS"):
+        model_lab._constants_now()
+
+
+# ── What the key already covers ───────────────────────────────────────────────
+
+def _read_of_the_rows() -> set[str]:
+    """Every field of the training rows that the code recorded above reads."""
+    statements = _statements(_trees()["model_lab"])
+    return {node.attr for piece in _TRAINING_CODE if piece.startswith("model_lab.")
+            for node in ast.walk(statements[piece.split(".")[1]])
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == "training"}
+
+
+def test_the_key_covers_everything_the_code_reads_of_its_rows(base_db):
+    """So the functions that only choose rows, inputs and weights need no version: another choice is another key."""
+    shipped = model_lab._constants_now()
+    k = model_lab.MonthlyK(0.8, 0.2, 0.16, 40, 900)
+    plain, voted = _rows(base_db, shipped), _rows(base_db, replace(shipped, row_weights="pair_leaf"))
+    on = replace(shipped, price_start=True)
+    every = replace(shipped, calibration="all_events")
+    priced, parted = _rows(base_db, on), _rows(base_db, every)
+    columns = tuple(reversed(plain.plan.columns))
+    outcomes = plain.paid.copy()
+    outcomes[0] = 1 - outcomes[0]
+    inputs = plain.inputs.copy()
+    inputs[0, 0] += 1
+
+    def another(array: np.ndarray) -> np.ndarray:
+        """The same values with the first one doubled, plus 1."""
+        moved = array.copy()
+        moved[0] = moved[0] * 2 + 1
+        return moved
+
+    def digest_of(names, values, paid, held) -> str:
+        """training.digest, as _plan_rows works it out."""
+        found = hashlib.sha256(json.dumps(list(names)).encode())
+        for part in (values, paid, held):
+            found.update(part.tobytes())
+        return found.hexdigest()
+
+    told = (plain.plan.columns, plain.inputs, plain.paid, plain.held)
+    assert digest_of(*told) == plain.digest
+    # Fields the digest holds: any other value is another digest, which every key covers
+    in_digest = {"plan": (columns, *told[1:]), "inputs": (told[0], inputs, *told[2:]),
+                 "paid": (*told[:2], outcomes, told[3]), "held": (*told[:3], ~plain.held)}
+    for changed in in_digest.values():
+        assert digest_of(*changed) != plain.digest
+    assert _key("logit", replace(plain, digest="other"), shipped) != _key("logit", plain, shipped)
+    # Fields the key takes beside it, each where the code reads it
+    beside = {
+        "weights": (voted, replace(shipped, row_weights="pair_leaf"), another(voted.weights)),
+        "leaf_size": (voted, replace(shipped, row_weights="pair_leaf"), voted.leaf_size + 1),
+        "votes": (priced, on, another(priced.votes)),
+        "events": (priced, on, np.zeros_like(priced.events)),
+        "month_k": (priced, on, k), "folds": (parted, every, (parted.folds + 1) % 5),
+        "fold_k": (parted, every, (k,) * 5)}
+    for name, (rows, constants, value) in beside.items():
+        assert _key("logit", replace(rows, **{name: value}), constants) != _key(
+            "logit", rows, constants), name
+    # Whether a model is calibrated follows from the rows kept back, or the parts
+    for rows in (plain, voted, priced, parted):
+        assert rows.calibrated == (bool(rows.held.any()) or rows.folds is not None)
+    # The pairs name each row's event for the scores kept with a model: the inputs hold their prices
+    follows = {"calibrated", "pair"}
+    assert _read_of_the_rows() <= {*in_digest, *beside, *follows}
+    assert _read_of_the_rows() <= {field.name for field in fields(model_lab._TrainingSet)}
+
+
+def _main(argv: list[str]) -> int:
+    """
+    Record the training code and its versions in tests/training_code.json.
+
+    Args:
+        argv (list[str]): The command's arguments.
+
+    Returns:
+        int: 0 when the record was written; 1 when a version must be raised first.
+    """
+    parser = argparse.ArgumentParser(description="Record the models' training code after a "
+                                                 "version was raised.")
+    parser.add_argument("--same-models", action="store_true",
+                        help="record code that cannot alter any model, with no version raised")
+    args = parser.parse_args(argv)
+    if _RECORD.exists() and not args.same_models:
+        problems = _to_raise(json.loads(_RECORD.read_text(encoding="utf-8")), _trees(),
+                             _versions())
+        if problems:
+            print("\n".join(problems), file=sys.stderr)
+            return 1
+    _RECORD.write_text(json.dumps(_record_now(), indent=1) + "\n", encoding="utf-8")
+    print(f"Recorded in {_RECORD}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))

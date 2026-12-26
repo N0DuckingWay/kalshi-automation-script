@@ -2277,6 +2277,20 @@ MODEL_SIZED_PARAMS: dict[str, dict] = {
         "penalty": 2_000, "held_share": 0.15, "batch_rows": 200, "look_every": 50,
         "patience": 10, "least_gain": 0.0001, "most_passes": 20},
 }
+# Each kind's training version: how many times the code that trains it has
+# changed what it learns. A trained model is used again for as long as its rows,
+# settings and libraries are the same, and nothing in those says that the code
+# changed, so raise a kind's number by 1 with any change to the training code
+# that could give that kind another model or other scores. Its models are then
+# trained again and no other kind's are. Code that only runs with a switch of
+# MODEL_CHANGES on has a version word of its own in model_lab.py, to change
+# instead. tests/test_training_versions.py fails when the training code changes
+# and neither was raised. 1 is where every kind starts and is left out of a
+# model's key (model_lab._model_key). Each kind is spelled out: a loop over
+# MODEL_KINDS here would make every saved backtest look like another version's
+# (backtest._config_closure counts a loop's variable as a setting)
+MODEL_TRAINING_VERSIONS: dict[str, int] = {
+    "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 1}
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
 # hours than this, the scores read only those whose row_draw is below

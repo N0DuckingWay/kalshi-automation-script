@@ -754,6 +754,8 @@ class _Constants:
         sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
         equal_average (bool): config.MODEL_EQUAL_AVERAGE.
         reshaped_inputs (bool): config.MODEL_RESHAPED_INPUTS.
+        training_versions (dict[str, int]): A copy of
+            config.MODEL_TRAINING_VERSIONS.
     """
     settle_days: int
     max_rows: int
@@ -782,6 +784,7 @@ class _Constants:
     sized_params: dict
     equal_average: bool
     reshaped_inputs: bool
+    training_versions: dict
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -832,7 +835,8 @@ def _constants_now() -> _Constants:
             settle days and the event and pair gates may be 0), a share or
             level is not between 0 and 1, MODEL_PARAMS or
             MODEL_SIZED_PARAMS does not hold a dict for exactly the kinds of
-            config.MODEL_KINDS,
+            config.MODEL_KINDS, MODEL_TRAINING_VERSIONS does not hold a whole
+            number of at least 1 for exactly those kinds,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
             not a whole number of rows, MODEL_PRICE_START,
@@ -848,6 +852,13 @@ def _constants_now() -> _Constants:
                              f"of {config.MODEL_KINDS}")
         settings[name] = {kind: json.loads(json.dumps(dict(params[kind])))
                           for kind in config.MODEL_KINDS}
+    training_versions = config.MODEL_TRAINING_VERSIONS
+    if (not isinstance(training_versions, Mapping)
+            or set(training_versions) != set(config.MODEL_KINDS)
+            or any(type(number) is not int or number < 1
+                   for number in training_versions.values())):
+        raise ValueError(f"config.MODEL_TRAINING_VERSIONS must hold one whole number of at least "
+                         f"1 for each kind of {config.MODEL_KINDS}, got {training_versions!r}")
     constants = _Constants(
         settle_days=config.MODEL_LABEL_SETTLE_DAYS, max_rows=config.MODEL_TRAIN_MAX_ROWS,
         min_pairs=config.MODEL_MIN_TRAIN_PAIRS, min_events=config.MODEL_MIN_TRAIN_EVENTS,
@@ -866,7 +877,8 @@ def _constants_now() -> _Constants:
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
         sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
-        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS)
+        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS,
+        training_versions=dict(training_versions))
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -2770,6 +2782,8 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
     """
     The key of one model: a SHA-256 of everything it learned from and how.
 
+    The training code itself is not in it, so the kind's training version
+    (config.MODEL_TRAINING_VERSIONS) stands for it, left out while it is 1.
     When rows do not all count the same it also covers the weighting's name,
     its two numbers, the month's leaf size and every row's weight. With a
     change to training switched on it covers the change's name, version and
@@ -2782,7 +2796,8 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
         label (str): Its month (YYYY-MM), or "final <last day of data>".
         training (_TrainingSet): Its training rows (their digest covers the
             columns, values, outcomes and calibration split).
-        constants (_Constants): The run's constants (the kind's settings and the seed).
+        constants (_Constants): The run's constants (the kind's settings and
+            training version, and the seed).
         versions (dict[str, str]): The installed library versions.
 
     Returns:
@@ -2793,6 +2808,9 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
                  str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
                  config.MODEL_FILE_FORMAT):
         digest.update(part.encode())
+        digest.update(b"\x00")
+    if constants.training_versions[kind] != 1:
+        digest.update(json.dumps({"training_version": constants.training_versions[kind]}).encode())
         digest.update(b"\x00")
     if training.weights is not None:
         digest.update(json.dumps(_weighting_facts(training, constants), sort_keys=True).encode())

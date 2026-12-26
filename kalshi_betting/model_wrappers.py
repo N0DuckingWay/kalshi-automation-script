@@ -36,8 +36,13 @@ Notes:
       config.MODEL_PROBABILITY_BOUNDS, so none is infinite. ReshapedInputs
       holds its prices within narrower bounds of its own.
     - Change a class's VERSION whenever a saved one would no longer give the
-      same forecasts. Loading a file that holds another version fails, so
-      training trains that model again and a live run refuses the file.
+      same forecasts. A live run then refuses a file that holds the old one.
+      That alone trains nothing again: training keeps a model for as long as
+      its key is the same, and the key does not hold this number. So change
+      the version word of every switch that uses the class with it
+      (_PRICE_START_VERSION and the others at the top of model_lab.py), as
+      any other change to this module's code needs too.
+      tests/test_training_versions.py names the words to change.
 """
 import math
 import re
