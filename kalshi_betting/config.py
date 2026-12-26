@@ -2035,9 +2035,13 @@ MODEL_SIZED_TO_EVENTS = False
 # and a pair's categories become one number and its tags another. The step is saved
 # inside the model's file, so training, the monthly tests, the backtest's replays
 # and live runs all read a row the same way. The pair database stays as it is, and
-# so does the outcome a model learns to forecast: whether the pair pays. It gives
-# every model a new key. False, as shipped, changes nothing
-MODEL_RESHAPED_INPUTS = False
+# so does the outcome a model learns to forecast: whether the pair pays. True, as
+# shipped, by the user's choice: no accuracy test has compared the two ways yet.
+# With False the models read the stored columns themselves. Each way gives every
+# model its own key, so the first training one way trains them all, and switching
+# back uses the other way's again. A live run follows the model file saved for it,
+# never this setting
+MODEL_RESHAPED_INPUTS = True
 # The numbers that step uses. Fixed, never chosen from results:
 #   LEAST_PRICE: a price is held at least half a cent from $0 and from $1 before it
 #     becomes log-odds. Half a cent is the mid of a 1-cent ask with no bid
@@ -2137,7 +2141,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
                            equal_average: bool, reshaped_inputs: bool, row_weights: str
                            ) -> tuple[str, ...]:
     """
-    Name every way in which training differs from how it ships.
+    Name every change to training that is switched on, and any row weights but "hour".
 
     The one definition of these names: a training run records them with its
     results (model_lab), and the Models page compares that record with the
@@ -2154,7 +2158,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
 
     Returns:
         tuple[str, ...]: Names from MODEL_TRAINING_CHANGE_NAMES, in its order;
-            empty when training is as shipped.
+            empty when every change is off and every hour counts the same.
     """
     on = {"price_start": price_start, "all_events": calibration == "all_events",
           "sized_to_events": sized_to_events, "equal_average": equal_average,
@@ -2165,7 +2169,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
 
 def model_training_changes_now() -> tuple[str, ...]:
     """
-    Name every way in which training would differ from how it ships if it ran now.
+    Name every change to training that would be on if training ran now.
 
     Returns:
         tuple[str, ...]: model_training_changes' names for the settings above.
