@@ -6,20 +6,23 @@ on:
   pull_request:
 
 jobs:
+  # Decides two things: whether to run CI (lint and the whole test suite), and
+  # whether to run the few tests that read the documents (docs-test below).
+  # "Documents" are Markdown (.md) files and README files. Any PR that edits
+  # one runs those few tests, whatever else is decided here.
+  #
   # Pushes to main always run CI. A PR runs it only when it changes more than
-  # one file (of any kind) or more than 50 lines (additions + deletions) in
-  # files that are not Markdown (.md); the per-file line counts come from the
-  # pull request's file list in the GitHub API, so no checkout is needed.
+  # one file or more than 50 lines (additions + deletions), documents not
+  # counted; the file list comes from the GitHub API, so no checkout is needed.
   # A PR whose newest commit is a clean pull of main into the branch (a merge
   # commit titled "Merge branch 'main' into ...", which is what GitHub's
   # "Update branch" button and `git merge main` write) skips CI too: main
   # already passed it, and the branch's own changes were tested on earlier
-  # pushes. A PR whose only non-Markdown changes are to this file and
-  # claude-code-review.yml (Markdown files alongside them are ignored) skips
-  # CI as well (the workflow still starts, so the required Lint and Test
-  # checks report "skipped" instead of staying "expected"). "Clean" means
-  # replaying the merge gives the same files as the commit; conflict fixes or
-  # extra edits inside it still run CI.
+  # pushes. A PR that changes only documents, this file and
+  # claude-code-review.yml skips CI as well (the workflow still starts, so the
+  # required Lint and Test checks report "skipped" instead of staying
+  # "expected"). "Clean" means replaying the merge gives the same files as the
+  # commit; conflict fixes or extra edits inside it still run CI.
   gate:
     name: Size gate
     runs-on: ubuntu-latest
@@ -29,27 +32,39 @@ jobs:
       # verify only runs for a suspected pull of main and, when it does, has
       # the last word; otherwise the first step's answer stands.
       run_ci: ${{ steps.verify.outputs.run_ci || steps.decide.outputs.run_ci }}
+      run_docs: ${{ steps.decide.outputs.run_docs }}
     steps:
       - id: decide
         env:
           EVENT: ${{ github.event_name }}
-          FILES: ${{ github.event.pull_request.changed_files }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           if [ "$EVENT" != "pull_request" ]; then
+            # The whole suite runs, and the tests of the documents are in it.
+            echo "run_docs=false" >> "$GITHUB_OUTPUT"
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # One line per changed file: name, lines added, lines deleted (tab-separated).
           CHANGES=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | [.filename, .additions, .deletions] | @tsv')
-          # A PR whose only non-Markdown changes are to the CI/review workflow
-          # files has no code to test.
-          OTHER=$(printf '%s\n' "$CHANGES" | cut -f1 | grep -viE '\.md$' | grep -vxF -e '' -e '.github/workflows/ci.yml' -e '.github/workflows/claude-code-review.yml' || true)
+          # Split the list into documents and everything else ("code").
+          IS_DOC='[.]md$|(^|/)readme([.](txt|rst))?$'
+          DOCS=$(printf '%s\n' "$CHANGES" | awk -F'\t' -v doc="$IS_DOC" 'NF && tolower($1) ~ doc')
+          CODE=$(printf '%s\n' "$CHANGES" | awk -F'\t' -v doc="$IS_DOC" 'NF && tolower($1) !~ doc')
+          if [ -n "$DOCS" ]; then
+            echo "PR edits Markdown or README files; running the tests that read them"
+            echo "run_docs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_docs=false" >> "$GITHUB_OUTPUT"
+          fi
+          # A PR whose only other changes are to the CI/review workflow files
+          # has no code to test.
+          OTHER=$(printf '%s\n' "$CODE" | cut -f1 | grep -vxF -e '' -e '.github/workflows/ci.yml' -e '.github/workflows/claude-code-review.yml' || true)
           if [ -z "$OTHER" ]; then
-            echo "PR only changes the CI/review workflows and Markdown files; skipping CI"
+            echo "PR only changes the CI/review workflows and documents; skipping CI"
             echo "run_ci=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -65,9 +80,10 @@ jobs:
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Lines added plus deleted, counting only files that are not Markdown.
-          LINES=$(printf '%s\n' "$CHANGES" | awk -F'\t' 'tolower($1) !~ /\.md$/ { s += $2 + $3 } END { print s + 0 }')
-          echo "PR changes $FILES file(s) and $LINES line(s) outside Markdown files"
+          # Files changed, and lines added plus deleted, documents not counted.
+          FILES=$(printf '%s\n' "$CODE" | wc -l)
+          LINES=$(printf '%s\n' "$CODE" | awk -F'\t' '{ s += $2 + $3 } END { print s + 0 }')
+          echo "PR changes $FILES file(s) and $LINES line(s) outside Markdown and README files"
           if [ "$FILES" -gt 1 ] || [ "$LINES" -gt 50 ]; then
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
           else
@@ -116,6 +132,25 @@ jobs:
       - name: Run ruff
         run: python3 -m ruff check kalshi_betting/
 
+  # The tests that read the Markdown files, run on every PR that edits one, even
+  # a PR too small for the whole suite. They are the files named
+  # tests/test_*_docs.py. The whole suite below includes them too, because a
+  # change to the code can also make a document wrong.
+  docs-test:
+    name: Test the documents
+    needs: gate
+    if: needs.gate.outputs.run_docs == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Run pytest
+        run: python3 -m pytest tests/test_*_docs.py -v
+
   # The test suite, split into four parts that run at the same time on separate
   # machines. tests/ci_parts.py decides which part runs which tests. Each part
   # leaves a record of the tests it ran for the job below. To change the number
@@ -149,27 +184,37 @@ jobs:
           retention-days: 7
 
   # The check that main requires, so its name must stay "Test (pytest)". It
-  # passes only when all four parts passed and their records show that every
-  # test ran in exactly one of them. "always()" is needed because GitHub counts
-  # a skipped required check as passed: without it, a failed part would skip
-  # this job and let the pull request merge. It is skipped only when the size
-  # gate said not to run CI; if the gate itself broke, this job runs and fails.
+  # passes only when every test job the size gate asked for passed: the tests
+  # of the documents, and all four parts of the suite, whose records must show
+  # that every test ran in exactly one of them. "always()" is needed because
+  # GitHub counts a skipped required check as passed: without it, a failed job
+  # would skip this one and let the pull request merge. It is skipped only when
+  # the size gate asked for neither; if the gate itself broke, this job runs
+  # and fails.
   test:
     name: Test (pytest)
-    needs: [gate, test-part]
-    if: always() && needs.gate.outputs.run_ci != 'false'
+    needs: [gate, docs-test, test-part]
+    if: always() && (needs.gate.outputs.run_ci != 'false' || needs.gate.outputs.run_docs != 'false')
     runs-on: ubuntu-latest
     steps:
-      - name: Every part passed
+      - name: Every test job that was asked for passed
         env:
-          RESULT: ${{ needs.test-part.result }}
+          RUN_DOCS: ${{ needs.gate.outputs.run_docs }}
+          DOCS_RESULT: ${{ needs.docs-test.result }}
+          RUN_CI: ${{ needs.gate.outputs.run_ci }}
+          PARTS_RESULT: ${{ needs.test-part.result }}
         run: |
-          echo "Test parts: $RESULT"
-          [ "$RESULT" = "success" ]
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+          echo "Tests of the documents: $DOCS_RESULT (asked for: $RUN_DOCS)"
+          echo "Test parts: $PARTS_RESULT (asked for: $RUN_CI)"
+          [ "$RUN_DOCS" = "false" ] || [ "$DOCS_RESULT" = "success" ]
+          [ "$RUN_CI" = "false" ] || [ "$PARTS_RESULT" = "success" ]
+      - if: needs.gate.outputs.run_ci != 'false'
+        uses: actions/checkout@v7
+      - if: needs.gate.outputs.run_ci != 'false'
+        uses: actions/download-artifact@v8
         with:
           pattern: test-part-*
           path: part-reports
       - name: Every test ran in exactly one part
+        if: needs.gate.outputs.run_ci != 'false'
         run: python3 -m tests.ci_parts check part-reports --parts 4
