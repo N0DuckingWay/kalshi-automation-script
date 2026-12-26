@@ -717,7 +717,7 @@ A live run sizes, adds to and trims each pair at a trained model's chance of pay
 1. **Run one full backtest first, if you have just updated to code with Model rules.** A Backtest page built before that menu cannot carry the choice: a setting changed there would put the saved choice back on the Trading tab. The Trading tab warns in red when that can have happened.
 2. **Pick it.** Set Model rules to "My rules" in the Trading tab, check that Spread band and Skip if closing within read as you want them, and click Confirm and save.
 
-The model still sets the chance for each pair, and tier floors stay off. The Models tab's second table, "Each model under your own rules", shows how each model did that way in the backtest. To undo it, pick "All pairs" and save.
+The model still sets the chance for each pair, and tier floors stay off. On the Models tab, choosing "My rules" under Rows, or reading its second table, "Each model under your own rules", shows how each model did that way in the backtest. To undo it, pick "All pairs" and save.
 
 For one run, use `--model-rules my_rules`. A model saved at "All pairs" was saved with the band at 0 to 1 and no closing rule, so give that run your own limits too, or no pair is left out: `--model-rules my_rules --spread-min 0.30 --spread-max 0.60 --buy-min-days-to-close 14` (with the numbers you want).
 
