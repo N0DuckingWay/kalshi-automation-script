@@ -219,6 +219,14 @@ def _build(path: Path, results, *, rates=None) -> str:
     return path.read_text(encoding="utf-8")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _trained_as_config_says():
+    """Turn reshaped inputs off, as the made-up results were trained, whatever config.py ships."""
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(config, "MODEL_RESHAPED_INPUTS", False)
+        yield
+
+
 @pytest.fixture(scope="module")
 def pages(tmp_path_factory):
     """Every distinct page the content tests read, built once."""

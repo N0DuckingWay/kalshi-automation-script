@@ -148,7 +148,7 @@ Notes:
       last step, model_wrappers.PriceStart, takes calibration's place and
       moves a forecast from that price toward the model's own only as far as
       the kept-back groups support.
-    - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, off as shipped). Each
+    - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, on as shipped). Each
       model's first step, model_wrappers.ReshapedInputs, turns the columns
       above into config.MODEL_RESHAPED_COLUMNS. It learns its category and
       tag scores from the rows its model learns from, never from those kept
@@ -796,7 +796,8 @@ class _Constants:
 
         Returns:
             tuple[str, ...]: Their names, from config.MODEL_TRAINING_CHANGES
-                and in its order; empty when training is as shipped.
+                and in its order; empty when every change is off and every
+                hour counts the same.
         """
         # The one definition, which the Models page compares today's settings by too
         return config.model_training_changes(

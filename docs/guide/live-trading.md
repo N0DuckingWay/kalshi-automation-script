@@ -724,7 +724,7 @@ For one run, use `--model-rules my_rules`. A model saved at "All pairs" was save
 **Before going back to code from before Model rules**, do all of this in the Trading tab, then save:
 
 1. **Set Model rules to "All pairs".** Older code refuses a file saved at "My rules", so every live run would exit with code 2.
-2. **Pick a model the older code knows, or turn Model based trading off.** It knows a logit, random forest, XGBoost or neural network model trained while every training switch was off, as shipped ([Models](backtest.md#models) describes the switches). It refuses the equal average, and it may fail to load a model trained with a switch on.
+2. **Pick a model the older code knows, or turn Model based trading off.** It knows a logit, random forest, XGBoost or neural network model trained while every training switch was off ([Models](backtest.md#models) describes the switches; `MODEL_RESHAPED_INPUTS` is on as shipped). It refuses the equal average, and it may fail to load a model trained with a switch on.
 
 After going back, run one full backtest before you use `--dashboard-only`: older code does not read a backtest saved by newer code.
 
