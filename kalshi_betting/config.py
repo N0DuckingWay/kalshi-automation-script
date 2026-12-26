@@ -2027,6 +2027,75 @@ MODEL_LAST_STEP_PULL = 8.0
 # the number of events. It gives every model a new key, and its neural network
 # needs scikit-learn 1.7 or later. False, as shipped, changes nothing
 MODEL_SIZED_TO_EVENTS = False
+# Whether each model reads its inputs in a form that is easier to learn from. With
+# True, every model starts with one more step (model_wrappers.ReshapedInputs) that
+# turns the pair database's columns into MODEL_RESHAPED_COLUMNS: a missing bid
+# counts as a bid of $0 (1 cent in Kalshi's own chance, as everywhere else), huge
+# counts are drawn in with a logarithm, columns that say the same thing are merged,
+# and a pair's categories become one number and its tags another. The step is saved
+# inside the model's file, so training, the monthly tests, the backtest's replays
+# and live runs all read a row the same way. The pair database stays as it is, and
+# so does the outcome a model learns to forecast: whether the pair pays. It gives
+# every model a new key. False, as shipped, changes nothing
+MODEL_RESHAPED_INPUTS = False
+# The numbers that step uses. Fixed, never chosen from results:
+#   LEAST_PRICE: a price is held at least half a cent from $0 and from $1 before it
+#     becomes log-odds. Half a cent is the mid of a 1-cent ask with no bid
+#   LEAST_HOURS: contract A counts as having at least 12 hours left when the steady
+#     pace is worked out, since a pace measured over its last hours means nothing
+#   SCORE_PULL: a category's score is pulled toward every event's average as if by 20
+#     more events, so a category needs 20 events before its own record weighs as much
+#   SCORE_PARTS: a model learns with scores that leave out the row's own event: the
+#     events are dealt into 5 parts, and each part is scored from the other four
+MODEL_RESHAPE_LEAST_PRICE = 0.005
+MODEL_RESHAPE_LEAST_HOURS = 12
+MODEL_RESHAPE_SCORE_PULL = 20
+MODEL_RESHAPE_SCORE_PARTS = 5
+# The columns each model then reads, in order, each with what it holds in plain
+# words (the Models page shows them). "Log-odds" is the natural log of a chance over
+# its opposite: 0 for 50%, about 2.2 for 90%. A column "in log form" holds the
+# natural log of 1 + the number
+MODEL_RESHAPED_COLUMNS: dict[str, str] = {
+    "price_odds": "Kalshi's own chance that the pair pays, 1 less the price gap, in log-odds",
+    "a_price_odds": "Contract A's mid price in log-odds; a missing bid counts as $0",
+    "a_no_bid": "1 when nobody bids for contract A, else 0",
+    "a_width": "Contract A's YES ask less its YES bid; with no bid, the whole ask",
+    "b_width": "Contract B's YES ask less its YES bid; with no bid, the whole ask",
+    "gap_over_pace": "The price gap less the gap there would be if the event were equally "
+                     "likely on every day left",
+    "gap_days": "The days between the two deadlines",
+    "a_hours_left_log": "Hours to contract A's deadline, in log form",
+    "b_hours_left_log": "Hours to contract B's deadline, in log form",
+    "a_quote_age_log": "How many hours old contract A's quotes are, in log form",
+    "b_quote_age_log": "How many hours old contract B's quotes are, in log form",
+    **{f"{leg}_volume_{suffix}_log": f"Contracts of {leg.upper()} traded in the last {words}, "
+                                     "in log form"
+       for leg in ("a", "b") for suffix, words in (
+           ("1h", "hour"), ("1d", "day"), ("1w", "7 days"), ("1m", "30 days"))},
+    "a_open_interest_log": "Contracts of A held open, in log form",
+    "b_open_interest_log": "Contracts of B held open, in log form",
+    "b_turnover": "Contract B's trades in the last 7 days against its open contracts, as the "
+                  "difference of the two in log form",
+    "b_pickup": "Contract B's trades in the last day against its usual day of the last 7, as "
+                "the difference of the two in log form",
+    **{f"{measure}_{suffix}": f"{what} over {words}"
+       for measure, what in (
+           ("a_price_move", "How far contract A's price moved, in log-odds,"),
+           ("price_move", "How far Kalshi's chance that the pair pays moved, in log-odds,"),
+           ("width_move", "How far contract B's width less contract A's moved, in dollars,"))
+       for suffix, words in (("1h", "the last hour"), ("1d", "the last day"),
+                             ("1w", "the last 7 days"),
+                             ("longest", "the longest time there are prices for, up to 30 days"))},
+    "longest_hours_log": "How many hours that longest time is, in log form; 0 when there is none",
+    "category_score": "How much more often past pairs of its category paid than their price said, "
+                      "less the same for all past pairs, each event counting once and drawn "
+                      "toward 0 when there are few; 0 for a category with no record",
+    "tag_score": "The same for its tags, averaged over the tags it has"}
+# Which way two of them may move XGBoost's forecast with MODEL_SIZED_TO_EVENTS on as
+# well: at the same price of contract A, with every other column here unchanged, a
+# wider gap never raises it. They stand in for the limits in MODEL_SIZED_PARAMS,
+# which name the pair database's columns
+MODEL_RESHAPED_LIMITS: dict[str, int] = {"price_odds": 1, "gap_over_pace": -1}
 # Whether a training run adds a fifth forecast, "Equal average": the plain
 # average of the four kinds' chances. With True it is in the results, the
 # replays and the list of models that can be chosen, saved as one file that
@@ -2046,13 +2115,17 @@ MODEL_CHANGES: dict[str, str] = {
                        "and not how many hours, and each pair counts about once however many "
                        "hours it was open.",
     "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
-                     "models' chances, each counting the same."}
+                     "models' chances, each counting the same.",
+    "reshaped_inputs": "Each model reads its inputs in a form that is easier to learn from: a "
+                       "missing bid counts as $0, huge counts are drawn in, columns that say "
+                       "the same thing are merged, and a pair's categories are one number and "
+                       "its tags another."}
 # Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
 # MODEL_ROW_WEIGHTS other than "hour", that choice's own name. The backtester
 # reads only these names: a rebuild refuses a saved run when any value the
 # backtester reads has changed, and new wording must not do that
 MODEL_TRAINING_CHANGE_NAMES: tuple[str, ...] = (
-    "price_start", "all_events", "sized_to_events", "equal_average",
+    "price_start", "all_events", "sized_to_events", "equal_average", "reshaped_inputs",
     *(name for name in MODEL_ROW_WEIGHT_CHOICES if name != "hour"))
 # The same names, each with what it does in plain words, for the Models page
 MODEL_TRAINING_CHANGES: dict[str, str] = {
@@ -2061,7 +2134,8 @@ MODEL_TRAINING_CHANGES: dict[str, str] = {
 
 
 def model_training_changes(*, price_start: bool, calibration: str, sized_to_events: bool,
-                           equal_average: bool, row_weights: str) -> tuple[str, ...]:
+                           equal_average: bool, reshaped_inputs: bool, row_weights: str
+                           ) -> tuple[str, ...]:
     """
     Name every way in which training differs from how it ships.
 
@@ -2075,6 +2149,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
         sized_to_events (bool): MODEL_SIZED_TO_EVENTS'. While it is on it sets
             the row weights itself, so they are not named beside it.
         equal_average (bool): MODEL_EQUAL_AVERAGE's.
+        reshaped_inputs (bool): MODEL_RESHAPED_INPUTS'.
         row_weights (str): MODEL_ROW_WEIGHTS'.
 
     Returns:
@@ -2083,6 +2158,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
     """
     on = {"price_start": price_start, "all_events": calibration == "all_events",
           "sized_to_events": sized_to_events, "equal_average": equal_average,
+          "reshaped_inputs": reshaped_inputs,
           row_weights: row_weights != "hour" and not sized_to_events}
     return tuple(name for name in MODEL_TRAINING_CHANGE_NAMES if on.get(name))
 
@@ -2097,7 +2173,7 @@ def model_training_changes_now() -> tuple[str, ...]:
     return model_training_changes(
         price_start=MODEL_PRICE_START, calibration=MODEL_CALIBRATION,
         sized_to_events=MODEL_SIZED_TO_EVENTS, equal_average=MODEL_EQUAL_AVERAGE,
-        row_weights=MODEL_ROW_WEIGHTS)
+        reshaped_inputs=MODEL_RESHAPED_INPUTS, row_weights=MODEL_ROW_WEIGHTS)
 
 
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy

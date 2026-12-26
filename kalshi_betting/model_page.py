@@ -435,10 +435,13 @@ CALIBRATION_MISSING = "calibration figures"
 # The top input columns
 INPUTS_EMPTY = "No input columns were saved for any model, so there is nothing to show here."
 # {top} is config.MODEL_IMPORTANCE_TOP (the most columns listed for a model)
-INPUTS_LEAD = ("The {top} input columns each model leaned on most, heaviest first. The names are "
-               "the pair database's own column names, and a weight is the column's share of "
-               "the model's total importance. What a model leaned on is not proof that leaning "
-               "on it paid.")
+INPUTS_LEAD = ("The {top} input columns each model leaned on most, heaviest first. {names}, and a "
+               "weight is the column's share of the model's total importance. What a model "
+               "leaned on is not proof that leaning on it paid.")
+# What {names} says, by whether the models reshaped their inputs (config.MODEL_RESHAPED_INPUTS)
+INPUTS_NAMES = {False: "The names are the pair database's own column names",
+                True: "Each is made from the pair database's columns, as the second table says"}
+INPUTS_MEANINGS = ("Column", "What it holds")
 INPUTS_RANK = "Rank"
 INPUTS_COLUMN = "Column"
 INPUTS_WEIGHT = "Weight"
@@ -505,6 +508,7 @@ CHOICES_CHANGED = "{name}, was \u201c{then}\u201d, now \u201c{now}\u201d"
 CHOICES_START = ("Starts from", "Nothing", "Kalshi's price")
 CHOICES_CALIBRATED = ("Calibrated on", "Newest events", "Every event")
 CHOICES_SETTINGS = ("Model settings", "Standard", "Simpler, for few events")
+CHOICES_INPUTS = ("Input columns", "As stored", "Reshaped")
 CHOICES_AVERAGE = ("Average of the four", "Off", "On")
 CHOICES_ROWS = "Training rows"
 CHOICES_ROW_LABELS = {"hour": "Every hour equal", "pair_planned": "One vote a pair",
@@ -2142,7 +2146,7 @@ def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
 
     Returns:
         list[tuple[str, str]]: Each choice's name and what was chosen, always
-            the same five in the same order.
+            the same six in the same order.
     """
     def pick(texts: tuple[str, str, str], name: str) -> tuple[str, str]:
         """
@@ -2158,7 +2162,7 @@ def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
         return texts[0], texts[2 if name in changes else 1]
 
     return [pick(CHOICES_START, "price_start"), pick(CHOICES_CALIBRATED, "all_events"),
-            pick(CHOICES_SETTINGS, "sized_to_events"),
+            pick(CHOICES_SETTINGS, "sized_to_events"), pick(CHOICES_INPUTS, "reshaped_inputs"),
             (CHOICES_ROWS, CHOICES_ROW_LABELS[_rows_choice(changes)]),
             pick(CHOICES_AVERAGE, "equal_average")]
 
@@ -2589,14 +2593,24 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
         reg (_Reg): Unused: the section has no menu.
 
     Returns:
-        str: HTML for the body: what the columns and weights are, one table of
-            them, or one line saying there is none to show.
+        str: HTML for the body: what the columns and weights are and one table
+            of them, then, for models that reshaped their inputs, a table of
+            what each column listed holds; or one line saying there is none
+            to show.
     """
     results = ctx.results
     kinds = _kinds_with(results, results.importance)
     if not kinds:
         return _note(INPUTS_EMPTY)
-    return (_note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP)) + _inputs_table(results, kinds)
+    reshaped = "reshaped_inputs" in results.changes
+    listed = {name for kind in kinds
+              for name, _ in results.importance[kind][:config.MODEL_IMPORTANCE_TOP]}
+    # The database's own columns are told on the Pairs page; the ones made from them only here
+    meanings = [[name, what] for name, what in config.MODEL_RESHAPED_COLUMNS.items()
+                if reshaped and name in listed]
+    return (_note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=INPUTS_NAMES[reshaped]))
+            + _inputs_table(results, kinds)
+            + (_table(INPUTS_MEANINGS, meanings) if meanings else "")
             + _missing_note(results, kinds, INPUTS_MISSING))
 
 

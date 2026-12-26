@@ -297,9 +297,9 @@ def _check_estimator(file: str, estimator: Any, columns: tuple[str, ...]) -> Non
         ModelLoadError: If it has no predict_proba, it says it reads a
             different number of columns (n_features_in_), it was fitted
             on named columns (feature_names_in_) other than these, in this
-            order, or it is a model of model_wrappers.py that was built on
-            other columns, looks for the price gap in another one or is
-            damaged, so that its own check of its columns fails.
+            order, or it is, or holds, a part of model_wrappers.py that was
+            built on other columns, looks for the price gap in another one or
+            is damaged, so that its own check of its columns fails.
     """
     if not callable(getattr(estimator, "predict_proba", None)):
         raise ModelLoadError(f"the model file {file} holds no model that gives forecasts")
@@ -319,16 +319,46 @@ def _check_estimator(file: str, estimator: Any, columns: tuple[str, ...]) -> Non
     if names is not None and [str(name) for name in names] != list(columns):
         raise ModelLoadError(f"the model in {file} was fitted on other column names, or "
                              "the same names in another order, than the file lists")
-    if callable(getattr(estimator, "problem_with", None)):
-        # A model that starts from Kalshi's price finds the price gap by its place
+    for part in _parts_of(estimator):
+        if not callable(getattr(part, "problem_with", None)):
+            continue
+        # A part that finds the columns it reads by their places, such as the price gap
         try:
-            problem = estimator.problem_with(columns)
+            problem = part.problem_with(columns)
         except Exception as exc:
             # The run stops on a ModelLoadError before any request, and names it
             raise ModelLoadError(f"the model in {file} is damaged: it could not check the "
                                  f"columns it reads ({type(exc).__name__})") from exc
         if problem is not None:
             raise ModelLoadError(f"the model in {file} {problem}")
+
+
+def _parts_of(estimator: Any) -> list[Any]:
+    """
+    List a fitted model and each part inside it that reads the file's own columns.
+
+    A calibrated model holds the model it calibrates, one of
+    model_wrappers.py holds the model whose forecasts it corrects, and the
+    average holds four. Of a pipeline's steps only the first reads the file's
+    columns; the others read what it hands on.
+
+    Args:
+        estimator (Any): The file's "model" value.
+
+    Returns:
+        list[Any]: The parts, the model itself first.
+    """
+    parts, waiting = [], [estimator]
+    while waiting:
+        part = waiting.pop(0)
+        parts.append(part)
+        steps, models = getattr(part, "steps", None), getattr(part, "models", None)
+        inside = [getattr(part, "estimator", None), getattr(part, "model", None),
+                  steps[0][1] if steps else None,
+                  *(models.values() if isinstance(models, dict) else ())]
+        waiting.extend(one for one in inside
+                       if one is not None and all(one is not seen for seen in parts))
+    return parts
 
 
 def load_pinned_model(pin: config.ModelPin) -> LoadedModel:

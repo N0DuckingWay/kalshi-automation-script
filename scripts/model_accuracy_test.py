@@ -4,11 +4,11 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests whether the switched-off changes to model training make a model
-    that forecasts better than Kalshi's own price. A pair here is YES on
-    contract A, whose wording states the earlier deadline, and NO on
-    contract B; it pays $1 unless the event happens between the two
-    deadlines.
+    Tests whether three of the switched-off changes to model training
+    (CHANGES) make a model that forecasts better than Kalshi's own price. A
+    pair here is YES on contract A, whose wording states the earlier
+    deadline, and NO on contract B; it pays $1 unless the event happens
+    between the two deadlines.
 
     Run it from the top of the repository, after a training run or a full
     backtest has written the forecasts file, and only when no backtest is
@@ -192,7 +192,7 @@ class AccuracyTestError(RuntimeError):
 
 def versions() -> dict[str, Version]:
     """
-    List every version the main try trains: today's, all changes together, then each alone.
+    List every version the main try trains: today's, all of CHANGES together, then each alone.
 
     Returns:
         dict[str, Version]: By name, in the report's order.
@@ -869,9 +869,13 @@ def try_facts(name: str, inputs: Inputs, months: Sequence[date]) -> dict:
             rules for what to buy. It names the user's own settings: for
             tries.json and main_try.json, never for a report.
     """
+    training = replace(inputs.base, **versions()[TOGETHER].settings)
+    # Reshaped inputs are named only when they are on, with all that decides how: a try
+    # kept without them then stays the same try
+    reshaped = {"reshaped_inputs": model_lab._reshape_facts()} if training.reshaped_inputs else {}
     return {"try": name, "months": [f"{months[0]:%Y-%m}", f"{months[-1]:%Y-%m}"],
             "last_day_of_data": inputs.db.data_through.isoformat(),
-            "training": repr(replace(inputs.base, **versions()[TOGETHER].settings)),
+            "training": repr(training).replace(", reshaped_inputs=False", ""), **reshaped,
             # What the last step reads from config.py for itself
             "last_step": [config.MODEL_LAST_STEP_PULL, config.MODEL_LEAST_SLOPE,
                           *config.MODEL_PROBABILITY_BOUNDS],

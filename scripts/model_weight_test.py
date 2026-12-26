@@ -358,7 +358,7 @@ def month_key(month: date, database_digest: str, base: "model_lab._Constants") -
     """
     digest = hashlib.sha256()
     package = Path(kalshi_betting.__file__).resolve().parent
-    for name in ("config", "model_lab", "model_live", "pair_db", "pair_features"):
+    for name in ("config", "model_lab", "model_live", "model_wrappers", "pair_db", "pair_features"):
         digest.update((package / f"{name}.py").read_bytes())
     for code in (seeds_of, run_hours, forecast_month):
         digest.update(inspect.getsource(code).encode())
