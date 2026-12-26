@@ -46,6 +46,7 @@ python3 -m kalshi_betting.backtest --no-models               # skip training the
 python3 -m kalshi_betting.backtest --pair-data-only          # rebuild the pair database, then the Pairs page, and stop: no account read, no backtest, no backtest page, no Data page, no Models page (exit 0 when written, 1 when not; --no-cache, --latest-data and --no-pair-page are the only other flags it uses, and the others are still checked for a valid value, then ignored)
 python3 -m kalshi_betting.backtest --dashboard-only           # rebuild backtest_dashboard.html from the last full run, without running the backtest again
 python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalance-sweep   # the same, quickly: each --no-*-sweep flag drops that family from the saved run
+python3 -m kalshi_betting.backtest --new-models-only          # after changing only the models: train and replay just the ones that changed and add them to the last full run's pages (see [Updating only the models](#updating-only-the-models))
 python3 -m kalshi_betting.backtest --dashboard-only --accept-changed-simulator        # rebuild even though the simulator's code changed since the run (see below)
 python3 -m kalshi_betting.backtest --no-pair-page            # skip the Pairs page (pair_data_page.html) a run builds after the Data page (also with --dashboard-only and --pair-data-only): a few seconds to a minute, by how many hourly rows the pair database holds
 python3 -m kalshi_betting.backtest --no-model-page           # skip the Models page (model_dashboard.html, the live dashboard's Models tab) a run builds last, after the Pairs page, from the run's model results (also with --dashboard-only, from the saved run's results; --pair-data-only builds none): a few seconds to a minute
@@ -868,6 +869,33 @@ The Models page is `model_dashboard.html` (in the repo root, gitignored; the liv
 **By month** marks the months whose ranking calibration reversed. Calibration turns a model's own numbers into chances with a curve fitted on its newest events. When the model was wrong on those, the curve slopes the other way, and the pairs it liked best get its lowest chances.
 
 The page is for reporting only: nothing in trading, sizing or the backtest reads it, and the dashboard only serves the file. `docs/claude/known-gotchas/pair-data-and-models.md` has the detail.
+
+### Updating only the models
+
+```bash
+python3 -m kalshi_betting.backtest --new-models-only
+```
+
+Use this after you change how the models are trained and nothing else. It keeps your last full backtest, trains only the models that changed, replays those, and adds their results to the Backtest and Models tabs. It takes minutes instead of the hours a full backtest needs. It reads no account, sends no request and changes no live setting. It takes every setting from the last full run, so it refuses every other flag.
+
+**What counts as a change:**
+
+| You changed | What is trained again |
+|---|---|
+| Nothing | Nothing; it says so and changes nothing |
+| One kind's settings in `MODEL_PARAMS` (or `MODEL_SIZED_PARAMS` while `MODEL_SIZED_TO_EVENTS` is on) | That kind, and the average when it is on |
+| `MODEL_PRICE_START`, `MODEL_CALIBRATION`, `MODEL_SIZED_TO_EVENTS`, `MODEL_RESHAPED_INPUTS`, `MODEL_ROW_WEIGHTS` or `MODEL_TRAIN_MAX_ROWS` | Every kind |
+| `MODEL_EQUAL_AVERAGE` turned on | Nothing; the average is added |
+| A new kind of model | That kind, and the average when it is on |
+| The version of a training library, or a number in `MODEL_TRAINING_VERSIONS` | The kinds it affects |
+
+**It checks before it adds anything.** It works one saved model's results out again with today's code, and after training it does the same for every model that did not change. Each must come out exactly as the full run saved it.
+
+**When it needs a full backtest instead.** It stops, says why and gives the command, and never starts one itself. That happens when the code that finds, ranks, sizes or scores trades has changed, when there are new days of data, when a model was removed or the average turned off, or when an unchanged model comes out differently. When only the page is out of date, it asks for `--dashboard-only` first. Whenever it stops, your saved backtest and its pages stay as they were. If the models were already trained by then, the Trading tab lists the new file although no page shows its results, so run the command again before you choose it.
+
+**What the pages say afterwards.** Both tabs name the newer models above the results, for example "Neural network retrained December 26. Everything else is from the full run of December 25." A later `--dashboard-only` keeps that line, and the next full backtest removes it. If your live settings trade an older file of a model that was just trained again, the Models tab says "older version saved" where it would say "saved". Live runs keep using the exact file you saved until you choose another on the Trading tab.
+
+**One backtest command runs at a time.** Every `kalshi_betting.backtest` command stops at once, naming the other one, while another is running in the same folder. This update needs 3 GB of free disk space. If it is stopped part way, run it again: it finishes or starts over by itself.
 
 ### Models
 

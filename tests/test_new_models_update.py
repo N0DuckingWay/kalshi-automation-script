@@ -1,0 +1,717 @@
+"""
+File: test_new_models_update.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    Tests for the second half of kalshi_betting/new_models.py: adding the
+    changed models' results to the published page, drawing the Models page
+    again, swapping the three new files in, and the whole command
+    (new_models.run). tests/test_new_models.py covers the checks before it
+    and the new results themselves.
+
+Dependencies:
+    Imports kalshi_betting.new_models and the modules it uses, and
+    tests/new_models_fixture.py (one small full backtest, with all its files).
+
+Notes:
+    The small full backtest is run once for the module; each test works on a
+    copy of its folder. No test makes a request, and one checks that the
+    command makes none either.
+"""
+import json
+import os
+import re
+import shutil
+import socket
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from kalshi_betting import backtest, config, dashboard, model_lab, model_page
+from kalshi_betting import new_models as nm
+from tests import new_models_fixture as fixture
+from tests.conftest import apply_pre_toggle_defaults
+
+DAY = date(2026, 12, 26)
+SAVED, PAGE, MODELS_PAGE = nm._SWAPPED
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _small():
+    """Small models, short menus and the settings the made-up run was made with, for every test."""
+    with pytest.MonkeyPatch.context() as patcher:
+        apply_pre_toggle_defaults(patcher)
+        fixture.small_constants(patcher)
+        yield
+
+
+@pytest.fixture(scope="module")
+def full_run(tmp_path_factory, _small):
+    """One small full backtest, with one k saved as the live settings, and all its files."""
+    return fixture.full_run(tmp_path_factory.mktemp("full_run"))
+
+
+@pytest.fixture
+def folder(full_run, tmp_path, monkeypatch) -> Path:
+    """A copy of the full backtest's folder, with every path pointed at it."""
+    target = tmp_path / "run"
+    shutil.copytree(full_run.folder, target)
+    fixture.point_at(monkeypatch, target)
+    return target
+
+
+@pytest.fixture(autouse=True)
+def _train_here(monkeypatch):
+    """Train in this process, which is quicker."""
+    monkeypatch.setattr(model_lab, "train_in_process", model_lab.train)
+
+
+# ── Reading a page back ───────────────────────────────────────────────────────
+
+def _block(folder: Path) -> dict:
+    """The page's data block."""
+    return nm.open_page(folder / PAGE).block
+
+
+def _results(folder: Path) -> dict:
+    """Every model menu choice of the page, with the whole content of the file it shows."""
+    page = nm.open_page(folder / PAGE)
+    caps = [cap["value"] for cap in page.block["caps"]]
+    return {(kind, cap, choice): nm._page_chunk(page, number)
+            for kind, rows in page.block["grid_model"].items()
+            for cap, cell in zip(caps, rows, strict=True) for choice, number in cell.items()}
+
+
+def _outside_the_models(folder: Path) -> tuple[dict, str]:
+    """The page's data block and text without what an update may change."""
+    page = nm.open_page(folder / PAGE)
+    block = {key: value for key, value in page.block.items()
+             if key not in ("grid_model", "model_digest", "model_known", "sidecar_dir")}
+    packed = nm._between(page.text, nm._BLOCK_HEAD, nm._BLOCK_TAIL)
+    text = nm._NOTE_LINE.sub("", page.text.replace(packed, ""))
+    return block, text
+
+
+def _saved(folder: Path) -> nm.SavedRun:
+    """The folder's saved run."""
+    return nm.load_saved_run(folder / SAVED)
+
+
+def _changed_files(before: dict, after: dict) -> set[str]:
+    """The files that are new, gone or different, without the models folder and the log."""
+    return {name for name in before.keys() | after.keys()
+            if before.get(name) != after.get(name)
+            and not name.startswith(f"{config.MODELS_DIRNAME}/")
+            and name != config.MODEL_LAB_LOG_FILENAME}
+
+
+def _full_run_page(tmp_path: Path, full_run, monkeypatch, name: str = "whole") -> Path:
+    """The page a full run from the start would build with the settings in force."""
+    whole = tmp_path / name
+    inputs = fixture.whole_run(whole, full_run.live, monkeypatch)
+    with monkeypatch.context() as patcher:
+        fixture.point_at(patcher, whole)
+        fixture.publish(whole, inputs)
+    return whole
+
+
+# ── The page after an update ──────────────────────────────────────────────────
+
+def test_an_updated_page_shows_what_a_full_run_shows(full_run, folder, tmp_path, monkeypatch):
+    before, block = fixture.files_of(folder), _block(folder)
+    fixture.give(monkeypatch, "neural_network")
+    said = nm.run(DAY)
+    whole = _full_run_page(tmp_path, full_run, monkeypatch)
+    # Every choice of the model menus shows the full run's figures, and the
+    # retrained model's are not the old ones
+    results = _results(folder)
+    assert results == _results(whole)
+    old = _results(full_run.folder)
+    changed = {key[0] for key in results if results[key] != old[key]}
+    assert changed == {"neural_network"}
+    # The rest of the page is as it was, field by field
+    assert _outside_the_models(folder) == _outside_the_models(full_run.folder)
+    # Only the three files and the new ones beside the page changed
+    after = fixture.files_of(folder)
+    beside = f"{config.DASHBOARD_FILES_DIRNAME}/{block['sidecar_dir'].split('/')[-1]}/chunk-"
+    changed = _changed_files(before, after)
+    assert {SAVED, PAGE, MODELS_PAGE} <= changed
+    new = changed - {SAVED, PAGE, MODELS_PAGE}
+    assert new and all(name.startswith(beside) and name not in before for name in new)
+    highest = max(int(re.search(r"chunk-(\d+)", name)[1]) for name in before if beside in name)
+    assert all(int(re.search(r"chunk-(\d+)", name)[1]) > highest for name in new)
+    # Which files of the models the bar knows: the old one stays on the list
+    digest = {kind: mark for kind, _, mark, *_ in _saved(folder).models.final_models}
+    assert _block(folder)["model_digest"] == digest
+    assert _block(folder)["model_known"] == {
+        **block["model_known"], digest["neural_network"]: "neural_network"}
+    assert "Neural network retrained December 26." in said
+
+
+def test_the_saved_run_keeps_its_date_and_names_the_newer_model(full_run, folder, monkeypatch):
+    before = _saved(folder)
+    fixture.give(monkeypatch, "logit")
+    nm.run(DAY)
+    after = _saved(folder)
+    assert after.header == {**before.header, "models_updated": {
+        "logit": ["2026-12-26", "retrained"]}}
+    # Everything but the models' results is the full run's own
+    assert nm.first_difference(replace(before.sweep, models=None),
+                               replace(after.sweep, models=None)) is None
+    for name in set(before.inputs) - {"sweep"}:
+        assert nm.first_difference(before.inputs[name], after.inputs[name]) is None, name
+    # And today's code, with today's models, passes every check on it again
+    assert nm.run(DAY).startswith("No model changed")
+
+
+def test_both_pages_say_which_models_are_newer(folder, monkeypatch):
+    fixture.give(monkeypatch, "logit", "neural_network")
+    nm.run(DAY)
+    ran = backtest._day_words(backtest.datetime.fromisoformat(
+        _saved(folder).header["saved_at"]).astimezone().date())
+    line = (f"Logit and Neural network retrained December 26. Everything else is from the full "
+            f"run of {ran}.")
+    page = (folder / PAGE).read_text("utf-8")
+    assert page.count(line) == 1
+    # Right above the filter bar, which stays in view
+    saved, opened = _saved(folder), nm.open_page(folder / PAGE)
+    assert dashboard.models_note_html(line) + nm.filter_bar(saved, opened, opened.block) in page
+    assert (folder / MODELS_PAGE).read_text("utf-8").count(line) == 1
+    assert model_page.what_failed((folder / MODELS_PAGE).read_text("utf-8")) is None
+
+
+def test_two_updates_in_a_row_and_a_rebuild_keep_both(full_run, folder, tmp_path, monkeypatch):
+    fixture.give(monkeypatch, "neural_network")
+    nm.run(DAY)
+    fixture.give(monkeypatch, "neural_network", "logit")
+    nm.run(date(2026, 12, 28))
+    page = (folder / PAGE).read_text("utf-8")
+    assert page.count('<p id="models-note"') == 1
+    assert "Neural network retrained December 26. Logit retrained December 28. Everything" in page
+    whole = _full_run_page(tmp_path, full_run, monkeypatch)
+    results = _results(folder)
+    assert results == _results(whole)
+    # --dashboard-only, which rebuilds both pages from the saved run
+    header = backtest._read_saved_header(folder / SAVED)
+    inputs = backtest._load_saved_inputs(folder / SAVED)
+    models_page = (folder / MODELS_PAGE).read_text("utf-8")
+    _rebuilt(folder, inputs, header)
+    assert _results(folder) == results
+    rebuilt = (folder / PAGE).read_text("utf-8")
+    assert dashboard.models_note_html(backtest._models_note(header)) in rebuilt
+    # The page's rates are read back from the page, so the Models page is the same too
+    assert (folder / MODELS_PAGE).read_text("utf-8") == models_page
+
+
+def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
+    said = nm.run(DAY)
+    whole = _full_run_page(tmp_path, full_run, monkeypatch)
+    assert _results(folder) == _results(whole)
+    mine, theirs = _block(folder), _block(whole)
+    assert mine["model_kinds"] == theirs["model_kinds"] == list(config.MODEL_FILE_KINDS)
+    # Its choice is in the bar the page shows, as a full run draws it
+    average = config.MODEL_NAMES[config.MODEL_AVERAGE_KIND]
+    assert f"{average} added December 26." in said
+    for name in (folder, whole):
+        bar = (name / PAGE).read_text("utf-8")
+        assert f">{average}</option>" in bar
+
+
+def test_a_kind_added_since_is_added_to_the_menus(full_run, tmp_path, monkeypatch):
+    """The saved run was made before the last kind existed; the update adds it."""
+    added = config.MODEL_KINDS[-1]
+    before = tmp_path / "before"
+    before.mkdir()
+    with monkeypatch.context() as patcher:
+        fixture.without_kind(patcher, added)
+        # The names that code's pages carry
+        names = {kind: name for kind, name in config.MODEL_NAMES.items() if kind != added}
+        patcher.setitem(dashboard._SYNC_APPLY_TEXT, "sync_model_names", names)
+        fixture.point_at(patcher, before)
+        inputs, _ = fixture.simulate(full_run.live, fixture.train(before), patcher)
+        fixture.publish(before, inputs)
+    # The check of config.py that code had: the same file without the added name
+    monkeypatch.setattr(nm, "code_added_since", lambda *_: nm.CodeSince(kinds=(added,)))
+    fixture.point_at(monkeypatch, before)
+    assert added not in _block(before)["text"]["sync_model_names"]
+    said = nm.run(DAY)
+    assert f"{config.MODEL_NAMES[added]} added December 26." in said
+    whole = _full_run_page(tmp_path, full_run, monkeypatch)
+    assert _results(before) == _results(whole)
+    block = _block(before)
+    assert block["text"]["sync_model_names"] == dict(config.MODEL_NAMES)
+    assert block["model_kinds"] == list(config.MODEL_KINDS)
+
+
+def _rebuilt(folder: Path, inputs: dict, header: dict) -> None:
+    """Build both pages again from a saved run, as --dashboard-only does."""
+    backtest._build_dashboard(inputs, risk_free=fixture.RATES, workers=1, header=header)
+    backtest._build_models_page(inputs, risk_free=fixture.RATES, header=header)
+
+
+@pytest.mark.parametrize("name", ["none saved", "per-category k", "K by days",
+                                  "a model, my rules", "the average"])
+def test_an_updated_page_is_the_page_a_rebuild_gives(full_run, tmp_path, monkeypatch, name):
+    """Whatever the live settings the run read were, for every part of both pages."""
+    folder = tmp_path / "run"
+    folder.mkdir()
+    fixture.point_at(monkeypatch, folder)
+    if name == "the average":
+        monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
+    trained = fixture.train(folder)
+    inputs, _ = fixture.simulate(fixture.saved_settings()[name], trained, monkeypatch)
+    fixture.publish(folder, inputs)
+    fixture.give(monkeypatch, "logit")
+    nm.run(DAY)
+    results, outside = _results(folder), _outside_the_models(folder)
+    models_page = (folder / MODELS_PAGE).read_text("utf-8")
+    saved = _saved(folder)
+    _rebuilt(folder, saved.inputs, saved.header)
+    assert _results(folder) == results
+    assert _outside_the_models(folder) == outside
+    assert (folder / MODELS_PAGE).read_text("utf-8") == models_page
+
+
+def test_a_page_with_fewer_menus_gets_only_the_results_it_can_show(folder, monkeypatch):
+    """A page rebuilt with --no-cap-sweep offers one size cap, and stays so."""
+    def fewer(saved: nm.SavedRun) -> dict:
+        kept = dict.fromkeys(("sell_sweep", "rebalance_sweep", "move_sweep", "maturity_sweep",
+                              "close_sweep", "category_k_sweep"), True)
+        return {**saved.inputs, "sweep": backtest._without_families(
+            saved.sweep, cap_sweep=False, **kept)[0]}
+    saved = _saved(folder)
+    _rebuilt(folder, fewer(saved), saved.header)
+    before = _results(folder)
+    assert {cap for _, cap, _ in before} == {0.2}
+    fixture.give(monkeypatch, "logit")
+    nm.run(DAY)
+    updated = _results(folder)
+    assert updated.keys() == before.keys() and updated != before
+    # The saved run keeps every size cap, for a later rebuild
+    saved = _saved(folder)
+    assert {cap for _, cap, _ in saved.models.cap_replays} > {0.2}
+    _rebuilt(folder, fewer(saved), saved.header)
+    assert _results(folder) == updated
+
+
+def test_models_with_the_same_trades_or_with_none_both_show(folder):
+    """Two models that bought the same share a file, and one that bought nothing has one too."""
+    before = _saved(folder)
+    replays = dict(before.models.cap_replays)
+    for (kind, cap, choice), point in list(replays.items()):
+        if kind == "neural_network":
+            replays[kind, cap, choice] = replays["logit", cap, choice]
+        elif kind == "xgboost":
+            replays[kind, cap, choice] = replace(point, trades=[])
+    models = replace(before.models, cap_replays=replays)
+    after = nm.SavedRun(header=before.header, since=nm.CodeSince(), inputs={
+        **before.inputs, "sweep": replace(before.sweep, models=models)})
+    page = nm.open_page(folder / PAGE)
+    rows, files = nm.add_model_files(after, page, ("xgboost", "neural_network"))
+    (folder / PAGE).write_text(nm.new_page(before, after, page, rows), "utf-8")
+    shown = _results(folder)
+    for (kind, cap, choice), chunk in shown.items():
+        if kind == "neural_network":
+            assert chunk["list"] == shown["logit", cap, choice]["list"]
+    # The same trades are written once
+    assert len(files) == len({number for one in rows.values() for cell in one
+                              for number in cell.values()})
+    # As a full page build shows them
+    _rebuilt(folder, after.inputs, before.header)
+    assert _results(folder) == shown
+
+
+# ── Nothing it should not touch ───────────────────────────────────────────────
+
+def test_with_nothing_changed_no_file_changes(folder):
+    before = fixture.files_of(folder)
+    said = nm.run(DAY)
+    assert said.startswith("No model changed since the saved backtest")
+    assert _changed_files(before, fixture.files_of(folder)) == set()
+
+
+def test_no_request_is_made_and_the_live_settings_are_never_read(folder, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the update must stay on this computer")
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    for name in ("live_defaults", "read_live_defaults"):
+        if hasattr(config, name):
+            monkeypatch.setattr(config, name, refuse)
+    for name in ("build_historical_client", "build_prod_live_client", "read_account_balance",
+                 "load_risk_free_rates", "load_series_categories"):
+        monkeypatch.setattr(backtest, name, refuse)
+    fixture.give(monkeypatch, "logit")
+    assert "Logit retrained" in nm.run(DAY)
+
+
+def test_the_k_by_days_file_and_the_filter_names_are_left_alone(folder, monkeypatch):
+    kept = {name: (folder / name).read_bytes() for name in (
+        config.K_BY_DAYS_FILENAME, config.BACKTEST_FILTER_NAMES_FILENAME)}
+    fixture.give(monkeypatch, "logit")
+    nm.run(DAY)
+    assert {name: (folder / name).read_bytes() for name in kept} == kept
+
+
+# ── Stopped part way ──────────────────────────────────────────────────────────
+
+class _Stopped(BaseException):
+    """The computer stopping, which no handler in the code may take for an ordinary error."""
+
+
+def _stop(*_args, **_kwargs):
+    raise _Stopped
+
+
+@pytest.fixture(scope="module")
+def uninterrupted(full_run, tmp_path_factory) -> dict:
+    """What an update that was never stopped leaves, from the same saved run."""
+    target = tmp_path_factory.mktemp("uninterrupted") / "run"
+    shutil.copytree(full_run.folder, target)
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(model_lab, "train_in_process", model_lab.train)
+        fixture.point_at(patcher, target)
+        fixture.give(patcher, "neural_network")
+        nm.run(DAY)
+        return {"results": _results(target), "header": _saved(target).header}
+
+
+@pytest.mark.parametrize("where", ["bring_up_to_date", "publish", "new_page", "swap_in"])
+def test_an_update_stopped_before_its_swap_changes_nothing_and_the_next_one_finishes(
+        folder, monkeypatch, uninterrupted, where):
+    before = fixture.files_of(folder)
+    fixture.give(monkeypatch, "neural_network")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, where, _stop)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    for name in nm._SWAPPED:
+        assert (folder / name).read_bytes() == before[name]
+    nm.run(DAY)
+    assert _results(folder) == uninterrupted["results"]
+    assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
+
+
+@pytest.mark.parametrize("renames", [1, 2])
+def test_an_update_stopped_between_its_renames_is_finished_by_the_next_start(
+        folder, monkeypatch, uninterrupted, renames):
+    fixture.give(monkeypatch, "neural_network")
+    real, done = os.replace, []
+
+    def stopping(source, target):
+        """The real rename, until the computer stops."""
+        if Path(target).parent == folder:
+            if len(done) == renames:
+                raise _Stopped
+            done.append(target)
+        return real(source, target)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm.os, "replace", stopping)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    assert len(done) == renames
+    # The next start finishes the swap, then finds nothing left to do
+    said = nm.run(DAY)
+    assert "stopped before is now finished" in said and "No model changed" in said
+    assert _results(folder) == uninterrupted["results"]
+    header = _saved(folder).header
+    assert header["models_updated"] == uninterrupted["header"]["models_updated"]
+    assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
+
+
+def test_a_newer_run_published_after_a_stop_stays_as_it_is(full_run, folder, monkeypatch):
+    fixture.give(monkeypatch, "neural_network")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "_finish", _stop)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    fixture.publish(folder, full_run.inputs)
+    newer = {name: (folder / name).read_bytes() for name in nm._SWAPPED}
+    monkeypatch.setattr(nm, "train_again", lambda _checked: (_ for _ in ()).throw(
+        nm.Refused("Stopped here.")))
+    with pytest.raises(nm.Refused, match="Stopped here"):
+        nm.run(DAY)
+    assert {name: (folder / name).read_bytes() for name in nm._SWAPPED} == newer
+
+
+def test_a_rename_that_fails_says_to_run_it_again(folder, monkeypatch, uninterrupted):
+    """The page may be the new one by then, so it must not say that nothing changed."""
+    fixture.give(monkeypatch, "neural_network")
+    real = os.replace
+
+    def failing(source, target):
+        """The real rename, but for the Models page's."""
+        if Path(target) == folder / MODELS_PAGE:
+            raise PermissionError(13, "Permission denied")
+        return real(source, target)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm.os, "replace", failing)
+        with pytest.raises(nm.Refused) as refused:
+            nm.run(DAY)
+    assert "Permission denied" in str(refused.value) and "Run this again" in str(refused.value)
+    assert "not changed" not in str(refused.value)
+    assert "now finished" in nm.run(DAY)
+    assert _results(folder) == uninterrupted["results"]
+
+
+# ── The swap itself ───────────────────────────────────────────────────────────
+
+@pytest.fixture
+def swap(tmp_path) -> dict:
+    """Three small files, their new ones waiting, and a record of a swap that was stopped."""
+    root, builds = tmp_path / "root", tmp_path / "root" / "builds"
+    work = root / "work"
+    (builds / "page").mkdir(parents=True)
+    work.mkdir()
+    for name in nm._SWAPPED:
+        (root / name).write_text(f"old {name}")
+        (work / name).write_text(f"new {name}")
+    (work / nm._FORECASTS_NAME).write_text("kept")
+    before = {name: nm._hash_of(root / name) for name in nm._SWAPPED}
+    record = {"folder": "page", "files": {
+        name: [before[name], nm._hash_of(work / name)] for name in nm._SWAPPED}}
+    (work / nm._RECORD_NAME).write_text(json.dumps(record))
+    return {"root": root, "work": work, "builds": builds, "before": before}
+
+
+def _contents(root: Path) -> list[str]:
+    """What the three files say, in order."""
+    return [(root / name).read_text() if (root / name).exists() else None
+            for name in nm._SWAPPED]
+
+
+OLD, NEW = [f"old {name}" for name in nm._SWAPPED], [f"new {name}" for name in nm._SWAPPED]
+
+
+@pytest.mark.parametrize("already", [0, 1, 2, 3])
+def test_a_stopped_swap_is_finished_wherever_it_stopped(swap, already):
+    for name in nm._SWAPPED[:already]:
+        os.replace(swap["work"] / name, swap["root"] / name)
+    assert nm.finish_swap(swap["root"], swap["work"], swap["builds"]) is True
+    assert _contents(swap["root"]) == NEW
+    assert list(swap["work"].iterdir()) == []
+
+
+def test_a_models_page_that_was_never_there_is_written(swap):
+    name = nm._SWAPPED[2]
+    (swap["root"] / name).unlink()
+    record = json.loads((swap["work"] / nm._RECORD_NAME).read_text())
+    record["files"][name][0] = None
+    (swap["work"] / nm._RECORD_NAME).write_text(json.dumps(record))
+    assert nm.finish_swap(swap["root"], swap["work"], swap["builds"]) is True
+    assert _contents(swap["root"]) == NEW
+
+
+@pytest.mark.parametrize("change", ["newer run", "newer page", "damaged", "gone", "no folder",
+                                    "bad record", "half a record"])
+def test_a_stopped_swap_that_no_longer_fits_is_forgotten(swap, change):
+    """Above all, a full run that ended since is never replaced."""
+    root, work = swap["root"], swap["work"]
+    os.replace(work / SAVED, root / SAVED)
+    if change == "newer run":
+        (root / SAVED).write_text("a newer full run")
+    elif change == "newer page":
+        (root / PAGE).write_text("a newer page")
+    elif change == "damaged":
+        (work / PAGE).write_text("half")
+    elif change == "gone":
+        (work / MODELS_PAGE).unlink()
+    elif change == "no folder":
+        (swap["builds"] / "page").rmdir()
+    else:
+        (work / nm._RECORD_NAME).write_text("{" if change == "bad record" else "{}")
+    there = _contents(root)
+    assert nm.finish_swap(root, work, swap["builds"]) is False
+    assert _contents(root) == there
+    # What the stopped update left is gone, but the forecasts it kept
+    assert [path.name for path in work.iterdir()] == [nm._FORECASTS_NAME]
+
+
+def test_without_a_record_only_the_drafts_are_cleared(swap):
+    (swap["work"] / nm._RECORD_NAME).unlink()
+    assert nm.finish_swap(swap["root"], swap["work"], swap["builds"]) is False
+    assert _contents(swap["root"]) == OLD
+    assert [path.name for path in swap["work"].iterdir()] == [nm._FORECASTS_NAME]
+
+
+def test_a_file_that_changed_during_the_update_stops_the_swap(swap):
+    (swap["work"] / nm._RECORD_NAME).unlink()
+    (swap["root"] / PAGE).write_text("built by something else")
+    there = _contents(swap["root"])
+    with pytest.raises(nm.Refused) as refused:
+        nm.swap_in(swap["root"], swap["work"], swap["builds"] / "page", swap["before"])
+    assert PAGE in str(refused.value) and refused.value.fix == nm.FIX_WAIT
+    assert _contents(swap["root"]) == there
+    assert not (swap["work"] / nm._RECORD_NAME).exists()
+
+
+# ── Refusals of the whole command ─────────────────────────────────────────────
+
+def _refused(folder: Path) -> str:
+    """Run the command, which must refuse and leave the run and its pages as they were."""
+    before = fixture.files_of(folder)
+    with pytest.raises(nm.Refused) as refused:
+        nm.run(DAY)
+    after = fixture.files_of(folder)
+    work = f"{config.NEW_MODELS_DIRNAME}/"
+    assert {name for name in _changed_files(before, after) if not name.startswith(work)} == set()
+    assert "Your saved backtest and its pages were not changed." in str(refused.value)
+    return str(refused.value)
+
+
+def test_a_missing_saved_run_asks_for_a_full_one(folder):
+    (folder / SAVED).unlink()
+    said = _refused(folder)
+    assert "There is no saved backtest" in said
+    assert said.endswith("A full backtest is needed: python3 -m kalshi_betting.backtest")
+
+
+def test_a_full_run_is_asked_for_from_the_same_first_day(folder, monkeypatch):
+    monkeypatch.setattr(nm, "check_same_results", lambda *_: (_ for _ in ()).throw(
+        nm.Refused("They differ.")))
+    assert _refused(folder).endswith(
+        "A full backtest is needed: python3 -m kalshi_betting.backtest --start-date 2026-03-01")
+
+
+@pytest.mark.parametrize("since, flag", [
+    (nm.CodeSince(), ""), (nm.CodeSince(changes=("made_up",)), " --accept-changed-simulator"),
+    (nm.CodeSince(kinds=("made_up",)), " --accept-changed-simulator")])
+def test_a_rebuild_is_asked_for_with_the_flag_an_added_name_needs(folder, monkeypatch, since,
+                                                                  flag):
+    monkeypatch.setattr(nm, "code_added_since", lambda *_: since)
+    (folder / PAGE).unlink()
+    assert _refused(folder).endswith("Rebuild the page first, then run this again: python3 -m "
+                                     f"kalshi_betting.backtest --dashboard-only{flag}")
+
+
+def _build_folder(folder: Path, name: str, *, marked: bool = True) -> Path:
+    """A folder of a page build beside the page's own."""
+    made = folder / config.DASHBOARD_FILES_DIRNAME / name
+    made.mkdir()
+    if marked:
+        (made / dashboard._BUILD_WRITING).write_text("")
+    return made
+
+
+# A process id no running process has
+_GONE = 2 ** 22 + 7
+
+
+@pytest.mark.parametrize("prefix", [".parking-", ""], ids=["parking", "writing"])
+def test_a_page_build_that_is_running_is_waited_for(folder, prefix):
+    _build_folder(folder, f"{prefix}20261226T120000Z-{os.getpid()}-0a1b2c3d")
+    said = _refused(folder)
+    assert "being built right now" in said and said.endswith(
+        "Wait for it to finish, then run this again.")
+
+
+@pytest.mark.parametrize("name, marked", [
+    (f".parking-20261226T120000Z-{_GONE}-0a1b2c3d", True),
+    (f"20261226T120000Z-{_GONE}-0a1b2c3d", True),
+    (f"20261226T120000Z-{os.getpid()}-0a1b2c3d", False),
+    (".kept-0123456789abcdef-0123456789abcdef", False)],
+    ids=["parking left behind", "folder left behind", "finished folder", "another run's work"])
+def test_what_a_build_that_is_over_left_does_not_stop_it(folder, name, marked):
+    _build_folder(folder, name, marked=marked)
+    assert nm.run(DAY).startswith("No model changed")
+
+
+def test_a_stopped_build_of_this_run_has_to_be_finished_first(folder):
+    mark = nm._hash_of(folder / SAVED)[:16]
+    _build_folder(folder, f".kept-{mark}-0123456789abcdef", marked=False)
+    said = _refused(folder)
+    assert "was stopped before it finished" in said and "--dashboard-only" in said
+
+
+def test_too_little_disk_space_says_how_much_is_needed(folder, monkeypatch):
+    monkeypatch.setattr(nm.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(
+        10 ** 12, 10 ** 12, 2_900_000_000))
+    said = _refused(folder)
+    assert "needs 3 GB of free disk space, and 2.9 GB is free" in said
+
+
+def test_a_refusal_after_training_warns_about_the_file_no_page_shows(folder, monkeypatch):
+    fixture.give(monkeypatch, "neural_network")
+    monkeypatch.setattr(nm, "bring_up_to_date", lambda *_: (_ for _ in ()).throw(
+        nm.Refused("Something differs.")))
+    said = _refused(folder)
+    assert "The Trading tab now lists a new model file (Neural network)" in said
+    assert "run this again before you choose it" in said
+
+
+def test_a_refusal_after_training_that_made_no_new_file_does_not(folder, monkeypatch):
+    monkeypatch.setattr(nm, "bring_up_to_date", lambda *_: (_ for _ in ()).throw(
+        nm.Refused("Something differs.")))
+    assert "Trading tab" not in _refused(folder)
+
+
+def test_a_full_disk_leaves_everything_as_it_was(folder, monkeypatch):
+    fixture.give(monkeypatch, "neural_network")
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(backtest, "_write_saved_run", full)
+    # The new files beside the page are deleted too (_refused compares every file)
+    assert "No space left on device" in _refused(folder)
+
+
+@pytest.mark.parametrize("said", [
+    "The Calibration section could not be built (KeyError: 1).",
+    "The charts from Sep 2026 could not be drawn (no library).",
+    "The page could not be put together (KeyError: 1).",
+    "The Accuracy section could not be built (TypeError: '<' not supported)."])
+def test_a_models_page_with_a_part_missing_is_never_published(folder, monkeypatch, said):
+    fixture.give(monkeypatch, "neural_network")
+    real = model_page._render
+    monkeypatch.setattr(model_page, "_render", lambda *given: real(*given).replace(
+        "</main>", f"{model_page._note(said, 'warn')}</main>"))
+    assert f"could not be drawn again: {said}" in _refused(folder)
+
+
+def test_a_models_page_without_results_counts_as_one_with_a_part_missing():
+    assert model_page.what_failed(model_page._render(None, None, None)) == model_page.NO_RESULTS
+
+
+# ── The live model ────────────────────────────────────────────────────────────
+
+def test_a_live_model_that_was_retrained_is_called_an_older_version(tmp_path, monkeypatch):
+    """The saved live settings trade the file the full run shows; the update trains a newer one."""
+    folder = tmp_path / "live"
+    folder.mkdir()
+    fixture.point_at(monkeypatch, folder)
+    trained = fixture.train(folder)
+    kind, file, digest, *_ = trained.final_models[2]
+    live = replace(config.live_settings(), tier_floors=False, origin="saved for the test",
+                   model=config.ModelPin(kind=kind, file=file, digest=digest))
+    inputs, _ = fixture.simulate(live, trained, monkeypatch)
+    fixture.publish(folder, inputs)
+    name = config.MODEL_NAMES[kind]
+    page = (folder / MODELS_PAGE).read_text("utf-8")
+    marks = page.count(f"{name} (saved)")
+    assert marks and "older version" not in page
+    # Its comparison of the two rankings may be drawn again, so it has to be there as today's
+    # code draws it, and that is known before anything is trained
+    with monkeypatch.context() as patcher:
+        patcher.setattr(dashboard, "_section_ranking_replays", lambda *_, **__: "<p>other</p>")
+        patcher.setattr(nm, "train_again", _stop)
+        assert "comparison of the two rankings is drawn differently now" in _refused(folder)
+    # Another kind retrained: the live model is still the file shown
+    fixture.give(monkeypatch, "logit")
+    assert "trade an older" not in nm.run(DAY)
+    assert (folder / MODELS_PAGE).read_text("utf-8").count(f"{name} (saved)") == marks
+    # The live model's own kind retrained
+    fixture.give(monkeypatch, "logit", kind)
+    said = nm.run(DAY)
+    assert f"trade an older {name} file" in said and "changed no live setting" in said
+    page = (folder / MODELS_PAGE).read_text("utf-8")
+    assert f"{name} (saved)" not in page
+    assert page.count(f"{name} (older version saved)") == marks
+    # The comparison of the two rankings was made with the live model, so it was made again
+    ranking = dashboard._section_ranking_replays(_saved(folder).sweep, risk_free=nm.open_page(
+        folder / PAGE).risk_free)
+    assert ranking and ranking in (folder / PAGE).read_text("utf-8")

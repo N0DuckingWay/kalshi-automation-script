@@ -31,7 +31,7 @@ Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-ca
 | `ci-and-packaging.md` | CI, packaging, every test file and fixture, `conftest.py`'s autouse fixtures, the golden dashboard digests, the tests that read these notes |
 | `writing-for-people.md` | How to write code comments, docstrings, commit messages, pull requests and GitHub replies that someone who has not read the code can follow: the rules, plain meanings for the project's terms, before-and-after examples |
 | `module-map/live-modules.md` | Module Map rows for `__init__`, `config`, `auth`, `_http`, `scanner`, `strategy`, `trader`, `reporter`, `seller`, `main`, `scheduler`, `run_lock` |
-| `module-map/backtest-modules.md` | Module Map rows for `historical`, `treasury`, `depth_model`, `eda`, `pair_page`, `model_page`, `glossary`, `market_details`, `backtester`, `dashboard`, `backtest`, `data_pull`, `pair_features`, `pair_db`, `model_lab` |
+| `module-map/backtest-modules.md` | Module Map rows for `historical`, `treasury`, `depth_model`, `eda`, `pair_page`, `model_page`, `glossary`, `market_details`, `backtester`, `dashboard`, `backtest`, `data_pull`, `pair_features`, `pair_db`, `model_lab`, `new_models` |
 | `module-map/tools-modules.md` | Module Map rows for `v2_probe`, `defaults_server`, `live_portfolio`, `live_dashboard` |
 | `module-map/dependencies.md` | The dependency order: which module imports which |
 | `key-patterns/live-defaults-and-dashboard.md` | The saved live defaults, trading from the defaults server, the Portfolio tab, the 2026-09-27 decision record and its addendum |

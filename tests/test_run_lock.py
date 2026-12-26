@@ -183,6 +183,27 @@ class TestDataPullLock:
         os.close(run_lock.acquire_data_pull())
 
 
+class TestBacktestLock:
+    """The backtest commands' own lock: one at a time in a checkout, and never waited for."""
+
+    def test_a_second_one_is_told_at_once_who_holds_it(self, monkeypatch):
+        def wait(_seconds):
+            raise AssertionError("the lock is not waited for")
+        monkeypatch.setattr(run_lock.time, "sleep", wait)
+        first = run_lock.acquire_backtest("the first command")
+        try:
+            assert run_lock.acquire_backtest("the second") is None
+            assert run_lock.backtest_holder().describe().startswith(
+                f"the first command, process {os.getpid()} in ")
+            # A live run does not look at it
+            assert run_lock.held() is False
+        finally:
+            os.close(first)
+        again = run_lock.acquire_backtest("the second")
+        assert again is not None
+        os.close(again)
+
+
 class TestHeld:
     """held() reports a holder without keeping the lock, and fails closed."""
 

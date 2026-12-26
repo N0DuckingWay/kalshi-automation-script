@@ -16,7 +16,8 @@ Purpose:
 Dependencies:
     Imports kalshi_betting.backtest, backtester, config, dashboard and
     model_lab (the parts of a full run, in the order backtest.main calls
-    them) and tests/model_lab_fixture.py. tests/test_new_models.py imports it.
+    them) and tests/model_lab_fixture.py. tests/test_new_models.py and
+    tests/test_new_models_update.py import it.
 
 Notes:
     - It makes no request: the settled markets and their price history come
@@ -25,8 +26,10 @@ Notes:
 """
 import contextlib
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,6 +37,7 @@ import pytest
 from kalshi_betting import backtest, backtester, config, dashboard, model_lab
 from kalshi_betting.treasury import SOURCE_CACHE, RiskFreeRates
 from tests import model_lab_fixture as lab
+from tests.conftest import make_k_by_days, make_k_table, make_model_pin
 
 # The first day of the backtest: the first month the small models are tested on
 START = date(2026, 3, 1)
@@ -264,3 +268,112 @@ def publish(folder: Path, inputs: dict) -> None:
                                            dict(backtest._loaded_simulator_fingerprint()))
     backtest._build_dashboard(inputs, risk_free=RATES, workers=1)
     backtest._build_models_page(inputs, risk_free=RATES)
+
+
+def full_run(folder: Path) -> SimpleNamespace:
+    """
+    Make one small full backtest, with one k saved as the live settings, and all its files.
+
+    Args:
+        folder (Path): An empty folder for it.
+
+    Returns:
+        SimpleNamespace: The folder, the run's inputs, its live settings, its
+            trained models and what it handed the models' own function.
+    """
+    live = replace(config.live_settings(), tier_floors=False, origin="saved for the test")
+    with pytest.MonkeyPatch.context() as patcher:
+        point_at(patcher, folder)
+        trained = train(folder)
+        inputs, handed = simulate(live, trained, patcher)
+        publish(folder, inputs)
+    # The models buy, and each buys something else, so a mix-up would show
+    bought = {kind: [trade.ticker_a for trade in point.trades]
+              for (kind, cap, choice), point in inputs["sweep"].models.cap_replays.items()
+              if (cap, choice) == (0.2, "no")}
+    assert all(bought.values()) and len(set(map(tuple, bought.values()))) == len(bought) == 4
+    return SimpleNamespace(folder=folder, inputs=inputs, live=live, trained=trained,
+                           handed=handed)
+
+
+def whole_run(folder: Path, live: config.LiveSettings | None, patcher: pytest.MonkeyPatch,
+              **options) -> dict:
+    """
+    Make a full run from the start with the settings in force, to compare an update with.
+
+    Args:
+        folder (Path): A folder for it, which must not exist yet.
+        live (config.LiveSettings | None): As for simulate.
+        patcher (pytest.MonkeyPatch): Used in a context of its own.
+        **options: As for simulate.
+
+    Returns:
+        dict: The run's inputs.
+    """
+    folder.mkdir()
+    with patcher.context() as inner:
+        point_at(inner, folder)
+        return simulate(live, train(folder), inner, **options)[0]
+
+
+# For each kind, settings far enough from the small models' own to buy other pairs
+OTHER_PARAMS = {
+    "logit": {"C": 0.0005, "max_iter": 300},
+    "random_forest": {"n_estimators": 3, "max_depth": 1, "min_samples_leaf": 200, "n_jobs": 1},
+    "xgboost": {"n_estimators": 2, "max_depth": 1, "learning_rate": 0.05, "n_jobs": 1,
+                "tree_method": "hist"},
+    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "max_iter": 5},
+}
+
+
+def give(patcher: pytest.MonkeyPatch, *kinds: str) -> None:
+    """
+    Give some kinds of model other settings, as the user would in config.py.
+
+    Args:
+        patcher (pytest.MonkeyPatch): Undoes it afterwards.
+        *kinds (str): The kinds; every other one keeps its small settings.
+    """
+    patcher.setattr(config, "MODEL_PARAMS", {**SMALL["MODEL_PARAMS"],
+                                             **{kind: OTHER_PARAMS[kind] for kind in kinds}})
+
+
+def files_of(folder: Path) -> dict[str, bytes]:
+    """
+    Read every file of a folder.
+
+    Args:
+        folder (Path): The folder.
+
+    Returns:
+        dict[str, bytes]: Each file's content, by its path in the folder.
+    """
+    return {str(path.relative_to(folder)): path.read_bytes()
+            for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def saved_settings() -> dict[str, config.LiveSettings | None]:
+    """
+    List the saved live settings of each kind a full backtest can start with.
+
+    Returns:
+        dict[str, config.LiveSettings | None]: By name; None for none saved.
+    """
+    base = replace(config.live_settings(), origin="saved for the test")
+    model = {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin("xgboost")}
+    rules = {**config.model_fixed_toggles("my_rules"), "model": make_model_pin("logit"),
+             "model_rules": "my_rules", "spread_band": (0.1, 1.0)}
+    return {
+        "none saved": None,
+        "one k": base,
+        "one k, a band": replace(base, spread_band=(0.1, 1.0), tier_floors=False),
+        "one k, closing rule": replace(base, buy_min_days_to_close=3),
+        "per-category k": replace(base, **config.CATEGORY_K_FIXED_TOGGLES,
+                                  category_k=make_k_table(categories=("Crypto", "Politics"))),
+        "K by days": replace(base, k_by_days=make_k_by_days(),
+                             pair_choice=config.PAIR_CHOICE_EXPECTED),
+        "a model, all pairs": replace(base, **model),
+        "a model, my rules": replace(base, **rules),
+        "the average": replace(base, **{**model,
+                                        "model": make_model_pin(config.MODEL_AVERAGE_KIND)}),
+    }

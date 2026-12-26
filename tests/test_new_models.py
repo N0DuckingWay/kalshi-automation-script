@@ -26,7 +26,6 @@ import sqlite3
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -36,9 +35,11 @@ from kalshi_betting import backtest, backtester, config, dashboard, model_lab
 from kalshi_betting import new_models as nm
 from kalshi_betting.treasury import SOURCE_UNAVAILABLE
 from tests import new_models_fixture as fixture
-from tests.conftest import apply_pre_toggle_defaults, make_k_by_days, make_k_table, make_model_pin
+from tests.conftest import apply_pre_toggle_defaults
 
 _HERE = Path(backtest.__file__).parent
+_files, _give, _whole_run = fixture.files_of, fixture.give, fixture.whole_run
+_saved_settings = fixture.saved_settings
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -53,20 +54,7 @@ def _small():
 @pytest.fixture(scope="module")
 def full_run(tmp_path_factory, _small):
     """One small full backtest, with one k saved as the live settings, and all its files."""
-    folder = tmp_path_factory.mktemp("full_run")
-    live = replace(config.live_settings(), tier_floors=False, origin="saved for the test")
-    with pytest.MonkeyPatch.context() as patcher:
-        fixture.point_at(patcher, folder)
-        trained = fixture.train(folder)
-        inputs, handed = fixture.simulate(live, trained, patcher)
-        fixture.publish(folder, inputs)
-    # The models buy, and each buys something else, so a mix-up would show
-    bought = {kind: [trade.ticker_a for trade in point.trades]
-              for (kind, cap, choice), point in inputs["sweep"].models.cap_replays.items()
-              if (cap, choice) == (0.2, "no")}
-    assert all(bought.values()) and len(set(map(tuple, bought.values()))) == len(bought) == 4
-    return SimpleNamespace(folder=folder, inputs=inputs, live=live, trained=trained,
-                           handed=handed)
+    return fixture.full_run(tmp_path_factory.mktemp("full_run"))
 
 
 @pytest.fixture
@@ -81,7 +69,7 @@ def folder(full_run, tmp_path, monkeypatch) -> Path:
 def _checks(folder: Path) -> nm.Checked:
     """Run the starting checks on a folder."""
     return nm.starting_checks(
-        folder / config.BACKTEST_SWEEP_FILENAME, folder / config.DASHBOARD_FILENAME,
+        nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME), folder / config.DASHBOARD_FILENAME,
         folder / config.PAIR_DATA_FILENAME,
         [folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME])
 
@@ -93,12 +81,6 @@ def _refusal(folder: Path) -> nm.Refused:
         _checks(folder)
     assert _files(folder) == before
     return refused.value
-
-
-def _files(folder: Path) -> dict[str, bytes]:
-    """Every file of a folder, by its path in it."""
-    return {str(path.relative_to(folder)): path.read_bytes()
-            for path in sorted(folder.rglob("*")) if path.is_file()}
 
 
 def _save(folder: Path, inputs: dict, parts: dict | None = None) -> None:
@@ -404,29 +386,31 @@ def test_another_pair_database_is_refused(folder, change, says):
     assert says in str(refused) and refused.fix == nm.FIX_FULL_RUN
 
 
+# Why each module the simulator imports is left out of the check of its code
+_NOT_CHECKED = {
+    "_http": "sends the requests a full run reads its markets with, and an update sends none",
+    "auth": "signs those requests",
+    "market_details": "reads more of a market's details from Kalshi, for a full run only",
+    "memory_use": "writes how much memory was used in the log",
+    "model_lab": "trains and scores the models; one saved model is worked out again instead",
+    "pair_db": "opens the pair database; the same saved model shows what it gives",
+    "pair_features": "works a model's inputs out; the same saved model shows what it gives",
+}
+
+
+def test_every_module_the_simulator_imports_is_checked_or_excused():
+    """A new import must be added to the check of the simulator's code, or to the list above."""
+    imported = set()
+    for module in backtest._SIMULATOR_MODULES:
+        for node in ast.walk(ast.parse((_HERE / f"{module}.py").read_text("utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                imported |= ({node.module.split(".")[0]} if node.module
+                             else {name.name for name in node.names})
+    # config.py is checked by the statements they read, not as a whole
+    assert imported - {*backtest._SIMULATOR_MODULES, "config"} == set(_NOT_CHECKED)
+
+
 # ── The pairs and the settings ────────────────────────────────────────────────
-
-def _saved_settings() -> dict[str, config.LiveSettings | None]:
-    """The saved live settings of each kind a full backtest can start with."""
-    base = replace(config.live_settings(), origin="saved for the test")
-    model = {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin("xgboost")}
-    rules = {**config.model_fixed_toggles("my_rules"), "model": make_model_pin("logit"),
-             "model_rules": "my_rules", "spread_band": (0.1, 1.0)}
-    return {
-        "none saved": None,
-        "one k": base,
-        "one k, a band": replace(base, spread_band=(0.1, 1.0), tier_floors=False),
-        "one k, closing rule": replace(base, buy_min_days_to_close=3),
-        "per-category k": replace(base, **config.CATEGORY_K_FIXED_TOGGLES,
-                                  category_k=make_k_table(categories=("Crypto", "Politics"))),
-        "K by days": replace(base, k_by_days=make_k_by_days(),
-                             pair_choice=config.PAIR_CHOICE_EXPECTED),
-        "a model, all pairs": replace(base, **model),
-        "a model, my rules": replace(base, **rules),
-        "the average": replace(base, **{**model,
-                                        "model": make_model_pin(config.MODEL_AVERAGE_KIND)}),
-    }
-
 
 @pytest.mark.parametrize("options", [
     {}, {"close_sweep": False}, {"rebalance_sweep": False, "move_sweep": False,
@@ -675,22 +659,6 @@ def test_unpack_reads_what_the_page_packs():
 
 # ── Training again, and the new results ───────────────────────────────────────
 
-# For each kind, settings far enough from the small models' own to buy other pairs
-_OTHER = {
-    "logit": {"C": 0.0005, "max_iter": 300},
-    "random_forest": {"n_estimators": 3, "max_depth": 1, "min_samples_leaf": 200, "n_jobs": 1},
-    "xgboost": {"n_estimators": 2, "max_depth": 1, "learning_rate": 0.05, "n_jobs": 1,
-                "tree_method": "hist"},
-    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "max_iter": 5},
-}
-
-
-def _give(patcher, *kinds: str) -> None:
-    """Give some kinds of model other settings."""
-    patcher.setattr(config, "MODEL_PARAMS",
-                    {**fixture.SMALL["MODEL_PARAMS"], **{kind: _OTHER[kind] for kind in kinds}})
-
-
 @pytest.fixture(autouse=True)
 def _train_here(monkeypatch):
     """Train in this process, which is quicker; one test below starts the real training process."""
@@ -712,14 +680,6 @@ def _bought(models: backtester.ModelResults, kind: str) -> list[tuple]:
 def test_with_nothing_changed_there_is_no_update(folder):
     _checked, update = _brought_up_to_date(folder)
     assert update is None
-
-
-def _whole_run(folder: Path, live, patcher, **options) -> dict:
-    """A full run from the start with the settings in force, in a folder of its own."""
-    folder.mkdir()
-    with patcher.context() as inner:
-        fixture.point_at(inner, folder)
-        return fixture.simulate(live, fixture.train(folder), inner, **options)[0]
 
 
 def _same_but_for_files(old: backtester.ModelResults, new: backtester.ModelResults) -> None:
@@ -1002,6 +962,7 @@ def test_other_tested_months_are_refused(folder, monkeypatch):
 
 
 def test_kinds_are_named_in_a_sentence():
-    assert nm._names(()) == ""
-    assert nm._names(("logit",)) == "Logit"
-    assert nm._names(("logit", "xgboost", "neural_network")) == "Logit, XGBoost and Neural network"
+    assert backtest.join_names(["Logit"]) == "Logit"
+    assert backtest.join_names(["Logit", "XGBoost"]) == "Logit and XGBoost"
+    assert backtest.join_names(["Logit", "XGBoost", "Neural network"]) == (
+        "Logit, XGBoost and Neural network")

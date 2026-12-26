@@ -183,6 +183,10 @@ METRIC_HEADER = "Metric"
 SAVED_MARK = " (saved)"
 SAVED_READ = "Your saved settings, read {day}"
 SAVED_TRADES_MODEL = "Your saved settings trade this model"
+# The same two when that model was trained again after the settings were read, so
+# the page shows a newer version than the one they trade
+OLDER_MARK = " (older version saved)"
+OLDER_TRADES_MODEL = "Your saved settings, read {day}, trade an older version"
 RANGE_TITLE = "90% range: {low} to {high}, from resampling whole events"
 NO_RANGE_TITLE = "No 90% range: too few events"
 PRECISION_MISSING = "{na}: the forecast never said buy in these hours"
@@ -245,6 +249,10 @@ SAVED_RULES_NOTE_HERE = ("Your saved settings trade the {model} model on only th
                          "rules allow, so this table's {model} column stands for them. Its money "
                          "rows replay each month's walk-forward model (see How to read this "
                          "page), not the saved model file, which was trained on later data.")
+# In place of the three above when the page shows a newer version of that model
+OLDER_MODEL_NOTE = ("Your saved settings, read {day}, trade an older version of the {model} model. "
+                    "It was trained again since, so every {model} column on this page shows the "
+                    "new version, not the one those settings trade.")
 NOTHING_SAVED = ("No live settings are saved, so there is no saved-settings column. Save them "
                  "on the Trading tab, and the next full backtest adds a column for them.")
 # The second table: every model under the saved settings' own rules
@@ -500,10 +508,15 @@ YES_NO = {True: "Yes", False: "No"}
 
 # Training choices
 CHOICES_LEAD = ("How the models on this page were trained, beside your settings when the page was "
-                "built. Only a new backtest gives results for changed settings.")
+                "built. Changed settings have no results here until the models are trained again.")
 CHOICES_HEADERS = ("Choice", "These results", "Your settings")
 CHOICES_STALE = ("These results are out of date. Your training settings have changed since these "
-                 "models were trained: {what}. Run a full backtest to update this page.")
+                 "models were trained: {what}. Run the command under Training choices to update "
+                 "this page.")
+# The command that brings only the models up to date, and what it does
+CHOICES_COMMAND = ("After you change how the models are trained, run this in the project's folder. "
+                   "It trains only the models that changed and adds their results to the last full "
+                   "backtest, or says why a full backtest is needed instead.")
 CHOICES_CHANGED = "{name}, was \u201c{then}\u201d, now \u201c{now}\u201d"
 CHOICES_START = ("Starts from", "Nothing", "Kalshi's price")
 CHOICES_CALIBRATED = ("Calibrated on", "Newest events", "Every event")
@@ -559,6 +572,8 @@ NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the r
 # settings' column is a dark grey dashed line
 _KIND_COLORS = {"logit": "#0072B2", "random_forest": "#E69F00", "xgboost": "#009E73",
                 "neural_network": "#CC79A7", config.MODEL_AVERAGE_KIND: "#D55E00"}
+# A kind of model with no colour of its own yet
+_OTHER_KIND_COLOR = "#56B4E9"
 _SAVED_COLOR = "#4d4d4d"
 _INK = "#0b0b0b"
 _GRID = "#e1e0d9"
@@ -608,6 +623,8 @@ th.group { text-align: center; border-left: 1px solid #ffffff; }
 .chart-grid > div { min-width: 0; }
 @media (max-width: 899px) { .chart-grid { grid-template-columns: 1fr; } }
 .chart-one { max-width: 760px; }
+.command { font-size: 13px; background: #f5f5f5; border: 1px solid #E0E0E0; border-radius: 4px;
+           padding: 8px 12px; overflow-x: auto; user-select: all; }
 details { border: 1px solid #E0E0E0; border-radius: 4px; padding: 8px 12px; margin: 10px 0; }
 summary { cursor: pointer; font-size: 14px; line-height: 1.4; }
 ul.how { margin: 8px 0; padding-left: 22px; }
@@ -1095,6 +1112,9 @@ class _Build:
             the models under the saved settings' own rules.
         reports (Path | None): The folder the accuracy test writes its reports
             to, or None for none.
+        older (bool): Whether the saved settings trade an older version of
+            their model than the one the page shows, so its column says so in
+            place of "(saved)".
         drew (bool): Whether a section drew a chart that is not in one of the
             menus' views, so the page must load Plotly even when no menu has
             a panel.
@@ -1106,7 +1126,13 @@ class _Build:
     money: dict[date, dict[str, dict]] = field(default_factory=dict)
     rules_money: dict[date, dict[str, dict]] = field(default_factory=dict)
     reports: Path | None = None
+    older: bool = False
     drew: bool = False
+
+    @property
+    def mark(self) -> str:
+        """What the saved settings' model has after its name."""
+        return OLDER_MARK if self.older else SAVED_MARK
 
 
 class _Reg:
@@ -1283,26 +1309,40 @@ def _saved_kind_column(results: Any, columns: tuple) -> str | None:
     return name if name in columns else None
 
 
-def _header_cell(results: Any, column: str, marked: str | None) -> str:
+def _read_day(results: Any) -> str:
+    """
+    The day the run read the saved settings, in words.
+
+    Args:
+        results (Any): The backtester.ModelResults, with settings saved.
+
+    Returns:
+        str: Such as "Dec 24", with its year when that is not the data's.
+    """
+    return _day_text(results.saved_read_on, results.data_through)
+
+
+def _header_cell(ctx: _Build, column: str, marked: str | None) -> str:
     """
     One column's header cell.
 
     Args:
-        results (Any): The backtester.ModelResults.
+        ctx (_Build): What the build gives every section.
         column (str): The column's name.
-        marked (str | None): The model column marked "(saved)", if any.
+        marked (str | None): The saved settings' model column, if any.
 
     Returns:
         str: HTML: the name, with a second small line for the saved settings'
             column (the day they were read) or the marked model's column.
     """
     sub = ""
-    if column == results.saved_name:
-        day = _day_text(results.saved_read_on, results.data_through)
-        sub = f'<span class="sub">{_esc(SAVED_READ.format(day=day))}</span>'
+    if column == ctx.results.saved_name:
+        sub = f'<span class="sub">{_esc(SAVED_READ.format(day=_read_day(ctx.results)))}</span>'
     elif column == marked:
-        sub = f'<span class="sub">{_esc(SAVED_TRADES_MODEL)}</span>'
-    name = column + SAVED_MARK if column == marked else column
+        says = (OLDER_TRADES_MODEL.format(day=_read_day(ctx.results)) if ctx.older
+                else SAVED_TRADES_MODEL)
+        sub = f'<span class="sub">{_esc(says)}</span>'
+    name = column + ctx.mark if column == marked else column
     return f'<th scope="col" class="num">{_esc(name)}{sub}</th>'
 
 
@@ -1395,7 +1435,7 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
     """
     marked = _marked_column(ctx.results, view)
     head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
-            + "".join(_header_cell(ctx.results, column, marked) for column in view.columns))
+            + "".join(_header_cell(ctx, column, marked) for column in view.columns))
     lines = []
     for row in _FORECAST_ROWS:
         cells = "".join(_not_measured_cell() if column in view.not_measured
@@ -1441,7 +1481,7 @@ def _rules_block(ctx: _Build, start: date) -> str:
     marked = (config.MODEL_NAMES.get(results.saved_model_kind)
               if results.saved_model_rules == config.MODEL_RULES_MINE else None)
     head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
-            + "".join(_header_cell(results, name, marked) for name in replays))
+            + "".join(_header_cell(ctx, name, marked) for name in replays))
     lines = "".join(
         f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
         + "".join(_money_cell(row, money[name]) for name in replays) + "</tr>"
@@ -1518,29 +1558,32 @@ def _settings_note(results: Any) -> str:
     return " ".join(sentences)
 
 
-def _saved_note(results: Any, columns: tuple, row_set: str) -> str:
+def _saved_note(ctx: _Build, columns: tuple, row_set: str) -> str:
     """
     What the saved settings are on this page, in words.
 
     Args:
-        results (Any): The backtester.ModelResults.
+        ctx (_Build): What the build gives every section.
         columns (tuple): The view's columns.
         row_set (str): The view's row set, which says whether a model saved
             under its own rules is in this table or the second one.
 
     Returns:
-        str: One of five sentences: the saved settings have a column of their
+        str: One of six sentences: the saved settings have a column of their
             own, they trade a model that has a column, they trade one under
-            their own rules (its column is in the second table), they trade a
-            model that has no results, or nothing is saved.
+            their own rules (its column is in the second table), they trade an
+            older version of a model than this page shows, they trade a model
+            that has no results, or nothing is saved.
     """
+    results = ctx.results
     if results.saved_name is not None:
-        day = _day_text(results.saved_read_on, results.data_through)
-        return SAVED_BAND_NOTE.format(day=day)
+        return SAVED_BAND_NOTE.format(day=_read_day(results))
     kind = results.saved_model_kind
     if kind is not None:
         model = config.MODEL_NAMES[kind]
         if model in columns:
+            if ctx.older:
+                return OLDER_MODEL_NOTE.format(day=_read_day(results), model=model)
             if results.saved_model_rules != config.MODEL_RULES_MINE:
                 return SAVED_MODEL_NOTE.format(model=model)
             return (SAVED_RULES_NOTE_HERE if row_set == config.MODEL_ROW_SET_RULES
@@ -1583,7 +1626,7 @@ def _view_notes(ctx: _Build, view: Any) -> str:
         money = MONEY_ROWS_FIXED
     return "".join(_note(text) for text in (
         how, money, counted, _settings_note(ctx.results),
-        _saved_note(ctx.results, view.columns, view.row_set),
+        _saved_note(ctx, view.columns, view.row_set),
         TBILL_NET if rates else TBILL_NONE))
 
 
@@ -1628,7 +1671,7 @@ def _column_style(column: str) -> tuple[str, str]:
     """
     for kind, name in config.MODEL_NAMES.items():
         if name == column:
-            return _KIND_COLORS[kind], "solid"
+            return _KIND_COLORS.get(kind, _OTHER_KIND_COLOR), "solid"
     return _SAVED_COLOR, "dash"
 
 
@@ -1720,7 +1763,7 @@ def _charts_block(ctx: _Build, start: date, row_sets: tuple, shown: bool) -> tup
         money, percent, skipped = [], [], []
         for column, dates, values in _equity_lines(_money_points(ctx, view, start)):
             color, dash = _column_style(column)
-            name = _plot_text(column + SAVED_MARK if column == marked else column)
+            name = _plot_text(column + ctx.mark if column == marked else column)
             line = {"color": color, "dash": dash, "width": 2}
             money.append(go.Scatter(x=dates, y=values, mode="lines", name=name, line=line,
                                     hovertemplate=_MONEY_FORMAT))
@@ -2208,10 +2251,13 @@ def _choices_section(ctx: _Build, reg: _Reg) -> str:
         reg (_Reg): Unused: the section has no menu.
 
     Returns:
-        str: HTML for the body: a note and a table of the choices.
+        str: HTML for the body: a note, a table of the choices, and the
+            command that trains only what changed.
     """
-    return _note(CHOICES_LEAD) + _table(
-        CHOICES_HEADERS, [list(row) for row in _choices_compared(ctx.results)])
+    return (_note(CHOICES_LEAD)
+            + _table(CHOICES_HEADERS, [list(row) for row in _choices_compared(ctx.results)])
+            + _note(CHOICES_COMMAND)
+            + f'<pre class="command">{_esc(config.NEW_MODELS_COMMAND)}</pre>')
 
 
 # ── Accuracy tests ──
@@ -2501,7 +2547,7 @@ def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
             figures = [_real(value) for value in piece]
             if None not in figures:
                 points.append(figures)
-        color = _KIND_COLORS[kind]
+        color = _KIND_COLORS.get(kind, _OTHER_KIND_COLOR)
         traces.append(go.Scatter(
             x=[point[0] for point in points], y=[point[1] for point in points],
             mode="lines+markers", name=_plot_text(config.MODEL_NAMES[kind]),
@@ -2882,6 +2928,30 @@ def _settings_tag(record: dict | None) -> str:
             f'content="{_esc(json.dumps(record))}">')
 
 
+def what_failed(page: str) -> str | None:
+    """
+    Find what a page this module built says it could not show, if anything.
+
+    build_model_page never raises: it writes the reason on the page instead.
+    A caller that must not replace a good page with such a one asks here.
+
+    Args:
+        page (str): The page's HTML.
+
+    Returns:
+        str | None: The first such sentence, or that the page shows no results;
+            None when everything is there.
+    """
+    for sentence in (PAGE_FAILED, BAD_SHAPE, SECTION_FAILED, CHARTS_FAILED):
+        # As the page holds it: escaped, with its blanks filled. A "<" opens a tag there
+        pattern = re.sub(r"\\\{\w+\\\}", "[^<]*", re.escape(_esc(sentence)))
+        found = re.search(pattern, page)
+        if found:
+            return html.unescape(found.group(0))
+    # The hidden tag holds null only on a page without results
+    return NO_RESULTS if _settings_tag(None) in page else None
+
+
 def _page_html(body: str, *, facts: str = "", script: str = "", plotly: bool = False,
                record: dict | None = None) -> str:
     """
@@ -2989,7 +3059,8 @@ def _tested_months(results: Any) -> list[date]:
 
 
 def _render(results: Any, risk_free: Any, reports: Path | None,
-            settings_used: Mapping[str, str] | None = None) -> str:
+            settings_used: Mapping[str, str] | None = None, note: str = "",
+            live_model_older: bool = False) -> str:
     """
     Draw the whole page from results.
 
@@ -2998,6 +3069,8 @@ def _render(results: Any, risk_free: Any, reports: Path | None,
         risk_free (Any): The treasury.RiskFreeRates, or None.
         reports (Path | None): The accuracy test's folder, or None.
         settings_used (Mapping[str, str] | None): As for build_model_page.
+        note (str): As for build_model_page.
+        live_model_older (bool): As for build_model_page.
 
     Returns:
         str: The page's HTML: a message for no results, or for results whose
@@ -3018,13 +3091,13 @@ def _render(results: Any, risk_free: Any, reports: Path | None,
     except Exception:
         logging.warning("Models page: plotly could not be imported", exc_info=True)
     ctx = _Build(results=results, risk_free=risk_free, go=go, starts=_tested_months(results),
-                 reports=reports)
+                 reports=reports, older=live_model_older)
     reg = _Reg()
     body = "".join(_section_html(section, ctx, reg) for section in _SECTIONS
                    if ctx.starts or section.without_views)
     if ctx.starts:
         # Above every figure, since it says they are not about today's settings
-        body = _stale_note(results) + body
+        body = (_note(note) if note else "") + _stale_note(results) + body
     read_on = results.saved_read_on
     # What the live dashboard compares with the settings saved when it is looked at
     record = {"read_on": _full_day_text(read_on) if _is_day(read_on) else "",
@@ -3068,7 +3141,8 @@ def _write_page(out: Path, text: str) -> Path:
 def build_model_page(results: "backtester.ModelResults | None", *,
                      risk_free_rates: "treasury.RiskFreeRates | None",
                      out_path: Path | str, reports_dir: Path | None = None,
-                     settings_used: Mapping[str, str] | None = None) -> Path | None:
+                     settings_used: Mapping[str, str] | None = None, note: str = "",
+                     live_model_older: bool = False) -> Path | None:
     """
     Build the Models page from the models' results and write it.
 
@@ -3099,6 +3173,12 @@ def build_model_page(results: "backtester.ModelResults | None", *,
             None (default) when none were saved. The page keeps them in a
             hidden tag, so the live dashboard can say when the settings saved
             later are different.
+        note (str): A line at the top of the page, for results some of whose
+            models are newer than the rest; "" (default) shows none.
+        live_model_older (bool): Whether the saved settings trade an older
+            version of their model than the one these results hold; the page
+            then says so, with the day the settings were read, in place of
+            its "(saved)" marks.
 
     Returns:
         Path | None: The page's path, or None when it could not be written.
@@ -3106,7 +3186,8 @@ def build_model_page(results: "backtester.ModelResults | None", *,
     out: Path | None = None
     try:
         out = Path(out_path)
-        text = _render(results, risk_free_rates, reports_dir, settings_used)
+        text = _render(results, risk_free_rates, reports_dir, settings_used, note,
+                       live_model_older)
     except Exception as exc:
         logging.warning("Models page: the page could not be put together", exc_info=True)
         if out is None:

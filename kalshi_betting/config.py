@@ -1307,6 +1307,25 @@ PAIR_PAGE_TOP_TAGS = 25
 # estimate: the 365-day page's Sell select at under an hour).
 DASHBOARD_BUILD_STALE_SECONDS = 2 * 86_400
 
+# ── One backtest command at a time, and the update of only the models ─────────
+
+# The file every backtest command in this checkout keeps locked while it runs
+# (backtest.main, through run_lock.py): a full run, --pair-data-only,
+# --dashboard-only and --new-models-only all write the same results, so two at
+# once could undo each other. In the checkout, since each has results of its
+# own. Read when used, so tests move it.
+BACKTEST_LOCK_FILE = PROJECT_ROOT / ".backtest.lock"
+# What to type to rerun the backtest for only the models that changed; the
+# Models page shows it, to copy.
+NEW_MODELS_COMMAND = "python3 -m kalshi_betting.backtest --new-models-only"
+# The folder that command prepares its files in before it swaps them into place,
+# in the checkout's own folder so that a swap is a rename.
+NEW_MODELS_DIRNAME = ".new-models"
+# It needs this much free disk, in GB (10^9 bytes): a second copy of the forecasts
+# file (under 1 GB in December 2026) and of the saved backtest, both pages, and
+# room for the new files beside the page.
+NEW_MODELS_MIN_FREE_GB = 3
+
 # The file in PROJECT_ROOT (gitignored) where every full backtest run saves
 # what it hands the dashboard, right after the sweep: the BacktestSweep, the
 # start date, the starting balance and where it came from, Kalshi's /series
@@ -6825,7 +6844,8 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
     back into that file's pin, to list the files its Model menu offers and
     to check that a pin is exactly one of its entries, and once for each
     load of its Scheduler tab while the saved defaults hold a model; each
-    check_model_pin call the server makes reads it once more.
+    check_model_pin call the server makes reads it once more. new_models.py
+    reads it to name the models trained since the last full backtest.
 
     Returns:
         tuple[ModelEntry, ...]: The entries, the most recently trained first

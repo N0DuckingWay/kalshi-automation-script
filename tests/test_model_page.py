@@ -1937,7 +1937,7 @@ class TestNeverRaises:
 
     def test_a_failure_in_the_whole_build_gives_a_page_that_says_so(self, tmp_path, monkeypatch,
                                                                     caplog):
-        def boom(results, risk_free, reports, settings_used):
+        def boom(*_args):
             raise RuntimeError("nothing works")
         monkeypatch.setattr(model_page, "_render", boom)
         with caplog.at_level(logging.WARNING):
@@ -1945,6 +1945,65 @@ class TestNeverRaises:
         assert "The page could not be put together (RuntimeError: nothing works)." in \
             _visible_text(page)
         assert len(_warnings(caplog)) == 1
+
+
+# ─── Results some of whose models are newer than the rest ─────────────────────
+
+_NEWER = "Neural network retrained December 26. Everything else is from the full run of December 25."
+
+
+class TestModelsBroughtUpToDate:
+    """A page whose results were brought up to date says so at the top, and
+    never marks a newer version of the saved model as the one those settings trade."""
+
+    @staticmethod
+    def _page(tmp_path, saved: str, **options) -> str:
+        """A page of results, built with the options of a saved run that was updated."""
+        out = tmp_path / "x.html"
+        assert model_page.build_model_page(fx.model_results(saved=saved), risk_free_rates=None,
+                                           out_path=out, **options) == out
+        return out.read_text(encoding="utf-8")
+
+    def test_the_line_stands_above_every_figure_and_only_when_there_is_one(self, tmp_path):
+        without = self._page(tmp_path, "band")
+        page = self._page(tmp_path, "band", note=_NEWER)
+        line = f'<p class="note">{_NEWER}</p>'
+        assert page.count(line) == 1 and page.replace(line, "") == without
+        text = _visible_text(page)
+        assert text.index(_NEWER) < text.index("Models and your saved settings")
+
+    @pytest.mark.parametrize("saved", ["model", "my_rules"])
+    def test_an_older_saved_model_is_never_marked_saved(self, tmp_path, saved):
+        usual = self._page(tmp_path, saved)
+        page = self._page(tmp_path, saved, live_model_older=True)
+        # Every place the usual page has the mark (tables, charts and the
+        # tables under the saved settings' own rules) says older instead
+        marks = usual.count("XGBoost (saved)")
+        assert marks > 0 and "XGBoost (saved)" not in page
+        assert page.count("XGBoost (older version saved)") == marks
+        lines = usual.count(model_page.SAVED_TRADES_MODEL)
+        assert lines > 0 and model_page.SAVED_TRADES_MODEL not in page
+        assert page.count("Your saved settings, read Dec 17, trade an older version<") == lines
+
+    @pytest.mark.parametrize("saved", ["model", "my_rules"])
+    def test_the_sentence_under_every_table_says_so_too(self, tmp_path, saved):
+        usual = unescape(self._page(tmp_path, saved))
+        page = unescape(self._page(tmp_path, saved, live_model_older=True))
+        usual_notes = [note.format(model="XGBoost") for note in (
+            model_page.SAVED_MODEL_NOTE, model_page.SAVED_RULES_NOTE,
+            model_page.SAVED_RULES_NOTE_HERE)]
+        said = sum(usual.count(note) for note in usual_notes)
+        assert said > 0 and not any(note in page for note in usual_notes)
+        assert page.count(model_page.OLDER_MODEL_NOTE.format(day="Dec 17", model="XGBoost")) == said
+
+    def test_a_kind_with_no_colour_of_its_own_still_draws(self, tmp_path, monkeypatch):
+        usual = self._page(tmp_path, "band")
+        colors = dict(model_page._KIND_COLORS)
+        xgboost = colors.pop("xgboost")
+        monkeypatch.setattr(model_page, "_KIND_COLORS", colors)
+        page = self._page(tmp_path, "band")
+        assert xgboost in usual and model_page._OTHER_KIND_COLOR not in usual
+        assert page == usual.replace(xgboost, model_page._OTHER_KIND_COLOR)
 
 
 # ─── Training choices ─────────────────────────────────────────────────────────
@@ -1985,7 +2044,8 @@ class TestTrainingChoices:
         page = _build(tmp_path / "x.html", fx.model_results(saved="band"))
         assert [one for one in self._choices(page) if one[1] != one[2]] == [[row, then, now]]
         text = _visible_text(page)
-        assert f"models were trained: {row}, was “{then}”, now “{now}”. Run a full" in text
+        assert f"models were trained: {row}, was “{then}”, now “{now}”. Run the command "\
+            "under Training choices" in text
         # Above every figure
         assert text.index(_STALE) < text.index("Models and your saved settings")
 
@@ -2000,6 +2060,13 @@ class TestTrainingChoices:
         # Trained that way too, there is nothing to warn about
         results.changes = ("sized_to_events",)
         assert _STALE not in _visible_text(_build(tmp_path / "y.html", results))
+
+    def test_the_command_that_trains_only_what_changed_is_shown_to_copy(self, pages):
+        section = _section(pages["band"], "choices")
+        assert (f'<pre class="command">{config.NEW_MODELS_COMMAND}</pre>') in section
+        assert model_page.CHOICES_COMMAND in [unescape(note) for note in _notes(section)]
+        # One click selects the whole line
+        assert ".command {" in pages["band"] and "user-select: all" in pages["band"]
 
     def test_every_row_weight_has_its_words(self):
         assert tuple(config.MODEL_ROW_WEIGHT_NOTES) == config.MODEL_ROW_WEIGHT_CHOICES
@@ -2211,7 +2278,7 @@ class TestIsolation:
                               text=True)
         assert done.returncode == 0, done.stdout + done.stderr
 
-    def test_only_the_backtest_may_import_it(self):
+    def test_only_the_backtest_and_its_update_may_import_it(self):
         package = Path(model_page.__file__).parent
         importers = set()
         for path in package.glob("*.py"):
@@ -2223,8 +2290,9 @@ class TestIsolation:
                     named = [*named, node.module]
                 if any(name.split(".")[-1] == "model_page" for name in named):
                     importers.add(path.name)
-        # The backtest builds the page after each run, and no other module imports it
-        assert importers == {"backtest.py"}, importers
+        # The backtest builds the page after each run; its update for changed models
+        # asks whether the page it built shows everything. No other module imports it
+        assert importers == {"backtest.py", "new_models.py"}, importers
 
 
 # ─── Files and constants ──────────────────────────────────────────────────────

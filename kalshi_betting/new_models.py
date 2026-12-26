@@ -17,7 +17,9 @@ Purpose:
 Dependencies:
     Imports backtest.py (the saved run's reader and the check of the
     simulator's code), backtester.py (the functions that replay and score the
-    models), dashboard.py (how the page packs its data), model_lab.py (the
+    models), dashboard.py (how the page packs its data), model_page.py (what
+    the Models page says it could not draw), resume.py (the name of a stopped
+    build's folder), step_log.py (timed steps in the log), model_lab.py (the
     training, and the forecasts file it leaves), pair_db.py (the pair
     database), treasury.py (the T-bill rates' form) and config.py. It is
     imported by backtest.py alone, only when --new-models-only is given.
@@ -32,21 +34,30 @@ Notes:
 """
 import ast
 import base64
+import contextlib
 import dataclasses
 import gzip
 import itertools
 import json
 import logging
+import os
+import platform
+import re
+import shutil
 import sqlite3
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from . import backtest, backtester, config, dashboard, model_lab, pair_db
+from . import backtest, backtester, config, dashboard, model_lab, model_page, pair_db
+from .resume import KEPT_PREFIX
+from .step_log import log_step
 from .treasury import SOURCE_CACHE, SOURCE_UNAVAILABLE, RiskFreeRates
 
 # What a refusal tells the reader to do next (_Refused.fix)
@@ -60,6 +71,11 @@ _BLOCK_ID = "dash-data"
 _BLOCK_HEAD, _BLOCK_TAIL = dashboard._packed_element(_BLOCK_ID, "|").split("|")
 # The page's own chunk (its run's trades), the one chunk the page itself holds
 _OWN_CHUNK_HEAD = dashboard._packed_element("dash-chunk-0", "|").split("|")[0]
+
+# A file beside the page (dashboard._chunk_file), with its number
+_CHUNK_NAME = re.compile(r"chunk-([0-9]+)\.js")
+# The line that names the models newer than the rest of the page (dashboard.models_note_html)
+_NOTE_LINE = re.compile(r'<p id="models-note"[^\n]*</p>\n')
 
 # The statements of config.py that list the kinds of model by name, and those
 # that list the changes to training by name. Adding a name to one of them
@@ -517,6 +533,25 @@ def check_page_is_the_runs(saved: SavedRun, page: Page) -> None:
                       f"{', '.join(wrong)} differ.", FIX_REBUILD)
 
 
+def holds_the_runs_forecasts(saved: SavedRun, path: Path) -> bool:
+    """
+    Tell whether a forecasts file is the one the saved run's training left.
+
+    Args:
+        saved (SavedRun): The saved run.
+        path (Path): The file.
+
+    Returns:
+        bool: Whether it holds the forecasts of exactly the saved run's
+            models; False for a missing or damaged file.
+    """
+    wanted = {kind: (file, digest) for kind, file, digest, *_ in saved.models.final_models}
+    try:
+        return model_lab.forecasts_belong_to(path)[0] == wanted
+    except (model_lab.ModelLabError, sqlite3.Error):
+        return False
+
+
 def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> Path:
     """
     Find the forecasts file that holds the saved run's models, and check the pair database with it.
@@ -536,21 +571,11 @@ def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> Pat
         Refused: If none is the saved run's, or the pair database was built
             again since.
     """
-    wanted = {kind: (file, digest) for kind, file, digest, *_ in saved.models.final_models}
-    found = None
-    for path in files:
-        try:
-            # A missing or damaged file is simply not the one
-            models, built_at = model_lab.forecasts_belong_to(path)
-        except (model_lab.ModelLabError, sqlite3.Error):
-            continue
-        if models == wanted:
-            found = path
-            break
+    found = next((path for path in files if holds_the_runs_forecasts(saved, path)), None)
     if found is None:
         raise Refused("The models' forecasts on this computer belong to another run than the "
                       "saved backtest.")
-    if pair_data_facts(pair_data)["built_at"] != built_at:
+    if pair_data_facts(pair_data)["built_at"] != model_lab.forecasts_belong_to(found)[1]:
         raise Refused("The pair database was built again since the saved backtest.")
     return found
 
@@ -1013,6 +1038,12 @@ def check_same_page_code(saved: SavedRun, page: Page, kind: str) -> None:
     if filter_bar(saved, page, page.block) not in page.text or dashboard._FILTER_JS not in page.text:
         raise Refused("The backtest page was built by other code: its filter bar is drawn "
                       "differently now.", FIX_REBUILD)
+    # The comparison of the two rankings is drawn again only after the live model is retrained
+    ranking = "" if saved.sweep.live_model is None else dashboard._section_ranking_replays(
+        saved.sweep, risk_free=page.risk_free)
+    if ranking not in page.text:
+        raise Refused("The backtest page was built by other code: its comparison of the two "
+                      "rankings is drawn differently now.", FIX_REBUILD)
 
 
 def filter_bar(saved: SavedRun, page: Page, block: dict) -> str:
@@ -1065,13 +1096,13 @@ class Checked:
     built_at: str
 
 
-def starting_checks(saved_file: Path, page_file: Path, pair_data: Path,
+def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
                     forecasts: Iterable[Path]) -> Checked:
     """
     Make every check that comes before any training. Nothing is changed.
 
     Args:
-        saved_file (Path): The saved backtest.
+        saved (SavedRun): The saved backtest (load_saved_run, the first check).
         page_file (Path): The backtest page.
         pair_data (Path): The pair database.
         forecasts (Iterable[Path]): Where the saved run's forecasts file may
@@ -1083,7 +1114,6 @@ def starting_checks(saved_file: Path, page_file: Path, pair_data: Path,
     Raises:
         Refused: At the first check that fails.
     """
-    saved = load_saved_run(saved_file)
     page = open_page(page_file)
     check_page_is_the_runs(saved, page)
     found = forecasts_of(saved, forecasts, pair_data)
@@ -1112,20 +1142,6 @@ class Update:
     """
     changed: tuple[str, ...]
     sweep: backtester.BacktestSweep
-
-
-def _names(kinds: Iterable[str]) -> str:
-    """
-    Name some kinds of model in a sentence.
-
-    Args:
-        kinds (Iterable[str]): The kinds.
-
-    Returns:
-        str: Such as "Logit, XGBoost and Neural network".
-    """
-    names = [config.MODEL_NAMES[kind] for kind in kinds]
-    return " and ".join(filter(None, (", ".join(names[:-1]), names[-1]))) if names else ""
 
 
 def train_again(checked: Checked) -> model_lab.TrainingRun:
@@ -1199,7 +1215,7 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     if not changed:
         return None
     logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
-                 _names(changed))
+                 backtest.join_names([config.MODEL_NAMES[kind] for kind in changed]))
     after = results_for(saved, pairs, run)
     if after is None:
         raise Refused("The new results could not be worked out; the log says why.", FIX_NOTHING)
@@ -1218,5 +1234,495 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
             start_date=pairs.family.start_date, initial_balance=pairs.family.initial_balance,
             end_date=backtester._curve_end_date(sweep.primary), run_k=sweep.primary.k,
             series_categories=saved.inputs["series_categories"])
+        if ranking is None:
+            raise Refused("The comparison of the two rankings could not be worked out again; "
+                          "the log says why.", FIX_NOTHING)
     # Everything else is the saved run's own, K by days' four results among it
     return Update(changed=changed, sweep=replace(sweep, models=after, ranking_replays=ranking))
+
+
+# ── The page, with the new results in it ───────────────────────────────────────
+
+def add_model_files(saved: SavedRun, page: Page, changed: Iterable[str]
+                    ) -> tuple[dict[str, list], list[Path]]:
+    """
+    Write the changed models' results as new files beside the page.
+
+    Each file is numbered above every file the page already uses, so nothing
+    shows them until the page names them, and none the page reads is touched.
+
+    Args:
+        saved (SavedRun): The run with its new results in place.
+        page (Page): The page.
+        changed (Iterable[str]): The kinds of model whose results are new.
+
+    Returns:
+        tuple[dict[str, list], list[Path]]: For each kind, the numbers of its
+            files by size cap and Rebalance choice, as the page's data block
+            lists them (its "grid_model"); and the files.
+
+    Raises:
+        Refused: If the page has no place for a result.
+        OSError: If a file cannot be written; none of them is left then.
+    """
+    changed = frozenset(changed)
+    used = [number for rows in page.block["grid_model"].values() for cell in rows if cell
+            for number in cell.values()]
+    used += [int(name[1]) for name in map(_CHUNK_NAME.fullmatch, os.listdir(page.folder)) if name]
+    first = max(used) + 1
+    packer = page_packer(saved, page)
+    # As if every file there were packed already, so each new one gets the next number
+    packer.chunks = [None] * first
+    replays = {key: point for key, point in saved.models.cap_replays.items() if key[0] in changed}
+    rows = packer.pack_models(replace(saved.models, cap_replays=replays),
+                              packer.axis[-1] if len(packer.axis) else None)
+    old = page.block["grid_model"]
+    choices = [[None if cell is None else list(cell) for cell in one] for one in old.values()][0]
+    if rows is None or any([None if cell is None else list(cell) for cell in one] != choices
+                           for one in rows.values()):
+        raise Refused("The new results do not fit the page's menus, for example because a model "
+                      "now buys in a category the page does not list; the log says more.")
+    files = [dashboard._chunk_file(page.folder, number)
+             for number in range(first, len(packer.chunks))]
+    try:
+        for number in range(first, len(packer.chunks)):
+            dashboard._write_chunk_file(page.folder, number, packer.chunks[number])
+    except BaseException:
+        _delete(files)
+        raise
+    return rows, files
+
+
+def _delete(files: Iterable[Path]) -> None:
+    """
+    Delete some files, those already gone included.
+
+    Args:
+        files (Iterable[Path]): The files.
+    """
+    for path in files:
+        path.unlink(missing_ok=True)
+
+
+def new_block(page: Page, models: backtester.ModelResults, rows: Mapping[str, list]) -> dict:
+    """
+    Bring the page's data block up to date: which files hold which model's results.
+
+    Args:
+        page (Page): The page.
+        models (backtester.ModelResults): The new results.
+        rows (Mapping[str, list]): The changed kinds' files (add_model_files).
+
+    Returns:
+        dict: The new block. Everything that is not about the models is the
+            page's own.
+    """
+    block = page.block
+    grid = {**block["grid_model"], **rows}
+    # The final file of each model, and which kind each known file is of: the bar
+    # tells a saved model's kind from this list, so files of earlier runs stay on it
+    files = dashboard._model_files(models)
+    return {
+        **block,
+        "grid_model": {kind: grid[kind] for kind in config.MODEL_FILE_KINDS if kind in grid},
+        "model_kinds": [kind for kind in config.MODEL_FILE_KINDS if kind in grid],
+        "model_digest": files["model_digest"],
+        "model_known": dict(sorted({**block["model_known"], **files["model_known"]}.items())),
+        # A kind added since has a name the page does not know yet
+        "text": {**block["text"], "sync_model_names": dict(config.MODEL_NAMES)}}
+
+
+def _replaced(text: str, old: str, new: str, what: str) -> str:
+    """
+    Replace the one place a page holds a piece of text.
+
+    Args:
+        text (str): The page.
+        old (str): The piece.
+        new (str): What goes there.
+        what (str): What the piece is, for the refusal.
+
+    Returns:
+        str: The new page.
+
+    Raises:
+        Refused: If the piece is not there exactly once.
+    """
+    if text.count(old) != 1:
+        raise Refused(f"The backtest page was built by other code: {what} is written "
+                      "differently now.", FIX_REBUILD)
+    return text.replace(old, new)
+
+
+def new_page(before: SavedRun, after: SavedRun, page: Page, rows: Mapping[str, list]) -> str:
+    """
+    Write the page again with the new results in it, and nothing else changed.
+
+    Args:
+        before (SavedRun): The run as it was.
+        after (SavedRun): The run with its new results, and with the header
+            that names them.
+        page (Page): The page.
+        rows (Mapping[str, list]): The changed kinds' files (add_model_files).
+
+    Returns:
+        str: The new page's text.
+
+    Raises:
+        Refused: If a part to replace is not where today's code puts it.
+    """
+    block = new_block(page, after.models, rows)
+    text = page.text
+    # The line an earlier update left goes; this one names every newer model
+    text = _NOTE_LINE.sub("", text, count=1)
+    note = dashboard.models_note_html(backtest._models_note(after.header))
+    text = _replaced(text, filter_bar(before, page, page.block),
+                     note + filter_bar(after, page, block), "its filter bar")
+    if after.sweep.ranking_replays is not before.sweep.ranking_replays:
+        # The comparison of the two rankings, made with the live model that was retrained
+        old, new = (dashboard._section_ranking_replays(run.sweep, risk_free=page.risk_free)
+                    for run in (before, after))
+        text = _replaced(text, old, new, "its comparison of the two rankings")
+    packed = _between(text, _BLOCK_HEAD, _BLOCK_TAIL)
+    return _replaced(text, _BLOCK_HEAD + packed + _BLOCK_TAIL,
+                     dashboard._packed_json_script(_BLOCK_ID, block), "its data")
+
+
+# ── Swapping the new files in ──────────────────────────────────────────────────
+
+# The three files an update replaces, in the order it replaces them: the saved
+# run first, since the page can always be rebuilt from it
+_SWAPPED = (config.BACKTEST_SWEEP_FILENAME, config.DASHBOARD_FILENAME,
+            config.MODEL_PAGE_FILENAME)
+# What the work folder holds beside them: the record of a swap under way, and a
+# second name of the saved run's forecasts, which training replaces
+_RECORD_NAME = "swap.json"
+_FORECASTS_NAME = config.MODEL_PREDICTIONS_FILENAME
+
+
+def _hash_of(path: Path) -> str | None:
+    """
+    The SHA-256 of a file.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        str | None: 64 hex digits; None when there is no such file.
+    """
+    try:
+        return model_lab._sha256_of(path)
+    except FileNotFoundError:
+        return None
+
+
+def swap_in(root: Path, work: Path, page_folder: Path, before: Mapping[str, str | None]) -> None:
+    """
+    Put the three new files in place of the old ones, so that a stop part way can be finished.
+
+    A record of what each file was and becomes is written first. If the
+    computer stops between two renames, finish_swap completes them at the
+    next start.
+
+    Args:
+        root (Path): The repository's folder, where the three files are.
+        work (Path): The folder that holds the new ones, under the same names.
+        page_folder (Path): The page's folder of files.
+        before (Mapping[str, str | None]): What each of the three was when
+            this update began (_hash_of).
+
+    Raises:
+        Refused: If one of the three changed since; nothing is replaced then.
+        OSError: If the record or a file cannot be written.
+    """
+    changed = [name for name in _SWAPPED if _hash_of(root / name) != before[name]]
+    if changed:
+        raise Refused(f"{' and '.join(changed)} changed while this ran, so the new results were "
+                      "not added.", FIX_WAIT)
+    record = {"folder": page_folder.name,
+              "files": {name: [before[name], _hash_of(work / name)] for name in _SWAPPED}}
+    draft = work / f"{_RECORD_NAME}.tmp"
+    draft.write_text(json.dumps(record), encoding="utf-8")
+    os.replace(draft, work / _RECORD_NAME)
+    _finish(root, work, record)
+
+
+def _finish(root: Path, work: Path, record: dict) -> None:
+    """
+    Make the renames a record still asks for, then clear the work folder.
+
+    Args:
+        root (Path): The repository's folder.
+        work (Path): The work folder.
+        record (dict): The record (swap_in).
+    """
+    for name, (_, after) in record["files"].items():
+        if _hash_of(root / name) != after:
+            os.replace(work / name, root / name)
+    # The record goes first: what is left without it is only ever cleared
+    _delete([work / _RECORD_NAME, *(work / name for name in _SWAPPED), work / _FORECASTS_NAME])
+
+
+def finish_swap(root: Path, work: Path, builds: Path) -> bool:
+    """
+    Finish a swap an earlier update was stopped in, if it can be done safely, or forget it.
+
+    It is finished only when each of the three files is still what the record
+    says it was or becomes, every file not yet replaced has its whole new one
+    waiting, and the page's folder is still there. A newer full backtest
+    fails the first test, so it is never replaced.
+
+    Args:
+        root (Path): The repository's folder.
+        work (Path): The work folder.
+        builds (Path): The folder of every page build's files.
+
+    Returns:
+        bool: Whether a swap was finished.
+    """
+    waiting = [work / name for name in _SWAPPED]
+    try:
+        record = json.loads((work / _RECORD_NAME).read_text(encoding="utf-8"))
+        sums = {name: tuple(record["files"][name]) for name in _SWAPPED}
+        whole = (builds / record["folder"]).is_dir()
+    except FileNotFoundError:
+        # An update that stopped before its swap: its files are only drafts
+        _delete([work / f"{_RECORD_NAME}.tmp", *waiting])
+        return False
+    except (ValueError, KeyError, TypeError):
+        sums, whole = {}, False
+    for name, (was, becomes) in sums.items():
+        now = _hash_of(root / name)
+        whole = whole and (now == becomes
+                           or (now == was and _hash_of(work / name) == becomes))
+    if not whole:
+        logging.warning("An earlier update was stopped while it replaced its files, and they "
+                        "have changed since, so what it left is deleted")
+        _delete([work / _RECORD_NAME, *waiting])
+        return False
+    _finish(root, work, record)
+    logging.info("Finished the update that was stopped while it replaced its files")
+    return True
+
+
+# ── The whole update ───────────────────────────────────────────────────────────
+
+def refuse_unfinished_builds(saved_file: Path, builds: Path) -> None:
+    """
+    Refuse while the page is being built, or a build of it from the saved run was stopped.
+
+    Args:
+        saved_file (Path): The saved run.
+        builds (Path): The folder of every page build's files.
+
+    Raises:
+        Refused: Saying which.
+    """
+    # The finished work of a stopped build carries the saved run's own mark (resume.open_kept)
+    kept = f"{KEPT_PREFIX}{(_hash_of(saved_file) or '')[:16]}-"
+    now = time.time()
+    for folder in sorted(builds.iterdir()) if builds.is_dir() else ():
+        if folder.name.startswith(kept):
+            raise Refused("A build of the backtest page from the saved run was stopped before it "
+                          "finished.", FIX_REBUILD)
+        name = folder.name.removeprefix(dashboard._PARKING_PREFIX)
+        if name == folder.name and not (folder / dashboard._BUILD_WRITING).exists():
+            continue
+        # The page's own test of whether the process a folder is named after still
+        # runs, which reads the name a parking folder has
+        if not dashboard._parking_abandoned(
+                folder.with_name(dashboard._PARKING_PREFIX + name), now):
+            raise Refused("The backtest page is being built right now.", FIX_WAIT)
+
+
+def new_header(saved: SavedRun, changed: Iterable[str], today: date) -> dict:
+    """
+    Write the saved run's first line again: today's check of the code, and which models are newer.
+
+    The full run's own date stays. The check has to be today's: names added
+    to config.py's lists since would otherwise stop --dashboard-only.
+
+    Args:
+        saved (SavedRun): The run as it was.
+        changed (Iterable[str]): The kinds whose results are new.
+        today (date): The day they were added.
+
+    Returns:
+        dict: The new line.
+    """
+    parts = dict(backtest._loaded_simulator_fingerprint())
+    newer = {kind: [today.isoformat(),
+                    backtest._RETRAINED if kind in saved.kinds else backtest._ADDED]
+             for kind in changed}
+    return {**saved.header, "fingerprint": backtest._fingerprint_of(parts),
+            "fingerprint_parts": parts, "python": platform.python_version(),
+            backtest._MODELS_UPDATED: {**saved.header.get(backtest._MODELS_UPDATED, {}), **newer}}
+
+
+def publish(checked: Checked, update: Update, root: Path, work: Path,
+            before: Mapping[str, str | None], today: date) -> dict:
+    """
+    Add the new results to the page, the Models page and the saved run.
+
+    Args:
+        checked (Checked): The saved run (starting_checks).
+        update (Update): Its new results (bring_up_to_date).
+        root (Path): The repository's folder.
+        work (Path): The work folder.
+        before (Mapping[str, str | None]): As for swap_in.
+        today (date): The day the pages name.
+
+    Returns:
+        dict: The saved run's new first line.
+
+    Raises:
+        Refused, OSError: If anything stops it; the three files are then as
+            they were, unless it was stopped between their renames.
+    """
+    page, saved = checked.page, checked.saved
+    header = new_header(saved, update.changed, today)
+    after = SavedRun(header=header, inputs={**saved.inputs, "sweep": update.sweep},
+                     since=CodeSince())
+    rows, files = add_model_files(after, page, update.changed)
+    try:
+        with log_step("Writing the updated pages and saved run"):
+            (work / config.DASHBOARD_FILENAME).write_text(new_page(saved, after, page, rows),
+                                                          encoding="utf-8")
+            # The Models page, as a full backtest draws it, from the page's own T-bill rates
+            models_page = backtest._build_models_page(
+                after.inputs, risk_free=page.risk_free, header=header,
+                out_path=work / config.MODEL_PAGE_FILENAME)
+            missing = ("it could not be written" if models_page is None else
+                       model_page.what_failed(models_page.read_text(encoding="utf-8")))
+            if missing:
+                raise Refused(f"The Models page could not be drawn again: {missing}", FIX_NOTHING)
+            backtest._write_saved_run(work / config.BACKTEST_SWEEP_FILENAME, header, after.inputs)
+        swap_in(root, work, page.folder, before)
+    except BaseException:
+        # Once the record is there, the swap may have begun and the page may name them
+        if not (work / _RECORD_NAME).exists():
+            _delete(files)
+        raise
+    return header
+
+
+def _unlisted_models(saved: SavedRun) -> list[str]:
+    """
+    Name the models trained since the saved run whose results no page shows.
+
+    Args:
+        saved (SavedRun): The saved run.
+
+    Returns:
+        list[str]: Their names. The Trading tab lists their files already.
+    """
+    shown = {digest for _, _, digest, *_ in saved.models.final_models}
+    ran = datetime.fromisoformat(saved.header["saved_at"])
+    kinds = {entry.kind for entry in config.read_model_manifest()
+             if entry.digest not in shown and entry.trained_at > ran}
+    return [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS if kind in kinds]
+
+
+def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool) -> Refused:
+    """
+    Add to a refusal what to do next, and what it leaves behind.
+
+    Args:
+        refused (Refused): The refusal.
+        saved (SavedRun | None): The saved run; None when it was refused itself.
+        trained (bool): Whether the models were trained before it.
+
+    Returns:
+        Refused: The whole message.
+    """
+    command = "python3 -m kalshi_betting.backtest"
+    parts = [str(refused), "Your saved backtest and its pages were not changed."]
+    if refused.fix == FIX_FULL_RUN:
+        start = f" --start-date {saved.header['start_date']}" if saved is not None else ""
+        parts.append(f"A full backtest is needed: {command}{start}")
+    elif refused.fix == FIX_REBUILD:
+        # A name added to a list since is the one difference that is safe to accept
+        added = saved is not None and saved.since != CodeSince()
+        parts.append(f"Rebuild the page first, then run this again: {command} --dashboard-only"
+                     + (" --accept-changed-simulator" if added else ""))
+    elif refused.fix == FIX_WAIT:
+        parts.append("Wait for it to finish, then run this again.")
+    names = _unlisted_models(saved) if trained and saved is not None else []
+    if names:
+        parts.append(f"The Trading tab now lists a new model file ({backtest.join_names(names)}) "
+                     "whose results no page shows: run this again before you choose it.")
+    return Refused("\n".join(parts), refused.fix)
+
+
+def run(today: date | None = None) -> str:
+    """
+    Bring the last full backtest up to date with the models that changed since.
+
+    The caller (backtest._update_models) holds the backtest commands' lock.
+    The page builds' own lock is held here too, to the end.
+
+    Args:
+        today (date | None): The day the pages name; None (default) is today.
+
+    Returns:
+        str: What was done, for the person who ran it.
+
+    Raises:
+        Refused: With the reason and what to do; the saved run and its pages
+            are as they were.
+    """
+    root = backtest.PROJECT_ROOT
+    work, builds = root / config.NEW_MODELS_DIRNAME, root / config.DASHBOARD_FILES_DIRNAME
+    saved_file, saved, trained = root / config.BACKTEST_SWEEP_FILENAME, None, False
+    kept, live = work / _FORECASTS_NAME, config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+    done = []
+    try:
+        with dashboard._builds_lock(builds) if builds.is_dir() else contextlib.nullcontext():
+            if finish_swap(root, work, builds):
+                done.append("The update that was stopped before is now finished: both tabs show "
+                            "its results.")
+            before = {name: _hash_of(root / name) for name in _SWAPPED}
+            with log_step("Reading the saved backtest"):
+                saved = load_saved_run(saved_file)
+            refuse_unfinished_builds(saved_file, builds)
+            free = shutil.disk_usage(root).free / 1e9
+            if free < config.NEW_MODELS_MIN_FREE_GB:
+                raise Refused(f"This needs {config.NEW_MODELS_MIN_FREE_GB} GB of free disk space, "
+                              f"and {free:.1f} GB is free. Free some, then run it again.",
+                              FIX_NOTHING)
+            if kept.exists() and not holds_the_runs_forecasts(saved, kept):
+                kept.unlink()
+            with log_step("Checking that today's code gives the saved results"):
+                checked = starting_checks(saved, root / config.DASHBOARD_FILENAME,
+                                          config.PAIR_DATA_FILE, (live, kept))
+            work.mkdir(exist_ok=True)
+            if not kept.exists():
+                # Training puts a new file in the live one's place; this name keeps the old
+                os.link(checked.forecasts, kept)
+            trained = True
+            with log_step("Training the models that changed"):
+                training = train_again(checked)
+            with log_step("Working out the new results"):
+                update = bring_up_to_date(checked, training)
+            if update is None:
+                _delete([kept])
+                return "\n".join([*done, "No model changed since the saved backtest, so there "
+                                  "was nothing to update."])
+            header = publish(checked, update, root, work, before, today or date.today())
+    except Refused as refused:
+        raise _with_advice(refused, saved, trained) from refused
+    except OSError as exc:
+        if (work / _RECORD_NAME).exists():
+            # Stopped between two renames, so the pages may already be of both kinds
+            raise Refused("The new results are ready, but not every file could be put in place "
+                          f"({exc}). Run this again to finish.", FIX_NOTHING) from exc
+        # The disk filled up, say
+        raise _with_advice(Refused(f"A file could not be read or written ({exc}).", FIX_NOTHING),
+                           saved, trained) from exc
+    done.append(f"{backtest._models_note(header)} The Backtest and Models tabs show the new "
+                "results.")
+    if backtest._live_model_is_older(header, update.sweep):
+        name = config.MODEL_NAMES[update.sweep.live_model[0]]
+        done.append(f"The live settings that backtest read trade an older {name} file. This "
+                    "changed no live setting: choose a model on the Trading tab to change it.")
+    return "\n".join(done)

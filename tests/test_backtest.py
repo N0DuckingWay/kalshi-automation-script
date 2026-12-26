@@ -113,6 +113,7 @@ import gzip
 import io
 import json
 import logging
+import os
 import pickle
 import re
 import sys
@@ -132,8 +133,10 @@ from kalshi_betting import (
     dashboard,
     model_lab,
     model_page,
+    new_models,
     pair_db,
     parallel,
+    run_lock,
 )
 from kalshi_betting.auth import AccountBalance
 from kalshi_betting.backtester import (
@@ -1814,7 +1817,9 @@ class TestModelsPage:
                           "out_path": tmp_path / config.MODEL_PAGE_FILENAME,
                           "reports_dir": tmp_path / config.MODEL_ACCURACY_TEST_DIRNAME,
                           # This sweep read no saved live settings
-                          "settings_used": None}
+                          "settings_used": None,
+                          # A full run's models are all its own
+                          "note": "", "live_model_older": False}
         assert kwargs["risk_free_rates"] is cli["risk_free"]
         messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
         written = messages.index(
@@ -4000,3 +4005,133 @@ class TestRebuildFromTheSavedSweep:
         assert ("kalshi_betting.config", "LiveSettings") in seed
         assert not allowed("kalshi_betting.config", "LiveSettings")
         assert not allowed("kalshi_betting.trader", "KTable")
+
+
+class TestNewModelsOnly:
+    """--new-models-only hands the work to new_models.run and does nothing else: no
+    fetch, no request, no other flag. new_models itself is tested in
+    test_new_models.py and test_new_models_update.py."""
+
+    @pytest.fixture
+    def update(self, monkeypatch):
+        """Stand in for new_models.run; the list holds one entry per call."""
+        calls = []
+
+        def run():
+            calls.append(run_lock.backtest_holder().what)
+            return "Logit retrained December 26."
+        monkeypatch.setattr(new_models, "run", run)
+        return calls
+
+    def test_it_runs_the_update_alone_and_says_what_was_done(self, cli, monkeypatch, capsys,
+                                                             caplog, update):
+        for name in ("keep_mac_awake", "log_free_disk"):
+            monkeypatch.setattr(backtest, name, lambda name=name: update.append(name))
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--new-models-only")
+        # Its command holds the lock, and its name, while it works
+        assert update == ["keep_mac_awake", "log_free_disk", config.NEW_MODELS_COMMAND]
+        assert capsys.readouterr().out == "Logit retrained December 26.\n"
+        assert "Logit retrained December 26." in caplog.text
+        assert "sweep_kwargs" not in cli and cli["pages"] == [] == cli["balance_reads"]
+        assert cli["training"] == [] == cli["pair_data"]
+
+    @pytest.mark.parametrize("argv", [
+        [action.option_strings[0], *([] if action.nargs == 0 else ["1"])]
+        for action in backtest._build_parser()._actions
+        if action.dest not in ("help", "new_models_only", "start_date", "rank_by")
+    ] + [["--start-date", "2025-01-01"], ["--rank-by", "expected"]], ids=lambda argv: argv[0])
+    def test_every_other_flag_is_refused(self, cli, monkeypatch, capsys, update, argv):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--new-models-only", *argv)
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "cannot be used with --new-models-only" in err and argv[0] in err
+        assert update == []
+
+    def test_a_refusal_exits_2_with_its_reason(self, cli, monkeypatch, capsys, caplog):
+        def refuse():
+            raise new_models.Refused("The reason.\nWhat to do.")
+        monkeypatch.setattr(new_models, "run", refuse)
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--new-models-only")
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == "backtest: The reason.\nWhat to do.\n"
+        assert "The reason." in caplog.text
+
+
+class TestOneBacktestCommandAtATime:
+    """Every backtest command holds one lock for as long as it runs."""
+
+    @pytest.mark.parametrize("argv", [[], ["--pair-data-only"], ["--dashboard-only"],
+                                      ["--new-models-only"]], ids=lambda argv: " ".join(argv))
+    def test_a_command_stops_while_another_runs(self, cli, monkeypatch, capsys, argv):
+        monkeypatch.setattr(new_models, "run", lambda: pytest.fail("the lock is held"))
+        other = run_lock.acquire_backtest("python3 -m kalshi_betting.backtest --no-cache")
+        try:
+            with pytest.raises(SystemExit) as exc:
+                _run(monkeypatch, *argv)
+        finally:
+            os.close(other)
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "another backtest command is running here (python3 -m " in err
+        assert "kalshi_betting.backtest --no-cache, process" in err
+        assert "sweep_kwargs" not in cli and cli["pages"] == [] == cli["pair_data"]
+
+    def test_the_lock_is_let_go_when_the_command_ends(self, cli, monkeypatch):
+        _run(monkeypatch)
+        _run(monkeypatch)
+        assert cli["pages"].count("backtest") == 2
+
+    def test_a_lock_file_that_cannot_be_made_is_an_error(self, cli, monkeypatch, tmp_path):
+        (tmp_path / "a file").write_text("")
+        monkeypatch.setattr(config, "BACKTEST_LOCK_FILE", tmp_path / "a file" / "lock")
+        with pytest.raises(SystemExit, match="cannot be used"):
+            _run(monkeypatch)
+        assert "sweep_kwargs" not in cli
+
+
+class TestModelsNewerThanTheRun:
+    """The saved run's first line names the models brought up to date since."""
+
+    RAN = datetime(2026, 12, 25, 18, 0, tzinfo=UTC).isoformat()
+
+    @pytest.mark.parametrize("updated, line", [
+        (None, ""),
+        ({}, ""),
+        ({"neural_network": ["2026-12-26", "retrained"]}, "Neural network retrained December 26."),
+        ({"logit": ["2026-12-26", "retrained"], "neural_network": ["2026-12-26", "retrained"],
+          "equal_average": ["2026-12-26", "retrained"]},
+         "Logit, Neural network and Equal average retrained December 26."),
+        ({"logit": ["2026-12-28", "retrained"], "neural_network": ["2026-12-26", "retrained"]},
+         "Neural network retrained December 26. Logit retrained December 28."),
+        ({"logit": ["2026-12-26", "retrained"], "equal_average": ["2026-12-26", "added"]},
+         "Equal average added December 26. Logit retrained December 26."),
+    ])
+    def test_the_line_both_pages_show(self, updated, line):
+        header = {"saved_at": self.RAN, **({} if updated is None else {"models_updated": updated})}
+        note = backtest._models_note(header)
+        assert note == (line and f"{line} Everything else is from the full run of December 25.")
+
+    def test_a_full_run_has_none(self):
+        assert backtest._models_note(None) == ""
+        assert dashboard.models_note_html("") == ""
+
+    def test_the_line_is_shown_as_text(self):
+        assert "&lt;b&gt;" in dashboard.models_note_html("<b>")
+
+    @pytest.mark.parametrize("updated, live, older", [
+        ({"logit": ["2026-12-26", "retrained"]}, ("logit", "logit-old.joblib", "a" * 64), True),
+        # The newer file was chosen as the live one before the run read the settings
+        ({"logit": ["2026-12-26", "retrained"]}, ("logit", "logit-new.joblib", "b" * 64), False),
+        ({"xgboost": ["2026-12-26", "retrained"]}, ("logit", "logit-old.joblib", "a" * 64), False),
+        ({"logit": ["2026-12-26", "retrained"]}, None, False),
+        # A full run says nothing, whichever file the live settings name
+        (None, ("logit", "logit-old.joblib", "a" * 64), False),
+    ])
+    def test_whether_the_live_model_is_an_older_version(self, updated, live, older):
+        sweep = SimpleNamespace(live_model=live, models=SimpleNamespace(final_models=(
+            ("logit", "logit-new.joblib", "b" * 64, None, None),)))
+        header = {"saved_at": self.RAN, **({} if updated is None else {"models_updated": updated})}
+        assert backtest._live_model_is_older(header, sweep) is older
