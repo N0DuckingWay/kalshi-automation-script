@@ -111,12 +111,14 @@ def test_every_change_is_off_as_shipped():
     assert '\nMODEL_CALIBRATION = "newest_events"\n' in source
     assert "\nMODEL_SIZED_TO_EVENTS = False\n" in source
     assert "\nMODEL_EQUAL_AVERAGE = False\n" in source
+    assert "\nMODEL_RESHAPED_INPUTS = False\n" in source
     off = model_lab._constants_now()
     assert off.changes == ()
     assert replace(off, price_start=True).changes == ("price_start",)
     assert replace(off, calibration="all_events").changes == ("all_events",)
     assert replace(off, sized_to_events=True).changes == ("sized_to_events",)
     assert replace(off, equal_average=True).changes == ("equal_average",)
+    assert replace(off, reshaped_inputs=True).changes == ("reshaped_inputs",)
     # How much each row counts is recorded too, unless the change that sets it itself is on
     assert replace(off, row_weights="pair_leaf").changes == ("pair_leaf",)
     assert replace(off, row_weights="pair_leaf", sized_to_events=True).changes == (
@@ -125,11 +127,11 @@ def test_every_change_is_off_as_shipped():
     # What the Models page compares a run's record with
     assert config.model_training_changes_now() == off.changes
     assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events",
-                                         "equal_average"}
+                                         "equal_average", "reshaped_inputs"}
 
 
 @pytest.mark.parametrize("name", ["MODEL_PRICE_START", "MODEL_SIZED_TO_EVENTS",
-                                  "MODEL_EQUAL_AVERAGE"])
+                                  "MODEL_EQUAL_AVERAGE", "MODEL_RESHAPED_INPUTS"])
 @pytest.mark.parametrize("value", [None, 1, "yes"])
 def test_a_switch_that_is_neither_on_nor_off_is_refused(monkeypatch, name, value):
     monkeypatch.setattr(config, name, value)
@@ -940,7 +942,134 @@ def test_it_refuses_to_guess_a_starting_value():
         model.predict_proba(inputs)
 
 
+# ── Reshaped inputs ───────────────────────────────────────────────────────────
+
+_MADE = tuple(config.MODEL_RESHAPED_COLUMNS)
+# The other changes a model can be trained with: none, each one alone, and all three
+_WITH = [{}, {"price_start": True}, {"calibration": "all_events"}, {"sized_to_events": True},
+         {"price_start": True, "calibration": "all_events", "sized_to_events": True}]
+
+
+def _reshaped(**changes) -> model_lab._Constants:
+    """The run's constants with inputs reshaped, and other changes on too."""
+    return replace(model_lab._constants_now(), reshaped_inputs=True, **changes)
+
+
+@pytest.fixture(scope="module")
+def reshaped_rows(base_db, facts) -> model_lab._TrainingSet:
+    """The month's training rows with inputs reshaped and nothing else."""
+    return _rows_with(base_db, facts, _reshaped())
+
+
+def test_reshaping_leaves_the_rows_and_the_files_columns_alone(base_db, facts, reshaped_rows):
+    plain = _rows_with(base_db, facts, model_lab._constants_now())
+    assert _same_rows(plain, reshaped_rows)
+    assert plain.plan.columns == reshaped_rows.plan.columns
+
+
+@pytest.mark.parametrize("changes", _WITH, ids=lambda changes: "+".join(changes) or "alone")
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_every_kind_learns_from_the_reshaped_columns(base_db, facts, kind, changes):
+    constants = _reshaped(**changes)
+    training = _rows_with(base_db, facts, constants)
+    model, _ = model_lab._fit(kind, training, constants)
+    base = model_lab._base_model(model)
+    first, last = base.named_steps["reshape"], model_lab._last_part(base)
+    assert first.names == _MADE and first.columns == training.plan.columns
+    # A live run hands over the stored columns, and the part that forecasts reads the new ones
+    assert model.n_features_in_ == len(training.plan.columns)
+    empties = getattr(base.named_steps.get("fill"), "indicator_", None)
+    assert last.n_features_in_ == len(_MADE) + (0 if empties is None else len(empties.features_))
+    told = model_lab._forecast(model, training.inputs)
+    assert np.isfinite(told).all() and told.std() > 0
+    assert np.isfinite(model_lab._forecast(
+        model, np.full_like(training.inputs[:2], np.nan))).all()
+    assert ", reads 38 reshaped columns" in model_lab._change_text(model)
+    # What it leaned on is told by the columns it reads
+    named = {name for name, _ in model_lab._importance(kind, model, training, constants)}
+    assert named and named <= set(_MADE)
+
+
+@pytest.mark.parametrize("changes", _WITH[:2], ids=["alone", "price_start"])
+def test_events_kept_back_never_reach_the_category_scores(base_db, facts, changes):
+    constants = _reshaped(**changes)
+    training = _rows_with(base_db, facts, constants)
+    assert training.held.any()
+    turned = replace(training, paid=np.where(training.held, 1 - training.paid, training.paid))
+
+    def scores(rows: model_lab._TrainingSet) -> dict:
+        """What the logit's first step learned."""
+        return model_lab._base_model(model_lab._fit("logit", rows, constants)[0]
+                                     ).named_steps["reshape"].scores_
+
+    before, after = scores(training), scores(turned)
+    assert before["cat"].any() and before["tag"].any()
+    for kind in before:
+        np.testing.assert_array_equal(before[kind], after[kind])
+
+
+def test_a_parts_results_never_reach_the_scores_that_forecast_it(base_db, facts, monkeypatch):
+    """With every event calibrating, each of the five models scores categories without its part."""
+    constants = _reshaped(calibration="all_events")
+    training = _rows_with(base_db, facts, constants)
+    seen, real = [], model_wrappers.ReshapedInputs.fit_transform
+    monkeypatch.setattr(model_wrappers.ReshapedInputs, "fit_transform", lambda self, *given, **named: (
+        seen.append(named), real(self, *given, **named))[1])
+    model_lab._fit("random_forest", training, constants)
+    assert len(seen) == 6
+    for part, named in enumerate(seen):
+        rows = training.folds != part
+        np.testing.assert_array_equal(named["events"], training.events[rows])
+        np.testing.assert_array_equal(named["votes"], training.votes[rows])
+
+
+def test_a_wider_gap_never_raises_xgboosts_forecast_from_reshaped_inputs(base_db, facts):
+    """Contract A's price held still, as the new limits say."""
+    constants = _reshaped(sized_to_events=True)
+    training = _rows_with(base_db, facts, constants)
+    place = training.plan.columns.index
+    gap = training.inputs[:, place("gate_mid_spread")]
+    rng = np.random.default_rng(2)
+    # Results that rise with the gap, so a model with no limits would learn just that
+    paid = (rng.random(len(gap)) < np.where(gap > np.nanmedian(gap), 0.9, 0.3)).astype(np.int8)
+    base = model_lab._base_model(model_lab._fit("xgboost", replace(training, paid=paid),
+                                                constants)[0])
+    limits = base.named_steps["model"].get_params()["monotone_constraints"]
+    assert {name: limit for name, limit in zip(_MADE, limits, strict=True) if limit} == {
+        "price_odds": 1, "gap_over_pace": -1}
+    rows = training.inputs[rng.choice(len(gap), 300, replace=False)]
+    last = None
+    for wider in np.linspace(0.0, 0.3, 13):
+        moved = rows.copy()
+        for name in ("b_yes_ask", "b_yes_bid", "gate_mid_spread"):
+            moved[:, place(name)] += np.float32(wider)
+        told = base.predict_proba(moved)[:, 1]
+        assert last is None or (told <= last + 1e-6).all()
+        last = told
+
+
 # ── Keys ──────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("name", ["MODEL_RESHAPE_LEAST_PRICE", "MODEL_RESHAPE_LEAST_HOURS",
+                                  "MODEL_RESHAPE_SCORE_PULL", "MODEL_RESHAPE_SCORE_PARTS",
+                                  "MODEL_RESHAPED_LIMITS", "MODEL_RESHAPED_COLUMNS"])
+def test_a_models_key_covers_what_reshaping_its_inputs_adds(reshaped_rows, monkeypatch, name):
+    def key(constants=None, training=reshaped_rows):
+        """The month's logit key."""
+        return model_lab._model_key("logit", "2026-08", training, constants or _reshaped(), {})
+
+    votes = reshaped_rows.votes.copy()
+    votes[3] *= 2
+    off = model_lab._constants_now()
+    keys = [key(), key(off), key(training=replace(reshaped_rows, votes=votes)),
+            key(training=replace(reshaped_rows, events=np.zeros_like(reshaped_rows.events)))]
+    assert len(set(keys)) == len(keys)
+    value = getattr(config, name)
+    monkeypatch.setattr(config, name, dict(list(value.items())[1:]) if isinstance(value, dict)
+                        else value + 1)
+    assert key() not in keys and key(off) == keys[1]
+
+
 
 def test_a_models_key_covers_what_starting_from_the_price_adds(price_rows, price_constants,
                                                                monkeypatch):
@@ -1095,9 +1224,19 @@ def sized_run(base_db, tmp_path_factory) -> tuple[Path, str]:
     return folder / "models", (folder / "lab.log").read_text()
 
 
+@pytest.fixture(scope="module")
+def reshaped_run(base_db, tmp_path_factory) -> tuple[Path, str]:
+    """The same for models that reshape their inputs."""
+    folder = tmp_path_factory.mktemp("reshaped_run")
+    _python(_TRAIN, json.dumps({**_SMALL, "MODEL_RESHAPED_INPUTS": True}), folder / "lab.log",
+            base_db, folder / "models")
+    return folder / "models", (folder / "lab.log").read_text()
+
+
 # Every change switched on
 _TOGETHER = {**_SMALL, "MODEL_PRICE_START": True, "MODEL_CALIBRATION": "all_events",
-             "MODEL_SIZED_TO_EVENTS": True, "MODEL_EQUAL_AVERAGE": True}
+             "MODEL_SIZED_TO_EVENTS": True, "MODEL_EQUAL_AVERAGE": True,
+             "MODEL_RESHAPED_INPUTS": True}
 
 
 @pytest.fixture(scope="module")
@@ -1168,6 +1307,24 @@ def test_a_run_sizes_every_model_and_says_so(sized_run):
     assert log.count(", sized to events") == len(files)
     assert log.count("(the biggest event has ") == len(files) / 4
     assert log.count("kept back to stop it, best after ") == len(files) / 4
+
+
+def test_a_run_reshapes_every_models_inputs_and_says_so(reshaped_run):
+    import joblib
+    folder, log = reshaped_run
+    finals = _finals(folder)
+    assert {kind for kind, *_ in finals} == set(config.MODEL_KINDS)
+    files = [folder / file for _, file, _ in finals] + sorted(
+        (folder / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib"))
+    for path in files:
+        held = joblib.load(path)
+        assert held["changes"] == {"reshaped_inputs": {
+            "version": "reshaped-inputs-1", "columns": list(_MADE),
+            "limits": {"price_odds": 1, "gap_over_pace": -1}, "least_price": 0.005,
+            "least_hours": 12, "score_pull": 20, "score_parts": 5}}
+        # The file lists the pair database's columns, which a live run builds its rows from
+        assert set(pair_features.SNAPSHOT_COLUMNS) < set(held["columns"])
+    assert log.count(", reads 38 reshaped columns") == len(files)
 
 
 def test_every_change_at_once_trains_every_kind(together_run):
@@ -1244,7 +1401,8 @@ def test_results_known_later_never_reach_an_earlier_month(together_run, base_db,
     assert before["2026-11"][1] != pytest.approx(after["2026-11"][1], abs=1e-3)
 
 
-@pytest.mark.parametrize("run", ["price_run", "every_run", "sized_run", "together_run"])
+@pytest.mark.parametrize("run", ["price_run", "every_run", "sized_run", "reshaped_run",
+                                 "together_run"])
 def test_a_live_run_loads_each_kind_without_the_training_code(run, request, tmp_path):
     """In a process that never imported model_lab, with the same forecasts."""
     import joblib
@@ -1330,6 +1488,15 @@ def _pin_unread(folder: Path, monkeypatch) -> config.ModelPin:
     monkeypatch.setattr(config, "MODELS_DIR", folder)
     kind, file, digest = _finals(folder)[0]
     return config.ModelPin(kind=kind, file=file, digest=digest)
+
+
+def test_a_reshaped_model_on_other_columns_is_refused(reshaped_run, tmp_path, monkeypatch):
+    """The step that finds its columns by their places is inside a calibrated model."""
+    folder = Path(shutil.copytree(reshaped_run[0], tmp_path / "models"))
+    pin = _pin(folder, monkeypatch, lambda payload: payload.update(
+        columns=[*payload["columns"][1:], payload["columns"][0]]))
+    with pytest.raises(model_live.ModelLoadError, match="was built on other columns"):
+        model_live.load_pinned_model(pin)
 
 
 @pytest.mark.parametrize(("change", "words"), [

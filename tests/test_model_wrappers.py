@@ -7,7 +7,8 @@ Purpose:
     Tests the parts of a trained model that scikit-learn and XGBoost do not
     have (kalshi_betting/model_wrappers.py): the last step, which moves a
     forecast away from Kalshi's own price only as far as past events support,
-    and the neural network that stops learning on whole events.
+    the neural network that stops learning on whole events, and the step that
+    turns the pair database's columns into ones that are easier to learn from.
 
 Dependencies:
     kalshi_betting's config and model_wrappers, numpy and scipy (a second
@@ -20,7 +21,7 @@ import numpy as np
 import pytest
 from scipy import optimize
 
-from kalshi_betting import config, model_wrappers
+from kalshi_betting import config, model_wrappers, pair_features
 
 
 def _made_up(seed: int = 3, events: int = 40, hours: int = 6, skill: float = 1.0
@@ -359,3 +360,295 @@ def test_a_saved_average_of_another_version_is_refused(monkeypatch):
     monkeypatch.setattr(model_wrappers.EqualAverage, "VERSION", 2)
     with pytest.raises(model_wrappers.OtherVersionError, match="version 1 of EqualAverage"):
         pickle.loads(saved)
+
+
+# ── Inputs that are easier to learn from ──────────────────────────────────────
+
+# The pair database's columns, with three categories and two tags on each contract
+_STORED = pair_features.model_input_columns(
+    [f"{leg}_{label}" for leg in ("a", "b")
+     for label in ("cat_crypto", "cat_politics", "cat_sports", "tag_btc", "tag_eth")])
+_MADE = tuple(config.MODEL_RESHAPED_COLUMNS)
+_WINDOWS = [suffix for suffix, _ in config.PAIR_FEATURE_WINDOWS]
+
+
+def _stored(count: int = 1, **values) -> np.ndarray:
+    """
+    Make up stored rows: A asks 40c and bids 36c, B asks 60c and bids 58c; 10 and 20 days left.
+
+    Args:
+        count (int): How many rows.
+        **values: Column -> its value in every row, or one value per row, in
+            place of the usual one. Any column not named and with no usual
+            value is empty; a category or tag is 0.
+
+    Returns:
+        np.ndarray: float32 rows in _STORED's order.
+    """
+    usual = {name: 0.0 for name in _STORED if "_cat_" in name or "_tag_" in name}
+    usual |= {"a_yes_ask": 0.40, "a_yes_bid": 0.36, "b_yes_ask": 0.60, "b_yes_bid": 0.58,
+              "gate_mid_spread": 0.21, "a_hours_to_deadline": 240.0,
+              "b_hours_to_deadline": 480.0, "gap_days": 10.0, "a_quote_age_h": 0.0,
+              "b_quote_age_h": 3.0, "a_open_interest": 0.0, "b_open_interest": 99.0,
+              **{f"{leg}_volume_{suffix}": 0.0 for leg in ("a", "b") for suffix in _WINDOWS}}
+    rows = np.full((count, len(_STORED)), np.nan, dtype=np.float32)
+    for name, value in {**usual, **values}.items():
+        rows[:, _STORED.index(name)] = value
+    return rows
+
+
+def _step(**settings) -> model_wrappers.ReshapedInputs:
+    """An unfitted step for _STORED's columns, with config.py's numbers unless named."""
+    return model_wrappers.ReshapedInputs(_STORED, _MADE, **{
+        "least_price": config.MODEL_RESHAPE_LEAST_PRICE,
+        "least_hours": config.MODEL_RESHAPE_LEAST_HOURS,
+        "score_pull": config.MODEL_RESHAPE_SCORE_PULL,
+        "score_parts": config.MODEL_RESHAPE_SCORE_PARTS, **settings})
+
+
+def _made(rows: np.ndarray) -> dict[str, np.ndarray]:
+    """What the step turns rows into, by column, having learned from two plain rows."""
+    step = _step().fit(_stored(2), np.array([0, 1]), events=np.array([0, 1]))
+    out = step.transform(rows)
+    assert out.shape == (len(rows), len(_MADE)) and out.dtype == np.float32
+    return dict(zip(_MADE, out.T, strict=True))
+
+
+def _odds(chance: float) -> float:
+    """A chance's log-odds."""
+    return float(np.log(chance / (1 - chance)))
+
+
+def test_the_price_columns_are_merged_and_in_log_odds():
+    made = {name: float(value[0]) for name, value in _made(_stored()).items()}
+    assert made["price_odds"] == pytest.approx(_odds(0.79), abs=1e-5)
+    assert made["a_price_odds"] == pytest.approx(_odds(0.38), abs=1e-5)
+    assert made["a_no_bid"] == 0.0
+    assert made["a_width"] == pytest.approx(0.04, abs=1e-6)
+    assert made["b_width"] == pytest.approx(0.02, abs=1e-6)
+    # Twice the days: the event not happening twice over
+    assert made["gap_over_pace"] == pytest.approx(0.21 - (1 - 0.62 ** 2 - 0.38), abs=1e-6)
+    assert made["gap_days"] == 10.0
+
+
+def test_one_width_is_one_number_whatever_the_price():
+    """32-bit prices would give a 3-cent width a slightly different value at each price."""
+    asks = np.arange(4, 100) / 100
+    assert len(np.unique(asks.astype(np.float32) - (asks - 0.03).astype(np.float32))) > 1
+    made = _made(_stored(len(asks), a_yes_ask=asks, a_yes_bid=asks - 0.03, b_yes_ask=asks,
+                         b_yes_bid=asks - 0.03, ask_spread_chg_1d=asks,
+                         bid_spread_chg_1d=asks - 0.03))
+    for name in ("a_width", "b_width", "width_move_1d"):
+        assert np.unique(made[name]).tolist() == [np.float32(0.03)]
+
+
+def test_a_missing_bid_counts_as_a_bid_of_nothing():
+    rows = _stored(2, a_yes_ask=[0.04, np.nan], a_yes_bid=np.nan, gate_mid_spread=[0.565, np.nan])
+    made = _made(rows)
+    assert made["a_no_bid"][0] == 1.0
+    assert made["a_width"][0] == pytest.approx(0.04)
+    assert made["a_price_odds"][0] == pytest.approx(_odds(0.02), abs=1e-5)
+    # With no ask either there is no price at all, which is not a price of $0
+    assert all(np.isnan(made[name][1]) for name in
+               ("a_no_bid", "a_width", "a_price_odds", "price_odds", "gap_over_pace"))
+    # A 1-cent ask with no bid is the lowest price there is
+    assert _made(_stored(a_yes_ask=0.01, a_yes_bid=np.nan))["a_price_odds"][0] == pytest.approx(
+        _odds(0.005), abs=1e-4)
+
+
+def test_huge_counts_are_drawn_in():
+    made = _made(_stored(a_volume_1m=1e6, b_open_interest=99, b_quote_age_h=3,
+                         a_hours_to_deadline=-5, b_hours_to_deadline=235))
+    assert made["a_volume_1m_log"][0] == pytest.approx(np.log1p(1e6), abs=1e-4)
+    assert made["b_open_interest_log"][0] == pytest.approx(np.log(100), abs=1e-5)
+    assert made["b_quote_age_log"][0] == pytest.approx(np.log(4), abs=1e-6)
+    assert made["a_quote_age_log"][0] == 0.0
+    # A deadline that has passed is no hours away
+    assert made["a_hours_left_log"][0] == 0.0
+    assert made["b_hours_left_log"][0] == pytest.approx(np.log(236), abs=1e-5)
+
+
+def test_the_steady_pace_holds_near_the_first_deadline():
+    # One hour left and 10 days more: contract A counts as having 12 hours
+    made = _made(_stored(3, a_hours_to_deadline=[1, 12, -3], b_hours_to_deadline=[241, 252, 237]))
+    pace = 1 - 0.62 ** ((12 + 240) / 12) - 0.38
+    np.testing.assert_allclose(made["gap_over_pace"], 0.21 - pace, atol=1e-6)
+
+
+def test_trading_is_set_against_what_is_usual():
+    made = _made(_stored(2, b_volume_1w=[700, 0], b_volume_1d=[299, 0], b_open_interest=[99, 99]))
+    assert made["b_turnover"][0] == pytest.approx(np.log(701) - np.log(100), abs=1e-5)
+    assert made["b_pickup"][0] == pytest.approx(np.log(300) - np.log(101), abs=1e-5)
+    assert made["b_turnover"][1] == pytest.approx(-np.log(100), abs=1e-5)
+    assert made["b_pickup"][1] == 0.0
+
+
+def test_moves_are_in_log_odds_and_the_longest_stands_in_for_the_month():
+    moved = {"a_mid_chg": 0.08, "b_mid_chg": -0.01, "ask_spread_chg": -0.10,
+             "bid_spread_chg": -0.08}
+    made = {name: float(value[0]) for name, value in _made(_stored(
+        **{f"{name}_{suffix}": value for name, value in moved.items() for suffix in ("1h", "1w")},
+        )).items()}
+    # A went from 30c to 38c and B from 60c to 59c, so the gap from 30c to 21c
+    assert made["a_price_move_1w"] == pytest.approx(_odds(0.38) - _odds(0.30), abs=1e-5)
+    assert made["price_move_1w"] == pytest.approx(_odds(0.79) - _odds(0.70), abs=1e-5)
+    assert made["width_move_1w"] == pytest.approx(-0.02, abs=1e-6)
+    assert np.isnan(made["a_price_move_1d"]) and np.isnan(made["price_move_1d"])
+    for name in ("a_price_move", "price_move", "width_move"):
+        assert made[f"{name}_longest"] == made[f"{name}_1w"]
+    assert made["longest_hours_log"] == pytest.approx(np.log(169), abs=1e-5)
+    # Nothing to compare with yet
+    fresh = _made(_stored())
+    assert np.isnan(fresh["price_move_longest"][0]) and fresh["longest_hours_log"][0] == 0.0
+
+
+def test_a_move_is_worked_out_when_nobody_bid_at_one_end():
+    # A asked 10c a day ago and nobody is taken to have bid then, so its mid was 5c. The
+    # first asks 4c now with no bid now; the second bids now
+    made = _made(_stored(2, a_yes_ask=[0.04, 0.40], a_yes_bid=[np.nan, 0.36], b_mid_chg_1d=0.0,
+                         ask_spread_chg_1d=[0.06, -0.30]))
+    np.testing.assert_allclose(made["a_price_move_1d"], [
+        _odds(0.02) - _odds(0.05), _odds(0.38) - _odds(0.05)], atol=1e-4)
+    np.testing.assert_allclose(made["price_move_1d"], [
+        _odds(1 - 0.57) - _odds(1 - 0.54), _odds(1 - 0.21) - _odds(1 - 0.54)], atol=1e-4)
+    # How far the widths moved is not known
+    assert np.isnan(made["width_move_1d"]).all()
+
+
+def test_nothing_moves_when_no_price_did_and_nobody_bids():
+    """A quiet market with no bid for A shows no move, and none at all over a single hour."""
+    still = {f"{name}_{suffix}": 0.0 for name in ("b_mid_chg", "ask_spread_chg")
+             for suffix in ("1h", "1d")}
+    made = _made(_stored(a_yes_ask=0.05, a_yes_bid=np.nan, b_yes_ask=0.20, b_yes_bid=0.18, **still))
+    for name in ("a_price_move", "price_move"):
+        assert made[f"{name}_1d"] == made[f"{name}_longest"] == 0.0
+        assert np.isnan(made[f"{name}_1h"])
+    assert made["longest_hours_log"] == pytest.approx(np.log1p(24))
+    # With a bid now, one hour's move is worked out too
+    made = _made(_stored(a_yes_ask=0.05, a_yes_bid=0.03, b_yes_ask=0.20, b_yes_bid=0.18, **still))
+    assert made["a_price_move_1h"] == pytest.approx(_odds(0.04) - _odds(0.025), abs=1e-4)
+
+
+def _judged(seed: int = 5, events: int = 60) -> tuple[np.ndarray, ...]:
+    """Rows of three categories and two tags, their results, events and votes."""
+    rng = np.random.default_rng(seed)
+    event = np.repeat(np.arange(events), 4)
+    label = rng.integers(0, 4, events)[event]
+    # The fourth kind of event has no category; the first two have a tag, the first both
+    rows = _stored(len(event), gate_mid_spread=rng.uniform(0.1, 0.5, len(event)), **{
+        f"{leg}_{name}": label == place for leg in ("a", "b") for place, name in enumerate(
+            ("cat_crypto", "cat_politics", "cat_sports"))})
+    for leg in ("a", "b"):
+        rows[:, _STORED.index(f"{leg}_tag_btc")] = label <= 1
+        rows[:, _STORED.index(f"{leg}_tag_eth")] = label == 0
+    paid = (rng.random(events) < 0.7)[event].astype(np.int8)
+    return rows, paid, event, rng.uniform(0.1, 1.0, len(event))
+
+
+def _score(rows, paid, event, votes, name: str, pull: float) -> float:
+    """A label's score written out event by event."""
+    missed = paid - (1.0 - rows[:, _STORED.index("gate_mid_spread")].astype(float))
+
+    def each(of: np.ndarray) -> list[float]:
+        return [np.average(missed[of & (event == one)], weights=votes[of & (event == one)])
+                for one in np.unique(event[of])]
+    own = each(rows[:, _STORED.index(f"a_{name}")] > 0.5)
+    whole = np.mean(each(np.ones(len(rows), dtype=bool)))
+    return 0.0 if not own else (sum(own) + pull * whole) / (len(own) + pull) - whole
+
+
+def test_a_category_is_scored_by_how_its_events_beat_their_price():
+    rows, paid, event, votes = _judged()
+    step = _step().fit(rows, paid, events=event, votes=votes)
+    made = dict(zip(_MADE, step.transform(rows).T, strict=True))
+    told = {name: _score(rows, paid, event, votes, name, 20)
+            for name in ("cat_crypto", "cat_politics", "cat_sports", "tag_btc", "tag_eth")}
+    # The crypto events are the ones tagged eth
+    assert len(set(told.values())) == 4 and told["cat_crypto"] == told["tag_eth"]
+    on = {name: rows[:, _STORED.index(f"a_{name}")] > 0.5 for name in told}
+    wanted = sum(on[name] * told[name] for name in ("cat_crypto", "cat_politics", "cat_sports"))
+    np.testing.assert_allclose(made["category_score"], wanted, atol=1e-6)
+    tags = on["tag_btc"].astype(int) + on["tag_eth"]
+    np.testing.assert_allclose(made["tag_score"], (
+        on["tag_btc"] * told["tag_btc"] + on["tag_eth"] * told["tag_eth"])
+        / np.maximum(tags, 1), atol=1e-6)
+    # A pair with no known category or tag is an ordinary one
+    none = ~(on["cat_crypto"] | on["cat_politics"] | on["cat_sports"])
+    assert none.any() and not made["category_score"][none].any()
+    assert not made["tag_score"][none].any()
+
+
+def test_a_row_is_never_scored_by_its_own_events_result():
+    rows, paid, event, votes = _judged()
+    given = {"events": event, "votes": votes}
+    before = _step().fit_transform(rows, paid, **given)
+    scores = [_MADE.index("category_score"), _MADE.index("tag_score")]
+    for one in (0, 7, 33):
+        turned = np.where(event == one, 1 - paid, paid)
+        after = _step().fit_transform(rows, turned, **given)
+        np.testing.assert_array_equal(after[event == one], before[event == one])
+        assert (after[event != one][:, scores] != before[event != one][:, scores]).any()
+    # Every other column reads no result, so it is the same however it is asked for
+    later = _step().fit(rows, paid, **given).transform(rows)
+    rest = [place for place in range(len(_MADE)) if place not in scores]
+    np.testing.assert_array_equal(before[:, rest], later[:, rest])
+    assert (before[:, scores] != later[:, scores]).any()
+
+
+def test_hours_of_one_event_count_as_one_and_other_numbers_change_nothing():
+    rows, paid, event, votes = _judged()
+    step = _step().fit(rows, paid, events=event, votes=votes)
+    many = np.concatenate([np.arange(len(rows)), np.repeat(np.flatnonzero(event == 3), 50)])
+    again = _step().fit(rows[many], paid[many], events=event[many], votes=votes[many])
+    np.testing.assert_allclose(step.transform(rows), again.transform(rows), atol=1e-6)
+    renamed = np.random.default_rng(1).permutation(1_000)[event]
+    np.testing.assert_array_equal(
+        _step().fit_transform(rows, paid, events=event, votes=votes),
+        _step().fit_transform(rows, paid, events=renamed, votes=votes))
+
+
+def test_a_row_with_no_gap_scores_nothing_and_one_event_has_no_other_to_learn_from():
+    rows, paid, event, votes = _judged()
+    empty = rows.copy()
+    empty[event == 2, _STORED.index("gate_mid_spread")] = np.nan
+    kept = event != 2
+    np.testing.assert_allclose(
+        _step().fit(empty, paid, events=event, votes=votes).transform(rows),
+        _step().fit(rows[kept], paid[kept], events=event[kept], votes=votes[kept])
+        .transform(rows), atol=1e-6)
+    alone = _step().fit_transform(rows[:4], paid[:4], events=event[:4], votes=votes[:4])
+    assert not alone[:, _MADE.index("category_score")].any()
+
+
+def test_the_step_refuses_what_it_cannot_read():
+    rows = _stored(2)
+    with pytest.raises(ValueError, match="was not told the events"):
+        _step().fit(rows, np.array([0, 1]))
+    short = model_wrappers.ReshapedInputs(_STORED[1:], _MADE)
+    with pytest.raises(ValueError, match="needs the column a_yes_ask"):
+        short.fit(rows[:, 1:], np.array([0, 1]), events=np.array([0, 1]))
+    fitted = _step().fit(rows, np.array([0, 1]), events=np.array([0, 1]))
+    assert fitted.n_features_in_ == len(_STORED) and fitted.problem_with(_STORED) is None
+    assert "was built on other columns" in fitted.problem_with(_STORED[::-1])
+
+
+def test_every_stored_column_is_read_or_left_out_on_purpose():
+    """A new column of the pair database must be added here or to the step."""
+    left_out = {
+        # Worked out from the prices kept: A's price, the gap and both widths
+        "a_no_ask", "b_no_ask", "ask_spread", "bid_spread", "mid_spread", "cost", "fee",
+        "break_even", "a_width", "b_width", *(f"mid_spread_chg_{suffix}" for suffix in _WINDOWS),
+        # The same in every row a model learns from
+        "buyable", "ladder"}
+    labels = {name for name in _STORED if "_cat_" in name or "_tag_" in name}
+    rows, needed = _stored(2), set()
+    for name in set(_STORED) - labels:
+        columns = [other for other in _STORED if other != name]
+        try:
+            model_wrappers.ReshapedInputs(columns, _MADE).fit(
+                np.delete(rows, _STORED.index(name), axis=1), np.array([0, 1]),
+                events=np.array([0, 1]))
+        except ValueError as exc:
+            assert f"needs the column {name}" in str(exc)
+            needed.add(name)
+    assert needed == set(_STORED) - labels - left_out

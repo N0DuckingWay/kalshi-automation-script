@@ -98,6 +98,7 @@ _SMALL = {
     "MODEL_CALIBRATION": "newest_events",
     "MODEL_SIZED_TO_EVENTS": False,
     "MODEL_EQUAL_AVERAGE": False,
+    "MODEL_RESHAPED_INPUTS": False,
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},

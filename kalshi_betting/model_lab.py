@@ -148,6 +148,12 @@ Notes:
       last step, model_wrappers.PriceStart, takes calibration's place and
       moves a forecast from that price toward the model's own only as far as
       the kept-back groups support.
+    - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, off as shipped). Each
+      model's first step, model_wrappers.ReshapedInputs, turns the columns
+      above into config.MODEL_RESHAPED_COLUMNS. It learns its category and
+      tag scores from the rows its model learns from, never from those kept
+      back to calibrate it. The training rows, the columns a model file lists
+      and the outcome are the same as without it.
     - The average (config.MODEL_EQUAL_AVERAGE, off as shipped). It learns
       nothing itself: each month its forecast of a row is the average of the
       four just kept, its key a hash of the four models' keys, and its final
@@ -249,6 +255,9 @@ _EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
 # must add up to the number of events
 _ONE_VOTE_EACH = "pair_planned"
 _SIZED_VERSION = "sized-to-events-1"
+# Its part of a model's key when config.MODEL_RESHAPED_INPUTS is on: change it
+# whenever model_wrappers.ReshapedInputs would make other values from the same rows
+_RESHAPED_VERSION = "reshaped-inputs-1"
 # The first part of an average's key: change it whenever the same four models
 # would give another average
 _AVERAGE_VERSION = "equal-average-1"
@@ -744,6 +753,7 @@ class _Constants:
             however these constants were made.
         sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
         equal_average (bool): config.MODEL_EQUAL_AVERAGE.
+        reshaped_inputs (bool): config.MODEL_RESHAPED_INPUTS.
     """
     settle_days: int
     max_rows: int
@@ -771,6 +781,7 @@ class _Constants:
     sized_to_events: bool
     sized_params: dict
     equal_average: bool
+    reshaped_inputs: bool
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -791,7 +802,7 @@ class _Constants:
         return config.model_training_changes(
             price_start=self.price_start, calibration=self.calibration,
             sized_to_events=self.sized_to_events, equal_average=self.equal_average,
-            row_weights=self.row_weights)
+            reshaped_inputs=self.reshaped_inputs, row_weights=self.row_weights)
 
 
 def kinds_asked_for() -> tuple[str, ...]:
@@ -825,8 +836,8 @@ def _constants_now() -> _Constants:
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
             not a whole number of rows, MODEL_PRICE_START,
-            MODEL_SIZED_TO_EVENTS or MODEL_EQUAL_AVERAGE is not True or
-            False, or MODEL_CALIBRATION is not one of its choices.
+            MODEL_SIZED_TO_EVENTS, MODEL_EQUAL_AVERAGE or
+            MODEL_RESHAPED_INPUTS is not True or False, or MODEL_CALIBRATION is not one of its choices.
     """
     settings = {}
     for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS"):
@@ -855,7 +866,7 @@ def _constants_now() -> _Constants:
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
         sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
-        equal_average=config.MODEL_EQUAL_AVERAGE)
+        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -878,7 +889,7 @@ def _constants_now() -> _Constants:
         raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
                          f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
                          f"got {config.MODEL_ROW_WEIGHTS!r}")
-    for name in ("price_start", "sized_to_events", "equal_average"):
+    for name in ("price_start", "sized_to_events", "equal_average", "reshaped_inputs"):
         value = getattr(constants, name)
         if not isinstance(value, bool):
             raise ValueError(f"config.MODEL_{name.upper()} must be True or False, got {value!r}")
@@ -1987,9 +1998,9 @@ class _TrainingSet:
             may be on both sides of a split.
         votes (np.ndarray | None): float64: how much each row counts when
             each pair has about one vote: 1 / its pair's planned hours / the
-            chance the row had of being kept. The last step reads these
-            whatever the rows' own weights are. Neither they nor the events
-            are in the digest.
+            chance the row had of being kept. The last step and the
+            scores of reshaped inputs read these whatever the rows' own
+            weights are. Neither they nor the events are in the digest.
         month_k (MonthlyK | None): The k of all the plan's pairs; None unless
             the model starts from the price.
         folds (np.ndarray | None): int64: the part each row's event is dealt
@@ -2615,9 +2626,11 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
 
     Each name comes with a version word, changed whenever the same settings
     would give another model, and the numbers its rows' digest does not hold.
-    All three learn from log-odds (model_wrappers.log_odds): the last step
-    of the first two, and the check that stops the third's neural network.
-    So each names the bounds a chance is held within before it becomes one.
+    The first three learn from log-odds (model_wrappers.log_odds): the last
+    step of the first two, and the check that stops the third's neural
+    network. So each names the bounds a chance is held within before it
+    becomes one. The last, reshaped inputs, names the numbers its first step
+    uses, the columns it makes and XGBoost's limits on them.
 
     Args:
         training (_TrainingSet): Its training rows.
@@ -2642,7 +2655,37 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
         # The settings themselves are in every key; the rows' events, added to
         # it with any change, say how many a model counts
         facts["sized_to_events"] = {"version": _SIZED_VERSION, "bounds": bounds}
+    if constants.reshaped_inputs:
+        facts["reshaped_inputs"] = _reshape_facts()
     return facts
+
+
+def _reshape_facts() -> dict:
+    """
+    Everything that decides how a model's inputs are reshaped, as plain values.
+
+    A model's key and file hold it (_change_facts), and so does the accuracy
+    test's record of what it has tried (scripts/model_accuracy_test.py).
+
+    Returns:
+        dict: The step's version word, the columns it makes, XGBoost's limits
+            on them and the step's numbers.
+    """
+    return {"version": _RESHAPED_VERSION, "columns": list(config.MODEL_RESHAPED_COLUMNS),
+            "limits": dict(config.MODEL_RESHAPED_LIMITS), **_reshape_numbers()}
+
+
+def _reshape_numbers() -> dict[str, float]:
+    """
+    The fixed numbers of the step that reshapes a model's inputs.
+
+    Returns:
+        dict[str, float]: model_wrappers.ReshapedInputs' keyword -> its value.
+    """
+    return {"least_price": config.MODEL_RESHAPE_LEAST_PRICE,
+            "least_hours": config.MODEL_RESHAPE_LEAST_HOURS,
+            "score_pull": config.MODEL_RESHAPE_SCORE_PULL,
+            "score_parts": config.MODEL_RESHAPE_SCORE_PARTS}
 
 
 def _change_field(training: _TrainingSet, constants: _Constants) -> dict:
@@ -2686,7 +2729,7 @@ def _sized_text(kind: str, model: Any, training: _TrainingSet, constants: _Const
         votes = np.bincount(place, weights=training.weights[rows])
         return f"{text} (the biggest event has {votes.max() / votes.sum():.0%} of the votes)"
     if kind == "neural_network" and model is not None:
-        network = _base_model(model)
+        network = _last_part(_base_model(model))
         return (f"{text} (learned from {network.learned_events_} events, {network.held_events_} "
                 f"kept back to stop it, best after {network.best_step_:,} of {network.steps_:,} "
                 "steps)")
@@ -2695,7 +2738,7 @@ def _sized_text(kind: str, model: Any, training: _TrainingSet, constants: _Const
 
 def _change_text(model: Any) -> str:
     """
-    Say what a model's last step does, for its log line.
+    Say what a model's first and last steps do, for its log line.
 
     Args:
         model (Any): A fitted model of _fit, or None for one that was not read.
@@ -2703,18 +2746,22 @@ def _change_text(model: Any) -> str:
     Returns:
         str: e.g. ", starts from the price (k 0.812, level -0.05, share 23%,
             fitted on 41 events)" or ", on every event (level +0.10, slope
-            0.85, fitted on 205 events)"; empty for a model with no such step.
+            0.85, fitted on 205 events)", after ", reads 38 reshaped columns"
+            for one whose inputs are reshaped; empty for a model with no
+            such step.
     """
     from . import model_wrappers
+    first = getattr(_base_model(model), "named_steps", {}).get("reshape")
+    told = "" if first is None else f", reads {len(first.names)} reshaped columns"
     if not isinstance(model, model_wrappers.LastStepModel):
-        return ""
+        return told
     fitted = f"fitted on {model.events_} events"
     if isinstance(model, model_wrappers.EveryEvent):
         # At its limit, the slope would have been lower without one
         limit = ", the least allowed" if model.share_ <= config.MODEL_LEAST_SLOPE else ""
-        return (f", on every event (level {model.level_:+.2f}, slope {model.share_:.2f}{limit}, "
+        return (f"{told}, on every event (level {model.level_:+.2f}, slope {model.share_:.2f}{limit}, "
                 f"{fitted})")
-    return (f", starts from the price (k {model.k:.3f}, level {model.level_:+.2f}, share "
+    return (f"{told}, starts from the price (k {model.k:.3f}, level {model.level_:+.2f}, share "
             f"{model.share_:.0%}, {fitted})")
 
 
@@ -2726,8 +2773,9 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
     When rows do not all count the same it also covers the weighting's name,
     its two numbers, the month's leaf size and every row's weight. With a
     change to training switched on it covers the change's name, version and
-    numbers, and every row's vote and event (_change_facts). With "hour" and
-    every change off nothing is added.
+    numbers (for reshaped inputs also the columns made and XGBoost's limits),
+    and every row's vote and event (_change_facts). With "hour" and every
+    change off nothing is added.
 
     Args:
         kind (str): The model's kind.
@@ -2813,7 +2861,8 @@ def _estimator(kind: str, constants: _Constants) -> Any:
     median, add a "was empty" column for each column that had any, and
     scale every column; the random forest fills with the median only;
     XGBoost reads empty values itself. Every fill keeps a column that is
-    empty throughout (as zeros), so the model always reads the plan's columns.
+    empty throughout (as zeros), so the model always reads every column it is
+    given.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -2856,6 +2905,37 @@ def _estimator(kind: str, constants: _Constants) -> Any:
 
 def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any:
     """
+    Build one kind's untrained model, reshaping its inputs first when that is switched on.
+
+    With config.MODEL_RESHAPED_INPUTS on, the model becomes the rest of a
+    pipeline whose first step, "reshape", is model_wrappers.ReshapedInputs:
+    it reads the plan's columns and hands on config.MODEL_RESHAPED_COLUMNS.
+    Being part of the model, it learns its category scores from the same rows
+    the model learns from, and is saved with it.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        columns (tuple[str, ...]): The columns it will read, in order.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        Any: The unfitted model.
+    """
+    if not constants.reshaped_inputs:
+        return _own_kind(kind, columns, constants)
+    from sklearn.pipeline import Pipeline
+
+    from . import model_wrappers
+    names = tuple(config.MODEL_RESHAPED_COLUMNS)
+    model = _own_kind(kind, names, constants)
+    steps = model.steps if isinstance(model, Pipeline) else [("model", model)]
+    # Turns the database's columns into the ones the rest of the model reads
+    return Pipeline([("reshape", model_wrappers.ReshapedInputs(
+        columns, names, **_reshape_numbers())), *steps])
+
+
+def _own_kind(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any:
+    """
     Build one kind's untrained model (_estimator), or the one it has when sized to events.
 
     Sized to events, XGBoost is told which way each price column may move its
@@ -2881,7 +2961,8 @@ def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> An
         return model_wrappers.EventStopNetwork(columns, seed=constants.seed, **params)
     estimator = _estimator(kind, constants)
     if kind == "xgboost":
-        limits = params["monotone_constraints"]
+        limits = (config.MODEL_RESHAPED_LIMITS if constants.reshaped_inputs
+                  else params["monotone_constraints"])
         estimator.set_params(monotone_constraints=tuple(
             int(limits.get(column, 0)) for column in columns))
     return estimator
@@ -2894,7 +2975,9 @@ def _learn(kind: str, estimator: Any, training: _TrainingSet, rows: np.ndarray |
 
     Sized to events, the weights of logit and XGBoost are scaled to add up to
     the number of events among the rows, so their penalties are set against
-    events, not hours, and the neural network is told each row's event.
+    events, not hours, and the neural network is told each row's event. With
+    reshaped inputs, the step that scores categories by event is told each
+    row's event and vote.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -2920,8 +3003,14 @@ def _learn(kind: str, estimator: Any, training: _TrainingSet, rows: np.ndarray |
             step, given = "", {**given, "events": events}
     if weights is not None:
         given = {**given, "sample_weight": weights}
-    return estimator.fit(training.inputs[rows], training.paid[rows],
-                         **{f"{step}{name}": value for name, value in given.items()})
+    if constants.reshaped_inputs:
+        # Every kind is then the last step of a pipeline (_untrained)
+        step = "model__"
+    given = {f"{step}{name}": value for name, value in given.items()}
+    if constants.reshaped_inputs:
+        given |= {"reshape__events": training.events[rows],
+                  "reshape__votes": training.votes[rows]}
+    return estimator.fit(training.inputs[rows], training.paid[rows], **given)
 
 
 def _own_model(kind: str, training: _TrainingSet, rows: np.ndarray, k: MonthlyK | None,
@@ -3114,6 +3203,20 @@ def _base_model(model: Any) -> Any:
     return model.model if isinstance(model, model_wrappers.LastStepModel) else model
 
 
+def _last_part(base: Any) -> Any:
+    """
+    The part of a fitted model that does the forecasting, without the steps that prepare its rows.
+
+    Args:
+        base (Any): What _base_model gives.
+
+    Returns:
+        Any: A pipeline's last step, or else the model itself.
+    """
+    from sklearn.pipeline import Pipeline
+    return base.named_steps["model"] if isinstance(base, Pipeline) else base
+
+
 def _ranking(model: Any) -> str | None:
     """
     Say what calibration did to the order a model ranks pairs in.
@@ -3156,9 +3259,13 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
     feature importances. Neural network: scikit-learn's permutation
     importance (how much the log loss worsens when one column is
     shuffled), on at most permutation_rows of the rows kept back to
-    calibrate it (its training rows when it was not calibrated), each
+    calibrate it (its training rows when no row was kept back), each
     counting by its weight when rows have weights, below 0 read as 0. For a
-    model with a last step these are the columns of the model inside it.
+    model with a last step these are the columns of the model inside it. With
+    reshaped inputs they are the columns its first step makes, and the neural
+    network's are shuffled after that step, before any calibration. On its
+    training rows the two scores then hold each row's own event too, so they
+    can look somewhat heavier than they are.
 
     Args:
         kind (str): The model's kind.
@@ -3171,7 +3278,8 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
             pairs, heaviest first (ties in column order), every share above
             0; () when no column has any weight.
     """
-    columns = training.plan.columns
+    columns = (tuple(config.MODEL_RESHAPED_COLUMNS) if constants.reshaped_inputs
+               else training.plan.columns)
     base = _base_model(model)
     if kind == "logit":
         fill, logistic = base.named_steps["fill"], base.named_steps["model"]
@@ -3183,7 +3291,7 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
     elif kind == "random_forest":
         weights = np.asarray(base.named_steps["model"].feature_importances_, dtype=np.float64)
     elif kind == "xgboost":
-        weights = np.asarray(base.feature_importances_, dtype=np.float64)
+        weights = np.asarray(_last_part(base).feature_importances_, dtype=np.float64)
     else:
         from sklearn.inspection import permutation_importance
 
@@ -3196,10 +3304,13 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
         if len(places) > constants.permutation_rows:
             rng = np.random.default_rng(constants.seed)
             places = np.sort(rng.choice(places, size=constants.permutation_rows, replace=False))
+        inputs = training.inputs[places]
+        if constants.reshaped_inputs:
+            inputs, measured = base.named_steps["reshape"].transform(inputs), base[1:]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             result = permutation_importance(
-                measured, training.inputs[places], training.paid[places], scoring="neg_log_loss",
+                measured, inputs, training.paid[places], scoring="neg_log_loss",
                 n_repeats=constants.permutation_repeats, random_state=constants.seed, n_jobs=1,
                 sample_weight=None if training.weights is None else training.weights[places])
         weights = np.clip(np.asarray(result.importances_mean, dtype=np.float64), 0.0, None)

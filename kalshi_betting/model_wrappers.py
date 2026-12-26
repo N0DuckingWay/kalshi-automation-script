@@ -15,11 +15,15 @@ Purpose:
     regression that learns only what to add to the price. EventStopNetwork is a
     neural network that stops learning once it no longer does better on whole
     events it was not shown. EqualAverage holds four trained models and gives
-    the plain average of their chances (plain_average).
+    the plain average of their chances (plain_average). ReshapedInputs is a
+    model's first step: it turns the pair database's columns into ones that
+    are easier to learn from.
 
 Dependencies:
-    kalshi_betting's config.py (the bounds every chance is held within and
-    the last steps' two fixed numbers) and nothing else of the package, plus numpy, scipy and scikit-learn.
+    kalshi_betting's config.py (the bounds a chance is held within, the last
+    steps' two fixed numbers, the names of the four kinds of model and the
+    windows a price's move is measured over) and nothing else of the package,
+    plus numpy, scipy and scikit-learn.
     model_lab.py (training) imports it only inside the functions that need
     it, since importing scikit-learn is slow; scripts/model_accuracy_test.py
     imports it too. A saved model file names these classes by this module's
@@ -29,12 +33,14 @@ Dependencies:
 Notes:
     - Log-odds are the natural log of a chance over its opposite: 0 for an
       even chance, about 6.9 for 99.9%. Every chance is first held within
-      config.MODEL_PROBABILITY_BOUNDS, so none is infinite.
+      config.MODEL_PROBABILITY_BOUNDS, so none is infinite. ReshapedInputs
+      holds its prices within narrower bounds of its own.
     - Change a class's VERSION whenever a saved one would no longer give the
       same forecasts. Loading a file that holds another version fails, so
       training trains that model again and a live run refuses the file.
 """
 import math
+import re
 import warnings
 from collections.abc import Sequence
 from typing import Any
@@ -53,6 +59,9 @@ from . import config
 # The input column that holds a pair's price gap: contract B's mid price less
 # contract A's, in dollars
 GAP_COLUMN = "gate_mid_spread"
+# The columns that hold 1 when a contract carries a category or a tag of Kalshi's, else 0:
+# "a_cat_sports" is contract A's
+_LABEL_COLUMN = re.compile(r"[ab]_(?P<label>(?P<kind>cat|tag)_.+)")
 # What problem_with says of a model whose columns are not the file's
 _OTHER_COLUMNS = "was built on other columns, or the same ones in another order, than the file lists"
 
@@ -243,9 +252,9 @@ class OtherVersionError(ValueError):
     """A saved model part is of another version than this code's."""
 
 
-class _SavedPart(ClassifierMixin, BaseEstimator):
+class _Versioned(BaseEstimator):
     """
-    What every class here shares: the two outcomes it forecasts and the version it is saved under.
+    What every class here shares: the version it is saved under.
 
     Attributes:
         VERSION (int): The class's version. A saved one of any other version
@@ -277,6 +286,10 @@ class _SavedPart(ClassifierMixin, BaseEstimator):
                                     f"{type(self).__name__}, and this code reads version "
                                     f"{self.VERSION}")
         super().__setstate__(state)
+
+
+class _SavedPart(ClassifierMixin, _Versioned):
+    """What every model here shares: the two outcomes it forecasts, and how it says it is fitted."""
 
     def _fitted_on(self, width: int) -> None:
         """
@@ -315,6 +328,408 @@ def _both_chances(paid: np.ndarray) -> np.ndarray:
         np.ndarray: float64, two columns.
     """
     return np.stack([1.0 - paid, paid], axis=1)
+
+
+class ReshapedInputs(_Versioned):
+    """
+    The first step of a model: it turns the pair database's columns into ones easier to learn from.
+
+    It is the step "reshape" of a model's pipeline, so it is saved inside the
+    model's file and every reader of the model (training, the monthly tests,
+    the backtest's replays and a live run) hands over the database's own
+    columns. The columns it makes are config.MODEL_RESHAPED_COLUMNS, which
+    says what each holds. The rules behind them:
+
+    - No bid. A contract with a YES ask and no YES bid counts as having a bid
+      of $0. With no ask either, everything worked out from its price is empty.
+    - Prices. A price is held between least_price and $1 less it, then turned
+      into log-odds, so a move from 2c to 4c counts for more than one from 50c
+      to 52c.
+    - Steady pace. If the event were equally likely on every day left, the
+      chance of it by contract B's deadline would be 1 - (1 - A's
+      price)^(days to B / days to A). gap_over_pace is the real gap less the
+      gap that would give.
+    - Moves. Contract A's move is empty in the database when nobody bid for
+      it at one end. It is then worked out from the asks (_earlier), but for
+      a window shorter than a day when nobody bids now: that one stays empty.
+    - Category and tag scores (_learn_scores), the only part that reads
+      results. fit learns them from every row. fit_transform, which a pipeline
+      calls on the rows its model is about to learn from, scores each row
+      from the events of the other parts alone: scored by its own result, a
+      row would tell the model the answer.
+
+    Args:
+        columns (Sequence[str]): The database's columns of a row, in order.
+        names (Sequence[str]): The columns to make, in order.
+        least_price (float): How near a price may come to $0 or $1, in dollars.
+        least_hours (float): The fewest hours contract A counts as having left
+            when the steady pace is worked out.
+        score_pull (float): How many ordinary events each score is mixed with.
+        score_parts (int): How many parts the events are dealt into.
+
+    Attributes:
+        labels_ (dict[str, list[str]]): "cat" and "tag" -> the categories and
+            the tags among the columns.
+        scores_ (dict[str, np.ndarray]): "cat" and "tag" -> each one's score.
+    """
+
+    def __init__(self, columns: Sequence[str] = (), names: Sequence[str] = (),
+                 least_price: float = 0.005, least_hours: float = 12, score_pull: float = 20,
+                 score_parts: int = 5) -> None:
+        """
+        Keep the settings, each said in full above; fit learns the scores.
+
+        Args:
+            columns (Sequence[str]): The database's columns of a row, in order.
+            names (Sequence[str]): The columns to make, in order.
+            least_price (float): How near a price may come to $0 or $1.
+            least_hours (float): The fewest hours contract A counts as having.
+            score_pull (float): How many ordinary events a score is mixed with.
+            score_parts (int): How many parts the events are dealt into.
+        """
+        self.columns = columns
+        self.names = names
+        self.least_price = least_price
+        self.least_hours = least_hours
+        self.score_pull = score_pull
+        self.score_parts = score_parts
+
+    # ── What it learns: the category and tag scores ──
+
+    def _marks(self, inputs: np.ndarray, kind: str) -> np.ndarray:
+        """
+        Say which categories, or which tags, each row's pair carries on either contract.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+            kind (str): "cat" or "tag".
+
+        Returns:
+            np.ndarray: bool, a row per row and a column per labels_[kind].
+        """
+        marks = np.zeros((len(inputs), len(self.labels_[kind])), dtype=bool)
+        for place, name in enumerate(self.columns):
+            found = _LABEL_COLUMN.fullmatch(name)
+            if found and found["kind"] == kind:
+                marks[:, self.labels_[kind].index(found["label"])] |= inputs[:, place] > 0.5
+        return marks
+
+    def _learn_scores(self, missed: np.ndarray, counts: np.ndarray) -> np.ndarray:
+        """
+        Score each category or tag from some of the events.
+
+        An event says how much more often its pairs paid than their price
+        said, whatever its number of hours. A score is the average of the
+        events that carry the category and of score_pull ordinary ones, less
+        the average of all events. So one with few events stays near 0, and
+        one with none is 0.
+
+        Args:
+            missed (np.ndarray): float64, a row per event and a column per
+                category, and one last column for every row: the event's
+                paid less its price, added up over the rows by their votes.
+            counts (np.ndarray): float64, the same shape: those rows' votes.
+
+        Returns:
+            np.ndarray: float64, one score per category.
+        """
+        carried = counts > 0
+        average = np.divide(missed, counts, out=np.zeros_like(missed), where=carried)
+        events = carried.sum(axis=0)
+        mean = average.sum(axis=0) / np.maximum(events, 1)
+        return (events / (events + self.score_pull) * (mean - mean[-1]))[:-1]
+
+    def _tables(self, inputs: np.ndarray, paid: np.ndarray, event: np.ndarray,
+                votes: np.ndarray, kind: str) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Add up each event's rows, by category or by tag.
+
+        Args:
+            inputs (np.ndarray): The rows.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            event (np.ndarray): Each row's event, numbered from 0.
+            votes (np.ndarray): How much each row counts within its event.
+            kind (str): "cat" or "tag".
+
+        Returns:
+            tuple[np.ndarray, np.ndarray]: _learn_scores' two tables. A row
+                with no price gap is in neither.
+        """
+        # Kalshi's own chance that the pair pays is 1 less the gap
+        missed = np.asarray(paid, dtype=np.float64) - (1.0 - self._column(inputs, GAP_COLUMN))
+        priced = np.isfinite(missed)
+        marks = np.column_stack([self._marks(inputs, kind), np.ones(len(inputs), dtype=bool)])
+        tables = np.zeros((2, int(event.max()) + 1, marks.shape[1]))
+        for place in range(marks.shape[1]):
+            rows = marks[:, place] & priced
+            for table, value in zip(tables, (votes * missed, votes), strict=True):
+                table[:, place] = np.bincount(event[rows], weights=value[rows],
+                                              minlength=len(table))
+        return tables[0], tables[1]
+
+    def fit(self, inputs: np.ndarray, paid: np.ndarray, events: np.ndarray | None = None,
+            votes: np.ndarray | None = None) -> "ReshapedInputs":
+        """
+        Learn every category's and tag's score from all of the rows.
+
+        Args:
+            inputs (np.ndarray): The rows, in the columns' order; NaN where a
+                value is empty.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            events (np.ndarray): Each row's event.
+            votes (np.ndarray | None): How much each row counts within its
+                event; None counts every row alike.
+
+        Returns:
+            ReshapedInputs: Itself.
+
+        Raises:
+            ValueError: If events is missing, or the columns lack one it reads.
+        """
+        self.fit_transform(inputs, paid, events, votes)
+        return self
+
+    def fit_transform(self, inputs: np.ndarray, paid: np.ndarray,
+                      events: np.ndarray | None = None, votes: np.ndarray | None = None
+                      ) -> np.ndarray:
+        """
+        Learn the scores, and make the columns of the rows a model is about to learn from.
+
+        The rows' own scores each come from the events of the other parts
+        (the class says why). Every other row is scored by transform.
+
+        Args:
+            inputs (np.ndarray): As in fit.
+            paid (np.ndarray): As in fit.
+            events (np.ndarray): As in fit.
+            votes (np.ndarray | None): As in fit.
+
+        Returns:
+            np.ndarray: float32, one column per name.
+
+        Raises:
+            ValueError: As in fit.
+        """
+        if events is None:
+            raise ValueError("a step that scores categories by event was not told the events")
+        votes = (np.ones(len(paid)) if votes is None else np.asarray(votes, dtype=np.float64))
+        found = [match for match in map(_LABEL_COLUMN.fullmatch, self.columns) if match]
+        self.labels_ = {kind: sorted({match["label"] for match in found if match["kind"] == kind})
+                        for kind in ("cat", "tag")}
+        # Numbered in the order the rows meet them, so other numbers for the same events
+        # deal them into the same parts
+        _, first, place = np.unique(events, return_index=True, return_inverse=True)
+        event = np.argsort(np.argsort(first))[place]
+        part = np.arange(len(first)) % self.score_parts
+        self.scores_, told = {}, {}
+        for kind in self.labels_:
+            missed, counts = self._tables(inputs, paid, event, votes, kind)
+            self.scores_[kind] = self._learn_scores(missed, counts)
+            marks, told[kind] = self._marks(inputs, kind), np.zeros(len(inputs))
+            for one in range(self.score_parts):
+                rows = part[event] == one
+                told[kind][rows] = _average_of(marks[rows], self._learn_scores(
+                    missed[part != one], counts[part != one]))
+        made = self._reshape(inputs, told)
+        self.n_features_in_ = len(self.columns)
+        return made
+
+    # ── What it makes ──
+
+    def _column(self, inputs: np.ndarray, name: str) -> np.ndarray:
+        """
+        Read one of the database's columns, without the rounding its 32-bit form carries.
+
+        A 32-bit 0.42 less a 32-bit 0.39 is not the same number as 0.97 less
+        0.94, and a model could tell the two 3c widths apart by it. Six
+        decimals hold every price exactly.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+            name (str): The column.
+
+        Returns:
+            np.ndarray: float64; NaN where a value is empty.
+
+        Raises:
+            ValueError: If the rows have no such column.
+        """
+        if name not in self.columns:
+            raise ValueError(f"the step that reshapes a model's inputs needs the column {name}")
+        return np.round(np.asarray(inputs[:, list(self.columns).index(name)], dtype=np.float64), 6)
+
+    def _price_odds(self, price: np.ndarray) -> np.ndarray:
+        """
+        Turn prices into log-odds, each first held least_price or more from $0 and $1.
+
+        Args:
+            price (np.ndarray): Prices in dollars.
+
+        Returns:
+            np.ndarray: float64 log-odds; NaN where a price is.
+        """
+        held = np.clip(price, self.least_price, 1.0 - self.least_price)
+        return np.log(held) - np.log1p(-held)
+
+    def _earlier(self, inputs: np.ndarray, suffix: str, ask: np.ndarray, bid: np.ndarray
+                 ) -> np.ndarray:
+        """
+        Work out contract A's mid price one window ago.
+
+        Its move gives it when A had a bid now and then. Otherwise its bid then is
+        taken as $0, and its ask then is worked out from how B's mid and the gap
+        between the two asks moved (taking B's width as unchanged). So when
+        nobody bids for A now, its ask now is compared with its ask then, and a
+        market where nothing changed shows no move.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+            suffix (str): The window, as the columns' names end: "1d".
+            ask (np.ndarray): A's YES ask now.
+            bid (np.ndarray): A's YES bid now; NaN when nobody bids.
+
+        Returns:
+            np.ndarray: float64 dollars; NaN when it cannot be told: A had no
+                ask then, or B's own move is empty.
+        """
+        ask_then = np.clip(ask - (self._column(inputs, f"b_mid_chg_{suffix}")
+                                  - self._column(inputs, f"ask_spread_chg_{suffix}")), 0.0, 1.0)
+        moved = self._column(inputs, f"a_mid_chg_{suffix}")
+        return np.where(np.isfinite(moved), (ask + bid) / 2 - moved, ask_then / 2)
+
+    def _reshape(self, inputs: np.ndarray, scores: dict[str, np.ndarray]) -> np.ndarray:
+        """
+        Make every column of config.MODEL_RESHAPED_COLUMNS.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+            scores (dict[str, np.ndarray]): "cat" and "tag" -> each row's score.
+
+        Returns:
+            np.ndarray: float32, one column per name.
+
+        Raises:
+            ValueError: If the columns lack one it reads.
+        """
+        def raw(name: str) -> np.ndarray:
+            """
+            Read one of the database's columns (_column).
+
+            Args:
+                name (str): The column.
+
+            Returns:
+                np.ndarray: float64 values.
+            """
+            return self._column(inputs, name)
+
+        def logged(name: str) -> np.ndarray:
+            """
+            Read a count or an age in log form: the log of 1 + it, a value below 0 as 0.
+
+            Args:
+                name (str): The column.
+
+            Returns:
+                np.ndarray: float64 values.
+            """
+            return np.log1p(np.maximum(raw(name), 0.0))
+
+        made = {"category_score": scores["cat"], "tag_score": scores["tag"],
+                "gap_days": raw("gap_days")}
+        mid, width = {}, {}
+        for leg in ("a", "b"):
+            ask, bid = raw(f"{leg}_yes_ask"), raw(f"{leg}_yes_bid")
+            # An empty ask leaves everything empty, whatever the bid
+            bid = np.where(np.isnan(bid), 0.0, bid)
+            mid[leg], width[leg] = (ask + bid) / 2, ask - bid
+            made[f"{leg}_width"] = width[leg]
+            made[f"{leg}_hours_left_log"] = logged(f"{leg}_hours_to_deadline")
+            made[f"{leg}_quote_age_log"] = logged(f"{leg}_quote_age_h")
+            made[f"{leg}_open_interest_log"] = logged(f"{leg}_open_interest")
+            for suffix, _ in config.PAIR_FEATURE_WINDOWS:
+                made[f"{leg}_volume_{suffix}_log"] = logged(f"{leg}_volume_{suffix}")
+        a_ask, a_bid = raw("a_yes_ask"), raw("a_yes_bid")
+        made["a_no_bid"] = np.where(np.isnan(a_ask), np.nan, np.isnan(a_bid))
+
+        gap = raw(GAP_COLUMN)
+        made["price_odds"] = self._price_odds(1.0 - gap)
+        made["a_price_odds"] = self._price_odds(mid["a"])
+        a_hours = raw("a_hours_to_deadline")
+        between = np.maximum(raw("b_hours_to_deadline") - a_hours, 0.0)
+        a_hours = np.maximum(a_hours, self.least_hours)
+        steady = 1.0 - (1.0 - mid["a"]) ** ((a_hours + between) / a_hours)
+        made["gap_over_pace"] = gap - (steady - mid["a"])
+
+        made["b_turnover"] = made["b_volume_1w_log"] - made["b_open_interest_log"]
+        made["b_pickup"] = (made["b_volume_1d_log"]
+                            - np.log1p(np.maximum(raw("b_volume_1w"), 0.0) / 7.0))
+
+        measures = ("a_price_move", "price_move", "width_move")
+        longest = {name: np.full(len(inputs), np.nan) for name in measures}
+        hours = np.zeros(len(inputs))
+        # From the shortest window to the longest, so the last one with a price stands
+        for suffix, seconds in sorted(config.PAIR_FEATURE_WINDOWS, key=lambda window: window[1]):
+            a_then = self._earlier(inputs, suffix, a_ask, a_bid)
+            if seconds < 86_400:
+                # In so short a time a change in B's width, which cannot be told from A's
+                # move here, is larger than most real moves
+                a_then = np.where(np.isnan(a_bid), np.nan, a_then)
+            b_then = mid["b"] - raw(f"b_mid_chg_{suffix}")
+            moves = (self._price_odds(mid["a"]) - self._price_odds(a_then),
+                     self._price_odds(1.0 - (mid["b"] - mid["a"]))
+                     - self._price_odds(1.0 - (b_then - a_then)),
+                     # B's width less A's is the gap between the asks less that between the bids
+                     raw(f"ask_spread_chg_{suffix}") - raw(f"bid_spread_chg_{suffix}"))
+            known = np.isfinite(moves[1])
+            hours = np.where(known, seconds / 3_600, hours)
+            for name, move in zip(measures, moves, strict=True):
+                made[f"{name}_{suffix}"] = move
+                longest[name] = np.where(known, move, longest[name])
+        made |= {f"{name}_longest": move for name, move in longest.items()}
+        made["longest_hours_log"] = np.log1p(hours)
+        return np.stack([made[name] for name in self.names], axis=1).astype(np.float32)
+
+    def transform(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Make the columns of rows whose results the model is not learning from.
+
+        Args:
+            inputs (np.ndarray): Rows in the columns' order.
+
+        Returns:
+            np.ndarray: float32, one column per name.
+        """
+        return self._reshape(inputs, {
+            kind: _average_of(self._marks(inputs, kind), self.scores_[kind])
+            for kind in self.labels_})
+
+    def problem_with(self, columns: Sequence[str]) -> str | None:
+        """
+        Check that a model file lists the columns this step reads, in order.
+
+        Args:
+            columns (Sequence[str]): The columns the file lists.
+
+        Returns:
+            str | None: What is wrong, to follow "the model in <file>"; None
+                when nothing is.
+        """
+        return None if list(self.columns) == list(columns) else _OTHER_COLUMNS
+
+
+def _average_of(marks: np.ndarray, scores: np.ndarray) -> np.ndarray:
+    """
+    Average the scores of the categories, or the tags, each row carries.
+
+    Args:
+        marks (np.ndarray): bool: a row per row, a column per category.
+        scores (np.ndarray): float64: each category's score.
+
+    Returns:
+        np.ndarray: float64, one value per row; 0 for a row that carries none.
+    """
+    return marks @ scores / np.maximum(marks.sum(axis=1), 1)
 
 
 class OffsetLogit(_SavedPart):

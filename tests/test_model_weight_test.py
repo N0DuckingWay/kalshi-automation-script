@@ -230,7 +230,7 @@ def test_a_month_s_key_changes_with_everything_its_forecasts_depend_on(monkeypat
             patch.setattr(owner, name, value)
             keys.append(key())
     package = pathlib.Path(script.kalshi_betting.__file__).parent
-    names = ("config", "model_lab", "model_live", "pair_db", "pair_features")
+    names = ("config", "model_lab", "model_live", "model_wrappers", "pair_db", "pair_features")
     for name in names:
         shutil.copy(package / f"{name}.py", tmp_path)
     monkeypatch.setattr(script.kalshi_betting, "__file__", str(tmp_path / "__init__.py"))

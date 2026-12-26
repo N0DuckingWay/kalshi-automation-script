@@ -98,8 +98,10 @@ def test_the_versions_are_today_all_together_and_each_alone():
     # Each is exactly one of the bot's own switches, turned on
     base = model_lab._constants_now()
     on = [replace(base, **version.settings).changes for version in versions.values()]
-    # The average trains nothing: it has a try of its own
-    names = tuple(name for name in config.MODEL_CHANGES if name != "equal_average")
+    # The average trains nothing: it has a try of its own. Reshaped inputs are in no try:
+    # a version with one more change would be another try
+    names = tuple(name for name in config.MODEL_CHANGES
+                  if name not in ("equal_average", "reshaped_inputs"))
     assert on == [(), names, *((name,) for name in names)]
 
 
@@ -260,7 +262,8 @@ def test_a_try_is_named_by_every_saved_rule_that_picks_the_purchases():
 
 @pytest.mark.parametrize("name, value", [
     ("MODEL_LAST_STEP_PULL", 4.0), ("MODEL_LEAST_SLOPE", 0.3),
-    ("MODEL_PROBABILITY_BOUNDS", (0.01, 0.99)), ("MODEL_SEED", 7)])
+    ("MODEL_PROBABILITY_BOUNDS", (0.01, 0.99)), ("MODEL_SEED", 7),
+    ("MODEL_RESHAPED_INPUTS", True)])
 def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, value):
     """The last step's numbers too, which training reads for itself from config.py."""
     def facts() -> dict:
@@ -272,6 +275,22 @@ def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, va
     before = facts()
     assert facts() == before == json.loads(json.dumps(before))
     monkeypatch.setattr(config, name, value)
+    assert facts() != before
+
+
+def test_a_try_names_reshaped_inputs_only_when_they_are_on(monkeypatch):
+    """A try kept without them stays the same try, and with them each of their numbers names it."""
+    def facts() -> dict:
+        """The main try's facts with config.py as it is now."""
+        return script.try_facts("main", script.Inputs(
+            None, _settings(), None, SimpleNamespace(data_through=_DAY), None,
+            model_lab._constants_now()), [_DAY])
+
+    assert "reshape" not in json.dumps(facts())
+    monkeypatch.setattr(config, "MODEL_RESHAPED_INPUTS", True)
+    before = facts()
+    assert before == json.loads(json.dumps(before))
+    monkeypatch.setattr(config, "MODEL_RESHAPE_SCORE_PULL", 10)
     assert facts() != before
 
 
