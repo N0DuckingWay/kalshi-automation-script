@@ -74,9 +74,11 @@ Notes:
       from each column's replay through dashboard._point_kpis, the function
       the backtest page uses, so the two pages define them once.
     - The row sets ("all" hours, "monday" and, with saved rules to keep, the
-      hours those rules allow) hold the same replays, so the money rows and
-      the charts depend on the From menu alone; only the forecast rows and
-      the "Counted" line change with Rows.
+      hours those rules allow) hold the same replays, in which each model may
+      buy any pair. So "All hours" and "Mondays 9am" show the same money rows
+      and charts, and only the forecast rows and the "Counted" line differ.
+      "My rules" also changes the money: _money_points gives it each model's
+      replay under the saved rules (ModelResults.rules_replays).
     - Every view and every From month's charts are written into the page, and
       all but the default are hidden. The page's one script only switches
       them: it writes the hidden attribute, never text, and asks Plotly to
@@ -169,7 +171,8 @@ ROWS_HELP = ("All hours counts every hour in which a pair could be bought (a fix
 # Added to the help above when that choice is in the menu
 ROWS_HELP_RULES = (" My rules counts only the All hours rows at which your saved rules allow the "
                    "pair: Spread band {band}, Skip if closing within {close}. Categories "
-                   "and tags you exclude are left out.{tiers}")
+                   "and tags you exclude are left out. The money rows and charts then show each "
+                   "model buying only what those rules allow.{tiers}")
 
 # The metrics table
 METRIC_HEADER = "Metric"
@@ -202,9 +205,13 @@ HOW_COUNTED_DAYS = (" With K by days saved, each day uses the k measured only on
                     "no k.")
 MONEY_ROWS_FIXED = ("The money rows, Trades to Sortino ratio, come from each column's replay "
                     "from the From month on, so they do not change with Rows.")
-# Added to the line above in the My rules view: the models' money under those
-# rules is in the second table
-MONEY_ROWS_RULES = " The next table has the models' money rows under your own rules."
+# The same line when there is a My rules choice: in the other views, then in it
+MONEY_ROWS_PAIRS = ("The money rows, Trades to Sortino ratio, come from each column's replay "
+                    "from the From month on, in which a model may buy any pair. The next table, "
+                    "and My rules under Rows, show each model buying only what your rules allow.")
+MONEY_ROWS_RULES = ("The money rows, Trades to Sortino ratio, come from each column's replay "
+                    "from the From month on. Here each model buys only the pairs your saved "
+                    "rules allow.")
 COUNTED = "Counted: {rows} from {events}."
 COUNTED_WHY = ("Pairs on one event settle together, so the events, not the rows, are the "
                "number of separate outcomes behind each figure.")
@@ -229,6 +236,11 @@ SAVED_RULES_NOTE = ("Your saved settings trade the {model} model on only the pai
                     "allow, so the second table's {model} column stands for them, not this "
                     "one's. Its money rows replay each month's walk-forward model (see How to "
                     "read this page), not the saved model file, which was trained on later data.")
+# The same in the My rules view, whose own table holds those replays
+SAVED_RULES_NOTE_HERE = ("Your saved settings trade the {model} model on only the pairs your own "
+                         "rules allow, so this table's {model} column stands for them. Its money "
+                         "rows replay each month's walk-forward model (see How to read this "
+                         "page), not the saved model file, which was trained on later data.")
 NOTHING_SAVED = ("No live settings are saved, so there is no saved-settings column. Save them "
                  "on the Trading tab, and the next full backtest adds a column for them.")
 # The second table: every model under the saved settings' own rules
@@ -618,8 +630,9 @@ _SCRIPT = """(function () {
     panel.views.forEach(function (view) {
       var div = byId(view.div);
       if (!div) { return; }
-      var key = view.use.map(function (i) { return chosen[i]; }).join('|');
-      var match = key === view.key.join('|');
+      var match = view.use.every(function (i, n) {
+        return view.key[n].split(' ').indexOf(chosen[i]) >= 0;
+      });
       div.hidden = !match;
       if (match) { resize(view.charts); }
     });
@@ -1104,7 +1117,8 @@ class _Reg:
                 the order their choices make a key.
             views (list[dict]): One entry for each view: "div" (its id),
                 "use" (which of the menus its key reads, by position),
-                "key" (the choices that show it, one for each menu used) and
+                "key" (for each menu used, the choice that shows it, or
+                several choices separated by spaces) and
                 "charts" (the ids of the charts inside it, which are resized
                 when it is shown).
         """
@@ -1189,29 +1203,55 @@ def _view_at(ctx: _Build, start: date, row_set: str) -> Any:
     return ctx.results.views[(start, row_set)]
 
 
-def _money_figures(ctx: _Build, start: date) -> dict[str, dict | None]:
+def _money_points(ctx: _Build, view: Any, start: date) -> dict[str, Any]:
     """
-    Work out each column's money figures for one From month.
+    The replay behind each column's money in one view.
 
-    Every row set of a month holds the same replays, so the figures are worked
-    out once from the first row set's view and shared.
+    A view's own replays let a model buy any pair. In the My rules view each
+    model column takes its replay under the saved rules instead. The saved
+    settings' column is in neither mapping's place: its own replay already
+    follows those rules.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        view (backtester.ModelView): The view.
+        start (date): The From month's first day.
+
+    Returns:
+        dict[str, Any]: Column -> backtester.SweepPoint, in the view's order,
+            without the columns the month has no result for.
+    """
+    mine = (ctx.results.rules_replays.replays[start]
+            if view.row_set == config.MODEL_ROW_SET_RULES else {})
+    return {column: mine.get(column, view.replays.get(column)) for column in view.columns
+            if column not in view.not_measured}
+
+
+def _money_figures(ctx: _Build, start: date, row_set: str) -> dict[str, dict | None]:
+    """
+    Work out each column's money figures for one From month and row set.
+
+    "All hours" and "Mondays 9am" show the same replays, so their figures are
+    worked out once and shared; "My rules" shows others (_money_points).
 
     Args:
         ctx (_Build): What the build gives every section.
         start (date): The From month's first day.
+        row_set (str): One of _row_sets' choices.
 
     Returns:
         dict[str, dict | None]: Column -> dashboard._point_kpis' figures for
             its replay; None for a column the month has no result for.
     """
-    if start not in ctx.money:
-        view = _view_at(ctx, start, config.MODEL_ROW_SETS[0])
+    key = (start, row_set == config.MODEL_ROW_SET_RULES)
+    if key not in ctx.money:
+        view = _view_at(ctx, start, row_set)
+        points = _money_points(ctx, view, start)
         # The backtest page's own figures (trades, win rate, return, end value,
         # max drawdown and the T-bill-net ratios), so they are defined once
-        ctx.money[start] = {column: None if column in view.not_measured else
-                            dashboard._point_kpis(view.replays[column], risk_free=ctx.risk_free)
-                            for column in view.columns}
-    return ctx.money[start]
+        ctx.money[key] = {column: dashboard._point_kpis(points[column], risk_free=ctx.risk_free)
+                          if column in points else None for column in view.columns}
+    return ctx.money[key]
 
 
 def _saved_kind_column(results: Any, columns: tuple) -> str | None:
@@ -1312,6 +1352,26 @@ def _money_cell(row: _Row, figures: dict) -> str:
     return f'<td class="num">{_esc(row.write(number))}</td>'
 
 
+def _marked_column(results: Any, view: Any) -> str | None:
+    """
+    The model column a view marks "(saved)", if any.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        view (backtester.ModelView): The view.
+
+    Returns:
+        str | None: In the My rules view, the saved model's column when the
+            saved settings trade it under their own rules, since that view's
+            money follows them; otherwise _saved_kind_column's answer.
+    """
+    if (view.row_set == config.MODEL_ROW_SET_RULES
+            and results.saved_model_rules == config.MODEL_RULES_MINE):
+        name = config.MODEL_NAMES.get(results.saved_model_kind)
+        return name if name in view.columns else None
+    return _saved_kind_column(results, view.columns)
+
+
 def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str:
     """
     The table of one view: the forecast rows, then the money rows.
@@ -1325,7 +1385,7 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
     Returns:
         str: HTML for the table, one column for each of the view's columns.
     """
-    marked = _saved_kind_column(ctx.results, view.columns)
+    marked = _marked_column(ctx.results, view)
     head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
             + "".join(_header_cell(ctx.results, column, marked) for column in view.columns))
     lines = []
@@ -1450,13 +1510,15 @@ def _settings_note(results: Any) -> str:
     return " ".join(sentences)
 
 
-def _saved_note(results: Any, columns: tuple) -> str:
+def _saved_note(results: Any, columns: tuple, row_set: str) -> str:
     """
     What the saved settings are on this page, in words.
 
     Args:
         results (Any): The backtester.ModelResults.
         columns (tuple): The view's columns.
+        row_set (str): The view's row set, which says whether a model saved
+            under its own rules is in this table or the second one.
 
     Returns:
         str: One of five sentences: the saved settings have a column of their
@@ -1471,8 +1533,10 @@ def _saved_note(results: Any, columns: tuple) -> str:
     if kind is not None:
         model = config.MODEL_NAMES[kind]
         if model in columns:
-            return (SAVED_RULES_NOTE if results.saved_model_rules == config.MODEL_RULES_MINE
-                    else SAVED_MODEL_NOTE).format(model=model)
+            if results.saved_model_rules != config.MODEL_RULES_MINE:
+                return SAVED_MODEL_NOTE.format(model=model)
+            return (SAVED_RULES_NOTE_HERE if row_set == config.MODEL_ROW_SET_RULES
+                    else SAVED_RULES_NOTE).format(model=model)
         why = str(results.not_trained.get(kind, SAVED_AVERAGE_OFF)).strip()
         # The reason is a sentence of its own: close this one with a full stop
         # only when the reason does not already end with one
@@ -1503,10 +1567,16 @@ def _view_notes(ctx: _Build, view: Any) -> str:
     saved = ctx.results.saved_name
     how = HOW_COUNTED.format(saved="" if saved is None else HOW_COUNTED_SAVED
                              + (HOW_COUNTED_DAYS if saved == config.K_BY_DAYS_LABEL else ""))
+    if view.row_set == config.MODEL_ROW_SET_RULES:
+        money = MONEY_ROWS_RULES
+    elif config.MODEL_ROW_SET_RULES in _row_sets(ctx.results):
+        money = MONEY_ROWS_PAIRS
+    else:
+        money = MONEY_ROWS_FIXED
     return "".join(_note(text) for text in (
-        how, MONEY_ROWS_FIXED + (MONEY_ROWS_RULES if view.row_set == config.MODEL_ROW_SET_RULES
-                                 else ""), counted, _settings_note(ctx.results),
-        _saved_note(ctx.results, view.columns), TBILL_NET if rates else TBILL_NONE))
+        how, money, counted, _settings_note(ctx.results),
+        _saved_note(ctx.results, view.columns, view.row_set),
+        TBILL_NET if rates else TBILL_NONE))
 
 
 def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[str, dict]:
@@ -1526,8 +1596,11 @@ def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[st
     """
     view = _view_at(ctx, start, row_set)
     div = f"view-{start.isoformat()}-{row_set}"
-    body = (_metrics_table(ctx, view, _money_figures(ctx, start)) + _view_notes(ctx, view)
-            + _rules_block(ctx, start))
+    body = (_metrics_table(ctx, view, _money_figures(ctx, start, row_set))
+            + _view_notes(ctx, view))
+    # In the My rules view the second table would repeat the first one's money
+    if row_set != config.MODEL_ROW_SET_RULES:
+        body += _rules_block(ctx, start)
     hidden = "" if shown else " hidden"
     entry = {"div": div, "use": [0, 1], "key": [start.isoformat(), row_set], "charts": []}
     return f'<div id="{div}" class="view"{hidden}>{body}</div>', entry
@@ -1551,24 +1624,21 @@ def _column_style(column: str) -> tuple[str, str]:
     return _SAVED_COLOR, "dash"
 
 
-def _equity_lines(view: Any) -> list[tuple[str, list[str], list[float]]]:
+def _equity_lines(points: dict[str, Any]) -> list[tuple[str, list[str], list[float]]]:
     """
     Each column's daily account value, as plain lists.
 
     Args:
-        view (backtester.ModelView): A view of the month (the replays are the
-            same in each of its row sets).
+        points (dict[str, Any]): _money_points' replays for one view.
 
     Returns:
-        list[tuple[str, list[str], list[float]]]: For each column in the
-            view's order that the month has a result for: its name, its
-            dates as ISO text and its portfolio values in dollars.
+        list[tuple[str, list[str], list[float]]]: For each column in order:
+            its name, its dates as ISO text and its portfolio values in
+            dollars.
     """
     lines = []
-    for column in view.columns:
-        if column in view.not_measured:
-            continue
-        curve = view.replays[column].equity_df
+    for column, point in points.items():
+        curve = point.equity_df
         dates = [str(day)[:10] for day in curve["date"]]
         values = [float(value) for value in curve["portfolio_value"]]
         lines.append((column, dates, values))
@@ -1612,29 +1682,35 @@ def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
     return f'<div class="chart"><h3>{_esc(title)}</h3>{figure}</div>'
 
 
-def _charts_block(ctx: _Build, start: date, shown: bool) -> tuple[str, dict]:
+def _charts_block(ctx: _Build, start: date, row_sets: tuple, shown: bool) -> tuple[str, dict]:
     """
     One From month's two charts side by side, and the lines under them.
+
+    One block serves every row set in `row_sets`: "All hours" and "Mondays
+    9am" share one, and "My rules", whose replays differ, has its own.
 
     Args:
         ctx (_Build): What the build gives every section.
         start (date): The From month's first day.
-        shown (bool): True for the month the page opens on.
+        row_sets (tuple): The Rows choices that show this block.
+        shown (bool): True for the block the page opens on.
 
     Returns:
         tuple[str, dict]: The block's HTML and the entry the script's registry
             needs for it (the ids of its two charts).
     """
     iso = start.isoformat()
-    view = _view_at(ctx, start, config.MODEL_ROW_SETS[0])
-    account_id, profit_id = f"chart-account-{iso}", f"chart-profit-{iso}"
-    marked = _saved_kind_column(ctx.results, view.columns)
+    view = _view_at(ctx, start, row_sets[0])
+    suffix = f"-{config.MODEL_ROW_SET_RULES}" if view.row_set == config.MODEL_ROW_SET_RULES else ""
+    div = f"charts-{iso}{suffix}"
+    account_id, profit_id = f"chart-account-{iso}{suffix}", f"chart-profit-{iso}{suffix}"
+    marked = _marked_column(ctx.results, view)
     try:
         if ctx.go is None:
             raise RuntimeError(CHARTS_UNAVAILABLE)
         go = ctx.go
         money, percent, skipped = [], [], []
-        for column, dates, values in _equity_lines(view):
+        for column, dates, values in _equity_lines(_money_points(ctx, view, start)):
             color, dash = _column_style(column)
             name = _plot_text(column + SAVED_MARK if column == marked else column)
             line = {"color": color, "dash": dash, "width": 2}
@@ -1663,8 +1739,9 @@ def _charts_block(ctx: _Build, start: date, shown: bool) -> tuple[str, dict]:
         charts = []
     lines = [_note(line) for line in _set_aside_lines(ctx, start, view)]
     hidden = "" if shown else " hidden"
-    entry = {"div": f"charts-{iso}", "use": [0], "key": [iso], "charts": charts}
-    return f'<div id="charts-{iso}" class="view"{hidden}>{grid}{"".join(lines)}</div>', entry
+    # A key names every Rows choice that shows the block, space separated
+    entry = {"div": div, "use": [0, 1], "key": [iso, " ".join(row_sets)], "charts": charts}
+    return f'<div id="{div}" class="view"{hidden}>{grid}{"".join(lines)}</div>', entry
 
 
 def _set_aside_lines(ctx: _Build, start: date, view: Any) -> list[str]:
@@ -1783,9 +1860,14 @@ def _compare_section(ctx: _Build, reg: _Reg) -> str:
                                            start == first and row_set == row_sets[0])
             tables.append(html_text)
             views.append(entry)
-        html_text, entry = _charts_block(ctx, start, start == first)
-        charts.append(html_text)
-        views.append(entry)
+        # The Rows choices that share the replays, then My rules where there is one
+        groups = [tuple(name for name in row_sets if name != config.MODEL_ROW_SET_RULES)]
+        if config.MODEL_ROW_SET_RULES in row_sets:
+            groups.append((config.MODEL_ROW_SET_RULES,))
+        for number, group in enumerate(groups):
+            html_text, entry = _charts_block(ctx, start, group, start == first and number == 0)
+            charts.append(html_text)
+            views.append(entry)
     reg.panel(["sel-from", "sel-rows"], views)
     return _menus_html(ctx) + "".join(tables) + "".join(charts)
 

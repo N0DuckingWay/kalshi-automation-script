@@ -277,7 +277,7 @@ class TestPage:
 
     def test_only_the_default_view_and_charts_are_shown(self, pages):
         blocks = _blocks(pages["band"])
-        assert len(blocks) == 4 * 3 + 4
+        assert len(blocks) == 4 * 3 + 4 * 2
         shown = sorted(key for key, block in blocks.items() if not block.hidden)
         assert shown == [("charts", "2026-09-01", None), ("view", "2026-09-01", "all")]
         for month in fx.MONTHS:
@@ -305,26 +305,63 @@ class TestPage:
         assert help_text.endswith(
             " My rules counts only the All hours rows at which your saved rules allow the pair: "
             f"{words}. Categories and tags you exclude are left out."
+            " The money rows and charts then show each model buying only what those rules allow."
             + (" Your Tier floors are left out: a model trades without them." if dropped else ""))
 
-    def test_the_my_rules_view_shows_its_own_scores_and_the_same_money(self, pages):
+    def test_the_my_rules_view_shows_its_own_scores_and_the_money_under_the_rules(self, pages):
         results = fx.model_results(saved="band")
         blocks = _blocks(pages["band"])
+        forecast = len(FORECAST_LABELS) + 1
         for month in fx.MONTHS:
             every, mine = (_rows(blocks[("view", month.isoformat(), row_set)].html)
                            for row_set in ("all", "my_rules"))
-            forecast = len(FORECAST_LABELS) + 1
-            assert [[c.text for c in row] for row in mine[forecast:]] == [
-                [c.text for c in row] for row in every[forecast:]]
-            assert [c.text for c in mine[1]] != [c.text for c in every[1]]
             view = results.views[(month, "my_rules")]
+            assert [c.text for c in mine[1]] != [c.text for c in every[1]]
             assert mine[1][1].text.startswith(
                 f"{view.metrics['accuracy_ratio']['Logit'][0]:.2f}")
-            # Only this view points to the models' money under the same rules
-            said = "The next table has the models' money rows under your own rules."
+            # A model's money is its replay under the rules; the saved settings'
+            # column already follows them, so it is the same in both views
+            replays = results.rules_replays.replays[month]
+            points = [replays.get(column, view.replays[column]) for column in view.columns]
+            figures = [dashboard._point_kpis(point, risk_free=None) for point in points]
+            assert [c.text for c in mine[forecast][1:]] == [
+                f"{len(point.trades):,}" for point in points]
+            assert [c.text for c in mine[forecast + 3][1:]] == [
+                f"${kpis['final_balance']:,.0f}" for kpis in figures]
+            assert mine[forecast][-1].text == every[forecast][-1].text
+            # The second table would repeat these rows, so this view has none
+            assert len(_tables(blocks[("view", month.isoformat(), "my_rules")].html)) == 1
+            for row_set in ("all", "monday"):
+                assert len(_tables(blocks[("view", month.isoformat(), row_set)].html)) == 2
+            here = "Here each model buys only the pairs your saved rules allow."
             for row_set in ROW_SETS:
                 notes = " ".join(_notes(blocks[("view", month.isoformat(), row_set)].html))
-                assert (said in notes) is (row_set == "my_rules")
+                assert (here in notes) is (row_set == "my_rules")
+                assert "do not change with Rows" not in notes
+
+    def test_the_my_rules_charts_draw_the_replays_under_the_rules(self, pages):
+        blocks = _blocks(pages["band"])
+        for month in fx.MONTHS:
+            iso = month.isoformat()
+            every = blocks[("charts", iso, None)].html
+            mine = blocks[("charts", iso, "my_rules")].html
+            assert f"chart-account-{iso}-my_rules" in mine
+            assert f"chart-profit-{iso}-my_rules" in mine
+            assert every.replace(iso, "") != mine.replace(f"{iso}-my_rules", "")
+        # With no rules to keep there is one pair of charts a month, as before
+        assert not any(kind == "charts" and rows for kind, _iso, rows in _blocks(pages["none"]))
+
+    def test_the_my_rules_lines_are_the_rules_replays_values(self):
+        results = fx.model_results(saved="band")
+        ctx = model_page._Build(results=results, risk_free=None, go=None, starts=list(fx.MONTHS))
+        month = fx.MONTHS[0]
+        view = results.views[(month, "my_rules")]
+        lines = {column: values for column, _dates, values
+                 in model_page._equity_lines(model_page._money_points(ctx, view, month))}
+        assert list(lines) == list(view.columns)
+        for column, values in lines.items():
+            point = results.rules_replays.replays[month].get(column, view.replays[column])
+            assert values == [float(v) for v in point.equity_df["portfolio_value"]]
 
     def test_the_metrics_table_rows_and_their_order(self, pages):
         assert [r.key for r in model_page._FORECAST_ROWS] == list(config.MODEL_METRICS)
@@ -411,8 +448,10 @@ class TestPage:
         for row_set in ROW_SETS:
             view = results.views[(month, row_set)]
             rows = _rows(_blocks(pages[name])[("view", month.isoformat(), row_set)].html)
+            mine = (results.rules_replays.replays[month] if row_set == "my_rules" else {})
             for index, column in enumerate(view.columns, start=1):
-                kpis = dashboard._point_kpis(view.replays[column], risk_free=rates)
+                point = mine.get(column, view.replays[column])
+                kpis = dashboard._point_kpis(point, risk_free=rates)
                 got = [row[index].text for row in rows[len(FORECAST_LABELS) + 1:]]
                 assert got == _expected_money(kpis), (month, row_set, column)
 
@@ -586,7 +625,7 @@ class TestPage:
         for name in ("band", "my_rules"):
             results = fx.model_results(saved=name)
             replays = results.rules_replays.replays[month]
-            for row_set in ROW_SETS:
+            for row_set in ("all", "monday"):
                 block = _blocks(pages[name])[("view", month.isoformat(), row_set)].html
                 first, second = _tables(block)
                 assert [cell.parts[0].removesuffix(" (saved)") for cell in second[0]] == [
@@ -612,6 +651,14 @@ class TestPage:
         # With the settings' own column on the page, no model's is marked
         _first, second = _tables(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)
         assert not any("(saved)" in cell.text for cell in second[0])
+
+    def test_a_model_saved_with_my_rules_is_marked_in_the_my_rules_view(self, pages):
+        block = _blocks(pages["my_rules"])[("view", "2026-09-01", "my_rules")].html
+        assert [cell.parts for cell in _rows(block)[0][1:]][2] == (
+            "XGBoost (saved)", "Your saved settings trade this model")
+        notes = " ".join(_notes(block))
+        assert "this table's XGBoost column stands for them" in notes
+        assert "second table" not in notes
 
     def test_dropped_tier_floors_are_said(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -738,7 +785,7 @@ class TestCharts:
         assert "@media (max-width: 899px) { .chart-grid { grid-template-columns: 1fr; } }" in page
         assert "[hidden] { display: none !important; }" in page
         # The grid is an inner element, never the one that is hidden
-        assert page.count('<div class="chart-grid">') == 4
+        assert page.count('<div class="chart-grid">') == 4 * 2
         block = _blocks(page)[("charts", "2026-09-01", None)]
         assert block.html.startswith('<div class="chart-grid">')
 
@@ -812,8 +859,9 @@ class TestCharts:
                f'integrity="{config.LIVE_DASHBOARD_PLOTLY_SRI}" crossorigin="anonymous"></script>')
         assert page.count(tag) == 1
         assert page.index(tag) < page.index("Plotly.newPlot")
-        # Eight in the menus' views (two for each month) and the calibration chart
-        assert page.count('class="plotly-graph-div"') == 9
+        # Sixteen in the menus' views (two for each month, twice with My rules)
+        # and the calibration chart
+        assert page.count('class="plotly-graph-div"') == 17
 
     def test_the_script_s_panels_match_the_markup(self, pages):
         for name in ("band", "model", "none", "two"):
@@ -830,13 +878,14 @@ class TestCharts:
                 assert all(0 <= i < len(panel["selects"]) for i in view["use"])
                 assert len(view["key"]) == len(view["use"])
                 # A table has no chart in it; a month's charts block holds its two
-                iso = view["key"][0]
+                iso = view["div"].removeprefix("charts-")
                 assert view["charts"] == ([f"chart-account-{iso}", f"chart-profit-{iso}"]
                                           if view["div"].startswith("charts-") else [])
                 for chart in view["charts"]:
                     assert f'<div id="{chart}"' in page
             # A view's choices say which month, and for a table which rows
-            keys = {tuple(v["key"]) for v in panel["views"] if len(v["key"]) == 2}
+            keys = {tuple(v["key"]) for v in panel["views"]
+                    if v["div"].startswith("view-")}
             assert keys == {(m.isoformat(), r) for m in fx.MONTHS
                             for r in (ROW_SETS if name in ("band", "two")
                                       else config.MODEL_ROW_SETS)}
@@ -853,7 +902,7 @@ class TestCharts:
         assert _rows(blocks[("view", "2026-09-01", "all")].html)[0][0].text == "Metric"
         notes = _notes(blocks[("charts", "2026-09-01", None)].html)
         assert notes[0] == "The charts from Sep 2026 could not be drawn (RuntimeError: no chart for you)."
-        assert sum("the charts from" in r.getMessage() for r in caplog.records) == 4
+        assert sum("the charts from" in r.getMessage() for r in caplog.records) == 8
 
     def test_without_the_chart_library_the_tables_still_show(self, tmp_path, monkeypatch, caplog):
         def refuse():
@@ -1622,6 +1671,7 @@ class TestScript:
         assert _shown(snaps["c"], "view") == ["view-2026-10-01-all"]
         assert _shown(snaps["c"], "charts") == ["charts-2026-10-01"]
         assert _shown(snaps["d"], "view") == ["view-2026-10-01-my_rules"]
+        assert _shown(snaps["d"], "charts") == ["charts-2026-10-01-my_rules"]
 
     def test_a_browser_that_kept_an_old_choice_still_shows_the_matching_view(self, tmp_path,
                                                                              pages):
