@@ -671,3 +671,337 @@ def test_unpack_reads_what_the_page_packs():
     assert gzip.decompress(base64.b64decode(packed)) == b'{"a": [1, null]}'
     with pytest.raises(ValueError):
         nm.unpack("not packed!")
+
+
+# ── Training again, and the new results ───────────────────────────────────────
+
+# For each kind, settings far enough from the small models' own to buy other pairs
+_OTHER = {
+    "logit": {"C": 0.0005, "max_iter": 300},
+    "random_forest": {"n_estimators": 3, "max_depth": 1, "min_samples_leaf": 200, "n_jobs": 1},
+    "xgboost": {"n_estimators": 2, "max_depth": 1, "learning_rate": 0.05, "n_jobs": 1,
+                "tree_method": "hist"},
+    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "max_iter": 5},
+}
+
+
+def _give(patcher, *kinds: str) -> None:
+    """Give some kinds of model other settings."""
+    patcher.setattr(config, "MODEL_PARAMS",
+                    {**fixture.SMALL["MODEL_PARAMS"], **{kind: _OTHER[kind] for kind in kinds}})
+
+
+@pytest.fixture(autouse=True)
+def _train_here(monkeypatch):
+    """Train in this process, which is quicker; one test below starts the real training process."""
+    monkeypatch.setattr(model_lab, "train_in_process", model_lab.train)
+
+
+def _brought_up_to_date(folder: Path) -> tuple[nm.Checked, nm.Update | None]:
+    """Check a folder's saved run, train, and work the new results out."""
+    checked = _checks(folder)
+    return checked, nm.bring_up_to_date(checked, nm.train_again(checked))
+
+
+def _bought(models: backtester.ModelResults, kind: str) -> list[tuple]:
+    """What a model bought at the page's own size cap, with no rebalancing."""
+    return [(trade.ticker_a, trade.ticker_b, trade.n)
+            for trade in models.cap_replays[kind, 0.2, "no"].trades]
+
+
+def test_with_nothing_changed_there_is_no_update(folder):
+    _checked, update = _brought_up_to_date(folder)
+    assert update is None
+
+
+def _whole_run(folder: Path, live, patcher, **options) -> dict:
+    """A full run from the start with the settings in force, in a folder of its own."""
+    folder.mkdir()
+    with patcher.context() as inner:
+        fixture.point_at(inner, folder)
+        return fixture.simulate(live, fixture.train(folder), inner, **options)[0]
+
+
+def _same_but_for_files(old: backtester.ModelResults, new: backtester.ModelResults) -> None:
+    """Two sets of results agree on everything but their model files' names and times."""
+    def plain(models):
+        return replace(models, final_models=tuple(
+            (kind, through) for kind, _file, _digest, _at, through in models.final_models),
+            trained_at=None)
+    assert nm.first_difference(plain(old), plain(new), "models") is None
+
+
+@pytest.mark.parametrize("kind", ["logit", "xgboost", "neural_network", "random_forest"])
+def test_a_retrained_kind_gives_what_a_full_run_gives(full_run, folder, tmp_path, monkeypatch,
+                                                      kind):
+    _give(monkeypatch, kind)
+    checked, update = _brought_up_to_date(folder)
+    before = checked.saved.models
+    assert update.changed == (kind,)
+    # Not vacuous: the new settings buy other pairs
+    assert _bought(update.sweep.models, kind) != _bought(before, kind)
+    whole = _whole_run(tmp_path / "whole", full_run.live, monkeypatch)
+    _same_but_for_files(whole["sweep"].models, update.sweep.models)
+    assert backtester.model_results_problems(update.sweep.models) == []
+    # Everything outside the models is the saved run's own object
+    for field in backtester.BacktestSweep.__dataclass_fields__:
+        if field != "models":
+            assert getattr(update.sweep, field) is getattr(checked.saved.sweep, field), field
+
+
+def test_every_kind_retrained_gives_what_a_full_run_gives(full_run, folder, tmp_path, monkeypatch):
+    """A change to training itself: every kind runs, and the results name the change."""
+    monkeypatch.setattr(config, "MODEL_CALIBRATION", "all_events")
+    _checked, update = _brought_up_to_date(folder)
+    assert update.changed == config.MODEL_KINDS
+    assert update.sweep.models.changes == ("all_events",)
+    whole = _whole_run(tmp_path / "whole", full_run.live, monkeypatch)
+    _same_but_for_files(whole["sweep"].models, update.sweep.models)
+
+
+def test_the_average_switched_on_is_added(full_run, folder, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
+    _checked, update = _brought_up_to_date(folder)
+    assert update.changed == (config.MODEL_AVERAGE_KIND,)
+    whole = _whole_run(tmp_path / "whole", full_run.live, monkeypatch)
+    _same_but_for_files(whole["sweep"].models, update.sweep.models)
+
+
+@pytest.fixture(scope="module")
+def runs_by_settings(full_run, tmp_path_factory):
+    """The small backtest under saved settings of each kind, on one training, each run once when asked for."""
+    kept: dict = {}
+
+    def run(name: str) -> dict:
+        """The run's inputs."""
+        if name not in kept:
+            with pytest.MonkeyPatch.context() as patcher:
+                fixture.point_at(patcher, full_run.folder)
+                kept[name] = fixture.simulate(_saved_settings()[name], full_run.trained, patcher)[0]
+        return kept[name]
+
+    return run
+
+
+@pytest.fixture(scope="module")
+def trained_with(tmp_path_factory, _small):
+    """Full runs from the start with one kind's other settings, one training for each kind."""
+    kept: dict = {}
+
+    def run(kind: str, live) -> dict:
+        """The run's inputs, under some saved settings."""
+        with pytest.MonkeyPatch.context() as patcher:
+            if kind not in kept:
+                kept[kind] = tmp_path_factory.mktemp("trained"), None
+            folder, trained = kept[kind]
+            fixture.point_at(patcher, folder)
+            _give(patcher, kind)
+            if trained is None:
+                kept[kind] = folder, fixture.train(folder)
+            return fixture.simulate(live, kept[kind][1], patcher)[0]
+
+    return run
+
+
+def _checked_run(folder: Path, inputs: dict) -> nm.Checked:
+    """What the starting checks hand over for a run whose page was not built."""
+    _save(folder, inputs)
+    saved = nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME)
+    forecasts = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
+    return nm.Checked(saved=saved, page=None, pairs=nm.find_pairs(saved), forecasts=forecasts,
+                      built_at=model_lab.forecasts_belong_to(forecasts)[1])
+
+
+@pytest.mark.parametrize("name", [
+    "none saved", "one k", "one k, a band", "one k, closing rule", "per-category k", "K by days",
+    "a model, all pairs", "a model, my rules"])
+def test_saved_settings_of_every_kind_give_what_a_full_run_gives(
+        folder, monkeypatch, runs_by_settings, trained_with, name):
+    """The saved settings' own column, "My rules" and the two rankings come out as in a full run."""
+    checked = _checked_run(folder, runs_by_settings(name))
+    # The kind the saved settings trade on, when they trade on one
+    kind = checked.saved.models.saved_model_kind or "xgboost"
+    nm.check_same_results(checked.saved, checked.pairs, checked.forecasts, kind)
+    _give(monkeypatch, kind)
+    update = nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert update.changed == (kind,)
+    whole = trained_with(kind, _saved_settings()[name])["sweep"]
+    _same_but_for_files(whole.models, update.sweep.models)
+    # The results under "My rules" are there, whenever the saved settings have such rules
+    mine = update.sweep.models.rules_replays
+    assert isinstance(mine, backtester.ModelRulesReplays) is (
+        name not in ("none saved", "a model, all pairs"))
+    assert nm.first_difference(whole.ranking_replays, update.sweep.ranking_replays, "it") is None
+    assert nm.first_difference(whole.k_by_days, update.sweep.k_by_days, "it") is None
+    before = checked.saved.sweep.ranking_replays
+    if checked.saved.models.saved_model_kind is None:
+        # No model in it, so it is the saved run's own
+        assert update.sweep.ranking_replays is before
+    else:
+        assert nm.first_difference(before, update.sweep.ranking_replays, "it") is not None
+
+
+def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_path, monkeypatch,
+                                                        names_read):
+    """The saved run was made before the last kind of model existed."""
+    added = config.MODEL_KINDS[-1]
+    before = tmp_path / "before"
+    before.mkdir()
+    with monkeypatch.context() as patcher:
+        fixture.without_kind(patcher, added)
+        fixture.point_at(patcher, before)
+        inputs = fixture.simulate(full_run.live, fixture.train(before), patcher)[0]
+    assert added not in {kind for kind, *_ in inputs["sweep"].models.final_models}
+    tree = nm._without_names(ast.parse(_config_source()), (added,), ())
+    parts = {**dict(backtest._loaded_simulator_fingerprint()),
+             "config": backtest._config_fingerprint(tree, names_read)}
+    _save(before, inputs, parts)
+    fixture.point_at(monkeypatch, before)
+    saved = nm.load_saved_run(before / config.BACKTEST_SWEEP_FILENAME)
+    assert saved.since == nm.CodeSince(kinds=(added,))
+    forecasts = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+    checked = nm.Checked(saved=saved, page=None, pairs=nm.find_pairs(saved), forecasts=forecasts,
+                         built_at=model_lab.forecasts_belong_to(forecasts)[1])
+    update = nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert update.changed == (added,)
+    # The full run of this module has all four kinds
+    _same_but_for_files(full_run.inputs["sweep"].models, update.sweep.models)
+
+
+def test_the_average_as_the_live_model_is_new_whenever_one_of_the_four_is(tmp_path, monkeypatch):
+    """Its rankings are worked out again too, though the retrained kind is not the one it names."""
+    monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
+    live = _saved_settings()["the average"]
+    before = _whole_run(tmp_path / "before", live, monkeypatch)
+    fixture.point_at(monkeypatch, tmp_path / "before")
+    checked = _checked_run(tmp_path / "before", before)
+    assert checked.saved.models.saved_model_kind == config.MODEL_AVERAGE_KIND
+    _give(monkeypatch, "logit")
+    update = nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert update.changed == ("logit", config.MODEL_AVERAGE_KIND)
+    whole = _whole_run(tmp_path / "whole", live, monkeypatch)["sweep"]
+    _same_but_for_files(whole.models, update.sweep.models)
+    assert nm.first_difference(whole.ranking_replays, update.sweep.ranking_replays, "it") is None
+    assert nm.first_difference(checked.saved.sweep.ranking_replays,
+                               update.sweep.ranking_replays, "it") is not None
+
+
+def test_the_rankings_are_left_alone_when_another_kind_is_retrained(
+        folder, monkeypatch, runs_by_settings):
+    checked = _checked_run(folder, runs_by_settings("a model, all pairs"))
+    assert checked.saved.models.saved_model_kind == "xgboost"
+    _give(monkeypatch, "logit")
+    update = nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert update.changed == ("logit",)
+    assert update.sweep.ranking_replays is checked.saved.sweep.ranking_replays
+
+
+def test_an_unchanged_model_that_comes_out_differently_stops_it(folder, monkeypatch):
+    """Checked on every unchanged model, not only the one worked out before the training."""
+    _give(monkeypatch, "logit")
+    checked = _checks(folder)
+    run = nm.train_again(checked)
+    real = backtester._model_results
+
+    def off_by_one(*args, **kwargs):
+        """The results, with one contract too many in one trade of an unchanged model."""
+        results = real(*args, **kwargs)
+        trade = results.cap_replays["neural_network", 0.1, "7"].trades[-1]
+        object.__setattr__(trade, "n", trade.n + 1)
+        return results
+
+    monkeypatch.setattr(backtester, "_model_results", off_by_one)
+    with pytest.raises(nm.Refused, match="did not change came out differently"):
+        nm.bring_up_to_date(checked, run)
+
+
+def test_a_try_that_stopped_after_training_is_published_by_the_next(folder, monkeypatch):
+    """The second try trains nothing, and the model is still new."""
+    _give(monkeypatch, "xgboost")
+    checked = _checks(folder)
+    first = nm.train_again(checked)
+    second = nm.train_again(checked)
+    assert second.final_models == first.final_models
+    assert nm.bring_up_to_date(checked, second).changed == ("xgboost",)
+
+
+def test_the_real_training_process_is_the_one_used(folder, monkeypatch):
+    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as patcher:
+        fixture.point_at(patcher, folder)
+        _give(patcher, "logit")
+        _checked, update = _brought_up_to_date(folder)
+    assert update.changed == ("logit",)
+
+
+# ── What stops it after training ──────────────────────────────────────────────
+
+def _refused_after_training(folder: Path) -> nm.Refused:
+    """Check a folder and train, which must refuse."""
+    checked = _checks(folder)
+    with pytest.raises(nm.Refused) as refused:
+        nm.train_again(checked)
+    return refused.value
+
+
+def test_a_training_that_fails_is_told_with_its_reason(folder, monkeypatch):
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: "the training failed: disk")
+    assert "the training failed: disk" in str(_refused_after_training(folder))
+
+
+def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):
+    real = model_lab._fit
+
+    def fit(kind, *args, **kwargs):
+        """Fail for one kind."""
+        if kind == "xgboost":
+            raise RuntimeError("no such setting")
+        return real(kind, *args, **kwargs)
+
+    _give(monkeypatch, "xgboost")
+    monkeypatch.setattr(model_lab, "_fit", fit)
+    refused = _refused_after_training(folder)
+    assert "XGBoost" in str(refused) and "no such setting" in str(refused)
+
+
+def test_a_model_the_saved_run_did_not_train_either_may_stay_untrained(folder, full_run,
+                                                                      monkeypatch):
+    checked = _checks(folder)
+    run = model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                          log_file=config.MODEL_LAB_LOG_FILE)
+    fewer = replace(run, final_models=run.final_models[:-1],
+                    not_trained={"neural_network": "Neural network was not trained: no library"})
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: fewer)
+    with pytest.raises(nm.Refused, match="no library"):
+        nm.train_again(checked)
+    models = replace(checked.saved.models, not_trained={"neural_network": "no library"})
+    inputs = {**checked.saved.inputs, "sweep": replace(checked.saved.sweep, models=models)}
+    without = replace(checked, saved=replace(checked.saved, inputs=inputs))
+    assert nm.train_again(without) is fewer
+
+
+def test_a_database_built_again_while_training_is_refused(folder, monkeypatch):
+    real = model_lab.train
+
+    def train(*args, **kwargs):
+        """Train, and find the database built again at the end."""
+        run = real(*args, **kwargs)
+        _edit(config.PAIR_DATA_FILE, "UPDATE meta SET value = '2026-12-01T00:00:00Z' "
+                                     "WHERE key = 'built_at'")
+        return run
+
+    monkeypatch.setattr(model_lab, "train_in_process", train)
+    refused = _refused_after_training(folder)
+    assert "built again" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+
+
+def test_other_tested_months_are_refused(folder, monkeypatch):
+    monkeypatch.setattr(config, "MODEL_MIN_TRAIN_PAIRS", 60)
+    refused = _refused_after_training(folder)
+    assert "other months" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+
+
+def test_kinds_are_named_in_a_sentence():
+    assert nm._names(()) == ""
+    assert nm._names(("logit",)) == "Logit"
+    assert nm._names(("logit", "xgboost", "neural_network")) == "Logit, XGBoost and Neural network"

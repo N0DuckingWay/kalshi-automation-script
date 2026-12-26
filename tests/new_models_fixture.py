@@ -156,6 +156,27 @@ def small_constants(patcher: pytest.MonkeyPatch) -> None:
                     lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
 
 
+def without_kind(patcher: pytest.MonkeyPatch, kind: str) -> None:
+    """
+    Make the code as it was before a kind of model was added to it.
+
+    Args:
+        patcher (pytest.MonkeyPatch): Undoes it afterwards.
+        kind (str): The kind.
+    """
+    values = {"MODEL_KINDS": tuple(one for one in config.MODEL_KINDS if one != kind),
+              "MODEL_FILE_KINDS": tuple(one for one in config.MODEL_FILE_KINDS if one != kind),
+              "MODEL_NAMES": {one: name for one, name in config.MODEL_NAMES.items()
+                              if one != kind}}
+    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS", "MODEL_TRAINING_VERSIONS"):
+        patcher.setattr(config, name, {one: value for one, value in getattr(config, name).items()
+                                       if one != kind})
+    # backtester.py is the one module of the run that holds these under its own name
+    for module in (config, backtester):
+        for name, value in values.items():
+            patcher.setattr(module, name, value)
+
+
 @contextlib.contextmanager
 def settled_markets(patcher: pytest.MonkeyPatch) -> Iterator[None]:
     """

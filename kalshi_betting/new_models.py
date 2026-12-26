@@ -608,6 +608,13 @@ class Pairs:
     rules: list[dict] | None
     family: Any
 
+    @property
+    def settings(self) -> list[dict]:
+        """The pairs the saved settings buy from, whichever kind of settings they are."""
+        if self.saved is not None:
+            return self.saved
+        return (self.rules or []) if self.rule.trades_own_rules else self.models
+
 
 def find_pairs(saved: SavedRun) -> Pairs:
     """
@@ -1049,11 +1056,13 @@ class Checked:
         page (Page): Its page.
         pairs (Pairs): Its pairs.
         forecasts (Path): Its forecasts file.
+        built_at (str): When the pair database it was trained on was built.
     """
     saved: SavedRun
     page: Page
     pairs: Pairs
     forecasts: Path
+    built_at: str
 
 
 def starting_checks(saved_file: Path, page_file: Path, pair_data: Path,
@@ -1084,4 +1093,130 @@ def starting_checks(saved_file: Path, page_file: Path, pair_data: Path,
                  config.MODEL_NAMES[kind])
     check_same_results(saved, pairs, found, kind)
     check_same_page_code(saved, page, kind)
-    return Checked(saved=saved, page=page, pairs=pairs, forecasts=found)
+    return Checked(saved=saved, page=page, pairs=pairs, forecasts=found,
+                   built_at=model_lab.forecasts_belong_to(found)[1])
+
+
+# ── Training, and the new results ──────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Update:
+    """
+    The saved run brought up to date.
+
+    Attributes:
+        changed (tuple[str, ...]): The kinds of model whose results are new:
+            trained again since the saved run, or added to it.
+        sweep (backtester.BacktestSweep): The run's results with the new ones
+            in place.
+    """
+    changed: tuple[str, ...]
+    sweep: backtester.BacktestSweep
+
+
+def _names(kinds: Iterable[str]) -> str:
+    """
+    Name some kinds of model in a sentence.
+
+    Args:
+        kinds (Iterable[str]): The kinds.
+
+    Returns:
+        str: Such as "Logit, XGBoost and Neural network".
+    """
+    names = [config.MODEL_NAMES[kind] for kind in kinds]
+    return " and ".join(filter(None, (", ".join(names[:-1]), names[-1]))) if names else ""
+
+
+def train_again(checked: Checked) -> model_lab.TrainingRun:
+    """
+    Train the models whose settings or code changed, and make sure the rest of the run still fits.
+
+    Training reuses every monthly and final model whose settings, code and
+    data are unchanged, so only the changed ones take time.
+
+    Args:
+        checked (Checked): The saved run (starting_checks).
+
+    Returns:
+        model_lab.TrainingRun: Every model asked for now, trained or reused.
+
+    Raises:
+        Refused: If the training fails, a model that has results (or was
+            added) does not train, or the data or the months tested are not
+            the saved run's.
+    """
+    models = checked.saved.models
+    # In a process of its own, as in a full backtest, so its memory is given back
+    run = model_lab.train_in_process(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                                     log_file=config.MODEL_LAB_LOG_FILE)
+    if isinstance(run, str):
+        raise Refused(f"The models could not be trained: {run}.", FIX_NOTHING)
+    trained = {kind for kind, *_ in run.final_models}
+    # A kind that did not train in the saved run either may stay that way
+    failed = [kind for kind in model_lab.kinds_asked_for()
+              if kind not in trained and kind not in models.not_trained]
+    if failed:
+        why = "; ".join(run.not_trained.get(kind, f"{config.MODEL_NAMES[kind]} was not trained")
+                        for kind in failed)
+        raise Refused(f"No results were changed, because a model did not train: {why}.",
+                      FIX_NOTHING)
+    # The database may have been built again while the models trained
+    if not (checked.built_at == model_lab.forecasts_belong_to(run.predictions_file)[1]
+            == pair_data_facts(config.PAIR_DATA_FILE)["built_at"]):
+        raise Refused("The pair database was built again while the models were training.")
+    months = tuple(sorted({start for start, _ in models.views}))
+    if (run.data_through, run.first_month, tuple(run.tested_months)) != (
+            models.data_through, models.first_month, months):
+        raise Refused("The models are tested on other months now than in the saved backtest.")
+    return run
+
+
+def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | None:
+    """
+    Work out the new results, and make sure nothing else changed.
+
+    A model counts as changed when its final file is not the one the saved
+    run names, whatever this training call itself trained: an earlier try may
+    have trained it and stopped before it published anything. Every model's
+    results are worked out again, and each unchanged one must come out exactly
+    as it was saved.
+
+    Args:
+        checked (Checked): The saved run (starting_checks).
+        run (model_lab.TrainingRun): The trained models (train_again).
+
+    Returns:
+        Update | None: The updated run; None when no model changed.
+
+    Raises:
+        Refused: If the results cannot be worked out, or an unchanged model's differ.
+    """
+    saved, pairs, before = checked.saved, checked.pairs, checked.saved.models
+    files = {kind: (file, digest) for kind, file, digest, *_ in before.final_models}
+    changed = tuple(kind for kind, file, digest, *_ in run.final_models
+                    if files.get(kind) != (file, digest))
+    if not changed:
+        return None
+    logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
+                 _names(changed))
+    after = results_for(saved, pairs, run)
+    if after is None:
+        raise Refused("The new results could not be worked out; the log says why.", FIX_NOTHING)
+    same = [kind for kind in saved.kinds if kind not in changed]
+    where = results_difference(before, after, same)
+    if where:
+        raise Refused("The results of a model that did not change came out differently "
+                      f"({where}), so the saved results cannot be reproduced with today's code.")
+    sweep = saved.sweep
+    ranking = sweep.ranking_replays
+    if ranking is not None and before.saved_model_kind in changed:
+        # The saved settings trade on this model, so the comparison of the two
+        # rankings did too: worked out again on the same pairs
+        ranking = backtester._ranking_replays(
+            pairs.live, saved=pairs.rule, entries=pairs.settings, model_run=run,
+            start_date=pairs.family.start_date, initial_balance=pairs.family.initial_balance,
+            end_date=backtester._curve_end_date(sweep.primary), run_k=sweep.primary.k,
+            series_categories=saved.inputs["series_categories"])
+    # Everything else is the saved run's own, K by days' four results among it
+    return Update(changed=changed, sweep=replace(sweep, models=after, ranking_replays=ranking))
