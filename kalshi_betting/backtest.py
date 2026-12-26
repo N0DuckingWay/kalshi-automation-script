@@ -1384,6 +1384,29 @@ def _config_closure(tree: ast.Module, names: set[str]) -> list[tuple[str, str]]:
     return sorted(reached.items())
 
 
+def _config_fingerprint(tree: ast.Module, read: set[str]) -> str:
+    """
+    Fingerprint the part of config.py the simulator uses.
+
+    Its own function because the rerun of changed models only (new_models.py)
+    asks what this part would be without a kind of model, or a change to
+    training, that was added since the saved run.
+
+    Args:
+        tree (ast.Module): config.py, parsed; its docstrings are removed here.
+        read (set[str]): The names the simulator modules read from it
+            (_config_names_read).
+
+    Returns:
+        str: The SHA-256 hex digest of the statements behind those names
+            (_config_closure).
+    """
+    digest = hashlib.sha256()
+    for name, dump in _config_closure(_without_docstrings(tree), read):
+        digest.update(f"{name}\0{dump}\0".encode())
+    return digest.hexdigest()
+
+
 def _simulator_fingerprint_parts(sources: Mapping[str, str]) -> dict[str, str]:
     """
     Fingerprint the simulator's code, module by module.
@@ -1413,10 +1436,7 @@ def _simulator_fingerprint_parts(sources: Mapping[str, str]) -> dict[str, str]:
         tree = _without_docstrings(ast.parse(sources[name]))
         read |= _config_names_read(tree)
         parts[name] = hashlib.sha256(ast.dump(tree).encode("utf-8")).hexdigest()
-    digest = hashlib.sha256()
-    for name, dump in _config_closure(_without_docstrings(ast.parse(sources["config"])), read):
-        digest.update(f"{name}\0{dump}\0".encode())
-    parts["config"] = digest.hexdigest()
+    parts["config"] = _config_fingerprint(ast.parse(sources["config"]), read)
     return parts
 
 

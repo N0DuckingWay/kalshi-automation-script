@@ -1905,9 +1905,9 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # break-even price, event group and four asks). It also holds each month's
 # single k, each test pair's deadlines, categories and tags, and how each
 # month's model scored on the hours it learned from. Outside
-# model_lab's own training, its four readers daily_forecasts, scored_rows,
-# pair_facts and yardstick_hours are the only code that reads its tables; no
-# other module reads its SQL
+# model_lab's own training, its six readers daily_forecasts, scored_rows,
+# pair_facts, yardstick_hours, forecasts_belong_to and run_from_file are the
+# only code that reads its tables; no other module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file

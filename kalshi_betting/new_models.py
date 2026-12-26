@@ -1,0 +1,1087 @@
+"""
+File: new_models.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    Brings the last full backtest up to date after only the forecasting models
+    changed. A full backtest takes most of a day, and nearly all of it has
+    nothing to do with the models. This module keeps that work. It checks
+    that the saved backtest, its page, the pair database and the models'
+    forecasts belong together and still give the same figures with today's
+    code. It then works out again only what a changed model could change.
+
+    When it is not sure, it refuses, says why, and changes nothing: a wrong
+    figure beside right ones would be worse than another full backtest.
+
+Dependencies:
+    Imports backtest.py (the saved run's reader and the check of the
+    simulator's code), backtester.py (the functions that replay and score the
+    models), dashboard.py (how the page packs its data), model_lab.py (the
+    training, and the forecasts file it leaves), pair_db.py (the pair
+    database), treasury.py (the T-bill rates' form) and config.py. It is
+    imported by backtest.py alone, only when --new-models-only is given.
+    It uses functions those modules keep to themselves (names that start with
+    "_") on purpose: the results have to come from the very code a full
+    backtest runs, never from a copy of it.
+
+Notes:
+    It places no order, reads no account and sends no request to Kalshi. It
+    never reads the live settings saved now (live_defaults.json): the models
+    are compared under the settings the saved run read, which the run keeps.
+"""
+import ast
+import base64
+import dataclasses
+import gzip
+import itertools
+import json
+import logging
+import sqlite3
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from . import backtest, backtester, config, dashboard, model_lab, pair_db
+from .treasury import SOURCE_CACHE, SOURCE_UNAVAILABLE, RiskFreeRates
+
+# What a refusal tells the reader to do next (_Refused.fix)
+FIX_FULL_RUN = "full run"
+FIX_REBUILD = "rebuild"
+FIX_WAIT = "wait"
+FIX_NOTHING = "nothing"
+
+# The page's data block, up to where its packed text begins and from where it ends
+_BLOCK_ID = "dash-data"
+_BLOCK_HEAD, _BLOCK_TAIL = dashboard._packed_element(_BLOCK_ID, "|").split("|")
+# The page's own chunk (its run's trades), the one chunk the page itself holds
+_OWN_CHUNK_HEAD = dashboard._packed_element("dash-chunk-0", "|").split("|")[0]
+
+# The statements of config.py that list the kinds of model by name, and those
+# that list the changes to training by name. Adding a name to one of them
+# changes nothing a saved run traded or scored
+_KIND_LISTS = frozenset({"MODEL_KINDS", "MODEL_NAMES"})
+_CHANGE_LISTS = frozenset({"MODEL_CHANGES", "MODEL_TRAINING_CHANGE_NAMES"})
+
+
+class Refused(Exception):
+    """
+    The saved backtest cannot be brought up to date safely; nothing was changed.
+
+    Attributes:
+        fix (str): What to do about it: FIX_FULL_RUN (run a full backtest),
+            FIX_REBUILD (rebuild the page from the saved run), FIX_WAIT
+            (something else is running: try again later) or FIX_NOTHING (the
+            message itself says what to do).
+    """
+
+    def __init__(self, reason: str, fix: str = FIX_FULL_RUN) -> None:
+        """
+        Say why, in one or two plain sentences.
+
+        Args:
+            reason (str): Why, for the person who ran the command.
+            fix (str): One of the FIX_ values above.
+        """
+        super().__init__(reason)
+        self.fix = fix
+
+
+# ── The saved run ──────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class CodeSince:
+    """
+    What was added to the lists of models and of training changes since the saved run.
+
+    Attributes:
+        kinds (tuple[str, ...]): The kinds of model added.
+        changes (tuple[str, ...]): The names of changes to training added.
+    """
+    kinds: tuple[str, ...] = ()
+    changes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SavedRun:
+    """
+    The last full backtest, as its saved file holds it.
+
+    Attributes:
+        header (dict): The file's first line: its format, the check of the
+            simulator's code and when the run was saved.
+        inputs (dict): What the run handed the page (backtest.py's
+            _DASHBOARD_INPUT_KEYS).
+        since (CodeSince): What was added to the lists since.
+    """
+    header: dict
+    inputs: dict
+    since: CodeSince
+
+    @property
+    def sweep(self) -> backtester.BacktestSweep:
+        """The run's results."""
+        return self.inputs["sweep"]
+
+    @property
+    def models(self) -> backtester.ModelResults:
+        """The run's results for the models."""
+        return self.inputs["sweep"].models
+
+    @property
+    def kinds(self) -> tuple[str, ...]:
+        """The kinds of model with results in the run, in the order they were trained."""
+        return tuple(kind for kind, *_ in self.models.final_models)
+
+
+def _without_names(tree: ast.Module, kinds: Iterable[str], changes: Iterable[str]) -> ast.Module:
+    """
+    Take some kinds of model, and some changes to training, out of config.py's lists of names.
+
+    Only the parsed code in memory is changed, never the file.
+
+    Args:
+        tree (ast.Module): config.py, freshly parsed; changed in place.
+        kinds (Iterable[str]): The kinds to take out.
+        changes (Iterable[str]): The changes to training to take out.
+
+    Returns:
+        ast.Module: The same tree.
+    """
+    drop = {**dict.fromkeys(_KIND_LISTS, frozenset(kinds)),
+            **dict.fromkeys(_CHANGE_LISTS, frozenset(changes))}
+
+    def dropped(node: ast.expr | None, names: frozenset[str]) -> bool:
+        """Whether an entry of a list is one of the names, written as plain text."""
+        return isinstance(node, ast.Constant) and node.value in names
+
+    for statement in tree.body:
+        if isinstance(statement, ast.AnnAssign):
+            target, value = statement.target, statement.value
+        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, value = statement.targets[0], statement.value
+        else:
+            continue
+        names = drop.get(target.id) if isinstance(target, ast.Name) else None
+        if not names:
+            continue
+        if isinstance(value, ast.Tuple):
+            value.elts = [entry for entry in value.elts if not dropped(entry, names)]
+        elif isinstance(value, ast.Dict):
+            kept = [(key, entry) for key, entry in zip(value.keys, value.values, strict=True)
+                    if not dropped(key, names)]
+            value.keys = [key for key, _ in kept]
+            value.values = [entry for _, entry in kept]
+    return tree
+
+
+def names_added(source: str, read: set[str], saved_check: str, kinds: Iterable[str],
+                changes: Iterable[str]) -> CodeSince | None:
+    """
+    Find which added names account for config.py's check no longer being the saved run's.
+
+    The added names are taken out of the parsed code and the check is worked
+    out again. Only an exact match with the saved check counts: it proves that
+    every other statement the simulator reads is the same.
+
+    Args:
+        source (str): config.py's text.
+        read (set[str]): The names the simulator reads from it.
+        saved_check (str): The saved run's check of config.py.
+        kinds (Iterable[str]): The kinds of model added. All of them are taken
+            out, since the saved run is known to have none.
+        changes (Iterable[str]): The changes to training that may have been
+            added. Each combination of them is tried, the fewest names first:
+            there are few, and each takes a tenth of a second.
+
+    Returns:
+        CodeSince | None: The added names; None when no combination matches.
+    """
+    kinds, candidates = tuple(kinds), tuple(changes)
+    for count in range(len(candidates) + 1):
+        for added in itertools.combinations(candidates, count):
+            # backtest.py's own check, of the code without those names
+            if backtest._config_fingerprint(_without_names(ast.parse(source), kinds, added),
+                                            read) == saved_check:
+                return CodeSince(kinds=kinds, changes=added)
+    return None
+
+
+def code_added_since(saved_parts: Mapping[str, str], kinds_then: Iterable[str],
+                     changes_then: Iterable[str]) -> CodeSince:
+    """
+    Make sure the simulator's code is the saved run's, but for names added to two lists.
+
+    The check of the simulator's code covers config.py's lists of model kinds
+    and of changes to training, though a name added to either cannot change a
+    trade or a score of the saved run. So when only config.py differs, the
+    names added since are looked for (names_added).
+
+    Args:
+        saved_parts (Mapping[str, str]): The saved run's check, file by file.
+        kinds_then (Iterable[str]): Every kind of model the saved run knew,
+            trained or not.
+        changes_then (Iterable[str]): The changes to training that were on
+            in the saved run. They are never taken out.
+
+    Returns:
+        CodeSince: The names added since; empty when nothing was.
+
+    Raises:
+        Refused: If anything else in the simulator's code differs.
+    """
+    changed = backtest._changed_modules(saved_parts, dict(backtest._loaded_simulator_fingerprint()))
+    if not changed:
+        return CodeSince()
+    if changed == ["config.py"]:
+        here = Path(backtest.__file__).parent
+        read = set().union(*(
+            backtest._config_names_read(ast.parse((here / f"{name}.py").read_text("utf-8")))
+            for name in backtest._SIMULATOR_MODULES))
+        then, on = set(kinds_then), set(changes_then)
+        found = names_added((here / "config.py").read_text("utf-8"), read, saved_parts["config"],
+                            [kind for kind in config.MODEL_KINDS if kind not in then],
+                            [name for name in config.MODEL_CHANGES if name not in on])
+        if found is not None:
+            return found
+    raise Refused(
+        "The code that finds, sizes or scores trades has changed since the saved backtest: "
+        f"{', '.join(changed)}. (A newer version of Python can also cause this.)")
+
+
+def load_saved_run(path: Path) -> SavedRun:
+    """
+    Load the last full backtest, once its code and its models are known to be usable.
+
+    Args:
+        path (Path): The saved file (config.BACKTEST_SWEEP_FILENAME in the
+            repository's folder).
+
+    Returns:
+        SavedRun: The run.
+
+    Raises:
+        Refused: If there is no saved run, it cannot be read, it holds no
+            models' results, its code differs, or a kind it holds is no longer
+            asked for.
+    """
+    if not path.is_file():
+        raise Refused(f"There is no saved backtest ({path.name}).")
+    try:
+        header = backtest._read_saved_header(path)
+        if not isinstance(header["fingerprint_parts"].get("config"), str):
+            raise backtest.SavedSweepError("its header line has no check of config.py")
+        inputs = backtest._load_saved_inputs(path)
+    except backtest.SavedSweepError as exc:
+        raise Refused(f"The saved backtest cannot be used: {exc}.") from exc
+    models = inputs["sweep"].models
+    if models is None or not models.final_models or not models.cap_replays:
+        raise Refused("The saved backtest holds no results for the models.")
+    trained = {kind for kind, *_ in models.final_models}
+    asked = model_lab.kinds_asked_for()
+    gone = [kind for kind in config.MODEL_FILE_KINDS if kind in trained and kind not in asked]
+    gone += sorted(trained - set(config.MODEL_FILE_KINDS))
+    if gone:
+        names = ", ".join(config.MODEL_NAMES.get(kind, kind) for kind in gone)
+        raise Refused(f"The saved backtest has results for a model that is switched off or "
+                      f"removed now: {names}.")
+    since = code_added_since(header["fingerprint_parts"], trained | set(models.not_trained),
+                             models.changes)
+    return SavedRun(header=header, inputs=inputs, since=since)
+
+
+def saved_live_settings(sweep: backtester.BacktestSweep) -> config.LiveSettings | None:
+    """
+    Put the live settings a saved run read back together.
+
+    The run keeps each one in a field of its own. The settings saved now may
+    be others, and are never read.
+
+    Args:
+        sweep (backtester.BacktestSweep): The saved run's results.
+
+    Returns:
+        config.LiveSettings | None: Those settings; None when none were saved
+            when the run started.
+
+    Raises:
+        Refused: If today's code does not allow them together.
+    """
+    if sweep.live_origin is None:
+        return None
+    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
+    try:
+        if values["model"] is not None:
+            # The run keeps the chosen model as plain (kind, file, fingerprint)
+            values["model"] = config.ModelPin(*values["model"])
+        return config.LiveSettings(**values, origin=sweep.live_origin)
+    except ValueError as exc:
+        raise Refused(f"The live settings the saved backtest read are not allowed together by "
+                      f"today's code: {exc}.") from exc
+
+
+# ── The page ───────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Page:
+    """
+    The published backtest page, opened up.
+
+    Attributes:
+        path (Path): The page.
+        text (str): Its whole text.
+        block (dict): Its data block: the menus' choices and which file holds
+            each choice's results.
+        folder (Path): The folder of files beside it, one per scenario.
+        risk_free (RiskFreeRates | None): The T-bill rates it was built with.
+    """
+    path: Path
+    text: str
+    block: dict
+    folder: Path
+    risk_free: RiskFreeRates | None
+
+
+def unpack(packed: str) -> dict:
+    """
+    Open one packed block of the page, or of a file beside it.
+
+    Args:
+        packed (str): The block as the page holds it (dashboard._pack_text).
+
+    Returns:
+        dict: What was packed.
+
+    Raises:
+        ValueError: If it is not a packed block.
+        OSError, EOFError: If its compressed data is damaged.
+    """
+    return json.loads(gzip.decompress(base64.b64decode(packed, validate=True)))
+
+
+def _between(text: str, head: str, tail: str) -> str | None:
+    """
+    Cut out the one stretch of a text between two marks.
+
+    Args:
+        text (str): The text.
+        head (str): What comes right before the stretch.
+        tail (str): What comes right after it.
+
+    Returns:
+        str | None: The stretch; None when the first mark is not there
+            exactly once, or the second never follows it.
+    """
+    if text.count(head) != 1:
+        return None
+    start = text.index(head) + len(head)
+    end = text.find(tail, start)
+    return None if end < 0 else text[start:end]
+
+
+def _page_rates(block: Mapping[str, Any]) -> RiskFreeRates | None:
+    """
+    Read back the T-bill rates a page was built with, so nothing has to be downloaded.
+
+    Args:
+        block (Mapping[str, Any]): The page's data block.
+
+    Returns:
+        RiskFreeRates | None: Rates that give every day of the page the rate
+            it had; rates marked unavailable when the page's only one is 0;
+            None when the page was built without any.
+    """
+    changes = block["mix"]["rf"]
+    if changes is None:
+        return None
+    if [rate for _, rate in changes] == [0.0]:
+        return RiskFreeRates((), SOURCE_UNAVAILABLE, None)
+    days = pd.to_datetime(block["dates"])
+    return RiskFreeRates(tuple((days[row].date(), rate) for row, rate in changes),
+                         SOURCE_CACHE, None)
+
+
+def open_page(path: Path) -> Page:
+    """
+    Open the published page, and make sure results can be added to it.
+
+    Args:
+        path (Path): The page (config.DASHBOARD_FILENAME in the repository's
+            folder).
+
+    Returns:
+        Page: The page.
+
+    Raises:
+        Refused: If it is missing or cannot be read, keeps every result
+            inside itself, has lost its folder, or shows no menus for the
+            models.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"The backtest page ({path.name}) cannot be read.", FIX_REBUILD) from exc
+    packed = _between(text, _BLOCK_HEAD, _BLOCK_TAIL)
+    try:
+        block = None if packed is None else unpack(packed)
+    except (ValueError, OSError, EOFError):
+        block = None
+    if not isinstance(block, dict):
+        raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
+    if not block.get("sidecar_dir"):
+        raise Refused("The backtest page keeps every result inside itself, so none can be "
+                      "added beside it.", FIX_REBUILD)
+    folder = path.parent / block["sidecar_dir"]
+    if not folder.is_dir():
+        raise Refused("The backtest page's folder of files is missing.", FIX_REBUILD)
+    if block.get("model_offer") is not True:
+        why = dashboard._MODEL_WHY.get(block.get("model_why"), "it was built without them")
+        raise Refused(f"The backtest page does not offer its models' menus: {why}.",
+                      FIX_REBUILD if block.get("model_why") in (None, "unavailable")
+                      else FIX_FULL_RUN)
+    return Page(path=path, text=text, block=block, folder=folder, risk_free=_page_rates(block))
+
+
+def page_packer(saved: SavedRun, page: Page) -> dashboard._ChunkVisitor:
+    """
+    Make what packs a model's results for the page, set up as the page's own build was.
+
+    It files each trade under the page's own lists of categories and tags, by
+    their places in them, and offers the page's own size caps.
+
+    Args:
+        saved (SavedRun): The saved run.
+        page (Page): The page.
+
+    Returns:
+        dashboard._ChunkVisitor: The packer, with no file packed yet.
+    """
+    primary, inputs = saved.sweep.primary, saved.inputs
+    source = dashboard._grid_source(saved.sweep, primary.trades, primary.equity_df,
+                                    inputs["interval_discount"])
+    packer = dashboard._ChunkVisitor(
+        source, primary.trades, primary.equity_df, inputs["interval_discount"],
+        inputs["start_date"], inputs["initial_balance"], inputs["series_categories"],
+        risk_free=page.risk_free)
+    block = page.block
+    # A page whose size caps could not all be simulated offers fewer than the run
+    packer.source = replace(source, caps=tuple(cap["value"] for cap in block["caps"]))
+    packer.categories = list(block["categories"])
+    packer.subcats = [(packer.categories[place], tag) for place, tag in block["subcats"]]
+    packer.cat_index = {name: place for place, name in enumerate(packer.categories)}
+    packer.sub_index = {pair: place for place, pair in enumerate(packer.subcats)}
+    return packer
+
+
+# ── Check 1: everything belongs to one run ─────────────────────────────────────
+
+def check_page_is_the_runs(saved: SavedRun, page: Page) -> None:
+    """
+    Make sure the page shows the saved run and no other.
+
+    The page names no run, so this compares what the two hold in common: the
+    days, the size caps, the values of k, the scenario the page opens on, the
+    starting balance and the models' files.
+
+    Args:
+        saved (SavedRun): The saved run.
+        page (Page): The page.
+
+    Raises:
+        Refused: Naming what does not match.
+    """
+    primary, block = saved.sweep.primary, page.block
+    source = dashboard._grid_source(saved.sweep, primary.trades, primary.equity_df,
+                                    saved.inputs["interval_discount"])
+    band, k, cap = source.primary
+    shown = [block[name][place]["value"] for name, place in
+             zip(("bands", "ks", "caps"), block["primary"], strict=True)]
+    dates = [day.date().isoformat() for day in pd.to_datetime(list(primary.equity_df["date"]))]
+    caps = [entry["value"] for entry in block["caps"]]
+    compared = {
+        "days": block["dates"] == dates,
+        # A page may offer fewer size caps than the run, never others
+        "size caps": set(caps) <= set(source.caps) and caps == sorted(caps),
+        "values of k": [entry["value"] for entry in block["ks"]] == list(source.ks),
+        "main scenario": shown == [list(source.bands[band]), source.ks[k], source.caps[cap]],
+        "starting balance": block["mix"]["start"] == saved.inputs["initial_balance"],
+        "models": block["model_digest"] == dashboard._model_files(saved.models)["model_digest"],
+    }
+    wrong = [name for name, same in compared.items() if not same]
+    if wrong:
+        raise Refused("The backtest page belongs to another run than the saved backtest: its "
+                      f"{', '.join(wrong)} differ.", FIX_REBUILD)
+
+
+def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> Path:
+    """
+    Find the forecasts file that holds the saved run's models, and check the pair database with it.
+
+    Training replaces the forecasts file, so an earlier try that stopped after
+    training leaves the saved run's forecasts under a second name alone.
+
+    Args:
+        saved (SavedRun): The saved run.
+        files (Iterable[Path]): Where to look, in order.
+        pair_data (Path): The pair database.
+
+    Returns:
+        Path: The file.
+
+    Raises:
+        Refused: If none is the saved run's, or the pair database was built
+            again since.
+    """
+    wanted = {kind: (file, digest) for kind, file, digest, *_ in saved.models.final_models}
+    found = None
+    for path in files:
+        try:
+            # A missing or damaged file is simply not the one
+            models, built_at = model_lab.forecasts_belong_to(path)
+        except (model_lab.ModelLabError, sqlite3.Error):
+            continue
+        if models == wanted:
+            found = path
+            break
+    if found is None:
+        raise Refused("The models' forecasts on this computer belong to another run than the "
+                      "saved backtest.")
+    if pair_data_facts(pair_data)["built_at"] != built_at:
+        raise Refused("The pair database was built again since the saved backtest.")
+    return found
+
+
+def pair_data_facts(path: Path) -> dict[str, str]:
+    """
+    Read what the pair database says about itself.
+
+    Args:
+        path (Path): The database.
+
+    Returns:
+        dict[str, str]: Its meta table: when it was built ("built_at") and its
+            last day of data ("data_through") among others.
+
+    Raises:
+        Refused: If it is missing or cannot be read.
+    """
+    try:
+        # The one reader of the pair database, which never changes it
+        conn = pair_db.open_read_only(path)
+        try:
+            meta = {str(key): str(value) for key, value in
+                    conn.execute("SELECT key, value FROM meta")}
+        finally:
+            conn.close()
+    except (pair_db.PairDataError, sqlite3.Error, OSError) as exc:
+        raise Refused(f"The pair database ({path.name}) cannot be read.") from exc
+    return {"built_at": "", "data_through": "", **meta}
+
+
+# ── The pairs the models chose from ────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Pairs:
+    """
+    The pairs the saved run's models, and its saved live settings, could have bought.
+
+    Attributes:
+        live (config.LiveSettings | None): The live settings the run read.
+        rule (Any): Those settings as the Models page reads them
+            (backtester._SavedRule).
+        models (list[dict]): Every pair a model may buy.
+        saved (list[dict] | None): The pairs the saved settings' own rules
+            allow; None when they have no column of their own.
+        rules (list[dict] | None): The pairs "My rules" allows a model; None
+            when there are no such rules.
+        family (Any): The saved results the pairs were read from, for the
+            dates and the balance they were simulated with.
+    """
+    live: config.LiveSettings | None
+    rule: Any
+    models: list[dict]
+    saved: list[dict] | None
+    rules: list[dict] | None
+    family: Any
+
+
+def find_pairs(saved: SavedRun) -> Pairs:
+    """
+    Read back, from the saved run, the pairs its models were tested on.
+
+    A full backtest finds them by going through every price it fetched. Here
+    they come from the results it saved for the page's menus, picked in the
+    order a full backtest picks them (backtester._sweep_from_candidates).
+
+    Args:
+        saved (SavedRun): The saved run.
+
+    Returns:
+        Pairs: The pairs.
+
+    Raises:
+        Refused: If the run was told to leave those results out, or did not
+            simulate the saved settings' spread band.
+    """
+    sweep = saved.sweep
+    live = saved_live_settings(sweep)
+    # How the Models page reads the saved settings: one column of their own, or a model's
+    rule = backtester._saved_rule(live, saved.models.saved_read_on, sweep.primary.size_cap)
+    close = sweep.close_sweep
+    # The run's own pairs, by spread band: every one of these results holds the same
+    own = sweep.rebalance_sweep or sweep.sell_sweep
+    family = close or own
+    if family is None:
+        raise Refused("The saved backtest left out the pairs the models chose from (it was run "
+                      "with --no-close-sweep, --no-rebalance-sweep and --no-sell-sweep, or "
+                      "with --no-band-sweep).")
+    by_band = own.entries_by_band if own is not None else {}
+    tier_off = own.off_entries_by_band if own is not None else {}
+    close_on = close.entries_by_days if close is not None else {}
+    close_off = close.off_entries_by_days if close is not None else {}
+    # The run's own "Skip if closing within": the sweep records "off" as False
+    own_close = sweep.buy_min_days_to_close or None
+    no_band = config.time_series_spread_band((0.0, 1.0))
+    if no_band in close_off.get(0, {}):
+        models = close_off[0][no_band]
+    elif own_close is None and no_band in tier_off:
+        models = tier_off[no_band]
+    else:
+        raise Refused("The saved backtest left out the pairs the models chose from (one of the "
+                      "--no-...-sweep flags does that).")
+
+    def allowed_by(settings: config.LiveSettings) -> list[dict]:
+        """The pairs some settings' own rules allow, or a refusal naming their band."""
+        found = backtester._saved_entries_found(
+            settings, model_entries=models, no_band=no_band, entries_by_band=by_band,
+            tier_off_entries=tier_off, close_entries=close_on, close_off_entries=close_off,
+            own_close=own_close)
+        if found is None:
+            low, high = config.time_series_spread_band(settings.spread_band)
+            raise Refused(
+                "The saved backtest holds no pairs for the live settings it read: the spread "
+                f"band {low * 100:g}% to {high * 100:g}% is not one the page offers with that "
+                "\"Skip if closing within\".")
+        return found
+
+    own_pairs = None if rule.settings is None else allowed_by(rule.settings)
+    rules_pairs = None
+    if rule.own_rules is not None:
+        # Settings without tier floors already found exactly these
+        rules_pairs = (own_pairs if own_pairs is not None and not rule.settings.tier_floors
+                       else allowed_by(rule.own_rules))
+    return Pairs(live=live, rule=rule, models=models, saved=own_pairs, rules=rules_pairs,
+                 family=family)
+
+
+# ── The models' results, worked out again ──────────────────────────────────────
+
+def results_for(saved: SavedRun, pairs: Pairs, run: model_lab.TrainingRun
+                ) -> backtester.ModelResults | None:
+    """
+    Replay and score some trained models exactly as the saved run's backtest did.
+
+    Args:
+        saved (SavedRun): The saved run: its dates, balance, k and size caps.
+        pairs (Pairs): Its pairs.
+        run (model_lab.TrainingRun): The trained models.
+
+    Returns:
+        backtester.ModelResults | None: Their results; None when they could
+            not be worked out (the log says why).
+    """
+    primary = saved.sweep.primary
+    # The one function that builds the models' results, for a full backtest too
+    return backtester._model_results(
+        run, saved=pairs.rule, entries=pairs.models, saved_entries=pairs.saved,
+        rules_entries=pairs.rules, start_date=pairs.family.start_date,
+        initial_balance=pairs.family.initial_balance, run_k=primary.k,
+        series_categories=saved.inputs["series_categories"],
+        caps=tuple(sorted({cap for _, cap, _ in saved.models.cap_replays})),
+        end_date=backtester._curve_end_date(primary),
+        rank_by=saved.models.rank_by or config.RANK_BY_DEFAULT, live=pairs.live)
+
+
+# ── Comparing results ──────────────────────────────────────────────────────────
+
+def first_difference(old: Any, new: Any, where: str = "", _seen: set | None = None) -> str | None:
+    """
+    Find the first place where two sets of results differ, comparing everything they hold.
+
+    Plain == is not enough here: a trade leaves some of its fields out of it
+    (its prices while open, for one), a table cannot be compared with it, and
+    a missing number is never equal to itself.
+
+    Args:
+        old (Any): One value: a result, a table, a list, a number.
+        new (Any): The other.
+        where (str): What the two are, for the answer.
+        _seen (set | None): The pairs of objects already compared, so a result
+            several views share is read once.
+
+    Returns:
+        str | None: Where they first differ, such as "all.replays.Logit.trades[3].count";
+            None when they are the same.
+    """
+    seen = set() if _seen is None else _seen
+    if old is new:
+        return None
+    if type(old) is not type(new):
+        return where or "the kind of value"
+    if dataclasses.is_dataclass(old) and not isinstance(old, type):
+        if (id(old), id(new)) in seen:
+            return None
+        for field in dataclasses.fields(old):
+            found = first_difference(getattr(old, field.name), getattr(new, field.name),
+                                     f"{where}.{field.name}", seen)
+            if found:
+                return found
+        seen.add((id(old), id(new)))
+        return None
+    if isinstance(old, Mapping):
+        # The order counts too: the page lists a table's rows in it
+        if list(old) != list(new):
+            return f"{where} (its entries)"
+        return next(filter(None, (first_difference(old[key], new[key], f"{where}.{key}", seen)
+                                  for key in old)), None)
+    if isinstance(old, list | tuple):
+        if len(old) != len(new):
+            return f"{where} (how many: {len(old)} and {len(new)})"
+        return next(filter(None, (first_difference(one, two, f"{where}[{place}]", seen)
+                                  for place, (one, two) in enumerate(zip(old, new, strict=True)))),
+                    None)
+    if isinstance(old, pd.DataFrame):
+        if (list(old.columns) != list(new.columns) or list(old.dtypes) != list(new.dtypes)
+                or not old.index.equals(new.index)):
+            return f"{where} (its columns or rows)"
+        return next((f"{where}.{name}" for name in old.columns
+                     if not old[name].equals(new[name])), None)
+    if isinstance(old, np.ndarray):
+        same = (old.dtype == new.dtype and old.shape == new.shape
+                and np.array_equal(old, new, equal_nan=old.dtype.kind == "f"))
+        return None if same else where
+    return None if old == new or (old != old and new != new) else where
+
+
+def _part_of(results: backtester.ModelResults, kinds: Iterable[str]) -> dict[str, Any]:
+    """
+    Take out of some results what belongs to certain kinds of model and to the saved settings.
+
+    Args:
+        results (backtester.ModelResults): The results.
+        kinds (Iterable[str]): The kinds.
+
+    Returns:
+        dict[str, Any]: Everything they hold about those kinds and about the
+            saved settings, but the time of the training and the comparison
+            with Kalshi's price (_yardstick_difference compares that).
+    """
+    kinds = [kind for kind in config.MODEL_FILE_KINDS if kind in set(kinds)]
+    names = [config.MODEL_NAMES[kind] for kind in kinds]
+    # A model's column, or the saved settings' own
+    columns = names + ([] if results.saved_name is None else [results.saved_name])
+    part: dict[str, Any] = {name: getattr(results, name) for name in (
+        "saved_name", "saved_model_kind", "saved_model_rules", "saved_read_on", "kept_settings",
+        "settle_dropped", "first_month", "data_through", "held_rebalance", "rank_by")}
+    for name in ("entry_check", "calibration", "importance", "history", "month_checks"):
+        table = getattr(results, name)
+        part[name] = {kind: table.get(kind) for kind in kinds}
+    part["final_models"] = [final for final in results.final_models if final[0] in kinds]
+    part["views"] = {
+        f"{start} {row_set}": {
+            **{name: getattr(view, name) for name in (
+                "start", "end", "row_set", "rows", "events", "set_aside_pairs",
+                "saved_trades_set_aside")},
+            "metrics": {metric: {column: cells.get(column) for column in columns}
+                        for metric, cells in view.metrics.items()},
+            "replays": {column: view.replays.get(column) for column in columns},
+            "trades_excluded": {column: view.trades_excluded.get(column) for column in columns},
+            "not_measured": [column for column in view.not_measured if column in columns]}
+        for (start, row_set), view in results.views.items()}
+    part["cap_replays"] = {" ".join(map(str, key)): point
+                           for key, point in (results.cap_replays or {}).items()
+                           if key[0] in kinds}
+    mine = results.rules_replays
+    part["rules_replays"] = mine if mine is None or isinstance(mine, str) else {
+        **{name: getattr(mine, name) for name in (
+            "spread_band", "buy_min_days_to_close", "tier_floors_dropped")},
+        "replays": {str(start): {name: row.get(name) for name in names}
+                    for start, row in mine.replays.items()},
+        "trades_excluded": {str(start): {name: row.get(name) for name in names}
+                            for start, row in mine.trades_excluded.items()}}
+    return part
+
+
+def _yardstick_difference(old: backtester.ModelYardstick | None,
+                          new: backtester.ModelYardstick | None,
+                          kinds: Iterable[str]) -> str | None:
+    """
+    Compare some kinds' scores beside Kalshi's own price.
+
+    Every forecast is scored on the same hours, those for which every model
+    has one. So an hour one changed model lacks moves every model's scores a
+    little, and the scores are compared only where the two sets of hours are
+    the same.
+
+    Args:
+        old (backtester.ModelYardstick | None): One comparison.
+        new (backtester.ModelYardstick | None): The other.
+        kinds (Iterable[str]): The kinds whose scores must agree.
+
+    Returns:
+        str | None: Where they first differ; None when they agree.
+    """
+    if old is None or new is None:
+        return None if old is new else "the comparison with Kalshi's price"
+    found = first_difference(
+        [old.months, old.rules, old.why_no_purchases], [new.months, new.rules,
+                                                        new.why_no_purchases], "yardstick")
+    if found:
+        return found
+    # The simple forecasts (Kalshi's price, the monthly k, the saved k) and these kinds'
+    kinds = set(kinds)
+    wanted = [name for name in old.forecasts
+              if name in config.MODEL_YARDSTICK_NAMES or name in kinds]
+    for name in ("hours", "purchases", "without_first"):
+        one, two = getattr(old, name), getattr(new, name)
+        if one is None or two is None:
+            if one is not two:
+                return f"yardstick.{name}"
+            continue
+        if (one.rows, one.left_out) != (two.rows, two.left_out):
+            continue
+        found = first_difference(
+            [one.events, one.share_paid, {key: one.scores.get(key) for key in wanted}],
+            [two.events, two.share_paid, {key: two.scores.get(key) for key in wanted}],
+            f"yardstick.{name}")
+        if found:
+            return found
+    return None
+
+
+def results_difference(old: backtester.ModelResults, new: backtester.ModelResults,
+                       kinds: Iterable[str]) -> str | None:
+    """
+    Compare everything two sets of results hold about some kinds and about the saved settings.
+
+    Args:
+        old (backtester.ModelResults): The saved run's results.
+        new (backtester.ModelResults): Results worked out again.
+        kinds (Iterable[str]): The kinds that must agree exactly.
+
+    Returns:
+        str | None: Where they first differ; None when they agree. The time
+            of the training is not compared.
+    """
+    kinds = tuple(kinds)
+    return (first_difference(_part_of(old, kinds), _part_of(new, kinds), "results")
+            or _yardstick_difference(old.yardstick, new.yardstick, kinds))
+
+
+# ── Check 2: the same results ──────────────────────────────────────────────────
+
+def kind_to_check(saved: SavedRun) -> str:
+    """
+    Choose the one saved model whose results are worked out again before anything is trained.
+
+    Args:
+        saved (SavedRun): The saved run.
+
+    Returns:
+        str: The kind the live settings trade when it is one of the four,
+            else the first kind with results. Never the average, whose results
+            need all four others beside them.
+
+    Raises:
+        Refused: If only the average has results.
+    """
+    kinds = [kind for kind in saved.kinds if kind != config.MODEL_AVERAGE_KIND]
+    if not kinds:
+        raise Refused("The saved backtest holds no results for any single model.")
+    return saved.models.saved_model_kind if saved.models.saved_model_kind in kinds else kinds[0]
+
+
+def check_same_results(saved: SavedRun, pairs: Pairs, forecasts: Path, kind: str) -> None:
+    """
+    Work one saved model's results out again, and make sure they come out exactly the same.
+
+    This catches what the check of the simulator's code cannot: a change to
+    how forecasts are read or scored, or another version of a library. It
+    compares every figure, the saved settings' own column included, because
+    when every model is about to be trained again there is no unchanged one
+    left to compare afterwards.
+
+    Args:
+        saved (SavedRun): The saved run.
+        pairs (Pairs): Its pairs.
+        forecasts (Path): Its forecasts file (forecasts_of).
+        kind (str): The kind to work out (kind_to_check).
+
+    Raises:
+        Refused: If they cannot be worked out, or anything differs.
+    """
+    try:
+        # The saved training run, for this kind alone, read from the file it left
+        run = model_lab.run_from_file(forecasts, (kind,), changes=saved.models.changes,
+                                      settle_dropped=saved.models.settle_dropped)
+    except (model_lab.ModelLabError, sqlite3.Error, ValueError) as exc:
+        raise Refused(f"The {config.MODEL_NAMES[kind]} model's saved forecasts cannot be read "
+                      f"back: {exc}.") from exc
+    again = results_for(saved, pairs, run)
+    where = ("its results could not be worked out" if again is None
+             else results_difference(saved.models, again, (kind,)))
+    if where:
+        raise Refused(f"The saved results cannot be reproduced with today's code: the "
+                      f"{config.MODEL_NAMES[kind]} model came out differently ({where}).")
+
+
+# ── Check 3: the same page code ────────────────────────────────────────────────
+
+def _page_chunk(page: Page, number: int) -> dict:
+    """
+    Read one of the files beside the page.
+
+    Args:
+        page (Page): The page.
+        number (int): The file's number.
+
+    Returns:
+        dict: What it holds: a trade list's figures, and the texts they use.
+
+    Raises:
+        Refused: If it is missing or damaged.
+    """
+    path = dashboard._chunk_file(page.folder, number)
+    try:
+        return unpack(dashboard._chunk_file_packed(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, EOFError) as exc:
+        raise Refused(f"A file the backtest page uses ({path.name}) is missing or damaged.",
+                      FIX_REBUILD) from exc
+
+
+def check_same_page_code(saved: SavedRun, page: Page, kind: str) -> None:
+    """
+    Make sure today's code draws the page as it was drawn, before anything is added to it.
+
+    The check of the simulator's code does not cover the page's code. So one
+    saved model's results are packed again and compared with the files the
+    page already uses, and the filter bar is drawn again from the page's own
+    data and looked for in the page, with the script that reads both.
+
+    Args:
+        saved (SavedRun): The saved run.
+        page (Page): The page.
+        kind (str): The model to pack (kind_to_check).
+
+    Raises:
+        Refused: If anything differs.
+    """
+    packer = page_packer(saved, page)
+    # As if one file were packed already: only the page's own chunk is packed another way
+    packer.chunks = [None]
+    replays = {key: point for key, point in saved.models.cap_replays.items() if key[0] == kind}
+    ids = packer.pack_models(replace(saved.models, cap_replays=replays),
+                             packer.axis[-1] if len(packer.axis) else None)
+    there = page.block["grid_model"].get(kind)
+    if ids is None or there is None or len(there) != len(ids[kind]):
+        raise Refused("The backtest page was built by other code: its models' menus do not fit "
+                      "the saved backtest.", FIX_REBUILD)
+    compared: set[tuple[int, int]] = set()
+    for mine, theirs in zip(ids[kind], there, strict=True):
+        if mine is None or theirs is None or list(mine) != list(theirs):
+            raise Refused("The backtest page was built by other code: its models' menus do not "
+                          "fit the saved backtest.", FIX_REBUILD)
+        compared.update((mine[choice], theirs[choice]) for choice in mine)
+    for one, two in sorted(compared):
+        packed = _between(packer.chunks[one], dashboard._packed_element(
+            f"dash-chunk-{one}", "|").split("|")[0], _BLOCK_TAIL)
+        if unpack(packed) != _page_chunk(page, two):
+            raise Refused("The backtest page was built by other code: the same trades are "
+                          "written differently now.", FIX_REBUILD)
+    # The bar, drawn again from the page's own data, and the script that reads it
+    if filter_bar(saved, page, page.block) not in page.text or dashboard._FILTER_JS not in page.text:
+        raise Refused("The backtest page was built by other code: its filter bar is drawn "
+                      "differently now.", FIX_REBUILD)
+
+
+def filter_bar(saved: SavedRun, page: Page, block: dict) -> str:
+    """
+    Draw the page's filter bar from a data block.
+
+    Args:
+        saved (SavedRun): The saved run.
+        page (Page): The page, whose own chunk gives the counts beside the
+            bar's categories and tags.
+        block (dict): The data block the bar is for.
+
+    Returns:
+        str: The bar's HTML.
+
+    Raises:
+        Refused: If the page does not hold its own chunk.
+    """
+    packed = _between(page.text, _OWN_CHUNK_HEAD, _BLOCK_TAIL)
+    try:
+        own = None if packed is None else unpack(packed)
+    except (ValueError, OSError, EOFError):
+        own = None
+    if own is None:
+        raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
+    counts = {name: {"n": view["n"]} for name, view in own["list"]["views"].items()}
+    return dashboard._filter_bar_html(
+        block, counts, own_close=saved.sweep.buy_min_days_to_close,
+        model_saved=saved.models.saved_model_kind)
+
+
+# ── All of them, in order ──────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Checked:
+    """
+    A saved backtest that passed every check, ready to be brought up to date.
+
+    Attributes:
+        saved (SavedRun): The run.
+        page (Page): Its page.
+        pairs (Pairs): Its pairs.
+        forecasts (Path): Its forecasts file.
+    """
+    saved: SavedRun
+    page: Page
+    pairs: Pairs
+    forecasts: Path
+
+
+def starting_checks(saved_file: Path, page_file: Path, pair_data: Path,
+                    forecasts: Iterable[Path]) -> Checked:
+    """
+    Make every check that comes before any training. Nothing is changed.
+
+    Args:
+        saved_file (Path): The saved backtest.
+        page_file (Path): The backtest page.
+        pair_data (Path): The pair database.
+        forecasts (Iterable[Path]): Where the saved run's forecasts file may
+            be, in order.
+
+    Returns:
+        Checked: Everything the next steps need.
+
+    Raises:
+        Refused: At the first check that fails.
+    """
+    saved = load_saved_run(saved_file)
+    page = open_page(page_file)
+    check_page_is_the_runs(saved, page)
+    found = forecasts_of(saved, forecasts, pair_data)
+    pairs = find_pairs(saved)
+    kind = kind_to_check(saved)
+    logging.info("Checking that the %s model's saved results come out the same today",
+                 config.MODEL_NAMES[kind])
+    check_same_results(saved, pairs, found, kind)
+    check_same_page_code(saved, page, kind)
+    return Checked(saved=saved, page=page, pairs=pairs, forecasts=found)

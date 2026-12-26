@@ -1612,6 +1612,57 @@ def test_a_last_month_with_no_test_hour_keeps_every_model_result(base_db, base_r
     assert "2026-12" in listed or "December 2026" in listed or "Dec 2026" in listed
 
 
+# ── A training run read back from its forecasts file ──────────────────────────
+
+_RUN_TABLES = ("entry_check", "calibration", "importance", "history", "month_checks")
+
+
+def test_a_training_run_can_be_read_back_from_its_forecasts_file(base_run):
+    """Every table the backtest takes from a training run comes back from the file exactly as the run handed it over."""
+    kinds = tuple(kind for kind, *_ in base_run.final_models)
+    assert kinds == config.MODEL_KINDS
+    again = model_lab.run_from_file(base_run.predictions_file, kinds,
+                                    settle_dropped=base_run.settle_dropped,
+                                    changes=base_run.changes)
+    for name in (*_RUN_TABLES, "settle_dropped", "first_month", "data_through", "trained_at",
+                 "final_models", "not_trained", "tested_months", "predictions_file", "out_dir",
+                 "changes"):
+        assert getattr(again, name) == getattr(base_run, name), name
+
+
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_one_kind_can_be_read_back_alone(base_run, kind):
+    """With one kind asked for, the run holds that kind's tables and says the others were not asked for."""
+    again = model_lab.run_from_file(base_run.predictions_file, (kind,),
+                                    settle_dropped=base_run.settle_dropped,
+                                    changes=base_run.changes)
+    for name in _RUN_TABLES:
+        assert getattr(again, name) == {kind: getattr(base_run, name)[kind]}, name
+    assert again.final_models == tuple(final for final in base_run.final_models
+                                       if final[0] == kind)
+    assert set(again.not_trained) == set(config.MODEL_KINDS) - {kind}
+    assert again.tested_months == base_run.tested_months
+
+
+def test_a_kind_the_forecasts_file_lacks_is_refused(base_run, tmp_path):
+    """A kind with no final model in the file has nothing to read back."""
+    copy = tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copyfile(base_run.predictions_file, copy)
+    conn = sqlite3.connect(copy)
+    with conn:
+        conn.execute("DELETE FROM finals WHERE kind = 'xgboost'")
+    conn.close()
+    with pytest.raises(model_lab.ModelLabError, match="holds no XGBoost model"):
+        model_lab.run_from_file(copy, ("xgboost",), settle_dropped={}, changes=())
+
+
+def test_a_forecasts_file_says_which_models_and_data_it_belongs_to(base_run, base_db):
+    """The file names each final model by file and fingerprint, and the pair database it was made from."""
+    models, built_at = model_lab.forecasts_belong_to(base_run.predictions_file)
+    assert models == {kind: (file, digest) for kind, file, digest, *_ in base_run.final_models}
+    assert [(built_at,)] == _rows(base_db, "SELECT value FROM meta WHERE key = 'built_at'")
+
+
 # ── The monthly k, each test pair's facts and every test hour ─────────────────
 
 def test_the_monthly_k_is_the_share_lost_over_the_average_gap():
