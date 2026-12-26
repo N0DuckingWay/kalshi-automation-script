@@ -1288,6 +1288,23 @@ class TestLowerSections:
         assert "one point for each of 8 equal slices" in text
         assert "14-day" not in text and "14 days" not in text and "tenth" not in text
 
+    def test_reshaped_columns_are_explained_and_stored_ones_are_not(self, tmp_path, pages):
+        assert len(_tables(_section(pages["band"], "inputs"))) == 1
+        assert "The names are the pair database's own column names, and a weight" in (
+            html.unescape(_section(pages["band"], "inputs")))
+        results = fx.model_results(saved="band")
+        results.changes = ("reshaped_inputs",)
+        results.importance = {"logit": (("price_odds", 0.6), ("tag_score", 0.4)),
+                              "xgboost": (("price_odds", 0.7), ("b_pickup", 0.3))}
+        assert not backtester.model_results_problems(results)
+        section = _section(_build(tmp_path / "x.html", results), "inputs")
+        assert "Each is made from the pair database's columns, as the second table says" in (
+            html.unescape(section))
+        # In the order the models read them, and only the ones listed
+        assert [[cell.text for cell in row] for row in _tables(section)[1]] == [
+            ["Column", "What it holds"], *([name, config.MODEL_RESHAPED_COLUMNS[name]]
+                                           for name in ("price_odds", "b_pickup", "tag_score"))]
+
     def test_a_missing_or_empty_list_is_named_or_said(self, tmp_path):
         results = fx.model_results(saved="band")
         del results.importance["xgboost"]
@@ -1950,6 +1967,7 @@ class TestTrainingChoices:
             ["Starts from", "Nothing", "Nothing"],
             ["Calibrated on", "Newest events", "Newest events"],
             ["Model settings", "Standard", "Standard"],
+            ["Input columns", "As stored", "As stored"],
             ["Training rows", "Every hour equal", "Every hour equal"],
             ["Average of the four", "Off", "Off"]]
         assert _STALE not in _visible_text(pages["band"])
@@ -1959,6 +1977,7 @@ class TestTrainingChoices:
         ("MODEL_CALIBRATION", "all_events", "Calibrated on", "Newest events", "Every event"),
         ("MODEL_ROW_WEIGHTS", "pair_planned", "Training rows", "Every hour equal",
          "One vote a pair"),
+        ("MODEL_RESHAPED_INPUTS", True, "Input columns", "As stored", "Reshaped"),
         ("MODEL_EQUAL_AVERAGE", True, "Average of the four", "Off", "On")])
     def test_each_setting_changed_since_is_shown_and_warned_about(
             self, tmp_path, monkeypatch, name, value, row, then, now):
