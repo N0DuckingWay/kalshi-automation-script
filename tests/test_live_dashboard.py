@@ -56,6 +56,7 @@ from kalshi_betting import (
     historical,
     live_dashboard,
     live_portfolio,
+    model_page,
     treasury,
 )
 from kalshi_betting.live_dashboard import (
@@ -793,7 +794,8 @@ class TestPageApp:
         assert _hidden_at_start() == ["tab-run", "live-warnings", "live-empty",
                                       "live-holdings-empty", "panel-backtest", "panel-trading",
                                       "panel-scheduler", "panel-data", "panel-pairs",
-                                      "panel-models", "panel-run"]
+                                      "panel-models", "models-settings",
+                                      "models-settings-table", "panel-run"]
         for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
             pressed = "true" if i == 0 else "false"
             assert f'id="period-{i}" aria-pressed="{pressed}">{label}</button>' in page
@@ -1384,6 +1386,229 @@ class TestModelsPageRoute(_FramedPageRoutes):
         names = [config.MODEL_NAMES[kind] for kind in config.MODEL_KINDS]
         assert len(names) == 4
         assert f"four kinds of model ({', '.join(names[:-1])} and {names[-1]})" in body
+
+
+class TestModelsSettings:
+    """/api/models-settings: what changed in the saved settings since the Models page was built."""
+
+    @staticmethod
+    def _words(settings) -> dict:
+        """Every setting in the words a backtest hands the page."""
+        return {name: config.live_setting_text(name, getattr(settings, name))
+                for name in config.LIVE_TOGGLE_FIELDS}
+
+    @staticmethod
+    def _page(checkout, record) -> None:
+        """Write a Models page whose head holds this record, as the page's builder does."""
+        (checkout / config.MODEL_PAGE_FILENAME).write_text(
+            model_page._page_html("<p>figures</p>", record=record), encoding="utf-8")
+
+    @staticmethod
+    def _answer() -> dict:
+        """Ask as the tab page's script does."""
+        response = _get(PageApp(), "/api/models-settings", headers=LIVE_HEADER)
+        assert response.status == 200
+        assert dict(response.headers)["Cache-Control"] == "no-store"
+        answer = json.loads(response.body)
+        # Which copy of the page it is about; the copy's own test reads it
+        assert bool(answer.pop("page")) == (
+            config.PROJECT_ROOT / config.MODEL_PAGE_FILENAME).is_file()
+        return answer
+
+    def test_a_page_built_again_is_named_as_another_copy(self, checkout):
+        def named() -> str:
+            return json.loads(_get(PageApp(), "/api/models-settings",
+                                   headers=LIVE_HEADER).body)["page"]
+        self._page(checkout, None)
+        first = named()
+        assert named() == first
+        page = checkout / config.MODEL_PAGE_FILENAME
+        model_page._write_page(page, page.read_text(encoding="utf-8"))
+        assert named() != first
+
+    def test_a_change_no_figure_depends_on_is_not_listed(self, checkout):
+        # The backtest trains its own models, measures its own k values and ranks pairs by
+        # its own flag, so a new backtest would not change a figure for any of these
+        settings = config.live_settings()
+        config.save_live_defaults(settings, source="a test")
+        words = {**self._words(settings), "pair_choice": "something else"}
+        self._page(checkout, {"read_on": "", "settings": words})
+        assert self._answer() == {"note": "", "rows": []}
+
+    @pytest.mark.parametrize("name, one, other, kind", [
+        ("model", "XGBoost (file a.joblib, fingerprint 1a…)",
+         "XGBoost (file b.joblib, fingerprint 2b…)", "Logit (file c.joblib, fingerprint 3c…)"),
+        ("category_k", "on (table 1a, 9 categories)", "on (table 2b, 8 categories)", "off"),
+        ("k_by_days", "on (values 1a, 0-7 days 0.4)", "on (values 2b, 0-7 days 0.5)", "off")])
+    def test_what_counts_as_a_change_of_model_or_table(self, name, one, other, kind):
+        used = live_dashboard._part_used
+        assert used(name, one) == used(name, other) != used(name, kind)
+
+    def test_the_words_that_split_a_model_from_its_file_are_the_ones_config_writes(self):
+        digest = "ab" * 32
+        for model, title in config.MODEL_NAMES.items():
+            pin = config.ModelPin(model, f"{model}-20260101T000000Z-{digest[:8]}.joblib", digest)
+            assert live_dashboard._part_used(
+                "model", config.live_setting_text("model", pin)) == title
+
+    def test_nothing_is_said_while_nothing_has_changed(self, checkout):
+        settings = dataclasses.replace(
+            config.live_settings(), exclude_categories=('A "quoted" <name> & more',),
+            exclude_tags=("Sports · Golf",))
+        config.save_live_defaults(settings, source="a test")
+        self._page(checkout, {"read_on": "Jan 2, 2026", "settings": self._words(settings)})
+        assert self._answer() == {"note": "", "rows": []}
+
+    def test_a_save_made_after_the_page_was_built_is_listed(self, checkout):
+        before = dataclasses.replace(config.live_settings(), rebalance_wait_days=7,
+                                     interval_discount=0.5, exclude_categories=None)
+        self._page(checkout, {"read_on": "Jan 2, 2026", "settings": self._words(before)})
+        config.save_live_defaults(before, source="a test")
+        assert self._answer()["note"] == ""
+        config.save_live_defaults(
+            dataclasses.replace(before, rebalance_wait_days=1, interval_discount=0.6,
+                                exclude_categories=("Politics",)), source="a test")
+        answer = self._answer()
+        assert answer["rows"] == [["k", "0.5", "0.6"],
+                                  ["Exclude categories", "none", "Politics"],
+                                  ["Wait after a trade", "7 days", "1 day"]]
+        assert "have changed since this page's backtest read them on Jan 2, 2026." in answer["note"]
+        assert "run a new full backtest" in answer["note"]
+
+    @pytest.mark.parametrize("name", [name for name in config.LIVE_TOGGLE_FIELDS
+                                      if name != "pair_choice"])
+    def test_a_change_in_any_one_setting_is_noticed(self, checkout, name):
+        settings = config.live_settings()
+        config.save_live_defaults(settings, source="a test")
+        self._page(checkout, {"read_on": "",
+                              "settings": {**self._words(settings), name: "something else"}})
+        answer = self._answer()
+        assert [row[1:] for row in answer["rows"]] == [
+            ["something else", config.live_setting_text(name, getattr(settings, name))]]
+        # With no day recorded the sentence still reads
+        assert "backtest read them. The figures" in answer["note"]
+
+    def test_a_setting_the_page_does_not_know_is_left_out(self, checkout):
+        settings = config.live_settings()
+        config.save_live_defaults(settings, source="a test")
+        words = self._words(settings)
+        del words["size_cap"]
+        self._page(checkout, {"read_on": "", "settings": {**words, "an old setting": "on"}})
+        assert self._answer() == {"note": "", "rows": []}
+
+    def test_a_page_with_nothing_to_compare_says_nothing(self, checkout):
+        config.save_live_defaults(config.live_settings(), source="a test")
+        self._page(checkout, None)
+        assert self._answer() == {"note": "", "rows": []}
+        (checkout / config.MODEL_PAGE_FILENAME).unlink()
+        assert self._answer() == {"note": "", "rows": []}
+
+    @pytest.mark.parametrize("content", [
+        "<html>a page built before the tag</html>",
+        '<meta name="kalshi-settings-used" content="{not json">',
+        '<meta name="kalshi-settings-used" content="[]">',
+        '<meta name="kalshi-settings-used" content="{}">',
+        '<meta name="kalshi-settings-used" content="{&quot;read_on&quot;: &quot;&quot;, '
+        '&quot;settings&quot;: 3}">'])
+    def test_a_page_that_does_not_say_its_settings_is_called_unchecked(self, checkout, content):
+        config.save_live_defaults(config.live_settings(), source="a test")
+        (checkout / config.MODEL_PAGE_FILENAME).write_text(content, encoding="utf-8")
+        assert self._answer() == {"note": live_dashboard._SETTINGS_NO_RECORD, "rows": []}
+
+    def test_settings_missing_on_either_side(self, checkout):
+        self._page(checkout, {"read_on": "", "settings": self._words(config.live_settings())})
+        config.LIVE_DEFAULTS_FILE.unlink(missing_ok=True)
+        assert self._answer() == {"note": live_dashboard._SETTINGS_NONE_SAVED, "rows": []}
+        config.LIVE_DEFAULTS_FILE.write_text("{broken", encoding="utf-8")
+        assert self._answer() == {"note": live_dashboard._SETTINGS_UNREADABLE, "rows": []}
+        config.LIVE_DEFAULTS_FILE.unlink()
+        config.save_live_defaults(config.live_settings(), source="a test")
+        self._page(checkout, {"read_on": "", "settings": None})
+        assert self._answer() == {"note": live_dashboard._SETTINGS_FIRST_SAVED, "rows": []}
+        # None saved then and none now: nothing has changed
+        config.LIVE_DEFAULTS_FILE.unlink()
+        assert self._answer() == {"note": "", "rows": []}
+
+    def test_only_the_page_s_own_script_may_ask(self, checkout):
+        app = PageApp()
+        for headers in (None, {config.LIVE_DASHBOARD_REQUEST_HEADER: "0"},
+                        {**LIVE_HEADER, "Sec-Fetch-Site": "cross-site"},
+                        {**LIVE_HEADER, "Sec-Fetch-Site": "same-site"}):
+            response = _get(app, "/api/models-settings", headers=headers)
+            assert response.status == 403 and "rows" not in response.body
+        assert _get(app, "/api/models-settings", method="HEAD", headers=LIVE_HEADER).status == 405
+
+
+class TestModelsSettingsOnThePage:
+    """The Models tab shows what /api/models-settings answers, above the page."""
+
+    _CHANGED = {"page": "one", "note": "They changed.", "rows": [["k", "0.5", "0.6"]]}
+    _SAME = {"page": "one", "note": "", "rows": []}
+
+    def _run(self, tmp_path, answers, steps):
+        """Load the tab page (its account read fails), then answer each check in turn."""
+        return _run_live_script(tmp_path, [{"network_error": True}, *answers],
+                                [["settle"], *steps])
+
+    def test_each_visit_asks_again_and_shows_the_answer(self, tmp_path):
+        snaps = self._run(
+            tmp_path, [{"status": 200, "body": self._CHANGED}, {"status": 200, "body": self._SAME}],
+            [["snap", "before"], ["click", "tab-models"], ["settle"], ["snap", "changed"],
+             ["click", "tab-models"], ["settle"], ["snap", "again"],
+             ["click", "tab-trading"], ["click", "tab-models"], ["settle"], ["snap", "same"]])
+        assert not [f for f in snaps["before"]["fetches"] if "models" in f["url"]]
+        [asked] = snaps["changed"]["fetches"]
+        assert asked == {"url": "/api/models-settings", "cache": "no-store",
+                         "headers": {config.LIVE_DASHBOARD_REQUEST_HEADER: "1"}}
+        shown = snaps["changed"]["el"]
+        assert not shown["models-settings"]["hidden"]
+        assert not shown["models-settings-table"]["hidden"]
+        assert shown["models-settings-note"]["text"] == "They changed."
+        assert _cells(snaps["changed"], "models-settings-rows") == [["k", "0.5", "0.6"]]
+        # The tab clicked while it is shown asks nothing
+        assert snaps["again"]["fetches"] == []
+        assert snaps["same"]["el"]["models-settings"]["hidden"]
+        assert _cells(snaps["same"], "models-settings-rows") == []
+
+    def test_a_page_built_since_it_was_shown_is_loaded_with_its_note(self, tmp_path):
+        # Otherwise the note would go away while the old page stayed on screen
+        newer = {**self._SAME, "page": "two"}
+        again = [["click", "tab-live"], ["click", "tab-models"], ["settle"]]
+        snaps = self._run(
+            tmp_path, [{"status": 200, "body": body}
+                       for body in (self._CHANGED, self._CHANGED, newer, newer)],
+            [["click", "tab-models"], ["settle"], ["snap", "first"], *again, ["snap", "kept"],
+             *again, ["snap", "rebuilt"], *again, ["snap", "kept again"]])
+        loads = [snaps[name]["loads"]["models-frame"]
+                 for name in ("first", "kept", "rebuilt", "kept again")]
+        assert loads == [1, 1, 2, 2]
+        assert snaps["rebuilt"]["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
+        assert snaps["rebuilt"]["el"]["models-settings"]["hidden"]
+
+    def test_only_the_latest_check_is_shown(self, tmp_path):
+        # Two visits before either answer. An answer that cannot be read takes the script
+        # longer to give up on than a good one takes to show, so the first visit's failure
+        # comes last, and must not replace what the second visit found
+        snaps = self._run(
+            tmp_path, [{"status": 200, "bad_json": True}, {"status": 200, "body": self._CHANGED}],
+            [["click", "tab-models"], ["click", "tab-live"], ["click", "tab-models"],
+             ["settle"], ["snap", "end"]])
+        assert snaps["end"]["el"]["models-settings-note"]["text"] == "They changed."
+
+    @pytest.mark.parametrize("answer", [
+        {"network_error": True}, {"status": 500, "body": {"error": "x"}},
+        {"status": 200, "bad_json": True}, {"status": 200, "body": {}},
+        {"status": 200, "body": {"note": "Odd", "rows": None}}])
+    def test_a_check_that_fails_says_so(self, tmp_path, answer):
+        snaps = self._run(tmp_path, [answer],
+                          [["click", "tab-models"], ["settle"], ["snap", "end"]])
+        shown = snaps["end"]["el"]
+        assert not shown["models-settings"]["hidden"]
+        assert shown["models-settings-table"]["hidden"]
+        assert shown["models-settings-note"]["text"] == live_dashboard._SCRIPT_TEXT[
+            "settings_unchecked"]
+        # The page itself is shown all the same
+        assert shown["models-frame"]["src"] == live_dashboard.MODELS_URL
 
 
 # ---- the socket side --------------------------------------------------------------
@@ -3136,11 +3361,11 @@ class TestTradingAndRunTabs:
         assert Counter(re.findall(r"\.src = ([^;]+);", script)) == Counter({
             "FRAMES[name][1]": 1, "TRADING_URL": 1, "url": 1})
         # point() is given only the trading page's address (with a checked query, through
-        # tradingPage) and a run page's (with a checked id); nothing else from a message
-        # reaches an address
+        # tradingPage), a run page's (with a checked id) and the scheduler's and Models
+        # pages' own fixed ones; nothing else from a message reaches an address
         assert re.findall(r"\bpoint\('([\w-]+)', ([^;]+)\);", script) == [
-            ("scheduler-frame", "SCHEDULER_URL"), ("trading-frame", "tradingPage()"),
-            ("run-frame", "RUN_URL + m.run"), ("scheduler-frame", "SCHEDULER_URL")]
+            ("models-frame", "MODELS_URL"), ("scheduler-frame", "SCHEDULER_URL"),
+            ("trading-frame", "tradingPage()"), ("run-frame", "RUN_URL + m.run"), ("scheduler-frame", "SCHEDULER_URL")]
         assert ("function tradingPage() { return TRADING_URL + (QUERY === null ? '' : '?' + "
                 "QUERY); }") in script
         # QUERY is set only from a query goodQuery passed, RUN only from an id RUN_ID passed
@@ -3406,11 +3631,13 @@ class TestIsolation:
                 and isinstance(node.value, ast.Name) and node.value.id == "config"
                 and node.attr.startswith("PAIR_")}
         assert used == {"PAIR_DATA_PAGE_FILENAME", "PAIR_DATA_FILENAME"}
-        # The one thing it reads of the Models page's settings is the page's file name
+        # All it reads of the Models page's settings is the page's file name, and the tag
+        # near its start that says which saved settings it was built with
         used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name) and node.value.id == "config"
                 and node.attr.startswith("MODEL_")}
-        assert used == {"MODEL_PAGE_FILENAME"}
+        assert used == {"MODEL_PAGE_FILENAME", "MODEL_PAGE_SETTINGS_META",
+                        "MODEL_PAGE_SETTINGS_MAX_BYTES"}
 
 
 class TestSchedulerTab:

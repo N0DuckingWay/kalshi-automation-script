@@ -4308,10 +4308,13 @@ class TestTimeSeriesKellyParity:
         # seed or config's private parse, so none can change what live runs trade.
         # live_portfolio (the Portfolio tab) and live_dashboard (which serves
         # it) are left out of the live-path walk, since live_portfolio reads the
-        # backtest page's ratios, so they are checked here: neither has any use
-        # for the live defaults, so neither names their readers either; eda
-        # (the backtest's Data page, which reads the backtest's own k-hat
-        # observations) is checked the same way
+        # backtest page's ratios, so they are checked here. live_portfolio has
+        # no use for the live defaults, so it does not name their readers
+        # either, nor does eda (the backtest's Data page, which reads the
+        # backtest's own k-hat observations). live_dashboard names one reader,
+        # once: _models_settings, which shows what has changed since the
+        # Models page was built, calls read_saved_live_defaults; every other
+        # reader, and every writer, stays forbidden to it
         from kalshi_betting import backtest, eda, live_dashboard, live_portfolio
 
         writes = {"save_live_defaults", "_saved_text", "_sync_directory"}
@@ -4321,7 +4324,8 @@ class TestTimeSeriesKellyParity:
         for name in names | readers:
             assert hasattr(config, name), name
         forbidden_in = {backtester: names, backtest: names, dashboard: names,
-                        live_portfolio: names | readers, live_dashboard: names | readers,
+                        live_portfolio: names | readers,
+                        live_dashboard: names | readers - {"read_saved_live_defaults"},
                         eda: names | readers}
         for module, forbidden in forbidden_in.items():
             mod = module.__name__.rsplit(".", 1)[-1]
@@ -4340,6 +4344,13 @@ class TestTimeSeriesKellyParity:
                     continue
                 assert found not in forbidden, (
                     f"{mod}:{getattr(node, 'lineno', '?')} names {found}")
+        # The dashboard's one read: named nowhere but in that function's one call
+        named = [node for node in ast.walk(ast.parse(inspect.getsource(live_dashboard)))
+                 if "read_saved_live_defaults" in (
+                     getattr(node, "id", None), getattr(node, "attr", None),
+                     getattr(node, "value", None), getattr(node, "name", None))]
+        assert len(named) == 1, [node.lineno for node in named]
+        assert _function_calls(live_dashboard, "_models_settings", "read_saved_live_defaults")
         # Non-vacuous: both report reads are there, through the one reader
         assert _function_calls(backtester, "_live_settings_for_report", "live_defaults")
         assert _function_calls(backtest, "main", "live_defaults")
