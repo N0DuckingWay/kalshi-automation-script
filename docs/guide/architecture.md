@@ -1004,7 +1004,8 @@ backtest.py --new-models-only                — instead of all of the above, af
                                                 must come out exactly as it was saved
        └─ publish()                          — new chunk files beside the page, then the page, the
                                                 Models page and the saved run, written under .new-models/
-                                                and swapped in together (swap_in)
+                                                and swapped in together (record_swap,
+                                                _finish)
 ```
 
 `run_backtest()` composes `_prepare_candidates()` with a single `_entries_for_band()` pass at the default (no-op) band (the two together are `_prepare_entries()`) and one `_simulate_at_discount()` call, so every pre-existing caller of the plain two-tuple entry point is unaffected by the band sweep above.

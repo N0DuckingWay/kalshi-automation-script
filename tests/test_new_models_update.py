@@ -380,7 +380,7 @@ def uninterrupted(full_run, tmp_path_factory) -> dict:
         return {"results": _results(target), "header": _saved(target).header}
 
 
-@pytest.mark.parametrize("where", ["bring_up_to_date", "publish", "new_page", "swap_in"])
+@pytest.mark.parametrize("where", ["bring_up_to_date", "publish", "new_page", "record_swap"])
 def test_an_update_stopped_before_its_swap_changes_nothing_and_the_next_one_finishes(
         folder, monkeypatch, uninterrupted, where):
     before = fixture.files_of(folder)
@@ -422,6 +422,34 @@ def test_an_update_stopped_between_its_renames_is_finished_by_the_next_start(
     header = _saved(folder).header
     assert header["models_updated"] == uninterrupted["header"]["models_updated"]
     assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
+
+
+@pytest.mark.parametrize("error", [_Stopped, OSError], ids=["stopped", "a disk error"])
+def test_an_update_whose_clean_up_does_not_finish_is_still_done(
+        folder, monkeypatch, uninterrupted, error):
+    """The three files are in place by then, so the new ones beside the page have to stay."""
+    fixture.give(monkeypatch, "neural_network")
+    work, real, gone = folder / config.NEW_MODELS_DIRNAME, Path.unlink, []
+
+    def failing(path, *args, **kwargs):
+        """The real deletion, until the swap's record is deleted."""
+        if gone and path.parent == work:
+            raise error
+        real(path, *args, **kwargs)
+        if path == work / nm._RECORD_NAME:
+            gone.append(path)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "unlink", failing)
+        if error is _Stopped:
+            with pytest.raises(_Stopped):
+                nm.run(DAY)
+        else:
+            assert "Neural network retrained" in nm.run(DAY)
+    assert gone
+    assert _results(folder) == uninterrupted["results"]
+    assert nm.run(DAY).startswith("No model changed")
+    assert list(work.iterdir()) == []
 
 
 def test_a_newer_run_published_after_a_stop_stays_as_it_is(full_run, folder, monkeypatch):
@@ -473,6 +501,8 @@ def swap(tmp_path) -> dict:
         (root / name).write_text(f"old {name}")
         (work / name).write_text(f"new {name}")
     (work / nm._FORECASTS_NAME).write_text("kept")
+    # As a stop while the Models page is written leaves it
+    (work / f".{MODELS_PAGE}.123.tmp").write_text("half")
     before = {name: nm._hash_of(root / name) for name in nm._SWAPPED}
     record = {"folder": "page", "files": {
         name: [before[name], nm._hash_of(work / name)] for name in nm._SWAPPED}}
@@ -545,10 +575,24 @@ def test_a_file_that_changed_during_the_update_stops_the_swap(swap):
     (swap["root"] / PAGE).write_text("built by something else")
     there = _contents(swap["root"])
     with pytest.raises(nm.Refused) as refused:
-        nm.swap_in(swap["root"], swap["work"], swap["builds"] / "page", swap["before"])
+        nm.record_swap(swap["root"], swap["work"], swap["builds"] / "page", [], swap["before"])
     assert PAGE in str(refused.value) and refused.value.fix == nm.FIX_WAIT
     assert _contents(swap["root"]) == there
     assert not (swap["work"] / nm._RECORD_NAME).exists()
+
+
+def test_everything_new_is_on_the_disk_before_the_swap_is_recorded(swap, monkeypatch):
+    """Else a power cut could leave a record of files whose content was never written."""
+    work, record = swap["work"], swap["work"] / nm._RECORD_NAME
+    record.unlink()
+    beside = swap["builds"] / "page" / "chunk-9.js"
+    beside.write_text("new")
+    flushed = {}
+    monkeypatch.setattr(model_lab, "_fsync", lambda path: flushed.update({path: record.exists()}))
+    nm.record_swap(swap["root"], work, swap["builds"] / "page", [beside], swap["before"])
+    assert record.exists()
+    assert flushed == dict.fromkeys(
+        [beside, *(work / name for name in nm._SWAPPED), work / f"{record.name}.tmp"], False)
 
 
 # ── Refusals of the whole command ─────────────────────────────────────────────
@@ -642,7 +686,22 @@ def test_a_refusal_after_training_warns_about_the_file_no_page_shows(folder, mon
         nm.Refused("Something differs.")))
     said = _refused(folder)
     assert "The Trading tab now lists a new model file (Neural network)" in said
+    # Running it again would only refuse again
+    assert "wait for that full backtest before you choose it" in said
+    # But not when running it again is all it takes
+    said = str(nm._with_advice(nm.Refused("Locked.", nm.FIX_WAIT), _saved(folder), True, []))
     assert "run this again before you choose it" in said
+
+
+def test_a_refusal_after_a_stopped_update_was_finished_says_so(folder, monkeypatch):
+    """This start replaced both pages, so it must not say that they were not changed."""
+    monkeypatch.setattr(nm, "finish_swap", lambda *_: True)
+    (folder / config.PAIR_DATA_FILENAME).unlink()
+    with pytest.raises(nm.Refused) as refused:
+        nm.run(DAY)
+    said = str(refused.value)
+    assert "stopped before is now finished" in said and "Nothing else was changed." in said
+    assert "were not changed" not in said and "A full backtest is needed" in said
 
 
 def test_a_refusal_after_training_that_made_no_new_file_does_not(folder, monkeypatch):

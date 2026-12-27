@@ -1115,6 +1115,40 @@ def _page_chunk(page: Page, number: int) -> dict:
                       FIX_REBUILD) from exc
 
 
+def _numbers_named(page: Page) -> set[int]:
+    """
+    List the files beside the page that its models' menus read.
+
+    Args:
+        page (Page): The page.
+
+    Returns:
+        set[int]: Their numbers.
+    """
+    return {number for rows in page.block["grid_model"].values() for cell in rows if cell
+            for number in cell.values()}
+
+
+def check_model_files_are_there(page: Page) -> None:
+    """
+    Make sure no file the models' menus read is missing, whichever model it is of.
+
+    An update adds to the page's menus, so one that shows nothing for a
+    choice would stay that way, even when no model changed.
+
+    Args:
+        page (Page): The page.
+
+    Raises:
+        Refused: Naming the first that is missing.
+    """
+    for path in (dashboard._chunk_file(page.folder, number)
+                 for number in sorted(_numbers_named(page))):
+        if not path.is_file():
+            raise Refused(f"A file the backtest page uses ({path.name}) is missing or damaged.",
+                          FIX_REBUILD)
+
+
 def check_same_page_code(saved: SavedRun, page: Page, kind: str) -> None:
     """
     Make sure today's code draws the page as it was drawn, before anything is added to it.
@@ -1230,6 +1264,7 @@ def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
         page = open_page(page_file)
         check_page_offers_the_models(saved, page)
         check_page_is_the_runs(saved, page)
+        check_model_files_are_there(page)
     found, built_at = forecasts_of(saved, forecasts, pair_data)
     pairs = find_pairs(saved)
     kind = kind_to_check(saved)
@@ -1390,10 +1425,8 @@ def add_model_files(saved: SavedRun, page: Page, changed: Iterable[str]
         OSError: If a file cannot be written; none of them is left then.
     """
     changed = frozenset(changed)
-    used = [number for rows in page.block["grid_model"].values() for cell in rows if cell
-            for number in cell.values()]
-    used += [int(name[1]) for name in map(_CHUNK_NAME.fullmatch, os.listdir(page.folder)) if name]
-    first = max(used) + 1
+    there = map(_CHUNK_NAME.fullmatch, os.listdir(page.folder))
+    first = max(_numbers_named(page) | {int(name[1]) for name in there if name}) + 1
     packer = page_packer(saved, page)
     # As if every file there were packed already, so each new one gets the next number
     packer.chunks = [None] * first
@@ -1540,24 +1573,43 @@ def _hash_of(path: Path) -> str | None:
         return None
 
 
-def swap_in(root: Path, work: Path, page_folder: Path, before: Mapping[str, str | None]) -> None:
+def _clear(work: Path, *, forecasts: bool = False) -> None:
     """
-    Put the three new files in place of the old ones, so that a stop part way can be finished.
+    Delete what an update leaves in its work folder.
 
-    A record of what each file was and becomes is written first. If the
+    Args:
+        work (Path): The folder; it need not exist.
+        forecasts (bool): Keyword-only. Whether the second name of the saved
+            run's forecasts goes too. False (default) keeps it: after a try
+            that stopped, those forecasts may be nowhere else.
+    """
+    _delete(path for path in (work.iterdir() if work.is_dir() else ())
+            if forecasts or path.name != _FORECASTS_NAME)
+
+
+def record_swap(root: Path, work: Path, page_folder: Path, files: Iterable[Path],
+                before: Mapping[str, str | None]) -> dict:
+    """
+    Write down what each of the three files was and becomes, right before they are replaced.
+
+    From then on the update is only ever finished, never undone: if the
     computer stops between two renames, finish_swap completes them at the
-    next start.
+    next start. So everything new is on the disk before the record is.
 
     Args:
         root (Path): The repository's folder, where the three files are.
         work (Path): The folder that holds the new ones, under the same names.
         page_folder (Path): The page's folder of files.
+        files (Iterable[Path]): The new files in it, which the new page names.
         before (Mapping[str, str | None]): What each of the three was when
             this update began (_hash_of).
 
+    Returns:
+        dict: The record, for _finish.
+
     Raises:
-        Refused: If one of the three changed since; nothing is replaced then.
-        OSError: If the record or a file cannot be written.
+        Refused: If one of the three changed since; no record is written then.
+        OSError: If the record cannot be written.
     """
     changed = [name for name in _SWAPPED if _hash_of(root / name) != before[name]]
     if changed:
@@ -1567,8 +1619,11 @@ def swap_in(root: Path, work: Path, page_folder: Path, before: Mapping[str, str 
               "files": {name: [before[name], _hash_of(work / name)] for name in _SWAPPED}}
     draft = work / f"{_RECORD_NAME}.tmp"
     draft.write_text(json.dumps(record), encoding="utf-8")
+    for path in (*files, *(work / name for name in _SWAPPED), draft):
+        # As the training does for each model file: a power cut then leaves no empty one
+        model_lab._fsync(path)
     os.replace(draft, work / _RECORD_NAME)
-    _finish(root, work, record)
+    return record
 
 
 def _finish(root: Path, work: Path, record: dict) -> None:
@@ -1578,13 +1633,20 @@ def _finish(root: Path, work: Path, record: dict) -> None:
     Args:
         root (Path): The repository's folder.
         work (Path): The work folder.
-        record (dict): The record (swap_in).
+        record (dict): The record (record_swap).
+
+    Raises:
+        OSError: If a file cannot be renamed, or the record deleted; the
+            record is then still there, so the next start finishes this.
     """
     for name, (_, after) in record["files"].items():
         if _hash_of(root / name) != after:
             os.replace(work / name, root / name)
-    # The record goes first: what is left without it is only ever cleared
-    _delete([work / _RECORD_NAME, *(work / name for name in _SWAPPED), work / _FORECASTS_NAME])
+    # Without the record the update is done, so what cannot be deleted now is
+    # no failure of it: a later start clears it
+    (work / _RECORD_NAME).unlink()
+    with contextlib.suppress(OSError):
+        _clear(work, forecasts=True)
 
 
 def finish_swap(root: Path, work: Path, builds: Path) -> bool:
@@ -1604,14 +1666,13 @@ def finish_swap(root: Path, work: Path, builds: Path) -> bool:
     Returns:
         bool: Whether a swap was finished.
     """
-    waiting = [work / name for name in _SWAPPED]
     try:
         record = json.loads((work / _RECORD_NAME).read_text(encoding="utf-8"))
         sums = {name: tuple(record["files"][name]) for name in _SWAPPED}
         whole = (builds / record["folder"]).is_dir()
     except FileNotFoundError:
         # An update that stopped before its swap: its files are only drafts
-        _delete([work / f"{_RECORD_NAME}.tmp", *waiting])
+        _clear(work)
         return False
     except (ValueError, KeyError, TypeError):
         sums, whole = {}, False
@@ -1622,7 +1683,7 @@ def finish_swap(root: Path, work: Path, builds: Path) -> bool:
     if not whole:
         logging.warning("An earlier update was stopped while it replaced its files, and they "
                         "have changed since, so what it left is deleted")
-        _delete([work / _RECORD_NAME, *waiting])
+        _clear(work)
         return False
     _finish(root, work, record)
     logging.info("Finished the update that was stopped while it replaced its files")
@@ -1693,7 +1754,7 @@ def publish(checked: Checked, update: Update, root: Path, work: Path,
         update (Update): Its new results (bring_up_to_date).
         root (Path): The repository's folder.
         work (Path): The work folder.
-        before (Mapping[str, str | None]): As for swap_in.
+        before (Mapping[str, str | None]): As for record_swap.
         today (date): The day the pages name.
 
     Returns:
@@ -1721,12 +1782,14 @@ def publish(checked: Checked, update: Update, root: Path, work: Path,
             if missing:
                 raise Refused(f"The Models page could not be drawn again: {missing}", FIX_NOTHING)
             backtest._write_saved_run(work / config.BACKTEST_SWEEP_FILENAME, header, after.inputs)
-        swap_in(root, work, page.folder, before)
+        record = record_swap(root, work, page.folder, files, before)
     except BaseException:
-        # Once the record is there, the swap may have begun and the page may name them
+        # Once the record is there, the next start publishes the page that names them
         if not (work / _RECORD_NAME).exists():
             _delete(files)
         raise
+    # Outside the try: whatever stops this, the new files beside the page have to stay
+    _finish(root, work, record)
     return header
 
 
@@ -1747,7 +1810,8 @@ def _unlisted_models(saved: SavedRun) -> list[str]:
     return [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS if kind in kinds]
 
 
-def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool) -> Refused:
+def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
+                 done: Sequence[str]) -> Refused:
     """
     Add to a refusal what to do next, and what it leaves behind.
 
@@ -1755,13 +1819,16 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool) -> Ref
         refused (Refused): The refusal.
         saved (SavedRun | None): The saved run; None when it was refused itself.
         trained (bool): Whether the models were trained before it.
+        done (Sequence[str]): What this start did all the same: it may have
+            finished an earlier update. Empty for nothing.
 
     Returns:
         Refused: The whole message.
     """
     command = "python3 -m kalshi_betting.backtest"
     start = f" --start-date {saved.header['start_date']}" if saved is not None else ""
-    parts = [str(refused), "Your saved backtest and its pages were not changed."]
+    parts = [str(refused), " ".join([*done, "Nothing else was changed."]) if done
+             else "Your saved backtest and its pages were not changed."]
     if refused.fix == FIX_FULL_RUN:
         parts.append(f"A full backtest is needed: {command}{start}")
     elif refused.fix == FIX_AGAIN:
@@ -1776,8 +1843,11 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool) -> Ref
         parts.append("Wait for it to finish, then run this again.")
     names = _unlisted_models(saved) if trained and saved is not None else []
     if names:
+        # Running this again would only be refused again when a full backtest is needed
+        first = ("wait for that full backtest" if refused.fix == FIX_FULL_RUN
+                 else "run this again")
         parts.append(f"The Trading tab now lists a new model file ({backtest.join_names(names)}) "
-                     "whose results no page shows: run this again before you choose it.")
+                     f"whose results no page shows: {first} before you choose it.")
     return Refused("\n".join(parts), refused.fix)
 
 
@@ -1836,11 +1906,11 @@ def run(today: date | None = None) -> str:
                                   "was nothing to update."])
             header = publish(checked, update, root, work, before, today or date.today())
     except Refused as refused:
-        raise _with_advice(refused, saved, trained) from refused
+        raise _with_advice(refused, saved, trained, done) from refused
     except Exception as exc:
         if (work / _RECORD_NAME).exists():
             # Stopped between two renames, so the pages may already be of both kinds
-            raise Refused("The new results are ready, but not every file could be put in place "
+            raise Refused("The new results are ready, but putting them in place was not finished "
                           f"({exc}). Run this again to finish.", FIX_NOTHING) from exc
         if isinstance(exc, OSError):
             # The disk filled up, say
@@ -1850,7 +1920,7 @@ def run(today: date | None = None) -> str:
             # The error's name and first line, as the training writes them in its log
             stopped = Refused(f"An unexpected error stopped it ({model_lab._one_line(exc)}); the "
                               "log has the details.", FIX_AGAIN)
-        raise _with_advice(stopped, saved, trained) from exc
+        raise _with_advice(stopped, saved, trained, done) from exc
     done.append(f"{backtest._models_note(header)} The Backtest and Models tabs show the new "
                 "results.")
     if backtest._live_model_is_older(header, update.sweep):

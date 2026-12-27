@@ -844,6 +844,16 @@ def test_a_changed_file_beside_the_page_is_refused(folder, place):
     assert "missing or damaged" in str(_refusal(folder))
 
 
+def test_a_missing_file_of_any_model_is_refused(folder):
+    """Even with nothing to update: the page would show nothing for that choice."""
+    page = nm.open_page(folder / config.DASHBOARD_FILENAME)
+    path = dashboard._chunk_file(page.folder, page.block["grid_model"]["xgboost"][0]["no"])
+    assert path.is_file()
+    path.unlink()
+    refused = _refusal(folder)
+    assert f"({path.name}) is missing" in str(refused) and refused.fix == nm.FIX_REBUILD
+
+
 def test_trades_the_page_code_packs_another_way_are_refused(folder, monkeypatch):
     real = dashboard._ChunkVisitor._chunk
 
