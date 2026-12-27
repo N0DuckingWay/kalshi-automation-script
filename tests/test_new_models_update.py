@@ -91,7 +91,7 @@ def _outside_the_models(folder: Path) -> tuple[dict, str]:
     page = nm.open_page(folder / PAGE)
     block = {key: value for key, value in page.block.items()
              if key not in ("grid_model", "model_digest", "model_known", "sidecar_dir")}
-    packed = nm._between(page.text, nm._BLOCK_HEAD, nm._BLOCK_TAIL)
+    packed = nm.packed_in(page.text, nm._BLOCK_ID)
     text = nm._NOTE_LINE.sub("", page.text.replace(packed, ""))
     return block, text
 

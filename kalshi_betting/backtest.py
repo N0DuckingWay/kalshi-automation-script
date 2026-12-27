@@ -1743,6 +1743,24 @@ def _build_pairs_page(*, k_reference: float | None) -> None:
         logging.info("Pairs page written: %s (the live dashboard's Pairs tab)", page)
 
 
+def live_values(sweep: BacktestSweep) -> dict[str, Any]:
+    """
+    Gather the saved live settings a sweep read, which it keeps in a field each.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep, or a saved one, that read some.
+
+    Returns:
+        dict[str, Any]: Each setting's field name (config.LIVE_TOGGLE_FIELDS)
+            and its value.
+    """
+    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
+    if values["model"] is not None:
+        # The sweep keeps the chosen model as plain (kind, file, digest)
+        values["model"] = config.ModelPin(*values["model"])
+    return values
+
+
 def _settings_used(sweep: BacktestSweep) -> dict[str, str] | None:
     """
     Word every saved live setting this sweep read, for the Models page to keep.
@@ -1760,11 +1778,7 @@ def _settings_used(sweep: BacktestSweep) -> dict[str, str] | None:
     """
     if sweep.live_origin is None:
         return None
-    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
-    if values["model"] is not None:
-        # The sweep keeps the chosen model as plain (kind, file, digest)
-        values["model"] = config.ModelPin(*values["model"])
-    return {name: live_setting_text(name, value) for name, value in values.items()}
+    return {name: live_setting_text(name, value) for name, value in live_values(sweep).items()}
 
 
 def _build_models_page(inputs: Mapping[str, Any], *, risk_free,

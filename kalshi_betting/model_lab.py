@@ -4139,7 +4139,8 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             training constants is out of range.
     """
     path = Path(predictions_file)
-    asked = [kind for kind in config.MODEL_FILE_KINDS if kind in set(kinds)]
+    kinds = set(kinds)
+    asked = [kind for kind in config.MODEL_FILE_KINDS if kind in kinds]
     constants = _constants_now()
     conn = _open_predictions(path)
     try:

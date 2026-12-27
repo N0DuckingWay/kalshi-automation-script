@@ -21,6 +21,7 @@ import copy
 import gzip
 import json
 import pickle
+import re
 import shutil
 import sqlite3
 from dataclasses import replace
@@ -94,7 +95,7 @@ def _change_block(folder: Path, **changes) -> None:
     """Change values of the page's data block."""
     path = folder / config.DASHBOARD_FILENAME
     text = path.read_text("utf-8")
-    packed = nm._between(text, nm._BLOCK_HEAD, nm._BLOCK_TAIL)
+    packed = nm.packed_in(text, nm._BLOCK_ID)
     block = {**nm.unpack(packed), **changes}
     path.write_text(text.replace(packed, dashboard._pack_text(json.dumps(block))), "utf-8")
 
@@ -301,8 +302,8 @@ def test_the_average_switched_off_since_is_refused(folder, full_run):
 @pytest.mark.parametrize("damage, says, fix", [
     (lambda page: page.unlink(), "cannot be read", nm.FIX_REBUILD),
     (lambda page: page.write_text("<html></html>"), "no working filter bar", nm.FIX_REBUILD),
-    (lambda page: page.write_text(page.read_text("utf-8").replace(nm._BLOCK_HEAD,
-                                                                  nm._BLOCK_HEAD + "!"), "utf-8"),
+    (lambda page: page.write_text(re.sub(f'(id="{nm._BLOCK_ID}"[^>]*>)', r"\1!",
+                                         page.read_text("utf-8")), "utf-8"),
      "no working filter bar", nm.FIX_REBUILD),
     (lambda page: shutil.rmtree(page.with_name(config.DASHBOARD_FILES_DIRNAME)),
      "folder of files is missing", nm.FIX_REBUILD)],
@@ -313,11 +314,11 @@ def test_a_page_nothing_can_be_added_to_is_refused(folder, damage, says, fix):
     assert says in str(refused) and refused.fix == fix
 
 
-@pytest.mark.parametrize("head", [nm._BLOCK_HEAD, nm._OWN_CHUNK_HEAD], ids=["data", "own trades"])
-def test_a_page_with_a_damaged_byte_is_refused(folder, head):
+@pytest.mark.parametrize("block", [nm._BLOCK_ID, nm._OWN_CHUNK_ID], ids=["data", "own trades"])
+def test_a_page_with_a_damaged_byte_is_refused(folder, block):
     path = folder / config.DASHBOARD_FILENAME
     text = path.read_text("utf-8")
-    packed = nm._between(text, head, nm._BLOCK_TAIL)
+    packed = nm.packed_in(text, block)
     path.write_text(text.replace(packed, _damaged(packed)), "utf-8")
     refused = _refusal(folder)
     assert "no working filter bar" in str(refused) and refused.fix == nm.FIX_REBUILD
@@ -329,7 +330,7 @@ def test_a_page_whose_data_lacks_a_part_is_refused(folder, part):
     """As a page built by code that names its data differently would."""
     path = folder / config.DASHBOARD_FILENAME
     text = path.read_text("utf-8")
-    packed = nm._between(text, nm._BLOCK_HEAD, nm._BLOCK_TAIL)
+    packed = nm.packed_in(text, nm._BLOCK_ID)
     block = nm.unpack(packed)
     del block[part]
     path.write_text(text.replace(packed, dashboard._pack_text(json.dumps(block))), "utf-8")
@@ -524,15 +525,18 @@ def test_every_module_the_simulator_imports_is_checked_or_excused():
 
 # ── The pairs and the settings ────────────────────────────────────────────────
 
-@pytest.mark.parametrize("options", [
-    {}, {"close_sweep": False}, {"rebalance_sweep": False, "move_sweep": False,
-                                 "maturity_sweep": False}, {"category_k_sweep": False},
-    {"buy_min_days_to_close": 3}],
+@pytest.mark.parametrize("options, refused_for", [
+    ({}, set()), ({"close_sweep": False}, {"one k, closing rule"}),
+    ({"rebalance_sweep": False, "move_sweep": False, "maturity_sweep": False,
+      "wait_sweep": False}, set()),
+    ({"category_k_sweep": False}, set()), ({"buy_min_days_to_close": 3}, set())],
     ids=["every family", "no closing sweep", "no rebalance sweep", "no per-category k sweep",
          "a closing rule of its own"])
-def test_the_pairs_and_settings_are_the_ones_the_full_run_used(full_run, monkeypatch, options):
+def test_the_pairs_and_settings_are_the_ones_the_full_run_used(full_run, monkeypatch, options,
+                                                               refused_for):
     """For settings of every kind, everything handed to the models' own function is what the full run handed it."""
     handed_again: dict = {}
+    refused = {}
     fixture.point_at(monkeypatch, full_run.folder)
     for name, live in _saved_settings().items():
         inputs, handed = fixture.simulate(live, full_run.trained, monkeypatch, **options,
@@ -545,9 +549,8 @@ def test_the_pairs_and_settings_are_the_ones_the_full_run_used(full_run, monkeyp
                             lambda run, **given: handed_again.update(given))
             try:
                 nm.results_for(saved, nm.find_pairs(saved), full_run.trained)
-            except nm.Refused as refused:
-                # Only a band the short grid lacks with that closing rule
-                assert options and "spread band" in str(refused), (name, refused)
+            except nm.Refused as exc:
+                refused[name] = str(exc)
                 continue
         for given in (handed, handed_again):
             # A choice left at its own default, or named: the same thing
@@ -555,6 +558,9 @@ def test_the_pairs_and_settings_are_the_ones_the_full_run_used(full_run, monkeyp
         assert set(handed_again) == set(handed), name
         for key, value in handed.items():
             assert nm.first_difference(value, handed_again[key], key) is None, name
+    # Only the settings whose pairs the flag left out are refused, and for that reason
+    assert refused.keys() == refused_for
+    assert all("--no-...-sweep flags" in said for said in refused.values()), refused
 
 
 def test_a_ranking_a_flag_chose_is_used_again(full_run, monkeypatch):
@@ -578,11 +584,18 @@ def test_a_run_that_left_the_pairs_out_is_refused(folder, full_run, without):
     assert refused.fix == nm.FIX_FULL_RUN
 
 
-def test_a_spread_band_the_page_does_not_offer_is_named(folder, full_run):
-    sweep = replace(full_run.inputs["sweep"], live_spread_band=(0.25, 0.9))
-    _save(folder, {**full_run.inputs, "sweep": sweep})
-    refused = _refusal(folder)
-    assert "25% to 90%" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+@pytest.mark.parametrize("changes, says", [
+    ({"live_spread_band": (0.25, 0.9)}, "25% to 90%"),
+    ({"live_buy_min_days_to_close": 3, "close_sweep": None}, "--no-...-sweep flags"),
+    # The run's own rule is 3 days, so its own pairs leave some out that a model may buy
+    ({"buy_min_days_to_close": 3, "close_sweep": None}, "--no-...-sweep flags")],
+    ids=["a band of its own", "the saved settings' pairs", "the models' pairs"])
+def test_the_reason_there_are_no_pairs_is_the_real_one(full_run, changes, says):
+    sweep = replace(full_run.inputs["sweep"], **changes)
+    with pytest.raises(nm.Refused, match=says) as refused:
+        nm.find_pairs(nm.SavedRun({}, {**full_run.inputs, "sweep": sweep}, nm.CodeSince()))
+    assert refused.value.fix == nm.FIX_FULL_RUN
+    assert ("spread band" in str(refused.value)) == ("live_spread_band" in changes)
 
 
 def test_the_settings_saved_now_are_never_read(folder, monkeypatch):
@@ -638,16 +651,51 @@ def _first_quote(models):
     lambda m: m.yardstick.hours.scores["logit"].__setitem__(
         next(iter(m.yardstick.hours.scores["logit"])), 0.5),
     lambda m: m.yardstick.purchases.scores["price"].__setitem__(
-        next(iter(m.yardstick.purchases.scores["price"])), 0.5)],
+        next(iter(m.yardstick.purchases.scores["price"])), 0.5),
+    lambda m: m.yardstick.without_first.scores["price"].__setitem__(
+        next(iter(m.yardstick.without_first.scores["price"])), 0.5),
+    lambda m: _set(m.yardstick.hours, "rows", m.yardstick.hours.rows - 1),
+    lambda m: _set(m.yardstick.purchases, "left_out", m.yardstick.purchases.left_out + 1),
+    lambda m: _set(m.yardstick, "first_hour_purchases", m.yardstick.first_hour_purchases + 1),
+    lambda m: m.importance.__setitem__("logit", ()),
+    lambda m: m.history.__setitem__("logit", ()),
+    lambda m: m.entry_check.__setitem__("logit", ()),
+    lambda m: _view(m).trades_excluded.__setitem__("Logit", 99),
+    lambda m: m.rules_replays.trades_excluded[date(2026, 3, 1)].__setitem__("Logit", 99)],
     ids=["a profit", "a trade's prices while open", "a balance", "a score", "hours scored",
          "events under My rules", "the saved settings' score", "a trade at another cap",
          "a month's check", "a calibration", "a trade under My rules", "pairs left out",
-         "a score beside the price", "the price's own score"])
+         "a score beside the price", "the price's own score",
+         "the price's score without the first hour", "hours looked at", "purchases looked at",
+         "purchases of the first hour", "input weights", "the training's history",
+         "the check of the hours bought at", "trades left out", "trades left out under My rules"])
 def test_one_difference_anywhere_is_found(full_run, change):
     changed = _models(full_run)
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)) is None
     change(changed)
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",))
+
+
+def test_scores_on_other_hours_are_not_compared(full_run):
+    """An hour the changed model has no forecast for is left out for every model."""
+    changed = _models(full_run)
+    hours = changed.yardstick.hours
+    _set(hours, "rows", hours.rows - 1)
+    _set(hours, "left_out", hours.left_out + 1)
+    hours.scores["logit"][next(iter(hours.scores["logit"]))] = 0.5
+    assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)) is None
+
+
+def test_kinds_handed_over_one_at_a_time_are_all_read(full_run):
+    """A generator gives its values once, so it must be read once."""
+    models = full_run.inputs["sweep"].models
+    kinds = config.MODEL_KINDS
+    assert nm._part_of(models, (kind for kind in kinds)).keys() == nm._part_of(models, kinds).keys()
+    assert list(nm._part_of(models, (kind for kind in kinds))["history"]) == list(kinds)
+    forecasts = full_run.folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
+    run = model_lab.run_from_file(forecasts, (kind for kind in kinds), changes=models.changes,
+                                  settle_dropped=models.settle_dropped)
+    assert tuple(kind for kind, *_ in run.final_models) == kinds
 
 
 def test_another_model_s_change_is_not_counted_against_this_one(full_run):
@@ -672,6 +720,7 @@ def test_two_values_are_the_same_only_when_everything_in_them_is():
                      (np.array([1.0]), np.array([2.0])),
                      (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [2.0]})),
                      (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"b": [1.0]})),
+                     (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [1.0]}, index=[1])),
                      (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [1]})),
                      (None, 0)]:
         assert nm.first_difference(one, two, "it"), (one, two)

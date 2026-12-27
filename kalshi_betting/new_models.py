@@ -68,11 +68,9 @@ FIX_WAIT = "wait"
 FIX_AGAIN = "again"
 FIX_NOTHING = "nothing"
 
-# The page's data block, up to where its packed text begins and from where it ends
-_BLOCK_ID = "dash-data"
-_BLOCK_HEAD, _BLOCK_TAIL = dashboard._packed_element(_BLOCK_ID, "|").split("|")
-# The page's own chunk (its run's trades), the one chunk the page itself holds
-_OWN_CHUNK_HEAD = dashboard._packed_element("dash-chunk-0", "|").split("|")[0]
+# The page's data block, and its own chunk (its run's trades), the one chunk
+# the page itself holds
+_BLOCK_ID, _OWN_CHUNK_ID = "dash-data", "dash-chunk-0"
 
 # A file beside the page (dashboard._chunk_file), with its number
 _CHUNK_NAME = re.compile(r"chunk-([0-9]+)\.js")
@@ -348,12 +346,9 @@ def saved_live_settings(sweep: backtester.BacktestSweep) -> config.LiveSettings 
     """
     if sweep.live_origin is None:
         return None
-    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
     try:
-        if values["model"] is not None:
-            # The run keeps the chosen model as plain (kind, file, fingerprint)
-            values["model"] = config.ModelPin(*values["model"])
-        return config.LiveSettings(**values, origin=sweep.live_origin)
+        # Each setting's value, as the Models page's list of them reads it
+        return config.LiveSettings(**backtest.live_values(sweep), origin=sweep.live_origin)
     except ValueError as exc:
         raise Refused(f"The live settings the saved backtest read are not allowed together by "
                       f"today's code: {exc}.") from exc
@@ -401,24 +396,49 @@ def unpack(packed: str) -> dict:
         raise ValueError(f"damaged data: {exc}") from exc
 
 
-def _between(text: str, head: str, tail: str) -> str | None:
+def packed_in(text: str, name: str) -> str | None:
     """
-    Cut out the one stretch of a text between two marks.
+    Cut a packed block out of a page.
 
     Args:
-        text (str): The text.
-        head (str): What comes right before the stretch.
-        tail (str): What comes right after it.
+        text (str): The page, or the one element that holds the block.
+        name (str): The element's id.
 
     Returns:
-        str | None: The stretch; None when the first mark is not there
-            exactly once, or the second never follows it.
+        str | None: The block, still packed; None when the element is not
+            there exactly once, or never ends.
     """
+    # What the page's code writes around the packed text
+    head, tail = dashboard._packed_element(name, "|").split("|")
     if text.count(head) != 1:
         return None
     start = text.index(head) + len(head)
     end = text.find(tail, start)
     return None if end < 0 else text[start:end]
+
+
+def _block_in(page_text: str, name: str) -> dict:
+    """
+    Read one of the two packed blocks the page itself holds.
+
+    Args:
+        page_text (str): The page.
+        name (str): The block's id.
+
+    Returns:
+        dict: What it holds.
+
+    Raises:
+        Refused: If it is missing or damaged; the page's filter bar needs both.
+    """
+    packed = packed_in(page_text, name)
+    try:
+        block = None if packed is None else unpack(packed)
+    except ValueError:
+        block = None
+    if not isinstance(block, dict):
+        raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
+    return block
 
 
 def _page_rates(block: Mapping[str, Any]) -> RiskFreeRates | None:
@@ -462,13 +482,7 @@ def open_page(path: Path) -> Page:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise Refused(f"The backtest page ({path.name}) cannot be read.", FIX_REBUILD) from exc
-    packed = _between(text, _BLOCK_HEAD, _BLOCK_TAIL)
-    try:
-        block = None if packed is None else unpack(packed)
-    except ValueError:
-        block = None
-    if not isinstance(block, dict):
-        raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
+    block = _block_in(text, _BLOCK_ID)
     if not block.get("sidecar_dir"):
         raise Refused("The backtest page keeps every result inside itself, so none can be "
                       "added beside it.", FIX_REBUILD)
@@ -736,11 +750,9 @@ class Pairs:
     family: Any
 
     @property
-    def settings(self) -> list[dict]:
-        """The pairs the saved settings buy from, whichever kind of settings they are."""
-        if self.saved is not None:
-            return self.saved
-        return (self.rules or []) if self.rule.trades_own_rules else self.models
+    def of_the_live_model(self) -> list[dict]:
+        """The pairs the saved settings buy from when they trade a model, all of them or "My rules"."""
+        return self.rules if self.rule.trades_own_rules else self.models
 
 
 def find_pairs(saved: SavedRun) -> Pairs:
@@ -758,8 +770,8 @@ def find_pairs(saved: SavedRun) -> Pairs:
         Pairs: The pairs.
 
     Raises:
-        Refused: If the run was told to leave those results out, or did not
-            simulate the saved settings' spread band.
+        Refused: If the run was told to leave those results out, or the saved
+            settings' spread band is not one of the page's.
     """
     sweep = saved.sweep
     live = saved_live_settings(sweep)
@@ -789,17 +801,20 @@ def find_pairs(saved: SavedRun) -> Pairs:
                       "--no-...-sweep flags does that).")
 
     def allowed_by(settings: config.LiveSettings) -> list[dict]:
-        """The pairs some settings' own rules allow, or a refusal naming their band."""
+        """The pairs some settings' own rules allow, or a refusal saying why there are none."""
         found = backtester._saved_entries_found(
             settings, model_entries=models, no_band=no_band, entries_by_band=by_band,
             tier_off_entries=tier_off, close_entries=close_on, close_off_entries=close_off,
             own_close=own_close)
         if found is None:
-            low, high = config.time_series_spread_band(settings.spread_band)
-            raise Refused(
-                "The saved backtest holds no pairs for the live settings it read: the spread "
-                f"band {low * 100:g}% to {high * 100:g}% is not one the page offers with that "
-                "\"Skip if closing within\".")
+            band = config.time_series_spread_band(settings.spread_band)
+            # Every band the page offers is in each group of results the run kept
+            if any(band in kept for kept in (by_band, *close_on.values())):
+                raise Refused("The saved backtest left out the pairs the live settings it read "
+                              "allow (one of the --no-...-sweep flags does that).")
+            raise Refused("The saved backtest holds no pairs for the live settings it read: the "
+                          f"spread band {band[0] * 100:g}% to {band[1] * 100:g}% is not one the "
+                          "page offers.")
         return found
 
     own_pairs = None if rule.settings is None else allowed_by(rule.settings)
@@ -837,7 +852,7 @@ def results_for(saved: SavedRun, pairs: Pairs, run: model_lab.TrainingRun
         series_categories=saved.inputs["series_categories"],
         caps=tuple(sorted({cap for _, cap, _ in saved.models.cap_replays})),
         end_date=backtester._curve_end_date(primary),
-        rank_by=saved.models.rank_by or config.RANK_BY_DEFAULT, live=pairs.live)
+        rank_by=saved.sweep.rank_by, live=pairs.live)
 
 
 # ── Comparing results ──────────────────────────────────────────────────────────
@@ -914,7 +929,8 @@ def _part_of(results: backtester.ModelResults, kinds: Iterable[str]) -> dict[str
             saved settings, but the time of the training and the comparison
             with Kalshi's price (_yardstick_difference compares that).
     """
-    kinds = [kind for kind in config.MODEL_FILE_KINDS if kind in set(kinds)]
+    kinds = set(kinds)
+    kinds = [kind for kind in config.MODEL_FILE_KINDS if kind in kinds]
     names = [config.MODEL_NAMES[kind] for kind in kinds]
     # A model's column, or the saved settings' own
     columns = names + ([] if results.saved_name is None else [results.saved_name])
@@ -958,8 +974,9 @@ def _yardstick_difference(old: backtester.ModelYardstick | None,
 
     Every forecast is scored on the same hours, those for which every model
     has one. So an hour one changed model lacks moves every model's scores a
-    little, and the scores are compared only where the two sets of hours are
-    the same.
+    little, and the scores are compared only where the same number of hours
+    was left out. How many hours there were, scored and left out together,
+    depends on no model and must always agree.
 
     Args:
         old (backtester.ModelYardstick | None): One comparison.
@@ -972,8 +989,8 @@ def _yardstick_difference(old: backtester.ModelYardstick | None,
     if old is None or new is None:
         return None if old is new else "the comparison with Kalshi's price"
     found = first_difference(
-        [old.months, old.rules, old.why_no_purchases], [new.months, new.rules,
-                                                        new.why_no_purchases], "yardstick")
+        *([one.months, one.rules, one.why_no_purchases, one.first_hour_purchases]
+          for one in (old, new)), "yardstick")
     if found:
         return found
     # The simple forecasts (Kalshi's price, the monthly k, the saved k) and these kinds'
@@ -986,7 +1003,9 @@ def _yardstick_difference(old: backtester.ModelYardstick | None,
             if one is not two:
                 return f"yardstick.{name}"
             continue
-        if (one.rows, one.left_out) != (two.rows, two.left_out):
+        if one.rows + one.left_out != two.rows + two.left_out:
+            return f"yardstick.{name}: how many there were"
+        if one.left_out != two.left_out:
             continue
         found = first_difference(
             [one.events, one.share_paid, {key: one.scores.get(key) for key in wanted}],
@@ -1130,9 +1149,7 @@ def check_same_page_code(saved: SavedRun, page: Page, kind: str) -> None:
                           "fit the saved backtest.", FIX_REBUILD)
         compared.update((mine[choice], theirs[choice]) for choice in mine)
     for one, two in sorted(compared):
-        packed = _between(packer.chunks[one], dashboard._packed_element(
-            f"dash-chunk-{one}", "|").split("|")[0], _BLOCK_TAIL)
-        if unpack(packed) != _page_chunk(page, two):
+        if unpack(packed_in(packer.chunks[one], f"dash-chunk-{one}")) != _page_chunk(page, two):
             raise Refused("The backtest page was built by other code: the same trades are "
                           "written differently now.", FIX_REBUILD)
     # The bar, drawn again from the page's own data, and the script that reads it
@@ -1163,13 +1180,7 @@ def filter_bar(saved: SavedRun, page: Page, block: dict) -> str:
     Raises:
         Refused: If the page does not hold its own chunk.
     """
-    packed = _between(page.text, _OWN_CHUNK_HEAD, _BLOCK_TAIL)
-    try:
-        own = None if packed is None else unpack(packed)
-    except ValueError:
-        own = None
-    if own is None:
-        raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
+    own = _block_in(page.text, _OWN_CHUNK_ID)
     counts = {name: {"n": view["n"]} for name, view in own["list"]["views"].items()}
     return dashboard._filter_bar_html(
         block, counts, own_close=saved.sweep.buy_min_days_to_close,
@@ -1329,7 +1340,7 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
         # The saved settings trade on this model, so the comparison of the two
         # rankings did too: worked out again on the same pairs
         ranking = backtester._ranking_replays(
-            pairs.live, saved=pairs.rule, entries=pairs.settings, model_run=run,
+            pairs.live, saved=pairs.rule, entries=pairs.of_the_live_model, model_run=run,
             start_date=pairs.family.start_date, initial_balance=pairs.family.initial_balance,
             end_date=backtester._curve_end_date(sweep.primary), run_k=sweep.primary.k,
             series_categories=saved.inputs["series_categories"])
@@ -1491,8 +1502,8 @@ def new_page(before: SavedRun, after: SavedRun, page: Page, rows: Mapping[str, l
         old, new = (dashboard._section_ranking_replays(run.sweep, risk_free=page.risk_free)
                     for run in (before, after))
         text = _replaced(text, old, new, "its comparison of the two rankings")
-    packed = _between(text, _BLOCK_HEAD, _BLOCK_TAIL)
-    return _replaced(text, _BLOCK_HEAD + packed + _BLOCK_TAIL,
+    # The element whole, as the page's code writes it around the packed text
+    return _replaced(text, dashboard._packed_element(_BLOCK_ID, packed_in(text, _BLOCK_ID)),
                      dashboard._packed_json_script(_BLOCK_ID, block), "its data")
 
 
