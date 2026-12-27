@@ -103,15 +103,16 @@ def price_models(price_rows, price_constants) -> dict[str, model_wrappers.PriceS
             for kind in config.MODEL_KINDS}
 
 
-# ── Off as shipped ────────────────────────────────────────────────────────────
+# ── As shipped ────────────────────────────────────────────────────────────────
 
-def test_every_change_is_off_as_shipped():
+def test_only_reshaped_inputs_is_on_as_shipped():
     source = Path(config.__file__).read_text(encoding="utf-8")
     assert "\nMODEL_PRICE_START = False\n" in source
     assert '\nMODEL_CALIBRATION = "newest_events"\n' in source
     assert "\nMODEL_SIZED_TO_EVENTS = False\n" in source
     assert "\nMODEL_EQUAL_AVERAGE = False\n" in source
-    assert "\nMODEL_RESHAPED_INPUTS = False\n" in source
+    assert "\nMODEL_RESHAPED_INPUTS = True\n" in source
+    # This module turns every change off (_SMALL), whatever config.py ships
     off = model_lab._constants_now()
     assert off.changes == ()
     assert replace(off, price_start=True).changes == ("price_start",)
