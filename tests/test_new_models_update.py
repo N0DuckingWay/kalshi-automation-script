@@ -233,6 +233,33 @@ def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path
     assert nm.run(DAY).startswith("No model changed")
 
 
+def test_a_change_to_every_model_on_top_of_reshaped_columns_gives_a_full_run(tmp_path,
+                                                                             monkeypatch):
+    """
+    The settings as config.py has them, and the next change to them.
+
+    The saved run's models read the reshaped columns. Then they read the
+    extra ones beside them.
+    """
+    monkeypatch.setattr(config, "MODEL_RESHAPED_INPUTS", True)
+    (tmp_path / "run").mkdir()
+    run = fixture.full_run(tmp_path / "run")
+    fixture.point_at(monkeypatch, run.folder)
+    old = _results(run.folder)
+    monkeypatch.setattr(config, "MODEL_EXTRA_INPUTS", True)
+    said = nm.run(DAY)
+    assert "Logit, Random forest, XGBoost and Neural network retrained December 26." in said
+    whole = _full_run_page(tmp_path, run, monkeypatch)
+    results = _results(run.folder)
+    assert _same(results, _results(whole))
+    assert {key[0] for key in results if results[key] != old[key]} == set(config.MODEL_KINDS)
+    mine, theirs = _saved(run.folder).models, _saved(whole).models
+    assert mine.changes == theirs.changes == ("reshaped_inputs", "extra_inputs")
+    # Everything the Models page shows too, but for the files' names, which hold their own time
+    assert nm.results_difference(replace(theirs, final_models=mine.final_models), mine,
+                                 config.MODEL_KINDS) is None
+
+
 def test_a_kind_added_since_is_added_to_the_menus(full_run, tmp_path, monkeypatch):
     """The saved run was made before the last kind existed; the update adds it.
 
@@ -418,6 +445,40 @@ def test_no_request_is_made_and_the_live_settings_are_never_read(folder, monkeyp
         monkeypatch.setattr(backtest, name, refuse)
     fixture.give(monkeypatch, "logit")
     assert "Logit retrained" in nm.run(DAY)
+
+
+def test_a_number_that_changed_in_the_pair_database_stops_the_whole_command(folder, monkeypatch):
+    """The saved run's forecasts, which show it, are by then under their second name alone."""
+    conn = sqlite3.connect(folder / config.PAIR_DATA_FILENAME)
+    with conn:
+        # A number no check before the training reads, and no fault SQLite could see
+        conn.execute("UPDATE snapshots SET a_volume_1w = 9e9 WHERE (pair_id, ts) = "
+                     "(SELECT pair_id, ts FROM snapshots WHERE buyable = 1 LIMIT 1 OFFSET "
+                     "(SELECT count(*) / 2 FROM snapshots WHERE buyable = 1))")
+    conn.close()
+    # With every model changed, no unchanged one is left to come out differently
+    fixture.give(monkeypatch, *config.MODEL_KINDS)
+    said = _refused(folder)
+    assert "other numbers" in said and "A full backtest is needed: " in said
+
+
+@pytest.mark.parametrize("name", nm._SWAPPED)
+def test_a_file_replaced_during_the_checks_stops_the_update(folder, monkeypatch, name):
+    """The update was made from the one the checks read, so it must never replace a newer one."""
+    fixture.give(monkeypatch, "logit")
+    real, newer = nm.starting_checks, b"a newer run's"
+
+    def checks(*given):
+        """The real checks, and another command that replaces a file right after them."""
+        checked = real(*given)
+        (folder / name).write_bytes(newer)
+        return checked
+
+    monkeypatch.setattr(nm, "starting_checks", checks)
+    with pytest.raises(nm.Refused, match=f"{name} changed while this ran") as refused:
+        nm.run(DAY)
+    assert "then run this again" in str(refused.value)
+    assert (folder / name).read_bytes() == newer
 
 
 def test_a_page_replaced_while_the_models_train_is_never_written_over(folder, monkeypatch):
@@ -1138,7 +1199,8 @@ def test_a_full_disk_leaves_everything_as_it_was(folder, monkeypatch):
     "The Calibration section could not be built (KeyError: 1).",
     "The charts from Sep 2026 could not be drawn (no library).",
     "The page could not be put together (KeyError: 1).",
-    "The Accuracy section could not be built (TypeError: '<' not supported)."])
+    "The Accuracy section could not be built (TypeError: '<' not supported).",
+    model_page.BAD_SHAPE.format(total=2)])
 def test_a_models_page_with_a_part_missing_is_never_published(folder, monkeypatch, said):
     fixture.give(monkeypatch, "neural_network")
     real = model_page._render

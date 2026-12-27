@@ -208,6 +208,41 @@ def test_any_other_change_to_the_settings_is_not_taken_for_an_added_name(names_r
                           ("made_up", "reshaped_inputs")) is None
 
 
+def _training_settings() -> list[str]:
+    """Every setting the guide says to change before an update, from its table."""
+    guide = (_HERE.parent / "docs" / "guide" / "backtest.md").read_text("utf-8")
+    table = guide.split("| You changed | What is trained again |")[1].split("\n\n")[0]
+    return sorted(set(re.findall(r"`(MODEL_[A-Z_]+)`", table)))
+
+
+def _with_another_value(source: str, name: str) -> str:
+    """config.py's text with one setting's value written another way."""
+    found, = (statement for statement in ast.parse(source).body
+              if isinstance(statement, (ast.Assign, ast.AnnAssign))
+              and any(isinstance(target, ast.Name) and target.id == name for target in
+                      getattr(statement, "targets", None) or [statement.target]))
+    whole, value = (ast.get_source_segment(source, node) for node in (found, found.value))
+    assert source.count(whole) == 1 and whole.endswith(value)
+    return source.replace(whole, f"{whole.removesuffix(value)}({value}, None)[0]")
+
+
+@pytest.mark.parametrize("name", _training_settings())
+def test_a_training_setting_changed_in_config_leaves_the_simulators_check_alone(names_read, name):
+    """
+    Otherwise the command would refuse the very change it is for.
+
+    The check follows every name a statement of config.py uses, the variable
+    of a loop among them, so one new statement can pull a setting in.
+    """
+    before = _config_source()
+    after = _with_another_value(before, name)
+    assert ast.dump(ast.parse(after)) != ast.dump(ast.parse(before))
+    assert _check_of(after, names_read) == _check_of(before, names_read)
+    # A setting the simulator does read would show
+    seed = _with_another_value(before, "MODEL_SEED")
+    assert _check_of(seed, names_read) != _check_of(before, names_read)
+
+
 def test_a_changed_simulator_file_is_refused(folder, full_run):
     parts = dict(backtest._loaded_simulator_fingerprint())
     _save(folder, full_run.inputs, {**parts, "strategy": "0" * 64, "config": "0" * 64})
