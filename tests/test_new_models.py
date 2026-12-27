@@ -1091,10 +1091,21 @@ def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_pa
     forecasts = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
     checked = nm.Checked(saved=saved, page=None, pairs=nm.find_pairs(saved), forecasts=forecasts,
                          built_at=model_lab.forecasts_belong_to(forecasts)[1])
+    # One that does not train is named with the reason
+    with monkeypatch.context() as patcher:
+        patcher.setattr(model_lab, "_fit", lambda *_, **__: (_ for _ in ()).throw(
+            RuntimeError("no such library")))
+        with pytest.raises(nm.Refused, match=f"{config.MODEL_NAMES[added]}.*no such library"):
+            nm.train_again(checked)
     update = nm.bring_up_to_date(checked, nm.train_again(checked))
     assert update.changed == (added,)
     # The full run of this module has all four kinds
     _same_but_for_files(full_run.inputs["sweep"].models, update.sweep.models)
+    # With the average on, both are new
+    monkeypatch.setattr(config, "MODEL_EQUAL_AVERAGE", True)
+    update = nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert update.changed == (added, config.MODEL_AVERAGE_KIND)
+    assert _bought(update.sweep.models, config.MODEL_AVERAGE_KIND)
 
 
 def test_the_average_as_the_live_model_is_new_whenever_one_of_the_four_is(tmp_path, monkeypatch):
@@ -1299,6 +1310,26 @@ def test_what_counts_as_a_change(folder, full_run, monkeypatch, caplog, changes,
         with pytest.raises(nm.Refused, match="could not be worked out"):
             nm.bring_up_to_date(checked, run)
         assert f"(new: {trained})" in caplog.text
+
+
+def test_a_kind_s_settings_for_a_switch_count_while_it_is_on(folder, full_run, monkeypatch,
+                                                             caplog):
+    """While a change to training is on, a new setting of one kind's for it trains that kind again."""
+    small = {kind: {**params, "n_estimators": 8} if "n_estimators" in params else params
+             for kind, params in config.MODEL_SIZED_PARAMS.items()}
+    monkeypatch.setattr(config, "MODEL_SIZED_PARAMS", small)
+    monkeypatch.setattr(config, "MODEL_SIZED_TO_EVENTS", True)
+    first = model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                            log_file=config.MODEL_LAB_LOG_FILE)
+    sweep = full_run.inputs["sweep"]
+    checked = _checked_run(folder, {**full_run.inputs, "sweep": replace(sweep, models=replace(
+        sweep.models, final_models=first.final_models))})
+    monkeypatch.setattr(config, "MODEL_SIZED_PARAMS", {**small, "logit": {"C": 9.0, "max_iter": 9}})
+    monkeypatch.setattr(nm, "results_for", lambda *_: None)
+    caplog.set_level("INFO")
+    with pytest.raises(nm.Refused, match="could not be worked out"):
+        nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert "(new: Logit)" in caplog.text
 
 
 def test_results_that_cannot_be_worked_out_are_refused(folder, full_run, monkeypatch):

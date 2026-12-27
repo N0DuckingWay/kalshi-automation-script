@@ -365,6 +365,50 @@ def _key(kind: str, training: model_lab._TrainingSet, constants: model_lab._Cons
     return model_lab._model_key(kind, "2026-08", training, constants, {"python": "3"})
 
 
+def _keys_now(path: Path) -> list[str]:
+    """Every kind's key under the settings as they are now."""
+    constants = model_lab._constants_now()
+    rows = _rows(path, constants)
+    return [_key(kind, rows, constants) for kind in config.MODEL_KINDS]
+
+
+@pytest.mark.parametrize("name, value", [
+    ("MODEL_PRICE_START", True), ("MODEL_CALIBRATION", "all_events"),
+    ("MODEL_SIZED_TO_EVENTS", True), ("MODEL_RESHAPED_INPUTS", True),
+    ("MODEL_ROW_WEIGHTS", "pair_planned"), ("MODEL_TRAIN_MAX_ROWS", 500)])
+def test_a_change_to_training_gives_every_kind_another_key(base_db, monkeypatch, name, value):
+    """So the next training trains every kind again."""
+    before = _keys_now(base_db)
+    monkeypatch.setattr(config, name, value)
+    assert not set(before) & set(_keys_now(base_db))
+
+
+# What only one change to training reads: the change, on; then the setting, with another value
+_READ_BY_ONE_CHANGE = [
+    ("MODEL_PRICE_START", True, "MODEL_LAST_STEP_PULL", 9.0),
+    ("MODEL_CALIBRATION", "all_events", "MODEL_CALIBRATION_FOLDS", 4),
+    ("MODEL_ROW_WEIGHTS", "pair_planned", "MODEL_WEIGHT_MIN_LIFE_HOURS", 48),
+    ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPE_LEAST_HOURS", 6),
+    ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPED_LIMITS", {"price_odds": 1}),
+    ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPED_COLUMNS",
+     dict(list(config.MODEL_RESHAPED_COLUMNS.items())[:-1]))]
+
+
+@pytest.mark.parametrize("switch, on, name, value", _READ_BY_ONE_CHANGE,
+                         ids=[case[2] for case in _READ_BY_ONE_CHANGE])
+def test_what_only_a_switch_reads_counts_only_while_it_is_on(base_db, monkeypatch, switch, on,
+                                                            name, value):
+    """Every kind is trained again for it then, and none while the switch is off."""
+    off = _keys_now(base_db)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(config, name, value)
+        assert _keys_now(base_db) == off
+    monkeypatch.setattr(config, switch, on)
+    before = _keys_now(base_db)
+    monkeypatch.setattr(config, name, value)
+    assert not set(before) & set(_keys_now(base_db))
+
+
 def test_a_starting_version_leaves_every_key_as_it_was(base_db):
     """A number of 1 is left out of the key, so adding these numbers trained nothing again."""
     constants = model_lab._constants_now()
