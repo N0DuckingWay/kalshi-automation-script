@@ -24,9 +24,9 @@ Notes:
 
         python3 -m tests.test_training_versions
 
-    It refuses while a version still has to be raised. For a change that
-    cannot alter any model, such as a new name for a variable, add
-    --same-models.
+    It refuses while a version still has to be raised, or when one was
+    lowered. For a change that cannot alter any model, such as a new name for
+    a variable, add --same-models.
 
     Comments, docstrings and layout do not count as code here.
 """
@@ -50,24 +50,48 @@ from .test_model_lab import _SMALL
 
 _RECORD = Path(__file__).with_name("training_code.json")
 _PACKAGE = Path(model_lab.__file__).parent
-# The version word of each change to training that can be switched on, by its name in model_lab
-_WORDS = ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION", "_SIZED_VERSION", "_RESHAPED_VERSION",
-          "_AVERAGE_VERSION")
+# The version word of each change to training that can be switched on, by its name in
+# model_lab, and whether config.py has it on (read here, before the tests' small settings)
+_IN_USE = {"_PRICE_START_VERSION": config.MODEL_PRICE_START,
+           "_ALL_EVENTS_VERSION": config.MODEL_CALIBRATION == "all_events",
+           "_SIZED_VERSION": config.MODEL_SIZED_TO_EVENTS,
+           "_RESHAPED_VERSION": config.MODEL_RESHAPED_INPUTS,
+           "_AVERAGE_VERSION": config.MODEL_EQUAL_AVERAGE}
+_WORDS = tuple(_IN_USE)
 _ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_WORDS)
 # The code outside model_wrappers.py that a model, or a score kept with it, comes from, and
-# the versions of which at least one must be raised when it changes. A change that only runs
-# with a switch on raises that switch's word; any other raises the number of each kind it alters
+# the versions of which at least one must be raised when it changes. _ANY marks the code every
+# model uses: raise the number of each kind the change alters, or the word of a switch that is on
 _TRAINING_CODE = {
     **{f"model_lab.{name}": _ANY for name in (
         "_fit", "_estimator", "_untrained", "_own_kind", "_learn", "_forecast", "_month_rows",
         "_importance", "_base_model", "_last_part", "_ranking", "_learned_scores",
-        "_scores_beside_price", "_price_chance", "_point_scores", "_auc")},
+        "_scores_beside_price", "_price_chance", "_point_scores", "_auc", "YARDSTICK_SCORES",
+        "_GAP_COLUMN")},
     "model_live.forecast": _ANY,
     "model_lab._own_model": ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION"),
     "model_lab._PRICE_KEYWORDS": ("_PRICE_START_VERSION",),
     "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
     "model_lab._LIMITS_COUNT_WEIGHT": ("_SIZED_VERSION",),
     "model_lab._final_average": ("_AVERAGE_VERSION",)}
+# What that code uses of its own module and is left out of the record, with why a change to it
+# needs no version
+_NOT_RECORDED = {
+    **dict.fromkeys(("model_lab._Constants", "model_lab._Database", "model_lab._MonthRows",
+                     "model_lab._TrainingSet", "model_lab.MonthlyK"),
+                    "only holds values; what is done with them is recorded"),
+    **dict.fromkeys(("model_lab._inputs", "model_lab._pair_rows", "model_lab._snapshot_select",
+                     "model_lab._BUYABLE_COLUMN"),
+                    "reads the training rows too, and their values are in the key"),
+    **dict.fromkeys(("model_lab._checkpoints", "model_lab._next_month", "model_lab._utc_ts",
+                     "model_lab.row_draw", "model_lab._ASK_COLUMNS",
+                     "model_lab._BREAK_EVEN_COLUMN"),
+                    "chooses the hours tested and what is kept of them, which every run does again"),
+    "model_lab._row_digests": "another fingerprint of the hours makes every forecast again",
+    **dict.fromkeys(("model_lab._f_score", "model_lab.F_SCORE_BETAS"),
+                    "worked out from the forecasts each time, never kept with a model"),
+    "model_lab._reshape_numbers": "its numbers are in the key",
+    "model_lab._FROZEN_WEIGHTS_WARNING": "only hides a warning"}
 # What each switch uses of model_wrappers.py. Whatever these use in turn counts too, and a
 # change there must raise the word of every switch that reaches it
 _WRAPPERS = {"PriceStart": "_PRICE_START_VERSION", "OffsetLogit": "_PRICE_START_VERSION",
@@ -99,9 +123,22 @@ def _statements(tree: ast.Module) -> dict[str, ast.stmt]:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.ClassDef):
             found[node.name] = node
-        elif isinstance(node, ast.Assign):
-            found |= {target.id: node for target in node.targets if isinstance(target, ast.Name)}
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            # One name, several at once, or one written with its type
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                found |= {name.id: node for name in ast.walk(target) if isinstance(name, ast.Name)}
     return found
+
+
+def _helpers(trees: dict[str, ast.Module]) -> set[str]:
+    """What the recorded code of model_lab.py and model_live.py uses of its own module, unrecorded."""
+    found = set()
+    for piece in _TRAINING_CODE:
+        module, name = piece.split(".")
+        parts = _statements(trees[module])
+        found |= {f"{module}.{inner.id}" for inner in ast.walk(parts[name])
+                  if isinstance(inner, ast.Name) and inner.id in parts}
+    return found - set(_TRAINING_CODE)
 
 
 def _wrapper_versions(tree: ast.Module) -> dict[str, tuple[str, ...]]:
@@ -138,19 +175,39 @@ def _versions() -> dict[str, int | str]:
             **{word: getattr(model_lab, word) for word in _WORDS}}
 
 
+def _number(version: int | str) -> int:
+    """A version's number: a kind's own, or the one a switch's word ends in."""
+    return version if isinstance(version, int) else int(version.rsplit("-", 1)[1])
+
+
+def _settled_by(piece: str) -> tuple[str, ...]:
+    """The versions that settle a change to a piece outside model_wrappers.py when one is raised."""
+    asked = _TRAINING_CODE[piece]
+    # Code every model uses: the word of a switch that is off is in no key of theirs
+    return tuple(name for name in asked if _IN_USE.get(name, True)) if asked == _ANY else asked
+
+
 def _to_raise(record: dict, trees: dict[str, ast.Module], versions: dict) -> list[str]:
     """What changed since the record with no version raised for it, each as one sentence."""
     wrappers = _wrapper_versions(trees["model_wrappers"])
-    problems = []
+    before = record["versions"]
+    problems = [f"{name} was lowered: models trained by older code would be used again"
+                for name, now in versions.items()
+                if name in before and _number(now) < _number(before[name])]
+    # A new number, or a new word whose number is no lower
+    raised = {name for name, now in versions.items()
+              if before.get(name) != now and _number(now) >= _number(before.get(name, 0))}
     for piece, digest in _code(trees).items():
         if record["code"].get(piece) == digest:
             continue
-        asked = wrappers.get(piece, _TRAINING_CODE.get(piece, ()))
-        same = [name for name in asked if record["versions"].get(name) == versions[name]]
+        asked = wrappers[piece] if piece in wrappers else _settled_by(piece)
+        same = [name for name in asked if name not in raised]
         if piece in wrappers and same:
             problems.append(f"{piece} changed: raise {' and '.join(same)}")
         elif piece not in wrappers and len(same) == len(asked):
-            problems.append(f"{piece} changed: raise the one it alters of {', '.join(asked)}")
+            problems.append(f"{piece} changed: raise the one it alters of {', '.join(asked)}. "
+                            "For code that only runs with a switch that is off, change that "
+                            "switch's word, then record with --same-models")
     return problems
 
 
@@ -170,6 +227,24 @@ def test_training_code_never_changes_without_a_version_raised():
     assert record == _record_now(), "run python3 -m tests.test_training_versions"
 
 
+def test_only_a_higher_version_that_the_models_use_settles_a_change(monkeypatch):
+    """A lowered number, or the word of a switch that is off, leaves the models as they are."""
+    trees, versions = _edited("model_lab._estimator"), _versions()
+    logit, off = "MODEL_TRAINING_VERSIONS[logit]", "_AVERAGE_VERSION"
+    monkeypatch.setitem(_IN_USE, off, False)
+    record = _record_now()
+    record["versions"][logit] = 2
+    assert len(_to_raise(record, trees, versions)) == 2
+    (problem,) = _to_raise(record, trees, {**versions, logit: 2, off: "changed-9"})
+    assert problem.startswith("model_lab._estimator changed: raise ") and off not in problem
+    assert _to_raise(record, trees, {**versions, logit: 3}) == []
+    monkeypatch.setitem(_IN_USE, off, True)
+    assert _to_raise(record, trees, {**versions, logit: 2, off: "changed-9"}) == []
+    # Lowered with no change to the code: models trained by older code would be used again
+    (problem,) = _to_raise(record, _trees(), versions)
+    assert problem.startswith(f"{logit} was lowered")
+
+
 def test_every_part_of_the_wrappers_belongs_to_a_switch():
     """A part no switch uses would change unnoticed, so a new one must be given its word above."""
     assert [name for name, words in _wrapper_versions(_trees()["model_wrappers"]).items()
@@ -181,7 +256,7 @@ def _edited(piece: str) -> dict[str, ast.Module]:
     trees = copy.deepcopy(_trees())
     module, name = piece.split(".")
     node = _statements(trees[module])[name]
-    if isinstance(node, ast.Assign):
+    if isinstance(node, ast.Assign | ast.AnnAssign):
         node.value = ast.Constant(value="changed")
     else:
         node.body.append(ast.parse("changed = 1").body[0])
@@ -193,14 +268,33 @@ def test_a_change_to_any_piece_asks_for_its_own_version(piece):
     """Each piece changed alone is named; raising an unrelated version does not settle it, its own does."""
     record, versions, trees = _record_now(), _versions(), _edited(piece)
     wrappers = _wrapper_versions(trees["model_wrappers"])
-    asked = wrappers.get(piece) or _TRAINING_CODE[piece]
+    asked = wrappers.get(piece) or _settled_by(piece)
     (problem,) = _to_raise(record, trees, versions)
     assert problem.startswith(f"{piece} changed: raise ")
     assert all(name in problem for name in asked)
-    others = {name: "raised" for name in versions if name not in asked}
+    raised = {name: now + 1 if isinstance(now, int) else f"{now[:-1]}9"
+              for name, now in versions.items()}
+    others = {name: raised[name] for name in versions if name not in asked}
     assert _to_raise(record, trees, versions | others) == [problem]
-    raised = asked if piece in wrappers else asked[:1]
-    assert _to_raise(record, trees, versions | dict.fromkeys(raised, "raised")) == []
+    enough = asked if piece in wrappers else asked[:1]
+    assert _to_raise(record, trees, versions | {name: raised[name] for name in enough}) == []
+
+
+def test_every_helper_of_the_training_code_is_recorded_or_excused():
+    """A change to a helper trains the models differently too, so none may go unnoticed."""
+    assert _helpers(_trees()) == set(_NOT_RECORDED), (
+        "add each new helper to _TRAINING_CODE, or to _NOT_RECORDED with the reason a change to "
+        "it needs no version")
+
+
+@pytest.mark.parametrize("moved", ["def _moved():\n    return 0.0", "_moved = 0.0",
+                                   "_moved: float = 0.0", "_moved, _other = 0.0, 1.0"],
+                         ids=["a function", "a setting", "a setting with its type", "two at once"])
+def test_a_helper_moved_out_of_the_training_code_is_noticed(moved):
+    trees = copy.deepcopy(_trees())
+    trees["model_lab"].body.append(ast.parse(moved).body[0])
+    _statements(trees["model_lab"])["_auc"].body.append(ast.parse("shift = _moved").body[0])
+    assert _helpers(trees) - _helpers(_trees()) == {"model_lab._moved"}
 
 
 def test_comments_docstrings_and_layout_do_not_count():
@@ -407,7 +501,7 @@ def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Record the models' training code after a "
                                                  "version was raised.")
     parser.add_argument("--same-models", action="store_true",
-                        help="record code that cannot alter any model, with no version raised")
+                        help="record code that cannot alter any model in use, with no version raised for it")
     args = parser.parse_args(argv)
     if _RECORD.exists() and not args.same_models:
         problems = _to_raise(json.loads(_RECORD.read_text(encoding="utf-8")), _trees(),
