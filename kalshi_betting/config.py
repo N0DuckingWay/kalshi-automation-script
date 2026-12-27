@@ -2106,10 +2106,10 @@ MODEL_RESHAPE_SCORE_PARTS = 5
 # The columns each model then reads, in order, each with what it holds in plain
 # words (the Models page shows them). "Log-odds" is the natural log of a chance over
 # its opposite: 0 for 50%, about 2.2 for 90%. A column "in log form" holds the
-# natural log of 1 + the number. No other statement here may use the names of its
-# loops' variables: the check of the code behind a saved backtest follows names
-# (backtest._config_closure), and would then refuse that backtest after any edit to
-# this list
+# natural log of 1 + the number. No statement here that the simulator reads, itself
+# or through another, may use the names of its loops' variables: the check of the
+# code behind a saved backtest follows names (backtest._config_closure), and would
+# then refuse that backtest after any edit to this list
 MODEL_RESHAPED_COLUMNS: dict[str, str] = {
     "price_odds": "Kalshi's own chance that the pair pays, 1 less the price gap, in log-odds",
     "a_price_odds": "Contract A's mid price in log-odds; a missing bid counts as $0",

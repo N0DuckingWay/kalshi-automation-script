@@ -45,7 +45,9 @@ Purpose:
 
     Every full backtest run and every --dashboard-only rebuild calls
     build_model_page() (backtest.py) as the last of its pages, and
-    --no-model-page skips it. The dashboard's Models tab shows the file
+    --no-model-page skips it. --new-models-only (new_models.py) draws the
+    page through the same function of backtest.py, with the changed models'
+    results in it. The dashboard's Models tab shows the file
     (config.MODEL_PAGE_FILENAME) if one is in the project folder, and does
     not import this module.
 

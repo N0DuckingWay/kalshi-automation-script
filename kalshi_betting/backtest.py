@@ -454,7 +454,8 @@ Notes:
     --max-horizon-days, --interval-discount, --no-sweep, the ladder flags,
     the scheduled-close, stale-quote, volume-cap and "Skip if closing
     within" flags, --rank-by, --spread-min/--spread-max, --no-band-sweep,
-    --no-pair-data, --pair-data-only and --no-models) are refused with it;
+    --no-pair-data, --pair-data-only, --no-models and --new-models-only) are
+    refused with it;
     the other --no-*-sweep flags drop their lazy family (or, for
     --no-category-k-sweep, per-category k's results) from the loaded sweep
     (_without_families), giving the page a run with those flags would have

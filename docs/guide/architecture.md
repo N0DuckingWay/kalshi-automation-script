@@ -32,7 +32,9 @@ config.py (constants), _http.py (retry + raw-response fetch + one-line error tex
     lock for a production run that sends orders, and v2_probe.py for each
     step, scheduler.py reads its
     record of the run holding it, defaults_server.py checks it before
-    it offers a real-money run, and data_pull.py stops while it is held
+    it offers a real-money run, and data_pull.py stops while it is held.
+    backtest.py takes a lock of its own from it for every command, so one
+    backtest command runs at a time in a folder
 
     memory_use.py — imports the standard library only; main.py,
     backtester.py, pair_db.py and data_pull.py log their "Peak RSS" memory
@@ -155,9 +157,10 @@ config.py (constants), _http.py (retry + raw-response fetch + one-line error tex
                                model_page.py, model_lab.py, model_live.py
                                (all below) and the tests import
                                pair_features.py, and only
-                               backtester.py, backtest.py (both below),
-                               pair_page.py, model_lab.py and the tests
-                               import pair_db.py)
+                               backtester.py, backtest.py, new_models.py
+                               (all below), pair_page.py, model_lab.py, the
+                               two scripts below and the tests import
+                               pair_db.py)
 
     pair_db.py ──→ backtester.py  (PotentialLeg and PotentialPair:
                                backtester.potential_pairs makes the pair
@@ -229,7 +232,9 @@ config.py (constants), _http.py (retry + raw-response fetch + one-line error tex
                                       it imports no module that places orders,
                                       serves a dashboard or trains a model.
                                       Only backtest.py imports it, to
-                                      build the page after each backtest.
+                                      build the page after each backtest, and
+                                      new_models.py, to read what a page says
+                                      it could not draw.
                                       The live dashboard serves the file it
                                       writes as its Models tab, without
                                       importing model_page.py)
@@ -289,8 +294,10 @@ config.py (constants), _http.py (retry + raw-response fetch + one-line error tex
                                training run, or why there is none, for the
                                Models page's results; --no-models skips it,
                                and a failed training is one WARNING. Only
-                               backtest.py and model_lab.py's own command
-                               line start a training)
+                               backtest.py, new_models.py (for
+                               --new-models-only, the same call) and
+                               model_lab.py's own command line start a
+                               training)
 
     config.py, model_lab.py, pair_db.py, pair_features.py ──→ scripts/model_weight_test.py
                               (run by hand: tests whether the models forecast
