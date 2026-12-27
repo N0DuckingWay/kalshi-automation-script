@@ -99,6 +99,14 @@ def _change_block(folder: Path, **changes) -> None:
     path.write_text(text.replace(packed, dashboard._pack_text(json.dumps(block))), "utf-8")
 
 
+def _damaged(packed: str) -> str:
+    """A packed block with one byte changed: still packed text, but no longer readable."""
+    raw = bytearray(base64.b64decode(packed))
+    # The byte after gzip's own ten, which says how the data that follows is packed
+    raw[10] = 0xFF
+    return base64.b64encode(bytes(raw)).decode()
+
+
 # ── The checks pass on a run nothing changed since ────────────────────────────
 
 def test_a_run_nothing_changed_since_passes_every_check(full_run, folder):
@@ -233,6 +241,21 @@ def test_a_switch_that_was_on_in_the_saved_run_is_never_taken_out(monkeypatch, n
     assert tried == [[name for name in config.MODEL_CHANGES if name != "price_start"]]
 
 
+# ── The training settings ─────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("name, value, says", [
+    ("MODEL_ROW_WEIGHTS", "hourly", "MODEL_ROW_WEIGHTS"),
+    ("MODEL_EQUAL_AVERAGE", None, "MODEL_EQUAL_AVERAGE"),
+    ("MODEL_TRAINING_VERSIONS", {"logit": 1}, "MODEL_TRAINING_VERSIONS"),
+    ("MODEL_CALIBRATION_FOLDS", "five", "'str'")])
+def test_a_mistyped_training_setting_is_named(folder, monkeypatch, name, value, says):
+    """The saved files are fine, so a full backtest would not help."""
+    monkeypatch.setattr(config, name, value)
+    refused = _refusal(folder)
+    assert "in config.py cannot be used" in str(refused) and says in str(refused)
+    assert refused.fix == nm.FIX_NOTHING
+
+
 # ── The saved run ─────────────────────────────────────────────────────────────
 
 def test_with_no_saved_run_it_asks_for_a_full_one(folder):
@@ -290,16 +313,61 @@ def test_a_page_nothing_can_be_added_to_is_refused(folder, damage, says, fix):
     assert says in str(refused) and refused.fix == fix
 
 
-@pytest.mark.parametrize("changes, says, fix", [
-    ({"sidecar_dir": None}, "inside itself", nm.FIX_REBUILD),
-    ({"model_offer": False, "model_why": "rates"}, "models' menus", nm.FIX_FULL_RUN),
-    ({"model_offer": False, "model_why": "not_run"}, "models' menus", nm.FIX_FULL_RUN),
-    ({"model_offer": False, "model_why": "unavailable"}, "models' menus", nm.FIX_REBUILD)],
-    ids=["keeps everything inside", "its reason", "no models run", "could not be built"])
-def test_a_page_without_files_or_model_menus_is_refused(folder, changes, says, fix):
-    _change_block(folder, **changes)
+@pytest.mark.parametrize("head", [nm._BLOCK_HEAD, nm._OWN_CHUNK_HEAD], ids=["data", "own trades"])
+def test_a_page_with_a_damaged_byte_is_refused(folder, head):
+    path = folder / config.DASHBOARD_FILENAME
+    text = path.read_text("utf-8")
+    packed = nm._between(text, head, nm._BLOCK_TAIL)
+    path.write_text(text.replace(packed, _damaged(packed)), "utf-8")
     refused = _refusal(folder)
-    assert says in str(refused) and refused.fix == fix
+    assert "no working filter bar" in str(refused) and refused.fix == nm.FIX_REBUILD
+
+
+@pytest.mark.parametrize("part", ["mix", "model_digest", "caps", "primary", "grid_model",
+                                  "categories", "subcats"])
+def test_a_page_whose_data_lacks_a_part_is_refused(folder, part):
+    """As a page built by code that names its data differently would."""
+    path = folder / config.DASHBOARD_FILENAME
+    text = path.read_text("utf-8")
+    packed = nm._between(text, nm._BLOCK_HEAD, nm._BLOCK_TAIL)
+    block = nm.unpack(packed)
+    del block[part]
+    path.write_text(text.replace(packed, dashboard._pack_text(json.dumps(block))), "utf-8")
+    refused = _refusal(folder)
+    assert "other code" in str(refused) and refused.fix == nm.FIX_REBUILD
+
+
+def test_a_page_that_keeps_every_result_inside_itself_is_refused(folder):
+    _change_block(folder, sidecar_dir=None)
+    refused = _refusal(folder)
+    assert "inside itself" in str(refused) and refused.fix == nm.FIX_REBUILD
+
+
+@pytest.mark.parametrize("why", dashboard._MODEL_WHY)
+def test_a_page_without_model_menus_needs_only_a_rebuild(folder, why):
+    """The saved run holds everything the menus need, so a page built from it offers them."""
+    _change_block(folder, model_offer=False, model_why=why)
+    refused = _refusal(folder)
+    assert dashboard._MODEL_WHY[why] in str(refused) and refused.fix == nm.FIX_REBUILD
+
+
+_KEPT = dict.fromkeys(("cap_sweep", "sell_sweep", "rebalance_sweep", "move_sweep",
+                       "maturity_sweep", "close_sweep", "category_k_sweep", "wait_sweep"), True)
+
+
+def test_model_menus_the_saved_run_cannot_fill_need_a_full_run(folder, full_run):
+    """A rebuild of a run made with --no-maturity-sweep would leave the menus out again."""
+    fewer = backtest._without_families(full_run.inputs["sweep"],
+                                       **{**_KEPT, "maturity_sweep": False})[0]
+    inputs = {**full_run.inputs, "sweep": fewer}
+    backtest._build_dashboard(inputs, risk_free=fixture.RATES, workers=1)
+    # Only the page was built without them
+    refused = _refusal(folder)
+    assert "models' menus" in str(refused) and refused.fix == nm.FIX_REBUILD
+    # So was the saved run
+    _save(folder, inputs)
+    refused = _refusal(folder)
+    assert "--no-" in str(refused) and refused.fix == nm.FIX_FULL_RUN
 
 
 @pytest.mark.parametrize("name, change", [
@@ -606,6 +674,9 @@ def test_a_changed_file_beside_the_page_is_refused(folder):
     path.write_text(text.replace(packed, dashboard._pack_text(json.dumps(chunk))), "utf-8")
     refused = _refusal(folder)
     assert "other code" in str(refused) and refused.fix == nm.FIX_REBUILD
+    path.write_text(text.replace(packed, _damaged(packed)), "utf-8")
+    refused = _refusal(folder)
+    assert "missing or damaged" in str(refused) and refused.fix == nm.FIX_REBUILD
     path.unlink()
     assert "missing or damaged" in str(_refusal(folder))
 
@@ -653,8 +724,9 @@ def test_unpack_reads_what_the_page_packs():
     packed = dashboard._pack_text(json.dumps({"a": [1, None]}))
     assert nm.unpack(packed) == {"a": [1, None]}
     assert gzip.decompress(base64.b64decode(packed)) == b'{"a": [1, null]}'
-    with pytest.raises(ValueError):
-        nm.unpack("not packed!")
+    for damaged in ("not packed!", _damaged(packed), packed[:-8]):
+        with pytest.raises(ValueError):
+            nm.unpack(damaged)
 
 
 # ── Training again, and the new results ───────────────────────────────────────

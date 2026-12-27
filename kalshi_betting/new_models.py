@@ -46,7 +46,8 @@ import re
 import shutil
 import sqlite3
 import time
-from collections.abc import Iterable, Mapping
+import zlib
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -269,6 +270,21 @@ def code_added_since(saved_parts: Mapping[str, str], kinds_then: Iterable[str],
         f"{', '.join(changed)}. (A newer version of Python can also cause this.)")
 
 
+def check_training_settings() -> None:
+    """
+    Make sure config.py's training settings can be used, before anything reads them.
+
+    Raises:
+        Refused: Naming the setting that cannot.
+    """
+    try:
+        # The training reads them with this same function
+        model_lab._constants_now()
+    except (ValueError, TypeError) as exc:
+        raise Refused(f"A training setting in config.py cannot be used: {str(exc).rstrip('.')}. "
+                      "Correct it, then run this again.", FIX_NOTHING) from exc
+
+
 def load_saved_run(path: Path) -> SavedRun:
     """
     Load the last full backtest, once its code and its models are known to be usable.
@@ -282,9 +298,10 @@ def load_saved_run(path: Path) -> SavedRun:
 
     Raises:
         Refused: If there is no saved run, it cannot be read, it holds no
-            models' results, its code differs, or a kind it holds is no longer
-            asked for.
+            models' results, its code differs, a kind it holds is no longer
+            asked for, or a training setting is mistyped.
     """
+    check_training_settings()
     if not path.is_file():
         raise Refused(f"There is no saved backtest ({path.name}).")
     try:
@@ -373,10 +390,13 @@ def unpack(packed: str) -> dict:
         dict: What was packed.
 
     Raises:
-        ValueError: If it is not a packed block.
-        OSError, EOFError: If its compressed data is damaged.
+        ValueError: If it is not a packed block, or is damaged.
     """
-    return json.loads(gzip.decompress(base64.b64decode(packed, validate=True)))
+    try:
+        return json.loads(gzip.decompress(base64.b64decode(packed, validate=True)))
+    except (OSError, EOFError, zlib.error) as exc:
+        # Each is how damaged compressed data can show, depending on where the damage is
+        raise ValueError(f"damaged data: {exc}") from exc
 
 
 def _between(text: str, head: str, tail: str) -> str | None:
@@ -434,8 +454,7 @@ def open_page(path: Path) -> Page:
 
     Raises:
         Refused: If it is missing or cannot be read, keeps every result
-            inside itself, has lost its folder, or shows no menus for the
-            models.
+            inside itself, or has lost its folder.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -444,7 +463,7 @@ def open_page(path: Path) -> Page:
     packed = _between(text, _BLOCK_HEAD, _BLOCK_TAIL)
     try:
         block = None if packed is None else unpack(packed)
-    except (ValueError, OSError, EOFError):
+    except ValueError:
         block = None
     if not isinstance(block, dict):
         raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
@@ -454,12 +473,67 @@ def open_page(path: Path) -> Page:
     folder = path.parent / block["sidecar_dir"]
     if not folder.is_dir():
         raise Refused("The backtest page's folder of files is missing.", FIX_REBUILD)
-    if block.get("model_offer") is not True:
-        why = dashboard._MODEL_WHY.get(block.get("model_why"), "it was built without them")
-        raise Refused(f"The backtest page does not offer its models' menus: {why}.",
-                      FIX_REBUILD if block.get("model_why") in (None, "unavailable")
-                      else FIX_FULL_RUN)
     return Page(path=path, text=text, block=block, folder=folder, risk_free=_page_rates(block))
+
+
+@contextlib.contextmanager
+def _reading_the_page() -> Iterator[None]:
+    """
+    Take a page whose data is not laid out as today's code reads it for one built by other code.
+
+    Yields:
+        None: While the page is read.
+
+    Raises:
+        Refused: In place of the error a missing or unexpected part gives.
+    """
+    try:
+        yield
+    except (LookupError, TypeError, ValueError, AttributeError) as exc:
+        # The error's name and first line, as the training writes them in its log
+        raise Refused("The backtest page was built by other code: its data is laid out "
+                      f"differently now ({model_lab._one_line(exc)}).", FIX_REBUILD) from exc
+
+
+def check_page_offers_the_models(saved: SavedRun, page: Page) -> None:
+    """
+    Make sure the page has the models' menus, where the new results are to appear.
+
+    When it has none, a page rebuilt from the saved run has them, unless the
+    run itself lacks something they need. The page's own rule is asked which
+    (dashboard._model_why), about a page that shows all the saved run holds.
+
+    Args:
+        saved (SavedRun): The saved run, which holds the models' results.
+        page (Page): The page.
+
+    Raises:
+        Refused: If the page has no menus for the models.
+    """
+    if page.block.get("model_offer") is True:
+        return
+    primary, sweep = saved.sweep.primary, saved.sweep
+    source = dashboard._grid_source(sweep, primary.trades, primary.equity_df,
+                                    saved.inputs["interval_discount"])
+    # Which results there are for each model at each size cap; their files' numbers do not matter
+    held = {kind: [{choice: 0 for one, at, choice in saved.models.cap_replays
+                    if (one, at) == (kind, cap)} or None for cap in source.caps]
+            for kind in saved.kinds}
+    bands = list(source.bands)
+    any_band = dashboard._MODEL_FIXED["spread_band"]
+    lacking = dashboard._model_why(
+        source, held, bands.index(any_band) if any_band in bands else None,
+        off_view=source.tier_binds is not None, close_off=[[]] * len(source.close_days),
+        own_close=sweep.buy_min_days_to_close, rebalance_view=source.rebalance_cell is not None,
+        maturity_view=source.maturity_cell is not None,
+        move_place=dashboard._model_move_place(source, move_view=source.move_cell is not None),
+        wait_place=dashboard._model_wait_place(source, wait_view=source.wait_cell is not None))
+    if lacking is not None:
+        raise Refused("The saved backtest left out results the page needs to offer its models' "
+                      f"menus: {dashboard._MODEL_WHY[lacking]}. One of the --no-...-sweep flags "
+                      "does that, so run it without them.")
+    why = dashboard._MODEL_WHY.get(page.block.get("model_why"), "it was built without them")
+    raise Refused(f"The backtest page does not offer its models' menus: {why}.", FIX_REBUILD)
 
 
 def page_packer(saved: SavedRun, page: Page) -> dashboard._ChunkVisitor:
@@ -990,7 +1064,7 @@ def _page_chunk(page: Page, number: int) -> dict:
     path = dashboard._chunk_file(page.folder, number)
     try:
         return unpack(dashboard._chunk_file_packed(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, EOFError) as exc:
+    except (OSError, ValueError) as exc:
         raise Refused(f"A file the backtest page uses ({path.name}) is missing or damaged.",
                       FIX_REBUILD) from exc
 
@@ -1065,7 +1139,7 @@ def filter_bar(saved: SavedRun, page: Page, block: dict) -> str:
     packed = _between(page.text, _OWN_CHUNK_HEAD, _BLOCK_TAIL)
     try:
         own = None if packed is None else unpack(packed)
-    except (ValueError, OSError, EOFError):
+    except ValueError:
         own = None
     if own is None:
         raise Refused("The backtest page has no working filter bar.", FIX_REBUILD)
@@ -1114,15 +1188,18 @@ def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
     Raises:
         Refused: At the first check that fails.
     """
-    page = open_page(page_file)
-    check_page_is_the_runs(saved, page)
+    with _reading_the_page():
+        page = open_page(page_file)
+        check_page_offers_the_models(saved, page)
+        check_page_is_the_runs(saved, page)
     found = forecasts_of(saved, forecasts, pair_data)
     pairs = find_pairs(saved)
     kind = kind_to_check(saved)
     logging.info("Checking that the %s model's saved results come out the same today",
                  config.MODEL_NAMES[kind])
     check_same_results(saved, pairs, found, kind)
-    check_same_page_code(saved, page, kind)
+    with _reading_the_page():
+        check_same_page_code(saved, page, kind)
     return Checked(saved=saved, page=page, pairs=pairs, forecasts=found,
                    built_at=model_lab.forecasts_belong_to(found)[1])
 
