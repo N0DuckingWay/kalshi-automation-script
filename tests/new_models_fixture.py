@@ -16,7 +16,8 @@ Purpose:
 Dependencies:
     Imports kalshi_betting.backtest, backtester, config, dashboard and
     model_lab (the parts of a full run, in the order backtest.main calls
-    them) and tests/model_lab_fixture.py. tests/test_new_models.py and
+    them), new_models (how it takes added names out of config.py) and
+    tests/model_lab_fixture.py. tests/test_new_models.py and
     tests/test_new_models_update.py import it.
 
 Notes:
@@ -24,7 +25,9 @@ Notes:
       from the made-up contracts, and the page's benchmark download fails.
     - The choices the page offers are cut to a few, so a page takes seconds.
 """
+import ast
 import contextlib
+import functools
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -34,7 +37,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kalshi_betting import backtest, backtester, config, dashboard, model_lab
+from kalshi_betting import backtest, backtester, config, dashboard, model_lab, new_models
 from kalshi_betting.treasury import SOURCE_CACHE, RiskFreeRates
 from tests import model_lab_fixture as lab
 from tests.conftest import make_k_by_days, make_k_table, make_model_pin
@@ -179,6 +182,37 @@ def without_kind(patcher: pytest.MonkeyPatch, kind: str) -> None:
     for module in (config, backtester):
         for name, value in values.items():
             patcher.setattr(module, name, value)
+
+
+@functools.cache
+def names_read() -> frozenset[str]:
+    """
+    List the names the simulator reads from config.py.
+
+    Returns:
+        frozenset[str]: The names.
+    """
+    folder = Path(backtest.__file__).parent
+    return frozenset().union(*(
+        backtest._config_names_read(ast.parse((folder / f"{name}.py").read_text("utf-8")))
+        for name in backtest._SIMULATOR_MODULES))
+
+
+def check_before(kinds: tuple[str, ...] = (), changes: tuple[str, ...] = ()) -> dict[str, str]:
+    """
+    Work out the check of the simulator's code from before some names were added to config.py.
+
+    Args:
+        kinds (tuple[str, ...]): The kinds of model added since.
+        changes (tuple[str, ...]): The changes to training added since.
+
+    Returns:
+        dict[str, str]: Each part of the check, as a run of that time saved it.
+    """
+    source = Path(config.__file__).read_text("utf-8")
+    tree = new_models._without_names(ast.parse(source), kinds, changes)
+    return {**dict(backtest._loaded_simulator_fingerprint()),
+            "config": backtest._config_fingerprint(tree, names_read())}
 
 
 @contextlib.contextmanager
@@ -350,6 +384,23 @@ def files_of(folder: Path) -> dict[str, bytes]:
     """
     return {str(path.relative_to(folder)): path.read_bytes()
             for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def same(one: object, two: object) -> bool:
+    """
+    Whether two whole pages, or folders of files, are the same.
+
+    Compared in the assert itself, two that differ keep pytest busy for
+    minutes writing the difference out, and the failure looks like a hang.
+
+    Args:
+        one (object): One of them, as text, bytes or a dict of them.
+        two (object): The other.
+
+    Returns:
+        bool: Whether they are equal.
+    """
+    return one == two
 
 
 def saved_settings() -> dict[str, config.LiveSettings | None]:

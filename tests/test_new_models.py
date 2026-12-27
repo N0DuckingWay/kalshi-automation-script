@@ -39,7 +39,7 @@ from tests.conftest import apply_pre_toggle_defaults
 
 _HERE = Path(backtest.__file__).parent
 _files, _give, _whole_run = fixture.files_of, fixture.give, fixture.whole_run
-_saved_settings = fixture.saved_settings
+_saved_settings, _same = fixture.saved_settings, fixture.same
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -79,7 +79,7 @@ def _refusal(folder: Path) -> nm.Refused:
     before = _files(folder)
     with pytest.raises(nm.Refused) as refused:
         _checks(folder)
-    assert _files(folder) == before
+    assert _same(_files(folder), before)
     return refused.value
 
 
@@ -116,7 +116,7 @@ def test_a_run_nothing_changed_since_passes_every_check(full_run, folder):
     assert checked.saved.kinds == config.MODEL_KINDS
     assert [rate for _, rate in checked.page.risk_free.auctions] == [0.04, 0.035]
     # Reading and working the results out again changed no file
-    assert _files(folder) == before
+    assert _same(_files(folder), before)
 
 
 # ── The simulator's code ──────────────────────────────────────────────────────
@@ -127,11 +127,9 @@ def _config_source() -> str:
 
 
 @pytest.fixture(scope="module")
-def names_read() -> set[str]:
+def names_read() -> frozenset[str]:
     """The names the simulator reads from config.py."""
-    return set().union(*(backtest._config_names_read(ast.parse((_HERE / f"{name}.py")
-                                                               .read_text("utf-8")))
-                         for name in backtest._SIMULATOR_MODULES))
+    return fixture.names_read()
 
 
 def _check_of(source: str, read: set[str]) -> str:
@@ -218,12 +216,10 @@ def test_a_changed_simulator_file_is_refused(folder, full_run):
     assert refused.fix == nm.FIX_FULL_RUN
 
 
-def test_an_added_switch_never_excuses_a_changed_simulator_file(names_read):
+def test_an_added_switch_never_excuses_a_changed_simulator_file():
     """config.py's difference is explained by the added switch, strategy.py's by nothing."""
     last = list(config.MODEL_CHANGES)[-1]
-    tree = nm._without_names(ast.parse(_config_source()), (), (last,))
-    then = {**dict(backtest._loaded_simulator_fingerprint()),
-            "config": backtest._config_fingerprint(tree, names_read)}
+    then = fixture.check_before(changes=(last,))
     assert nm.code_added_since(then, config.MODEL_KINDS, ()) == nm.CodeSince(changes=(last,))
     with pytest.raises(nm.Refused, match=r"strategy\.py, config\.py"):
         nm.code_added_since({**then, "strategy": "0" * 64}, config.MODEL_KINDS, ())
@@ -236,18 +232,16 @@ def test_a_changed_config_that_no_added_name_explains_is_refused(folder, full_ru
     assert "config.py" in str(refused) and refused.fix == nm.FIX_FULL_RUN
 
 
-def test_a_switch_added_since_the_saved_run_still_passes(folder, full_run, names_read):
+def test_a_switch_added_since_the_saved_run_still_passes(folder, full_run):
     """The real case: the saved run's code did not have the last change to training yet."""
     last = list(config.MODEL_CHANGES)[-1]
-    tree = nm._without_names(ast.parse(_config_source()), (), (last,))
-    parts = dict(backtest._loaded_simulator_fingerprint())
-    then = {**parts, "config": backtest._config_fingerprint(tree, names_read)}
-    assert then != parts
+    then = fixture.check_before(changes=(last,))
+    assert then != dict(backtest._loaded_simulator_fingerprint())
     _save(folder, full_run.inputs, then)
     assert _checks(folder).saved.since == nm.CodeSince(changes=(last,))
 
 
-def test_a_switch_that_was_on_in_the_saved_run_is_never_taken_out(monkeypatch, names_read):
+def test_a_switch_that_was_on_in_the_saved_run_is_never_taken_out(monkeypatch):
     tried = []
     monkeypatch.setattr(nm, "names_added", lambda *given: tried.append(given[4]))
     parts = {**dict(backtest._loaded_simulator_fingerprint()), "config": "0" * 64}
@@ -682,7 +676,8 @@ def test_the_settings_saved_now_are_never_read(folder, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise AssertionError("the live settings saved now were read")
 
-    for module, name in ((config, "live_defaults"), (backtester, "_live_settings_for_report")):
+    for module, name in ((config, "live_defaults"), (config, "read_saved_live_defaults"),
+                         (backtester, "_live_settings_for_report")):
         monkeypatch.setattr(module, name, refuse)
     checked = _checks(folder)
     assert checked.pairs.live.origin == "saved for the test"
@@ -733,6 +728,9 @@ def _first_quote(models):
         next(iter(m.yardstick.purchases.scores["price"])), 0.5),
     lambda m: m.yardstick.without_first.scores["price"].__setitem__(
         next(iter(m.yardstick.without_first.scores["price"])), 0.5),
+    lambda m: _set(m, "final_models", tuple((*final[:4], date(2020, 1, 1))
+                                            for final in m.final_models)),
+    lambda m: _set(_view(m), "not_measured", ("Logit",)),
     lambda m: _set(m.yardstick.hours, "rows", m.yardstick.hours.rows - 1),
     lambda m: _set(m.yardstick.purchases, "left_out", m.yardstick.purchases.left_out + 1),
     lambda m: _set(m.yardstick, "first_hour_purchases", m.yardstick.first_hour_purchases + 1),
@@ -745,7 +743,8 @@ def _first_quote(models):
          "events under My rules", "the saved settings' score", "a trade at another cap",
          "a month's check", "a calibration", "a trade under My rules", "pairs left out",
          "a score beside the price", "the price's own score",
-         "the price's score without the first hour", "hours looked at", "purchases looked at",
+         "the price's score without the first hour", "a final model's last day of data",
+         "a column not measured", "hours looked at", "purchases looked at",
          "purchases of the first hour", "input weights", "the training's history",
          "the check of the hours bought at", "trades left out", "trades left out under My rules"])
 def test_one_difference_anywhere_is_found(full_run, change):
@@ -753,6 +752,28 @@ def test_one_difference_anywhere_is_found(full_run, change):
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)) is None
     change(changed)
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",))
+
+
+@pytest.mark.parametrize("part, names", [
+    (lambda models: models, "saved_name saved_model_kind saved_model_rules saved_read_on "
+                            "kept_settings settle_dropped first_month data_through "
+                            "held_rebalance rank_by"),
+    (_view, "start end row_set rows events set_aside_pairs saved_trades_set_aside"),
+    (lambda models: models.rules_replays,
+     "spread_band buy_min_days_to_close tier_floors_dropped"),
+    (lambda models: models.yardstick, "months rules why_no_purchases first_hour_purchases"),
+    (lambda models: models.yardstick.hours, "events share_paid"),
+    (lambda models: models.yardstick.purchases, "events share_paid")],
+    ids=["the run", "one view", "My rules", "beside the price", "its hours", "its purchases"])
+def test_every_fact_that_depends_on_no_model_is_compared(full_run, part, names):
+    changed = _models(full_run)
+    for name in names.split():
+        was = getattr(part(changed), name)
+        _set(part(changed), name, "another")
+        assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)), name
+        _set(part(changed), name, was)
+    # And each was put back
+    assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)) is None
 
 
 def test_scores_on_other_hours_are_not_compared(full_run):
@@ -1053,8 +1074,7 @@ def test_saved_settings_of_every_kind_give_what_a_full_run_gives(
         assert nm.first_difference(before, update.sweep.ranking_replays, "it") is not None
 
 
-def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_path, monkeypatch,
-                                                        names_read):
+def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_path, monkeypatch):
     """The saved run was made before the last kind of model existed."""
     added = config.MODEL_KINDS[-1]
     before = tmp_path / "before"
@@ -1064,10 +1084,7 @@ def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_pa
         fixture.point_at(patcher, before)
         inputs = fixture.simulate(full_run.live, fixture.train(before), patcher)[0]
     assert added not in {kind for kind, *_ in inputs["sweep"].models.final_models}
-    tree = nm._without_names(ast.parse(_config_source()), (added,), ())
-    parts = {**dict(backtest._loaded_simulator_fingerprint()),
-             "config": backtest._config_fingerprint(tree, names_read)}
-    _save(before, inputs, parts)
+    _save(before, inputs, fixture.check_before(kinds=(added,)))
     fixture.point_at(monkeypatch, before)
     saved = nm.load_saved_run(before / config.BACKTEST_SWEEP_FILENAME)
     assert saved.since == nm.CodeSince(kinds=(added,))
