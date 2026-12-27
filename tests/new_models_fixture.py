@@ -158,6 +158,8 @@ def small_constants(patcher: pytest.MonkeyPatch) -> None:
     patcher.setattr(backtester, "TAKE_PROFIT_LEVELS", (0.5,))
     patcher.setattr(backtester, "TAKE_PROFIT_MIN_DAYS", (1,))
     patcher.setattr(backtester, "MIN_PRICE_MOVES", (0.05,))
+    # Room enough on the disk, however full this computer's is
+    patcher.setattr(new_models.shutil, "disk_usage", lambda _path: SimpleNamespace(free=10 ** 12))
     # The page's stock-market comparison: no download
     patcher.setattr(dashboard.yf, "download",
                     lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))

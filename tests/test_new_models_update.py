@@ -127,7 +127,12 @@ def _full_run_page(tmp_path: Path, full_run, monkeypatch, name: str = "whole") -
 # ── The page after an update ──────────────────────────────────────────────────
 
 def test_an_updated_page_shows_what_a_full_run_shows(full_run, folder, tmp_path, monkeypatch):
-    before, block = fixture.files_of(folder), _block(folder)
+    page = nm.open_page(folder / PAGE)
+    # The Sell menu's files are numbered above every one the page names itself
+    sell = max(nm._numbers_named(page)) + 1
+    dashboard._write_chunk_file(page.folder, sell, dashboard._packed_element(
+        f"dash-chunk-{sell}", dashboard._pack_text("{}")))
+    before, block = fixture.files_of(folder), page.block
     fixture.give(monkeypatch, "neural_network")
     said = nm.run(DAY)
     whole = _full_run_page(tmp_path, full_run, monkeypatch)
@@ -223,6 +228,8 @@ def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path
     for name in (folder, whole):
         bar = (name / PAGE).read_text("utf-8")
         assert f">{average}</option>" in bar
+    # It is in the saved run too, so the next update finds nothing left to add
+    assert nm.run(DAY).startswith("No model changed")
 
 
 def test_a_kind_added_since_is_added_to_the_menus(full_run, tmp_path, monkeypatch):
@@ -482,7 +489,7 @@ def test_an_update_stopped_before_its_swap_changes_nothing_and_the_next_one_fini
     assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
 
 
-@pytest.mark.parametrize("renames", [1, 2])
+@pytest.mark.parametrize("renames", [0, 1, 2])
 def test_an_update_stopped_between_its_renames_is_finished_by_the_next_start(
         folder, monkeypatch, uninterrupted, renames):
     fixture.give(monkeypatch, "neural_network")
@@ -494,7 +501,10 @@ def test_an_update_stopped_between_its_renames_is_finished_by_the_next_start(
             if len(done) == renames:
                 raise _Stopped
             done.append(target)
-        return real(source, target)
+        real(source, target)
+        # At 0 it stops as soon as the record is there, before any of the three
+        if not renames and Path(target).name == nm._RECORD_NAME:
+            raise _Stopped
 
     with monkeypatch.context() as patcher:
         patcher.setattr(nm.os, "replace", stopping)

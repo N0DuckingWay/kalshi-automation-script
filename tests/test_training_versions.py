@@ -392,7 +392,10 @@ _READ_BY_ONE_CHANGE = [
     ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPE_LEAST_HOURS", 6),
     ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPED_LIMITS", {"price_odds": 1}),
     ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPED_COLUMNS",
-     dict(list(config.MODEL_RESHAPED_COLUMNS.items())[:-1]))]
+     dict(list(config.MODEL_RESHAPED_COLUMNS.items())[:-1])),
+    # The same columns in another order: a model reads them by their places
+    ("MODEL_RESHAPED_INPUTS", True, "MODEL_RESHAPED_COLUMNS",
+     dict(reversed(config.MODEL_RESHAPED_COLUMNS.items())))]
 
 
 @pytest.mark.parametrize("switch, on, name, value", _READ_BY_ONE_CHANGE,

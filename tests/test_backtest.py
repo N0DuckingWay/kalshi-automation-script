@@ -164,6 +164,7 @@ from kalshi_betting.treasury import SOURCE_API, RiskFreeRates
 from . import test_backtester as _tb
 from . import test_potential_pairs as _tp
 from .conftest import apply_pre_toggle_defaults, save_config_live_defaults
+from .test_scheduler import _host_zone
 
 
 def _equity(final_value: float = 10_691.38) -> pd.DataFrame:
@@ -4103,7 +4104,14 @@ class TestOneBacktestCommandAtATime:
 class TestModelsNewerThanTheRun:
     """The saved run's first line names the models brought up to date since."""
 
-    RAN = datetime(2026, 12, 25, 18, 0, tzinfo=UTC).isoformat()
+    # December 26 in UTC, and still December 25 in Los Angeles
+    RAN = datetime(2026, 12, 26, 6, 0, tzinfo=UTC).isoformat()
+
+    @pytest.fixture(autouse=True)
+    def _in_los_angeles(self):
+        """Set the computer's time zone, which the run's day is told in."""
+        with _host_zone("America/Los_Angeles"):
+            yield
 
     @pytest.mark.parametrize("updated, line", [
         (None, ""),

@@ -609,8 +609,9 @@ def test_every_module_the_simulator_imports_is_checked_or_excused():
     ({}, set()), ({"close_sweep": False}, {"one k, closing rule"}),
     ({"rebalance_sweep": False, "move_sweep": False, "maturity_sweep": False,
       "wait_sweep": False}, set()),
-    ({"category_k_sweep": False}, set()), ({"buy_min_days_to_close": 3}, set())],
-    ids=["every family", "no closing sweep", "no rebalance sweep", "no per-category k sweep",
+    ({"category_k_sweep": False, "cap_sweep": False}, set()),
+    ({"buy_min_days_to_close": 3}, set())],
+    ids=["every family", "no closing sweep", "no rebalance sweep", "no per-category k or cap sweep",
          "a closing rule of its own"])
 def test_the_pairs_and_settings_are_the_ones_the_full_run_used(full_run, monkeypatch, options,
                                                                refused_for):
