@@ -2038,7 +2038,15 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
         # A full backtest would go on without any model when its training stops there
         parts.append(f"First delete {_LIVE_FORECASTS}: it is damaged, and a training that starts "
                      "from a copy of it fails.")
-    if refused.fix == FIX_FULL_RUN:
+    # Files another program leaves beside the pair database while it changes it, or for good when
+    # it is killed. A full backtest can neither replace the database then nor train from it
+    beside = [file.name for file in pair_db.files_beside(config.PAIR_DATA_FILE)]
+    if beside and refused.fix in (FIX_FULL_RUN, FIX_AGAIN):
+        left = backtest.join_names(beside)
+        parts.append("If another program has the pair database open, close it, then run this "
+                     f"again. If you still find {left} beside it, the database may be half "
+                     f"changed: delete {left}, then run a full backtest: {command}{start}")
+    elif refused.fix == FIX_FULL_RUN:
         parts.append(f"A full backtest is needed: {command}{start}")
     elif refused.fix == FIX_AGAIN:
         parts.append("Run this again. If it stops the same way, a full backtest is needed: "

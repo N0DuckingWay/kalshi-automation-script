@@ -53,7 +53,8 @@ Dependencies:
     model_lab (which opens one with open_read_only to train the models, and
     reads the meta key of the model input columns,
     MODEL_INPUT_COLUMNS_KEY), new_models (which opens one with
-    open_read_only to read when it was built), tests/pair_data_fixture.py,
+    open_read_only to read when it was built, and names files_beside where it
+    asks for a full backtest), tests/pair_data_fixture.py,
     tests/model_lab_fixture.py and the tests.
 
 Notes:
@@ -1797,6 +1798,24 @@ def _write_onehot_rows(conn: sqlite3.Connection, onehot: tuple[OnehotColumn, ...
             for pair_id, ticker_a, ticker_b in stored.pairs[start:start + batch_rows]])
 
 
+def files_beside(target: Path) -> list[Path]:
+    """
+    List the files SQLite left beside a database that stop a new one from taking its place.
+
+    The writer refuses to swap while there is one (_refuse_side_files), and
+    new_models.py names them where it asks for a full backtest, which would
+    fail to rebuild the database.
+
+    Args:
+        target (Path): The database.
+
+    Returns:
+        list[Path]: Those that are there; usually none.
+    """
+    sides = (target.with_name(target.name + suffix) for suffix in _SWAP_BLOCKING_SUFFIXES)
+    return [side for side in sides if os.path.lexists(side)]
+
+
 def _refuse_side_files(target: Path) -> None:
     """
     Refuse to put a new database at target while a file SQLite left sits beside it.
@@ -1815,13 +1834,11 @@ def _refuse_side_files(target: Path) -> None:
     Raises:
         PairDataError: If a "-journal", "-wal" or "-shm" file sits beside target.
     """
-    for suffix in _SWAP_BLOCKING_SUFFIXES:
-        side = target.with_name(target.name + suffix)
-        if os.path.lexists(side):
-            raise PairDataError(
-                f"{side} sits beside {target}, and SQLite could read it as part of a new "
-                f"database there, so the pair database is not replaced: delete {side.name} "
-                "once nothing has the database open, then build it again")
+    for side in files_beside(target):
+        raise PairDataError(
+            f"{side} sits beside {target}, and SQLite could read it as part of a new "
+            f"database there, so the pair database is not replaced: delete {side.name} "
+            "once nothing has the database open, then build it again")
 
 
 def _temporary_for(target: Path, pid: int) -> Path:

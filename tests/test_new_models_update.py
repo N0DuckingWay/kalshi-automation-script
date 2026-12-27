@@ -36,7 +36,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kalshi_betting import backtest, config, dashboard, model_lab, model_page, resume
+from kalshi_betting import backtest, config, dashboard, model_lab, model_page, pair_db, resume
 from kalshi_betting import new_models as nm
 from tests import new_models_fixture as fixture
 from tests.conftest import apply_pre_toggle_defaults
@@ -1165,6 +1165,46 @@ def test_a_second_name_that_is_locked_is_never_deleted(folder, monkeypatch):
     assert "locked" in said and said.endswith("Wait for it to finish, then run this again.")
     assert _same(kept.read_bytes(), ours)
     assert "Neural network retrained" in nm.run(DAY)
+
+
+def test_a_change_to_the_pair_database_that_is_not_finished_is_waited_out(folder):
+    """The file SQLite keeps beside it goes when the other program is done, and nothing is wrong then."""
+    path = folder / config.PAIR_DATA_FILENAME
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("CREATE TABLE another_program_s (a)")
+    said = _refused(folder)
+    assert f"{path.name}-journal beside it" in said
+    assert "If another program has the pair database open, close it, then run this again." in said
+    other.execute("ROLLBACK")
+    other.close()
+    assert nm.run(DAY).startswith("No model changed")
+
+
+@pytest.mark.parametrize("left", [["-journal"], ["-wal", "-shm"]], ids=["journal", "log"])
+@pytest.mark.parametrize("why", ["the file itself", "no saved run", "an odd error"])
+def test_a_full_run_is_only_asked_for_once_nothing_is_beside_the_pair_database(
+        folder, monkeypatch, left, why):
+    """One can neither put a new database in place nor train while such a file is there."""
+    path = folder / config.PAIR_DATA_FILENAME
+    for suffix in left:
+        path.with_name(path.name + suffix).write_bytes(bytes(512))
+    if why == "no saved run":
+        (folder / SAVED).unlink()
+    elif why == "an odd error":
+        monkeypatch.setattr(nm, "load_saved_run", lambda *_: 1 / 0)
+    names = " and ".join(path.name + suffix for suffix in left)
+    said = _refused(folder)
+    assert (f"If another program has the pair database open, close it, then run this again. If you "
+            f"still find {names} beside it, the database may be half changed: delete {names}, then "
+            "run a full backtest: python3 -m kalshi_betting.backtest") in said
+    # It is never said without the file that has to go first
+    assert "full backtest is needed" not in said
+    with pytest.raises(pair_db.PairDataError, match="is not replaced"):
+        pair_db._refuse_side_files(path)
+    for suffix in left:
+        path.with_name(path.name + suffix).unlink()
+    pair_db._refuse_side_files(path)
 
 
 # ── Settings that change more of the results than the models ──────────────────
