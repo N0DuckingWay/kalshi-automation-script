@@ -15,7 +15,8 @@ Purpose:
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live and model_wrappers, whose
-    source code is read from disk, and the made-up pair database of
+    source code is read from disk, the list of extra columns in its
+    pair_features, and the made-up pair database of
     tests/model_lab_fixture.py with the small settings of
     tests/test_model_lab.py. tests/training_code.json holds the code and the
     versions as they were last recorded.
@@ -45,7 +46,7 @@ import numpy as np
 import pytest
 
 import tests.model_lab_fixture as fixture
-from kalshi_betting import backtest, config, model_lab, pair_db
+from kalshi_betting import backtest, config, model_lab, pair_db, pair_features
 
 from .test_model_lab import _SMALL
 
@@ -75,6 +76,8 @@ _TRAINING_CODE = {
     "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
     "model_lab._LIMITS_COUNT_WEIGHT": ("_SIZED_VERSION",),
     "model_lab._reshaped_names": ("_RESHAPED_VERSION",),
+    # The names themselves, in order (_trees): what a reshaped model reads of the extra columns
+    "pair_features.EXTRA_INPUT_COLUMNS": ("_RESHAPED_VERSION",),
     "model_lab._final_average": ("_AVERAGE_VERSION",)}
 # What that code uses of its own module and is left out of the record, with why a change to it
 # needs no version
@@ -105,10 +108,13 @@ _WRAPPERS = {"PriceStart": "_PRICE_START_VERSION", "OffsetLogit": "_PRICE_START_
 # ── Reading the code ──────────────────────────────────────────────────────────
 
 def _trees() -> dict[str, ast.Module]:
-    """The parsed code of the three modules, docstrings left out."""
-    return {name: backtest._without_docstrings(ast.parse(
+    """The parsed code of the three modules, docstrings left out, and the extra columns' list."""
+    trees = {name: backtest._without_docstrings(ast.parse(
         (_PACKAGE / f"{name}.py").read_text(encoding="utf-8")))
         for name in ("model_lab", "model_live", "model_wrappers")}
+    # pair_features.py puts this list together from others, so it is taken with every name written out
+    names = f"EXTRA_INPUT_COLUMNS = {pair_features.EXTRA_INPUT_COLUMNS!r}"
+    return {**trees, "pair_features": ast.parse(names)}
 
 
 def _plain(node: object) -> object:
@@ -297,6 +303,18 @@ def test_a_helper_moved_out_of_the_training_code_is_noticed(moved):
     trees["model_lab"].body.append(ast.parse(moved).body[0])
     _statements(trees["model_lab"])["_auc"].body.append(ast.parse("shift = _moved").body[0])
     assert _helpers(trees) - _helpers(_trees()) == {"model_lab._moved"}
+
+
+@pytest.mark.parametrize("change", [lambda names: names[::-1], lambda names: names[1:]],
+                         ids=["another order", "a name removed"])
+def test_another_list_of_extra_columns_asks_for_the_reshaped_word(monkeypatch, change):
+    """With both switches on a reshaped model reads other columns then, and its key is the same."""
+    record = _record_now()
+    monkeypatch.setattr(pair_features, "EXTRA_INPUT_COLUMNS",
+                        change(pair_features.EXTRA_INPUT_COLUMNS))
+    (problem,) = _to_raise(record, _trees(), _versions())
+    assert problem.startswith("pair_features.EXTRA_INPUT_COLUMNS changed: raise ")
+    assert "_RESHAPED_VERSION" in problem
 
 
 def test_comments_docstrings_and_layout_do_not_count():

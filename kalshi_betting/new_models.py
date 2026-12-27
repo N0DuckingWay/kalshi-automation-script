@@ -383,14 +383,12 @@ class Page:
     The published backtest page, opened up.
 
     Attributes:
-        path (Path): The page.
         text (str): Its whole text.
         block (dict): Its data block: the menus' choices and which file holds
             each choice's results.
         folder (Path): The folder of files beside it, one per scenario.
         risk_free (RiskFreeRates | None): The T-bill rates it was built with.
     """
-    path: Path
     text: str
     block: dict
     folder: Path
@@ -510,7 +508,7 @@ def open_page(path: Path) -> Page:
     folder = path.parent / block["sidecar_dir"]
     if not folder.is_dir():
         raise Refused("The backtest page's folder of files is missing.", FIX_REBUILD)
-    return Page(path=path, text=text, block=block, folder=folder, risk_free=_page_rates(block))
+    return Page(text=text, block=block, folder=folder, risk_free=_page_rates(block))
 
 
 @contextlib.contextmanager
@@ -756,7 +754,7 @@ def pair_data_built_at(path: Path) -> str:
         Refused: If it is missing or cannot be read.
     """
     try:
-        # The one reader of the pair database, which never changes it
+        # pair_db's own reader: it refuses any other file, and never changes this one
         conn = pair_db.open_read_only(path)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone()
@@ -1407,9 +1405,8 @@ def check_same_numbers(before: Path, after: Path) -> None:
 
     The moment the database was built stays the same when a byte of the file
     goes bad, and SQLite's own check can miss it too. A model that learned
-    from the wrong number would then pass for a changed one. Both forecasts
-    files hold a fingerprint of what the database says of each hour they
-    forecast, and no setting of the training changes one.
+    from the wrong number would then pass for a changed one. So the hours in
+    both forecasts files are compared, by what each says the database held.
 
     Args:
         before (Path): The saved run's forecasts file.
@@ -1418,14 +1415,7 @@ def check_same_numbers(before: Path, after: Path) -> None:
     Raises:
         Refused: If an hour in both has two different fingerprints.
     """
-    with contextlib.closing(sqlite3.connect(f"{after.resolve().as_uri()}?mode=ro",
-                                            uri=True)) as conn:
-        conn.execute("ATTACH ? AS saved", (f"{before.resolve().as_uri()}?mode=ro",))
-        changed = conn.execute(
-            "SELECT 1 FROM test_rows AS new JOIN saved.test_rows AS old "
-            "USING (ticker_a, ticker_b, ts) WHERE new.row_digest != old.row_digest "
-            "LIMIT 1").fetchone()
-    if changed:
+    if model_lab.same_hours_differ(before, after):
         raise Refused("The pair database holds other numbers than when the saved backtest's models "
                       "were trained, though it was not built again, so it may be damaged.")
 

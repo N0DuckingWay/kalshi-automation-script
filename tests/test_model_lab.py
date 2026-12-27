@@ -54,11 +54,13 @@ Notes:
       points the models folder at its own copy of the base run's folder.
 """
 import ast
+import contextlib
 import hashlib
 import inspect
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -1665,6 +1667,29 @@ def test_a_forecasts_file_says_which_models_and_data_it_belongs_to(base_run, bas
     models, built_at = model_lab.forecasts_belong_to(base_run.predictions_file)
     assert models == {kind: (file, digest) for kind, file, digest, *_ in base_run.final_models}
     assert [(built_at,)] == _rows(base_db, "SELECT value FROM meta WHERE key = 'built_at'")
+
+
+def test_two_forecasts_files_are_compared_by_the_hours_both_hold(base_run, tmp_path):
+    """One changed fingerprint is found from either side, and an hour only one file holds is left out."""
+    ours, copy = base_run.predictions_file, tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copyfile(ours, copy)
+    assert not model_lab.same_hours_differ(ours, copy)
+    a_row = ("(ticker_a, ticker_b, ts) = "
+             "(SELECT ticker_a, ticker_b, ts FROM test_rows ORDER BY 1, 2, 3 LIMIT 1)")
+    for change, differ in ((f"UPDATE test_rows SET row_digest = 'other' WHERE {a_row}", True),
+                           (f"DELETE FROM test_rows WHERE {a_row}", False)):
+        with contextlib.closing(sqlite3.connect(copy)) as conn, conn:
+            conn.execute(change)
+        assert model_lab.same_hours_differ(ours, copy) is differ
+        assert model_lab.same_hours_differ(copy, ours) is differ
+
+
+def test_no_other_module_reads_the_forecasts_files_tables():
+    """Its tables may then change without a search for who reads them."""
+    package = Path(model_lab.__file__).parent
+    named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?(test_rows|forecasts|finals|first_buys|month_k)\b")
+    assert [path.name for path in sorted(package.glob("*.py"))
+            if named.search(path.read_text(encoding="utf-8"))] == ["model_lab.py"]
 
 
 # ── The monthly k, each test pair's facts and every test hour ─────────────────

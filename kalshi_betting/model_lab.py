@@ -95,8 +95,9 @@ Dependencies:
     train_in_process's own training process and the tests. No live run
     calls either. The command line reads the manifest and checks pins through
     config's read_model_manifest and check_model_pin. The rerun of changed
-    models only (new_models.py) calls train_in_process too, and reads the
-    saved run back with forecasts_belong_to and run_from_file.
+    models only (new_models.py) calls train_in_process too, reads the saved
+    run back with forecasts_belong_to and run_from_file, and compares the two
+    files' hours with same_hours_differ.
 
 Notes:
     - Rows. Training, calibration, the test hours and the scores read only
@@ -4139,6 +4140,40 @@ def forecasts_belong_to(predictions_file: Path | str) -> tuple[dict[str, tuple[s
         row = conn.execute("SELECT value FROM meta WHERE key = ?",
                            (_PREDICTIONS_META_BUILT_AT,)).fetchone()
         return models, "" if row is None else str(row[0])
+    finally:
+        conn.close()
+
+
+def same_hours_differ(before: Path | str, after: Path | str) -> bool:
+    """
+    Tell whether two forecasts files were made from different numbers for one same hour.
+
+    The rerun of changed models only (new_models.py) uses it to find a number
+    of the pair database that changed though the database was not built again.
+    Each file holds a fingerprint of what the database said of every hour it
+    forecasts, and no setting of the training changes one. Hours that only
+    one of the files holds are left out.
+
+    Args:
+        before (Path | str): The older forecasts file.
+        after (Path | str): The newer one.
+
+    Returns:
+        bool: True when at least one hour in both has two fingerprints.
+
+    Raises:
+        ModelLabError: If a file is missing or not of this format.
+        sqlite3.Error: If their tables cannot be read.
+    """
+    _open_predictions(before).close()
+    conn = _open_predictions(after)
+    try:
+        # Read-only too: the connection above allows addresses, so this one keeps its mode
+        conn.execute("ATTACH ? AS saved", (f"{Path(before).resolve().as_uri()}?mode=ro",))
+        return conn.execute(
+            "SELECT 1 FROM test_rows AS new JOIN saved.test_rows AS old "
+            "USING (ticker_a, ticker_b, ts) WHERE new.row_digest != old.row_digest "
+            "LIMIT 1").fetchone() is not None
     finally:
         conn.close()
 
