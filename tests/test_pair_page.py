@@ -1164,7 +1164,7 @@ class TestSample:
                     "hourly rows could not be read (OperationalError: disk I/O error))") in text
         # The Columns table is drawn with what the whole table gives, and says so
         columns = _table_after(_Dom(text), "Column")
-        assert len(columns) == 1 + 52
+        assert len(columns) == 1 + 60
         assert columns[1][2] == "100.0%" and columns[1][4:] == ["—", "—", "—"]
         assert "The sample of hourly rows could not be read (OperationalError: disk I/O error)" \
             in _section_text(text, "sec-columns")
@@ -1384,7 +1384,7 @@ class TestColumns:
                             "95th percentile"]
         names = [row[0] for row in table[1:]]
         assert names == [*pair_features.SNAPSHOT_COLUMNS, "ladder", "gap_days"]
-        assert len(names) == 52
+        assert len(names) == 60
         for row in table[1:]:
             assert row[1] == pair_features.COLUMN_MEANINGS[row[0]]
 
@@ -1458,7 +1458,7 @@ class TestColumns:
                                                                     monkeypatch):
         text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
         table = _table_after(_Dom(text), "Column")
-        assert len(table) == 1 + 52
+        assert len(table) == 1 + 60
         assert all(row[2:] == ["—"] * 5 for row in table[1:])
         assert 'class="warn"' not in text
 
@@ -1516,7 +1516,7 @@ class TestCorrelations:
         (heat,), kwargs = charts["corr-heatmap"]
         names = [*pair_features.SNAPSHOT_COLUMNS, "ladder", "gap_days", "paid"]
         assert tuple(heat.x) == tuple(heat.y) == tuple(names)
-        assert len(names) == 53
+        assert len(names) == 61
         assert (heat.zmin, heat.zmax) == (-1, 1)
         assert heat.colorscale[0][1] != heat.colorscale[-1][1]
         assert heat.colorscale[1][1] == "#ffffff"
@@ -1532,7 +1532,7 @@ class TestCorrelations:
         _assert_grids_equal([list(row) for row in heat.z], expected)
         # The test means something: a good number of cells have a value, and many are blank
         filled = sum(1 for row in expected for v in row if v is not None)
-        assert 300 < filled < 53 * 53 - 300
+        assert 300 < filled < 61 * 61 - 300
 
     def test_a_blank_square_is_a_json_null_and_the_hover_says_how_many_rows_it_has(
             self, fixture_page):

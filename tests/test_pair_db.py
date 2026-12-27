@@ -344,7 +344,7 @@ class TestRefusals:
         with pytest.raises(pair_db.PairDataError, match="no format row"):
             pair_db.open_read_only(path)
 
-    @pytest.mark.parametrize("stored", ["pair-data-v0", "pair-data-v2", "", "PAIR-DATA-V1"])
+    @pytest.mark.parametrize("stored", ["pair-data-v1", "pair-data-v3", "", "PAIR-DATA-V2"])
     def test_another_format_is_refused(self, tmp_path, stored):
         path = _copy(tmp_path)
         _change(path, f"UPDATE meta SET value = '{stored}' WHERE key = 'format'")

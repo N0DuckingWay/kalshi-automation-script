@@ -20,6 +20,9 @@ Dependencies:
 Notes:
     The checks read claude_docs.ROOT_NOTES, claude_docs.NOTES_DIR and
     claude_docs.REPO_ROOT when called, so a test can point them at a copy.
+    Its name ends in _docs.py because it reads Markdown files: CI
+    (.github/workflows/ci.yml) runs every tests/test_*_docs.py file on each
+    pull request that edits one.
 """
 
 import re

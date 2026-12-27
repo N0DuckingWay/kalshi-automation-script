@@ -483,6 +483,17 @@ def test_trading_is_set_against_what_is_usual():
     assert made["b_pickup"][1] == 0.0
 
 
+def test_the_percent_differences_are_handed_on_as_they_are():
+    names = [*(f"volume_{size}diff_pct_{suffix}" for size in ("", "abs_")
+               for suffix in config.PAIR_VOLUME_DIFF_WINDOWS),
+             "open_interest_diff_pct", "open_interest_abs_diff_pct"]
+    assert len(names) == 8
+    given = {name: [-200.0 + 7.25 * place, np.nan] for place, name in enumerate(names)}
+    made = _made(_stored(2, **given))
+    for name in names:
+        np.testing.assert_allclose(made[name], given[name], atol=1e-4)
+
+
 def test_moves_are_in_log_odds_and_the_longest_stands_in_for_the_month():
     moved = {"a_mid_chg": 0.08, "b_mid_chg": -0.01, "ask_spread_chg": -0.10,
              "bid_spread_chg": -0.08}

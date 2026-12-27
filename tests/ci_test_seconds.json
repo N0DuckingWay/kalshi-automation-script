@@ -100,7 +100,6 @@
  "tests/test_launcher.py": 75.3,
  "tests/test_live_dashboard.py::TestIsolation": 3.0,
  "tests/test_live_dashboard.py::TestTradingAndRunTabs": 5.0,
- "tests/test_main.py::TestLiveRebalanceTextsSayWhatARunDoes": 4.2,
  "tests/test_main.py::TestUntrustedPositionsBuyNoPair": 14.1,
  "tests/test_model_lab.py": 54.4,
  "tests/test_model_live.py::TestLivePathsGiveTheDatabaseRow": 2.3,
