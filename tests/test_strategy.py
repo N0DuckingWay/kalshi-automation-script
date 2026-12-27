@@ -3027,7 +3027,9 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(model_live, "build_row", "_checked_pair")
         # Every reader of the shared order, anywhere in the package: the two
         # finders and the entry step, the cross-event check, the held-pair
-        # reader and the pair database. A new reader is added here on purpose
+        # reader, the pair database and the search for a market's later
+        # deadlines (live model scoring's, which decides no pair). A new
+        # reader is added here on purpose
         import pkgutil
 
         import kalshi_betting
@@ -3041,6 +3043,7 @@ class TestTimeSeriesKellyParity:
         assert readers == {("scanner", "find_time_series_pairs"),
                            ("scanner", "cross_event_deadline_check"),
                            ("scanner", "held_pair_kind"),
+                           ("scanner", "same_question_later"),
                            ("backtester", "_extract_pairs"),
                            ("backtester", "_find_entry"),
                            ("pair_features", "stated_order")}

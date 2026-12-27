@@ -46,7 +46,9 @@ Dependencies:
     REFUSED_STATED_SAME_DAY/REFUSED_STATED_GAP/REFUSED_STATED_ORDER outcomes,
     the one check of a cross-event pair against the deadlines its wording
     states (SW-09), and ladder_keys, which ladders a market is on).
-    closes_apart is the one
+    markets_by_question and same_question_later find the contracts asking a
+    market's question at a later deadline, for model_live.py to compare a
+    pair's price gap with; they decide no pair. closes_apart is the one
     definition of the close-time test held_pair_kind applies to two held
     markets whose stated deadline cannot be read.
     pair_gap_days() is the single reader of that gap for everything
@@ -196,7 +198,7 @@ import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
@@ -4797,6 +4799,78 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any, int 
             or not close_a < close_b):
         return None
     return "time_series", market_a, market_b, None
+
+
+def markets_by_question(markets: Iterable[Any]) -> dict[str, list]:
+    """
+    Group markets by the question they ask, whatever deadline each one states.
+
+    The groups are the ones find_time_series_pairs pairs inside
+    (time_series_group_key), for same_question_later to look a market up in.
+
+    Args:
+        markets (Iterable[Any]): The run's markets.
+
+    Returns:
+        dict[str, list]: Each group's key to its markets, in the order given.
+            A market whose titles hold nothing but a date is in none.
+    """
+    groups: dict[str, list] = {}
+    for market in markets:
+        key = time_series_group_key(pair_key(market), getattr(market, "subtitle", "") or "")
+        if key:
+            groups.setdefault(key, []).append(market)
+    return groups
+
+
+def same_question_later(market: Any, by_question: Mapping[str, list]) -> list[tuple[Any, date]]:
+    """
+    Find the markets asking one market's question at a later deadline.
+
+    Live model scoring asks it for a pair's contract B, to compare the pair's
+    price gap with the days after B's deadline (model_live.build_row,
+    pair_features' gap_over_neighbour_pace). The answer must be the contracts
+    the pair database holds for the same B (pair_db._later_deadlines): those B
+    makes a pair with as the earlier contract. So it applies the wording tests
+    backtester._extract_pairs applies to such a pair, and no price test: two
+    different "by <date>" deadlines, both stated days read, the other one
+    later by at most MAX_DEADLINE_GAP_DAYS days, never two events of one
+    series that share an event title, and two deadlines of one event only
+    while TIME_SERIES_SAME_EVENT_LADDERS is on.
+
+    Args:
+        market (Any): The market (contract B).
+        by_question (Mapping[str, list]): The run's markets
+            (markets_by_question).
+
+    Returns:
+        list[tuple[Any, date]]: Each such market with its stated deadline,
+            nearest deadline first, then by ticker; [] when there is none.
+    """
+    key = time_series_group_key(pair_key(market), getattr(market, "subtitle", "") or "")
+    profile = _market_deadline_profile(market)
+    deadline = _stated(market, profile)
+    later = []
+    for other in by_question.get(key, ()):
+        if other.ticker == market.ticker or _identical_wording(market, other):
+            continue
+        other_profile = _market_deadline_profile(other)
+        if not cumulative_deadline_pair(profile, other_profile):
+            continue
+        other_deadline = _stated(other, other_profile)
+        # (whether the other states the earlier day, the days between them);
+        # SAME_DAY for one day; None when either day cannot be read
+        order = same_event_ladder(deadline, other_deadline)
+        if order is None or order is SAME_DAY or order[0] or order[1] > MAX_DEADLINE_GAP_DAYS:
+            continue
+        if other.event_ticker == market.event_ticker:
+            if not TIME_SERIES_SAME_EVENT_LADDERS or not market.event_ticker:
+                continue
+        elif _same_series(market, other) and _same_event_title(market, other):
+            continue
+        later.append((other, other_deadline))
+    later.sort(key=lambda found: (found[1], found[0].ticker))
+    return later
 
 
 def closed_on_its_deadline(closed: datetime, deadline: date) -> bool:
