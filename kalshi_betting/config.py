@@ -2103,7 +2103,10 @@ MODEL_RESHAPE_SCORE_PARTS = 5
 # The columns each model then reads, in order, each with what it holds in plain
 # words (the Models page shows them). "Log-odds" is the natural log of a chance over
 # its opposite: 0 for 50%, about 2.2 for 90%. A column "in log form" holds the
-# natural log of 1 + the number
+# natural log of 1 + the number. No other statement here may use the names of its
+# loops' variables: the check of the code behind a saved backtest follows names
+# (backtest._config_closure), and would then refuse that backtest after any edit to
+# this list
 MODEL_RESHAPED_COLUMNS: dict[str, str] = {
     "price_odds": "Kalshi's own chance that the pair pays, 1 less the price gap, in log-odds",
     "a_price_odds": "Contract A's mid price in log-odds; a missing bid counts as $0",
@@ -2127,9 +2130,9 @@ MODEL_RESHAPED_COLUMNS: dict[str, str] = {
                   "difference of the two in log form",
     "b_pickup": "Contract B's trades in the last day against its usual day of the last 7, as "
                 "the difference of the two in log form",
-    **{f"volume_{size}diff_pct_{suffix}": f"{what} in the last {words}, in percent of the average "
-                                          f"of the two: {ends}"
-       for size, what, ends in (
+    **{f"volume_{absolute}diff_pct_{suffix}": f"{what} in the last {words}, in percent of the "
+                                              f"average of the two: {ends}"
+       for absolute, what, ends in (
            ("", "Contract B's trades less contract A's", "200 when only B traded, -200 when only "
                                                          "A did, 0 when neither did"),
            ("abs_", "How far apart the two contracts' trades were", "from 0 when they were equal to "

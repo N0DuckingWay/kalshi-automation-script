@@ -886,6 +886,8 @@ Use this after you change how the models are trained and nothing else. It keeps 
 | Nothing | Nothing; it says so and changes nothing |
 | One kind's settings in `MODEL_PARAMS` (or `MODEL_SIZED_PARAMS` while `MODEL_SIZED_TO_EVENTS` is on) | That kind, and the average when it is on |
 | `MODEL_PRICE_START`, `MODEL_CALIBRATION`, `MODEL_SIZED_TO_EVENTS`, `MODEL_RESHAPED_INPUTS`, `MODEL_ROW_WEIGHTS` or `MODEL_TRAIN_MAX_ROWS` | Every kind |
+| `MODEL_LAST_STEP_PULL`, `MODEL_CALIBRATION_FOLDS`, `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_RESHAPED_LIMITS`, `MODEL_RESHAPE_LEAST_PRICE`, `MODEL_RESHAPE_LEAST_HOURS`, `MODEL_RESHAPE_SCORE_PULL` or `MODEL_RESHAPE_SCORE_PARTS` | Every kind, while the setting that uses it is on; otherwise nothing |
+| The names in `MODEL_RESHAPED_COLUMNS`, or their order | Every kind, while `MODEL_RESHAPED_INPUTS` is on. New wording for a column trains nothing |
 | `MODEL_EQUAL_AVERAGE` turned on | Nothing; the average is added |
 | A new kind of model | That kind, and the average when it is on |
 | The version of a training library, or a bug-fix release of Python (3.11.9 to 3.11.10, say) | Every kind |
