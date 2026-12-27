@@ -12,8 +12,8 @@ Purpose:
 
 Dependencies:
     The standard library only. Imported by the tests that read the notes
-    (tests/test_main.py and tests/test_claude_docs.py); it is not a test
-    module itself, like tests/dashboard_golden.py.
+    (tests/test_rebalance_docs.py and tests/test_claude_docs.py); it is not a
+    test module itself, like tests/dashboard_golden.py.
 
 Notes:
     Each notes paragraph is one line, and the files are joined with a blank
