@@ -89,6 +89,7 @@ Short forms, so every session has them. The full text, with the reasons and the 
 - Use `@dataclass` for data transfer objects; return `None` for a validation failure and raise only for the unexpected; use `pathlib.Path` for paths; compare prices with `config.PRICE_EPSILON`, never bare.
 - New read-only market-data calls go through `_http.api_call_with_retry`, and raw SDK calls (the `*_without_preload_content` variants) through `_http.fetch_json_page`. Make no modeled SDK call: the pinned SDK's response models crash on live payloads.
 - A rule the live bot and the backtest share has one definition that both call (the pairing rules, the sell and trim arithmetic, the ladder labels, the fee functions); AST pins in `tests/test_strategy.py` check this. Never apply such a rule on one path only. The time-series spread rule is the exception: the live `config.time_series_spread_refusal` and the backtest's `_find_entry` share its pieces and are held equal by value (`tests/test_backtester.py::TestLiveBacktestSpreadParity`).
+- A new data column (in the pair database, a model's inputs, a report or a page) is on from the start, everywhere it applies: never put it behind a switch and never ship it off.
 
 **What NOT To Do** (short forms; the full rules are in `what-not-to-do.md`):
 
