@@ -194,9 +194,13 @@ def test_added_names_are_recognised(names_read, kinds, switches):
     ("MODEL_IMPORTANCE_TOP = ", "MODEL_IMPORTANCE_TOP = 1 + "),
     ("MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (",
      "MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (0.0001 + "),
-    ("PRICE_EPSILON                 = ", "PRICE_EPSILON                 = 2 * ")],
+    ("PRICE_EPSILON                 = ", "PRICE_EPSILON                 = 2 * "),
+    # A new way to count the training rows, and new words for one there is
+    ("MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (",
+     'MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = ("made_up_way", '),
+    ('"hour": "Every row counts equally"', '"hour": "Each row counts equally"')],
     ids=["wording", "a removed name", "seed", "settle days", "row cap", "bins", "importance",
-         "bounds", "price tolerance"])
+         "bounds", "price tolerance", "a row weight choice", "a reworded row weight"])
 def test_any_other_change_to_the_settings_is_not_taken_for_an_added_name(names_read, change):
     before = _config_source()
     old, new = change
@@ -213,6 +217,17 @@ def test_a_changed_simulator_file_is_refused(folder, full_run):
     refused = _refusal(folder)
     assert "strategy.py, config.py" in str(refused) and "Python" in str(refused)
     assert refused.fix == nm.FIX_FULL_RUN
+
+
+def test_an_added_switch_never_excuses_a_changed_simulator_file(names_read):
+    """config.py's difference is explained by the added switch, strategy.py's by nothing."""
+    last = list(config.MODEL_CHANGES)[-1]
+    tree = nm._without_names(ast.parse(_config_source()), (), (last,))
+    then = {**dict(backtest._loaded_simulator_fingerprint()),
+            "config": backtest._config_fingerprint(tree, names_read)}
+    assert nm.code_added_since(then, config.MODEL_KINDS, ()) == nm.CodeSince(changes=(last,))
+    with pytest.raises(nm.Refused, match=r"strategy\.py, config\.py"):
+        nm.code_added_since({**then, "strategy": "0" * 64}, config.MODEL_KINDS, ())
 
 
 def test_a_changed_config_that_no_added_name_explains_is_refused(folder, full_run):
@@ -271,10 +286,30 @@ def test_a_damaged_saved_run_is_refused(folder):
     assert "cannot be used" in str(_refusal(folder))
 
 
-@pytest.mark.parametrize("without", ["models", "trades"])
+def test_a_saved_run_without_a_check_of_the_settings_is_refused(folder, full_run):
+    parts = dict(backtest._loaded_simulator_fingerprint())
+    del parts["config"]
+    _save(folder, full_run.inputs, parts)
+    refused = _refusal(folder)
+    assert "no check of config.py" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+
+
+def test_a_kind_the_saved_run_could_not_train_is_not_an_added_one(folder, full_run, monkeypatch):
+    sweep = full_run.inputs["sweep"]
+    *trained, last = sweep.models.final_models
+    models = replace(sweep.models, final_models=tuple(trained), not_trained={last[0]: "no library"})
+    _save(folder, {**full_run.inputs, "sweep": replace(sweep, models=models)})
+    known = []
+    monkeypatch.setattr(nm, "code_added_since", lambda parts, kinds, changes: known.append(kinds))
+    nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME)
+    assert known == [set(config.MODEL_KINDS)]
+
+
+@pytest.mark.parametrize("without", ["models", "trades", "final models"])
 def test_a_saved_run_without_model_results_is_refused(folder, full_run, without):
     sweep = full_run.inputs["sweep"]
-    models = None if without == "models" else replace(sweep.models, cap_replays=None)
+    models = {"models": None, "trades": replace(sweep.models, cap_replays=None),
+              "final models": replace(sweep.models, final_models=())}[without]
     _save(folder, {**full_run.inputs, "sweep": replace(sweep, models=models)})
     refused = _refusal(folder)
     assert "no results for the models" in str(refused) and refused.fix == nm.FIX_FULL_RUN
@@ -287,14 +322,23 @@ def test_a_kind_removed_since_is_refused(folder, monkeypatch):
     assert "Neural network" in str(refused) and refused.fix == nm.FIX_FULL_RUN
 
 
-def test_the_average_switched_off_since_is_refused(folder, full_run):
+@pytest.mark.parametrize("kind, says", [
+    (config.MODEL_AVERAGE_KIND, "Equal average"), ("a_deleted_kind", "a_deleted_kind")],
+    ids=["the average switched off", "a kind deleted from the code"])
+def test_a_kind_no_longer_there_is_refused_by_name(folder, full_run, kind, says):
     sweep = full_run.inputs["sweep"]
     first = sweep.models.final_models[0]
     _save(folder, {**full_run.inputs, "sweep": replace(sweep, models=replace(
-        sweep.models, final_models=(*sweep.models.final_models,
-                                    (config.MODEL_AVERAGE_KIND, *first[1:]))))})
+        sweep.models, final_models=(*sweep.models.final_models, (kind, *first[1:]))))})
     refused = _refusal(folder)
-    assert "Equal average" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+    assert says in str(refused) and refused.fix == nm.FIX_FULL_RUN
+
+
+def test_saved_settings_today_s_code_does_not_allow_are_refused(full_run):
+    sweep = replace(full_run.inputs["sweep"], live_buy_min_days_to_close=5)
+    with pytest.raises(nm.Refused, match="not allowed together") as refused:
+        nm.saved_live_settings(sweep)
+    assert refused.value.fix == nm.FIX_FULL_RUN
 
 
 # ── The page ──────────────────────────────────────────────────────────────────
@@ -375,6 +419,7 @@ def test_model_menus_the_saved_run_cannot_fill_need_a_full_run(folder, full_run)
     ("days", lambda block: {"dates": block["dates"][:-1]}),
     ("size caps", lambda block: {"caps": [{**block["caps"][0], "value": 0.15},
                                           *block["caps"][1:]]}),
+    ("size caps", lambda block: {"caps": block["caps"][::-1]}),
     ("values of k", lambda block: {"ks": [{**block["ks"][0], "value": 0.5}, *block["ks"][1:]]}),
     ("main scenario", lambda block: {"primary": [1, *block["primary"][1:]]}),
     ("starting balance", lambda block: {"mix": {**block["mix"], "start": 9_999.0}}),
@@ -586,13 +631,15 @@ def test_a_run_that_left_the_pairs_out_is_refused(folder, full_run, without):
 
 @pytest.mark.parametrize("changes, says", [
     ({"live_spread_band": (0.25, 0.9)}, "25% to 90%"),
-    ({"live_buy_min_days_to_close": 3, "close_sweep": None}, "--no-...-sweep flags"),
+    ({"live_buy_min_days_to_close": 3, "close_sweep": None},
+     "the live settings it read allow (one of the --no-...-sweep flags"),
     # The run's own rule is 3 days, so its own pairs leave some out that a model may buy
-    ({"buy_min_days_to_close": 3, "close_sweep": None}, "--no-...-sweep flags")],
+    ({"buy_min_days_to_close": 3, "close_sweep": None},
+     "the models chose from (one of the --no-...-sweep flags")],
     ids=["a band of its own", "the saved settings' pairs", "the models' pairs"])
 def test_the_reason_there_are_no_pairs_is_the_real_one(full_run, changes, says):
     sweep = replace(full_run.inputs["sweep"], **changes)
-    with pytest.raises(nm.Refused, match=says) as refused:
+    with pytest.raises(nm.Refused, match=re.escape(says)) as refused:
         nm.find_pairs(nm.SavedRun({}, {**full_run.inputs, "sweep": sweep}, nm.CodeSince()))
     assert refused.value.fix == nm.FIX_FULL_RUN
     assert ("spread band" in str(refused.value)) == ("live_spread_band" in changes)
@@ -756,9 +803,10 @@ def test_the_live_model_s_kind_is_the_one_worked_out_again(full_run):
 
 # ── The same page code ────────────────────────────────────────────────────────
 
-def test_a_changed_file_beside_the_page_is_refused(folder):
+@pytest.mark.parametrize("place", [0, -1], ids=["its first", "its last"])
+def test_a_changed_file_beside_the_page_is_refused(folder, place):
     page = nm.open_page(folder / config.DASHBOARD_FILENAME)
-    number = page.block["grid_model"]["logit"][0]["no"]
+    number = list(page.block["grid_model"]["logit"][place].values())[place]
     path = dashboard._chunk_file(page.folder, number)
     text = path.read_text("utf-8")
     packed = dashboard._chunk_file_packed(text)
@@ -1144,6 +1192,67 @@ def test_other_tested_months_are_refused(folder, monkeypatch):
     monkeypatch.setattr(config, "MODEL_MIN_TRAIN_PAIRS", 60)
     refused = _refused_after_training(folder)
     assert "other months" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+
+
+@pytest.mark.parametrize("part, other", [
+    ("data_through", lambda day: date(2026, 11, 21)), ("first_month", lambda day: date(2026, 4, 1)),
+    ("tested_months", lambda months: months[:-1])])
+def test_a_training_on_other_days_is_refused(folder, full_run, monkeypatch, part, other):
+    """Each alone is enough: a new day of data, another first month, or one month fewer."""
+    checked, run = _checked_run(folder, full_run.inputs), full_run.trained
+    here = replace(run, predictions_file=checked.forecasts)
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: here)
+    assert nm.train_again(checked) is here
+    changed = replace(here, **{part: other(getattr(run, part))})
+    assert getattr(changed, part) != getattr(run, part)
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: changed)
+    with pytest.raises(nm.Refused, match="other months"):
+        nm.train_again(checked)
+
+
+@pytest.mark.parametrize("changes, trained", [
+    ({"MODEL_SIZED_PARAMS": {**config.MODEL_SIZED_PARAMS, "logit": {"C": 9.0, "max_iter": 9}},
+      "MODEL_CALIBRATION_FOLDS": 7, "MODEL_LAST_STEP_PULL": 9.0,
+      "MODEL_RESHAPE_LEAST_HOURS": 9.0}, None),
+    ({"MODEL_TRAINING_VERSIONS": {**config.MODEL_TRAINING_VERSIONS, "xgboost": 2}}, "XGBoost"),
+    ({"installed_model_libraries": lambda: {"python": "3", "scikit-learn": "99"}},
+     "Logit, Random forest, XGBoost and Neural network")],
+    ids=["numbers of switches that are off", "a raised version", "an upgraded library"])
+def test_what_counts_as_a_change(folder, full_run, monkeypatch, caplog, changes, trained):
+    checked = _checked_run(folder, full_run.inputs)
+    for name, value in changes.items():
+        monkeypatch.setattr(config, name, value)
+    # Which models are new is known before any is replayed, and the log names them
+    monkeypatch.setattr(nm, "results_for", lambda *_: None)
+    caplog.set_level("INFO")
+    run = nm.train_again(checked)
+    if trained is None:
+        assert nm.bring_up_to_date(checked, run) is None
+    else:
+        with pytest.raises(nm.Refused, match="could not be worked out"):
+            nm.bring_up_to_date(checked, run)
+        assert f"(new: {trained})" in caplog.text
+
+
+def test_results_that_cannot_be_worked_out_are_refused(folder, full_run, monkeypatch):
+    """The one model looked at first, the new results, and the comparison of the two rankings."""
+    checked = _checked_run(folder, full_run.inputs)
+    models = replace(checked.saved.models, saved_model_kind="logit")
+    inputs = {**checked.saved.inputs, "sweep": replace(checked.saved.sweep, models=models)}
+    checked = replace(checked, saved=replace(checked.saved, inputs=inputs))
+    (kind, _file, *rest), *others = full_run.trained.final_models
+    assert kind == "logit" and checked.saved.sweep.ranking_replays is not None
+    run = replace(full_run.trained, final_models=((kind, "another file", *rest), *others))
+    monkeypatch.setattr(nm, "results_for", lambda *_: None)
+    with pytest.raises(nm.Refused, match="could not be worked out"):
+        nm.check_same_results(checked.saved, checked.pairs, checked.forecasts, "logit")
+    with pytest.raises(nm.Refused, match="new results could not be worked out"):
+        nm.bring_up_to_date(checked, run)
+    monkeypatch.setattr(nm, "results_for", lambda *_: models)
+    monkeypatch.setattr(nm.Pairs, "of_the_live_model", [])
+    monkeypatch.setattr(backtester, "_ranking_replays", lambda *_, **__: None)
+    with pytest.raises(nm.Refused, match="comparison of the two rankings"):
+        nm.bring_up_to_date(checked, run)
 
 
 def test_kinds_are_named_in_a_sentence():
