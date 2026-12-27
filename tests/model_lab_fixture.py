@@ -45,8 +45,8 @@ Purpose:
     deadline), so the pair waits for its outcome past the 14 days a month's
     model allows. Each event's kind goes with its category (EVENT_TYPES), but
     the wide event alone is a meeting, and each pair's net buying and
-    neighbouring pace are made-up numbers, empty in some hours: the extra
-    columns a switch hands the models (config.MODEL_EXTRA_INPUTS). Every
+    neighbouring pace are made-up numbers, empty in some hours
+    (pair_features.KEPT_AS_STORED_COLUMNS). Every
     pair's hours run from its event's opening (OPEN_DAYS_BEFORE days or a
     little more before its first deadline) to contract A's close; about one
     hour in eleven is not buyable. The

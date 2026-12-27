@@ -158,13 +158,13 @@ class TestModelInputColumns:
             reversed(_ONEHOT))
         assert pair_features.model_input_columns(()) == _SNAPSHOT_COLUMNS + _PAIR_FACTS
 
-    def test_the_columns_a_switch_hands_the_models(self):
-        # Every new column the models read only while config.MODEL_EXTRA_INPUTS
-        # is on: the four hourly ones, then the event types
-        assert pair_features.EXTRA_INPUT_COLUMNS == (
+    def test_the_columns_reshaping_hands_on_as_stored(self):
+        # The four hourly ones, then the event types
+        assert pair_features.KEPT_AS_STORED_COLUMNS == (
             "a_net_buying_1w", "b_net_buying_1w", "net_buying_diff_1w",
             "gap_over_neighbour_pace", *event_types.EVENT_TYPE_COLUMNS)
-        assert set(pair_features.EXTRA_INPUT_COLUMNS) <= set(pair_features.model_input_columns(()))
+        assert set(pair_features.KEPT_AS_STORED_COLUMNS) <= set(
+            pair_features.model_input_columns(()))
 
     def test_it_never_holds_a_column_that_could_give_the_outcome_away(self):
         for onehot in ((), _ONEHOT):

@@ -53,7 +53,7 @@ Dependencies:
     (write_pair_data) for every column's computation and the filing rule
     (contract_labels); model_lab.py imports
     it for the column names (SNAPSHOT_COLUMNS, PAIR_INPUT_COLUMNS and
-    EXTRA_INPUT_COLUMNS, those a switch hands the models), the
+    KEPT_AS_STORED_COLUMNS, those reshaping hands on unchanged), the
     list of columns a model may read, the one-hot name check and the moment
     contract A's stated deadline ends (deadline_end_ts), for how much each
     training row counts;
@@ -114,9 +114,9 @@ TRADE_COLUMNS = tuple(f"{name}_{config.PAIR_NET_BUYING_WINDOW}"
 # deadline after contract B's
 NEIGHBOUR_COLUMN = "gap_over_neighbour_pace"
 
-# The columns a training run hands the models only while
-# config.MODEL_EXTRA_INPUTS is on. The pair database holds them either way
-EXTRA_INPUT_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *event_types.EVENT_TYPE_COLUMNS)
+# The columns a model reads as they are stored even when its other inputs are
+# reshaped (config.MODEL_RESHAPED_INPUTS): each is one fact, and none is ever huge
+KEPT_AS_STORED_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *event_types.EVENT_TYPE_COLUMNS)
 
 # The shape every one-hot column name takes: lower-case letters, digits and
 # underscores, starting with a letter. It keeps a name safe to put in SQL
