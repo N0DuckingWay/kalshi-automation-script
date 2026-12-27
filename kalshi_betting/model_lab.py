@@ -3766,16 +3766,27 @@ def _open_predictions(predictions_file: Path | str) -> sqlite3.Connection:
 
     Raises:
         ModelLabError: If the file is missing or not a forecasts file of
-            config.MODEL_PREDICTIONS_FORMAT.
+            config.MODEL_PREDICTIONS_FORMAT, or SQLite cannot read it (its
+            own error, which says whether the file is damaged or only
+            locked, is then the cause).
     """
     path = Path(predictions_file)
     if not path.is_file():
         raise ModelLabError(f"no forecasts file at {path}")
-    found = _predictions_format(path)
-    if found != config.MODEL_PREDICTIONS_FORMAT:
-        raise ModelLabError(f"{path} is not a forecasts file of format "
-                            f"{config.MODEL_PREDICTIONS_FORMAT} (it holds {found!r})")
-    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                           (_PREDICTIONS_META_FORMAT,)).fetchone()
+        found = None if row is None else str(row[0])
+        if found != config.MODEL_PREDICTIONS_FORMAT:
+            raise ModelLabError(f"{path} is not a forecasts file of format "
+                                f"{config.MODEL_PREDICTIONS_FORMAT} (it holds {found!r})")
+    except BaseException as exc:
+        conn.close()
+        if isinstance(exc, sqlite3.Error):
+            raise ModelLabError(f"the forecasts file {path} cannot be read ({exc})") from exc
+        raise
+    return conn
 
 
 def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, str, int], float]:

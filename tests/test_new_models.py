@@ -427,9 +427,53 @@ def test_forecasts_of_another_training_are_refused(folder):
     assert "forecasts" in str(refused) and refused.fix == nm.FIX_FULL_RUN
 
 
-def test_missing_forecasts_are_refused(folder):
-    (folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME).unlink()
-    assert "forecasts" in str(_refusal(folder))
+@pytest.mark.parametrize("damage, says", [
+    (lambda path: path.unlink(), "no file of the models' forecasts"),
+    (lambda path: path.write_bytes(path.read_bytes()[:20_000]), "malformed"),
+    (lambda path: path.write_bytes(b"not a database"), "not a database")],
+    ids=["missing", "cut short", "damaged"])
+def test_forecasts_that_cannot_be_read_are_refused_with_the_reason(folder, damage, says):
+    damage(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME)
+    refused = _refusal(folder)
+    assert says in str(refused) and "another run" not in str(refused)
+    assert refused.fix == nm.FIX_FULL_RUN
+
+
+@pytest.mark.parametrize("name", [
+    f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}", config.PAIR_DATA_FILENAME],
+    ids=["forecasts", "pair database"])
+def test_a_file_another_program_has_locked_is_waited_for(folder, monkeypatch, name):
+    """It is not damaged, so a full backtest would be hours for nothing."""
+    real = sqlite3.connect
+    # Not the 5 seconds a real run waits for the lock
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: real(*a, **{**k, "timeout": 0}))
+    other = real(folder / name)
+    other.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(nm.Refused, match="locked") as refused:
+            _checks(folder)
+    finally:
+        other.close()
+    assert refused.value.fix == nm.FIX_WAIT
+
+
+def test_a_locked_file_is_waited_for_whatever_the_other_one_holds(folder, monkeypatch):
+    """The locked one may be the saved run's, so another run's second copy settles nothing."""
+    saved = nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME)
+    ours = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
+    stale = folder / "stale.sqlite"
+    shutil.copyfile(ours, stale)
+    _edit(stale, "UPDATE finals SET digest = 'other' WHERE kind = 'logit'")
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: real(*a, **{**k, "timeout": 0}))
+    other = real(ours)
+    other.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(nm.Refused, match="locked") as refused:
+            nm.forecasts_of(saved, [ours, stale], config.PAIR_DATA_FILE)
+    finally:
+        other.close()
+    assert refused.value.fix == nm.FIX_WAIT
 
 
 def test_the_saved_run_s_forecasts_are_found_under_either_name(folder):
@@ -439,7 +483,7 @@ def test_the_saved_run_s_forecasts_are_found_under_either_name(folder):
     shutil.copyfile(ours, second)
     _edit(ours, "UPDATE finals SET digest = 'newer' WHERE kind = 'logit'")
     saved = nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME)
-    assert nm.forecasts_of(saved, [ours, second], config.PAIR_DATA_FILE) == second
+    assert nm.forecasts_of(saved, [ours, second], config.PAIR_DATA_FILE)[0] == second
 
 
 @pytest.mark.parametrize("change, says", [
@@ -947,6 +991,25 @@ def test_an_unchanged_model_that_comes_out_differently_stops_it(folder, monkeypa
         nm.bring_up_to_date(checked, run)
 
 
+@pytest.mark.parametrize("other", [
+    {"logit": {"C": 50.0, "max_iter": 300}},
+    {"neural_network": fixture.OTHER_PARAMS["neural_network"]}],
+    ids=["the same model", "an unchanged model"])
+def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other):
+    """Its forecasts must never be published under the names of the models trained here."""
+    _give(monkeypatch, "logit")
+    checked = _checks(folder)
+    run = nm.train_again(checked)
+    with monkeypatch.context() as patcher:
+        # python3 -m kalshi_betting.model_lab, after its settings were changed once more
+        patcher.setattr(config, "MODEL_PARAMS", {**config.MODEL_PARAMS, **other})
+        model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                        log_file=config.MODEL_LAB_LOG_FILE)
+    with pytest.raises(nm.Refused, match="trained again") as refused:
+        nm.bring_up_to_date(checked, run)
+    assert refused.value.fix == nm.FIX_WAIT
+
+
 def test_a_try_that_stopped_after_training_is_published_by_the_next(folder, monkeypatch):
     """The second try trains nothing, and the model is still new."""
     _give(monkeypatch, "xgboost")
@@ -977,8 +1040,8 @@ def _refused_after_training(folder: Path) -> nm.Refused:
 
 
 def test_a_training_that_fails_is_told_with_its_reason(folder, monkeypatch):
-    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: "the training failed: disk")
-    assert "the training failed: disk" in str(_refused_after_training(folder))
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: "the training failed: disk.")
+    assert str(_refused_after_training(folder)).endswith("the training failed: disk.")
 
 
 def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):
@@ -994,6 +1057,7 @@ def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypa
     monkeypatch.setattr(model_lab, "_fit", fit)
     refused = _refused_after_training(folder)
     assert "XGBoost" in str(refused) and "no such setting" in str(refused)
+    assert ".." not in str(refused)
 
 
 def test_a_model_the_saved_run_did_not_train_either_may_stay_untrained(folder, full_run,

@@ -61,10 +61,11 @@ from .resume import KEPT_PREFIX
 from .step_log import log_step
 from .treasury import SOURCE_CACHE, SOURCE_UNAVAILABLE, RiskFreeRates
 
-# What a refusal tells the reader to do next (_Refused.fix)
+# What a refusal tells the reader to do next (Refused.fix)
 FIX_FULL_RUN = "full run"
 FIX_REBUILD = "rebuild"
 FIX_WAIT = "wait"
+FIX_AGAIN = "again"
 FIX_NOTHING = "nothing"
 
 # The page's data block, up to where its packed text begins and from where it ends
@@ -92,8 +93,9 @@ class Refused(Exception):
     Attributes:
         fix (str): What to do about it: FIX_FULL_RUN (run a full backtest),
             FIX_REBUILD (rebuild the page from the saved run), FIX_WAIT
-            (something else is running: try again later) or FIX_NOTHING (the
-            message itself says what to do).
+            (something else is running: try again later), FIX_AGAIN (an error
+            nothing here looks for: try once more, then run a full backtest)
+            or FIX_NOTHING (the message itself says what to do).
     """
 
     def __init__(self, reason: str, fix: str = FIX_FULL_RUN) -> None:
@@ -607,26 +609,39 @@ def check_page_is_the_runs(saved: SavedRun, page: Page) -> None:
                       f"{', '.join(wrong)} differ.", FIX_REBUILD)
 
 
-def holds_the_runs_forecasts(saved: SavedRun, path: Path) -> bool:
+def _final_files(results: backtester.ModelResults | model_lab.TrainingRun
+                 ) -> dict[str, tuple[str, str]]:
     """
-    Tell whether a forecasts file is the one the saved run's training left.
+    Name the final model file of each kind that has one.
 
     Args:
-        saved (SavedRun): The saved run.
-        path (Path): The file.
+        results (backtester.ModelResults | model_lab.TrainingRun): A run's
+            results for the models, or a training.
 
     Returns:
-        bool: Whether it holds the forecasts of exactly the saved run's
-            models; False for a missing or damaged file.
+        dict[str, tuple[str, str]]: The kind -> its file's name and SHA-256,
+            as a forecasts file names them (model_lab.forecasts_belong_to).
     """
-    wanted = {kind: (file, digest) for kind, file, digest, *_ in saved.models.final_models}
-    try:
-        return model_lab.forecasts_belong_to(path)[0] == wanted
-    except (model_lab.ModelLabError, sqlite3.Error):
-        return False
+    return {kind: (file, digest) for kind, file, digest, *_ in results.final_models}
 
 
-def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> Path:
+def _unreadable(what: str, exc: Exception) -> Refused:
+    """
+    Refuse for a SQLite file that cannot be read.
+
+    Args:
+        what (str): What the file holds, to start the sentence.
+        exc (Exception): The error, or the one it was raised from.
+
+    Returns:
+        Refused: The refusal. A file another program has locked is not
+            damaged, so waiting is enough.
+    """
+    locked = getattr(exc.__cause__ or exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+    return Refused(f"{what} cannot be read: {exc}.", FIX_WAIT if locked else FIX_FULL_RUN)
+
+
+def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tuple[Path, str]:
     """
     Find the forecasts file that holds the saved run's models, and check the pair database with it.
 
@@ -639,31 +654,45 @@ def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> Pat
         pair_data (Path): The pair database.
 
     Returns:
-        Path: The file.
+        tuple[Path, str]: The file, and when the pair database it was made
+            from was built.
 
     Raises:
-        Refused: If none is the saved run's, or the pair database was built
-            again since.
+        Refused: If none is the saved run's, one cannot be read, or the pair
+            database was built again since.
     """
-    found = next((path for path in files if holds_the_runs_forecasts(saved, path)), None)
-    if found is None:
-        raise Refused("The models' forecasts on this computer belong to another run than the "
-                      "saved backtest.")
-    if pair_data_facts(pair_data)["built_at"] != model_lab.forecasts_belong_to(found)[1]:
-        raise Refused("The pair database was built again since the saved backtest.")
-    return found
+    wanted = _final_files(saved.models)
+    refusal = Refused("There is no file of the models' forecasts on this computer.")
+    for path in files:
+        if not path.exists():
+            continue
+        try:
+            # Which final models, and which pair database, the file was written with
+            holds, built_at = model_lab.forecasts_belong_to(path)
+        except (model_lab.ModelLabError, sqlite3.Error) as exc:
+            refusal = _unreadable("The models' forecasts", exc)
+            if refusal.fix == FIX_WAIT:
+                # It may be the saved run's, whatever the other file holds
+                raise refusal from exc
+            continue
+        if holds == wanted:
+            if pair_data_built_at(pair_data) != built_at:
+                raise Refused("The pair database was built again since the saved backtest.")
+            return path, built_at
+        refusal = Refused("The models' forecasts on this computer belong to another run than "
+                          "the saved backtest.")
+    raise refusal
 
 
-def pair_data_facts(path: Path) -> dict[str, str]:
+def pair_data_built_at(path: Path) -> str:
     """
-    Read what the pair database says about itself.
+    Read when the pair database was built.
 
     Args:
         path (Path): The database.
 
     Returns:
-        dict[str, str]: Its meta table: when it was built ("built_at") and its
-            last day of data ("data_through") among others.
+        str: The moment, as the database writes it; "" when it does not say.
 
     Raises:
         Refused: If it is missing or cannot be read.
@@ -672,13 +701,12 @@ def pair_data_facts(path: Path) -> dict[str, str]:
         # The one reader of the pair database, which never changes it
         conn = pair_db.open_read_only(path)
         try:
-            meta = {str(key): str(value) for key, value in
-                    conn.execute("SELECT key, value FROM meta")}
+            row = conn.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone()
         finally:
             conn.close()
     except (pair_db.PairDataError, sqlite3.Error, OSError) as exc:
-        raise Refused(f"The pair database ({path.name}) cannot be read.") from exc
-    return {"built_at": "", "data_through": "", **meta}
+        raise _unreadable("The pair database", exc) from exc
+    return "" if row is None else str(row[0])
 
 
 # ── The pairs the models chose from ────────────────────────────────────────────
@@ -1035,8 +1063,7 @@ def check_same_results(saved: SavedRun, pairs: Pairs, forecasts: Path, kind: str
         run = model_lab.run_from_file(forecasts, (kind,), changes=saved.models.changes,
                                       settle_dropped=saved.models.settle_dropped)
     except (model_lab.ModelLabError, sqlite3.Error, ValueError) as exc:
-        raise Refused(f"The {config.MODEL_NAMES[kind]} model's saved forecasts cannot be read "
-                      f"back: {exc}.") from exc
+        raise _unreadable(f"The {config.MODEL_NAMES[kind]} model's saved forecasts", exc) from exc
     again = results_for(saved, pairs, run)
     where = ("its results could not be worked out" if again is None
              else results_difference(saved.models, again, (kind,)))
@@ -1192,7 +1219,7 @@ def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
         page = open_page(page_file)
         check_page_offers_the_models(saved, page)
         check_page_is_the_runs(saved, page)
-    found = forecasts_of(saved, forecasts, pair_data)
+    found, built_at = forecasts_of(saved, forecasts, pair_data)
     pairs = find_pairs(saved)
     kind = kind_to_check(saved)
     logging.info("Checking that the %s model's saved results come out the same today",
@@ -1200,8 +1227,7 @@ def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
     check_same_results(saved, pairs, found, kind)
     with _reading_the_page():
         check_same_page_code(saved, page, kind)
-    return Checked(saved=saved, page=page, pairs=pairs, forecasts=found,
-                   built_at=model_lab.forecasts_belong_to(found)[1])
+    return Checked(saved=saved, page=page, pairs=pairs, forecasts=found, built_at=built_at)
 
 
 # ── Training, and the new results ──────────────────────────────────────────────
@@ -1244,19 +1270,20 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
     run = model_lab.train_in_process(config.PAIR_DATA_FILE, config.MODELS_DIR,
                                      log_file=config.MODEL_LAB_LOG_FILE)
     if isinstance(run, str):
-        raise Refused(f"The models could not be trained: {run}.", FIX_NOTHING)
+        raise Refused(f"The models could not be trained: {run.rstrip('.')}.", FIX_NOTHING)
     trained = {kind for kind, *_ in run.final_models}
     # A kind that did not train in the saved run either may stay that way
     failed = [kind for kind in model_lab.kinds_asked_for()
               if kind not in trained and kind not in models.not_trained]
     if failed:
-        why = "; ".join(run.not_trained.get(kind, f"{config.MODEL_NAMES[kind]} was not trained")
-                        for kind in failed)
-        raise Refused(f"No results were changed, because a model did not train: {why}.",
+        # Each reason is a whole sentence of its own
+        why = " ".join(run.not_trained.get(kind, f"{config.MODEL_NAMES[kind]} was not trained.")
+                       for kind in failed)
+        raise Refused(f"No results were changed, because a model did not train. {why}",
                       FIX_NOTHING)
     # The database may have been built again while the models trained
     if not (checked.built_at == model_lab.forecasts_belong_to(run.predictions_file)[1]
-            == pair_data_facts(config.PAIR_DATA_FILE)["built_at"]):
+            == pair_data_built_at(config.PAIR_DATA_FILE)):
         raise Refused("The pair database was built again while the models were training.")
     months = tuple(sorted({start for start, _ in models.views}))
     if (run.data_through, run.first_month, tuple(run.tested_months)) != (
@@ -1283,12 +1310,12 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
         Update | None: The updated run; None when no model changed.
 
     Raises:
-        Refused: If the results cannot be worked out, or an unchanged model's differ.
+        Refused: If the results cannot be worked out, an unchanged model's
+            differ, or another training replaced the forecasts meanwhile.
     """
     saved, pairs, before = checked.saved, checked.pairs, checked.saved.models
-    files = {kind: (file, digest) for kind, file, digest, *_ in before.final_models}
-    changed = tuple(kind for kind, file, digest, *_ in run.final_models
-                    if files.get(kind) != (file, digest))
+    files, trained = _final_files(before), _final_files(run)
+    changed = tuple(kind for kind in trained if files.get(kind) != trained[kind])
     if not changed:
         return None
     logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
@@ -1296,11 +1323,6 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     after = results_for(saved, pairs, run)
     if after is None:
         raise Refused("The new results could not be worked out; the log says why.", FIX_NOTHING)
-    same = [kind for kind in saved.kinds if kind not in changed]
-    where = results_difference(before, after, same)
-    if where:
-        raise Refused("The results of a model that did not change came out differently "
-                      f"({where}), so the saved results cannot be reproduced with today's code.")
     sweep = saved.sweep
     ranking = sweep.ranking_replays
     if ranking is not None and before.saved_model_kind in changed:
@@ -1314,6 +1336,15 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
         if ranking is None:
             raise Refused("The comparison of the two rankings could not be worked out again; "
                           "the log says why.", FIX_NOTHING)
+    # Everything above read the forecasts file, which every training replaces
+    if model_lab.forecasts_belong_to(run.predictions_file)[0] != trained:
+        raise Refused("The models were trained again by another command while this ran, so the "
+                      "new results may not be theirs.", FIX_WAIT)
+    same = [kind for kind in saved.kinds if kind not in changed]
+    where = results_difference(before, after, same)
+    if where:
+        raise Refused("The results of a model that did not change came out differently "
+                      f"({where}), so the saved results cannot be reproduced with today's code.")
     # Everything else is the saved run's own, K by days' four results among it
     return Update(changed=changed, sweep=replace(sweep, models=after, ranking_replays=ranking))
 
@@ -1713,10 +1744,13 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool) -> Ref
         Refused: The whole message.
     """
     command = "python3 -m kalshi_betting.backtest"
+    start = f" --start-date {saved.header['start_date']}" if saved is not None else ""
     parts = [str(refused), "Your saved backtest and its pages were not changed."]
     if refused.fix == FIX_FULL_RUN:
-        start = f" --start-date {saved.header['start_date']}" if saved is not None else ""
         parts.append(f"A full backtest is needed: {command}{start}")
+    elif refused.fix == FIX_AGAIN:
+        parts.append("Run this again. If it stops the same way, a full backtest is needed: "
+                     f"{command}{start}")
     elif refused.fix == FIX_REBUILD:
         # A name added to a list since is the one difference that is safe to accept
         added = saved is not None and saved.since != CodeSince()
@@ -1767,14 +1801,13 @@ def run(today: date | None = None) -> str:
                 raise Refused(f"This needs {config.NEW_MODELS_MIN_FREE_GB} GB of free disk space, "
                               f"and {free:.1f} GB is free. Free some, then run it again.",
                               FIX_NOTHING)
-            if kept.exists() and not holds_the_runs_forecasts(saved, kept):
-                kept.unlink()
             with log_step("Checking that today's code gives the saved results"):
                 checked = starting_checks(saved, root / config.DASHBOARD_FILENAME,
                                           config.PAIR_DATA_FILE, (live, kept))
             work.mkdir(exist_ok=True)
-            if not kept.exists():
+            if checked.forecasts != kept:
                 # Training puts a new file in the live one's place; this name keeps the old
+                kept.unlink(missing_ok=True)
                 os.link(checked.forecasts, kept)
             trained = True
             with log_step("Training the models that changed"):
@@ -1788,14 +1821,20 @@ def run(today: date | None = None) -> str:
             header = publish(checked, update, root, work, before, today or date.today())
     except Refused as refused:
         raise _with_advice(refused, saved, trained) from refused
-    except OSError as exc:
+    except Exception as exc:
         if (work / _RECORD_NAME).exists():
             # Stopped between two renames, so the pages may already be of both kinds
             raise Refused("The new results are ready, but not every file could be put in place "
                           f"({exc}). Run this again to finish.", FIX_NOTHING) from exc
-        # The disk filled up, say
-        raise _with_advice(Refused(f"A file could not be read or written ({exc}).", FIX_NOTHING),
-                           saved, trained) from exc
+        if isinstance(exc, OSError):
+            # The disk filled up, say
+            stopped = Refused(f"A file could not be read or written ({exc}).", FIX_NOTHING)
+        else:
+            logging.exception("The update stopped on an error none of its checks looks for")
+            # The error's name and first line, as the training writes them in its log
+            stopped = Refused(f"An unexpected error stopped it ({model_lab._one_line(exc)}); the "
+                              "log has the details.", FIX_AGAIN)
+        raise _with_advice(stopped, saved, trained) from exc
     done.append(f"{backtest._models_note(header)} The Backtest and Models tabs show the new "
                 "results.")
     if backtest._live_model_is_older(header, update.sweep):

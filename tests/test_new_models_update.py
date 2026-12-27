@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -648,6 +649,79 @@ def test_a_refusal_after_training_that_made_no_new_file_does_not(folder, monkeyp
     monkeypatch.setattr(nm, "bring_up_to_date", lambda *_: (_ for _ in ()).throw(
         nm.Refused("Something differs.")))
     assert "Trading tab" not in _refused(folder)
+
+
+@pytest.mark.parametrize("error", [RuntimeError("can't start new thread"), OSError(28, "No space")],
+                         ids=["unexpected", "full disk"])
+def test_a_training_that_cannot_even_start_is_refused(folder, monkeypatch, error):
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: (_ for _ in ()).throw(error))
+    said = _refused(folder)
+    assert str(error) in said
+    if not isinstance(error, OSError):
+        assert "Run this again. If it stops the same way, a full backtest is needed: " in said
+
+
+def test_forecasts_that_vanish_after_the_training_are_refused(folder, monkeypatch, caplog):
+    """An error none of the checks looks for still gives a plain message, with the rest in the log."""
+    def train(*args, **kwargs):
+        """Train, and lose the forecasts file."""
+        run = model_lab.train(*args, **kwargs)
+        run.predictions_file.unlink()
+        return run
+
+    fixture.give(monkeypatch, "neural_network")
+    monkeypatch.setattr(model_lab, "train_in_process", train)
+    said = _refused(folder)
+    assert "no forecasts file" in said and "The Trading tab now lists a new model file" in said
+    assert "Traceback" in caplog.text
+    # The saved run's own forecasts are still there under their second name
+    monkeypatch.setattr(model_lab, "train_in_process", model_lab.train)
+    assert "Neural network retrained" in nm.run(DAY)
+
+
+def test_a_forecasts_file_without_its_last_day_is_refused(folder):
+    """Where it is missing, not what it means, is all this can say: a full backtest settles it."""
+    path = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute("DELETE FROM meta WHERE key = 'data_through'")
+    conn.close()
+    said = _refused(folder)
+    assert "data_through" in said and "a full backtest is needed: " in said
+
+
+def test_a_second_name_that_holds_another_run_s_forecasts_is_replaced(folder, monkeypatch):
+    """Left by an update that was stopped before the last full backtest."""
+    kept = folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME
+    kept.parent.mkdir(exist_ok=True)
+    kept.write_text("another run's")
+    live = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+    ours = live.read_bytes()
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "train_again", _stop)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    assert kept.read_bytes() == ours
+
+
+def test_a_second_name_that_is_locked_is_never_deleted(folder, monkeypatch):
+    """After a try that stopped, the saved run's forecasts are nowhere else."""
+    fixture.give(monkeypatch, "neural_network")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "bring_up_to_date", _stop)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    kept = folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME
+    ours, real = kept.read_bytes(), sqlite3.connect
+    other = real(kept)
+    other.execute("BEGIN EXCLUSIVE")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(sqlite3, "connect", lambda *a, **k: real(*a, **{**k, "timeout": 0}))
+        said = _refused(folder)
+    other.close()
+    assert "locked" in said and said.endswith("Wait for it to finish, then run this again.")
+    assert kept.read_bytes() == ours
+    assert "Neural network retrained" in nm.run(DAY)
 
 
 def test_a_full_disk_leaves_everything_as_it_was(folder, monkeypatch):
