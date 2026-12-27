@@ -47,7 +47,7 @@ import shutil
 import sqlite3
 import time
 import zlib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -693,8 +693,8 @@ def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tup
             if pair_data_built_at(pair_data) != built_at:
                 raise Refused("The pair database was built again since the saved backtest.")
             return path, built_at
-        refusal = Refused("The models' forecasts on this computer belong to another run than "
-                          "the saved backtest.")
+        refusal = Refused("The saved backtest's forecasts are gone: the models on this computer "
+                          "were trained again after it, by another command.")
     raise refusal
 
 
@@ -1209,7 +1209,7 @@ class Checked:
 
 
 def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
-                    forecasts: Iterable[Path]) -> Checked:
+                    forecasts: Sequence[Path]) -> Checked:
     """
     Make every check that comes before any training. Nothing is changed.
 
@@ -1217,7 +1217,7 @@ def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
         saved (SavedRun): The saved backtest (load_saved_run, the first check).
         page_file (Path): The backtest page.
         pair_data (Path): The pair database.
-        forecasts (Iterable[Path]): Where the saved run's forecasts file may
+        forecasts (Sequence[Path]): Where the saved run's forecasts file may
             be, in order.
 
     Returns:
@@ -1235,7 +1235,12 @@ def starting_checks(saved: SavedRun, page_file: Path, pair_data: Path,
     kind = kind_to_check(saved)
     logging.info("Checking that the %s model's saved results come out the same today",
                  config.MODEL_NAMES[kind])
-    check_same_results(saved, pairs, found, kind)
+    try:
+        check_same_results(saved, pairs, found, kind)
+    except Refused:
+        # Another command may have trained the models during the check, which is then the reason
+        forecasts_of(saved, forecasts, pair_data)
+        raise
     with _reading_the_page():
         check_same_page_code(saved, page, kind)
     return Checked(saved=saved, page=page, pairs=pairs, forecasts=found, built_at=built_at)

@@ -466,11 +466,33 @@ def _edit(path: Path, statement: str) -> None:
     conn.close()
 
 
-def test_forecasts_of_another_training_are_refused(folder):
-    _edit(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME,
-          "UPDATE finals SET digest = 'other' WHERE kind = 'logit'")
-    refused = _refusal(folder)
-    assert "forecasts" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+@pytest.mark.parametrize("during", [False, True], ids=["before the checks", "during them"])
+def test_forecasts_another_training_replaced_are_said_to_be_gone(folder, monkeypatch, during):
+    """Never that today's code gives other results: nothing is known about that."""
+    ours = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
+    real = model_lab.run_from_file
+
+    def train():
+        """Leave another training's models and forecasts in the file."""
+        _edit(ours, "UPDATE finals SET digest = substr(digest, 1, 8) || hex(zeroblob(28)) "
+                    "WHERE kind = 'logit'")
+        _edit(ours, "UPDATE forecasts SET p = p / 2")
+
+    def read(*args, **kwargs):
+        """Read the file right after another command replaced it."""
+        train()
+        return real(*args, **kwargs)
+
+    if during:
+        monkeypatch.setattr(model_lab, "run_from_file", read)
+        with pytest.raises(nm.Refused) as caught:
+            _checks(folder)
+        refused = caught.value
+    else:
+        train()
+        refused = _refusal(folder)
+    assert "forecasts are gone" in str(refused) and "trained again" in str(refused)
+    assert refused.fix == nm.FIX_FULL_RUN
 
 
 @pytest.mark.parametrize("damage, says", [
@@ -481,7 +503,7 @@ def test_forecasts_of_another_training_are_refused(folder):
 def test_forecasts_that_cannot_be_read_are_refused_with_the_reason(folder, damage, says):
     damage(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME)
     refused = _refusal(folder)
-    assert says in str(refused) and "another run" not in str(refused)
+    assert says in str(refused) and "trained again" not in str(refused)
     assert refused.fix == nm.FIX_FULL_RUN
 
 
