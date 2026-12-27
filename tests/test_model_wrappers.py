@@ -651,8 +651,8 @@ def test_every_stored_column_is_read_or_left_out_on_purpose():
         "break_even", "a_width", "b_width", *(f"mid_spread_chg_{suffix}" for suffix in _WINDOWS),
         # The same in every row a model learns from
         "buyable", "ladder",
-        # Handed on as stored, and only when a switch names them (the next test)
-        *pair_features.EXTRA_INPUT_COLUMNS}
+        # Handed on as stored (the next test)
+        *pair_features.KEPT_AS_STORED_COLUMNS}
     labels = {name for name in _STORED if "_cat_" in name or "_tag_" in name}
     rows, needed = _stored(2), set()
     for name in set(_STORED) - labels:

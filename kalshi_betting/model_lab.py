@@ -123,13 +123,9 @@ Notes:
       hour), less each one-hot column (one Kalshi category or tag on one
       contract) that its pairs carry on fewer than
       config.MODEL_MIN_ONEHOT_EVENTS event groups. Each model keeps its own
-      list. Values are read as 32-bit floats; an empty value is NaN.
-    - Extra columns (config.MODEL_EXTRA_INPUTS, off as shipped). The columns
-      pair_features.EXTRA_INPUT_COLUMNS lists (net buying, the pace of the
-      question's other deadlines, the kind of event and who decides it) are
-      left out of every model's list while it is off. While it is on they are
-      in it, except that a kind of event or decider found on fewer than
-      config.MODEL_MIN_ONEHOT_EVENTS event groups is left out like a tag.
+      list. A column for a kind of event, or for who decides it, is also
+      left out when fewer event groups than that have it. Values are read as
+      32-bit floats; an empty value is NaN.
     - The monthly k. monthly_k is its one definition. It reads every hour a
       pair of the month's training could be bought in, before the sampling
       above and with the calibration pairs in, and weights each hour 1 / the
@@ -156,10 +152,11 @@ Notes:
       the kept-back groups support.
     - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, on as shipped). Each
       model's first step, model_wrappers.ReshapedInputs, turns the columns
-      above into config.MODEL_RESHAPED_COLUMNS and hands on any extra
-      column as it is stored. It learns its category and
-      tag scores from the rows its model learns from, never from those kept
-      back to calibrate it. The training rows, the columns a model file lists
+      above into config.MODEL_RESHAPED_COLUMNS and hands on those
+      pair_features.KEPT_AS_STORED_COLUMNS lists (net buying, the pace of the
+      question's other deadlines, the kind of event and who decides it) as
+      they are stored. It learns its category and tag scores from the rows
+      its model learns from, never from those kept back to calibrate it. The training rows, the columns a model file lists
       and the outcome are the same as without it.
     - The average (config.MODEL_EQUAL_AVERAGE, off as shipped). It learns
       nothing itself: each month its forecast of a row is the average of the
@@ -761,7 +758,6 @@ class _Constants:
         sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
         equal_average (bool): config.MODEL_EQUAL_AVERAGE.
         reshaped_inputs (bool): config.MODEL_RESHAPED_INPUTS.
-        extra_inputs (bool): config.MODEL_EXTRA_INPUTS.
     """
     settle_days: int
     max_rows: int
@@ -790,7 +786,6 @@ class _Constants:
     sized_params: dict
     equal_average: bool
     reshaped_inputs: bool
-    extra_inputs: bool
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -812,8 +807,7 @@ class _Constants:
         return config.model_training_changes(
             price_start=self.price_start, calibration=self.calibration,
             sized_to_events=self.sized_to_events, equal_average=self.equal_average,
-            reshaped_inputs=self.reshaped_inputs, extra_inputs=self.extra_inputs,
-            row_weights=self.row_weights)
+            reshaped_inputs=self.reshaped_inputs, row_weights=self.row_weights)
 
 
 def kinds_asked_for() -> tuple[str, ...]:
@@ -847,9 +841,9 @@ def _constants_now() -> _Constants:
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
             not a whole number of rows, MODEL_PRICE_START,
-            MODEL_SIZED_TO_EVENTS, MODEL_EQUAL_AVERAGE,
-            MODEL_RESHAPED_INPUTS or MODEL_EXTRA_INPUTS is not True or
-            False, or MODEL_CALIBRATION is not one of its choices.
+            MODEL_SIZED_TO_EVENTS, MODEL_EQUAL_AVERAGE or
+            MODEL_RESHAPED_INPUTS is not True or False, or
+            MODEL_CALIBRATION is not one of its choices.
     """
     settings = {}
     for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS"):
@@ -878,8 +872,7 @@ def _constants_now() -> _Constants:
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
         sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
-        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS,
-        extra_inputs=config.MODEL_EXTRA_INPUTS)
+        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -902,8 +895,7 @@ def _constants_now() -> _Constants:
         raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
                          f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
                          f"got {config.MODEL_ROW_WEIGHTS!r}")
-    for name in ("price_start", "sized_to_events", "equal_average", "reshaped_inputs",
-                 "extra_inputs"):
+    for name in ("price_start", "sized_to_events", "equal_average", "reshaped_inputs"):
         value = getattr(constants, name)
         if not isinstance(value, bool):
             raise ValueError(f"config.MODEL_{name.upper()} must be True or False, got {value!r}")
@@ -1864,12 +1856,10 @@ def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
     A pair trains the model when its later stated deadline plus the settle
     days falls before the cutoff and both its contracts had settled before
     the cutoff's first moment (00:00 UTC). A one-hot column is kept when the
-    training pairs carry it on at least min_onehot_events groups. The extra
-    columns (pair_features.EXTRA_INPUT_COLUMNS) are kept only while
-    extra_inputs is on, and those that say what kind of event it is and who
-    decides it then follow the one-hot columns' rule. The training groups are
-    put in order of their newest later deadline (ties by group name, the
-    later name first), and the newest are kept back until they hold
+    training pairs carry it on at least min_onehot_events groups, and so is a
+    column that says what kind of event it is or who decides it. The training
+    groups are put in order of their newest later deadline (ties by group name,
+    the later name first), and the newest are kept back until they hold
     calibration_share of the training pairs and min_calibration_events
     groups; when that takes more groups than the rest, nothing is kept back.
 
@@ -1890,17 +1880,13 @@ def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
     for index in late:
         dropped[db.outcome[index]] += 1
     groups = db.group[pairs]
-    # The other snapshot columns, ladder and gap_days are always kept. An extra
-    # fact about the pair (its event's type or decider) is 0 or 1, as a one-hot
-    # column is: found on one event alone, either would tell a model that
-    # event's result
+    # The hourly columns, ladder and gap_days are always kept. An event's type or
+    # decider is 0 or 1, as a one-hot column is: found on one event alone, either
+    # would tell a model that event's result
     fixed_width = len(pair_features.SNAPSHOT_COLUMNS) + len(pair_features.PAIR_INPUT_COLUMNS)
-    extra = pair_features.EXTRA_INPUT_COLUMNS
-    marks = set(extra) & set(pair_features.PAIR_INPUT_COLUMNS)
+    marks = set(pair_features.PAIR_INPUT_COLUMNS) & set(pair_features.KEPT_AS_STORED_COLUMNS)
     keep = []
     for place, name in enumerate(db.columns):
-        if name in extra and not constants.extra_inputs:
-            continue
         if place < fixed_width and name not in marks:
             keep.append(place)
             continue
@@ -2655,8 +2641,9 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
     step of the first two, and the check that stops the third's neural
     network. So each names the bounds a chance is held within before it
     becomes one. The last, reshaped inputs, names the numbers its first step
-    uses, the columns it makes and XGBoost's limits on them. Extra inputs
-    need no entry: every key and file lists the columns the model reads.
+    uses, the columns it makes and XGBoost's limits on them. The columns a
+    model reads from the pair database need no entry: every key and file lists
+    them.
 
     Args:
         training (_TrainingSet): Its training rows.
@@ -2772,9 +2759,9 @@ def _change_text(model: Any) -> str:
     Returns:
         str: e.g. ", starts from the price (k 0.812, level -0.05, share 23%,
             fitted on 41 events)" or ", on every event (level +0.10, slope
-            0.85, fitted on 205 events)", after ", reads 46 reshaped columns"
-            (more with extra columns) for one whose inputs are reshaped; empty for a model with no
-            such step.
+            0.85, fitted on 205 events)", after ", reads 60 reshaped columns"
+            for one whose inputs are reshaped; empty for a model with no such
+            step.
     """
     from . import model_wrappers
     first = getattr(_base_model(model), "named_steps", {}).get("reshape")
@@ -2937,11 +2924,11 @@ def _reshaped_names(columns: tuple[str, ...]) -> tuple[str, ...]:
         columns (tuple[str, ...]): The pair database's columns its rows hold.
 
     Returns:
-        tuple[str, ...]: config.MODEL_RESHAPED_COLUMNS, then each extra column
-            (pair_features.EXTRA_INPUT_COLUMNS) that is among columns.
+        tuple[str, ...]: config.MODEL_RESHAPED_COLUMNS, then each of
+            pair_features.KEPT_AS_STORED_COLUMNS that is among columns.
     """
     return (*config.MODEL_RESHAPED_COLUMNS,
-            *(name for name in pair_features.EXTRA_INPUT_COLUMNS if name in columns))
+            *(name for name in pair_features.KEPT_AS_STORED_COLUMNS if name in columns))
 
 
 def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any:

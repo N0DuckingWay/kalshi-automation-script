@@ -1314,9 +1314,9 @@ class TestLowerSections:
             ["Column", "What it holds"], *([name, config.MODEL_RESHAPED_COLUMNS[name]]
                                            for name in ("price_odds", "b_pickup", "tag_score"))]
 
-    def test_an_extra_column_beside_reshaped_ones_is_explained(self, tmp_path):
+    def test_a_column_kept_as_stored_beside_reshaped_ones_is_explained(self, tmp_path):
         results = fx.model_results(saved="band")
-        results.changes = ("reshaped_inputs", "extra_inputs")
+        results.changes = ("reshaped_inputs",)
         results.importance = {"logit": (("type_ipo", 0.6), ("price_odds", 0.3),
                                         ("net_buying_diff_1w", 0.1))}
         assert not backtester.model_results_problems(results)
@@ -1989,7 +1989,6 @@ class TestTrainingChoices:
             ["Calibrated on", "Newest events", "Newest events"],
             ["Model settings", "Standard", "Standard"],
             ["Input columns", "As stored", "As stored"],
-            ["Extra columns", "Off", "Off"],
             ["Training rows", "Every hour equal", "Every hour equal"],
             ["Average of the four", "Off", "Off"]]
         assert _STALE not in _visible_text(pages["band"])
@@ -2000,7 +1999,6 @@ class TestTrainingChoices:
         ("MODEL_ROW_WEIGHTS", "pair_planned", "Training rows", "Every hour equal",
          "One vote a pair"),
         ("MODEL_RESHAPED_INPUTS", True, "Input columns", "As stored", "Reshaped"),
-        ("MODEL_EXTRA_INPUTS", True, "Extra columns", "Off", "On"),
         ("MODEL_EQUAL_AVERAGE", True, "Average of the four", "Off", "On")])
     def test_each_setting_changed_since_is_shown_and_warned_about(
             self, tmp_path, monkeypatch, name, value, row, then, now):

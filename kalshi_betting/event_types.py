@@ -8,7 +8,7 @@ Purpose:
     becoming law, an appointment, a resignation and so on) and who decides
     when it happens: one person or company, a group that has to vote or
     agree, or no one. Each answer is a 0 or 1 column of the pair database
-    that the forecasting models may read.
+    that the forecasting models read.
 
     The answers come from fixed rules on the words of Kalshi's own titles,
     so nobody labels anything by hand: a market Kalshi lists tomorrow is

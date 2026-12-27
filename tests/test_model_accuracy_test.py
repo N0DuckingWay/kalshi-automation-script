@@ -96,15 +96,15 @@ def test_the_versions_are_today_all_together_and_each_alone():
     assert versions["together"].settings == {
         "price_start": True, "calibration": "all_events", "sized_to_events": True}
     # Each is exactly one of the bot's own switches, turned on
-    base = replace(model_lab._constants_now(), reshaped_inputs=False, extra_inputs=False)
+    base = replace(model_lab._constants_now(), reshaped_inputs=False)
     on = [replace(base, **version.settings).changes for version in versions.values()]
     # The average trains nothing: it has a try of its own. No version changes how the
     # inputs are read: each reads them as config.py says
     names = tuple(name for name in config.MODEL_CHANGES
-                  if name not in ("equal_average", "reshaped_inputs", "extra_inputs"))
+                  if name not in ("equal_average", "reshaped_inputs"))
     assert on == [(), names, *((name,) for name in names)]
-    assert all(getattr(replace(base, **{name: True}, **version.settings), name)
-               for name in ("reshaped_inputs", "extra_inputs") for version in versions.values())
+    assert all(replace(base, reshaped_inputs=True, **version.settings).reshaped_inputs
+               for version in versions.values())
 
 
 def test_only_the_deciding_model_has_more_than_one_seed():
@@ -265,7 +265,7 @@ def test_a_try_is_named_by_every_saved_rule_that_picks_the_purchases():
 @pytest.mark.parametrize("name, value", [
     ("MODEL_LAST_STEP_PULL", 4.0), ("MODEL_LEAST_SLOPE", 0.3),
     ("MODEL_PROBABILITY_BOUNDS", (0.01, 0.99)), ("MODEL_SEED", 7),
-    ("MODEL_RESHAPED_INPUTS", False), ("MODEL_EXTRA_INPUTS", True)])
+    ("MODEL_RESHAPED_INPUTS", False)])
 def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, value):
     """The last step's numbers too, which training reads for itself from config.py."""
     def facts() -> dict:
@@ -281,9 +281,9 @@ def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, va
     assert facts() != before
 
 
-def test_a_try_names_what_its_models_read_only_when_it_is_changed(monkeypatch):
-    """A try kept without reshaped inputs or extra columns stays the same try, and with them
-    each of their numbers and each column names it."""
+def test_a_try_names_what_its_models_read(monkeypatch, tmp_path):
+    """Reshaped inputs name a try only when they are on, by each of their numbers. The columns
+    kept as stored always name it, so a try from before models read them is another."""
     def facts() -> dict:
         """The main try's facts with config.py as it is now."""
         return script.try_facts("main", script.Inputs(
@@ -297,12 +297,15 @@ def test_a_try_names_what_its_models_read_only_when_it_is_changed(monkeypatch):
     assert before == json.loads(json.dumps(before))
     monkeypatch.setattr(config, "MODEL_RESHAPE_SCORE_PULL", 10)
     assert facts() != before
-    monkeypatch.setattr(config, "MODEL_EXTRA_INPUTS", False)
-    before = facts()
-    assert "extra" not in json.dumps(before)
-    monkeypatch.setattr(config, "MODEL_EXTRA_INPUTS", True)
-    assert facts()["extra_inputs"] == list(pair_features.EXTRA_INPUT_COLUMNS)
-    assert facts()["training"] != before["training"]
+    now = facts()
+    assert now["kept_as_stored"] == list(pair_features.KEPT_AS_STORED_COLUMNS)
+    # Models that read none of them, or one fewer, used up another try
+    used = script.count_tries(tmp_path, now)
+    without = {name: value for name, value in now.items() if name != "kept_as_stored"}
+    assert script.count_tries(tmp_path, without) == used + 1
+    monkeypatch.setattr(pair_features, "KEPT_AS_STORED_COLUMNS",
+                        pair_features.KEPT_AS_STORED_COLUMNS[:-1])
+    assert script.count_tries(tmp_path, facts()) == used + 2
 
 
 def test_the_same_try_again_is_not_another(tmp_path):
@@ -697,7 +700,7 @@ def test_other_saved_rules_are_another_try_and_no_report_names_them(files, avera
     folder, other = tmp_path / "again", tmp_path / "live_defaults.json"
     shutil.copytree(average_run, folder)
     # Values so odd that no score is likely to be one of them
-    rules = {**_RULES, "interval_discount": 0.2173, "spread_band": (0.0219, 0.6131),
+    rules = {**_RULES, "interval_discount": 0.2173, "spread_band": (0.0837, 0.6131),
              "buy_min_days_to_close": 3, "exclude_categories": ("Economics", "Zebras"),
              "exclude_tags": ("Okapis",)}
     with monkeypatch.context() as patcher:
@@ -722,7 +725,7 @@ def test_other_saved_rules_are_another_try_and_no_report_names_them(files, avera
     assert kept == json.loads((folder / "tries.json").read_text())[-1]["saved_rules"]
     assert kept["one_k"] == 0.2173 and kept["excluded_categories"] == ["Economics", "Zebras"]
     # The k and the band's two ends as a report could show them: as they are, rounded or in percent
-    shown = {told for value in (0.2173, 0.0219, 0.6131)
+    shown = {told for value in (0.2173, 0.0837, 0.6131)
              for told in (f"{value:.4f}", f"{value:.3f}", f"{value:.2%}", f"{value:.1%}")}
     reports = {path.name: path.read_text() for path in folder.glob("*.md")}
     assert set(reports) == {"main_try.md", "average.md", "blend.md", "new_events.md"}
