@@ -846,9 +846,28 @@ def test_a_refusal_after_training_that_made_no_new_file_does_not(folder, monkeyp
 def test_a_training_that_cannot_even_start_is_refused(folder, monkeypatch, error):
     monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: (_ for _ in ()).throw(error))
     said = _refused(folder)
-    assert str(error) in said
+    assert str(error) in said and "First delete" not in said
     if not isinstance(error, OSError):
         assert "Run this again. If it stops the same way, a full backtest is needed: " in said
+
+
+@pytest.mark.parametrize("kept, fix", [
+    (0.5, "A full backtest is needed: "), (1.0, "Run this again. If it stops the same way, ")],
+    ids=["found by the checks", "found by the training"])
+def test_a_damaged_forecasts_file_has_to_be_deleted_first(folder, monkeypatch, kept, fix):
+    """Every training starts from a copy of it, a full backtest's too, and stops where this one did."""
+    path = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+    whole = bytearray(path.read_bytes())
+    # A page in the middle, which no check before the training reads
+    page = len(whole) // 4096 // 3 * 4096
+    whole[page:page + 4096] = bytes(4096)
+    path.write_bytes(bytes(whole[:int(len(whole) * kept)]))
+    # What the separate process that trains hands back
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: (
+        "the training failed: DatabaseError: database disk image is malformed"))
+    said = _refused(folder)
+    assert "malformed" in said
+    assert "First delete models/predictions.sqlite: it is damaged" in said and fix in said
 
 
 def test_forecasts_that_vanish_after_the_training_are_refused(folder, monkeypatch, caplog):

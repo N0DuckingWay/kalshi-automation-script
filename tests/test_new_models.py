@@ -505,13 +505,10 @@ def test_forecasts_another_training_replaced_are_said_to_be_gone(folder, monkeyp
     (lambda path: path.write_bytes(b"not a database"), "not a database")],
     ids=["missing", "cut short", "damaged"])
 def test_forecasts_that_cannot_be_read_are_refused_with_the_reason(folder, damage, says):
-    path = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
-    damage(path)
+    damage(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME)
     refused = _refusal(folder)
     assert says in str(refused) and "trained again" not in str(refused)
     assert refused.fix == nm.FIX_FULL_RUN
-    # The full backtest would train from a copy of a damaged one
-    assert ("Delete models/predictions.sqlite first" in str(refused)) == path.exists()
 
 
 @pytest.mark.parametrize("name", [
@@ -529,7 +526,7 @@ def test_a_file_another_program_has_locked_is_waited_for(folder, monkeypatch, na
             _checks(folder)
     finally:
         other.close()
-    assert refused.value.fix == nm.FIX_WAIT and "Delete" not in str(refused.value)
+    assert refused.value.fix == nm.FIX_WAIT
 
 
 def test_a_locked_file_is_waited_for_whatever_the_other_one_holds(folder, monkeypatch):
@@ -576,7 +573,6 @@ def test_another_pair_database_is_refused(folder, change, says):
     change(folder / config.PAIR_DATA_FILENAME)
     refused = _refusal(folder)
     assert says in str(refused) and refused.fix == nm.FIX_FULL_RUN
-    assert "Delete" not in str(refused)
 
 
 # Why each module the simulator imports is left out of the check of its code
@@ -1250,18 +1246,14 @@ def test_a_training_that_fails_is_told_with_its_reason(folder, monkeypatch):
     assert str(_refused_after_training(folder)).endswith("the training failed: disk.")
 
 
-@pytest.mark.parametrize("name, says, fix", [
-    (f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}",
-     "Delete models/predictions.sqlite first", nm.FIX_AGAIN),
-    (config.PAIR_DATA_FILENAME, "The pair database is damaged", nm.FIX_FULL_RUN),
-    (None, "malformed)", nm.FIX_NOTHING)], ids=["forecasts", "pair database", "neither"])
+@pytest.mark.parametrize("damaged", [True, False], ids=["a damaged database", "a whole one"])
 @pytest.mark.parametrize("every", [True, False], ids=["the whole training", "one model"])
-def test_a_damaged_page_only_the_training_reads_is_told_with_its_remedy(
-        folder, full_run, monkeypatch, name, says, fix, every):
-    """A new training starts from a copy of the forecasts file; only a full backtest makes a new database."""
+def test_a_pair_database_only_the_training_finds_damaged_asks_for_a_full_run(
+        folder, full_run, monkeypatch, damaged, every):
+    """It makes a new database; no other way of failing to train is put right by it."""
     checked = _checked_run(folder, full_run.inputs)
-    if name is not None:
-        path = folder / name
+    if damaged:
+        path = config.PAIR_DATA_FILE
         whole = bytearray(path.read_bytes())
         # One page in the middle; the first pages, which say what the file holds, stay as they are
         page = len(whole) // 4096 // 2 * 4096
@@ -1273,8 +1265,9 @@ def test_a_damaged_page_only_the_training_reads_is_told_with_its_remedy(
     monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: run)
     with pytest.raises(nm.Refused) as refused:
         nm.train_again(checked)
-    assert why in str(refused.value) and says in str(refused.value)
-    assert refused.value.fix == fix
+    assert why in str(refused.value)
+    assert ("The pair database is damaged." in str(refused.value)) == damaged
+    assert refused.value.fix == (nm.FIX_FULL_RUN if damaged else nm.FIX_NOTHING)
 
 
 def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):

@@ -680,21 +680,6 @@ def _damaged(path: Path) -> bool:
         return True
 
 
-def _delete_first() -> str:
-    """
-    Tell the reader to delete the forecasts file, when it is damaged.
-
-    Returns:
-        str: The sentence, after a space; "" when the file is not damaged.
-            A full backtest needs it too: every training starts from a copy
-            of the file, damage included.
-    """
-    if not _damaged(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME):
-        return ""
-    return (f" Delete {config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME} first: it is "
-            "damaged, and every training would start from a copy of it.")
-
-
 def _unreadable(what: str, exc: Exception) -> Refused:
     """
     Refuse for a SQLite file that cannot be read.
@@ -708,9 +693,7 @@ def _unreadable(what: str, exc: Exception) -> Refused:
             damaged, so waiting is enough.
     """
     locked = getattr(exc.__cause__ or exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
-    if locked:
-        return Refused(f"{what} cannot be read: {exc}.", FIX_WAIT)
-    return Refused(f"{what} cannot be read: {exc}.{_delete_first()}")
+    return Refused(f"{what} cannot be read: {exc}.", FIX_WAIT if locked else FIX_FULL_RUN)
 
 
 def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tuple[Path, str]:
@@ -1357,23 +1340,19 @@ class Update:
 
 def _not_trained(why: str) -> Refused:
     """
-    Refuse for models that did not train, with what to do when a damaged file is the reason.
+    Refuse for models that did not train.
 
-    The checks before the training read little of either file, so the
-    training can be the first to meet the damage.
+    The checks before the training read little of the pair database, so the
+    training can be the first to find it damaged.
 
     Args:
         why (str): What failed, in whole sentences.
 
     Returns:
-        Refused: The refusal.
+        Refused: The refusal. A full backtest makes a new pair database, and
+            puts right no other failure.
     """
-    delete = _delete_first()
-    if delete:
-        # The saved run's own forecasts passed the checks, and stay under their second name
-        return Refused(why + delete, FIX_AGAIN)
     if _damaged(config.PAIR_DATA_FILE):
-        # Which a full backtest makes anew
         return Refused(f"{why} The pair database is damaged.")
     return Refused(why, FIX_NOTHING)
 
@@ -1966,6 +1945,13 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
         start = f" --start-date {header['start_date']}"
     parts = [str(refused), " ".join([*done, "Nothing else was changed."]) if done
              else "Your saved backtest and its pages were not changed."]
+    if refused.fix not in (FIX_REBUILD, FIX_WAIT) and _damaged(
+            config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME):
+        # Whatever stopped this one, the next training would stop here
+        parts.append(f"First delete {config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}: "
+                     "it is damaged, and every training starts from a copy of it.")
+        if refused.fix == FIX_NOTHING:
+            refused = Refused(str(refused), FIX_AGAIN)
     if refused.fix == FIX_FULL_RUN:
         parts.append(f"A full backtest is needed: {command}{start}")
     elif refused.fix == FIX_AGAIN:
