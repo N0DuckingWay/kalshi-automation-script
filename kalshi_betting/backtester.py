@@ -528,7 +528,9 @@ Notes:
     candle cache by _fill_candle_cache, each market with the request
     _candle_request builds for the backtest's own fetch too, so a later
     backtest from config.PAIR_DATA_START_DATE or after reads them from the
-    cache.
+    cache. Its contracts' trades are fetched into the trades cache by
+    _fill_trades_cache, which the pair database needs to say which side was
+    being bought; a contract whose trades are not known in full gets none.
 
     Time-series pairs buy YES on the earlier-closing contract (market A) and
     NO on the later one (market B) — scanner.leg_sides is the only source of
@@ -13500,6 +13502,81 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
     return frozenset(empty)
 
 
+def _fill_trades_cache(hist_client: Any, settled: Mapping[str, int | None]) -> int:
+    """
+    Fetch the trades of every settled market whose trades are not cached yet.
+
+    The pair database reads each contract's trades to say which side was
+    being bought (pair_features.trade_history). potential_pairs calls this
+    before the writer reads them back one contract at a time, so the writer
+    never asks Kalshi.
+
+    The market's full record comes first (market_details.load_market_details),
+    because its total volume is what proves that every trade was read:
+    market_details.load_market_trades caches a market's trades only when they
+    add up to it. The markets are then read on CANDLESTICK_FETCH_MAX_WORKERS
+    threads. A market that cannot be read to its end is not cached, so the
+    writer finds no trades for it and leaves its net buying empty.
+
+    Args:
+        hist_client (Any): Historical KalshiClient.
+        settled (Mapping[str, int | None]): Each contract's ticker to when it
+            settled, in Unix seconds (None when not known).
+
+    Returns:
+        int: How many of the markets still have no cached trades.
+
+    Raises:
+        Exception: Whatever a worker raises that is not a failed request (a
+            defect: load_market_trades turns a failed request into None).
+    """
+    missing = [ticker for ticker in sorted(settled) if not market_details.trades_cached(ticker)]
+    if not missing:
+        return 0
+    logging.info("Pair database list: reading the trades of %d markets not cached yet (%d are)",
+                 len(missing), len(settled) - len(missing))
+    details = market_details.load_market_details(hist_client, missing, full=frozenset(missing))
+    # Trades made before this moment are on Kalshi's archive endpoint
+    cutoff_ts = market_details.read_trades_cutoff(hist_client)
+
+    def read(ticker: str) -> None:
+        """
+        Fetch one market's trades into the cache, asking the likelier endpoint first.
+
+        Args:
+            ticker (str): The market.
+        """
+        settled_ts = settled[ticker]
+        market_details.load_market_trades(
+            hist_client, ticker,
+            settled_before_trades_cutoff=(cutoff_ts is None or settled_ts is None
+                                          or settled_ts < cutoff_ts),
+            volume_fp=(details.get(ticker) or {}).get("volume_fp"))
+
+    # A progress line at about every tenth of the markets
+    step = max(1, len(missing) // 10)
+    with ThreadPoolExecutor(max_workers=CANDLESTICK_FETCH_MAX_WORKERS) as pool:
+        futures = [pool.submit(read, ticker) for ticker in missing]
+        try:
+            for done, future in enumerate(as_completed(futures), start=1):
+                future.result()
+                if done % step == 0 and done < len(missing):
+                    logging.info("  Pair database list: trades progress: %d / %d",
+                                 done, len(missing))
+        except BaseException:
+            # Without this the executor's exit would work through every
+            # still-queued market before the error reached the caller
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    unread = [ticker for ticker in missing if not market_details.trades_cached(ticker)]
+    if unread:
+        logging.warning(
+            "Pair database list: the trades of %d of %d markets are not known in full (first: "
+            "%s), so their net buying is left empty; they are asked for again next run",
+            len(unread), len(settled), unread[0])
+    return len(unread)
+
+
 # ─── Main backtest loop ───────────────────────────────────────────────────────
 
 @dataclass
@@ -15165,8 +15242,8 @@ class PotentialPairList:
     """
     The pair database's list of potential pairs, with what the database writer needs beside it.
 
-    potential_pairs builds it; pair_db.write_pair_data takes its four
-    fields (pairs, candles_for, provenance and data_through).
+    potential_pairs builds it; pair_db.write_pair_data takes its five
+    fields (pairs, candles_for, trades_for, provenance and data_through).
 
     Attributes:
         pairs (tuple[PotentialPair, ...]): Every potential time-series pair
@@ -15178,6 +15255,10 @@ class PotentialPairList:
             filled: the candle dicts historical.fetch_candlesticks stores
             (with "yes_bid_close" and "open_interest"), or None when it has
             none or they cannot be read.
+        trades_for (Callable[[str], list[tuple] | None]): Reads one
+            contract's trades back from the trades cache the build filled:
+            the tuples market_details.load_market_trades gives, or None when
+            they are not known in full.
         provenance (dict[str, str | int]): The facts about the market data
             the pairs were found in, keyed by exactly
             pair_db.PROVENANCE_KEYS, in the forms pair_db.META_KEYS gives.
@@ -15186,6 +15267,7 @@ class PotentialPairList:
     """
     pairs: tuple[PotentialPair, ...]
     candles_for: Callable[[str], list[dict] | None]
+    trades_for: Callable[[str], list[tuple] | None]
     provenance: dict
     data_through: date
 
@@ -15302,7 +15384,7 @@ def _potential_leg(m: dict) -> PotentialLeg | None:
 def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
                     latest_data: bool = False) -> PotentialPairList:
     """
-    Build the pair database's list of every potential time-series pair, and fill its candle cache.
+    Build the pair database's list of every potential time-series pair, and fill its two caches.
 
     The list pair_db.write_pair_data builds the pair database from. It reads
     every market settled since config.PAIR_DATA_START_DATE and finds pairs
@@ -15332,7 +15414,10 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
     hour) to one day past its recorded close, routed by the corpus's
     archive cutoff. The candles are not kept; the candles_for reader this
     returns reads one contract's back at a time, and answers None, with no
-    request, for a contract the fill got no candles for.
+    request, for a contract the fill got no candles for. The trades cache is
+    filled the same way (_fill_trades_cache), whatever use_cache says: a
+    settled market trades no more and a cached file always holds every
+    trade, so only the markets without one are asked for.
 
     data_through is the UTC day the corpus was put together (its
     assembled_at), or, when the corpus does not record that, the UTC day
@@ -15348,7 +15433,7 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
             instead of using it as it is; needs use_cache.
 
     Returns:
-        PotentialPairList: The pairs, the candle reader, the provenance
+        PotentialPairList: The pairs, the two readers, the provenance
             facts for the database's meta table and data_through.
 
     Raises:
@@ -15437,6 +15522,7 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         request = _candle_request(ticker, legs[ticker][0], window_open_ts, cutoff_ts)
         if request is not None:
             requests[ticker] = request
+    settled = {ticker: legs[ticker][1].settlement_ts for ticker in needed}
     del legs
     started = time.monotonic()
     # The tickers the fill got no candles for, so candles_for never asks
@@ -15449,6 +15535,25 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         "no candles (none served, or no close time to end a request at)",
         len(needed), time.monotonic() - started, candle_failures,
     )
+    started = time.monotonic()
+    without_trades = _fill_trades_cache(hist_client, settled)
+    logging.info("Pair database list: trades cached for %d of %d markets, in %.0f s",
+                 len(settled) - without_trades, len(settled), time.monotonic() - started)
+
+    def trades_for(ticker: str) -> list[tuple] | None:
+        """
+        Read one contract's trades back from the trades cache, never asking Kalshi.
+
+        Args:
+            ticker (str): The contract's ticker.
+
+        Returns:
+            list[tuple] | None: Its trades, oldest first, or None when they
+                are not cached, so not known in full.
+        """
+        # With no client only the cache is read, so the endpoint does not matter
+        read = market_details.load_market_trades(None, ticker, settled_before_trades_cutoff=True)
+        return None if read is None else read[0]
 
     def candles_for(ticker: str) -> list[dict] | None:
         """
@@ -15501,7 +15606,7 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         "potential_pairs": len(pairs),
         "candle_fill_failures": candle_failures,
     }
-    return PotentialPairList(pairs=pairs, candles_for=candles_for,
+    return PotentialPairList(pairs=pairs, candles_for=candles_for, trades_for=trades_for,
                              provenance=provenance, data_through=data_through)
 
 

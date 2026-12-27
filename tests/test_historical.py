@@ -6848,6 +6848,72 @@ def _bid_candle(ts: int, yes_ask, no_ask) -> dict:
     return {"ts": ts, "yes_ask_close": yes_ask, "no_ask_close": no_ask}
 
 
+class TestRecentTrades:
+    """recent_trades reads one open market's trades over a window for live model
+    scoring: every page, each trade once, oldest first, never cached. Whatever
+    leaves the list incomplete gives None and one WARNING, never a part of it."""
+
+    @staticmethod
+    def _raw(number: int, *, side: str = "yes", **changes) -> dict:
+        """One trade as Kalshi's live list gives it, `number` seconds after midnight."""
+        return {"trade_id": f"t{number}", "count_fp": "2.50",
+                "created_time": f"2026-12-01T00:00:{number:02d}.250000Z",
+                "yes_price_dollars": "0.3000", "no_price_dollars": "0.7000",
+                "taker_outcome_side": side, **changes}
+
+    @staticmethod
+    def _read(monkeypatch, *replies):
+        """Read the window [100, 200] with these replies, one a request."""
+        endpoint = MagicMock(side_effect=[
+            r if isinstance(r, BaseException) else _raw_resp(r) for r in replies])
+        monkeypatch.setattr(historical, "_signed_raw_get", endpoint)
+        monkeypatch.setattr(historical.time, "sleep", lambda _seconds: None)
+        return historical.recent_trades(MagicMock(), "T1", 100, 200), endpoint
+
+    def test_every_page_oldest_first_and_each_trade_once(self, monkeypatch):
+        got, endpoint = self._read(
+            monkeypatch,
+            {"trades": [self._raw(9), self._raw(5, side="no")], "cursor": "next"},
+            {"trades": [self._raw(5, side="no"), self._raw(1)], "cursor": ""})
+        start = 1_796_083_200_000
+        assert got == [(start + 1_250, 0.3, 2.5, "yes"), (start + 5_250, 0.3, 2.5, "no"),
+                       (start + 9_250, 0.3, 2.5, "yes")]
+        first, second = (call.kwargs for call in endpoint.call_args_list)
+        assert (first["ticker"], first["min_ts"], first["max_ts"]) == ("T1", 100, 200)
+        assert first.get("cursor") is None and second["cursor"] == "next"
+        assert endpoint.call_args_list[0].args[1].endswith("/markets/trades")
+
+    def test_no_trades_is_an_empty_list(self, monkeypatch):
+        assert self._read(monkeypatch, {"trades": [], "cursor": ""})[0] == []
+
+    @pytest.mark.parametrize("replies", [
+        [{"markets": []}],
+        [{"trades": [{"trade_id": "t1"}], "cursor": ""}],
+        [{"trades": [], "cursor": "c"}, ValueError("not JSON")],
+    ], ids=["no list", "a trade that cannot be read", "a page that fails"])
+    def test_an_incomplete_list_is_none_and_one_warning(self, monkeypatch, caplog, replies):
+        with caplog.at_level(logging.WARNING):
+            assert self._read(monkeypatch, *replies)[0] is None
+        [line] = [r.getMessage() for r in caplog.records]
+        assert line.startswith("Recent trades could not be read for T1: ") and "\n" not in line
+
+    def test_a_repeated_cursor_ends_the_read_as_incomplete(self, monkeypatch, caplog):
+        # A page that ends the list waits after the repeat: it must not be asked for
+        with caplog.at_level(logging.WARNING):
+            got, endpoint = self._read(monkeypatch, {"trades": [], "cursor": "c"},
+                                       {"trades": [], "cursor": "c"},
+                                       {"trades": [], "cursor": ""})
+        assert got is None and endpoint.call_count == 2
+        [line] = [r.getMessage() for r in caplog.records]
+        assert "a page's cursor was repeated" in line
+
+    def test_a_list_that_never_ends_is_none(self, monkeypatch):
+        monkeypatch.setattr(historical, "SCANNER_MAX_PAGES", 3)
+        pages = [{"trades": [self._raw(i)], "cursor": f"c{i}"} for i in range(4)]
+        got, endpoint = self._read(monkeypatch, *pages)
+        assert got is None and endpoint.call_count == 3
+
+
 class TestUsableCandleAsk:
     """usable_candle_ask: a candle close is an ask that can value or sell a
     leg when it is strictly between 0 and 1 (a NO ask also below the 0.99 an

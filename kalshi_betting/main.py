@@ -1752,6 +1752,30 @@ def _log_shard_coverage(shard_statuses, market_shards: set, balance_shards: set)
         logging.info("Full shard coverage: shards %s scanned", scannable)
 
 
+def _needs_every_market(model: "model_live.LoadedModel | None") -> bool:
+    """
+    Say whether the market fetch must keep every market for this run's model.
+
+    A model that compares a pair's price gap with the prices of the deadlines
+    after it (model_live.reads_later_deadlines) reads contracts the run would
+    never buy. The fetch leaves such contracts out (scanner.never_paired), and
+    the model would then read "no later deadline" where the pair database it
+    learned from holds one. The filters after the fetch still keep every one
+    of them out of the run's purchases.
+
+    Args:
+        model (LoadedModel | None): The run's model; None outside model mode.
+
+    Returns:
+        bool: True when the model reads them (one INFO line says so).
+    """
+    if model is None or not model_live.reads_later_deadlines(model):
+        return False
+    logging.info("Keeping every market this run: the model compares each pair with the "
+                 "contracts at later deadlines, some of which the run would never buy")
+    return True
+
+
 def _markets_always_kept(client, settings: LiveSettings, held_positions: dict,
                          listing_complete: bool) -> tuple[frozenset | None, object]:
     """
@@ -2256,8 +2280,8 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     With config.LEAVE_OUT_UNBUYABLE_MARKETS on, the market fetch itself
     leaves out the markets the run could never buy (no usable YES ask,
     closing too soon, or in an excluded category or tag), so they are not
-    kept in memory; the shard coverage check and the blind-run check count
-    every market read.
+    kept in memory, unless its model reads them (_needs_every_market); the
+    shard coverage check and the blind-run check count every market read.
     With per-category k on, each pair is filed under its Kalshi category
     from the cached /series listing (_with_categories) and sized at the k
     the run's table gives its category in the band of its mid spread, as in
@@ -2327,10 +2351,11 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # Dev holds nothing, so no market is kept for selling or rebalancing; the
     # markets it could never buy (no usable YES ask, closing within the run's
     # "Skip if closing within" days of this moment, or in an excluded
-    # category or tag) are left out
+    # category or tag) are left out, unless its model reads them
     markets = fetch_open_events_with_markets(
         client, inactive_shards=inactive_shards,
-        drop_never_paired=LEAVE_OUT_UNBUYABLE_MARKETS, always_keep=frozenset(),
+        drop_never_paired=LEAVE_OUT_UNBUYABLE_MARKETS and not _needs_every_market(model),
+        always_keep=frozenset(),
         min_days_to_close=settings.buy_min_days_to_close, now=datetime.now(UTC),
         excluded=excluded, ingest_out=ingest)
     logging.info("Sandbox markets fetched: %d read, %d kept", ingest["read"], len(markets))
@@ -2360,6 +2385,10 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # Every market's listed fee multiplier, set before the finder prices any pair
     _attach_fee_multipliers(markets, fee_multipliers=fee_multipliers)
 
+    # Everything the fetch kept, before the filters below: a model may look
+    # among them for contracts at later deadlines, and for one that does the
+    # fetch left none out (_needs_every_market)
+    every_market = markets
     # Buy no market in an excluded category or tag, as either leg
     markets = _filter_markets_by_category(markets, excluded, unlisted=unlisted)
     # Optional opt-in cap so the finder only sees markets closing within the
@@ -2412,8 +2441,11 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
         # Cross-module: in model mode, each priced pair's chance from the
         # model (read-only candle requests, each market once); a pair it
         # does not score gets no chance, so the sizer leaves it out
+        model_reads = model_live.CandleReads(client, model_live.scoring_hour(started))
+        model_reads.list_markets(every_market)
         candidate_pairs, score_report = model_live.score_pairs(
-            client, candidate_pairs, model, now=started, series_categories=series_categories)
+            client, candidate_pairs, model, now=started, series_categories=series_categories,
+            reads=model_reads)
     # Apply Kelly sizing to each candidate pair using the virtual balance
     trade_specs   = _compute_trade_specs(candidate_pairs, portfolio_value_cents, settings,
                                          cash_cents=cash_cents)
@@ -2545,9 +2577,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     wait on the account's fills, every market the account has traded: those
     fills are read once, before the fetch (_markets_always_kept), and that
     one read is handed to plan_trims and plan_add_ons. It keeps every market
-    when the positions list was cut short or the fills could not be read.
-    The shard coverage check and the blind-run check count every market
-    read, before any was left out.
+    when the positions list was cut short or the fills could not be read,
+    or when the run's model compares pairs with contracts at later deadlines
+    (_needs_every_market). The shard coverage check and the blind-run check
+    count every market read, before any was left out.
 
     Every run reads Kalshi's /series listing once, just before the market
     fetch (fetched again each run, so it lists the series Kalshi added
@@ -2721,10 +2754,12 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # are dropped), leaving out those the run could never buy: no usable YES
     # ask, closing within the run's "Skip if closing within" days of this
     # moment, which comes before looked_at, so the closing filter below would
-    # leave out each of them too, or in an excluded category or tag
+    # leave out each of them too, or in an excluded category or tag. A model
+    # that compares pairs with later deadlines reads some of them, so it keeps all
     markets           = fetch_open_events_with_markets(
         client, inactive_shards=inactive_shards,
-        drop_never_paired=LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None,
+        drop_never_paired=(LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None
+                           and not _needs_every_market(model)),
         always_keep=always_kept if always_kept is not None else frozenset(held_tickers),
         min_days_to_close=settings.buy_min_days_to_close, now=datetime.now(UTC),
         excluded=excluded, ingest_out=ingest)
@@ -2780,6 +2815,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # Every market by ticker, before held ones are dropped: held_pairs reads
     # each held market's ask from it, to value a held pair at today's prices
     markets_by_ticker = {m.ticker: m for m in markets}
+    if model_reads is not None:
+        # The same markets, among which a model may look for later deadlines.
+        # For a model that does, the fetch left none out (_needs_every_market)
+        model_reads.list_markets(markets)
     # The trade-log banners' note: the toggles a flag moved and the saved defaults the
     # run started from, so the workbook tells rows sent under a flag from rows sent
     # under the defaults, and one set of saved defaults from the next

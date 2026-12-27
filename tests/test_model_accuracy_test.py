@@ -53,7 +53,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from kalshi_betting import backtester, config, model_lab, model_wrappers, pair_db
+from kalshi_betting import backtester, config, model_lab, model_wrappers, pair_db, pair_features
 
 from .model_lab_fixture import write_model_lab_fixture
 from .test_model_lab import _SMALL
@@ -96,15 +96,15 @@ def test_the_versions_are_today_all_together_and_each_alone():
     assert versions["together"].settings == {
         "price_start": True, "calibration": "all_events", "sized_to_events": True}
     # Each is exactly one of the bot's own switches, turned on
-    base = replace(model_lab._constants_now(), reshaped_inputs=False)
+    base = replace(model_lab._constants_now(), reshaped_inputs=False, extra_inputs=False)
     on = [replace(base, **version.settings).changes for version in versions.values()]
     # The average trains nothing: it has a try of its own. No version changes how the
     # inputs are read: each reads them as config.py says
     names = tuple(name for name in config.MODEL_CHANGES
-                  if name not in ("equal_average", "reshaped_inputs"))
+                  if name not in ("equal_average", "reshaped_inputs", "extra_inputs"))
     assert on == [(), names, *((name,) for name in names)]
-    assert all(replace(base, reshaped_inputs=True, **version.settings).reshaped_inputs
-               for version in versions.values())
+    assert all(getattr(replace(base, **{name: True}, **version.settings), name)
+               for name in ("reshaped_inputs", "extra_inputs") for version in versions.values())
 
 
 def test_only_the_deciding_model_has_more_than_one_seed():
@@ -265,7 +265,7 @@ def test_a_try_is_named_by_every_saved_rule_that_picks_the_purchases():
 @pytest.mark.parametrize("name, value", [
     ("MODEL_LAST_STEP_PULL", 4.0), ("MODEL_LEAST_SLOPE", 0.3),
     ("MODEL_PROBABILITY_BOUNDS", (0.01, 0.99)), ("MODEL_SEED", 7),
-    ("MODEL_RESHAPED_INPUTS", False)])
+    ("MODEL_RESHAPED_INPUTS", False), ("MODEL_EXTRA_INPUTS", True)])
 def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, value):
     """The last step's numbers too, which training reads for itself from config.py."""
     def facts() -> dict:
@@ -281,8 +281,9 @@ def test_a_try_is_named_by_every_number_its_training_reads(monkeypatch, name, va
     assert facts() != before
 
 
-def test_a_try_names_reshaped_inputs_only_when_they_are_on(monkeypatch):
-    """A try kept without them stays the same try, and with them each of their numbers names it."""
+def test_a_try_names_what_its_models_read_only_when_it_is_changed(monkeypatch):
+    """A try kept without reshaped inputs or extra columns stays the same try, and with them
+    each of their numbers and each column names it."""
     def facts() -> dict:
         """The main try's facts with config.py as it is now."""
         return script.try_facts("main", script.Inputs(
@@ -296,6 +297,12 @@ def test_a_try_names_reshaped_inputs_only_when_they_are_on(monkeypatch):
     assert before == json.loads(json.dumps(before))
     monkeypatch.setattr(config, "MODEL_RESHAPE_SCORE_PULL", 10)
     assert facts() != before
+    monkeypatch.setattr(config, "MODEL_EXTRA_INPUTS", False)
+    before = facts()
+    assert "extra" not in json.dumps(before)
+    monkeypatch.setattr(config, "MODEL_EXTRA_INPUTS", True)
+    assert facts()["extra_inputs"] == list(pair_features.EXTRA_INPUT_COLUMNS)
+    assert facts()["training"] != before["training"]
 
 
 def test_the_same_try_again_is_not_another(tmp_path):

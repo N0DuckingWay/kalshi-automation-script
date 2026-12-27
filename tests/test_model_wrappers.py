@@ -650,7 +650,9 @@ def test_every_stored_column_is_read_or_left_out_on_purpose():
         "a_no_ask", "b_no_ask", "ask_spread", "bid_spread", "mid_spread", "cost", "fee",
         "break_even", "a_width", "b_width", *(f"mid_spread_chg_{suffix}" for suffix in _WINDOWS),
         # The same in every row a model learns from
-        "buyable", "ladder"}
+        "buyable", "ladder",
+        # Handed on as stored, and only when a switch names them (the next test)
+        *pair_features.EXTRA_INPUT_COLUMNS}
     labels = {name for name in _STORED if "_cat_" in name or "_tag_" in name}
     rows, needed = _stored(2), set()
     for name in set(_STORED) - labels:
@@ -663,3 +665,22 @@ def test_every_stored_column_is_read_or_left_out_on_purpose():
             assert f"needs the column {name}" in str(exc)
             needed.add(name)
     assert needed == set(_STORED) - labels - left_out
+
+
+def test_a_stored_column_among_the_names_is_handed_on_as_it_is():
+    names = (*_MADE, "net_buying_diff_1w", "type_ipo", "gap_over_neighbour_pace")
+    step = model_wrappers.ReshapedInputs(_STORED, names).fit(
+        _stored(2), np.array([0, 1]), events=np.array([0, 1]))
+    rows = _stored(3, net_buying_diff_1w=[-1.5, np.nan, 0.25], type_ipo=[1, 0, 1],
+                   gap_over_neighbour_pace=[0.02, -0.03, np.nan])
+    made = step.transform(rows)
+    assert made.shape == (3, len(_MADE) + 3)
+    np.testing.assert_allclose(made[:, -3:], [[-1.5, 1, 0.02], [np.nan, 0, -0.03],
+                                              [0.25, 1, np.nan]], atol=1e-6)
+    # The ones it makes are what they are without the others
+    alone = _step().fit(_stored(2), np.array([0, 1]), events=np.array([0, 1])).transform(rows)
+    np.testing.assert_array_equal(made[:, :-3], alone)
+    # A name that is neither made nor stored is refused
+    with pytest.raises(ValueError, match="needs the column not_a_column"):
+        model_wrappers.ReshapedInputs(_STORED, (*_MADE, "not_a_column")).fit(
+            _stored(2), np.array([0, 1]), events=np.array([0, 1]))

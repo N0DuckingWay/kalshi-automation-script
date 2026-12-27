@@ -29,7 +29,11 @@ Purpose:
     whole UTC hour before the current one, so every candle the row reads
     has closed); CandleReads reads each market's recent hourly candles
     once per run (historical.recent_candles), on a few threads, and keeps
-    only those that ended by that hour; build_row builds a pair's whole
+    only those that ended by that hour. Two more things are read only when
+    the model reads a column made from them: each contract's trades of the
+    last week (historical.recent_trades), and the candles of the contracts
+    asking the same question at a later deadline
+    (scanner.same_question_later). build_row builds a pair's whole
     row through pair_features alone (leg_history, snapshot_columns,
     pair_columns, onehot_row and contract_labels, the functions the pair
     database's writer builds each row with), then lays out only the
@@ -55,9 +59,11 @@ Dependencies:
     database formats, the library versions, the windows and quote age
     limit the row reads, MODEL_SCORE_READ_WORKERS, the 2-cent test
     quotes_held with quote_drift, and ModelScore), historical (the recent
-    candle read and a series' ticker), pair_features (every column of the
-    row, the column names, the one-hot name check and the filing rule)
-    and scanner (a market's stated deadline and its fee multiplier).
+    candle and trade reads and a series' ticker), pair_features (every
+    column of the row, the column names, the one-hot name check and the
+    filing rule)
+    and scanner (a market's stated deadline, its fee multiplier and the
+    markets asking its question at later deadlines).
     Besides those, numpy and the standard library; joblib (which loads
     scikit-learn and XGBoost models as it unpickles them) is imported only
     inside load_pinned_model, so importing this module stays light.
@@ -70,12 +76,15 @@ Notes:
     A model file is a pickle, which runs code as it loads: only a file
     whose bytes match the pin's SHA-256 is ever unpickled, and the bytes
     unpickled are the very bytes checked, read once.
-    The row is the WHOLE pair_features row (every hourly column, the two
-    pair facts and the model file's one-hot columns), whatever columns the
-    model reads: the checks score_pairs, HeldScorer and the trim run on a
-    row (each contract's current YES ask, the four asks of the 2-cent test,
-    config.quotes_held, and the quote ages and mid spread the report
-    names) read it, never the model's own list of columns, so a model that
+    The row is the WHOLE pair_features row (every hourly column, the pair
+    facts and the model file's one-hot columns), whatever columns the
+    model reads. The four columns made from trades and later deadlines are
+    the exception: they are left missing when the model reads none made from
+    the same reads, so that no request is sent for them, and no check reads
+    them. The checks score_pairs, HeldScorer and the trim run on a row (each
+    contract's current YES ask, the four asks of the 2-cent test,
+    config.quotes_held, and the quote ages and mid spread the report names)
+    read the row, never the model's own list of columns, so a model that
     reads fewer columns changes no check.
     A missing value is NaN (not a number) in the row, as the model
     training reads an empty database value.
@@ -90,7 +99,7 @@ import os
 import stat
 import threading
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -120,6 +129,8 @@ DEADLINE_UNREAD = "a deadline cannot be read"
 SAME_DAY_DEADLINES = "both deadlines fall on one day"
 A_NOT_EARLIER = "A is not the earlier stated deadline"
 CANDLES_UNREAD = "its candles could not be read"
+TRADES_UNREAD = "its trades could not be read"
+LATER_UNREAD = "the candles of a contract at a later deadline could not be read"
 
 # Why score_pairs or a HeldScorer gives a pair no score, beyond build_row's
 # reasons above
@@ -506,24 +517,55 @@ def candle_span_seconds() -> int:
             + _SECONDS_PER_HOUR)
 
 
+def reads_trades(model: LoadedModel) -> bool:
+    """
+    Say whether a model reads a column made from the contracts' trades.
+
+    Args:
+        model (LoadedModel): The model.
+
+    Returns:
+        bool: True when it does, so a run must read them.
+    """
+    return not set(pair_features.TRADE_COLUMNS).isdisjoint(model.columns)
+
+
+def reads_later_deadlines(model: LoadedModel) -> bool:
+    """
+    Say whether a model reads the column made from the contracts at later deadlines.
+
+    Args:
+        model (LoadedModel): The model.
+
+    Returns:
+        bool: True when it does, so a run must find them and read their candles.
+    """
+    return pair_features.NEIGHBOUR_COLUMN in model.columns
+
+
 class _Read:
     """
-    One market's candle read: done once its result is in.
+    One market's read of one kind: done once its result is in.
 
     Attributes:
         done (threading.Event): Set when the read has finished.
-        candles (list[dict] | None): The candles kept; None when the read failed.
+        result (list | None): The candles or trades kept; None when the read failed.
     """
 
     def __init__(self) -> None:
         """Start an unfinished read."""
         self.done = threading.Event()
-        self.candles: list[dict] | None = None
+        self.result: list | None = None
 
 
 class CandleReads:
     """
     Each market's recent hourly candles for one scoring hour, read at most once per run.
+
+    It also reads a market's trades of the last week the same way (trades),
+    and finds the markets asking its question at later deadlines among the
+    run's markets (list_markets, later): only a model that reads a column
+    made from those asks for either.
 
     A run that scores pairs shares one of these among every pair (and every
     held pair) it scores, so a market on two pairs is read once. Each read
@@ -558,7 +600,101 @@ class CandleReads:
         self.hour_ts = int(hour_ts)
         self.start_ts = self.hour_ts - candle_span_seconds()
         self._lock = threading.Lock()
-        self._reads: dict[str, _Read] = {}
+        # Keyed by the kind of read ("candles" or "trades") and the ticker
+        self._reads: dict[tuple[str, Any], _Read] = {}
+        self._markets: list | None = None
+        self._by_question: dict[str, list] | None = None
+
+    def _once(self, kind: str, market: Any, read_it: Callable[[], list | None]) -> list | None:
+        """
+        Give one market's read of one kind, sending it the first time it is asked for.
+
+        Args:
+            kind (str): "candles" or "trades".
+            market (Any): The market (its .ticker).
+            read_it (Callable[[], list | None]): Reads it from Kalshi.
+
+        Returns:
+            list | None: What was read; None when the read failed.
+        """
+        key = (kind, getattr(market, "ticker", None))
+        with self._lock:
+            read = self._reads.get(key)
+            first = read is None
+            if first:
+                read = _Read()
+                self._reads[key] = read
+        if not first:
+            read.done.wait()
+            return read.result
+        try:
+            read.result = read_it()
+        finally:
+            read.done.set()
+        return read.result
+
+    def list_markets(self, markets: Iterable[Any]) -> None:
+        """
+        Take the run's whole market list, for finding contracts at later deadlines.
+
+        Hand over every market the run fetched, held ones and ones it would
+        never buy included: the pair database compares a pair with a contract
+        whatever the account holds or the run may buy. For a model that reads
+        later deadlines the fetch leaves none out (main._needs_every_market).
+        Nothing is worked out until a model needs it (later).
+
+        Args:
+            markets (Iterable[Any]): The run's markets.
+        """
+        with self._lock:
+            self._markets = list(markets)
+            self._by_question = None
+
+    def later(self, market: Any) -> list[tuple[Any, date]]:
+        """
+        Find the run's markets asking a market's question at a later deadline.
+
+        Args:
+            market (Any): A pair's contract B.
+
+        Returns:
+            list[tuple[Any, date]]: Each one with its stated deadline, nearest
+                first (scanner.same_question_later).
+
+        Raises:
+            ValueError: If the run's markets were never handed over
+                (list_markets): "none found" would then be a guess.
+        """
+        with self._lock:
+            if self._markets is None:
+                raise ValueError("the model compares a pair with contracts at later "
+                                 "deadlines, and the run's market list was not handed over")
+            if self._by_question is None:
+                self._by_question = scanner.markets_by_question(self._markets)
+            by_question = self._by_question
+        # The live version of the pair database's rule for these contracts
+        return scanner.same_question_later(market, by_question)
+
+    def trades(self, market: Any) -> list[tuple] | None:
+        """
+        Give one market's trades of the last week, reading them the first time.
+
+        Args:
+            market (Any): A market of the run's market list (its .ticker).
+
+        Returns:
+            list[tuple] | None: Its trades over the window the net buying
+                columns read (config.PAIR_NET_BUYING_WINDOW), up to the hour,
+                as pair_features.trade_history takes them; None when the read
+                failed.
+        """
+        ticker = getattr(market, "ticker", None)
+        if not isinstance(ticker, str) or not ticker:
+            return None
+        start_ts = self.hour_ts - dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW]
+        # Read-only and never cached: the live list of trades, page by page
+        return self._once("trades", market, lambda: historical.recent_trades(
+            self._client, ticker, start_ts, self.hour_ts))
 
     def candles(self, market: Any) -> list[dict] | None:
         """
@@ -573,21 +709,8 @@ class CandleReads:
                 dicts; [] when the market had none); None when the read
                 failed.
         """
-        ticker = getattr(market, "ticker", None)
-        with self._lock:
-            read = self._reads.get(ticker)
-            first = read is None
-            if first:
-                read = _Read()
-                self._reads[ticker] = read
-        if not first:
-            read.done.wait()
-            return read.candles
-        try:
-            read.candles = self._read(ticker, getattr(market, "event_ticker", ""))
-        finally:
-            read.done.set()
-        return read.candles
+        return self._once("candles", market, lambda: self._read(
+            getattr(market, "ticker", None), getattr(market, "event_ticker", "")))
 
     def _read(self, ticker: Any, event_ticker: Any) -> list[dict] | None:
         """
@@ -616,15 +739,16 @@ class CandleReads:
                 if isinstance(candle, Mapping) and isinstance(candle.get("ts"), int)
                 and not isinstance(candle.get("ts"), bool) and candle["ts"] <= self.hour_ts]
 
-    def read_all(self, markets: Iterable[Any]) -> None:
+    def read_all(self, markets: Iterable[Any], *, trades: bool = False) -> None:
         """
         Read every market not read yet, config.MODEL_SCORE_READ_WORKERS at a time.
 
-        Each market is read once however often it is listed; candles() then
-        gives its result without a request.
+        Each market is read once however often it is listed; candles() (or
+        trades()) then gives its result without a request.
 
         Args:
             markets (Iterable[Any]): The markets (their .ticker and .event_ticker).
+            trades (bool): Keyword-only. Read their trades instead of their candles.
 
         Raises:
             ValueError: If config.MODEL_SCORE_READ_WORKERS is not a whole number of at least 1.
@@ -639,7 +763,7 @@ class CandleReads:
         if not unique:
             return
         with ThreadPoolExecutor(max_workers=min(workers, len(unique))) as pool:
-            list(pool.map(self.candles, unique.values()))
+            list(pool.map(self.trades if trades else self.candles, unique.values()))
 
 
 @dataclass(frozen=True, eq=False)
@@ -667,10 +791,12 @@ class ModelRow:
     Attributes:
         hour_ts (int): The hour, in Unix seconds.
         values (dict[str, float]): The whole row: every column of
-            pair_features.SNAPSHOT_COLUMNS, then "ladder" and "gap_days",
+            pair_features.SNAPSHOT_COLUMNS, then of PAIR_INPUT_COLUMNS,
             then the model's one-hot columns, each a float (NaN where the
-            database would store an empty value; buyable, ladder, gap_days
-            and the one-hot values as whole numbers in a float).
+            database would store an empty value; buyable, the pair facts
+            and the one-hot values as whole numbers in a float). The columns
+            made from trades or from later deadlines are NaN when the model
+            reads none of them (reads_trades, reads_later_deadlines).
         inputs (np.ndarray): The model's own columns of the row, in its
             order, as float32 of shape (1, number of columns): what
             forecast takes.
@@ -758,13 +884,19 @@ def build_row(market_a: Any, market_b: Any, reads: CandleReads, *,
     pair_features.snapshot_columns at the one hour (hours to deadline to
     pair_features.deadline_end_ts of each stated deadline, each contract
     charged its own fee multiplier, scanner.market_fee_multiplier, the
-    rule the database's fee multipliers follow), the two pair facts
+    rule the database's fee multipliers follow), the pair facts
     through pair_features.pair_columns (a ladder when both share an event
-    ticker), and the one-hot values through pair_features.onehot_row on the
-    model's own one-hot map, each contract filed by
-    pair_features.contract_labels under its series
+    ticker; the event type read off contract A's titles), and the one-hot
+    values through pair_features.onehot_row on the model's own one-hot map,
+    each contract filed by pair_features.contract_labels under its series
     (historical.series_ticker of its event ticker). A category or tag the
     model never saw has no column, and one the contract lacks is 0.
+
+    A model that reads net buying has both contracts' trades read, and one
+    that reads the pace of the neighbouring deadlines has the contracts at
+    later deadlines found and their candles read. If any of those reads
+    fails, the pair gets no row: a missing value there means "too few
+    trades" or "no such contract" to the model, not "Kalshi did not answer".
 
     Args:
         market_a (Any): The YES market (its .ticker, .event_ticker,
@@ -779,12 +911,15 @@ def build_row(market_a: Any, market_b: Any, reads: CandleReads, *,
     Returns:
         ModelRow | str: The row; or, when there is none, the reason, one of
             NO_LISTING, UNLISTED_SERIES, DEADLINE_UNREAD,
-            SAME_DAY_DEADLINES, A_NOT_EARLIER and CANDLES_UNREAD.
+            SAME_DAY_DEADLINES, A_NOT_EARLIER, CANDLES_UNREAD,
+            TRADES_UNREAD and LATER_UNREAD.
 
     Raises:
         ValueError: If series_categories is neither None nor a mapping, a
-            series' entry in it is not (category, tags), or a value
-            pair_features refuses (a mistake in the caller's data).
+            series' entry in it is not (category, tags), a value
+            pair_features refuses (a mistake in the caller's data), or the
+            model reads later deadlines and the run's market list was not
+            handed to the reads (CandleReads.list_markets).
     """
     checked = _checked_pair(market_a, market_b, series_categories)
     if isinstance(checked, str):
@@ -794,6 +929,22 @@ def build_row(market_a: Any, market_b: Any, reads: CandleReads, *,
     candles_b = None if candles_a is None else reads.candles(market_b)
     if candles_a is None or candles_b is None:
         return CANDLES_UNREAD
+    trades: list = [None, None]
+    if reads_trades(model):
+        trades = [reads.trades(market_a), reads.trades(market_b)]
+        if None in trades:
+            return TRADES_UNREAD
+        # The database's own reading of a trade
+        trades = [pair_features.trade_history(found) for found in trades]
+    later = []
+    if reads_later_deadlines(model):
+        for market, deadline in reads.later(market_b):
+            candles = reads.candles(market)
+            if candles is None:
+                return LATER_UNREAD
+            later.append(pair_features.LaterContract(
+                history=pair_features.leg_history(candles),
+                deadline_ts=pair_features.deadline_end_ts(deadline)))
     hours = np.array([reads.hour_ts], dtype=np.int64)
     # Every hourly column by its one definition, as the database's writer calls it
     snapshot = pair_features.snapshot_columns(
@@ -801,12 +952,16 @@ def build_row(market_a: Any, market_b: Any, reads: CandleReads, *,
         deadline_a_ts=pair_features.deadline_end_ts(deadline_a),
         deadline_b_ts=pair_features.deadline_end_ts(deadline_b),
         fee_multiplier_a=scanner.market_fee_multiplier(market_a),
-        fee_multiplier_b=scanner.market_fee_multiplier(market_b))
-    # One event's ladder or not, and the days between the stated deadlines
+        fee_multiplier_b=scanner.market_fee_multiplier(market_b),
+        trades_a=trades[0], trades_b=trades[1], later_contracts=later)
+    # One event's ladder or not, the days between the stated deadlines and
+    # what kind of event contract A's titles are about
     facts = pair_features.pair_columns(
         deadline_a, deadline_b,
         same_event=getattr(market_a, "event_ticker", None) == getattr(market_b, "event_ticker",
-                                                                       None))
+                                                                       None),
+        event_title=getattr(market_a, "_event_title", None),
+        title=getattr(market_a, "title", None))
     records = [_OnehotColumn(name, *described) for name, described in model.onehot.items()]
     # Each contract's labels by the database's own filing rule
     labels = {"a": pair_features.contract_labels(series[0], series_categories),
@@ -904,8 +1059,8 @@ class ScoreReport:
             scored, in the order given; the reason is one of this module's
             reason phrases (NO_LISTING, UNLISTED_SERIES, DEADLINE_UNREAD,
             SAME_DAY_DEADLINES, A_NOT_EARLIER, CANDLES_UNREAD,
-            NOT_TIME_SERIES, NO_TOP_ASKS, NO_CURRENT_QUOTE, QUOTES_MOVED,
-            NO_FORECAST, SCORING_FAILED).
+            TRADES_UNREAD, LATER_UNREAD, NOT_TIME_SERIES, NO_TOP_ASKS,
+            NO_CURRENT_QUOTE, QUOTES_MOVED, NO_FORECAST, SCORING_FAILED).
     """
     hour_ts: int
     scored: tuple[ScoredPair, ...]
@@ -1000,6 +1155,33 @@ def _first_problem(pair: Any, series_categories: Mapping | None) -> str | None:
     return None
 
 
+def _read_extras(pairs: list, model: LoadedModel, reads: CandleReads) -> None:
+    """
+    Read what only some models need for the pairs, a few markets at a time.
+
+    build_row would read the same one market after another; reading them here
+    first is only faster. Whatever goes wrong here goes wrong again there,
+    where it costs that pair its score.
+
+    Args:
+        pairs (list): The pairs to be scored.
+        model (LoadedModel): The model.
+        reads (CandleReads): The run's reads.
+    """
+    if reads_trades(model):
+        reads.read_all((market for pair in pairs for market in (pair.market_a, pair.market_b)),
+                       trades=True)
+    if reads_later_deadlines(model):
+        later = []
+        for pair in pairs:
+            try:
+                later += [market for market, _deadline in reads.later(pair.market_b)]
+            except Exception as exc:
+                logger.debug("Model scoring: finding the later deadlines of %s raised %s: %s",
+                             _ticker(pair.market_b), type(exc).__name__, exc)
+        reads.read_all(later)
+
+
 def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
                 series_categories: Mapping | None, reads: CandleReads | None = None
                 ) -> tuple[list, ScoreReport]:
@@ -1021,7 +1203,9 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
     - the tops of its books were read (pair.top_asks);
     - both contracts' candles were read (each market once per run, through
       reads, config.MODEL_SCORE_READ_WORKERS at a time, only for the pairs
-      that passed the tests above);
+      that passed the tests above), and so were their trades and the candles
+      of the contracts at later deadlines when the model reads columns made
+      from them;
     - each contract has a current YES ask in its row (one no older than
       config.PAIR_FEATURE_MAX_CARRY_HOURS);
     - config.quotes_held passes for the row's four asks against pair.top_asks
@@ -1044,7 +1228,10 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
         series_categories (Mapping | None): Kalshi's list of series
             (historical.load_series_categories); None when it was not read.
         reads (CandleReads | None): The run's candle reads, shared with its
-            HeldScorer so each market is read once; a new one when None.
+            HeldScorer so each market is read once; a new one when None. A
+            model that compares a pair with later deadlines needs one that
+            was handed the run's markets (CandleReads.list_markets): without
+            them it scores no pair.
 
     Returns:
         tuple[list, ScoreReport]: The pairs, in the same order, the scored
@@ -1075,8 +1262,9 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
                            _ticker(getattr(pair, "market_b", None)), type(exc).__name__, exc)
             problems.append(SCORING_FAILED)
     # One read per market of every pair still in the running, a few at a time
-    reads.read_all(market for pair, problem in zip(pairs, problems, strict=True)
-                   if problem is None for market in (pair.market_a, pair.market_b))
+    running = [pair for pair, problem in zip(pairs, problems, strict=True) if problem is None]
+    reads.read_all(market for pair in running for market in (pair.market_a, pair.market_b))
+    _read_extras(running, model, reads)
     scored_pairs: list = []
     scored: list[ScoredPair] = []
     not_scored: list[tuple[str, str, str]] = []
@@ -1099,7 +1287,8 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
             continue
         not_scored.append((*tickers, result))
         if result not in (NO_LISTING, SCORING_FAILED):
-            logger.log(logging.WARNING if result == CANDLES_UNREAD else logging.INFO,
+            unread = result in (CANDLES_UNREAD, TRADES_UNREAD, LATER_UNREAD)
+            logger.log(logging.WARNING if unread else logging.INFO,
                        "Model scoring: not scoring %s/%s: %s", *tickers, result)
         # Never a chance left over from anywhere else: an unscored pair has none
         scored_pairs.append(pair if getattr(pair, "model_p", None) is None
@@ -1156,6 +1345,8 @@ class HeldScorer:
         """
         if reads is None:
             reads = CandleReads(client, hour)
+            # A model may look among the run's markets for later deadlines
+            reads.list_markets(markets_by_ticker.values())
         elif reads.hour_ts != hour:
             raise ValueError(f"the candle reads are for the hour {reads.hour_ts}, not the "
                              f"scoring hour {hour}")

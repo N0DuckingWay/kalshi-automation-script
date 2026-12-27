@@ -30,7 +30,7 @@ Purpose:
     (tests/pair_data_fixture.py) is built through the two steps, and the
     tests open it with open_read_only. write_pair_data writes a whole
     database from a list of potential pairs (PotentialPair, two PotentialLeg
-    records each) and a way to read each contract's cached candles, through
+    records each) and ways to read each contract's cached candles and trades, through
     the same two steps, into a temporary file that takes the old database's
     place only once it is complete, and only when it keeps the fewest pairs
     its caller asks for (min_pairs; a build under it raises
@@ -91,6 +91,7 @@ Notes:
     Python numbers, and a missing value as None (NULL).
 """
 import contextlib
+import functools
 import itertools
 import json
 import logging
@@ -102,9 +103,10 @@ import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -299,9 +301,10 @@ _BYTES_PER_MIB = 1024 * 1024
 _CONTRACT_COLUMNS = ("ticker", "event_ticker", "series", "event_title", "title", "subtitle",
                      "category", "tags", "stated_deadline", "open_ts", "close_ts",
                      "settlement_ts", "result", "resolved_yes", "fee_multiplier")
-_PAIR_COLUMNS = ("pair_id", "ticker_a", "ticker_b", "group_key", "ladder", "gap_days",
-                 "category", "a_resolved_yes", "b_resolved_yes", "pair_paid", "impossible",
-                 "label_known_ts", "first_ts", "last_ts", "hours")
+_PAIR_COLUMNS = ("pair_id", "ticker_a", "ticker_b", "group_key",
+                 *pair_features.PAIR_INPUT_COLUMNS, "category", "a_resolved_yes",
+                 "b_resolved_yes", "pair_paid", "impossible", "label_known_ts", "first_ts",
+                 "last_ts", "hours")
 
 
 @dataclass(frozen=True)
@@ -518,8 +521,15 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
     snapshot_select = ", ".join(f"s.{_quoted(name)}" for name in pair_features.SNAPSHOT_COLUMNS)
     pair_hours_facts = ", ".join(f"{source} AS {_quoted(alias)}"
                                  for source, alias in _PAIR_HOURS_FACTS)
+    # The pair facts a model may read: the days between the deadlines, and a
+    # 0 or 1 for each of the others (the ladder flag and the event types)
+    pair_facts = ",\n  ".join(
+        f"gap_days INTEGER NOT NULL {number['gap_days']} CHECK (gap_days > 0)"
+        if name == "gap_days"
+        else f"{_quoted(name)} INTEGER NOT NULL CHECK ({_quoted(name)} IN (0, 1))"
+        for name in pair_features.PAIR_INPUT_COLUMNS)
     # The modelling view lists the columns a model may read in that list's
-    # order: the hourly columns, ladder and gap_days, then the one-hot columns
+    # order: the hourly columns, the pair facts, then the one-hot columns
     model_inputs = []
     for name in pair_features.model_input_columns(onehot_names):
         table = ("p" if name in pair_features.PAIR_INPUT_COLUMNS
@@ -553,8 +563,7 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
   ticker_a TEXT NOT NULL,
   ticker_b TEXT NOT NULL,
   group_key TEXT NOT NULL,
-  ladder INTEGER NOT NULL CHECK (ladder IN (0, 1)),
-  gap_days INTEGER NOT NULL {number['gap_days']} CHECK (gap_days > 0),
+  {pair_facts},
   category TEXT,
   a_resolved_yes INTEGER NOT NULL CHECK (a_resolved_yes IN (0, 1)),
   b_resolved_yes INTEGER NOT NULL CHECK (b_resolved_yes IN (0, 1)),
@@ -1132,72 +1141,155 @@ class _Stored:
             contract's Kalshi category (None when unlisted) and tags.
         rows (int): How many hourly rows are stored.
         reordered (int): How many stored pairs the raw list named B-first.
+        without_trades (set[str]): The stored contracts whose trades are not
+            known in full, so whose net buying is empty.
+        with_later (int): How many stored pairs had at least one contract at
+            a later deadline to read gap_over_neighbour_pace from.
     """
     pairs: list[tuple[int, str, str]]
     labels: dict[str, tuple[str | None, tuple[str, ...]]]
     rows: int = 0
     reordered: int = 0
+    without_trades: set[str] = field(default_factory=set)
+    with_later: int = 0
 
 
-class _LegCache:
+class _RecentlyRead:
     """
-    The last few contracts' candles, read through candles_for, as LegHistory.
+    What was read about the last few contracts, so a contract is not read twice in a row.
 
     It holds at most config.PAIR_DATA_LEG_CACHE_SIZE contracts, dropping the
-    one used longest ago, so the writer never holds every market's candles.
-    Each contract is read once while it stays held: the pairs are sorted by
-    ticker, so a ladder's rungs, which share contracts, usually come one
-    after another (a ladder of 4 rungs makes 6 pairs and 4 reads), though a
-    pair with a contract from elsewhere sorted among them can push a rung
-    out, to be read again. A contract whose candles cannot be read is held
+    one used longest ago, so the writer never holds every market's candles
+    or trades. Each contract is read once while it stays held: the pairs are
+    sorted by ticker, so a ladder's rungs, which share contracts, usually
+    come one after another (a ladder of 4 rungs makes 6 pairs and 4 reads),
+    though a pair with a contract from elsewhere sorted among them can push
+    a rung out, to be read again. A contract that cannot be read is held
     like any other, so it is not asked for again while it is held.
     """
 
-    def __init__(self, candles_for: Callable[[str], list[dict] | None], size: int) -> None:
+    def __init__(self, read: Callable[[str], Any], size: int) -> None:
         """
-        Start an empty cache.
+        Start with nothing held.
 
         Args:
-            candles_for (Callable[[str], list[dict] | None]): Reads one
-                contract's cached candles by ticker; None when they cannot be read.
+            read (Callable[[str], Any]): Reads one contract by ticker.
             size (int): The most contracts held at once, at least 1.
         """
-        self._candles_for = candles_for
+        self._read = read
         self._size = size
-        self._held: OrderedDict[str, pair_features.LegHistory | None] = OrderedDict()
+        self._held: OrderedDict[str, Any] = OrderedDict()
 
-    def get(self, ticker: str) -> pair_features.LegHistory | None:
+    def get(self, ticker: str) -> Any:
         """
-        Give one contract's candles as a LegHistory, reading them if not held.
+        Give what was read about one contract, reading it if not held.
 
         Args:
             ticker (str): The contract's ticker.
 
         Returns:
-            LegHistory | None: Its candles. Returns None if candles_for gave
-                None, an empty list, or a list in which no candle has a
-                readable end time (so the contract has no candle to use).
-
-        Raises:
-            PairDataError: If candles_for gives something other than a list
-                or tuple of candles, or None.
+            Any: What read gave for it.
         """
         if ticker in self._held:
             self._held.move_to_end(ticker)
             return self._held[ticker]
-        candles = self._candles_for(ticker)
-        if candles is not None and not isinstance(candles, (list, tuple)):
-            raise PairDataError(f"candles_for({ticker!r}) must give a list of candles or None, "
-                                f"not {type(candles).__name__}")
-        # The one reading of a candle's fields, the pair database's
-        # meanings: the cached candles turned into arrays
-        leg = pair_features.leg_history(candles) if candles else None
-        if leg is not None and leg.ts.size == 0:
-            leg = None
-        self._held[ticker] = leg
+        value = self._read(ticker)
+        self._held[ticker] = value
         if len(self._held) > self._size:
             self._held.popitem(last=False)
-        return leg
+        return value
+
+
+def _read_candles(candles_for: Callable[[str], list[dict] | None], ticker: str
+                  ) -> pair_features.LegHistory | None:
+    """
+    Read one contract's candles through candles_for, as a LegHistory.
+
+    Args:
+        candles_for (Callable[[str], list[dict] | None]): Reads one
+            contract's cached candles by ticker; None when they cannot be read.
+        ticker (str): The contract's ticker.
+
+    Returns:
+        LegHistory | None: Its candles. Returns None if candles_for gave
+            None, an empty list, or a list in which no candle has a
+            readable end time (so the contract has no candle to use).
+
+    Raises:
+        PairDataError: If candles_for gives something other than a list
+            or tuple of candles, or None.
+    """
+    candles = candles_for(ticker)
+    if candles is not None and not isinstance(candles, (list, tuple)):
+        raise PairDataError(f"candles_for({ticker!r}) must give a list of candles or None, "
+                            f"not {type(candles).__name__}")
+    # The one reading of a candle's fields, the pair database's
+    # meanings: the cached candles turned into arrays
+    leg = pair_features.leg_history(candles) if candles else None
+    return None if leg is not None and leg.ts.size == 0 else leg
+
+
+def _read_trades(trades_for: Callable[[str], list[tuple] | None], ticker: str
+                 ) -> pair_features.TradeHistory | None:
+    """
+    Read one contract's trades through trades_for, as a TradeHistory.
+
+    Args:
+        trades_for (Callable[[str], list[tuple] | None]): Reads one
+            contract's cached trades by ticker; None when they are not known
+            in full.
+        ticker (str): The contract's ticker.
+
+    Returns:
+        TradeHistory | None: Its trades, none at all included. Returns None
+            if trades_for gave None.
+
+    Raises:
+        PairDataError: If trades_for gives something other than a list or
+            tuple of trades, or None.
+    """
+    trades = trades_for(ticker)
+    if trades is None:
+        return None
+    if not isinstance(trades, (list, tuple)):
+        raise PairDataError(f"trades_for({ticker!r}) must give a list of trades or None, "
+                            f"not {type(trades).__name__}")
+    # The one reading of a trade's fields: a live run's trades go through it too
+    return pair_features.trade_history(trades)
+
+
+def _later_deadlines(ordered: list[_OrderedPair], data_through: date
+                     ) -> dict[str, list[PotentialLeg]]:
+    """
+    List, for each contract B, the contracts asking its question at later deadlines.
+
+    They are the contracts B itself makes a pair with as the earlier one, so
+    the pairing rules are the ones a live run applies when it looks for the
+    same contracts (scanner.same_question_later).
+
+    Only contracts whose stated deadline was at least
+    config.MODEL_LABEL_SETTLE_DAYS days before the data was gathered are
+    listed. This database holds settled contracts alone. One with a more
+    recent or a future deadline is among them only if its event had already
+    happened, so whether it was listed would tell a model how the pair ended.
+
+    Args:
+        ordered (list[_OrderedPair]): The pairs to be stored (_ordered_pairs).
+        data_through (date): The UTC day the market data was gathered.
+
+    Returns:
+        dict[str, list[PotentialLeg]]: Contract B's ticker to those
+            contracts, nearest deadline first, then by ticker. A contract
+            with none is not a key.
+    """
+    settled_by = data_through - timedelta(days=config.MODEL_LABEL_SETTLE_DAYS)
+    later: dict[str, list[PotentialLeg]] = {}
+    for pair in ordered:
+        if pair.b.stated_deadline <= settled_by:
+            later.setdefault(pair.a.ticker, []).append(pair.b)
+    for contracts in later.values():
+        contracts.sort(key=lambda leg: (leg.stated_deadline, leg.ticker))
+    return later
 
 
 def _checked_provenance(provenance: Mapping[str, object]) -> dict[str, str]:
@@ -1537,7 +1629,40 @@ def _rows_end_ts(a: PotentialLeg, b: PotentialLeg) -> int:
     return min(int(a.close_ts), int(b.close_ts), int(a.settlement_ts), int(b.settlement_ts))
 
 
-def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _LegCache,
+def _later_contracts(contracts: list[PotentialLeg], legs: _RecentlyRead
+                     ) -> list[pair_features.LaterContract]:
+    """
+    Read the candles of the contracts at later deadlines than a pair's contract B.
+
+    Args:
+        contracts (list[PotentialLeg]): Those contracts, nearest deadline
+            first (_later_deadlines).
+        legs (_RecentlyRead): Reads each contract's candles.
+
+    Returns:
+        list[LaterContract]: One for each contract with candles, in the same
+            order. One Kalshi gave no candles for never had a quote, so it is
+            passed over for the next, as a live run passes over a contract
+            with no quote. Leaving the column empty because of it would say,
+            in hours before that contract was even listed, how short its life
+            would be.
+    """
+    later = []
+    for leg in contracts:
+        candles = legs.get(leg.ticker)
+        if candles is None:
+            continue
+        later.append(pair_features.LaterContract(
+            history=candles,
+            deadline_ts=pair_features.deadline_end_ts(leg.stated_deadline),
+            # Not read once its market has closed or settled, as a live run
+            # then no longer finds it
+            closed_ts=min(int(leg.close_ts), int(leg.settlement_ts))))
+    return later
+
+
+def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _RecentlyRead,
+                 trades: _RecentlyRead, later: Mapping[str, list[PotentialLeg]],
                  series_categories: Mapping[str, object], left_out: dict[str, int]) -> _Stored:
     """
     Store every ordered pair both of whose contracts' candles can be read and
@@ -1546,7 +1671,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
     Pair by pair, in the order given: the two contracts' candles (legs), the
     hours (pair_features.pair_hours, ending at the first of the two recorded
     closes and the two settlement times, _rows_end_ts), every hourly column
-    (pair_features.snapshot_columns), the two pair facts
+    (pair_features.snapshot_columns, which is also handed both contracts'
+    trades and the contracts at later deadlines), the pair facts
     (pair_features.pair_columns) and what the pair paid
     (pair_features.pair_paid). Each column comes from pair_features alone;
     nothing here changes a value. A pair whose candles cannot be read is
@@ -1558,7 +1684,10 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
     Args:
         conn (sqlite3.Connection): The temporary database, its tables made.
         ordered (list[_OrderedPair]): The pairs, sorted (_ordered_pairs).
-        legs (_LegCache): Reads each contract's candles.
+        legs (_RecentlyRead): Reads each contract's candles (_read_candles).
+        trades (_RecentlyRead): Reads each contract's trades (_read_trades).
+        later (Mapping[str, list[PotentialLeg]]): The contracts at later
+            deadlines than each contract B's (_later_deadlines).
         series_categories (Mapping[str, object]): Kalshi's list of series,
             for each contract's category and tags.
         left_out (dict[str, int]): The counts by reason, added to here.
@@ -1586,6 +1715,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
         if hours.size == 0:
             left_out["never_open_together"] += 1
             continue
+        trades_a, trades_b = trades.get(a.ticker), trades.get(b.ticker)
+        later_contracts = _later_contracts(later.get(b.ticker, []), legs)
         # Every hourly column, by its one definition; hours to deadline run
         # to each contract's stated deadline, never its recorded close, and
         # each contract is charged its own fee multiplier
@@ -1593,11 +1724,15 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
             candles_a, candles_b, hours,
             deadline_a_ts=pair_features.deadline_end_ts(a.stated_deadline),
             deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
-            fee_multiplier_a=float(a.fee_multiplier), fee_multiplier_b=float(b.fee_multiplier))
-        # The two pair facts a model may read: one event's ladder or not, and
-        # the days between the stated deadlines (it refuses any other order)
+            fee_multiplier_a=float(a.fee_multiplier), fee_multiplier_b=float(b.fee_multiplier),
+            trades_a=trades_a, trades_b=trades_b,
+            later_contracts=later_contracts)
+        # The pair facts a model may read: one event's ladder or not, the
+        # days between the stated deadlines (it refuses any other order), and
+        # what kind of event contract A's titles are about
         facts = pair_features.pair_columns(a.stated_deadline, b.stated_deadline,
-                                           same_event=a.event_ticker == b.event_ticker)
+                                           same_event=a.event_ticker == b.event_ticker,
+                                           event_title=a.event_title, title=a.title)
         # 1 paid $1, 0 paid $0, None for A YES with B NO (impossible)
         paid = pair_features.pair_paid(a.result, b.result)
         for leg in (a, b):
@@ -1607,7 +1742,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
         pair_id = len(stored.pairs) + 1
         hour_list = hours.tolist()
         conn.execute(insert_pair, (
-            pair_id, a.ticker, b.ticker, pair.group_key, facts["ladder"], facts["gap_days"],
+            pair_id, a.ticker, b.ticker, pair.group_key,
+            *(facts[name] for name in pair_features.PAIR_INPUT_COLUMNS),
             stored.labels[a.ticker][0], int(a.result == "yes"), int(b.result == "yes"), paid,
             int(paid is None), max(int(a.settlement_ts), int(b.settlement_ts)),
             hour_list[0], hour_list[-1], len(hour_list)))
@@ -1625,6 +1761,9 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
         stored.pairs.append((pair_id, a.ticker, b.ticker))
         stored.rows += len(hour_list)
         stored.reordered += int(pair.reordered)
+        stored.with_later += int(bool(later_contracts))
+        stored.without_trades.update(
+            leg.ticker for leg, read in ((a, trades_a), (b, trades_b)) if read is None)
         left_out["impossible"] += int(paid is None)
     if batch:
         conn.executemany(insert_snapshot, batch)
@@ -1814,6 +1953,7 @@ def _checked_size(name: str) -> int:
 
 def write_pair_data(pairs: Iterable[PotentialPair],
                     candles_for: Callable[[str], list[dict] | None], *,
+                    trades_for: Callable[[str], list[tuple] | None],
                     series_categories: Mapping[str, tuple[str, tuple[str, ...]]],
                     data_through: date, out: Path,
                     provenance: Mapping[str, str | int],
@@ -1850,7 +1990,7 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     views (finish_layout), then every pair's one-hot row and the meta table,
     every key of META_KEYS. The finished file is flushed to the disk and
     renamed over out (os.replace). Only the most recently used contracts'
-    candles are held (config.PAIR_DATA_LEG_CACHE_SIZE), and hourly rows are
+    candles and trades are held (config.PAIR_DATA_LEG_CACHE_SIZE), and hourly rows are
     inserted config.PAIR_DATA_INSERT_BATCH_ROWS at a time. It logs one line
     when it starts, one with the peak memory (memory_use.log_peak_rss) and
     one when it ends, which also says how many contracts of the list it was
@@ -1871,6 +2011,10 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         candles_for (Callable[[str], list[dict] | None]): Reads one
             contract's cached hourly candles by ticker, the dicts
             historical.fetch_candlesticks stores; None when they cannot be read.
+        trades_for (Callable[[str], list[tuple] | None]): Keyword-only.
+            Reads one contract's cached trades by ticker, the tuples
+            market_details.load_market_trades gives; None when they are not
+            known in full, which leaves that contract's net buying empty.
         series_categories (Mapping[str, tuple[str, tuple[str, ...]]]):
             historical.load_series_categories' mapping, series ticker to
             (category, tags), "" for no category.
@@ -1897,8 +2041,8 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             a sound database: before anything is written, two different
             records of one contract, or a contract's open, close or
             settlement time after the end of data_through's UTC day; during
-            the build, candles_for giving something other than a list of
-            candles or None, a series' entry in series_categories that is
+            the build, candles_for or trades_for giving something other than
+            a list or None, a series' entry in series_categories that is
             not (category, tags), or fewer pairs stored than min_pairs
             (TooFewPairsError, a PairDataError); or
             if a "-journal", "-wal" or "-shm" file
@@ -1906,7 +2050,7 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             the swap), SQLite will not turn the temporary file's journal
             off, or the one-hot columns would make a view wider than SQLite
             allows.
-        Exception: Whatever else goes wrong (candles_for raising, a full
+        Exception: Whatever else goes wrong (a reader raising, a full
             disk, the rename failing, an interrupt) is raised as it is.
             Whatever the failure, the temporary file and any journal beside
             it are removed first, and the old database is left untouched.
@@ -1954,8 +2098,11 @@ def write_pair_data(pairs: Iterable[PotentialPair],
                                 f"(it reports {mode!r})")
         conn.execute("PRAGMA synchronous = OFF")
         create_tables(conn)
-        stored = _write_pairs(conn, ordered, _LegCache(candles_for, cache_size),
-                              series_categories, left_out)
+        stored = _write_pairs(
+            conn, ordered,
+            _RecentlyRead(functools.partial(_read_candles, candles_for), cache_size),
+            _RecentlyRead(functools.partial(_read_trades, trades_for), cache_size),
+            _later_deadlines(ordered, data_through), series_categories, left_out)
         conn.commit()
         # Every pair is written, so the count is final: a build that lost
         # too many of the old file's pairs stops here, and the handler below
@@ -2016,9 +2163,11 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         "Pair database: wrote %s: %d pairs of %d contracts, %d hourly rows, %.1f MiB, in "
         "%.1f s, peak memory %s; %d stored in the other order from the raw list; set "
         "aside: %s; contracts of the list whose recorded close is later than their "
-        "settlement (no row of their pairs is from after it): %d", target, summary.pairs,
+        "settlement (no row of their pairs is from after it): %d; contracts whose trades "
+        "are not known in full (their net buying is empty): %d; pairs with a contract at a "
+        "later deadline to compare with: %d", target, summary.pairs,
         summary.contracts, summary.rows, size_bytes / _BYTES_PER_MIB, seconds,
         "not reported" if peak is None else f"{peak:.0f} MiB", summary.reordered,
         ", ".join(f"{key.replace('_', ' ')} {count}" for key, count in left_out.items()),
-        late_closes)
+        late_closes, len(stored.without_trades), stored.with_later)
     return summary

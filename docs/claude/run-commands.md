@@ -576,8 +576,9 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-model-page
 # sweep: the database's own
 # settled-market list (its own cache file, put together from the cached day files the first
 # time, the longest rebuild, and brought up to date on each later day), the candle fill for its
-# markets (from the cache when a file covers the request, else one fetch from Kalshi each) and
-# the write, beside the old file and swapped in only once complete. One INFO line before and one
+# markets (from the cache when a file covers the request, else one fetch from Kalshi each), the
+# trades of every market whose trades are not in backtest_cache/trades yet (the
+# first rebuild has the most to read) and the write, beside the old file and swapped in only once complete. One INFO line before and one
 # after (seconds, pairs, hourly rows, size in MiB, peak memory, pairs left out by reason). The
 # rebuild shares the run's process and caches: the sweep's "Peak RSS" lines include its peak (use
 # this flag to measure the sweep alone), and its candle files, from the later of 2024-01-01 and

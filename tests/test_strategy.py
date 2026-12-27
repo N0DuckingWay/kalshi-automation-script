@@ -3027,7 +3027,9 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(model_live, "build_row", "_checked_pair")
         # Every reader of the shared order, anywhere in the package: the two
         # finders and the entry step, the cross-event check, the held-pair
-        # reader and the pair database. A new reader is added here on purpose
+        # reader, the pair database and the search for a market's later
+        # deadlines (live model scoring's, which decides no pair). A new
+        # reader is added here on purpose
         import pkgutil
 
         import kalshi_betting
@@ -3041,6 +3043,7 @@ class TestTimeSeriesKellyParity:
         assert readers == {("scanner", "find_time_series_pairs"),
                            ("scanner", "cross_event_deadline_check"),
                            ("scanner", "held_pair_kind"),
+                           ("scanner", "same_question_later"),
                            ("backtester", "_extract_pairs"),
                            ("backtester", "_find_entry"),
                            ("pair_features", "stated_order")}
@@ -7461,11 +7464,13 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
             [blind] = _calls_to(func, "_blind_run_reason")
             assert ast.unparse(blind.args[0]) == "ingest['read']", name
             assert fetch.lineno < coverage.lineno and fetch.lineno < blind.lineno, name
-        # Production never drops when the keep set says keep everything
+        # Production never drops when the keep set says keep everything, or
+        # when the run's model reads contracts the run would never buy
         [fetch] = _calls_to(funcs["_run_prod"], "fetch_open_events_with_markets")
         assert ast.unparse(next(k.value for k in fetch.keywords
                                 if k.arg == "drop_never_paired")) == (
-            "LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None")
+            "LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None "
+            "and (not _needs_every_market(model))")
 
     def test_one_fills_read_serves_the_keep_set_and_both_planners(self):
         from kalshi_betting import seller

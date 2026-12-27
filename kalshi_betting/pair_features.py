@@ -14,16 +14,20 @@ Purpose:
     This module lists the columns of that hourly table (SNAPSHOT_COLUMNS),
     gives one plain meaning for every column of every table and view
     (COLUMN_MEANINGS), and says which columns a model may read
-    (model_input_columns): the hourly columns, two facts about the pair and
-    its one-hot columns (1 when the pair's contract carries a given Kalshi
-    category or tag, 0 when not). Never an outcome, a ticker, a time or how
-    long the pair lasted, since any of those could give the outcome away.
+    (model_input_columns): the hourly columns, the facts about the pair (one
+    event's ladder or not, the days between its deadlines, what kind of event
+    it is about and who decides it) and its one-hot columns (1 when the
+    pair's contract carries a given Kalshi category or tag, 0 when not).
+    Never an outcome, a ticker, a time or how long the pair lasted, since any
+    of those could give the outcome away.
 
     It also computes every one of those columns, as the one definition of
     each: leg_history turns one contract's hourly candles (Kalshi's hourly
-    price records) into arrays, pair_hours lists the hours a pair has rows
-    for, snapshot_columns works out every hourly column for all of a pair's
-    hours at once, pair_columns gives the two pair facts, onehot_row the
+    price records) into arrays and trade_history its trades, pair_hours
+    lists the hours a pair has rows for, snapshot_columns works out every
+    hourly column for all of a pair's hours at once (LaterContract is the
+    same question at a later deadline, which one of them reads), pair_columns
+    gives the pair facts, onehot_row the
     one-hot values, contract_labels the Kalshi category and tags a contract
     is filed under, pair_paid what the pair paid, stated_order which of two
     stated deadlines comes first and deadline_end_ts the instant a stated
@@ -35,29 +39,35 @@ Dependencies:
     Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the windows
     the two volumes are compared over, PAIR_VOLUME_DIFF_WINDOWS; the quote age
     limit, PAIR_FEATURE_MAX_CARRY_HOURS; the range of a buyable quote,
-    PAIR_FEATURE_QUOTE_RANGE; the candles' highest NO ask,
+    PAIR_FEATURE_QUOTE_RANGE; the net buying window and its fewest trades,
+    PAIR_NET_BUYING_WINDOW and PAIR_NET_BUYING_MIN_TRADES; the fewest days a
+    pace is read over, PAIR_PACE_MIN_DAYS; the settle days its meanings name,
+    MODEL_LABEL_SETTLE_DAYS; the candles' highest NO ask,
     CANDLE_NO_ASK_CEILING; PRICE_EPSILON; and the two formulas it shares with
-    the bot, time_series_mid_spread and fee_per_pair_approx), historical (its
+    the bot, time_series_mid_spread and fee_per_pair_approx), event_types
+    (the event type columns, their meanings and rules), historical (its
     rule for a usable YES ask, usable_candle_ask), scanner (the order of two
     stated deadlines, same_event_ladder and SAME_DAY), numpy and the standard
     library. pair_db.py imports it for the column names, the list of columns
     a model may read and the one-hot name check, and its writer
     (write_pair_data) for every column's computation and the filing rule
     (contract_labels); model_lab.py imports
-    it for the column names (SNAPSHOT_COLUMNS and PAIR_INPUT_COLUMNS), the
+    it for the column names (SNAPSHOT_COLUMNS, PAIR_INPUT_COLUMNS and
+    EXTRA_INPUT_COLUMNS, those a switch hands the models), the
     list of columns a model may read, the one-hot name check and the moment
     contract A's stated deadline ends (deadline_end_ts), for how much each
     training row counts;
     model_live.py imports it to build a live pair's model row (every
-    hourly column, the two pair facts, the one-hot values and the filing
+    hourly column, the pair facts, the one-hot values and the filing
     rule, contract_labels), and to check a model file's columns;
     tests/pair_data_fixture.py, tests/model_lab_fixture.py and the tests
     import it too.
 
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
-    imported, from config.PAIR_FEATURE_WINDOWS and
-    config.PAIR_VOLUME_DIFF_WINDOWS: patching the windows in a
+    imported, from config.PAIR_FEATURE_WINDOWS,
+    config.PAIR_VOLUME_DIFF_WINDOWS and config.PAIR_NET_BUYING_WINDOW:
+    patching the windows in a
     test afterwards changes neither, and snapshot_columns refuses to run on
     windows changed since import (a new name or a new length). A meaning
     says what the column holds, including how it is measured, which is part
@@ -73,14 +83,14 @@ Notes:
 import math
 import numbers
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import numpy as np
 
-from . import config, historical, scanner
+from . import config, event_types, historical, scanner
 
 # The two prices each contract has at an hour, from its latest hourly candle,
 # and the NO ask the backtest reads beside them
@@ -90,8 +100,23 @@ _QUOTE_FIELDS = ("yes_ask", "yes_bid", "no_ask")
 # mid_spread_chg_1d, ...), in table order
 _MOVEMENT_MEASURES = ("a_mid", "b_mid", "mid_spread", "ask_spread", "bid_spread")
 
-# The two facts about a whole pair, from the pairs table, that a model may read
-PAIR_INPUT_COLUMNS = ("ladder", "gap_days")
+# The facts about a whole pair, from the pairs table, that a model may read:
+# whether it is one event's ladder, the days between its deadlines, and what
+# kind of event it is about and who decides it (each 0 or 1)
+PAIR_INPUT_COLUMNS = ("ladder", "gap_days", *event_types.EVENT_TYPE_COLUMNS)
+
+# The hourly columns read from contracts' trades: each contract's net buying,
+# then contract B's less contract A's
+TRADE_COLUMNS = tuple(f"{name}_{config.PAIR_NET_BUYING_WINDOW}"
+                      for name in ("a_net_buying", "b_net_buying", "net_buying_diff"))
+
+# The hourly column read from a third contract, the same question at the next
+# deadline after contract B's
+NEIGHBOUR_COLUMN = "gap_over_neighbour_pace"
+
+# The columns a training run hands the models only while
+# config.MODEL_EXTRA_INPUTS is on. The pair database holds them either way
+EXTRA_INPUT_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *event_types.EVENT_TYPE_COLUMNS)
 
 # The shape every one-hot column name takes: lower-case letters, digits and
 # underscores, starting with a letter. It keeps a name safe to put in SQL
@@ -101,6 +126,11 @@ _ONEHOT_NAME = re.compile(r"[a-z][a-z0-9_]*")
 # Names SQLite gives a row's own number in any table with one (pair_onehot
 # has one): a column of either name would hide it, so neither is a one-hot name
 _SQLITE_ROW_NUMBER_NAMES = frozenset({"rowid", "oid"})
+
+# Kalshi trades contracts in hundredths, the unit a trade's size is added up in
+_TRADE_UNITS_PER_CONTRACT = 100
+# Milliseconds in a second: a trade's time is kept in milliseconds
+_MS_PER_SECOND = 1_000
 
 # Seconds in an hour and in a day, to say a window's length in words
 _SECONDS_PER_HOUR = 3_600
@@ -117,7 +147,9 @@ def _snapshot_columns() -> tuple[str, ...]:
     then by window), the volumes (contract A's windows, then B's), the two
     open interests, how far apart the two contracts' volumes are in percent
     (with its sign for each window, then without) and their open interests the
-    same way, the two times to deadline, and whether the pair could be bought.
+    same way, the two contracts' net buying and how far apart they are, the
+    price gap against the neighbouring deadlines' pace, the two times to
+    deadline, and whether the pair could be bought.
     The movement and volume names end in the window suffixes of
     config.PAIR_FEATURE_WINDOWS, in that tuple's order, and the volume
     differences in those of config.PAIR_VOLUME_DIFF_WINDOWS. Called once, at
@@ -143,6 +175,7 @@ def _snapshot_columns() -> tuple[str, ...]:
             "a_open_interest", "b_open_interest",
             *volume_differences,
             "open_interest_diff_pct", "open_interest_abs_diff_pct",
+            *TRADE_COLUMNS, NEIGHBOUR_COLUMN,
             "a_hours_to_deadline", "b_hours_to_deadline",
             "buyable")
 
@@ -153,6 +186,7 @@ def _snapshot_columns() -> tuple[str, ...]:
 # them, so snapshot_columns refuses to run once config's windows differ
 _IMPORT_WINDOWS: tuple[tuple[str, int], ...] = tuple(config.PAIR_FEATURE_WINDOWS)
 _IMPORT_VOLUME_DIFF_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLUME_DIFF_WINDOWS)
+_IMPORT_NET_BUYING_WINDOW: str = config.PAIR_NET_BUYING_WINDOW
 
 # The snapshots table's columns after its key (pair_id, the pair, and ts, the
 # hour), in table order. Every one is a REAL, a number that may be missing,
@@ -332,6 +366,50 @@ def _difference_meanings() -> dict[str, str]:
     return meanings
 
 
+def _trade_and_neighbour_meanings() -> dict[str, str]:
+    """
+    Give the meanings of the net buying columns and of the gap against the neighbours' pace.
+
+    Returns:
+        dict[str, str]: Column name to meaning, for TRADE_COLUMNS and
+            NEIGHBOUR_COLUMN.
+    """
+    words = _window_words(dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW])
+    fewest = config.PAIR_NET_BUYING_MIN_TRADES
+    low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
+    column_a, column_b, column_diff = TRADE_COLUMNS
+    meanings = {
+        column: (
+            f"Which side of contract {name} ({which} stated deadline) was being bought "
+            f"over the last {words}: the contracts traded by someone who paid the asking "
+            "price for YES, minus those traded by someone who paid it for NO, divided by "
+            "the two together. 1 when every such trade bought YES, -1 when every one "
+            "bought NO, 0 when they were equal. Read from the contract's own trades up to "
+            "and including this hour, each counted by its size. Empty (NULL) when it had "
+            f"fewer than {fewest} trades in that time, or its trades are not known in full.")
+        for column, name, which in ((column_a, "A", "the earlier"), (column_b, "B", "the later"))}
+    meanings[column_diff] = (
+        f"{column_b} minus {column_a}: above 0 when buyers leaned toward YES more on contract "
+        "B than on contract A, from -2 to 2. Empty (NULL) when either is.")
+    meanings[NEIGHBOUR_COLUMN] = (
+        "How much wider the gap between the two contracts' prices is than the prices around "
+        "it suggest, in dollars. Prices say how likely the event is on each day: from this "
+        "hour to contract A's deadline by contract A's price, and from contract B's deadline "
+        "to the next one by the price of contract C, the same question at the next later "
+        "deadline. The average of those two daily chances, over the days between A's and B's "
+        "deadlines, gives a gap; this column is gate_mid_spread minus it. Above 0 when the "
+        "days between A and B are priced as likelier than the days before and after. Every "
+        "price is halfway between the YES ask and 1 minus the NO ask the candle stores. C is "
+        f"the nearest later deadline with a current YES ask from {low} to {high} at this "
+        "hour, whose market is still open. Empty (NULL) with no such contract, when a price "
+        f"is missing, or with less than {config.PAIR_PACE_MIN_DAYS:g} day left to contract "
+        f"A's deadline. In the pair database C counts only when its deadline was at least "
+        f"{config.MODEL_LABEL_SETTLE_DAYS} days before the data was gathered: the database "
+        "holds settled contracts alone, and one with a later deadline is there only if its "
+        "event had already happened, which would give the outcome away.")
+    return meanings
+
+
 def _column_meanings() -> dict[str, str]:
     """
     Build one plain meaning for every column of every table and view of the
@@ -503,6 +581,8 @@ def _column_meanings() -> dict[str, str]:
     for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
         meanings.update(_window_meanings(suffix, seconds))
     meanings.update(_difference_meanings())
+    meanings.update(_trade_and_neighbour_meanings())
+    meanings.update(event_types.EVENT_TYPE_MEANINGS)
     return meanings
 
 
@@ -555,7 +635,7 @@ def checked_onehot_names(names: Iterable[str]) -> tuple[str, ...]:
 
 def model_input_columns(onehot_names: Iterable[str]) -> tuple[str, ...]:
     """
-    List the columns a model may read, in order: the hourly columns, the two
+    List the columns a model may read, in order: the hourly columns, the
     pair facts, then the one-hot columns.
 
     None of them can give the outcome away: the list never holds the pair's
@@ -572,8 +652,9 @@ def model_input_columns(onehot_names: Iterable[str]) -> tuple[str, ...]:
             the order they are to be listed.
 
     Returns:
-        tuple[str, ...]: SNAPSHOT_COLUMNS, then PAIR_INPUT_COLUMNS (ladder and
-            gap_days), then the one-hot names in the order given.
+        tuple[str, ...]: SNAPSHOT_COLUMNS, then PAIR_INPUT_COLUMNS (ladder,
+            gap_days and the event types), then the one-hot names in the
+            order given.
 
     Raises:
         ValueError: If a one-hot name fails checked_onehot_names.
@@ -808,6 +889,104 @@ def leg_history(candles: Iterable[Mapping]) -> LegHistory:
                       open_interest=np.array(open_interest, dtype=np.float64))
 
 
+@dataclass(frozen=True, eq=False)
+class TradeHistory:
+    """
+    One contract's trades as arrays, oldest first, ready for snapshot_columns.
+
+    trade_history builds it. The contracts traded are held as whole
+    hundredths, the smallest size Kalshi trades, so adding them up is exact
+    however many trades came before the ones added. Equal only to itself, as
+    LegHistory is.
+
+    Attributes:
+        ts_ms (np.ndarray): When each trade happened, in Unix milliseconds,
+            as 64-bit whole numbers, never going back in time.
+        yes_bought (np.ndarray): Hundredths of a contract traded by someone
+            who paid the asking price for YES; 0 for a trade the other way.
+        no_bought (np.ndarray): The same for someone who paid it for NO.
+    """
+    ts_ms: np.ndarray
+    yes_bought: np.ndarray
+    no_bought: np.ndarray
+
+    def __post_init__(self) -> None:
+        """
+        Check the arrays, then keep a read-only copy of each.
+
+        Raises:
+            ValueError: If a field is not a one-dimensional numpy array of
+                64-bit whole numbers, the arrays differ in length, or a trade
+                is earlier than the one before it.
+        """
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if (not isinstance(value, np.ndarray) or value.ndim != 1
+                    or value.dtype != np.dtype(np.int64)):
+                raise ValueError(f"TradeHistory.{field.name} must be a one-dimensional numpy "
+                                 f"array of int64, not {value!r}")
+            if value.size != self.ts_ms.size:
+                raise ValueError("TradeHistory's arrays must hold one entry per trade, "
+                                 "so all the same length")
+            copy = value.copy()
+            copy.flags.writeable = False
+            # A frozen dataclass sets its own fields this way, here only
+            object.__setattr__(self, field.name, copy)
+        if not bool(np.all(self.ts_ms[1:] >= self.ts_ms[:-1])):
+            raise ValueError("TradeHistory.ts_ms must be oldest trade first")
+
+
+def trade_history(trades: Iterable[tuple]) -> TradeHistory:
+    """
+    Turn one contract's trades into a TradeHistory.
+
+    The one reading of a trade's fields for the net buying columns, used by
+    the pair database's writer (on the trades market_details caches) and by a
+    live run (on historical.recent_trades), which both give a trade as (time
+    in Unix milliseconds, YES price, contracts, side). The side is the one
+    whose asking price was paid: "yes" when someone bought YES at the ask,
+    "no" when someone bought NO. A trade with another side or a size that is
+    not a number above 0 is left out.
+
+    Args:
+        trades (Iterable[tuple]): The contract's trades, in any order.
+
+    Returns:
+        TradeHistory: The trades as arrays, oldest first.
+    """
+    kept = []
+    for when, _price_paid, contracts, side in trades:
+        size = _count(contracts)
+        if side in ("yes", "no") and size > 0:
+            kept.append((when, round(size * _TRADE_UNITS_PER_CONTRACT), side == "yes"))
+    kept.sort(key=lambda trade: trade[0])
+    return TradeHistory(
+        ts_ms=np.array([when for when, _, _ in kept], dtype=np.int64),
+        yes_bought=np.array([size if yes else 0 for _, size, yes in kept], dtype=np.int64),
+        no_bought=np.array([0 if yes else size for _, size, yes in kept], dtype=np.int64))
+
+
+@dataclass(frozen=True, eq=False)
+class LaterContract:
+    """
+    A contract asking a pair's question at a deadline after contract B's.
+
+    snapshot_columns reads the pace of the days after contract B's deadline
+    from it. Equal only to itself, as LegHistory is.
+
+    Attributes:
+        history (LegHistory): Its candles.
+        deadline_ts (int): The moment its stated deadline ends, in Unix
+            seconds (deadline_end_ts).
+        closed_ts (int | None): When its market closed, in Unix seconds: from
+            then on it is not read, as a live run no longer sees it. None
+            while it is open.
+    """
+    history: LegHistory
+    deadline_ts: int
+    closed_ts: int | None = None
+
+
 def _whole_number(value: Any) -> bool:
     """
     Whether a value is a whole number (an int or a numpy integer, not True or False).
@@ -887,24 +1066,30 @@ def stated_order(deadline_1: date | None, deadline_2: date | None) -> tuple[int,
     return (1, 0) if swap else (0, 1)
 
 
-def pair_columns(deadline_a: date, deadline_b: date, *, same_event: bool) -> dict[str, int]:
+def pair_columns(deadline_a: date, deadline_b: date, *, same_event: bool,
+                 event_title: str | None, title: str | None) -> dict[str, int]:
     """
-    Work out the two facts about a whole pair that a model may read.
+    Work out the facts about a whole pair that a model may read.
 
     Args:
         deadline_a (date): Contract A's stated deadline, exactly a date.
         deadline_b (date): Contract B's, exactly a date and later than A's.
         same_event (bool): True when both contracts are listed under one
             Kalshi event (rungs of one deadline ladder).
+        event_title (str | None): Contract A's event title on Kalshi; None
+            when it has none.
+        title (str | None): Contract A's own title.
 
     Returns:
-        dict[str, int]: "ladder" (1 for two rungs of one event's ladder, 0
-            for two events) and "gap_days" (calendar days from A's stated
-            deadline to B's, above 0), the keys of PAIR_INPUT_COLUMNS.
+        dict[str, int]: The keys of PAIR_INPUT_COLUMNS, in order: "ladder" (1
+            for two rungs of one event's ladder, 0 for two events),
+            "gap_days" (calendar days from A's stated deadline to B's, above
+            0), then the event types and who decides, each 0 or 1.
 
     Raises:
         ValueError: If a deadline is not exactly a date, A's deadline is not
-            earlier than B's, or same_event is not True or False.
+            earlier than B's, same_event is not True or False, or a title is
+            neither text nor None.
     """
     # The pair's order must be the one the bot's shared rule gives
     if stated_order(deadline_a, deadline_b) != (0, 1):
@@ -913,7 +1098,10 @@ def pair_columns(deadline_a: date, deadline_b: date, *, same_event: bool) -> dic
             f"{deadline_a!r}, {deadline_b!r}")
     if not isinstance(same_event, bool):
         raise ValueError(f"same_event must be True or False, not {same_event!r}")
-    return {"ladder": int(same_event), "gap_days": (deadline_b - deadline_a).days}
+    return {"ladder": int(same_event), "gap_days": (deadline_b - deadline_a).days,
+            # What kind of event the question is about and who decides it, by
+            # fixed rules on its words
+            **event_types.event_type_columns(event_title, title)}
 
 
 def pair_hours(a: LegHistory, b: LegHistory, *, end_ts: int) -> np.ndarray:
@@ -979,6 +1167,18 @@ class _Quotes:
             np.ndarray: The mid, in dollars; NaN without a bid or an ask.
         """
         return (self.yes_ask + self.yes_bid) / 2.0
+
+    @property
+    def gate_mid(self) -> np.ndarray:
+        """
+        The contract's price as gate_mid_spread reads it, on the stored NO ask.
+
+        Returns:
+            np.ndarray: Halfway between the YES ask and 1 minus the NO ask, in
+                dollars; NaN when either is missing. With nobody bidding YES
+                the candle stores the highest NO ask, so it still has a price.
+        """
+        return (self.yes_ask + 1.0 - self.no_ask) / 2.0
 
 
 def _quotes_at(leg: LegHistory, moments: np.ndarray) -> _Quotes:
@@ -1127,10 +1327,113 @@ def _percent_difference(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.where(total == 0, 0.0, apart)
 
 
+def _net_buying(trades: TradeHistory | None, moments: np.ndarray, seconds: int) -> np.ndarray:
+    """
+    Say which side of a contract was being bought over a window ending at each moment.
+
+    Args:
+        trades (TradeHistory | None): The contract's trades; None when they
+            are not known in full.
+        moments (np.ndarray): The windows' ends, in Unix seconds.
+        seconds (int): The window's length, in seconds. It holds the trades
+            after (moment - seconds) and up to and including the moment.
+
+    Returns:
+        np.ndarray: Contracts bought as YES less those bought as NO, divided
+            by the two together: -1 to 1. NaN with fewer than
+            config.PAIR_NET_BUYING_MIN_TRADES trades in the window, or when
+            the trades are not known.
+    """
+    if trades is None:
+        return np.full(moments.shape, np.nan)
+    # Each window is the trades at positions [starts, ends)
+    ends = np.searchsorted(trades.ts_ms, moments * _MS_PER_SECOND, side="right")
+    starts = np.searchsorted(trades.ts_ms, (moments - seconds) * _MS_PER_SECOND, side="right")
+
+    def total(sizes: np.ndarray) -> np.ndarray:
+        """
+        Add up one side's trades in each window, exactly (whole hundredths).
+
+        Args:
+            sizes (np.ndarray): That side's size of every trade.
+
+        Returns:
+            np.ndarray: The sum in each window.
+        """
+        running = np.concatenate(([0], np.cumsum(sizes, dtype=np.int64)))
+        return running[ends] - running[starts]
+
+    yes, no = total(trades.yes_bought), total(trades.no_bought)
+    enough = ends - starts >= config.PAIR_NET_BUYING_MIN_TRADES
+    # Every trade kept has a size above 0, so a window with enough has a total above 0
+    return np.where(enough, (yes - no) / np.maximum(yes + no, 1), np.nan)
+
+
+def _gap_over_neighbour_pace(qa: _Quotes, qb: _Quotes, gap: np.ndarray,
+                             later: Sequence[LaterContract], moments: np.ndarray, *,
+                             deadline_a_ts: int, deadline_b_ts: int) -> np.ndarray:
+    """
+    Say how much wider the pair's price gap is than the deadlines around it suggest.
+
+    A contract's price is the chance the event has happened by its deadline.
+    If the event is equally likely on every day between two moments, the
+    chance that it has not happened falls by the same share each day, and that
+    daily share is the pace: the log of how much the chance of "not yet"
+    fell, over the days it took. Two paces are read from prices, the one from
+    now to contract A's deadline and the one from contract B's deadline to
+    the next contract's, and their average, run over the days between A's
+    deadline and B's, gives the gap those two would have.
+
+    Args:
+        qa (_Quotes): Contract A's quotes.
+        qb (_Quotes): Contract B's, at the same moments.
+        gap (np.ndarray): The pair's real price gap (gate_mid_spread).
+        later (Sequence[LaterContract]): The contracts with later deadlines,
+            nearest first.
+        moments (np.ndarray): The moments, in Unix seconds.
+        deadline_a_ts (int): When contract A's stated deadline ends.
+        deadline_b_ts (int): When contract B's does.
+
+    Returns:
+        np.ndarray: The real gap less the one the paces give, in dollars; NaN
+            where a price is missing, no later contract has a usable quote, or
+            less than config.PAIR_PACE_MIN_DAYS days are left to A's deadline.
+    """
+    epsilon = config.PRICE_EPSILON
+    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+    price_c = np.full(moments.shape, np.nan)
+    days_c = np.full(moments.shape, np.nan)
+    with np.errstate(invalid="ignore"):
+        for contract in later:
+            quotes = _quotes_at(contract.history, moments)
+            # A YES ask outside this range is no price to compare with, and a
+            # market that has closed is not in a live run's list of markets
+            usable = (np.isnan(price_c) & ~np.isnan(quotes.gate_mid)
+                      & (quotes.yes_ask >= low - epsilon) & (quotes.yes_ask <= high + epsilon))
+            if contract.closed_ts is not None:
+                usable &= moments < contract.closed_ts
+            price_c = np.where(usable, quotes.gate_mid, price_c)
+            days_c = np.where(usable, (contract.deadline_ts - deadline_b_ts) / _SECONDS_PER_DAY,
+                              days_c)
+        days_a = (deadline_a_ts - moments) / _SECONDS_PER_DAY
+        days_a = np.where(days_a >= config.PAIR_PACE_MIN_DAYS, days_a, np.nan)
+        # The log of the chance the event has not happened by each deadline;
+        # a price is always below $1, so each is a number
+        not_by_a, not_by_b = np.log1p(-qa.gate_mid), np.log1p(-qb.gate_mid)
+        before = -not_by_a / days_a
+        # A later deadline can never be less likely, so a price that says so
+        # reads as no chance at all on the days between
+        after = np.maximum(not_by_b - np.log1p(-price_c), 0.0) / days_c
+        days = (deadline_b_ts - deadline_a_ts) / _SECONDS_PER_DAY
+        expected = (1.0 - qa.gate_mid) * -np.expm1(-(before + after) / 2.0 * days)
+    return gap - expected
+
+
 def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
                      deadline_a_ts: int, deadline_b_ts: int,
-                     fee_multiplier_a: float, fee_multiplier_b: float
-                     ) -> dict[str, np.ndarray]:
+                     fee_multiplier_a: float, fee_multiplier_b: float,
+                     trades_a: TradeHistory | None, trades_b: TradeHistory | None,
+                     later_contracts: Sequence[LaterContract]) -> dict[str, np.ndarray]:
     """
     Work out every hourly column of a pair, for all of its hours at once.
 
@@ -1161,6 +1464,12 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
     - The two volumes over each window of config.PAIR_VOLUME_DIFF_WINDOWS,
       and the two open interests, are compared in percent of their average
       (_percent_difference), with the sign and without.
+    - A contract's net buying (_net_buying) reads its trades in the window
+      config.PAIR_NET_BUYING_WINDOW up to the hour; net_buying_diff is
+      contract B's less contract A's.
+    - gap_over_neighbour_pace (_gap_over_neighbour_pace) compares
+      gate_mid_spread with the gap the prices of the days before contract A's
+      deadline and after contract B's suggest.
     - Hours to deadline run to each contract's deadline_end_ts.
     - buyable is 1 exactly when both YES asks and both NO asks are there,
       both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
@@ -1170,7 +1479,7 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
       every comparison has config.PRICE_EPSILON of room, and a missing
       value never passes one.
 
-    Nothing reads a candle that ended after the hour.
+    Nothing reads a candle that ended, or a trade made, after the hour.
 
     Args:
         a (LegHistory): Contract A's candles.
@@ -1184,6 +1493,14 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             charged on contract A's trades (1.0 is the full fee, 0 none); at
             least 0.
         fee_multiplier_b (float): The same for contract B.
+        trades_a (TradeHistory | None): Contract A's trades (trade_history);
+            None when they are not known in full, which leaves its net buying
+            empty.
+        trades_b (TradeHistory | None): The same for contract B.
+        later_contracts (Sequence[LaterContract]): The contracts asking the same
+            question at deadlines after contract B's, nearest deadline first;
+            empty when there are none, which leaves gap_over_neighbour_pace
+            empty.
 
     Returns:
         dict[str, np.ndarray]: Exactly the names of SNAPSHOT_COLUMNS, in
@@ -1194,14 +1511,18 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
     Raises:
         ValueError: If a or b is not a LegHistory, hours is not a list of
             whole numbers, a deadline moment is not a whole number, a fee
-            multiplier is not a finite number of at least 0, or
-            config.PAIR_FEATURE_WINDOWS or config.PAIR_VOLUME_DIFF_WINDOWS has
-            changed since this module was imported (SNAPSHOT_COLUMNS and
+            multiplier is not a finite number of at least 0, the trades are
+            neither a TradeHistory nor None, a later contract is not a
+            LaterContract, has a deadline not after contract B's or is out of
+            order, or config.PAIR_FEATURE_WINDOWS,
+            config.PAIR_VOLUME_DIFF_WINDOWS or config.PAIR_NET_BUYING_WINDOW
+            has changed since this module was imported (SNAPSHOT_COLUMNS and
             COLUMN_MEANINGS describe the windows they had then).
     """
     for name, imported in (("PAIR_FEATURE_WINDOWS", _IMPORT_WINDOWS),
-                           ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS)):
-        if tuple(getattr(config, name)) != imported:
+                           ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS),
+                           ("PAIR_NET_BUYING_WINDOW", _IMPORT_NET_BUYING_WINDOW)):
+        if tuple(getattr(config, name)) != tuple(imported):
             raise ValueError(f"config.{name} has changed since import, so "
                              "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
     if not isinstance(a, LegHistory) or not isinstance(b, LegHistory):
@@ -1220,6 +1541,16 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
         if (isinstance(value, bool) or not isinstance(value, numbers.Real)
                 or not math.isfinite(value) or value < 0):
             raise ValueError(f"{name} must be a finite number of at least 0, not {value!r}")
+    for name, value in (("trades_a", trades_a), ("trades_b", trades_b)):
+        if value is not None and not isinstance(value, TradeHistory):
+            raise ValueError(f"{name} must be a TradeHistory (trade_history builds one) or None")
+    after = deadline_b_ts
+    for contract in later_contracts:
+        if (not isinstance(contract, LaterContract) or not _whole_number(contract.deadline_ts)
+                or contract.deadline_ts <= deadline_b_ts or contract.deadline_ts < after):
+            raise ValueError("later_contracts must hold LaterContract records whose deadlines "
+                             "are after contract B's, nearest first")
+        after = contract.deadline_ts
     epsilon = config.PRICE_EPSILON
     low, high = config.PAIR_FEATURE_QUOTE_RANGE
 
@@ -1260,6 +1591,12 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             apart = _percent_difference(columns[f"a_{what}{ending}"], columns[f"b_{what}{ending}"])
             columns[f"{what}_diff_pct{ending}"] = apart
             columns[f"{what}_abs_diff_pct{ending}"] = np.abs(apart)
+    window = dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW]
+    buying_a, buying_b = (_net_buying(trades, moments, window) for trades in (trades_a, trades_b))
+    columns.update(zip(TRADE_COLUMNS, (buying_a, buying_b, buying_b - buying_a), strict=True))
+    columns[NEIGHBOUR_COLUMN] = _gap_over_neighbour_pace(
+        qa, qb, gate, later_contracts, moments,
+        deadline_a_ts=int(deadline_a_ts), deadline_b_ts=int(deadline_b_ts))
     columns["a_hours_to_deadline"] = (int(deadline_a_ts) - moments) / _SECONDS_PER_HOUR
     columns["b_hours_to_deadline"] = (int(deadline_b_ts) - moments) / _SECONDS_PER_HOUR
     # Each test is written so that NaN fails it (every comparison with NaN

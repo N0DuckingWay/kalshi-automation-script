@@ -55,6 +55,7 @@ from kalshi_betting import (
     glossary,
     live_dashboard,
     model_page,
+    pair_features,
     treasury,
 )
 
@@ -1313,6 +1314,18 @@ class TestLowerSections:
             ["Column", "What it holds"], *([name, config.MODEL_RESHAPED_COLUMNS[name]]
                                            for name in ("price_odds", "b_pickup", "tag_score"))]
 
+    def test_an_extra_column_beside_reshaped_ones_is_explained(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.changes = ("reshaped_inputs", "extra_inputs")
+        results.importance = {"logit": (("type_ipo", 0.6), ("price_odds", 0.3),
+                                        ("net_buying_diff_1w", 0.1))}
+        assert not backtester.model_results_problems(results)
+        section = _section(_build(tmp_path / "x.html", results), "inputs")
+        assert [[cell.text for cell in row] for row in _tables(section)[1]][1:] == [
+            ["price_odds", config.MODEL_RESHAPED_COLUMNS["price_odds"]],
+            ["net_buying_diff_1w", pair_features.COLUMN_MEANINGS["net_buying_diff_1w"]],
+            ["type_ipo", pair_features.COLUMN_MEANINGS["type_ipo"]]]
+
     def test_a_missing_or_empty_list_is_named_or_said(self, tmp_path):
         results = fx.model_results(saved="band")
         del results.importance["xgboost"]
@@ -1976,6 +1989,7 @@ class TestTrainingChoices:
             ["Calibrated on", "Newest events", "Newest events"],
             ["Model settings", "Standard", "Standard"],
             ["Input columns", "As stored", "As stored"],
+            ["Extra columns", "Off", "Off"],
             ["Training rows", "Every hour equal", "Every hour equal"],
             ["Average of the four", "Off", "Off"]]
         assert _STALE not in _visible_text(pages["band"])
@@ -1986,6 +2000,7 @@ class TestTrainingChoices:
         ("MODEL_ROW_WEIGHTS", "pair_planned", "Training rows", "Every hour equal",
          "One vote a pair"),
         ("MODEL_RESHAPED_INPUTS", True, "Input columns", "As stored", "Reshaped"),
+        ("MODEL_EXTRA_INPUTS", True, "Extra columns", "Off", "On"),
         ("MODEL_EQUAL_AVERAGE", True, "Average of the four", "Off", "On")])
     def test_each_setting_changed_since_is_shown_and_warned_about(
             self, tmp_path, monkeypatch, name, value, row, then, now):
@@ -2137,7 +2152,7 @@ class TestIsolation:
     _ORDER_PATH = {"trader", "main", "scheduler", "seller", "run_lock", "defaults_server",
                    "v2_probe", "live_dashboard", "live_portfolio", "scanner", "strategy",
                    "auth", "reporter", "_http", "historical", "market_details", "depth_model",
-                   "eda", "pair_page", "pair_db", "pair_features", "backtest"}
+                   "eda", "pair_page", "pair_db", "backtest"}
 
     @staticmethod
     def _tree():
@@ -2152,7 +2167,7 @@ class TestIsolation:
             return [alias.name for alias in node.names]
         return [node.module or ""]
 
-    def test_module_level_imports_are_the_stdlib_and_five_project_modules(self):
+    def test_module_level_imports_are_the_stdlib_and_six_project_modules(self):
         project, others = set(), set()
         for node in self._tree().body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -2161,7 +2176,8 @@ class TestIsolation:
                         project.add(name)
                     else:
                         others.add(name.split(".")[0])
-        assert project == {"backtester", "config", "dashboard", "glossary", "treasury"}
+        assert project == {"backtester", "config", "dashboard", "glossary", "pair_features",
+                           "treasury"}
         assert others <= set(sys.stdlib_module_names), others
         assert not project & self._ORDER_PATH
 

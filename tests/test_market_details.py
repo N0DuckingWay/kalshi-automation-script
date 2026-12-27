@@ -237,6 +237,21 @@ def _write_details(records):
         fh.write(b"".join(json.dumps(r).encode() + b"\n" for r in records))
 
 
+class TestTheSideOfATrade:
+    """Kalshi's newer name for the side is read first, the older one when it is missing."""
+
+    @pytest.mark.parametrize(("newer", "older", "side"), [
+        ("yes", "no", "yes"), ("no", None, "no"), (None, "yes", "yes"), (None, None, "")])
+    def test_which_field_is_read(self, newer, older, side):
+        raw = _trade_payload("T", "t-1", 1_760_000_000, "2.00")
+        for name, value in (("taker_outcome_side", newer), ("taker_side", older)):
+            if value is None:
+                del raw[name]
+            else:
+                raw[name] = value
+        assert market_details._parse_trade(raw)[0][3] == side
+
+
 class TestLoadMarketDetails:
     """Batches of 100, /markets then /historical/markets, timing versus full records."""
 
