@@ -2358,7 +2358,7 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     _log_how_to_open()
 
 
-def _update_models(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+def _update_models(parser: argparse.ArgumentParser) -> None:
     """
     Bring the last full backtest up to date with only the models that changed (--new-models-only).
 
@@ -2371,14 +2371,13 @@ def _update_models(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
 
     Args:
         parser (argparse.ArgumentParser): The CLI's parser, for its errors.
-        args (argparse.Namespace): The parsed arguments.
     """
-    given = [action.option_strings[0] for action in parser._actions
-             if action.dest not in ("help", "new_models_only")
-             and getattr(args, action.dest) != parser.get_default(action.dest)]
+    # As typed, so that a flag given its default value counts too. argparse lets
+    # an option be shortened, this one included
+    given = [word for word in sys.argv[1:] if not "--new-models-only".startswith(word)]
     if given:
-        parser.error(f"{', '.join(dict.fromkeys(given))} cannot be used with "
-                     "--new-models-only: every setting comes from the saved run")
+        parser.error(f"{' '.join(given)} cannot be used with --new-models-only: every setting "
+                     "comes from the saved run")
     # Read here, not at the top: it reads this module for the saved run
     from . import new_models
     _configure_logging()
@@ -2913,7 +2912,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     """
     if args.new_models_only:
         # Bring only the models up to date and stop: nothing below runs
-        _update_models(parser, args)
+        _update_models(parser)
         return
     if args.dashboard_only:
         # Rebuild the page from the saved run and stop: nothing below runs

@@ -4040,14 +4040,22 @@ class TestNewModelsOnly:
         [action.option_strings[0], *([] if action.nargs == 0 else ["1"])]
         for action in backtest._build_parser()._actions
         if action.dest not in ("help", "new_models_only", "start_date", "rank_by")
-    ] + [["--start-date", "2025-01-01"], ["--rank-by", "expected"]], ids=lambda argv: argv[0])
+    ] + [["--start-date", "2025-01-01"], ["--rank-by", "expected"],
+         # A flag given its default value is still a flag that would be ignored
+         ["--start-date", "2024-01-01"], ["--no-same-event-ladders"]], ids=" ".join)
     def test_every_other_flag_is_refused(self, cli, monkeypatch, capsys, update, argv):
         with pytest.raises(SystemExit) as exc:
             _run(monkeypatch, "--new-models-only", *argv)
         assert exc.value.code == 2
-        err = capsys.readouterr().err
-        assert "cannot be used with --new-models-only" in err and argv[0] in err
+        # Named as it was typed
+        assert f"error: {' '.join(argv)} cannot be used with --new-models-only" in (
+            capsys.readouterr().err)
         assert update == []
+
+    def test_its_own_name_may_be_shortened(self, cli, monkeypatch, update):
+        """As argparse lets every option be."""
+        _run(monkeypatch, "--new-models")
+        assert update == [config.NEW_MODELS_COMMAND.replace("-only", "")]
 
     def test_a_refusal_exits_2_with_its_reason(self, cli, monkeypatch, capsys, caplog):
         def refuse():
