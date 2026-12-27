@@ -637,9 +637,11 @@ class CandleReads:
         """
         Take the run's whole market list, for finding contracts at later deadlines.
 
-        Hand over every market the run fetched, held ones included: the pair
-        database compares a pair with a contract whether or not the account
-        holds it. Nothing is worked out until a model needs it (later).
+        Hand over every market the run fetched, held ones and ones it would
+        never buy included: the pair database compares a pair with a contract
+        whatever the account holds or the run may buy. For a model that reads
+        later deadlines the fetch leaves none out (main._needs_every_market).
+        Nothing is worked out until a model needs it (later).
 
         Args:
             markets (Iterable[Any]): The run's markets.

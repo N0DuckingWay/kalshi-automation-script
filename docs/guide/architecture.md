@@ -428,7 +428,8 @@ main.py
   ├─ main._markets_always_kept()   — the markets the fetch keeps whatever their price, close or category: every held
   │                                   market and, when a trim or add-on waits on fills, every market the account has
   │                                   traded (the fills are read here, once, for both planners); keeps everything when
-  │                                   the positions list was cut short or the fills cannot be read
+  │                                   the positions list was cut short or the fills cannot be read, or when the run's
+  │                                   model reads contracts at later deadlines (main._needs_every_market)
   ├─ scanner.fetch_open_events_with_markets() — fetch open events + their markets from EVERY exchange shard, tagged; combo (MVE) markets are not read (config.INCLUDE_MVE_MARKETS off) (attaches event titles for grouping; drops markets on trading-inactive shards and, with config.LEAVE_OUT_UNBUYABLE_MARKETS on, the markets the run could never buy: no usable YES ask, closing within "Skip if closing within", or in an excluded category or tag, keeping every market held or traded); the run's one
   │                                   moment for "Skip if closing within" is taken as the fetch returns
   ├─ main._log_shard_coverage()    — audit advertised shards vs ingested markets/funds (reports, never aborts;

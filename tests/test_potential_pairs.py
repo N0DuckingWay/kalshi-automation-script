@@ -1336,6 +1336,14 @@ class TestTheTradeReader:
         assert asked == []
         assert len(listed.trades_for("RAIN10")) == 2
 
+    def test_a_damaged_trades_file_is_read_from_kalshi_again(self, monkeypatch, db_start):
+        asked = self._kalshi(monkeypatch, self._TRADES, {"RAIN10": "5.50", "RAIN20": "0.00"})
+        before = self._listed(monkeypatch).trades_for("RAIN10")
+        backtester.market_details._trades_path("RAIN10").write_bytes(b"not a gzip file")
+        asked.clear()
+        assert self._listed(monkeypatch).trades_for("RAIN10") == before
+        assert {ticker for path, ticker in asked if path.endswith("/trades")} == {"RAIN10"}
+
     @pytest.mark.parametrize(("cutoff", "first"), [
         ("2026-04-01T00:00:00Z", "/historical/trades"), ("2026-03-01T00:00:00Z", "/markets/trades")])
     def test_the_endpoint_asked_first_follows_the_trades_cutoff(self, monkeypatch, db_start,

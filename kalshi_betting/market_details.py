@@ -557,20 +557,21 @@ def _trades_path(ticker: str) -> Path | None:
 
 def trades_cached(ticker: str) -> bool:
     """
-    Say whether one market's trades are in the cache, without reading them.
+    Say whether one market's trades are in the cache and can be read back.
 
     A cache file is written only once every trade was read and they added up
     to the market's own total (load_market_trades), and a settled market
-    trades no more, so a file never needs fetching again.
+    trades no more, so a file that can be read never needs fetching again.
+    The file is read to find out, since a damaged one counts as missing.
 
     Args:
         ticker (str): The market.
 
     Returns:
-        bool: True when its cache file exists.
+        bool: True when its cache file holds its trades.
     """
-    path = _trades_path(ticker)
-    return path is not None and path.is_file()
+    # With no client only the cache is read, so the endpoint does not matter
+    return load_market_trades(None, ticker, settled_before_trades_cutoff=True) is not None
 
 
 def _walk_trades(client: Any, path: str, ticker: str) -> tuple[list[tuple], int]:

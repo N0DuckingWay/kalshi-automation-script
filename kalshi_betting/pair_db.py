@@ -1640,15 +1640,18 @@ def _later_contracts(contracts: list[PotentialLeg], legs: _RecentlyRead
         legs (_RecentlyRead): Reads each contract's candles.
 
     Returns:
-        list[LaterContract]: One each, in the same order. Empty when any
-            contract's candles cannot be read: using the next one instead
-            would give another number than a live run's.
+        list[LaterContract]: One for each contract with candles, in the same
+            order. One Kalshi gave no candles for never had a quote, so it is
+            passed over for the next, as a live run passes over a contract
+            with no quote. Leaving the column empty because of it would say,
+            in hours before that contract was even listed, how short its life
+            would be.
     """
     later = []
     for leg in contracts:
         candles = legs.get(leg.ticker)
         if candles is None:
-            return []
+            continue
         later.append(pair_features.LaterContract(
             history=candles,
             deadline_ts=pair_features.deadline_end_ts(leg.stated_deadline),

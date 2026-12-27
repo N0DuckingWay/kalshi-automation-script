@@ -12846,8 +12846,8 @@ class _ModelStandIn:
     """
     A stand-in for main's model_live module in a model-mode run: it scores from fixed answers, never from candles.
 
-    main reads model_live's CandleReads and scoring_hour (the real ones
-    here), HeldScorer (for the trims) and score_pairs (for the buys and
+    main reads model_live's CandleReads, scoring_hour and
+    reads_later_deadlines (the real ones here), HeldScorer (for the trims) and score_pairs (for the buys and
     add-ons). This one records what each was handed and answers from
     `held` and `pairs`, so a test pins main's wiring and the sizer's and the
     trim's use of a score; tests/test_model_live.py tests the real scoring.
@@ -12867,6 +12867,7 @@ class _ModelStandIn:
     ModelLoadError = model_live.ModelLoadError
     CandleReads = model_live.CandleReads
     scoring_hour = staticmethod(model_live.scoring_hour)
+    reads_later_deadlines = staticmethod(model_live.reads_later_deadlines)
 
     def __init__(self, *, held: dict | None = None, chance=None) -> None:
         """
@@ -13165,6 +13166,46 @@ class TestModelModeRuns:
                     leg.ticker for pair in call["pairs"]
                     for leg in (pair.market_a, pair.market_b)}
         assert runs[0] == runs[1] and runs[0]
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    @pytest.mark.parametrize("asks, changes", [
+        (("1.00", "0.01"), {}),
+        (("0.70", "0.30"), {"model_rules": "my_rules", "exclude_categories": ("Sports",)})],
+        ids=["no usable YES ask", "an excluded category"])
+    def test_a_model_that_reads_later_deadlines_finds_one_no_run_would_buy(
+            self, monkeypatch, caplog, mode, asks, changes):
+        # The main pair's question at a third deadline, on a market the run
+        # never buys: the fetch leaves it out, and the pair database would not
+        later = ("MAIN-LATER", "MAINEVTC-LATER")
+        event = _ev("Main Event", _mk_market(
+            *later, "Will X happen by December 21, 2026?", "Outcome Main", *asks,
+            close_time="2026-12-21T00:00:00Z"))
+        traded = []
+        for columns, found in ((("mid_spread",), []),
+                               (("mid_spread", "gap_over_neighbour_pace"), [later[0]])):
+            stand_in = _ModelStandIn(chance=_at_k(0.75))
+            monkeypatch.setattr(main, "model_live", stand_in)
+            client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
+                                        extra_events=(event,))
+            _seed_series_listing({"MAINEVT": ["Politics", []], "MAINEVTB": ["Politics", []],
+                                  "MAINEVTC": ["Sports", []]})
+            code, searched, bought = TestRunProdSkipClosing._run(
+                monkeypatch, caplog, client, mode, interval_discount=0.75,
+                loaded=dataclasses.replace(_loaded_model(_MODEL_MODE["model"]), columns=columns),
+                **{**_MODEL_MODE, **changes})
+            if changes:
+                # The category filter keeps it from the pair finder either way
+                assert all(later[0] not in tickers for tickers in searched)
+            assert code == EXIT_OK
+            [call] = stand_in.scored
+            [main_late] = [pair.market_b for pair in call["pairs"]
+                           if pair.market_b.ticker == _TICKER_MAIN_LATE]
+            assert [market.ticker for market, _day in call["reads"].later(main_late)] == found
+            assert any(m.startswith("Keeping every market this run: the model compares")
+                       for m in _messages(caplog)) is bool(found)
+            traded.append(bought)
+        # Keeping it for the model gives the run nothing more to buy
+        assert traded[0] == traded[1] and (_TICKER_MAIN_EARLY, _TICKER_MAIN_LATE) in traded[0]
 
     @pytest.mark.parametrize("mode", ["prod", "dev"])
     @pytest.mark.parametrize("own, bought", [

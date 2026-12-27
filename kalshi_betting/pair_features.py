@@ -1406,8 +1406,8 @@ def _gap_over_neighbour_pace(qa: _Quotes, qb: _Quotes, gap: np.ndarray,
     with np.errstate(invalid="ignore"):
         for contract in later:
             quotes = _quotes_at(contract.history, moments)
-            # A live run's list of markets leaves out a YES ask outside this
-            # range and a market that has closed, so neither is read here
+            # A YES ask outside this range is no price to compare with, and a
+            # market that has closed is not in a live run's list of markets
             usable = (np.isnan(price_c) & ~np.isnan(quotes.gate_mid)
                       & (quotes.yes_ask >= low - epsilon) & (quotes.yes_ask <= high + epsilon))
             if contract.closed_ts is not None:

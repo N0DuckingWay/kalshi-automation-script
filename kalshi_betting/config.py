@@ -2522,8 +2522,9 @@ INCLUDE_MVE_MARKETS           = False
 # days, with a peak of 602,914,816 bytes (about 575 MiB). Markets the run holds,
 # and with rebalancing on the markets it has traded, are always kept, and the
 # run keeps everything when its positions list was cut short or its fills could
-# not be read (main._markets_always_kept). Leaving these markets out changes no
-# pair, price, size or order. False keeps every market, as before.
+# not be read (main._markets_always_kept), or when its model compares pairs with
+# contracts at later deadlines (main._needs_every_market). Leaving these markets
+# out changes no pair, price, size or order. False keeps every market.
 LEAVE_OUT_UNBUYABLE_MARKETS   = True
 
 # The description /exchange/status gives the exchange shard that holds only

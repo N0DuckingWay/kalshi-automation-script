@@ -6889,15 +6889,23 @@ class TestRecentTrades:
     @pytest.mark.parametrize("replies", [
         [{"markets": []}],
         [{"trades": [{"trade_id": "t1"}], "cursor": ""}],
-        [{"trades": [], "cursor": "c"}, {"trades": [], "cursor": "c"}],
         [{"trades": [], "cursor": "c"}, ValueError("not JSON")],
-    ], ids=["no list", "a trade that cannot be read", "a repeated cursor",
-            "a page that fails"])
+    ], ids=["no list", "a trade that cannot be read", "a page that fails"])
     def test_an_incomplete_list_is_none_and_one_warning(self, monkeypatch, caplog, replies):
         with caplog.at_level(logging.WARNING):
             assert self._read(monkeypatch, *replies)[0] is None
         [line] = [r.getMessage() for r in caplog.records]
         assert line.startswith("Recent trades could not be read for T1: ") and "\n" not in line
+
+    def test_a_repeated_cursor_ends_the_read_as_incomplete(self, monkeypatch, caplog):
+        # A page that ends the list waits after the repeat: it must not be asked for
+        with caplog.at_level(logging.WARNING):
+            got, endpoint = self._read(monkeypatch, {"trades": [], "cursor": "c"},
+                                       {"trades": [], "cursor": "c"},
+                                       {"trades": [], "cursor": ""})
+        assert got is None and endpoint.call_count == 2
+        [line] = [r.getMessage() for r in caplog.records]
+        assert "a page's cursor was repeated" in line
 
     def test_a_list_that_never_ends_is_none(self, monkeypatch):
         monkeypatch.setattr(historical, "SCANNER_MAX_PAGES", 3)

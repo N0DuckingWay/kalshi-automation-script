@@ -1200,12 +1200,28 @@ class TestWriterTradesAndLaterDeadlines:
         values = self._column(path, "gap_over_neighbour_pace")[("LAD-R1", "LAD-R2")]
         assert [value is None for value in values] == [False] * 2 + [True] * (self._HOURS - 2)
 
-    def test_a_later_contract_whose_candles_cannot_be_read_leaves_it_empty(self, tmp_path):
-        path = tmp_path / "db.sqlite"
-        _write(path, self._rungs(self._LAST_USABLE),
-               lambda ticker: None if ticker == "LAD-R3" else self._candles(ticker))
-        assert self._column(path, "gap_over_neighbour_pace") == {
-            ("LAD-R1", "LAD-R2"): [None] * self._HOURS}
+    def test_a_later_contract_with_no_candles_is_passed_over(self, tmp_path):
+        # R3 never had a quote, so nothing at any hour may depend on it: the
+        # pair reads as if R3 had never been listed, with R4 to compare with
+        # and without it
+        want = {}
+        for name, with_r4 in (("alone", False), ("with R4", True)):
+            for r3_exists in (True, False):
+                pairs = self._rungs(self._LAST_USABLE - timedelta(days=5))
+                a, b = pairs[0].leg_1, pairs[0].leg_2
+                if not r3_exists:
+                    pairs = pairs[:1]
+                if with_r4:
+                    d = _hand_leg("LAD-R4", self._LAST_USABLE, event="LAD")
+                    pairs += [_hand_pair(a, d), _hand_pair(b, d)]
+                path = tmp_path / f"{name}-{r3_exists}.sqlite"
+                _write(path, pairs, lambda ticker: None if ticker == "LAD-R3"
+                       else self._candles("LAD-R3" if ticker == "LAD-R4" else ticker))
+                want[name, r3_exists] = self._column(
+                    path, "gap_over_neighbour_pace")[("LAD-R1", "LAD-R2")]
+        assert want["alone", True] == want["alone", False] == [None] * self._HOURS
+        assert want["with R4", True] == want["with R4", False]
+        assert None not in want["with R4", True]
 
     def test_each_contract_is_read_on_its_own_trades(self, tmp_path):
         path = tmp_path / "db.sqlite"

@@ -7464,11 +7464,13 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
             [blind] = _calls_to(func, "_blind_run_reason")
             assert ast.unparse(blind.args[0]) == "ingest['read']", name
             assert fetch.lineno < coverage.lineno and fetch.lineno < blind.lineno, name
-        # Production never drops when the keep set says keep everything
+        # Production never drops when the keep set says keep everything, or
+        # when the run's model reads contracts the run would never buy
         [fetch] = _calls_to(funcs["_run_prod"], "fetch_open_events_with_markets")
         assert ast.unparse(next(k.value for k in fetch.keywords
                                 if k.arg == "drop_never_paired")) == (
-            "LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None")
+            "LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None "
+            "and (not _needs_every_market(model))")
 
     def test_one_fills_read_serves_the_keep_set_and_both_planners(self):
         from kalshi_betting import seller
