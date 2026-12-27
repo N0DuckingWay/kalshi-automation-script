@@ -90,8 +90,8 @@ class Refused(Exception):
     Attributes:
         fix (str): What to do about it: FIX_FULL_RUN (run a full backtest),
             FIX_REBUILD (rebuild the page from the saved run), FIX_WAIT
-            (something else is running: try again later), FIX_AGAIN (an error
-            nothing here looks for: try once more, then run a full backtest)
+            (something else is running: try again later), FIX_AGAIN (it may
+            not happen twice: try once more, then run a full backtest)
             or FIX_NOTHING (the message itself says what to do).
     """
 
@@ -1030,10 +1030,12 @@ def _yardstick_difference(old: backtester.ModelYardstick | None,
         kinds (Iterable[str]): The kinds whose scores must agree.
 
     Returns:
-        str | None: Where they first differ; None when they agree.
+        str | None: Where they first differ; None when they agree, or there is
+            no old one.
     """
     if old is None or new is None:
-        return None if old is new else "the comparison with Kalshi's price"
+        # A saved run that could not work it out has none to hold the new one to
+        return None if old is None else "the comparison with Kalshi's price"
     found = first_difference(
         *([one.months, one.rules, one.why_no_purchases, one.first_hour_purchases]
           for one in (old, new)), "yardstick")
@@ -1130,8 +1132,11 @@ def check_same_results(saved: SavedRun, pairs: Pairs, forecasts: Path, kind: str
     except (model_lab.ModelLabError, sqlite3.Error, ValueError) as exc:
         raise _unreadable(f"The {config.MODEL_NAMES[kind]} model's saved forecasts", exc) from exc
     again = results_for(saved, pairs, run)
-    where = ("its results could not be worked out" if again is None
-             else results_difference(saved.models, again, (kind,)))
+    if again is None or (again.yardstick is None and saved.models.yardstick is not None):
+        # A file locked for a moment does this too, so nothing is known about the code yet
+        raise Refused(f"The {config.MODEL_NAMES[kind]} model's saved results could not be worked "
+                      "out; the log says why.", FIX_AGAIN)
+    where = results_difference(saved.models, again, (kind,))
     if where:
         raise Refused(f"The saved results cannot be reproduced with today's code: the "
                       f"{config.MODEL_NAMES[kind]} model came out differently ({where}).")
@@ -1475,7 +1480,8 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
                  backtest.join_names([config.MODEL_NAMES[kind] for kind in changed]))
     after = results_for(saved, pairs, run)
-    missing = "The new results" if after is None else None
+    missing = ("The new results" if after is None else "The comparison with Kalshi's price"
+               if after.yardstick is None and before.yardstick is not None else None)
     sweep = saved.sweep
     ranking = sweep.ranking_replays
     if not missing and ranking is not None and before.saved_model_kind in changed:
@@ -1493,7 +1499,10 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     # comes before what is missing, since it can be the reason
     check_last_training(run.predictions_file, trained)
     if missing:
-        raise Refused(f"{missing} could not be worked out; the log says why.", FIX_NOTHING)
+        # A full backtest goes on without a comparison it cannot work out. A model whose
+        # results cannot be worked out would have none there either
+        raise Refused(f"{missing} could not be worked out; the log says why.",
+                      FIX_NOTHING if after is None else FIX_AGAIN)
     same = [kind for kind in saved.kinds if kind not in changed]
     where = results_difference(before, after, same)
     if where:
@@ -1799,7 +1808,7 @@ def finish_swap(root: Path, work: Path, builds: Path) -> bool:
 
 def refuse_unfinished_builds(saved_file: Path, page: Path, builds: Path) -> None:
     """
-    Refuse while the page is being built, or a build of it from the saved run was stopped.
+    Refuse while the page may be being built, or a build of it from the saved run was stopped.
 
     Args:
         saved_file (Path): The saved run.
@@ -1824,7 +1833,14 @@ def refuse_unfinished_builds(saved_file: Path, page: Path, builds: Path) -> None
         # runs, which reads the name a parking folder has
         if not dashboard._parking_abandoned(
                 folder.with_name(dashboard._PARKING_PREFIX + name), now):
-            raise Refused("The backtest page is being built right now.", FIX_WAIT)
+            # Or that number is another program's by now, which nothing here can tell. Without
+            # its mark a folder stops nothing, and it may be the one the page reads: its build
+            # may have been killed right after it published the page
+            left = folder if name != folder.name else folder / dashboard._BUILD_WRITING
+            raise Refused(
+                f"A page build may still be writing in {folder.relative_to(builds.parent)}. If a "
+                "backtest command is running, wait for it to finish; if none is, delete "
+                f"{left.relative_to(builds.parent)}. Then run this again.", FIX_NOTHING)
 
 
 def new_header(saved: SavedRun, changed: Iterable[str], today: date) -> dict:
@@ -1898,6 +1914,7 @@ def publish(checked: Checked, update: Update, root: Path, work: Path,
         # Once the record is there, the next start publishes the page that names them
         if not (work / _RECORD_NAME).exists():
             _delete(files)
+            _clear(work)
         raise
     # Outside the try: whatever stops this, the new files beside the page have to stay
     _finish(root, work, record)
@@ -1941,12 +1958,13 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
     """
     command = "python3 -m kalshi_betting.backtest"
     start = ""
-    with contextlib.suppress(backtest.SavedSweepError):
-        # The run's first line, which can be read even when the run itself cannot be used
-        header = backtest._read_saved_header(backtest.PROJECT_ROOT / config.BACKTEST_SWEEP_FILENAME)
-        start = f" --start-date {header['start_date']}"
+    with (contextlib.suppress(OSError, EOFError, zlib.error, ValueError, LookupError, TypeError),
+          gzip.open(backtest.PROJECT_ROOT / config.BACKTEST_SWEEP_FILENAME, "rb") as handle):
+        # The run's first line, whose date can be read even when the run itself cannot be used
+        header = json.loads(handle.readline(config.BACKTEST_SWEEP_HEADER_MAX_BYTES))
+        start = f" --start-date {date.fromisoformat(header['start_date'])}"
     parts = [str(refused), " ".join([*done, "Nothing else was changed."]) if done
-             else "Your saved backtest and its pages were not changed."]
+             else "No saved results or pages were changed."]
     if damaged and refused.fix in (FIX_FULL_RUN, FIX_AGAIN):
         # A full backtest would go on without any model when its training stops there
         parts.append(f"First delete {_LIVE_FORECASTS}: it is damaged, and a training that starts "

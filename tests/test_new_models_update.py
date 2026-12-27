@@ -20,6 +20,7 @@ Notes:
     command makes none either.
 """
 import fcntl
+import gzip
 import json
 import os
 import platform
@@ -701,14 +702,14 @@ def _refused(folder: Path) -> str:
     after = fixture.files_of(folder)
     work = f"{config.NEW_MODELS_DIRNAME}/"
     assert {name for name in _changed_files(before, after) if not name.startswith(work)} == set()
-    assert "Your saved backtest and its pages were not changed." in str(refused.value)
+    assert "No saved results or pages were changed." in str(refused.value)
     return str(refused.value)
 
 
 def test_a_missing_saved_run_asks_for_a_full_one(folder):
     (folder / SAVED).unlink()
     said = _refused(folder)
-    assert "There is no saved backtest" in said
+    assert "There is no saved backtest" in said and "our saved backtest" not in said
     assert said.endswith("A full backtest is needed: python3 -m kalshi_betting.backtest")
 
 
@@ -718,6 +719,22 @@ def test_a_full_run_is_asked_for_from_the_same_first_day(folder, monkeypatch, ch
     monkeypatch.setattr(nm, check, lambda *_: (_ for _ in ()).throw(nm.Refused("They differ.")))
     assert _refused(folder).endswith(
         "A full backtest is needed: python3 -m kalshi_betting.backtest --start-date 2026-03-01")
+
+
+@pytest.mark.parametrize("change, end", [
+    ({"format": "backtest-sweep-v1", "fingerprint_parts": None}, " --start-date 2026-03-01"),
+    ({"start_date": "2026-03"}, ""), ({"start_date": None}, "")],
+    ids=["an older format", "no whole day", "no day"])
+def test_the_first_day_is_read_from_a_saved_run_that_cannot_be_used(folder, change, end):
+    path = folder / SAVED
+    with gzip.open(path, "rb") as handle:
+        header, rest = json.loads(handle.readline()), handle.read()
+    header = {"fingerprint": "", **header, **change, "format": "backtest-sweep-v1"}
+    with gzip.open(path, "wb") as handle:
+        handle.write(json.dumps(header).encode() + b"\n" + rest)
+    said = _refused(folder)
+    assert "backtest-sweep-v1" in said
+    assert said.endswith(f"A full backtest is needed: python3 -m kalshi_betting.backtest{end}")
 
 
 @pytest.mark.parametrize("since, flag", [
@@ -753,12 +770,28 @@ def _build_folder(folder: Path, name: str, *, marked: bool = True) -> Path:
 _GONE = 2 ** 22 + 7
 
 
-@pytest.mark.parametrize("prefix", [".parking-", ""], ids=["parking", "writing"])
-def test_a_page_build_that_is_running_is_waited_for(folder, prefix):
-    _build_folder(folder, f"{prefix}20261226T120000Z-{os.getpid()}-0a1b2c3d")
+@pytest.mark.parametrize("prefix", [".parking-", "", None], ids=["parking", "writing", "the page's"])
+def test_a_page_build_that_may_be_running_is_waited_for(folder, prefix):
+    """
+    Its process number may be another program's by now, which nothing here can tell.
+
+    So the message says what to do in both cases, and doing it is enough. A build killed
+    right after it published the page leaves its mark in the folder the page reads.
+    """
+    if prefix is None:
+        made = nm.open_page(folder / PAGE).folder
+        assert f"-{os.getpid()}-" in made.name
+        (made / dashboard._BUILD_WRITING).write_text("")
+    else:
+        made = _build_folder(folder, f"{prefix}20261226T120000Z-{os.getpid()}-0a1b2c3d")
     said = _refused(folder)
-    assert "being built right now" in said and said.endswith(
-        "Wait for it to finish, then run this again.")
+    assert f"may still be writing in {made.relative_to(folder)}." in said
+    left = re.search("If a backtest command is running, wait for it to finish; if none is, "
+                     r"delete (\S+)\. Then run this again\.", said)
+    left = folder / left[1]
+    assert left == (made if prefix else made / dashboard._BUILD_WRITING)
+    shutil.rmtree(left) if left.is_dir() else left.unlink()
+    assert nm.run(DAY).startswith("No model changed")
 
 
 @pytest.mark.parametrize("name, marked", [
@@ -1096,6 +1129,9 @@ def test_a_full_disk_leaves_everything_as_it_was(folder, monkeypatch):
     monkeypatch.setattr(backtest, "_write_saved_run", full)
     # The new files beside the page are deleted too (_refused compares every file)
     assert "No space left on device" in _refused(folder)
+    # And what was already written of the three, which would take up a full disk
+    assert [path.name for path in (folder / config.NEW_MODELS_DIRNAME).iterdir()] == [
+        nm._FORECASTS_NAME]
 
 
 @pytest.mark.parametrize("said", [

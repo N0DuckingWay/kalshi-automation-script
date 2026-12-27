@@ -841,6 +841,43 @@ def test_results_that_cannot_be_reproduced_are_refused(folder, monkeypatch):
     assert refused.fix == nm.FIX_FULL_RUN
 
 
+@pytest.mark.parametrize("step", ["_forecast_lookups", "_model_yardstick"],
+                         ids=["every result", "the comparison with Kalshi's price"])
+@pytest.mark.parametrize("when", ["before the training", "after it"])
+def test_results_that_fail_just_then_are_not_blamed_on_the_code(folder, monkeypatch, step, when):
+    """A file locked for a moment, say: the same command again may be all it takes."""
+    checked = _checks(folder)
+    if when == "after it":
+        _give(monkeypatch, "logit")
+        run = nm.train_again(checked)
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(backtester, step, locked)
+    with pytest.raises(nm.Refused, match="could not be worked out; the log says why") as refused:
+        if when == "after it":
+            nm.bring_up_to_date(checked, run)
+        else:
+            nm.check_same_results(checked.saved, checked.pairs, checked.forecasts, "logit")
+    # A new model whose results never come out is not put right by a full backtest either
+    assert refused.value.fix == (
+        nm.FIX_NOTHING if (step, when) == ("_forecast_lookups", "after it") else nm.FIX_AGAIN)
+
+
+def test_a_saved_run_without_the_comparison_with_the_price_is_not_refused_for_it(
+        folder, full_run, monkeypatch):
+    """The full run could not work it out; the update adds it."""
+    sweep = full_run.inputs["sweep"]
+    _save(folder, {**full_run.inputs, "sweep": replace(sweep, models=replace(
+        sweep.models, yardstick=None))})
+    checked = _checks(folder)
+    _give(monkeypatch, "logit")
+    update = nm.bring_up_to_date(checked, nm.train_again(checked))
+    assert update.changed == ("logit",)
+    assert update.sweep.models.yardstick.forecasts == sweep.models.yardstick.forecasts
+
+
 def test_the_live_model_s_kind_is_the_one_worked_out_again(full_run):
     models = full_run.inputs["sweep"].models
     def kind(saved_kind, kinds=None):
