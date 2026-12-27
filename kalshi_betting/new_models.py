@@ -47,7 +47,7 @@ import shutil
 import sqlite3
 import time
 import zlib
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -662,6 +662,8 @@ def _damaged(path: Path) -> bool:
     """
     Whether some part of a SQLite file is damaged, though its first tables may still be read.
 
+    It reads the whole file, a few seconds for the largest.
+
     Args:
         path (Path): The file.
 
@@ -694,7 +696,8 @@ def _unreadable(what: str, exc: Exception) -> Refused:
     return Refused(f"{what} cannot be read: {exc}.", FIX_WAIT if locked else FIX_FULL_RUN)
 
 
-def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tuple[Path, str]:
+def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path,
+                 damaged: Collection[Path] = ()) -> tuple[Path, str]:
     """
     Find the forecasts file that holds the saved run's models, and check the pair database with it.
 
@@ -707,14 +710,16 @@ def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tup
             then the file training leaves, which says why when neither is
             the saved run's.
         pair_data (Path): The pair database.
+        damaged (Collection[Path]): Those of the files known to be damaged
+            somewhere (_damaged). None of their forecasts can be trusted.
 
     Returns:
         tuple[Path, str]: The file, and when the pair database it was made
             from was built.
 
     Raises:
-        Refused: If none is the saved run's, one cannot be read, or the pair
-            database was built again since.
+        Refused: If none is the saved run's and whole, one cannot be read, or
+            the pair database was built again since.
     """
     wanted = _final_files(saved.models)
     for path in files:
@@ -733,6 +738,9 @@ def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tup
         if holds != wanted:
             refusal = Refused("The saved backtest's forecasts are gone: the models on this "
                               "computer were trained again after it.")
+        elif path in damaged:
+            refusal = Refused("The saved backtest's forecasts cannot be trusted: their file is "
+                              "damaged.")
         elif pair_data_built_at(pair_data) != built_at:
             refusal = Refused("The pair database was built again since the saved backtest.")
         else:
@@ -1340,8 +1348,8 @@ def _not_trained(why: str) -> Refused:
     """
     Refuse for models that did not train.
 
-    The checks before the training read little of the pair database, so the
-    training can be the first to find it damaged.
+    The pair database was whole when the command began (run), but it may have
+    been damaged since, or locked by another program then.
 
     Args:
         why (str): What failed, in whole sentences.
@@ -1650,6 +1658,8 @@ _SWAPPED = (config.BACKTEST_SWEEP_FILENAME, config.DASHBOARD_FILENAME,
 # second name of the saved run's forecasts, which training replaces
 _RECORD_NAME = "swap.json"
 _FORECASTS_NAME = config.MODEL_PREDICTIONS_FILENAME
+# The file every training leaves its forecasts in, as a message names it
+_LIVE_FORECASTS = f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}"
 
 
 def _hash_of(path: Path) -> str | None:
@@ -1913,7 +1923,7 @@ def _unlisted_models(saved: SavedRun) -> list[str]:
 
 
 def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
-                 done: Sequence[str]) -> Refused:
+                 done: Sequence[str], damaged: bool = False) -> Refused:
     """
     Add to a refusal what to do next, and what it leaves behind.
 
@@ -1923,6 +1933,8 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
         trained (bool): Whether the models were trained before it.
         done (Sequence[str]): What this start did all the same: it may have
             finished an earlier update. Empty for nothing.
+        damaged (bool): Whether the forecasts file the last training left was
+            damaged when the command began.
 
     Returns:
         Refused: The whole message.
@@ -1935,13 +1947,10 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
         start = f" --start-date {header['start_date']}"
     parts = [str(refused), " ".join([*done, "Nothing else was changed."]) if done
              else "Your saved backtest and its pages were not changed."]
-    if refused.fix not in (FIX_REBUILD, FIX_WAIT) and _damaged(
-            config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME):
-        # Whatever stopped this one, the next training would stop here
-        parts.append(f"First delete {config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}: "
-                     "it is damaged, and every training starts from a copy of it.")
-        if refused.fix == FIX_NOTHING:
-            refused = Refused(str(refused), FIX_AGAIN)
+    if damaged and refused.fix in (FIX_FULL_RUN, FIX_AGAIN):
+        # A full backtest would go on without any model when its training stops there
+        parts.append(f"First delete {_LIVE_FORECASTS}: it is damaged, and a training that starts "
+                     "from a copy of it fails.")
     if refused.fix == FIX_FULL_RUN:
         parts.append(f"A full backtest is needed: {command}{start}")
     elif refused.fix == FIX_AGAIN:
@@ -1985,17 +1994,31 @@ def run(today: date | None = None) -> str:
     work, builds = root / config.NEW_MODELS_DIRNAME, root / config.DASHBOARD_FILES_DIRNAME
     saved_file, saved, trained = root / config.BACKTEST_SWEEP_FILENAME, None, False
     kept, live = work / _FORECASTS_NAME, config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
-    done = []
+    done, damaged = [], set()
     try:
         with dashboard._builds_lock(builds) if builds.is_dir() else contextlib.nullcontext():
             if finish_swap(root, work, builds):
                 done.append("The update that was stopped before is now finished: both tabs show "
                             "its results.")
             before = {name: _hash_of(root / name) for name in _SWAPPED}
+            # Whole, once: the checks below read little of them, and the training that finds the
+            # damage stops with nothing done. Before the saved run is read, since its refusals
+            # can ask for a full backtest, which trains from the live one too
+            damaged = {path for path in (kept, live) if _damaged(path)}
             with log_step("Reading the saved backtest"):
                 saved = load_saved_run(saved_file)
-            # First, since without them a rebuild of the page would be for nothing
-            forecasts_of(saved, (kept, live), config.PAIR_DATA_FILE)
+            # First, since without them a rebuild of the page would be for nothing. The second
+            # name comes before the live file: no training replaces it
+            found, _ = forecasts_of(saved, (kept, live), config.PAIR_DATA_FILE, damaged)
+            # Only now that its own reader took it: opening a file in SQLite's write-ahead form
+            # leaves files beside it, and a rebuild of the database refuses those
+            if _damaged(config.PAIR_DATA_FILE):
+                raise Refused("The pair database is damaged.")
+            if live in damaged:
+                # Only the second name holds the saved run's then, so deleting this one is safe
+                raise Refused(f"Delete {_LIVE_FORECASTS}, then run this again: it is damaged, and a "
+                              "training that starts from a copy of it fails. The saved backtest's "
+                              "own forecasts are safe in another file.", FIX_NOTHING)
             refuse_unfinished_builds(saved_file, root / config.DASHBOARD_FILENAME, builds)
             free = shutil.disk_usage(root).free / 1e9
             if free < config.NEW_MODELS_MIN_FREE_GB:
@@ -2003,9 +2026,8 @@ def run(today: date | None = None) -> str:
                               f"and {free:.1f} GB is free. Free some, then run it again.",
                               FIX_NOTHING)
             with log_step("Checking that today's code gives the saved results"):
-                # The second name first, when an earlier try made it: no training replaces it
                 checked = starting_checks(saved, root / config.DASHBOARD_FILENAME,
-                                          config.PAIR_DATA_FILE, (kept, live))
+                                          config.PAIR_DATA_FILE, [found])
             work.mkdir(exist_ok=True)
             if checked.forecasts != kept:
                 # Training puts a new file in the live one's place; this name keeps the old
@@ -2025,7 +2047,7 @@ def run(today: date | None = None) -> str:
                                   "was nothing to update."])
             header = publish(checked, update, root, work, before, today or date.today())
     except Refused as refused:
-        raise _with_advice(refused, saved, trained, done) from refused
+        raise _with_advice(refused, saved, trained, done, live in damaged) from refused
     except Exception as exc:
         if (work / _RECORD_NAME).exists():
             # Stopped between two renames, so the pages may already be of both kinds
@@ -2039,7 +2061,7 @@ def run(today: date | None = None) -> str:
             # The error's name and first line, as the training writes them in its log
             stopped = Refused(f"An unexpected error stopped it ({model_lab._one_line(exc)}); the "
                               "log has the details.", FIX_AGAIN)
-        raise _with_advice(stopped, saved, trained, done) from exc
+        raise _with_advice(stopped, saved, trained, done, live in damaged) from exc
     done.append(f"{backtest._models_note(header)} The Backtest and Models tabs show the new "
                 "results.")
     if backtest._live_model_is_older(header, update.sweep):

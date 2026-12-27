@@ -851,23 +851,100 @@ def test_a_training_that_cannot_even_start_is_refused(folder, monkeypatch, error
         assert "Run this again. If it stops the same way, a full backtest is needed: " in said
 
 
-@pytest.mark.parametrize("kept, fix", [
-    (0.5, "A full backtest is needed: "), (1.0, "Run this again. If it stops the same way, ")],
-    ids=["found by the checks", "found by the training"])
-def test_a_damaged_forecasts_file_has_to_be_deleted_first(folder, monkeypatch, kept, fix):
-    """Every training starts from a copy of it, a full backtest's too, and stops where this one did."""
-    path = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+def _damage(path: Path, part: float = 1 / 3, kept: float = 1.0) -> None:
+    """Empty one page of a SQLite file, by where it is in the file, and cut the file short."""
     whole = bytearray(path.read_bytes())
-    # A page in the middle, which no check before the training reads
-    page = len(whole) // 4096 // 3 * 4096
+    page = int(len(whole) // 4096 * part) * 4096
     whole[page:page + 4096] = bytes(4096)
+    # A new file, never written through to a second name of the old one
+    path.unlink()
     path.write_bytes(bytes(whole[:int(len(whole) * kept)]))
-    # What the separate process that trains hands back
-    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: (
-        "the training failed: DatabaseError: database disk image is malformed"))
+
+
+@pytest.fixture
+def no_training(monkeypatch):
+    """Fail if anything is trained."""
+    monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+
+
+FORECASTS = f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}"
+
+
+@pytest.mark.parametrize("kept, says", [(0.5, "malformed"), (1.0, "their file is damaged")],
+                         ids=["cut short", "one bad page"])
+def test_a_damaged_forecasts_file_has_to_be_deleted_first(folder, no_training, kept, says):
+    """
+    A full backtest's training starts from a copy of it, and would stop where this one did.
+
+    No other check reads the page in the middle.
+    """
+    path = folder / FORECASTS
+    _damage(path, kept=kept)
     said = _refused(folder)
-    assert "malformed" in said
-    assert "First delete models/predictions.sqlite: it is damaged" in said and fix in said
+    assert says in said and "Run this again" not in said
+    assert f"First delete {FORECASTS}: it is damaged" in said and "A full backtest is needed: " in said
+    # Doing the first half alone changes nothing about the second
+    path.unlink()
+    said = _refused(folder)
+    assert "A full backtest is needed: " in said and "First delete" not in said
+
+
+@pytest.mark.parametrize("name", [FORECASTS, config.PAIR_DATA_FILENAME],
+                         ids=["forecasts", "pair database"])
+@pytest.mark.parametrize("also", ["page", "disk"], ids=["the page is missing", "the disk is full"])
+def test_a_damaged_file_is_found_before_anything_else_is_asked_for(folder, monkeypatch,
+                                                                   no_training, name, also):
+    """A rebuild of the page takes hours, and neither it nor a freed disk would help."""
+    _damage(folder / name, 0.9)
+    if also == "page":
+        (folder / PAGE).unlink()
+    else:
+        monkeypatch.setattr(nm.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(
+            10 ** 12, 10 ** 12, 2_000_000_000))
+    said = _refused(folder)
+    assert "is damaged" in said and "A full backtest is needed: " in said
+    assert "Rebuild" not in said and "disk space" not in said and "un this again" not in said
+
+
+def test_a_mistyped_setting_never_asks_to_delete_the_forecasts(folder, monkeypatch):
+    """Once it is corrected the next start says what the damage means."""
+    _damage(folder / FORECASTS)
+    monkeypatch.setattr(config, "MODEL_CALIBRATION_FOLDS", "3")
+    said = _refused(folder)
+    assert "Correct it, then run this again." in said and "elete" not in said
+
+
+def test_a_damaged_new_forecasts_file_is_deleted_without_losing_the_saved_one(folder, monkeypatch):
+    """A try that stopped after its training left the saved run's forecasts under a second name."""
+    fixture.give(monkeypatch, "neural_network")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "bring_up_to_date", _stop)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    _damage(folder / FORECASTS)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+        said = _refused(folder)
+    assert f"Delete {FORECASTS}, then run this again: it is damaged" in said
+    assert "full backtest" not in said
+    (folder / FORECASTS).unlink()
+    assert "Neural network retrained" in nm.run(DAY)
+
+
+@pytest.mark.parametrize("live", ["saved", "newer"], ids=["the live file is", "nowhere else"])
+def test_a_damaged_second_name_is_never_used(folder, monkeypatch, live):
+    kept = folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME
+    kept.parent.mkdir(exist_ok=True)
+    shutil.copyfile(folder / FORECASTS, kept)
+    _damage(kept)
+    if live == "newer":
+        _another_training(folder, folder / FORECASTS)
+        said = _refused(folder)
+        assert "forecasts are gone" in said and "A full backtest is needed: " in said
+        assert "First delete" not in said
+    else:
+        fixture.give(monkeypatch, "neural_network")
+        assert "Neural network retrained" in nm.run(DAY)
 
 
 def test_forecasts_that_vanish_after_the_training_are_refused(folder, monkeypatch, caplog):
