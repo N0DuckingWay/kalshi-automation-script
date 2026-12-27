@@ -10,7 +10,8 @@ Purpose:
     libraries' versions, but not the code. So each kind of model has a number
     (config.MODEL_TRAINING_VERSIONS) and each switched change to training has
     a version word (model_lab), both part of the key. The tests here fail when
-    the code changes and none of them was raised.
+    the code changes and none of them was raised. They also check that the
+    settings of the training are in the key.
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live and model_wrappers, whose
