@@ -76,9 +76,8 @@ Dependencies:
     worked out): this module is the one place the two meet, since pair_db
     never imports the backtester. Imports model_lab, whose train_in_process
     trains the models in a separate process on every full run (unless
-    --no-models); this is the one module of the package that starts a
-    training, besides model_lab's own command line, and no live module
-    imports model_lab.
+    --no-models); besides model_lab's own command line, only this module and
+    new_models start a training, and no live module imports model_lab.
     Imports generate_dashboard from dashboard.py, build_historical_client /
     build_prod_live_client / load_series_categories (Kalshi's /series
     listing, read once and handed to the sweep, which files each candidate
@@ -96,8 +95,8 @@ Dependencies:
     build_pair_page (the Pairs page, built after the Data page; this is the
     one module of the package that imports pair_page, which reads the pair
     database through pair_db.open_read_only) from pair_page.py,
-    build_model_page (the Models page, built last; this is the one module of
-    the package that imports model_page, which reads the models' results the
+    build_model_page (the Models page, built last; only this module and
+    new_models import model_page, which reads the models' results the
     sweep holds and never the models' files) from model_page.py,
     keep_mac_awake (started before anything is fetched) from keep_awake.py,
     log_step and log_free_disk (each step's time, peak memory and free disk

@@ -11,8 +11,9 @@ Purpose:
 
 Dependencies:
     Imports config.py (the folder's place) and parallel.py (the code a run
-    started with). Imported by backtest.py, which opens the folder, and by
-    dashboard.py, which fills and reads it.
+    started with). Imported by backtest.py, which opens the folder, by
+    dashboard.py, which fills and reads it, and by new_models.py, which
+    refuses to start while a stopped build of the saved run has one.
 
 Notes:
     The folder is named for the saved run and the code, so results of

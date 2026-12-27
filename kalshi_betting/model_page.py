@@ -62,9 +62,9 @@ Dependencies:
     inside one function (_plotly), not at the top of the module, so a failed
     import is caught for one build and a test can stand in for it; dashboard
     loads plotly anyway. It imports no module that places orders, serves the
-    dashboard or trains a model. Only backtest.py may import it (it does, to
-    build the page); live_dashboard.py serves the file and does not import
-    it.
+    dashboard or trains a model. Only backtest.py, to build the page, and
+    new_models.py, to read what a page says it could not draw, may import it;
+    live_dashboard.py serves the file and does not import it.
 
 Notes:
     - The figures are never worked out here, except for the profit chart's

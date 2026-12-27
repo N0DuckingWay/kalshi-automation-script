@@ -52,7 +52,8 @@ Dependencies:
     on the old file), pair_page (which opens a database with open_read_only),
     model_lab (which opens one with open_read_only to train the models, and
     reads the meta key of the model input columns,
-    MODEL_INPUT_COLUMNS_KEY), tests/pair_data_fixture.py,
+    MODEL_INPUT_COLUMNS_KEY), new_models (which opens one with
+    open_read_only to read when it was built), tests/pair_data_fixture.py,
     tests/model_lab_fixture.py and the tests.
 
 Notes:
