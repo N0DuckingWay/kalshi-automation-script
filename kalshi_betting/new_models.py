@@ -1483,9 +1483,14 @@ def check_same_numbers(before: Path, after: Path) -> None:
         after (Path): The one the training left.
 
     Raises:
-        Refused: If an hour in both has two different fingerprints.
+        Refused: If an hour in both has two different fingerprints, or a file
+            cannot be read.
     """
-    if model_lab.same_hours_differ(before, after):
+    try:
+        differ = model_lab.same_hours_differ(before, after)
+    except (model_lab.ModelLabError, sqlite3.Error) as exc:
+        raise _unreadable("The models' forecasts", exc) from exc
+    if differ:
         raise Refused("The pair database holds other numbers than when the saved backtest's models "
                       "were trained, though it was not built again, so it may be damaged.")
 
@@ -1531,6 +1536,8 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     saved, pairs, before = checked.saved, checked.pairs, checked.saved.models
     files, trained = _final_files(before), _final_files(run)
     changed = tuple(kind for kind in trained if files.get(kind) != trained[kind])
+    # Also when no model changed: the next update compares with the file this training left
+    check_same_numbers(checked.forecasts, run.predictions_file)
     if not changed:
         # The next update starts from the file this training left, so it must give the saved
         # results too. It may not: the training works more out anew than its models' forecasts
@@ -1544,7 +1551,6 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
             raise
         check_last_training(run.predictions_file, trained)
         return None
-    check_same_numbers(checked.forecasts, run.predictions_file)
     logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
                  backtest.join_names([config.MODEL_NAMES[kind] for kind in changed]))
     after = results_for(saved, pairs, run)

@@ -462,6 +462,32 @@ def test_a_number_that_changed_in_the_pair_database_stops_the_whole_command(fold
     assert "other numbers" in said and "A full backtest is needed: " in said
 
 
+@pytest.mark.parametrize("next_change", ["neural_network", "xgboost"])
+def test_a_number_that_changed_is_seen_when_no_model_changed_either(folder, monkeypatch,
+                                                                    next_change):
+    """
+    Else the forecasts that hold the wrong number would be what the next update compares with.
+
+    Every model learned from the same hours as before, so none is new. The
+    next update would then add a wrong figure, or refuse for an untrue reason.
+    """
+    hours = sqlite3.connect(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME)
+    # Hours the models forecast, of pairs whose outcome came too late for any to learn from
+    late = hours.execute("SELECT ticker_a, ticker_b, ts FROM test_rows WHERE test = 0 "
+                         "AND buyable = 1").fetchall()
+    hours.close()
+    conn = sqlite3.connect(folder / config.PAIR_DATA_FILENAME)
+    with conn:
+        assert late and conn.executemany(
+            "UPDATE snapshots SET a_volume_1w = 9e9 WHERE ts = ?3 AND pair_id = (SELECT pair_id "
+            "FROM pairs WHERE ticker_a = ?1 AND ticker_b = ?2)", late).rowcount == len(late)
+    conn.close()
+    assert "other numbers" in _refused(folder)
+    fixture.give(monkeypatch, next_change)
+    said = _refused(folder)
+    assert "other numbers" in said and "A full backtest is needed: " in said
+
+
 @pytest.mark.parametrize("name", nm._SWAPPED)
 def test_a_file_replaced_during_the_checks_stops_the_update(folder, monkeypatch, name):
     """The update was made from the one the checks read, so it must never replace a newer one."""
