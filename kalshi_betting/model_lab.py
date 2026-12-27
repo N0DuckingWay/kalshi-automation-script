@@ -2747,7 +2747,7 @@ def _change_text(model: Any) -> str:
     Returns:
         str: e.g. ", starts from the price (k 0.812, level -0.05, share 23%,
             fitted on 41 events)" or ", on every event (level +0.10, slope
-            0.85, fitted on 205 events)", after ", reads 38 reshaped columns"
+            0.85, fitted on 205 events)", after ", reads 46 reshaped columns"
             for one whose inputs are reshaped; empty for a model with no
             such step.
     """

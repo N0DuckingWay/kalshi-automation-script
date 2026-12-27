@@ -985,7 +985,7 @@ def test_every_kind_learns_from_the_reshaped_columns(base_db, facts, kind, chang
     assert np.isfinite(told).all() and told.std() > 0
     assert np.isfinite(model_lab._forecast(
         model, np.full_like(training.inputs[:2], np.nan))).all()
-    assert ", reads 38 reshaped columns" in model_lab._change_text(model)
+    assert ", reads 46 reshaped columns" in model_lab._change_text(model)
     # What it leaned on is told by the columns it reads
     named = {name for name, _ in model_lab._importance(kind, model, training, constants)}
     assert named and named <= set(_MADE)
@@ -1325,7 +1325,7 @@ def test_a_run_reshapes_every_models_inputs_and_says_so(reshaped_run):
             "least_hours": 12, "score_pull": 20, "score_parts": 5}}
         # The file lists the pair database's columns, which a live run builds its rows from
         assert set(pair_features.SNAPSHOT_COLUMNS) < set(held["columns"])
-    assert log.count(", reads 38 reshaped columns") == len(files)
+    assert log.count(", reads 46 reshaped columns") == len(files)
 
 
 def test_every_change_at_once_trains_every_kind(together_run):

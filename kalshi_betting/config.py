@@ -1591,7 +1591,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v1"
+PAIR_DATA_FORMAT = "pair-data-v2"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and
@@ -1620,10 +1620,10 @@ PAIR_DATA_START_DATE = date(2024, 1, 1)
 # (comments and docstrings left out) beside this name, and fails on any
 # change to that code until someone updates the pinned hash, and renames
 # this too when the change can make the filter keep a market it used to
-# drop. Its text matches PAIR_DATA_FORMAT's by chance only: the two name
-# different things and are renamed apart (a new database format leaves the
-# cached markets as they are, and a new name here leaves the database's
-# format as it is)
+# drop. Its text looks like PAIR_DATA_FORMAT's, but the two name different
+# things and are renamed apart (a new database format leaves the cached
+# markets as they are, and a new name here leaves the database's format as it
+# is)
 PAIR_DATA_PREFILTER_TAG = "pair-data-v1"
 # The windows the pair database measures each price movement and each
 # contract's trading volume over, as (column-name suffix, length in seconds):
@@ -1632,6 +1632,13 @@ PAIR_DATA_PREFILTER_TAG = "pair-data-v1"
 # pair_features.SNAPSHOT_COLUMNS lists them in this order)
 PAIR_FEATURE_WINDOWS: tuple[tuple[str, int], ...] = (
     ("1h", 3_600), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
+# The windows the two contracts' trading volumes are compared over, by suffix:
+# the last hour, day and week. For each, the pair database holds how much more
+# of contract B traded than of contract A, in percent of the average of the two
+# (volume_diff_pct_1d, ...), and the same without its sign
+# (volume_abs_diff_pct_1d, ...). Each must be a suffix of PAIR_FEATURE_WINDOWS,
+# whose volumes are the ones compared
+PAIR_VOLUME_DIFF_WINDOWS: tuple[str, ...] = ("1h", "1d", "1w")
 # The oldest, in hours, the candle (Kalshi's hourly price record) a pair
 # database row reads a contract's quote from may be: 168 hours, 7 days. A
 # contract whose latest candle is older counts as having no quote at that hour,
@@ -2082,6 +2089,18 @@ MODEL_RESHAPED_COLUMNS: dict[str, str] = {
                   "difference of the two in log form",
     "b_pickup": "Contract B's trades in the last day against its usual day of the last 7, as "
                 "the difference of the two in log form",
+    **{f"volume_{size}diff_pct_{suffix}": f"{what} in the last {words}, in percent of the average "
+                                          f"of the two: {ends}"
+       for size, what, ends in (
+           ("", "Contract B's trades less contract A's", "200 when only B traded, -200 when only "
+                                                         "A did, 0 when neither did"),
+           ("abs_", "How far apart the two contracts' trades were", "from 0 when they were equal to "
+                                                                    "200 when only one traded"))
+       for suffix, words in (("1h", "hour"), ("1d", "day"), ("1w", "7 days"))},
+    "open_interest_diff_pct": "Contracts of B held open less those of A, in percent of the average "
+                              "of the two: 200 when only B has any, -200 when only A has",
+    "open_interest_abs_diff_pct": "How far apart the two contracts' numbers held open are, in "
+                                  "percent of the average of the two: from 0 to 200",
     **{f"{measure}_{suffix}": f"{what} over {words}"
        for measure, what in (
            ("a_price_move", "How far contract A's price moved, in log-odds,"),

@@ -32,7 +32,8 @@ Purpose:
     same functions, and the tests call them too.
 
 Dependencies:
-    Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the quote age
+    Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the windows
+    the two volumes are compared over, PAIR_VOLUME_DIFF_WINDOWS; the quote age
     limit, PAIR_FEATURE_MAX_CARRY_HOURS; the range of a buyable quote,
     PAIR_FEATURE_QUOTE_RANGE; the candles' highest NO ask,
     CANDLE_NO_ASK_CEILING; PRICE_EPSILON; and the two formulas it shares with
@@ -55,7 +56,8 @@ Dependencies:
 
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
-    imported, from config.PAIR_FEATURE_WINDOWS: patching the windows in a
+    imported, from config.PAIR_FEATURE_WINDOWS and
+    config.PAIR_VOLUME_DIFF_WINDOWS: patching the windows in a
     test afterwards changes neither, and snapshot_columns refuses to run on
     windows changed since import (a new name or a new length). A meaning
     says what the column holds, including how it is measured, which is part
@@ -113,10 +115,13 @@ def _snapshot_columns() -> tuple[str, ...]:
     quote ages, the three spreads and the Kelly gate's mid spread, the cost,
     fee and break-even price, the two book widths, the movements (by measure,
     then by window), the volumes (contract A's windows, then B's), the two
-    open interests, the two times to deadline, and whether the pair could be
-    bought. The movement and volume names end in the window suffixes of
-    config.PAIR_FEATURE_WINDOWS, in that tuple's order. Called once, at import,
-    for SNAPSHOT_COLUMNS.
+    open interests, how far apart the two contracts' volumes are in percent
+    (with its sign for each window, then without) and their open interests the
+    same way, the two times to deadline, and whether the pair could be bought.
+    The movement and volume names end in the window suffixes of
+    config.PAIR_FEATURE_WINDOWS, in that tuple's order, and the volume
+    differences in those of config.PAIR_VOLUME_DIFF_WINDOWS. Called once, at
+    import, for SNAPSHOT_COLUMNS.
 
     Returns:
         tuple[str, ...]: The column names.
@@ -126,6 +131,8 @@ def _snapshot_columns() -> tuple[str, ...]:
     movements = [f"{measure}_chg_{suffix}" for measure in _MOVEMENT_MEASURES
                  for suffix in suffixes]
     volumes = [f"{leg}_volume_{suffix}" for leg in ("a", "b") for suffix in suffixes]
+    volume_differences = [f"volume_{size}diff_pct_{suffix}" for size in ("", "abs_")
+                          for suffix in config.PAIR_VOLUME_DIFF_WINDOWS]
     return (*quotes,
             "a_quote_age_h", "b_quote_age_h",
             "ask_spread", "bid_spread", "mid_spread", "gate_mid_spread",
@@ -134,15 +141,18 @@ def _snapshot_columns() -> tuple[str, ...]:
             *movements,
             *volumes,
             "a_open_interest", "b_open_interest",
+            *volume_differences,
+            "open_interest_diff_pct", "open_interest_abs_diff_pct",
             "a_hours_to_deadline", "b_hours_to_deadline",
             "buyable")
 
 
-# The movement and volume windows as config.py gives them when this module
-# is imported: SNAPSHOT_COLUMNS' names and COLUMN_MEANINGS' window lengths
-# are built from them, so snapshot_columns refuses to run once config's
-# windows differ
+# The movement and volume windows, and the windows the two volumes are
+# compared over, as config.py gives them when this module is imported:
+# SNAPSHOT_COLUMNS' names and COLUMN_MEANINGS' window lengths are built from
+# them, so snapshot_columns refuses to run once config's windows differ
 _IMPORT_WINDOWS: tuple[tuple[str, int], ...] = tuple(config.PAIR_FEATURE_WINDOWS)
+_IMPORT_VOLUME_DIFF_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLUME_DIFF_WINDOWS)
 
 # The snapshots table's columns after its key (pair_id, the pair, and ts, the
 # hour), in table order. Every one is a REAL, a number that may be missing,
@@ -289,6 +299,39 @@ def _window_meanings(suffix: str, seconds: int) -> dict[str, str]:
     return meanings
 
 
+def _difference_meanings() -> dict[str, str]:
+    """
+    Give the meanings of the columns that compare the two contracts' volumes and open interests.
+
+    Returns:
+        dict[str, str]: Column name to meaning: for each window of
+            config.PAIR_VOLUME_DIFF_WINDOWS, then for the open interests, the
+            difference with its sign and without.
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    compared = [("volume", f"_{suffix}",
+                 f"how many contracts traded over the last {_window_words(lengths[suffix])}",
+                 f"a_volume_{suffix} and b_volume_{suffix}")
+                for suffix in config.PAIR_VOLUME_DIFF_WINDOWS]
+    compared.append(("open_interest", "", "how many contracts are held open",
+                     "a_open_interest and b_open_interest"))
+    meanings = {}
+    for what, ending, counted, columns in compared:
+        signed = f"{what}_diff_pct{ending}"
+        meanings[signed] = (
+            f"The percent difference between the two contracts in {counted}: contract "
+            "B's number (the later stated deadline) minus contract A's (the earlier), "
+            "divided by the average of the two, times 100. Above 0 when B's is the "
+            "larger, below 0 when A's is. It runs from -200 (only A has any) to 200 "
+            "(only B has any), and is 0 when the two are equal, two zeros included. "
+            f"Empty (NULL) when either of {columns} is.")
+        meanings[f"{what}_abs_diff_pct{ending}"] = (
+            f"{signed} without its sign: how far apart the two contracts are in "
+            f"{counted}, whichever is the larger, from 0 (equal) to 200 (only one of "
+            "them has any). Empty (NULL) when that is.")
+    return meanings
+
+
 def _column_meanings() -> dict[str, str]:
     """
     Build one plain meaning for every column of every table and view of the
@@ -311,9 +354,9 @@ def _column_meanings() -> dict[str, str]:
                 "table, such as format or built_at; each fact has a plain "
                 "meaning of its own."),
         "value": ("That fact's value, stored as text: a name (such as the "
-                  "format, pair-data-v1), a whole number written out, a date or "
-                  "time in ISO form, or a JSON list; empty only where that "
-                  "fact's own meaning says it may be."),
+                  f"format, {config.PAIR_DATA_FORMAT}), a whole number written out, "
+                  "a date or time in ISO form, or a JSON list; empty only where "
+                  "that fact's own meaning says it may be."),
         # The contracts table: one row per contract
         "ticker": "The contract's Kalshi ticker: its unique market name on Kalshi.",
         "event_ticker": (
@@ -459,6 +502,7 @@ def _column_meanings() -> dict[str, str]:
         meanings.update(_leg_meanings(leg))
     for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
         meanings.update(_window_meanings(suffix, seconds))
+    meanings.update(_difference_meanings())
     return meanings
 
 
@@ -1058,6 +1102,31 @@ def _volumes(leg: LegHistory, moments: np.ndarray, seconds: int) -> np.ndarray:
     return np.where(ends == 0, np.nan, sums)
 
 
+def _percent_difference(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """
+    Say how much larger contract B's count is than contract A's, in percent of their average.
+
+    Dividing by the average of the two, rather than by contract A's count,
+    gives an answer when A has none, and the same size whichever contract is
+    the larger. In many hours only one contract trades, so A's count is often 0.
+
+    Args:
+        a (np.ndarray): Contract A's counts (trades or contracts held open);
+            NaN where unknown.
+        b (np.ndarray): Contract B's, the same length.
+
+    Returns:
+        np.ndarray: float64 from -200 (only A has any) to 200 (only B has
+            any); 0 where the two are equal, two zeros included; NaN where
+            either is unknown.
+    """
+    total = a + b
+    # A count is never below 0, so a total of 0 is two zeros (answered below)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        apart = (b - a) / total * 200.0
+    return np.where(total == 0, 0.0, apart)
+
+
 def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
                      deadline_a_ts: int, deadline_b_ts: int,
                      fee_multiplier_a: float, fee_multiplier_b: float
@@ -1089,6 +1158,9 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
       limit), NaN when either is.
     - A volume sums the candles that ended in the window (hour - window,
       hour] (_volumes).
+    - The two volumes over each window of config.PAIR_VOLUME_DIFF_WINDOWS,
+      and the two open interests, are compared in percent of their average
+      (_percent_difference), with the sign and without.
     - Hours to deadline run to each contract's deadline_end_ts.
     - buyable is 1 exactly when both YES asks and both NO asks are there,
       both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
@@ -1123,13 +1195,15 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
         ValueError: If a or b is not a LegHistory, hours is not a list of
             whole numbers, a deadline moment is not a whole number, a fee
             multiplier is not a finite number of at least 0, or
-            config.PAIR_FEATURE_WINDOWS has changed since this module was
-            imported (SNAPSHOT_COLUMNS and COLUMN_MEANINGS describe the
-            windows it had then).
+            config.PAIR_FEATURE_WINDOWS or config.PAIR_VOLUME_DIFF_WINDOWS has
+            changed since this module was imported (SNAPSHOT_COLUMNS and
+            COLUMN_MEANINGS describe the windows they had then).
     """
-    if tuple(config.PAIR_FEATURE_WINDOWS) != _IMPORT_WINDOWS:
-        raise ValueError("config.PAIR_FEATURE_WINDOWS has changed since import, so "
-                         "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
+    for name, imported in (("PAIR_FEATURE_WINDOWS", _IMPORT_WINDOWS),
+                           ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS)):
+        if tuple(getattr(config, name)) != imported:
+            raise ValueError(f"config.{name} has changed since import, so "
+                             "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
     if not isinstance(a, LegHistory) or not isinstance(b, LegHistory):
         raise ValueError("a and b must be LegHistory (leg_history builds one)")
     moments = np.asarray(hours)
@@ -1179,6 +1253,13 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             columns[f"{spread}_chg_{suffix}"] = spreads[spread] - then[spread]
         columns[f"a_volume_{suffix}"] = _volumes(a, moments, seconds)
         columns[f"b_volume_{suffix}"] = _volumes(b, moments, seconds)
+    for what, endings in (
+            ("volume", [f"_{suffix}" for suffix in config.PAIR_VOLUME_DIFF_WINDOWS]),
+            ("open_interest", [""])):
+        for ending in endings:
+            apart = _percent_difference(columns[f"a_{what}{ending}"], columns[f"b_{what}{ending}"])
+            columns[f"{what}_diff_pct{ending}"] = apart
+            columns[f"{what}_abs_diff_pct{ending}"] = np.abs(apart)
     columns["a_hours_to_deadline"] = (int(deadline_a_ts) - moments) / _SECONDS_PER_HOUR
     columns["b_hours_to_deadline"] = (int(deadline_b_ts) - moments) / _SECONDS_PER_HOUR
     # Each test is written so that NaN fails it (every comparison with NaN

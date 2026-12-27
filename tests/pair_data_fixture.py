@@ -476,6 +476,23 @@ def _volume(contract: Contract, hour: int, seconds: int) -> float | None:
     return float(sum(c.volume for c in contract.candles if hour - seconds < c.ts <= hour))
 
 
+def _percent_apart(a: float | None, b: float | None) -> float | None:
+    """
+    How much larger contract B's count is than contract A's, in percent of their average.
+
+    Args:
+        a (float | None): Contract A's volume or open interest.
+        b (float | None): Contract B's.
+
+    Returns:
+        float | None: Below 0 when A's is the larger; 0 when neither has any;
+            None when either is unknown.
+    """
+    if a is None or b is None:
+        return None
+    return 0.0 if a == b == 0 else 100 * ((b - a) / ((a + b) / 2))
+
+
 def _deadline_ts(day: date) -> int:
     """
     The instant this file measures hours to a stated deadline to: 00:00 UTC
@@ -572,6 +589,13 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
                 row[f"{leg}_volume_{suffix}"] = _volume(contract, hour, seconds)
         row["a_open_interest"] = None if qa is None else qa.open_interest
         row["b_open_interest"] = None if qb is None else qb.open_interest
+        for suffix in config.PAIR_VOLUME_DIFF_WINDOWS:
+            apart = _percent_apart(row[f"a_volume_{suffix}"], row[f"b_volume_{suffix}"])
+            row[f"volume_diff_pct_{suffix}"] = apart
+            row[f"volume_abs_diff_pct_{suffix}"] = None if apart is None else abs(apart)
+        apart = _percent_apart(row["a_open_interest"], row["b_open_interest"])
+        row["open_interest_diff_pct"] = apart
+        row["open_interest_abs_diff_pct"] = None if apart is None else abs(apart)
         row["a_hours_to_deadline"] = (_deadline_ts(a.stated_deadline) - hour) / _HOUR
         row["b_hours_to_deadline"] = (_deadline_ts(b.stated_deadline) - hour) / _HOUR
         row["buyable"] = int(
