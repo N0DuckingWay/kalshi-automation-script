@@ -65,6 +65,7 @@ FIX_FULL_RUN = "full run"
 FIX_REBUILD = "rebuild"
 FIX_WAIT = "wait"
 FIX_AGAIN = "again"
+FIX_CAUSE = "cause"
 FIX_NOTHING = "nothing"
 
 # The page's data block, and its own chunk (its run's trades), the one chunk
@@ -91,8 +92,10 @@ class Refused(Exception):
         fix (str): What to do about it: FIX_FULL_RUN (run a full backtest),
             FIX_REBUILD (rebuild the page from the saved run), FIX_WAIT
             (something else is running: try again later), FIX_AGAIN (it may
-            not happen twice: try once more, then run a full backtest)
-            or FIX_NOTHING (the message itself says what to do).
+            not happen twice: try once more, then run a full backtest),
+            FIX_CAUSE (a full backtest would stop at the same thing: put
+            right what the message names, then try again) or FIX_NOTHING
+            (the message itself says what to do).
     """
 
     def __init__(self, reason: str, fix: str = FIX_FULL_RUN) -> None:
@@ -1483,7 +1486,7 @@ def _not_trained(why: str) -> Refused:
     Refuse for models that did not train.
 
     The pair database was whole when the command began (run), but it may have
-    been damaged since, or locked by another program then.
+    been damaged since, or in use by another program then.
 
     Args:
         why (str): What failed, in whole sentences.
@@ -1492,9 +1495,21 @@ def _not_trained(why: str) -> Refused:
         Refused: The refusal. A full backtest makes a new pair database, and
             puts right no other failure.
     """
-    if _damaged(config.PAIR_DATA_FILE):
+    path, fix = config.PAIR_DATA_FILE, FIX_CAUSE
+    try:
+        # The training's own first steps, which refuse a database it cannot learn from
+        with contextlib.closing(pair_db.open_read_only(path)) as conn:
+            model_lab._read_database(conn, path)
+    except model_lab.ModelLabError:
+        return Refused(f"{why} The pair database does not hold what today's code trains on.")
+    except pair_db.PairDataError as exc:
+        # The training stopped there too, so why says it already
+        return Refused(why, _unreadable("The pair database", exc).fix)
+    except sqlite3.Error as exc:
+        fix = _unreadable("The pair database", exc).fix
+    if _damaged(path):
         return _bad_pair_data(f"{why} The pair database is damaged.")
-    return Refused(why, FIX_NOTHING)
+    return Refused(why, fix)
 
 
 def train_again(checked: Checked) -> model_lab.TrainingRun:
@@ -1652,7 +1667,7 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
         # A full backtest goes on without a comparison it cannot work out. A model whose
         # results cannot be worked out would have none there either
         raise Refused(f"{missing} could not be worked out; the log says why.",
-                      FIX_NOTHING if after is None else FIX_AGAIN)
+                      FIX_CAUSE if after is None else FIX_AGAIN)
     same = [kind for kind in saved.kinds if kind not in changed]
     where = results_difference(before, after, same)
     if where:
@@ -2053,7 +2068,7 @@ def publish(checked: Checked, update: Update, root: Path, work: Path,
             missing = ("it could not be written" if models_page is None else
                        model_page.what_failed(models_page.read_text(encoding="utf-8")))
             if missing:
-                raise Refused(f"The Models page could not be drawn again: {missing}", FIX_NOTHING)
+                raise Refused(f"The Models page could not be drawn again: {missing}", FIX_CAUSE)
             backtest._write_saved_run(work / config.BACKTEST_SWEEP_FILENAME, header, after.inputs)
         # Once more: writing the pages takes a while, and a page whose models' forecasts
         # are gone could never be added to again
@@ -2162,6 +2177,8 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
                      + (" --accept-changed-simulator" if added else ""))
     elif refused.fix == FIX_WAIT:
         parts.append("Wait for it to finish, then run this again.")
+    elif refused.fix == FIX_CAUSE:
+        parts.append("Once that is put right, run this again.")
     names = _unlisted_models(saved) if trained and saved is not None else []
     if names:
         # Running this again would only be refused again when a full backtest is needed
@@ -2258,7 +2275,7 @@ def run(today: date | None = None) -> str:
                           f"({exc}). Run this again to finish.", FIX_NOTHING) from exc
         if isinstance(exc, OSError):
             # The disk filled up, say
-            stopped = Refused(f"A file could not be read or written ({exc}).", FIX_NOTHING)
+            stopped = Refused(f"A file could not be read or written ({exc}).", FIX_CAUSE)
         else:
             logging.exception("The update stopped on an error none of its checks looks for")
             # The error's name and first line, as the training writes them in its log

@@ -44,6 +44,7 @@ from tests.conftest import apply_pre_toggle_defaults
 _same = fixture.same
 DAY = date(2026, 12, 26)
 SAVED, PAGE, MODELS_PAGE = nm._SWAPPED
+_IN_A_PROCESS = model_lab.train_in_process
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -74,6 +75,12 @@ def folder(full_run, tmp_path, monkeypatch) -> Path:
 def _train_here(monkeypatch):
     """Train in this process, which is quicker."""
     monkeypatch.setattr(model_lab, "train_in_process", model_lab.train)
+
+
+@pytest.fixture
+def real_training(monkeypatch):
+    """Train in a process of its own, as the command does, which hands back a failure as text."""
+    monkeypatch.setattr(model_lab, "train_in_process", _IN_A_PROCESS)
 
 
 # ── Reading a page back ───────────────────────────────────────────────────────
@@ -967,8 +974,8 @@ def test_a_training_that_cannot_even_start_is_refused(folder, monkeypatch, error
     monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: (_ for _ in ()).throw(error))
     said = _refused(folder)
     assert str(error) in said and "First delete" not in said
-    if not isinstance(error, OSError):
-        assert "Run this again. If it stops the same way, a full backtest is needed: " in said
+    assert ("Once that is put right, run this again." if isinstance(error, OSError) else
+            "Run this again. If it stops the same way, a full backtest is needed: ") in said
 
 
 def _damage(path: Path, part: float = 1 / 3, kept: float = 1.0) -> None:
@@ -1405,6 +1412,60 @@ def test_a_full_run_is_only_asked_for_once_nothing_is_beside_the_pair_database(
         database=backtest._DATABASE_KEPT) == backtest._NO_PAIR_DATABASE_WRITTEN
 
 
+@pytest.mark.parametrize("change, then", [
+    ("BEGIN IMMEDIATE", "delete pair_data.sqlite and pair_data.sqlite-journal, then run a full "
+                        "backtest: python3 -m kalshi_betting.backtest --start-date 2026-03-01"),
+    ("BEGIN EXCLUSIVE", "Wait for it to finish, then run this again.")],
+    ids=["being changed", "locked"])
+def test_a_pair_database_in_use_when_the_training_starts_is_waited_for(
+        folder, monkeypatch, real_training, change, then):
+    """The training says so in its own words, which hold no next step."""
+    fixture.give(monkeypatch, "neural_network")
+    real, others = nm.train_again, []
+
+    def train(checked):
+        """The real training, right after another program began to change the pair database."""
+        others.append(sqlite3.connect(folder / config.PAIR_DATA_FILENAME, isolation_level=None))
+        others[0].execute(change)
+        if change == "BEGIN IMMEDIATE":
+            others[0].execute("CREATE TABLE another_program_s (a)")
+        return real(checked)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "train_again", train)
+        with pytest.raises(nm.Refused) as refused:
+            nm.run(DAY)
+    said = str(refused.value)
+    assert said.startswith("The models could not be trained: the training failed: PairDataError: ")
+    assert said.endswith(then) and "put right" not in said
+    # When that program is done, running it again is all it takes
+    others[0].execute("ROLLBACK")
+    others[0].close()
+    assert "Neural network retrained" in nm.run(DAY)
+
+
+def test_a_pair_database_without_a_column_of_today_s_code_needs_a_full_run(folder, monkeypatch,
+                                                                           real_training):
+    """It stores the names of its columns, so only the training finds that one was added since."""
+    conn = sqlite3.connect(folder / config.PAIR_DATA_FILENAME)
+    with conn:
+        names = json.loads(conn.execute("SELECT value FROM meta WHERE key = ?",
+                                        (pair_db.MODEL_INPUT_COLUMNS_KEY,)).fetchone()[0])
+        conn.execute("UPDATE meta SET value = ? WHERE key = ?",
+                     (json.dumps(names[1:]), pair_db.MODEL_INPUT_COLUMNS_KEY))
+    conn.close()
+    said = _refused(folder)
+    assert "The pair database does not hold what today's code trains on." in said
+    assert said.endswith("A full backtest is needed: python3 -m kalshi_betting.backtest "
+                         "--start-date 2026-03-01")
+
+
+def test_a_training_that_fails_for_another_reason_says_what_to_do(folder, monkeypatch):
+    """No full backtest puts it right, so none is asked for."""
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: "the training failed: disk")
+    assert _refused(folder).endswith("Once that is put right, run this again.")
+
+
 @pytest.mark.parametrize("damaged", [True, False], ids=["damaged", "other numbers"])
 def test_a_pair_database_that_cannot_be_trusted_is_deleted_before_the_full_run(
         folder, monkeypatch, damaged):
@@ -1603,7 +1664,10 @@ def test_a_models_page_with_a_part_missing_is_never_published(folder, monkeypatc
     real = model_page._render
     monkeypatch.setattr(model_page, "_render", lambda *given: real(*given).replace(
         "</main>", f"{model_page._note(said, 'warn')}</main>"))
-    assert f"could not be drawn again: {said}" in _refused(folder)
+    refused = _refused(folder)
+    # A full backtest would draw it with the same code
+    assert f"could not be drawn again: {said}" in refused and "full backtest" not in refused
+    assert "Once that is put right, run this again." in refused
 
 
 def test_a_models_page_that_cannot_be_written_stops_the_update(folder, monkeypatch):

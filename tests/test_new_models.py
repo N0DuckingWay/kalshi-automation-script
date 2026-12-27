@@ -897,7 +897,7 @@ def test_results_that_fail_just_then_are_not_blamed_on_the_code(folder, monkeypa
             nm.check_same_results(checked.saved, checked.pairs, checked.forecasts, "logit")
     # A new model whose results never come out is not put right by a full backtest either
     assert refused.value.fix == (
-        nm.FIX_NOTHING if (step, when) == ("_forecast_lookups", "after it") else nm.FIX_AGAIN)
+        nm.FIX_CAUSE if (step, when) == ("_forecast_lookups", "after it") else nm.FIX_AGAIN)
 
 
 def test_a_saved_run_without_the_comparison_with_the_price_is_not_refused_for_it(
@@ -1339,7 +1339,7 @@ def test_a_pair_database_only_the_training_finds_damaged_asks_for_a_full_run(
         nm.train_again(checked)
     assert why in str(refused.value)
     assert ("The pair database is damaged." in str(refused.value)) == damaged
-    assert refused.value.fix == (nm.FIX_FULL_RUN if damaged else nm.FIX_NOTHING)
+    assert refused.value.fix == (nm.FIX_FULL_RUN if damaged else nm.FIX_CAUSE)
 
 
 def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):
