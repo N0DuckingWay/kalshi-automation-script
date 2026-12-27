@@ -1000,6 +1000,17 @@ def test_a_damaged_file_is_found_before_anything_else_is_asked_for(folder, monke
     assert "Rebuild" not in said and "disk space" not in said and "un this again" not in said
 
 
+def test_a_damaged_forecasts_file_goes_first_when_the_command_has_to_run_again(folder, monkeypatch):
+    """An error none of the checks looks for says to try again, and the training would still fail."""
+    _damage(folder / FORECASTS)
+    monkeypatch.setattr(nm, "load_saved_run", lambda *_: (_ for _ in ()).throw(
+        RuntimeError("something odd")))
+    said = _refused(folder)
+    first, again = said.find(f"First delete {FORECASTS}: it is damaged"), said.find(
+        "Run this again. If it stops the same way, a full backtest is needed: ")
+    assert "something odd" in said and 0 < first < again
+
+
 def test_a_mistyped_setting_never_asks_to_delete_the_forecasts(folder, monkeypatch):
     """Once it is corrected the next start says what the damage means."""
     _damage(folder / FORECASTS)
@@ -1030,7 +1041,8 @@ def test_a_damaged_second_name_is_never_used(folder, monkeypatch, live):
     kept = folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME
     kept.parent.mkdir(exist_ok=True)
     shutil.copyfile(folder / FORECASTS, kept)
-    _damage(kept)
+    # In the middle of the forecasts themselves, which every check reads
+    _damage(kept, 0.5)
     if live == "newer":
         _another_training(folder, folder / FORECASTS)
         said = _refused(folder)

@@ -4036,6 +4036,8 @@ class TestNewModelsOnly:
 
         def run():
             calls.append(run_lock.backtest_holder().what)
+            # The lock itself is held, not only the name left in its file
+            assert run_lock.acquire_backtest("another") is None
             return "Logit retrained December 26."
         monkeypatch.setattr(new_models, "run", run)
         return calls
