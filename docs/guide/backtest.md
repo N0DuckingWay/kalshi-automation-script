@@ -887,15 +887,16 @@ Use this after you change how the models are trained and nothing else. It keeps 
 | `MODEL_PRICE_START`, `MODEL_CALIBRATION`, `MODEL_SIZED_TO_EVENTS`, `MODEL_RESHAPED_INPUTS`, `MODEL_ROW_WEIGHTS` or `MODEL_TRAIN_MAX_ROWS` | Every kind |
 | `MODEL_EQUAL_AVERAGE` turned on | Nothing; the average is added |
 | A new kind of model | That kind, and the average when it is on |
-| The version of a training library, or a number in `MODEL_TRAINING_VERSIONS` | The kinds it affects |
+| The version of Python or of a training library | Every kind |
+| A number in `MODEL_TRAINING_VERSIONS` | That kind, and the average when it is on |
 
 **It checks before it adds anything.** It works one saved model's results out again with today's code, and after training it does the same for every model that did not change. Each must come out exactly as the full run saved it.
 
-**When it needs a full backtest instead.** It stops, says why and gives the command, and never starts one itself. That happens when the code that finds, ranks, sizes or scores trades has changed, when there are new days of data, when a model was removed or the average turned off, or when an unchanged model comes out differently. When only the page is out of date, it asks for `--dashboard-only` first. Whenever it stops, your saved backtest and its pages stay as they were. If the models were already trained by then, the Trading tab lists the new file although no page shows its results, so do what the message asks before you choose it.
+**When it needs a full backtest instead.** It stops, says why and gives the command, and never starts one itself. That happens when the code that finds, ranks, sizes or scores trades has changed, when there are new days of data, when a model was removed or the average turned off, or when an unchanged model comes out differently. It also happens after you train the models by hand (`python3 -m kalshi_betting.model_lab`) with changed settings, because that replaces the forecasts your last full backtest used. When only the page is out of date, it asks for `--dashboard-only` first. Whenever it stops, your saved backtest and its pages stay as they were. If the models were already trained by then, the Trading tab lists the new file although no page shows its results, so do what the message asks before you choose it.
 
 **What the pages say afterwards.** Both tabs name the newer models above the results, for example "Neural network retrained December 26. Everything else is from the full run of December 25." A later `--dashboard-only` keeps that line, and the next full backtest removes it. If your live settings trade an older file of a model that was just trained again, the Models tab says "older version saved" where it would say "saved". Live runs keep using the exact file you saved until you choose another on the Trading tab.
 
-**One backtest command runs at a time.** Every `kalshi_betting.backtest` command stops at once, naming the other one, while another is running in the same folder. This update needs 3 GB of free disk space. If it is stopped part way, run it again: it finishes or starts over by itself.
+**One backtest command runs at a time.** Every `kalshi_betting.backtest` command stops at once, naming the other one, while another is running in the same folder. This update needs 3 GB of free disk space. If it is stopped part way, run it again: it finishes or starts over by itself. If you run a full backtest instead, you can delete the `.new-models` folder once that has finished: it holds only what the stopped update left, such as a copy of the old forecasts.
 
 ### Models
 

@@ -1331,16 +1331,20 @@ NEW_MODELS_MIN_FREE_GB = 3
 # start date, the starting balance and where it came from, Kalshi's /series
 # listing, the primary k and the window's last day. `python3 -m
 # kalshi_betting.backtest --dashboard-only` rebuilds the page from it without
-# running the backtest again. Each full run replaces it.
+# running the backtest again, and --new-models-only puts the results of the
+# models that changed since into it (new_models.py). Each full run replaces it.
 BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 
 # The format the saved sweep file is written in: a gzip stream holding one
 # line of JSON (this tag, the simulator fingerprint, when it was saved,
 # under which Python, and the run's start date) and then the pickled inputs.
-# A rebuild refuses a file with any other tag; change it whenever the line's
-# keys, the pickled inputs' keys or the fields of the classes pickled in them
-# (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v17 adds a third view to each tested month of
+# A rebuild refuses a file with any other tag; change it whenever a key of the
+# line that its readers need, the pickled inputs' keys or the fields of the
+# classes pickled in them (BacktestSweep and the lazy families it holds)
+# change, so an older file is refused rather than misread. A key of the line
+# that its readers do without needs no new tag, such as models_updated, the
+# models --new-models-only brought up to date.
+# v17 adds a third view to each tested month of
 # ModelResults.views, scored only on the hours the saved rules allow
 # (MODEL_ROW_SET_RULES), when there are such rules; a v16 file lacks it.
 # (v16 added the F1 and F0.5 scores to each view's forecast rows
@@ -2379,7 +2383,8 @@ MODEL_LIBRARY_MISSING = "not installed"
 # Data pages. model_page.build_model_page writes the page to whatever path its
 # caller gives it, and backtest.py, the one caller, reads this name to make
 # that path (every full backtest and every --dashboard-only rebuild writes the
-# page there, unless --no-model-page). The dashboard's Models tab reads it on
+# page there, unless --no-model-page, and so does every --new-models-only that
+# finds a changed model). The dashboard's Models tab reads it on
 # each request to serve the page. model_page.py and the backtester never read
 # it, so it is not one of the model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
