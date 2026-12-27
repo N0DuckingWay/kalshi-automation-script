@@ -763,6 +763,69 @@ def test_a_second_name_that_holds_another_run_s_forecasts_is_replaced(folder, mo
     assert kept.read_bytes() == ours
 
 
+def _another_training(folder: Path, target: Path) -> None:
+    """Put the forecasts of another training in a file's place, as every training does."""
+    other = folder / "other.sqlite"
+    shutil.copyfile(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME, other)
+    conn = sqlite3.connect(other)
+    with conn:
+        conn.execute("UPDATE finals SET digest = substr(digest, 1, 8) || hex(zeroblob(28)) "
+                     "WHERE kind = 'logit'")
+        conn.execute("UPDATE forecasts SET p = p / 2")
+    conn.close()
+    target.parent.mkdir(exist_ok=True)
+    os.replace(other, target)
+
+
+def test_a_second_name_that_holds_the_saved_run_s_forecasts_is_kept_and_used(folder, monkeypatch):
+    """Left by an earlier try. Another training that ends during the checks then changes nothing."""
+    live = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
+    kept = folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME
+    kept.parent.mkdir(exist_ok=True)
+    os.link(live, kept)
+    ours, real = kept.read_bytes(), model_lab.run_from_file
+
+    def read(*args, **kwargs):
+        """Read the forecasts right after another training ended."""
+        _another_training(folder, live)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(model_lab, "run_from_file", read)
+    monkeypatch.setattr(nm, "train_again", _stop)
+    with pytest.raises(_Stopped):
+        nm.run(DAY)
+    assert kept.read_bytes() == ours
+
+
+def test_forecasts_replaced_right_after_the_checks_are_never_kept_as_the_saved_run_s(
+        folder, monkeypatch):
+    """The second name is looked at again once it is made, before anything is trained."""
+    real = nm.starting_checks
+
+    def checks(*given):
+        """The real checks, and another training that ends right after them."""
+        checked = real(*given)
+        _another_training(folder, config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME)
+        return checked
+
+    monkeypatch.setattr(nm, "starting_checks", checks)
+    monkeypatch.setattr(nm, "train_again", _stop)
+    said = _refused(folder)
+    assert "forecasts are gone" in said and "trained again" in said
+
+
+@pytest.mark.parametrize("damage, says", [
+    (lambda path: path.unlink(), "no file of the models' forecasts"),
+    (lambda path: path.write_bytes(b"not a database"), "not a database")],
+    ids=["missing", "damaged"])
+def test_an_older_second_name_never_hides_what_is_wrong_with_the_forecasts(folder, damage, says):
+    """Nothing is known then about another training, so none is blamed."""
+    _another_training(folder, folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME)
+    damage(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME)
+    said = _refused(folder)
+    assert says in said and "trained again" not in said
+
+
 def test_a_second_name_that_is_locked_is_never_deleted(folder, monkeypatch):
     """After a try that stopped, the saved run's forecasts are nowhere else."""
     fixture.give(monkeypatch, "neural_network")

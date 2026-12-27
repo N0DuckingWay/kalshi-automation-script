@@ -286,6 +286,17 @@ def test_a_damaged_saved_run_is_refused(folder):
     assert "cannot be used" in str(_refusal(folder))
 
 
+def test_a_saved_run_with_one_changed_byte_is_refused(folder):
+    """It may still load, with another number in it: only gzip's checksum at the end can tell."""
+    path = folder / config.BACKTEST_SWEEP_FILENAME
+    data = bytearray(path.read_bytes())
+    # A gzip file ends with the checksum of its content, then the content's length
+    data[-5] ^= 1
+    path.write_bytes(data)
+    refused = _refusal(folder)
+    assert "it is damaged" in str(refused) and refused.fix == nm.FIX_FULL_RUN
+
+
 def test_a_saved_run_without_a_check_of_the_settings_is_refused(folder, full_run):
     parts = dict(backtest._loaded_simulator_fingerprint())
     del parts["config"]
@@ -1120,18 +1131,29 @@ def test_an_unchanged_model_that_comes_out_differently_stops_it(folder, monkeypa
         nm.bring_up_to_date(checked, run)
 
 
-@pytest.mark.parametrize("other", [
-    {"logit": {"C": 50.0, "max_iter": 300}},
-    {"neural_network": fixture.OTHER_PARAMS["neural_network"]}],
-    ids=["the same model", "an unchanged model"])
-def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other):
+@pytest.mark.parametrize("other, untrained", [
+    ({"logit": {"C": 50.0, "max_iter": 300}}, None),
+    ({"neural_network": fixture.OTHER_PARAMS["neural_network"]}, None),
+    # The replay fails then, for want of its forecasts, and that must not be given as the reason
+    ({"neural_network": fixture.OTHER_PARAMS["neural_network"]}, "neural_network")],
+    ids=["the same model", "an unchanged model", "a model it could not train"])
+def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other, untrained):
     """Its forecasts must never be published under the names of the models trained here."""
+    real = model_lab._fit
+
+    def fit(kind, *args, **kwargs):
+        """Train a model, unless it is the one the other training cannot."""
+        if kind == untrained:
+            raise RuntimeError("no library")
+        return real(kind, *args, **kwargs)
+
     _give(monkeypatch, "logit")
     checked = _checks(folder)
     run = nm.train_again(checked)
     with monkeypatch.context() as patcher:
         # python3 -m kalshi_betting.model_lab, after its settings were changed once more
         patcher.setattr(config, "MODEL_PARAMS", {**config.MODEL_PARAMS, **other})
+        patcher.setattr(model_lab, "_fit", fit)
         model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
                         log_file=config.MODEL_LAB_LOG_FILE)
     with pytest.raises(nm.Refused, match="trained again") as refused:
@@ -1274,7 +1296,12 @@ def test_results_that_cannot_be_worked_out_are_refused(folder, full_run, monkeyp
     checked = replace(checked, saved=replace(checked.saved, inputs=inputs))
     (kind, _file, *rest), *others = full_run.trained.final_models
     assert kind == "logit" and checked.saved.sweep.ranking_replays is not None
-    run = replace(full_run.trained, final_models=((kind, "another file", *rest), *others))
+    # As a training that made one new model leaves its forecasts file
+    forecasts = folder / "newer.sqlite"
+    shutil.copyfile(checked.forecasts, forecasts)
+    _edit(forecasts, "UPDATE finals SET file = 'another file' WHERE kind = 'logit'")
+    run = replace(full_run.trained, final_models=((kind, "another file", *rest), *others),
+                  predictions_file=forecasts)
     monkeypatch.setattr(nm, "results_for", lambda *_: None)
     with pytest.raises(nm.Refused, match="could not be worked out"):
         nm.check_same_results(checked.saved, checked.pairs, checked.forecasts, "logit")
