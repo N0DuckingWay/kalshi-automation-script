@@ -1561,9 +1561,9 @@ class TestLivePathsGiveTheDatabaseRow:
             self, tmp_path, monkeypatch):
         # B's one candle ended 40 days before the hour (10 days before the
         # 30-day window's start, past the 37 days a run reads): the database
-        # still counts its quote's age and its volumes (0), the live row has
-        # no candle to count from (empty). Neither has a quote, so the pair
-        # is never scored either way
+        # still counts its quote's age and its volumes (0), and compares those
+        # with A's; the live row has no candle to count from (empty). Neither
+        # has a quote, so the pair is never scored either way
         a, b = _quiet_pair(40)
         path = tmp_path / "stale" / "pair_data.sqlite"
         candles = _write_pair(path, a, b)
@@ -1577,9 +1577,13 @@ class TestLivePathsGiveTheDatabaseRow:
                                    series_categories=series, model=_loaded(columns, onehot))
         differ = [name for name in columns if not _same(row.values[name], want[name])]
         volumes = [f"b_volume_{suffix}" for suffix, _seconds in config.PAIR_FEATURE_WINDOWS]
-        assert differ == ["b_quote_age_h", *volumes]
+        compared = [f"volume_{size}diff_pct_{suffix}" for size in ("", "abs_")
+                    for suffix in config.PAIR_VOLUME_DIFF_WINDOWS]
+        assert differ == ["b_quote_age_h", *volumes, *compared]
         assert want["b_quote_age_h"] == 40 * 24 and math.isnan(row.values["b_quote_age_h"])
         assert all(want[name] == 0 and math.isnan(row.values[name]) for name in volumes)
+        assert all(want[name] in (-200, 0, 200) and math.isnan(row.values[name])
+                   for name in compared)
         assert want["b_yes_ask"] is None and math.isnan(row.values["b_yes_ask"])
         model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
         [got], report = model_live.score_pairs(

@@ -92,6 +92,9 @@ _SNAPSHOT_COLUMNS = (
     "a_volume_1h", "a_volume_1d", "a_volume_1w", "a_volume_1m",
     "b_volume_1h", "b_volume_1d", "b_volume_1w", "b_volume_1m",
     "a_open_interest", "b_open_interest",
+    "volume_diff_pct_1h", "volume_diff_pct_1d", "volume_diff_pct_1w",
+    "volume_abs_diff_pct_1h", "volume_abs_diff_pct_1d", "volume_abs_diff_pct_1w",
+    "open_interest_diff_pct", "open_interest_abs_diff_pct",
     "a_hours_to_deadline", "b_hours_to_deadline",
     "buyable",
 )
@@ -116,18 +119,27 @@ class TestSnapshotColumns:
 
     def test_the_columns_written_out(self):
         assert pair_features.SNAPSHOT_COLUMNS == _SNAPSHOT_COLUMNS
-        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 50
+        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 58
 
     def test_the_window_names_follow_config_s_windows(self, monkeypatch):
         # The movement and volume names are built from config's window
-        # suffixes, in that tuple's order: two windows give two of each
+        # suffixes, in that tuple's order: two windows give two of each. The
+        # volume differences follow the shorter list of windows they are given for
         monkeypatch.setattr(config, "PAIR_FEATURE_WINDOWS", (("2h", 7_200), ("3d", 259_200)))
+        monkeypatch.setattr(config, "PAIR_VOLUME_DIFF_WINDOWS", ("3d",))
         rebuilt = pair_features._snapshot_columns()
         assert [name for name in rebuilt if name.startswith("a_mid_chg_")] == [
             "a_mid_chg_2h", "a_mid_chg_3d"]
         assert [name for name in rebuilt if "_volume_" in name] == [
             "a_volume_2h", "a_volume_3d", "b_volume_2h", "b_volume_3d"]
-        assert len(rebuilt) == 50 - 7 * 2
+        assert [name for name in rebuilt if name.startswith("volume_")] == [
+            "volume_diff_pct_3d", "volume_abs_diff_pct_3d"]
+        assert len(rebuilt) == 58 - 7 * 2 - 2 * 2
+
+    def test_volumes_are_compared_over_the_last_hour_day_and_week(self):
+        assert config.PAIR_VOLUME_DIFF_WINDOWS == ("1h", "1d", "1w")
+        # Each is a window the volumes themselves are added up over
+        assert set(config.PAIR_VOLUME_DIFF_WINDOWS) <= dict(config.PAIR_FEATURE_WINDOWS).keys()
 
 
 class TestModelInputColumns:
@@ -340,6 +352,12 @@ class TestHandComputed:
             # bid_spread then: 0.15, 0.11, 0.09, 0.09
             "bid_spread_chg_1h": -0.02, "bid_spread_chg_1d": 0.02,
             "bid_spread_chg_1w": 0.04, "bid_spread_chg_1m": 0.04,
+            # B's volume less A's over the average of the two, in percent. A day:
+            # 27 against 40 is -13 over 33.5. A week: 40 against 72 is -32 over 56
+            "volume_diff_pct_1d": -1_300 / 33.5, "volume_abs_diff_pct_1d": 1_300 / 33.5,
+            "volume_diff_pct_1w": -3_200 / 56, "volume_abs_diff_pct_1w": 3_200 / 56,
+            # Open interest: 90 against 190 is -100 over 140
+            "open_interest_diff_pct": -10_000 / 140, "open_interest_abs_diff_pct": 10_000 / 140,
         }
         exact = {
             "a_quote_age_h": 0.0, "b_quote_age_h": 1.0,
@@ -356,6 +374,8 @@ class TestHandComputed:
             "b_volume_1m": 49.0,
             # From the same candles as the quotes
             "a_open_interest": 190.0, "b_open_interest": 90.0,
+            # Only A traded in the last hour (21 against 0): the furthest apart two can be
+            "volume_diff_pct_1h": -200.0, "volume_abs_diff_pct_1h": 200.0,
             # 14 days and 59 days to the two deadlines' ends
             "a_hours_to_deadline": 336.0, "b_hours_to_deadline": 1_416.0,
             # Both quotes there, YES asks within $0.01-$0.99, neither crossed
@@ -865,6 +885,65 @@ class TestVolumeRule:
             depth_model.volume_24h(candles, _T0 + 30_000 * _HOUR), rel=1e-14)
 
 
+class TestPercentDifferences:
+    """How far apart the two contracts' volumes, and their open interests, are in percent."""
+
+    @staticmethod
+    def _of(a: float | None, b: float | None) -> dict:
+        """
+        One hour's row for two contracts that each have one candle, ending at that hour.
+
+        Args:
+            a (float | None): Contract A's volume and open interest; None for unreadable.
+            b (float | None): Contract B's.
+
+        Returns:
+            dict: The row (_row).
+        """
+        legs = [[{"ts": _H, "yes_ask_close": 0.5, "volume": count, "open_interest": count}]
+                for count in (a, b)]
+        return _row(_columns(*legs, [_H]))
+
+    @pytest.mark.parametrize(("a", "b", "want"), [
+        (100, 300, 100.0),      # 200 more, over an average of 200
+        (300, 100, -100.0),     # the same gap the other way round
+        (50, 50, 0.0),
+        (0, 0, 0.0),            # neither has any: no difference, not an unknown one
+        (0, 7, 200.0),          # only B has any: as far apart as two can be, however few
+        (0.01, 0, -200.0),
+        (0, 1e12, 200.0),
+        (None, 5, None),
+        (5, None, None),
+        (None, None, None),
+    ])
+    def test_the_gap_over_the_average_of_the_two(self, a, b, want):
+        row = self._of(a, b)
+        size = None if want is None else abs(want)
+        for suffix in config.PAIR_VOLUME_DIFF_WINDOWS:
+            assert row[f"volume_diff_pct_{suffix}"] == want
+            assert row[f"volume_abs_diff_pct_{suffix}"] == size
+        assert row["open_interest_diff_pct"] == want
+        assert row["open_interest_abs_diff_pct"] == size
+
+    def test_swapping_the_contracts_flips_the_sign_and_keeps_the_size(self):
+        rng = random.Random(1226)
+        for _ in range(200):
+            a, b = rng.randint(0, 10**6) / 4, rng.randint(0, 10**6) / 4
+            one, other = self._of(a, b), self._of(b, a)
+            assert -200.0 <= one["volume_diff_pct_1d"] <= 200.0
+            assert one["volume_diff_pct_1d"] == -other["volume_diff_pct_1d"]
+            assert one["volume_abs_diff_pct_1d"] == other["volume_abs_diff_pct_1d"]
+
+    def test_open_interest_past_the_age_limit_is_not_compared_but_volume_is(self):
+        # Both candles are eight days old: too old for a quote or an open
+        # interest, while the week's volumes are known to be nothing
+        legs = [[_candle(_H - 8 * 86_400, 0.5, 0.4, 5, count)] for count in (100, 300)]
+        row = _row(_columns(*legs, [_H]))
+        assert row["open_interest_diff_pct"] is None
+        assert row["open_interest_abs_diff_pct"] is None
+        assert row["volume_diff_pct_1w"] == row["volume_abs_diff_pct_1w"] == 0.0
+
+
 class TestDeadlineEndTs:
     """The moment a stated deadline ends: 00:00 UTC on the day after it."""
 
@@ -1061,6 +1140,11 @@ class TestSnapshotColumnsShape:
         assert windows != config.PAIR_FEATURE_WINDOWS
         monkeypatch.setattr(config, "PAIR_FEATURE_WINDOWS", windows)
         with pytest.raises(ValueError, match="PAIR_FEATURE_WINDOWS"):
+            _columns(_HAND_A, _HAND_B, [_H])
+
+    def test_changed_volume_difference_windows_are_refused(self, monkeypatch):
+        monkeypatch.setattr(config, "PAIR_VOLUME_DIFF_WINDOWS", ("1h", "1d", "1w", "1m"))
+        with pytest.raises(ValueError, match="PAIR_VOLUME_DIFF_WINDOWS"):
             _columns(_HAND_A, _HAND_B, [_H])
 
     @pytest.mark.parametrize("change", [

@@ -661,6 +661,13 @@ class ReshapedInputs(_Versioned):
         steady = 1.0 - (1.0 - mid["a"]) ** ((a_hours + between) / a_hours)
         made["gap_over_pace"] = gap - (steady - mid["a"])
 
+        # How the two contracts compare is already in percent, from -200 to 200, so
+        # it is handed on as it is stored
+        for size in ("", "abs_"):
+            for name in (*(f"volume_{size}diff_pct_{suffix}"
+                           for suffix in config.PAIR_VOLUME_DIFF_WINDOWS),
+                         f"open_interest_{size}diff_pct"):
+                made[name] = raw(name)
         made["b_turnover"] = made["b_volume_1w_log"] - made["b_open_interest_log"]
         made["b_pickup"] = (made["b_volume_1d_log"]
                             - np.log1p(np.maximum(raw("b_volume_1w"), 0.0) / 7.0))
