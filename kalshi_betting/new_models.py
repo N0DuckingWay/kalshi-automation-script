@@ -1037,7 +1037,8 @@ def _yardstick_difference(old: backtester.ModelYardstick | None,
         # A saved run that could not work it out has none to hold the new one to
         return None if old is None else "the comparison with Kalshi's price"
     found = first_difference(
-        *([one.months, one.rules, one.why_no_purchases, one.first_hour_purchases]
+        *({name: getattr(one, name) for name in (
+            "months", "rules", "why_no_purchases", "first_hour_purchases")}
           for one in (old, new)), "yardstick")
     if found:
         return found
@@ -1084,6 +1085,61 @@ def results_difference(old: backtester.ModelResults, new: backtester.ModelResult
 
 
 # ── Check 2: the same results ──────────────────────────────────────────────────
+
+# The settings that can change the results of a model that learned nothing new
+# (model_lab.settings_changed_since): what depends on each, and where the results then first
+# differ (results_difference)
+_SHARED_SETTINGS = {
+    "MODEL_WEIGHT_MIN_LIFE_HOURS": ("The monthly k that every model is compared with",
+                                    re.compile(r"yardstick\.months")),
+    "MODEL_TEST_SAMPLE_ROWS": ("How many test hours the scores count",
+                               re.compile(r"results\.views\.[^.]+\.rows"))}
+
+
+def check_shared_settings(forecasts: Path) -> None:
+    """
+    Make sure no setting changed that can change every model's results, the unchanged ones' too.
+
+    The checks of the results cannot see one before the training: they read
+    what it gave the saved run from the forecasts file.
+
+    Args:
+        forecasts (Path): The saved run's forecasts file (forecasts_of).
+
+    Raises:
+        Refused: If one did, or the file cannot be read.
+    """
+    try:
+        # The values the file was written with, beside those config.py has now
+        changed = model_lab.settings_changed_since(forecasts)
+    except (model_lab.ModelLabError, sqlite3.Error) as exc:
+        raise _unreadable("The models' forecasts", exc) from exc
+    if changed:
+        raise Refused(" ".join(
+            f"{name} was {then} when the saved models' forecasts were written, and is {now} now. "
+            f"{_SHARED_SETTINGS[name][0]} depends on it, so updating the models alone is not "
+            "enough." for name, (then, now) in changed.items()))
+
+
+def _not_the_saved_results(where: str, otherwise: str) -> Refused:
+    """
+    Refuse for results that came out differently than the full run saved them.
+
+    Args:
+        where (str): Where they first differ (results_difference).
+        otherwise (str): The reason, unless they differ in what depends on
+            one of _SHARED_SETTINGS.
+
+    Returns:
+        Refused: The refusal.
+    """
+    for setting, (what, place) in _SHARED_SETTINGS.items():
+        if place.match(where):
+            return Refused(f"{what} came out differently than in the saved backtest. That happens "
+                           f"when {setting} was changed, and when the code behind it or a number "
+                           "in the pair database was.")
+    return Refused(otherwise)
+
 
 def kind_to_check(saved: SavedRun) -> str:
     """
@@ -1138,8 +1194,9 @@ def check_same_results(saved: SavedRun, pairs: Pairs, forecasts: Path, kind: str
                       "out; the log says why.", FIX_AGAIN)
     where = results_difference(saved.models, again, (kind,))
     if where:
-        raise Refused(f"The saved results cannot be reproduced with today's code: the "
-                      f"{config.MODEL_NAMES[kind]} model came out differently ({where}).")
+        raise _not_the_saved_results(
+            where, f"The saved results cannot be reproduced with today's code: the "
+                   f"{config.MODEL_NAMES[kind]} model came out differently ({where}).")
 
 
 # ── Check 3: the same page code ────────────────────────────────────────────────
@@ -1457,7 +1514,7 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     run names, whatever this training call itself trained: an earlier try may
     have trained it and stopped before it published anything. Every model's
     results are worked out again, and each unchanged one must come out exactly
-    as it was saved.
+    as it was saved. When no model changed, one model's are.
 
     Args:
         checked (Checked): The saved run (starting_checks).
@@ -1475,6 +1532,17 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     files, trained = _final_files(before), _final_files(run)
     changed = tuple(kind for kind in trained if files.get(kind) != trained[kind])
     if not changed:
+        # The next update starts from the file this training left, so it must give the saved
+        # results too. It may not: the training works more out anew than its models' forecasts
+        try:
+            check_same_results(saved, pairs, run.predictions_file, kind_to_check(saved))
+        except Refused:
+            # Another training that replaced the file is then the true reason. A file that
+            # cannot be read says nothing about that, so the first reason stands
+            with contextlib.suppress(model_lab.ModelLabError, sqlite3.Error):
+                check_last_training(run.predictions_file, trained)
+            raise
+        check_last_training(run.predictions_file, trained)
         return None
     check_same_numbers(checked.forecasts, run.predictions_file)
     logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
@@ -1506,8 +1574,9 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     same = [kind for kind in saved.kinds if kind not in changed]
     where = results_difference(before, after, same)
     if where:
-        raise Refused("The results of a model that did not change came out differently "
-                      f"({where}), so the saved results cannot be reproduced with today's code.")
+        raise _not_the_saved_results(
+            where, f"The results of a model that did not change came out differently ({where}), "
+                   "so the saved results cannot be reproduced with today's code.")
     # Everything else is the saved run's own, K by days' four results among it
     return Update(changed=changed, sweep=replace(sweep, models=after, ranking_replays=ranking))
 
@@ -2028,6 +2097,7 @@ def run(today: date | None = None) -> str:
             # First, since without them a rebuild of the page would be for nothing. The second
             # name comes before the live file: no training replaces it
             found, _ = forecasts_of(saved, (kept, live), config.PAIR_DATA_FILE, damaged)
+            check_shared_settings(found)
             # Only now that its own reader took it: opening a file in SQLite's write-ahead form
             # leaves files beside it, and a rebuild of the database refuses those
             if _damaged(config.PAIR_DATA_FILE):

@@ -96,8 +96,9 @@ Dependencies:
     calls either. The command line reads the manifest and checks pins through
     config's read_model_manifest and check_model_pin. The rerun of changed
     models only (new_models.py) calls train_in_process too, reads the saved
-    run back with forecasts_belong_to and run_from_file, and compares the two
-    files' hours with same_hours_differ.
+    run back with forecasts_belong_to and run_from_file, asks
+    settings_changed_since which settings its forecasts were made with, and
+    compares the two files' hours with same_hours_differ.
 
 Notes:
     - Rows. Training, calibration, the test hours and the scores read only
@@ -293,12 +294,21 @@ _PREDICTIONS_META_FORMAT = "format"
 _PREDICTIONS_META_DATA_THROUGH = "data_through"
 _PREDICTIONS_META_BUILT_AT = "pair_data_built_at"
 _PREDICTIONS_META_TRAINED_AT = "trained_at"
+# Two settings change more in the file than the models' forecasts: the least
+# planned hours of a pair, which the monthly k uses whatever the models use, and
+# the most test hours of a month the scores count. The value of each is kept
+# there under its config.py name (here beside its name in _Constants), so that
+# a later run can tell that one changed (settings_changed_since)
+_SAMPLE_SETTING = "MODEL_TEST_SAMPLE_ROWS"
+_PREDICTIONS_META_SETTINGS = {"MODEL_WEIGHT_MIN_LIFE_HOURS": "weight_min_life_hours",
+                              _SAMPLE_SETTING: "test_sample_rows"}
 
 # The forecasts file's tables, each with what one row is. Tickers are stored
 # as the pair database orders them (A, the earlier stated deadline, first)
 _PREDICTIONS_TABLES = (
     # Facts about the whole file: its format, the pair database's last day
-    # of data and when that database was built, and when training last ran
+    # of data and when that database was built, when training last ran, and
+    # the two settings of _PREDICTIONS_META_SETTINGS it ran with
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     # One row per kind and tested month: the month model's key and file,
     # when it was trained, what it learned from (pairs, event groups and
@@ -4131,6 +4141,43 @@ def forecasts_belong_to(predictions_file: Path | str) -> tuple[dict[str, tuple[s
         conn.close()
 
 
+def settings_changed_since(predictions_file: Path | str) -> dict[str, tuple[int, int]]:
+    """
+    Tell which of the settings a forecasts file keeps have changed since it was written.
+
+    The rerun of changed models only (new_models.py) uses it before it trains
+    anything: each of them (_PREDICTIONS_META_SETTINGS) can change the results
+    of a model that learned nothing new.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+
+    Returns:
+        dict[str, tuple[int, int]]: Each one's config.py name -> its value
+            then and now. One the file does not say (older code wrote none)
+            is left out, and so is a limit on the scored hours that no month
+            of the file reaches, then or now.
+
+    Raises:
+        ModelLabError: If the file is missing or not of this format.
+        sqlite3.Error: If its tables cannot be read.
+    """
+    conn = _open_predictions(predictions_file)
+    try:
+        then = {name: int(value) for name, value in conn.execute("SELECT key, value FROM meta")
+                if name in _PREDICTIONS_META_SETTINGS}
+        changed = {name: (was, getattr(config, name)) for name, was in then.items()
+                   if was != getattr(config, name)}
+        if _SAMPLE_SETTING in changed:
+            busiest = max((hours for (hours,) in conn.execute(
+                "SELECT COUNT(*) FROM test_rows WHERE test = 1 GROUP BY month")), default=0)
+            if busiest <= min(changed[_SAMPLE_SETTING]):
+                del changed[_SAMPLE_SETTING]
+        return changed
+    finally:
+        conn.close()
+
+
 def same_hours_differ(before: Path | str, after: Path | str) -> bool:
     """
     Tell whether two forecasts files were made from different numbers for one same hour.
@@ -4861,7 +4908,8 @@ def _entry_check(pconn: sqlite3.Connection, kind: str) -> dict:
 
 
 def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Database,
-                        trained_at: datetime, kinds: Iterable[str]) -> None:
+                        trained_at: datetime, kinds: Iterable[str],
+                        constants: _Constants) -> None:
     """
     Make the forecasts file agree with this run: drop what no longer applies, and list first buys.
 
@@ -4878,6 +4926,7 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         db (_Database): The database's facts.
         trained_at (datetime): When the run started.
         kinds (Iterable[str]): The kinds with results this run (a final model).
+        constants (_Constants): The run's constants.
     """
     kept = list(kinds)
     for table in ("months", "month_checks", "forecasts", "finals"):
@@ -4910,7 +4959,9 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
     meta = {_PREDICTIONS_META_FORMAT: config.MODEL_PREDICTIONS_FORMAT,
             _PREDICTIONS_META_DATA_THROUGH: db.data_through.isoformat(),
             _PREDICTIONS_META_BUILT_AT: db.built_at,
-            _PREDICTIONS_META_TRAINED_AT: trained_at.strftime(config.MODEL_MOMENT_FORMAT)}
+            _PREDICTIONS_META_TRAINED_AT: trained_at.strftime(config.MODEL_MOMENT_FORMAT),
+            **{name: str(getattr(constants, field))
+               for name, field in _PREDICTIONS_META_SETTINGS.items()}}
     pconn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta.items())
 
 
@@ -4986,7 +5037,7 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         try:
             run = _walk_forward(conn, pconn, db, months, out_dir, constants, versions,
                                 not_trained)
-            _finish_predictions(pconn, months, db, trained_at, run["finals"])
+            _finish_predictions(pconn, months, db, trained_at, run["finals"], constants)
             pconn.commit()
             parts = _results(pconn, db, months, run)
             pconn.close()

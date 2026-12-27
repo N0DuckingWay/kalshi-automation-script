@@ -1949,10 +1949,10 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # break-even price, event group and four asks). It also holds each month's
 # single k, each test pair's deadlines, categories and tags, and how each
 # month's model scored on the hours it learned from. Outside
-# model_lab's own training, its seven readers daily_forecasts, scored_rows,
-# pair_facts, yardstick_hours, forecasts_belong_to, same_hours_differ and
-# run_from_file are the only code that reads its tables; no other module
-# reads its SQL
+# model_lab's own training, its eight readers daily_forecasts, scored_rows,
+# pair_facts, yardstick_hours, forecasts_belong_to, settings_changed_since,
+# same_hours_differ and run_from_file are the only code that reads its tables;
+# no other module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file
@@ -2030,7 +2030,10 @@ MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
 # The fewest planned hours a pair is counted as having: 24, so a pair first
-# listed on contract A's deadline day does not count for many times its share
+# listed on contract A's deadline day does not count for many times its share.
+# The monthly k every model is compared with counts pairs this way whatever
+# MODEL_ROW_WEIGHTS says, so a change here needs a full backtest
+# (new_models.check_shared_settings)
 MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # About how many rows "pair_capped" keeps of a pair that could be bought in
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
@@ -2358,7 +2361,9 @@ MODEL_TRAINING_VERSIONS: dict[str, int] = {
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
 # hours than this, the scores read only those whose row_draw is below
-# min(1, this / the month's test hours), the same rule as the training rows
+# min(1, this / the month's test hours), the same rule as the training rows.
+# A change that leaves other hours in the scores needs a full backtest
+# (new_models.check_shared_settings)
 MODEL_TEST_SAMPLE_ROWS = 1_000_000
 # How many slices calibration cuts a kind's test hours into, lowest forecast
 # first, each about the same size: 10 (tenths). Each slice holds its mean

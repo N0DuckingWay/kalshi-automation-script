@@ -1679,6 +1679,30 @@ def test_a_forecasts_file_says_which_models_and_data_it_belongs_to(base_run, bas
     assert [(built_at,)] == _rows(base_db, "SELECT value FROM meta WHERE key = 'built_at'")
 
 
+def test_a_forecasts_file_says_which_of_its_settings_have_changed(base_run, tmp_path, monkeypatch):
+    """The least planned life always counts; the scored hours only when a month has more of them."""
+    ours = base_run.predictions_file
+    life, sample = "MODEL_WEIGHT_MIN_LIFE_HOURS", "MODEL_TEST_SAMPLE_ROWS"
+    was = {name: getattr(config, name) for name in (life, sample)}
+    assert model_lab.settings_changed_since(ours) == {}
+    busiest = max(hours for hours, in _rows(
+        ours, "SELECT COUNT(*) FROM test_rows WHERE test = 1 GROUP BY month"))
+    assert 1 < busiest < was[sample]
+    for name, now, counts in ((life, 100, True), (sample, busiest, False),
+                              (sample, busiest - 1, True)):
+        with monkeypatch.context() as patch:
+            patch.setattr(config, name, now)
+            expected = {name: (was[name], now)} if counts else {}
+            assert model_lab.settings_changed_since(ours) == expected
+    # A file that does not say them names none
+    copy = tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copyfile(ours, copy)
+    with contextlib.closing(sqlite3.connect(copy)) as conn, conn:
+        conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'")
+    monkeypatch.setattr(config, life, 100)
+    assert model_lab.settings_changed_since(copy) == {}
+
+
 def test_two_forecasts_files_are_compared_by_the_hours_both_hold(base_run, tmp_path):
     """One changed fingerprint is found from either side, and an hour only one file holds is left out."""
     ours, copy = base_run.predictions_file, tmp_path / config.MODEL_PREDICTIONS_FILENAME

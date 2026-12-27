@@ -1423,13 +1423,13 @@ def test_what_counts_as_a_change(folder, full_run, monkeypatch, caplog, changes,
     checked = _checked_run(folder, full_run.inputs)
     for name, value in changes.items():
         monkeypatch.setattr(config, name, value)
-    # Which models are new is known before any is replayed, and the log names them
-    monkeypatch.setattr(nm, "results_for", lambda *_: None)
     caplog.set_level("INFO")
     run = nm.train_again(checked)
     if trained is None:
         assert nm.bring_up_to_date(checked, run) is None
     else:
+        # Which models are new is known before any is replayed, and the log names them
+        monkeypatch.setattr(nm, "results_for", lambda *_: None)
         with pytest.raises(nm.Refused, match="could not be worked out"):
             nm.bring_up_to_date(checked, run)
         assert f"(new: {trained})" in caplog.text

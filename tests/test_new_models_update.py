@@ -1167,6 +1167,151 @@ def test_a_second_name_that_is_locked_is_never_deleted(folder, monkeypatch):
     assert "Neural network retrained" in nm.run(DAY)
 
 
+# ── Settings that change more of the results than the models ──────────────────
+
+@pytest.fixture(params=[True, False], ids=["the models use it", "no model uses it"])
+def least_life(request, tmp_path, monkeypatch) -> Path:
+    """
+    A full backtest's folder, with or without a switch on that uses the least planned hours.
+
+    The shipped settings have one on. The monthly k uses them whatever the switches say.
+    """
+    if not request.param:
+        return request.getfixturevalue("folder")
+    monkeypatch.setattr(config, "MODEL_RESHAPED_INPUTS", True)
+    (tmp_path / "reshaped").mkdir()
+    run = fixture.full_run(tmp_path / "reshaped")
+    fixture.point_at(monkeypatch, run.folder)
+    return run.folder
+
+
+def _without_its_settings(folder: Path) -> None:
+    """Take out of the forecasts file the settings it says it was written with, as older code left it."""
+    conn = sqlite3.connect(folder / FORECASTS)
+    with conn:
+        assert conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'").rowcount == 2
+    conn.close()
+
+
+FULL_RUN = "A full backtest is needed: python3 -m kalshi_betting.backtest --start-date 2026-03-01"
+
+
+def test_another_least_life_is_refused_before_anything_is_trained(least_life, monkeypatch):
+    before = fixture.files_of(least_life)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", 100)
+        patcher.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+        said = _refused(least_life)
+    assert said.startswith("MODEL_WEIGHT_MIN_LIFE_HOURS was 24 when the saved models' forecasts "
+                           "were written, and is 100 now. The monthly k that every model is "
+                           "compared with depends on it")
+    assert said.endswith(FULL_RUN)
+    # Not even the models folder changed, so with the number put back there is nothing to do
+    assert _same(fixture.files_of(least_life), before)
+    assert nm.run(DAY).startswith("No model changed")
+
+
+def test_another_least_life_is_named_when_the_forecasts_do_not_say_theirs(least_life, monkeypatch):
+    """Older code wrote the file without it, so only the results can tell, after the training."""
+    _without_its_settings(least_life)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", 100)
+        for _try in range(2):
+            said = _refused(least_life)
+            assert said.startswith("The monthly k that every model is compared with came out "
+                                   "differently than in the saved backtest. That happens when "
+                                   "MODEL_WEIGHT_MIN_LIFE_HOURS was changed")
+            assert FULL_RUN in said and "today's code" not in said
+    # The saved run's own forecasts are still there, so putting the number back is enough
+    assert nm.run(DAY).startswith(
+        "Logit, Random forest, XGBoost and Neural network retrained December 26."
+        if config.MODEL_RESHAPED_INPUTS else "No model changed")
+    fixture.give(monkeypatch, "logit")
+    assert "Logit retrained December 28." in nm.run(date(2026, 12, 28))
+
+
+@pytest.mark.parametrize("now, says", [
+    (100, "The monthly k that every model is compared with came out differently"),
+    (24, "MODEL_WEIGHT_MIN_LIFE_HOURS was 100 when the saved models' forecasts were written, "
+         "and is 24 now")], ids=["still changed", "put back"])
+def test_a_training_by_hand_with_another_least_life_is_named(folder, monkeypatch, now, says):
+    """No model learned anything else, so the forecasts file still names the saved run's models."""
+    with monkeypatch.context() as patcher:
+        patcher.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", 100)
+        model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR, log_file=config.MODEL_LAB_LOG_FILE)
+    monkeypatch.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", now)
+    monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+    said = _refused(folder)
+    assert said.startswith(says) and said.endswith(FULL_RUN)
+
+
+def test_another_number_of_scored_hours_is_refused_before_anything_is_trained(folder, monkeypatch):
+    with monkeypatch.context() as patcher:
+        patcher.setattr(config, "MODEL_TEST_SAMPLE_ROWS", 60)
+        patcher.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+        said = _refused(folder)
+    assert said.startswith("MODEL_TEST_SAMPLE_ROWS was 1000000 when the saved models' forecasts "
+                           "were written, and is 60 now. How many test hours the scores count "
+                           "depends on it")
+    assert said.endswith(FULL_RUN)
+    # More hours than any month has are all of them, as before
+    monkeypatch.setattr(config, "MODEL_TEST_SAMPLE_ROWS", 2_000_000)
+    assert nm.run(DAY).startswith("No model changed")
+
+
+def test_another_number_of_scored_hours_is_named_when_the_forecasts_do_not_say_theirs(
+        folder, monkeypatch):
+    _without_its_settings(folder)
+    monkeypatch.setattr(config, "MODEL_TEST_SAMPLE_ROWS", 60)
+    said = _refused(folder)
+    assert said.startswith("How many test hours the scores count came out differently than in the "
+                           "saved backtest. That happens when MODEL_TEST_SAMPLE_ROWS was changed")
+    assert FULL_RUN in said and "today's code" not in said
+
+
+@pytest.mark.parametrize("step, time", [("train_again", 1), ("check_same_results", 2)],
+                         ids=["before the last check", "after it"])
+def test_another_training_is_seen_when_no_model_changed_here(folder, monkeypatch, step, time):
+    """Its forecasts are not the saved run's, so the second name must stay for the next try."""
+    real, calls = getattr(nm, step), []
+
+    def and_another(*given):
+        """The real step, and another training right after it. The results are also checked first."""
+        done = real(*given)
+        calls.append(step)
+        if len(calls) == time:
+            _another_training(folder, config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME)
+        return done
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, step, and_another)
+        said = _refused(folder)
+    assert said.startswith("The models were trained again by another command while this ran")
+    assert said.endswith("Wait for it to finish, then run this again.")
+    assert (folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME).exists()
+    assert "Logit" in nm.run(DAY)
+
+
+def test_forecasts_locked_when_no_model_changed_are_waited_for(folder, monkeypatch):
+    """Whether another training replaced them cannot be read then either, which is no other reason."""
+    real, connect, others = nm.train_again, sqlite3.connect, []
+
+    def train(checked):
+        """The real training, and another program that has its forecasts open right after it."""
+        run = real(checked)
+        others.append(connect(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME))
+        others[0].execute("BEGIN EXCLUSIVE")
+        return run
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "train_again", train)
+        patcher.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{**k, "timeout": 0}))
+        said = _refused(folder)
+    others[0].close()
+    assert "locked" in said and said.endswith("Wait for it to finish, then run this again.")
+    assert "nothing to update" in nm.run(DAY)
+
+
 def test_another_training_while_the_pages_are_written_stops_it(folder, monkeypatch):
     """The update would name models whose forecasts are gone, so nothing could be added to it again."""
     fixture.give(monkeypatch, "neural_network")
