@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from kalshi_betting import config, glossary, pair_db, pair_features, pair_page
+from kalshi_betting import config, event_types, glossary, pair_db, pair_features, pair_page
 
 from . import pair_data_fixture as fx
 
@@ -288,12 +288,13 @@ def _write_db(path: Path, specs: list[_Spec]) -> Path:
                     "INSERT INTO contracts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     contracts)
                 hours = len(spec.rows)
-                conn.execute(
-                    "INSERT INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (number, f"A{number}", f"B{number}", f"key {number}", int(spec.ladder),
-                     spec.gap, spec.category, int(a_yes), int(b_yes), spec.paid,
-                     int(spec.paid is None), 10, start, start + _HOUR * max(hours - 1, 0),
-                     hours))
+                # No event type or decider: this page reads them as it reads any column
+                types = (0,) * (len(pair_features.PAIR_INPUT_COLUMNS) - 2)
+                values = (number, f"A{number}", f"B{number}", f"key {number}", int(spec.ladder),
+                          spec.gap, *types, spec.category, int(a_yes), int(b_yes), spec.paid,
+                          int(spec.paid is None), 10, start,
+                          start + _HOUR * max(hours - 1, 0), hours)
+                conn.execute(f"INSERT INTO pairs VALUES ({', '.join('?' * len(values))})", values)
                 names = ("pair_id", "ts", *pair_features.SNAPSHOT_COLUMNS)
                 for i, values in enumerate(spec.rows):
                     row = dict.fromkeys(names)
@@ -988,6 +989,11 @@ def _fixture_arrays():
     arrays["gap_days"] = np.array([float((b.stated_deadline - a.stated_deadline).days)
                                    for (a, b), rows in zip(fx.PAIRS, ROWS, strict=True)
                                    for _ in rows])
+    for column in event_types.EVENT_TYPE_COLUMNS:
+        arrays[column] = np.array([float(event_types.event_type_columns(
+            a.event_title, a.title)[column])
+                                   for (a, b), rows in zip(fx.PAIRS, ROWS, strict=True)
+                                   for _ in rows])
     arrays["paid"] = np.array([np.nan if outcome is None else float(outcome)
                                for outcome, rows in zip(OUTCOMES, ROWS, strict=True)
                                for _ in rows])
@@ -1014,8 +1020,8 @@ class TestSample:
         sample = _read(pair_data_db)
         assert (sample.rows, sample.total, sample.step) == (52, 52, 1)
         arrays = _fixture_arrays()
-        assert list(sample.columns) == [*pair_features.SNAPSHOT_COLUMNS, "ladder", "gap_days",
-                                        "paid"]
+        assert list(sample.columns) == [*pair_features.SNAPSHOT_COLUMNS,
+                                        *pair_features.PAIR_INPUT_COLUMNS, "paid"]
         for name, expected in arrays.items():
             assert sample.columns[name].dtype == np.float64, name
             np.testing.assert_array_equal(_sorted(sample.columns[name]), _sorted(expected),
@@ -1164,7 +1170,7 @@ class TestSample:
                     "hourly rows could not be read (OperationalError: disk I/O error))") in text
         # The Columns table is drawn with what the whole table gives, and says so
         columns = _table_after(_Dom(text), "Column")
-        assert len(columns) == 1 + 60
+        assert len(columns) == 1 + 83
         assert columns[1][2] == "100.0%" and columns[1][4:] == ["—", "—", "—"]
         assert "The sample of hourly rows could not be read (OperationalError: disk I/O error)" \
             in _section_text(text, "sec-columns")
@@ -1383,8 +1389,8 @@ class TestColumns:
         assert table[0] == ["Column", "Meaning", "Filled", "Mean", "Median", "5th percentile",
                             "95th percentile"]
         names = [row[0] for row in table[1:]]
-        assert names == [*pair_features.SNAPSHOT_COLUMNS, "ladder", "gap_days"]
-        assert len(names) == 60
+        assert names == [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS]
+        assert len(names) == 83
         for row in table[1:]:
             assert row[1] == pair_features.COLUMN_MEANINGS[row[0]]
 
@@ -1458,7 +1464,7 @@ class TestColumns:
                                                                     monkeypatch):
         text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
         table = _table_after(_Dom(text), "Column")
-        assert len(table) == 1 + 60
+        assert len(table) == 1 + 83
         assert all(row[2:] == ["—"] * 5 for row in table[1:])
         assert 'class="warn"' not in text
 
@@ -1514,9 +1520,9 @@ class TestCorrelations:
     def test_the_heatmap_is_every_numeric_column_and_paid_in_order(self, fixture_page):
         _, charts, _ = fixture_page
         (heat,), kwargs = charts["corr-heatmap"]
-        names = [*pair_features.SNAPSHOT_COLUMNS, "ladder", "gap_days", "paid"]
+        names = [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS, "paid"]
         assert tuple(heat.x) == tuple(heat.y) == tuple(names)
-        assert len(names) == 61
+        assert len(names) == 84
         assert (heat.zmin, heat.zmax) == (-1, 1)
         assert heat.colorscale[0][1] != heat.colorscale[-1][1]
         assert heat.colorscale[1][1] == "#ffffff"

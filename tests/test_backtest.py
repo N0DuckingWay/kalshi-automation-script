@@ -2340,10 +2340,13 @@ def _rebuild_warnings(caplog) -> list[logging.LogRecord]:
         caplog: pytest's log capture.
 
     Returns:
-        list[logging.LogRecord]: Every WARNING whose message starts "Pair database".
+        list[logging.LogRecord]: Every WARNING whose message starts "Pair
+            database", less the list's own ("Pair database list": the
+            offline tests serve no trades, so it warns that they are not known).
     """
     return [r for r in caplog.records
-            if r.levelno == logging.WARNING and r.getMessage().startswith("Pair database")]
+            if r.levelno == logging.WARNING and r.getMessage().startswith("Pair database")
+            and not r.getMessage().startswith("Pair database list")]
 
 
 def _empty_list(**provenance) -> backtester.PotentialPairList:
@@ -2357,6 +2360,7 @@ def _empty_list(**provenance) -> backtester.PotentialPairList:
         backtester.PotentialPairList: The list.
     """
     return backtester.PotentialPairList(pairs=(), candles_for=lambda ticker: None,
+                                        trades_for=lambda ticker: None,
                                         provenance=provenance, data_through=date(2026, 3, 6))
 
 
@@ -2454,10 +2458,11 @@ class TestRefreshPairData:
         # The first line says what a --no-cache rebuild reads
         [before] = [m for m in caplog.messages if m.startswith("Pair database: rebuilding")]
         assert ("the settled markets (put together again in full: --no-cache), their hourly "
-                "candles (fetched again into the candle cache), then the file") in before
+                "candles (fetched again into the candle cache) and their trades (from the "
+                "trades cache, filled first), then the file") in before
         assert "from the cache when it holds them" not in before
 
-    def test_the_writer_is_handed_exactly_the_list_s_four_fields(self, monkeypatch):
+    def test_the_writer_is_handed_exactly_the_list_s_five_fields(self, monkeypatch):
         # A list whose date and provenance no default could give: the writer
         # must receive these very objects, never a date or counts of its own
         leg = SimpleNamespace(ticker="A")
@@ -2474,7 +2479,16 @@ class TestRefreshPairData:
 
         provenance = {key: f"made-up {key}" for key in pair_db.PROVENANCE_KEYS}
         provenance["candle_fill_failures"] = 0
+        def trades_for(ticker):
+            """
+            Stand in for the list's trade reader (never called here).
+
+            Args:
+                ticker (str): A contract's ticker.
+            """
+
         listed = backtester.PotentialPairList(pairs=pairs, candles_for=candles_for,
+                                              trades_for=trades_for,
                                               provenance=provenance,
                                               data_through=date(2025, 3, 10))
         monkeypatch.setattr(backtest, "potential_pairs", lambda *a, **k: listed)
@@ -2492,14 +2506,15 @@ class TestRefreshPairData:
         assert self._refresh() is summary
         [(args, kwargs)] = handed
         assert args[0] is listed.pairs and args[1] is listed.candles_for
+        assert kwargs["trades_for"] is listed.trades_for
         assert kwargs["data_through"] is listed.data_through
         assert kwargs["provenance"] is listed.provenance
         assert kwargs["series_categories"] is _RAIN_SERIES
         assert kwargs["out"] == config.PAIR_DATA_FILE
         # With no old file there is no floor on the pairs the new one keeps
         assert kwargs["min_pairs"] is None
-        assert set(kwargs) == {"series_categories", "data_through", "out", "provenance",
-                               "min_pairs"}
+        assert set(kwargs) == {"trades_for", "series_categories", "data_through", "out",
+                               "provenance", "min_pairs"}
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
                              ids=["interrupt", "exit"])
@@ -2580,6 +2595,7 @@ class TestRefreshPairData:
         provenance = dict.fromkeys(pair_db.PROVENANCE_KEYS, 0)
         provenance["candle_fill_failures"] = failures
         return backtester.PotentialPairList(pairs=pairs, candles_for=lambda ticker: None,
+                                            trades_for=lambda ticker: None,
                                             provenance=provenance,
                                             data_through=date(2026, 3, 6))
 

@@ -1261,8 +1261,7 @@ def _sample_columns() -> tuple[str, ...]:
 
     Returns:
         tuple[str, ...]: The hourly columns (pair_features.SNAPSHOT_COLUMNS),
-            the pair columns (pair_features.PAIR_INPUT_COLUMNS: ladder and
-            gap_days), then "paid".
+            the pair columns (pair_features.PAIR_INPUT_COLUMNS), then "paid".
     """
     return (*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS, _PAID)
 
@@ -1980,7 +1979,7 @@ def _exact_column_stats(
     Count how many hourly rows fill each column, and average each column, over every row.
 
     One pass of the hourly table with the pairs table joined on its key, so a
-    pair column (ladder, gap_days) is counted once for each hourly row of its
+    pair column (such as ladder) is counted once for each hourly row of its
     pair, like the hourly columns.
 
     Args:
@@ -2043,8 +2042,8 @@ def _columns_section(ctx: _Build) -> str:
             NOT_AVAILABLE if box is None else _figure(box.upper)])
     sample_line = "" if sample is None else f" {_sample_words(sample)}"
     intro = _note(
-        f"Every column of the hourly table, then the two facts about a pair (ladder and "
-        f"gap_days). Filled and Mean read all {_count(total)} hourly rows of the database: "
+        f"Every column of the hourly table, then the facts about a whole pair (from ladder "
+        f"on). Filled and Mean read all {_count(total)} hourly rows of the database: "
         "Filled is the share of rows that have a value, Mean the average of those values. A "
         "pair's own columns count once for each of its hourly rows, so a pair that lasts longer "
         "counts more. Median and the 5th and 95th percentiles (the values below which half, "
@@ -2083,7 +2082,7 @@ def _correlation_grid(
 
     Returns:
         tuple[list[str], list[list[float | None]], list[list[int]]]: The
-            column names, in order (the hourly columns, ladder, gap_days, paid);
+            column names, in order (the hourly columns, the pair columns, paid);
             the grid of correlations, rounded to 3 decimals, row i being the
             column named i; and the grid of how many rows have both.
     """

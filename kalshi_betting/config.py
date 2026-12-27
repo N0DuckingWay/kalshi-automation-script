@@ -1591,7 +1591,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v2"
+PAIR_DATA_FORMAT = "pair-data-v3"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and
@@ -1639,6 +1639,18 @@ PAIR_FEATURE_WINDOWS: tuple[tuple[str, int], ...] = (
 # (volume_abs_diff_pct_1d, ...). Each must be a suffix of PAIR_FEATURE_WINDOWS,
 # whose volumes are the ones compared
 PAIR_VOLUME_DIFF_WINDOWS: tuple[str, ...] = ("1h", "1d", "1w")
+# The window the pair database measures each contract's net buying over: how much
+# more of what traded was bought as YES than as NO (a_net_buying_1w, ...). A
+# suffix of PAIR_FEATURE_WINDOWS: 7 days, long enough for most contracts to have
+# traded
+PAIR_NET_BUYING_WINDOW = "1w"
+# The fewest trades in that window for a contract to have a net buying: with one
+# or two trades it would read as all one way, which says nothing
+PAIR_NET_BUYING_MIN_TRADES = 5
+# The fewest days left to contract A's deadline for a pace (the chance of the
+# event per day) to be read from its price: a price on the last day, spread over
+# a few hours, would give a pace nothing else could match
+PAIR_PACE_MIN_DAYS = 1.0
 # The oldest, in hours, the candle (Kalshi's hourly price record) a pair
 # database row reads a contract's quote from may be: 168 hours, 7 days. A
 # contract whose latest candle is older counts as having no quote at that hour,
@@ -1656,10 +1668,12 @@ PAIR_FEATURE_MAX_CARRY_HOURS = 168
 # $0.01 floor and caps at CANDLE_NO_ASK_CEILING, the same value as the top
 # here. tests/test_pair_features.py checks that each matches this pair
 PAIR_FEATURE_QUOTE_RANGE: tuple[float, float] = (0.01, 0.99)
-# How many contracts' candles the pair database's writer (pair_db.write_pair_data)
-# holds at once: 64. The contract used longest ago is dropped first, so the
-# writer never holds every market's candles, and each contract's candles are
-# read once while it stays held. The writer works through the pairs sorted by
+# How many contracts' candles and trades the pair database's writer
+# (pair_db.write_pair_data) holds at once: 64. The contract used longest ago is
+# dropped first, so the writer never holds every market's, and each contract's
+# are read once while it stays held. A contract at a later deadline than a pair's
+# own, whose candles the pair's pace is compared with, counts among them. The
+# writer works through the pairs sorted by
 # ticker, so the rungs of one event's ladder, which share contracts, usually
 # come one after another: 64 is enough that a ladder's contracts usually stay
 # held while its pairs are written (a pair with a contract from elsewhere
@@ -2034,6 +2048,16 @@ MODEL_LAST_STEP_PULL = 8.0
 # the number of events. It gives every model a new key, and its neural network
 # needs scikit-learn 1.7 or later. False, as shipped, changes nothing
 MODEL_SIZED_TO_EVENTS = False
+# Whether the models also read the columns pair_features.EXTRA_INPUT_COLUMNS lists:
+# which side the last week's trades were bought by, how the pair's price gap
+# compares with the pace of the same question's other deadlines, what kind of event
+# the question is about (an IPO, a bill becoming law, someone leaving a job, ...) and
+# who decides it. The pair database holds them either way. A model trained with True
+# lists them in its file, so a live run that scores with it also reads each market's
+# trades of the last week and the candles of contracts at later deadlines. False, as
+# shipped, until a test on events none of them has seen says they help: the models
+# then read what they read before and keep their keys
+MODEL_EXTRA_INPUTS = False
 # Whether each model reads its inputs in a form that is easier to learn from. With
 # True, every model starts with one more step (model_wrappers.ReshapedInputs) that
 # turns the pair database's columns into MODEL_RESHAPED_COLUMNS: a missing bid
@@ -2142,14 +2166,17 @@ MODEL_CHANGES: dict[str, str] = {
     "reshaped_inputs": "Each model reads its inputs in a form that is easier to learn from: a "
                        "missing bid counts as $0, huge counts are drawn in, columns that say "
                        "the same thing are merged, and a pair's categories are one number and "
-                       "its tags another."}
+                       "its tags another.",
+    "extra_inputs": "Each model also reads which side the last week's trades were bought by, how "
+                    "the price gap compares with the pace of the question's other deadlines, "
+                    "what kind of event it is and who decides it."}
 # Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
 # MODEL_ROW_WEIGHTS other than "hour", that choice's own name. The backtester
 # reads only these names: a rebuild refuses a saved run when any value the
 # backtester reads has changed, and new wording must not do that
 MODEL_TRAINING_CHANGE_NAMES: tuple[str, ...] = (
     "price_start", "all_events", "sized_to_events", "equal_average", "reshaped_inputs",
-    *(name for name in MODEL_ROW_WEIGHT_CHOICES if name != "hour"))
+    "extra_inputs", *(name for name in MODEL_ROW_WEIGHT_CHOICES if name != "hour"))
 # The same names, each with what it does in plain words, for the Models page
 MODEL_TRAINING_CHANGES: dict[str, str] = {
     **MODEL_CHANGES,
@@ -2157,8 +2184,8 @@ MODEL_TRAINING_CHANGES: dict[str, str] = {
 
 
 def model_training_changes(*, price_start: bool, calibration: str, sized_to_events: bool,
-                           equal_average: bool, reshaped_inputs: bool, row_weights: str
-                           ) -> tuple[str, ...]:
+                           equal_average: bool, reshaped_inputs: bool, extra_inputs: bool,
+                           row_weights: str) -> tuple[str, ...]:
     """
     Name every change to training that is switched on, and any row weights but "hour".
 
@@ -2173,6 +2200,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
             the row weights itself, so they are not named beside it.
         equal_average (bool): MODEL_EQUAL_AVERAGE's.
         reshaped_inputs (bool): MODEL_RESHAPED_INPUTS'.
+        extra_inputs (bool): MODEL_EXTRA_INPUTS'.
         row_weights (str): MODEL_ROW_WEIGHTS'.
 
     Returns:
@@ -2181,7 +2209,7 @@ def model_training_changes(*, price_start: bool, calibration: str, sized_to_even
     """
     on = {"price_start": price_start, "all_events": calibration == "all_events",
           "sized_to_events": sized_to_events, "equal_average": equal_average,
-          "reshaped_inputs": reshaped_inputs,
+          "reshaped_inputs": reshaped_inputs, "extra_inputs": extra_inputs,
           row_weights: row_weights != "hour" and not sized_to_events}
     return tuple(name for name in MODEL_TRAINING_CHANGE_NAMES if on.get(name))
 
@@ -2196,7 +2224,8 @@ def model_training_changes_now() -> tuple[str, ...]:
     return model_training_changes(
         price_start=MODEL_PRICE_START, calibration=MODEL_CALIBRATION,
         sized_to_events=MODEL_SIZED_TO_EVENTS, equal_average=MODEL_EQUAL_AVERAGE,
-        reshaped_inputs=MODEL_RESHAPED_INPUTS, row_weights=MODEL_ROW_WEIGHTS)
+        reshaped_inputs=MODEL_RESHAPED_INPUTS, extra_inputs=MODEL_EXTRA_INPUTS,
+        row_weights=MODEL_ROW_WEIGHTS)
 
 
 # The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy

@@ -2360,6 +2360,9 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # Every market's listed fee multiplier, set before the finder prices any pair
     _attach_fee_multipliers(markets, fee_multipliers=fee_multipliers)
 
+    # Everything the fetch kept, before the filters below: a model may look
+    # among them for contracts at later deadlines
+    every_market = markets
     # Buy no market in an excluded category or tag, as either leg
     markets = _filter_markets_by_category(markets, excluded, unlisted=unlisted)
     # Optional opt-in cap so the finder only sees markets closing within the
@@ -2412,8 +2415,11 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
         # Cross-module: in model mode, each priced pair's chance from the
         # model (read-only candle requests, each market once); a pair it
         # does not score gets no chance, so the sizer leaves it out
+        model_reads = model_live.CandleReads(client, model_live.scoring_hour(started))
+        model_reads.list_markets(every_market)
         candidate_pairs, score_report = model_live.score_pairs(
-            client, candidate_pairs, model, now=started, series_categories=series_categories)
+            client, candidate_pairs, model, now=started, series_categories=series_categories,
+            reads=model_reads)
     # Apply Kelly sizing to each candidate pair using the virtual balance
     trade_specs   = _compute_trade_specs(candidate_pairs, portfolio_value_cents, settings,
                                          cash_cents=cash_cents)
@@ -2780,6 +2786,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # Every market by ticker, before held ones are dropped: held_pairs reads
     # each held market's ask from it, to value a held pair at today's prices
     markets_by_ticker = {m.ticker: m for m in markets}
+    if model_reads is not None:
+        # The same markets, among which a model may look for later deadlines:
+        # held ones too, as the pair database leaves none out
+        model_reads.list_markets(markets)
     # The trade-log banners' note: the toggles a flag moved and the saved defaults the
     # run started from, so the workbook tells rows sent under a flag from rows sent
     # under the defaults, and one set of saved defaults from the next

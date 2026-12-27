@@ -13158,7 +13158,12 @@ class TestModelModeRuns:
                 [call] = stand_in.scored
                 assert call["series_categories"] is listings[-1]
                 assert before - timedelta(seconds=1) <= call["now"] <= datetime.now(UTC)
-                assert call["reads"] is None
+                # The run's own reads, at the scoring hour of its start, among
+                # whose markets a model may look for later deadlines
+                assert call["reads"].hour_ts == model_live.scoring_hour(call["now"])
+                assert {m.ticker for m in call["reads"]._markets} >= {
+                    leg.ticker for pair in call["pairs"]
+                    for leg in (pair.market_a, pair.market_b)}
         assert runs[0] == runs[1] and runs[0]
 
     @pytest.mark.parametrize("mode", ["prod", "dev"])

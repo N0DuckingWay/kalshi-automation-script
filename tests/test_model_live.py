@@ -485,16 +485,38 @@ def _market_of(contract: fx.Contract) -> SimpleNamespace:
                    fee=contract.fee_multiplier)
 
 
-def _stub_reads(monkeypatch, by_ticker: dict, calls: list | None = None) -> None:
+def _reads(hour_ts: int, markets=()) -> model_live.CandleReads:
     """
-    Put a stub in place of historical.recent_candles.
+    Make a run's reads, handed the run's market list as main.py hands it.
+
+    Args:
+        hour_ts (int): The scoring hour.
+        markets: The run's markets; none by default, so no contract at a
+            later deadline is found.
+
+    Returns:
+        model_live.CandleReads: The reads.
+    """
+    reads = model_live.CandleReads(object(), hour_ts)
+    reads.list_markets(markets)
+    return reads
+
+
+def _stub_reads(monkeypatch, by_ticker: dict, calls: list | None = None, *,
+                trades: dict | None = None, trade_calls: list | None = None) -> None:
+    """
+    Put stubs in place of historical.recent_candles and historical.recent_trades.
 
     Args:
         monkeypatch: pytest's monkeypatch.
         by_ticker (dict): Ticker -> its candles (every one it has), or None
             for a read that fails.
         calls (list | None): When given, (ticker, event ticker, start, end)
-            of every read is appended to it.
+            of every candle read is appended to it.
+        trades (dict | None): Ticker -> its trades (every one it has), or
+            None for a read that fails; a ticker missing here has none.
+        trade_calls (list | None): When given, (ticker, start, end) of every
+            read of trades is appended to it.
     """
     lock = threading.Lock()
 
@@ -508,7 +530,18 @@ def _stub_reads(monkeypatch, by_ticker: dict, calls: list | None = None) -> None
             return None
         return [dict(c) for c in candles if start_ts <= c["ts"] <= end_ts]
 
+    def recent_trades(client, ticker, start_ts, end_ts):
+        """Give the market's trades in [start_ts, end_ts], or None when its read fails."""
+        if trade_calls is not None:
+            with lock:
+                trade_calls.append((ticker, start_ts, end_ts))
+        found = (trades or {}).get(ticker, ())
+        if found is None:
+            return None
+        return [t for t in found if start_ts * 1000 <= t[0] < (end_ts + 1) * 1000]
+
     monkeypatch.setattr(historical, "recent_candles", recent_candles)
+    monkeypatch.setattr(historical, "recent_trades", recent_trades)
 
 
 class TestCandleReads:
@@ -592,7 +625,7 @@ def _stored(path: Path, ticker_a: str) -> tuple[dict, list[dict]]:
     Returns:
         tuple[dict, list[dict]]: The database's one-hot map (name -> (kind,
             leg, label)), and each row as column -> value (None for empty),
-            with "ts", every snapshot column, ladder, gap_days and every
+            with "ts", every snapshot column, every pair fact and every
             one-hot column, oldest first.
     """
     conn = pair_db.open_read_only(path)
@@ -600,7 +633,8 @@ def _stored(path: Path, ticker_a: str) -> tuple[dict, list[dict]]:
         onehot = {name: (kind, leg, label) for name, kind, leg, label in conn.execute(
             "SELECT name, kind, leg, label FROM onehot_columns ORDER BY rowid")}
         names = ["ts", *pair_features.SNAPSHOT_COLUMNS]
-        select = ", ".join([f's."{name}"' for name in names] + ['p."ladder"', 'p."gap_days"']
+        select = ", ".join([f's."{name}"' for name in names]
+                           + [f'p."{name}"' for name in pair_features.PAIR_INPUT_COLUMNS]
                            + [f'o."{name}"' for name in onehot])
         rows = conn.execute(
             f"SELECT {select} FROM snapshots AS s JOIN pairs AS p ON p.pair_id = s.pair_id "
@@ -608,7 +642,7 @@ def _stored(path: Path, ticker_a: str) -> tuple[dict, list[dict]]:
             "ORDER BY s.ts", (ticker_a,)).fetchall()
     finally:
         conn.close()
-    keys = [*names, "ladder", "gap_days", *onehot]
+    keys = [*names, *pair_features.PAIR_INPUT_COLUMNS, *onehot]
     return onehot, [dict(zip(keys, row, strict=True)) for row in rows]
 
 
@@ -649,9 +683,10 @@ def _loaded(columns, onehot, *, estimator=None) -> model_live.LoadedModel:
 
 
 def _fixture_reads(monkeypatch) -> None:
-    """Stub the candle read with the test database's contracts' candles."""
+    """Stub the reads with the test database's contracts' candles and trades."""
     candles_for = _fixture_candles_for()
-    _stub_reads(monkeypatch, {c.ticker: candles_for(c.ticker) for c in fx.CONTRACTS})
+    _stub_reads(monkeypatch, {c.ticker: candles_for(c.ticker) for c in fx.CONTRACTS},
+                trades={c.ticker: c.trades or () for c in fx.CONTRACTS})
 
 
 class TestTheRowIsTheDatabaseRow:
@@ -671,7 +706,7 @@ class TestTheRowIsTheDatabaseRow:
         model = _loaded(columns, onehot)
         _fixture_reads(monkeypatch)
         for want in stored:
-            reads = model_live.CandleReads(object(), want["ts"])
+            reads = _reads(want["ts"])
             row = model_live.build_row(_market_of(a), _market_of(b), reads,
                                        series_categories=_ALL_SERIES, model=model)
             assert isinstance(row, model_live.ModelRow), row
@@ -695,7 +730,7 @@ class TestTheRowIsTheDatabaseRow:
         _fixture_reads(monkeypatch)
         want = stored[-1]
         row = model_live.build_row(_market_of(a), _market_of(b),
-                                   model_live.CandleReads(object(), want["ts"]),
+                                   _reads(want["ts"]),
                                    series_categories=_ALL_SERIES, model=model)
         # Every hourly column and both pair facts, whatever the model reads
         for name in (*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS,
@@ -719,8 +754,8 @@ class TestNoRow:
         a, b = fx.PAIRS[0]
         hour = fx.snapshot_rows(a, b)[-1]["ts"]
         return model_live.build_row(
-            market_a, market_b, model_live.CandleReads(object(), hour) if reads is None
-            else reads, series_categories=series, model=_loaded(_FULL_COLUMNS, _ONEHOT))
+            market_a, market_b, _reads(hour) if reads is None else reads,
+            series_categories=series, model=_loaded(_FULL_COLUMNS, _ONEHOT))
 
     @pytest.mark.parametrize("leg", [0, 1])
     def test_a_series_the_list_lacks(self, monkeypatch, leg):
@@ -751,7 +786,7 @@ class TestNoRow:
         by_ticker[(a, b)[failed].ticker] = None
         _stub_reads(monkeypatch, by_ticker, calls)
         hour = fx.snapshot_rows(a, b)[-1]["ts"]
-        reads = model_live.CandleReads(object(), hour)
+        reads = _reads(hour)
         model = _loaded(_FULL_COLUMNS, _ONEHOT)
         assert model_live.build_row(_market_of(a), _market_of(b), reads,
                                     series_categories=_ALL_SERIES,
@@ -982,11 +1017,13 @@ def _score(pairs, model=None, *, series=_ALL_SERIES, reads=None):
         pairs: The pairs.
         model: The model (_model() by default).
         series: Kalshi's list of series.
-        reads: Shared candle reads, if any.
+        reads: Shared candle reads; by default new ones, with no market
+            listed but the pair's.
 
     Returns:
         tuple[list, model_live.ScoreReport]: What score_pairs returns.
     """
+    reads = _reads(_SCORE_HOUR) if reads is None else reads
     return model_live.score_pairs(object(), list(pairs), _model() if model is None else model,
                                   now=_NOW, series_categories=series, reads=reads)
 
@@ -1041,7 +1078,7 @@ class TestScorePairs:
         pair = _candidate()
         [got], report = _score([pair], model)
         row = model_live.build_row(pair.market_a, pair.market_b,
-                                   model_live.CandleReads(object(), _SCORE_HOUR),
+                                   _reads(_SCORE_HOUR),
                                    series_categories=_ALL_SERIES, model=model)
         expected = float(model_live.forecast(model.estimator, row.inputs)[0])
         assert got.model_p == expected and 0.0 <= expected <= 1.0
@@ -1509,7 +1546,7 @@ class TestLivePathsGiveTheDatabaseRow:
         # 37 minutes into the hour after the row's: the last whole hour is the row's
         now = datetime.fromtimestamp(hour + _HOUR + 37 * 60, tz=UTC)
         assert model_live.scoring_hour(now) == hour
-        reads = model_live.CandleReads(object(), model_live.scoring_hour(now))
+        reads = _reads(model_live.scoring_hour(now))
         quotes = (want["a_yes_ask"], want["a_no_ask"], want["b_yes_ask"], want["b_no_ask"])
         [got], report = model_live.score_pairs(
             object(), [_candidate(_market_of(a), _market_of(b), top_asks=quotes)], model,
@@ -1546,7 +1583,7 @@ class TestLivePathsGiveTheDatabaseRow:
         for hour_ts in hours:
             want = _row_at(stored, hour_ts)
             row = model_live.build_row(_market_of(a), _market_of(b),
-                                       model_live.CandleReads(object(), hour_ts),
+                                       _reads(hour_ts),
                                        series_categories={c.series: (c.category, c.tags)
                                                           for c in (a, b)}, model=model)
             assert list(row.values) == list(columns)
@@ -1573,7 +1610,7 @@ class TestLivePathsGiveTheDatabaseRow:
         series = {c.series: (c.category, c.tags) for c in (a, b)}
         want = _row_at(stored, _QUIET_HOUR)
         row = model_live.build_row(_market_of(a), _market_of(b),
-                                   model_live.CandleReads(object(), _QUIET_HOUR),
+                                   _reads(_QUIET_HOUR),
                                    series_categories=series, model=_loaded(columns, onehot))
         differ = [name for name in columns if not _same(row.values[name], want[name])]
         volumes = [f"b_volume_{suffix}" for suffix, _seconds in config.PAIR_FEATURE_WINDOWS]
@@ -1589,5 +1626,241 @@ class TestLivePathsGiveTheDatabaseRow:
         [got], report = model_live.score_pairs(
             object(), [_candidate(_market_of(a), _market_of(b))], model,
             now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC),
-            series_categories=series)
+            series_categories=series, reads=_reads(_QUIET_HOUR))
         assert got.model_p is None and _one_reason(report) == model_live.NO_CURRENT_QUOTE
+
+
+# ── Trades and later deadlines ───────────────────────────────────────────────
+
+def _three_deadlines() -> tuple[fx.Contract, fx.Contract, fx.Contract]:
+    """
+    One question at three deadlines, on three series: the quiet pair and a contract C after it.
+
+    Contract C (deadline Jul 10, 2025) has a candle every hour for the day
+    before _QUIET_HOUR, 14 cents dearer than contract B.
+
+    Returns:
+        tuple[fx.Contract, fx.Contract, fx.Contract]: A, B and C.
+    """
+    a, b = _quiet_pair(20)
+    candles = tuple(fx.Candle(_QUIET_HOUR - i * _HOUR, 0.60, 0.57, 3, 90)
+                    for i in range(24, -1, -1))
+    c = dataclasses.replace(
+        b, ticker="KXFEDCUTC-25JUL10", event_ticker="KXFEDCUTC-25JUL10", series="KXFEDCUTC",
+        event_title="Fed cut by Jul 10, 2025?", title="Will the Fed cut rates by Jul 10, 2025?",
+        subtitle="By Jul 10, 2025", stated_deadline=date(2025, 7, 10),
+        close_ts=int(datetime(2025, 7, 10, 22, tzinfo=UTC).timestamp()),
+        settlement_ts=int(datetime(2025, 7, 11, 14, tzinfo=UTC).timestamp()), candles=candles)
+    return a, b, c
+
+
+def _some_trades(count: int, side: str, *, first_hour: int) -> list[tuple]:
+    """
+    Trades of two contracts each, one an hour, half an hour into it.
+
+    Args:
+        count (int): How many.
+        side (str): "yes" or "no".
+        first_hour (int): Hours before _QUIET_HOUR of the first.
+
+    Returns:
+        list[tuple]: The trades, oldest first.
+    """
+    return [((_QUIET_HOUR - (first_hour - i) * _HOUR + 1_800) * 1000, 0.4, 2.0, side)
+            for i in range(count)]
+
+
+class TestTradesAndLaterDeadlines:
+    """
+    A model that reads net buying or the neighbouring deadlines' pace gets
+    the pair database's own values for them; one that reads neither sends no
+    request for them; and a read that fails costs the pair its score.
+    """
+
+    def _written(self, tmp_path) -> tuple[Path, tuple, dict, dict]:
+        """
+        Write the three contracts' pairs with the pair database's own writer.
+
+        Args:
+            tmp_path (Path): The test's folder.
+
+        Returns:
+            tuple: The database, the three contracts, their candles and their
+                trades, by ticker.
+        """
+        a, b, c = _three_deadlines()
+        candles = {leg.ticker: _fixture_candles(leg) for leg in (a, b, c)}
+        trades = {a.ticker: _some_trades(6, "yes", first_hour=40)
+                  + _some_trades(3, "no", first_hour=20),
+                  b.ticker: _some_trades(8, "no", first_hour=30), c.ticker: []}
+        path = tmp_path / "three" / "pair_data.sqlite"
+        path.parent.mkdir()
+        key = scanner.time_series_group_key(f"{a.event_title} | {a.title}", a.subtitle)
+        _write(path, [pair_db.PotentialPair(_leg_of(x), _leg_of(y), key)
+                      for x, y in ((a, b), (b, c), (a, c))], candles.get,
+               series={leg.series: (leg.category, leg.tags) for leg in (a, b, c)},
+               trades_for=trades.get, data_through=date(2025, 8, 1))
+        return path, (a, b, c), candles, trades
+
+    def test_every_hour_is_the_database_row(self, tmp_path, monkeypatch):
+        path, (a, b, c), candles, trades = self._written(tmp_path)
+        onehot, _rows = _stored(path, a.ticker)
+        columns = pair_features.model_input_columns(onehot)
+        _stub_reads(monkeypatch, candles, trades=trades)
+        markets = [_market_of(leg) for leg in (a, b, c)]
+        filled = {name: 0 for name in (*pair_features.TRADE_COLUMNS,
+                                       pair_features.NEIGHBOUR_COLUMN)}
+        rows = self._pair_rows(path, a, b)
+        for want in rows:
+            row = model_live.build_row(
+                markets[0], markets[1], _reads(want["ts"], markets),
+                series_categories={leg.series: (leg.category, leg.tags) for leg in (a, b, c)},
+                model=_loaded(columns, onehot))
+            for name in columns:
+                assert _same(row.values[name], want[name]), (want["ts"], name)
+            for name in filled:
+                filled[name] += want[name] is not None
+        # The comparison above compared numbers, not only empty values
+        assert all(count > 0 for count in filled.values()), filled
+
+    @staticmethod
+    def _pair_rows(path: Path, a: fx.Contract, b: fx.Contract) -> list[dict]:
+        """
+        Read one pair's rows whole, by both its contracts.
+
+        Args:
+            path (Path): The database.
+            a (fx.Contract): Contract A.
+            b (fx.Contract): Contract B.
+
+        Returns:
+            list[dict]: Each hourly row as column -> value, oldest first.
+        """
+        conn = pair_db.open_read_only(path)
+        try:
+            cursor = conn.execute(
+                "SELECT s.*, p.*, o.* FROM snapshots AS s JOIN pairs AS p USING (pair_id) "
+                "JOIN pair_onehot AS o USING (pair_id) WHERE p.ticker_a = ? AND p.ticker_b = ? "
+                "ORDER BY s.ts", (a.ticker, b.ticker))
+            names = [column[0] for column in cursor.description]
+            return [dict(zip(names, row, strict=True)) for row in cursor]
+        finally:
+            conn.close()
+
+    def _build(self, monkeypatch, columns, *, candles=None, trades=None, markets=None):
+        """
+        Build the quiet pair's row at _QUIET_HOUR for a model of these columns.
+
+        Args:
+            monkeypatch: pytest's monkeypatch.
+            columns: The columns the model reads.
+            candles (dict | None): Changes to the candles, by ticker.
+            trades (dict | None): Changes to the trades, by ticker.
+            markets: The run's markets; the three contracts by default.
+
+        Returns:
+            tuple: build_row's answer, the tickers whose candles were read
+                and the reads of trades.
+        """
+        legs = _three_deadlines()
+        calls, trade_calls = [], []
+        _stub_reads(monkeypatch, {**{c.ticker: _fixture_candles(c) for c in legs},
+                                  **(candles or {})}, calls,
+                    trades=trades, trade_calls=trade_calls)
+        listed = [_market_of(c) for c in legs]
+        got = model_live.build_row(
+            listed[0], listed[1], _reads(_QUIET_HOUR, listed if markets is None else markets),
+            series_categories={c.series: (c.category, c.tags) for c in legs},
+            model=_loaded(columns, {}))
+        return got, [call[0] for call in calls], trade_calls
+
+    def test_a_model_that_reads_neither_sends_no_request_for_them(self, monkeypatch):
+        a, b, _c = _three_deadlines()
+        row, read, trade_calls = self._build(monkeypatch, ("gate_mid_spread", "gap_days"))
+        assert read == [a.ticker, b.ticker] and trade_calls == []
+        for name in (*pair_features.TRADE_COLUMNS, pair_features.NEIGHBOUR_COLUMN):
+            assert math.isnan(row.values[name])
+
+    def test_trades_are_read_over_the_week_up_to_the_hour(self, monkeypatch):
+        a, b, _c = _three_deadlines()
+        row, read, trade_calls = self._build(
+            monkeypatch, ("net_buying_diff_1w",),
+            trades={a.ticker: _some_trades(5, "yes", first_hour=9)})
+        assert trade_calls == [(leg.ticker, _QUIET_HOUR - 7 * _DAY, _QUIET_HOUR)
+                               for leg in (a, b)]
+        # B has no trades, which is an answer: too few to say, not a failed read
+        assert row.values["a_net_buying_1w"] == 1.0
+        assert math.isnan(row.values["net_buying_diff_1w"])
+        assert read == [a.ticker, b.ticker]
+
+    @pytest.mark.parametrize("leg", [0, 1])
+    def test_trades_that_could_not_be_read_give_no_row(self, monkeypatch, leg):
+        ticker = _three_deadlines()[leg].ticker
+        got, _read, _calls = self._build(monkeypatch, ("a_net_buying_1w",),
+                                         trades={ticker: None})
+        assert got == model_live.TRADES_UNREAD
+
+    def test_a_later_contract_whose_candles_could_not_be_read_gives_no_row(self, monkeypatch):
+        a, b, c = _three_deadlines()
+        got, read, trade_calls = self._build(monkeypatch, (pair_features.NEIGHBOUR_COLUMN,),
+                                             candles={c.ticker: None})
+        assert got == model_live.LATER_UNREAD
+        assert read == [a.ticker, b.ticker, c.ticker] and trade_calls == []
+
+    def test_no_later_contract_is_an_answer(self, monkeypatch):
+        a, b, _c = _three_deadlines()
+        row, read, _calls = self._build(monkeypatch, (pair_features.NEIGHBOUR_COLUMN,),
+                                        markets=[_market_of(a), _market_of(b)])
+        assert math.isnan(row.values[pair_features.NEIGHBOUR_COLUMN])
+        assert read == [a.ticker, b.ticker]
+
+    def test_score_pairs_reads_ahead_and_counts_each_reason(self, monkeypatch, caplog):
+        a, b, c = _three_deadlines()
+        listed = [_market_of(leg) for leg in (a, b, c)]
+        series = {leg.series: (leg.category, leg.tags) for leg in (a, b, c)}
+        row, _read, _calls = self._build(monkeypatch, ("a_yes_ask",))
+        pair = _candidate(listed[0], listed[1], top_asks=row.row_quotes)
+        both = ("a_net_buying_1w", pair_features.NEIGHBOUR_COLUMN)
+        candles = {leg.ticker: _fixture_candles(leg) for leg in (a, b, c)}
+        for changed, trades, reason in (
+                ({}, {}, None), ({}, {b.ticker: None}, model_live.TRADES_UNREAD),
+                ({c.ticker: None}, {}, model_live.LATER_UNREAD)):
+            calls, trade_calls = [], []
+            _stub_reads(monkeypatch, {**candles, **changed}, calls, trades=trades,
+                        trade_calls=trade_calls)
+            caplog.clear()
+            [got], report = model_live.score_pairs(
+                object(), [pair], _loaded(both, {}),
+                now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC),
+                series_categories=series, reads=_reads(_QUIET_HOUR, listed))
+            # Each market's candles and trades are asked for once
+            assert sorted(call[0] for call in calls) == sorted(candles)
+            assert sorted(call[0] for call in trade_calls) == sorted([a.ticker, b.ticker])
+            if reason is None:
+                assert got.model_p is not None and report.not_scored == ()
+                continue
+            assert got.model_p is None and _one_reason(report) == reason
+            assert any(reason in r.getMessage() and r.levelname == "WARNING"
+                       for r in caplog.records)
+
+    def test_without_the_run_s_markets_nothing_is_guessed(self, monkeypatch):
+        a, b, _c = _three_deadlines()
+        _stub_reads(monkeypatch, {leg.ticker: _fixture_candles(leg) for leg in (a, b)})
+        model = _loaded((pair_features.NEIGHBOUR_COLUMN,), {})
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(_market_of(a), _market_of(b))], model,
+            now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC),
+            series_categories={leg.series: (leg.category, leg.tags) for leg in (a, b)})
+        assert got.model_p is None and _one_reason(report) == model_live.SCORING_FAILED
+
+    def test_a_held_pair_s_scorer_looks_among_its_own_markets(self, monkeypatch):
+        legs = _three_deadlines()
+        calls = []
+        _stub_reads(monkeypatch, {c.ticker: _fixture_candles(c) for c in legs}, calls)
+        scorer = model_live.HeldScorer(
+            object(), _loaded((pair_features.NEIGHBOUR_COLUMN,), {}), hour=_QUIET_HOUR,
+            series_categories={c.series: (c.category, c.tags) for c in legs},
+            markets_by_ticker={c.ticker: _market_of(c) for c in legs})
+        score = scorer(_held(yes=legs[0].ticker, no=legs[1].ticker))
+        assert isinstance(score, config.ModelScore)
+        assert [call[0] for call in calls] == [c.ticker for c in legs]

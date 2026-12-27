@@ -28,7 +28,9 @@ Purpose:
       3. Starship reaching orbit by Jun 1 / by Jun 15, 2025: two rungs of one
          event's ladder (Science and Technology, tags Space and SpaceX). It
          reached orbit on Jun 5, between the deadlines: A settled NO and B
-         YES, and the pair paid $0. Eight hourly rows.
+         YES, and the pair paid $0. Eight hourly rows. Its two contracts are
+         the only ones whose trades are known, so the only ones with a net
+         buying.
       4. Ethereum reaching $5,000 by May 9 / by May 23, 2025: two events of
          two series (Crypto, tag ETH). A settled YES and B NO, which nested
          deadlines rule out: impossible = 1, pair_paid empty (NULL), kept in
@@ -44,6 +46,9 @@ Purpose:
     a quote comes from the latest candle at or before the hour, up to the
     168-hour limit; the spreads, cost, fee (config.fee_per_pair_approx at
     each contract's fee multiplier) and break-even follow from the quotes;
+    a net buying sums the contract's trades in its 7-day window (at least 5);
+    no contract asks a question at a third deadline, so
+    gap_over_neighbour_pace is always empty;
     both mid spreads come from config.time_series_mid_spread; a movement is
     the value at the hour minus the value one window earlier; a volume sums
     the candles in the window; a pair is buyable when both YES asks lie
@@ -64,6 +69,7 @@ Dependencies:
     Imports kalshi_betting.config (the format, the start date, the windows,
     the quote age limit, the buyable quote range, the fee and mid-spread
     formulas, PRICE_EPSILON),
+    event_types (what kind of event a title is about),
     pair_db (create_tables, finish_layout, OnehotColumn, the meta keys),
     pair_features (the snapshot column names, model_input_columns) and
     scanner (the pair finder's grouping key). tests/conftest.py imports it for the
@@ -83,7 +89,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from kalshi_betting import config, pair_db, pair_features, scanner
+from kalshi_betting import config, event_types, pair_db, pair_features, scanner
 
 _HOUR = 3_600
 
@@ -143,6 +149,9 @@ class Contract:
         result (str): "yes" or "no".
         fee_multiplier (float): The share of the standard fee it is charged.
         candles (tuple[Candle, ...]): Its hourly candles, oldest first.
+        trades (tuple[tuple, ...] | None): Its trades as (time in Unix
+            milliseconds, YES price, contracts, the side whose ask was paid),
+            oldest first; None when they are not known in full.
     """
     ticker: str
     event_ticker: str
@@ -159,6 +168,7 @@ class Contract:
     result: str
     fee_multiplier: float
     candles: tuple[Candle, ...]
+    trades: tuple[tuple, ...] | None = None
 
 
 def _hourly(start: str, asks: list[float], bids: list[float | None],
@@ -200,6 +210,22 @@ def _one(at: str, ask: float, bid: float | None, volume: float, oi: float) -> Ca
         Candle: The candle.
     """
     return Candle(_ts(at), ask, bid, volume, oi)
+
+
+def _trade(at: str, yes_price: float, contracts: float, side: str) -> tuple:
+    """
+    Make one trade as the trades cache holds it.
+
+    Args:
+        at (str): When it happened, "YYYY-MM-DD HH:MM" UTC.
+        yes_price (float): The YES price, in dollars.
+        contracts (float): How many contracts.
+        side (str): "yes" when someone paid the ask for YES, "no" for NO.
+
+    Returns:
+        tuple: (Unix milliseconds, YES price, contracts, side).
+    """
+    return (_ts(at) * 1_000, yes_price, contracts, side)
 
 
 _BTC_EVENT = "When will Bitcoin reach $120,000?"
@@ -274,7 +300,13 @@ CONTRACTS: tuple[Contract, ...] = (
          *_hourly("2025-06-01 13:00", [0.10, 0.09, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03],
                   [0.08, 0.07, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02, 0.01],
                   [50, 70, 65, 90, 110, 130, 150, 160, 210],
-                  [2_950, 2_960, 2_970, 2_990, 3_020, 3_050, 3_080, 3_100, 3_150]))),
+                  [2_950, 2_960, 2_970, 2_990, 3_020, 3_050, 3_080, 3_100, 3_150])),
+        # The first is more than 7 days before the pair's later hours, so it
+        # leaves the net buying window during its rows
+        (_trade("2025-05-25 16:00", 0.21, 300, "yes"), _trade("2025-05-28 09:30", 0.15, 40, "no"),
+         _trade("2025-05-31 13:20", 0.12, 25.5, "yes"), _trade("2025-06-01 12:45", 0.10, 60, "no"),
+         _trade("2025-06-01 13:10", 0.09, 14.5, "yes"), _trade("2025-06-01 14:00", 0.09, 80, "no"),
+         _trade("2025-06-01 18:15", 0.05, 100, "no"))),
     Contract(
         "KXSTARSHIP-25-JUN15", "KXSTARSHIP-25", "KXSTARSHIP", _STARSHIP_EVENT,
         "Will Starship reach orbit by Jun 15, 2025?", "By Jun 15, 2025",
@@ -284,7 +316,11 @@ CONTRACTS: tuple[Contract, ...] = (
         _hourly("2025-06-01 14:00", [0.34, 0.35, 0.35, 0.37, 0.38, 0.38, 0.40, 0.41],
                 [0.31, 0.32, 0.33, 0.34, 0.35, 0.36, 0.37, 0.38],
                 [30, 45, 20, 60, 75, 40, 80, 95],
-                [1_230, 1_250, 1_255, 1_280, 1_300, 1_310, 1_340, 1_370])),
+                [1_230, 1_250, 1_255, 1_280, 1_300, 1_310, 1_340, 1_370]),
+        # Its fifth trade, the fewest a net buying is read from, comes at 17:00
+        (_trade("2025-06-01 13:40", 0.34, 20, "yes"), _trade("2025-06-01 14:20", 0.35, 35, "yes"),
+         _trade("2025-06-01 15:05", 0.33, 12, "no"), _trade("2025-06-01 16:50", 0.37, 30, "yes"),
+         _trade("2025-06-01 17:00", 0.38, 50, "yes"), _trade("2025-06-01 20:30", 0.38, 90, "no"))),
     # Pair 4: two events of two series; A settled YES and B NO, which nested
     # deadlines rule out. B's one recent candle crosses the quote age limit
     # during the pair's rows
@@ -493,6 +529,30 @@ def _percent_apart(a: float | None, b: float | None) -> float | None:
     return 0.0 if a == b == 0 else 100 * ((b - a) / ((a + b) / 2))
 
 
+def _net_buying(contract: Contract, hour: int) -> float | None:
+    """
+    Which side of a contract was being bought over the 7 days up to an hour.
+
+    Args:
+        contract (Contract): The contract.
+        hour (int): The hour, Unix seconds.
+
+    Returns:
+        float | None: Contracts bought as YES less those bought as NO, over
+            the two together; None when its trades are not known or fewer
+            than 5 fall in the window.
+    """
+    if contract.trades is None:
+        return None
+    recent = [(size, side) for when, _price, size, side in contract.trades
+              if (hour - 7 * 24 * _HOUR) * 1_000 < when <= hour * 1_000]
+    if len(recent) < 5:
+        return None
+    yes = sum(size for size, side in recent if side == "yes")
+    no = sum(size for size, side in recent if side == "no")
+    return (yes - no) / (yes + no)
+
+
 def _deadline_ts(day: date) -> int:
     """
     The instant this file measures hours to a stated deadline to: 00:00 UTC
@@ -596,6 +656,11 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
         apart = _percent_apart(row["a_open_interest"], row["b_open_interest"])
         row["open_interest_diff_pct"] = apart
         row["open_interest_abs_diff_pct"] = None if apart is None else abs(apart)
+        row["a_net_buying_1w"] = _net_buying(a, hour)
+        row["b_net_buying_1w"] = _net_buying(b, hour)
+        row["net_buying_diff_1w"] = _difference(row["b_net_buying_1w"], row["a_net_buying_1w"])
+        # No contract here asks a pair's question at a deadline after its B's
+        row["gap_over_neighbour_pace"] = None
         row["a_hours_to_deadline"] = (_deadline_ts(a.stated_deadline) - hour) / _HOUR
         row["b_hours_to_deadline"] = (_deadline_ts(b.stated_deadline) - hour) / _HOUR
         row["buyable"] = int(
@@ -706,14 +771,15 @@ def write_pair_data_fixture(path: Path) -> Path:
                                                           a.subtitle)
                 assert group_key == scanner.time_series_group_key(
                     f"{b.event_title} | {b.title}", b.subtitle)
-                conn.execute(
-                    "INSERT INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (pair_id, a.ticker, b.ticker, group_key,
-                     int(a.event_ticker == b.event_ticker),
-                     (b.stated_deadline - a.stated_deadline).days, a.category,
-                     int(a_yes), int(b_yes), paid, int(impossible),
-                     max(a.settlement_ts, b.settlement_ts),
-                     rows[0]["ts"], rows[-1]["ts"], len(rows)))
+                # What kind of event the question is about, by the rules on its words
+                event_type = event_types.event_type_columns(a.event_title, a.title)
+                values = (pair_id, a.ticker, b.ticker, group_key,
+                          int(a.event_ticker == b.event_ticker),
+                          (b.stated_deadline - a.stated_deadline).days, *event_type.values(),
+                          a.category, int(a_yes), int(b_yes), paid, int(impossible),
+                          max(a.settlement_ts, b.settlement_ts),
+                          rows[0]["ts"], rows[-1]["ts"], len(rows))
+                conn.execute(f"INSERT INTO pairs VALUES ({', '.join('?' * len(values))})", values)
                 conn.executemany(insert_snapshot, [
                     (pair_id, *(row[name] for name in snapshot_names[1:])) for row in rows])
                 conn.execute(

@@ -26,7 +26,11 @@ Purpose:
     readers; the provenance holds exactly pair_db.PROVENANCE_KEYS in the
     meta table's forms; candles_for reads the cache back, trimmed to the
     request's window, and never asks again for a market the fill got no
-    candles for; and the log lines each say they are the pair database's
+    candles for; the trades cache is filled from the endpoint the trades
+    cutoff says, a market with cached trades is not asked for again, and
+    trades_for only reads the cache; a live run's search for contracts at
+    later deadlines (scanner.same_question_later) finds exactly those the
+    database's writer compares a pair with; and the log lines each say they are the pair database's
     list. And the download filter's name (config.PAIR_DATA_PREFILTER_TAG)
     is pinned beside one SHA-256 of the code it stands for:
     _could_ever_pair, _deadline_profile_dict and every scanner function and
@@ -36,8 +40,10 @@ Purpose:
     event fee reads and the candle reads are stubbed.
 
 Dependencies:
-    Imports backtester, config, historical and pair_db from the package
-    (and scanner, whose source the pin reads), and pytest.
+    Imports backtester, config, historical, market_details and pair_db from
+    the package
+    (and scanner, whose source the pin reads and whose live search for
+    later deadlines is checked against the writer's), and pytest.
     tests/test_backtest.py imports _Served, _rain_pair, _candles and
     _START, to run the pair database's rebuild for real.
 
@@ -70,7 +76,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kalshi_betting import backtester, config, historical, pair_db
+from kalshi_betting import backtester, config, historical, market_details, pair_db, scanner
 
 # A Thursday: the first entry checkpoint after it is Monday 5 January 2026
 _START = date(2026, 1, 1)
@@ -903,7 +909,7 @@ def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataS
         pair_db.PairDataSummary: What was written.
     """
     return pair_db.write_pair_data(
-        listed.pairs, listed.candles_for,
+        listed.pairs, listed.candles_for, trades_for=listed.trades_for,
         series_categories={"KXRAINA": ("Climate and Weather", ("Rain",)),
                            "KXRAINB": ("Climate and Weather", ("Rain",))},
         data_through=listed.data_through, out=out, provenance=listed.provenance)
@@ -1241,6 +1247,200 @@ class TestTheCandleReader:
         # A contract the fill did serve is read back from the cache as usual
         assert listed.candles_for("RAIN20") == _candles(records[1])
         assert [call[0] for call in served.candle_calls] == ["RAIN20"]
+
+
+class TestTheTradeReader:
+    """The trades cache is filled before the writer reads, and trades_for only reads it."""
+
+    @staticmethod
+    def _kalshi(monkeypatch, trades: dict[str, list[tuple]], volumes: dict[str, str],
+                cutoff: str = "2026-01-01T00:00:00Z") -> list[tuple]:
+        """
+        Answer the market records, the trades and the trades cutoff.
+
+        Args:
+            monkeypatch: pytest's patcher.
+            trades (dict[str, list[tuple]]): Each market's trades as (time,
+                contracts, side), in the order given.
+            volumes (dict[str, str]): Each market's own total volume.
+            cutoff (str): When Kalshi's trades archive ends.
+
+        Returns:
+            list[tuple]: Filled with (path, tickers) for every request.
+        """
+        asked: list[tuple] = []
+
+        def get(client, path, **params):
+            asked.append((path.rsplit("/v2", 1)[-1], params.get("tickers") or params.get("ticker")))
+            if path.endswith("/historical/cutoff"):
+                return {"trades_created_ts": cutoff}
+            if path.endswith("/trades"):
+                ticker = params["ticker"]
+                return {"cursor": "", "trades": [
+                    {"trade_id": f"{ticker}-{i}", "created_time": when, "count_fp": size,
+                     "yes_price_dollars": "0.3000", "no_price_dollars": "0.7000",
+                     "taker_outcome_side": side}
+                    for i, (when, size, side) in enumerate(trades.get(ticker, []))]}
+            return {"cursor": "", "markets": [
+                {"ticker": ticker, "status": "finalized", "volume_fp": volume}
+                for ticker, volume in volumes.items() if ticker in params["tickers"]]}
+
+        monkeypatch.setattr(market_details, "_get", get)
+        monkeypatch.setattr(market_details, "_pause", lambda: None)
+        return asked
+
+    _TRADES = {"RAIN10": [("2026-03-02T10:00:00Z", "3.00", "yes"),
+                          ("2026-03-02T09:00:00Z", "2.50", "no")]}
+
+    def _listed(self, monkeypatch):
+        """
+        Build the list for the two rain markets.
+
+        Args:
+            monkeypatch: pytest's patcher.
+
+        Returns:
+            backtester.PotentialPairList: The list.
+        """
+        records = _rain_pair()
+        _Served(monkeypatch, records, candles={m["ticker"]: _candles(m) for m in records})
+        return backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+
+    def test_trades_that_add_up_are_cached_and_read_back(self, monkeypatch, db_start, caplog):
+        caplog.set_level(logging.INFO)
+        asked = self._kalshi(monkeypatch, self._TRADES, {"RAIN10": "5.50", "RAIN20": "9.00"})
+        listed = self._listed(monkeypatch)
+        asked.clear()
+        assert listed.trades_for("RAIN10") == [
+            (_ts("2026-03-02T09:00:00+00:00") * 1_000, 0.3, 2.5, "no"),
+            (_ts("2026-03-02T10:00:00+00:00") * 1_000, 0.3, 3.0, "yes")]
+        # RAIN20's trades (none) do not add up to its 9 contracts: not known in full
+        assert listed.trades_for("RAIN20") is None
+        assert listed.trades_for("NOT-LISTED") is None
+        # Reading back asks Kalshi nothing
+        assert asked == []
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING
+                     and r.getMessage().startswith("Pair database list: the trades of")]
+        assert "the trades of 1 of 2 markets are not known in full (first: RAIN20)" in (
+            warning.getMessage())
+        assert any(m.startswith("Pair database list: trades cached for 1 of 2 markets, in ")
+                   for m in caplog.messages)
+
+    def test_a_cached_market_is_not_asked_for_again(self, monkeypatch, db_start):
+        volumes = {"RAIN10": "5.50", "RAIN20": "0.00"}
+        asked = self._kalshi(monkeypatch, self._TRADES, volumes)
+        assert self._listed(monkeypatch).trades_for("RAIN20") == []
+        assert any(path.endswith("/trades") for path, _ in asked)
+        asked.clear()
+        listed = self._listed(monkeypatch)
+        assert asked == []
+        assert len(listed.trades_for("RAIN10")) == 2
+
+    @pytest.mark.parametrize(("cutoff", "first"), [
+        ("2026-04-01T00:00:00Z", "/historical/trades"), ("2026-03-01T00:00:00Z", "/markets/trades")])
+    def test_the_endpoint_asked_first_follows_the_trades_cutoff(self, monkeypatch, db_start,
+                                                                cutoff, first):
+        # Both markets settled on 5 March 2026
+        asked = self._kalshi(monkeypatch, self._TRADES, {"RAIN10": "5.50", "RAIN20": "0.00"},
+                             cutoff)
+        self._listed(monkeypatch)
+        assert {path for path, _ in asked if path.endswith("/trades")} == {first}
+
+    def test_the_trades_reach_the_database(self, monkeypatch, db_start, tmp_path):
+        trades = {"RAIN10": [(f"2026-03-02T0{h}:00:00Z", "1.00", "yes") for h in range(5)],
+                  "RAIN20": [(f"2026-03-02T0{h}:00:00Z", "1.00", "no") for h in range(5)]}
+        self._kalshi(monkeypatch, trades, {"RAIN10": "5.00", "RAIN20": "5.00"})
+        path = tmp_path / "db.sqlite"
+        _write(self._listed(monkeypatch), path)
+        conn = pair_db.open_read_only(path)
+        try:
+            [row] = conn.execute("SELECT DISTINCT a_net_buying_1w, b_net_buying_1w, "
+                                 "net_buying_diff_1w FROM snapshots "
+                                 "WHERE a_net_buying_1w IS NOT NULL").fetchall()
+        finally:
+            conn.close()
+        assert row == (1.0, -1.0, -2.0)
+
+
+class TestLaterDeadlinesLiveAndStored:
+    """A live run finds the contracts at later deadlines the pair database compares with."""
+
+    @staticmethod
+    def _stored(records: list[dict]) -> dict[str, list[tuple[str, date]]]:
+        """
+        Say which later contracts the database's writer uses for each contract.
+
+        Args:
+            records (list[dict]): The settled markets.
+
+        Returns:
+            dict[str, list[tuple[str, date]]]: Contract to the later ones
+                with their stated deadlines, nearest first.
+        """
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        left_out = dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0)
+        ordered = pair_db._ordered_pairs(list(listed.pairs), left_out)
+        # Gathered long after every deadline, so none is left out as too recent
+        later = pair_db._later_deadlines(ordered, date(2027, 1, 1))
+        return {ticker: [(leg.ticker, leg.stated_deadline) for leg in legs]
+                for ticker, legs in later.items()}
+
+    @staticmethod
+    def _live(records: list[dict]) -> dict[str, list[tuple[str, date]]]:
+        """
+        Say which later contracts a live run finds for each of the same markets.
+
+        Args:
+            records (list[dict]): The settled markets, read as open ones.
+
+        Returns:
+            dict[str, list[tuple[str, date]]]: The same shape as _stored's.
+        """
+        markets = [SimpleNamespace(ticker=m["ticker"], event_ticker=m["event_ticker"],
+                                   title=m["title"], subtitle=m["subtitle"],
+                                   _event_title=m["event_title"]) for m in records]
+        groups = scanner.markets_by_question(markets)
+        found = {m.ticker: scanner.same_question_later(m, groups) for m in markets}
+        return {ticker: [(other.ticker, day) for other, day in later]
+                for ticker, later in found.items() if later}
+
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize("ladders", [True, False])
+    def test_both_find_the_same_contracts(self, monkeypatch, db_start, seed, ladders):
+        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        # Every close within a few days, as the backtest pairs two events only
+        # when their recorded closes are within a month of each other too
+        records = [{**m, "close_time": f"2026-03-{1 + i % 9:02d}T00:00:00Z",
+                    "settlement_ts": f"2026-03-{1 + i % 9:02d}T00:00:00Z"}
+                   for i, m in enumerate(_corpus(seed)) if m["title"]]
+        _Served(monkeypatch, records)
+        stored = self._stored(records)
+        assert self._live(records) == stored
+        # Enough of them, on two events and (switched on) on one
+        pairs = [(a, b) for a, later in stored.items() for b, _day in later]
+        events = {m["ticker"]: m["event_ticker"] for m in records}
+        one_event = sum(events[a] == events[b] for a, b in pairs)
+        assert len(pairs) - one_event > 20 and (one_event > 0) is ladders
+
+    def test_the_order_and_the_thirty_day_limit(self):
+        def market(ticker, day, event=None):
+            """A market of the Alice question at one deadline."""
+            return SimpleNamespace(ticker=ticker, event_ticker=event or f"KX{ticker}-1",
+                                   title=f"Will Alice resign by {day}, 2026?", subtitle="",
+                                   _event_title="ALICE")
+
+        first = market("A", "March 1")
+        others = [market("TOOFAR", "April 1"), market("Z", "March 20"), market("M", "March 31"),
+                  market("Y", "March 20"), market("SAME", "March 1"),
+                  market("EARLIER", "February 20")]
+        unread = SimpleNamespace(ticker="N", event_ticker="KXN-1", subtitle="",
+                                 title="Will Alice resign soon?", _event_title="ALICE")
+        groups = scanner.markets_by_question([*others, unread, first])
+        assert [(m.ticker, day) for m, day in scanner.same_question_later(first, groups)] == [
+            ("Y", date(2026, 3, 20)), ("Z", date(2026, 3, 20)), ("M", date(2026, 3, 31))]
+        assert scanner.same_question_later(unread, groups) == []
+        assert scanner.same_question_later(first, {}) == []
 
 
 class TestTheLogLines:

@@ -124,6 +124,12 @@ Notes:
       contract) that its pairs carry on fewer than
       config.MODEL_MIN_ONEHOT_EVENTS event groups. Each model keeps its own
       list. Values are read as 32-bit floats; an empty value is NaN.
+    - Extra columns (config.MODEL_EXTRA_INPUTS, off as shipped). The columns
+      pair_features.EXTRA_INPUT_COLUMNS lists (net buying, the pace of the
+      question's other deadlines, the kind of event and who decides it) are
+      left out of every model's list while it is off. While it is on they are
+      in it, except that a kind of event or decider found on fewer than
+      config.MODEL_MIN_ONEHOT_EVENTS event groups is left out like a tag.
     - The monthly k. monthly_k is its one definition. It reads every hour a
       pair of the month's training could be bought in, before the sampling
       above and with the calibration pairs in, and weights each hour 1 / the
@@ -150,7 +156,8 @@ Notes:
       the kept-back groups support.
     - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, on as shipped). Each
       model's first step, model_wrappers.ReshapedInputs, turns the columns
-      above into config.MODEL_RESHAPED_COLUMNS. It learns its category and
+      above into config.MODEL_RESHAPED_COLUMNS and hands on any extra
+      column as it is stored. It learns its category and
       tag scores from the rows its model learns from, never from those kept
       back to calibrate it. The training rows, the columns a model file lists
       and the outcome are the same as without it.
@@ -754,6 +761,7 @@ class _Constants:
         sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
         equal_average (bool): config.MODEL_EQUAL_AVERAGE.
         reshaped_inputs (bool): config.MODEL_RESHAPED_INPUTS.
+        extra_inputs (bool): config.MODEL_EXTRA_INPUTS.
     """
     settle_days: int
     max_rows: int
@@ -782,6 +790,7 @@ class _Constants:
     sized_params: dict
     equal_average: bool
     reshaped_inputs: bool
+    extra_inputs: bool
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -803,7 +812,8 @@ class _Constants:
         return config.model_training_changes(
             price_start=self.price_start, calibration=self.calibration,
             sized_to_events=self.sized_to_events, equal_average=self.equal_average,
-            reshaped_inputs=self.reshaped_inputs, row_weights=self.row_weights)
+            reshaped_inputs=self.reshaped_inputs, extra_inputs=self.extra_inputs,
+            row_weights=self.row_weights)
 
 
 def kinds_asked_for() -> tuple[str, ...]:
@@ -837,8 +847,9 @@ def _constants_now() -> _Constants:
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
             not a whole number of rows, MODEL_PRICE_START,
-            MODEL_SIZED_TO_EVENTS, MODEL_EQUAL_AVERAGE or
-            MODEL_RESHAPED_INPUTS is not True or False, or MODEL_CALIBRATION is not one of its choices.
+            MODEL_SIZED_TO_EVENTS, MODEL_EQUAL_AVERAGE,
+            MODEL_RESHAPED_INPUTS or MODEL_EXTRA_INPUTS is not True or
+            False, or MODEL_CALIBRATION is not one of its choices.
     """
     settings = {}
     for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS"):
@@ -867,7 +878,8 @@ def _constants_now() -> _Constants:
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
         sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
-        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS)
+        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS,
+        extra_inputs=config.MODEL_EXTRA_INPUTS)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -890,7 +902,8 @@ def _constants_now() -> _Constants:
         raise ValueError(f"config.MODEL_ROW_WEIGHTS must be one of "
                          f"{', '.join(config.MODEL_ROW_WEIGHT_CHOICES)}, "
                          f"got {config.MODEL_ROW_WEIGHTS!r}")
-    for name in ("price_start", "sized_to_events", "equal_average", "reshaped_inputs"):
+    for name in ("price_start", "sized_to_events", "equal_average", "reshaped_inputs",
+                 "extra_inputs"):
         value = getattr(constants, name)
         if not isinstance(value, bool):
             raise ValueError(f"config.MODEL_{name.upper()} must be True or False, got {value!r}")
@@ -1425,8 +1438,8 @@ class _Database:
         data_through (date): The meta table's last day of data.
         built_at (str): When the database was built (its meta value).
         columns (tuple[str, ...]): The model input columns, in the meta
-            table's order: the snapshot columns, ladder and gap_days, then
-            the one-hot columns.
+            table's order: the snapshot columns, each pair's own facts
+            (pair_features.PAIR_INPUT_COLUMNS), then the one-hot columns.
         onehot_map (dict[str, tuple[str, str, str]]): One-hot column ->
             (kind, leg, label) from the onehot_columns table.
         pair_id (np.ndarray): int64 pair numbers.
@@ -1444,12 +1457,12 @@ class _Database:
         group (np.ndarray): int64: each pair's event group, indexing groups.
         groups (tuple[str, ...]): Each group's name: its first event ticker
             in sorted order.
-        pair_inputs (np.ndarray): float32, one row per pair: ladder,
-            gap_days and every one-hot column, the input columns after the
-            snapshot ones, in order.
+        pair_inputs (np.ndarray): float32, one row per pair: its own facts
+            and every one-hot column, the input columns after the snapshot
+            ones, in order.
         pair_signature (tuple[bytes, ...]): Each pair's part of its rows'
-            fingerprint: ladder and gap_days, and the names of the one-hot
-            columns it carries.
+            fingerprint: its own facts, and the names of the one-hot columns
+            it carries.
         buyable_rows (np.ndarray): int64: each pair's buyable hourly rows.
         gap_days (np.ndarray): int64: the days between the two stated deadlines.
         category_a (tuple[str | None, ...]): Contract A's Kalshi category;
@@ -1564,7 +1577,7 @@ def _read_database(conn: sqlite3.Connection, path: Path) -> _Database:
     Read the pair database's meta values and every modelled pair's fixed facts.
 
     It checks that the meta table's list of model input columns is the
-    snapshot columns, then ladder and gap_days, then one-hot columns that
+    snapshot columns, then each pair's own facts, then one-hot columns that
     pair_onehot holds, exactly as pair_features.model_input_columns lists
     them, and counts each pair's buyable rows (one pass over the hourly
     rows, pairs first).
@@ -1590,7 +1603,7 @@ def _read_database(conn: sqlite3.Connection, path: Path) -> _Database:
     fixed = pair_features.SNAPSHOT_COLUMNS + pair_features.PAIR_INPUT_COLUMNS
     if columns[:len(fixed)] != fixed:
         raise ModelLabError(f"{path}: its model input columns do not start with the snapshot "
-                            "columns, ladder and gap_days")
+                            "columns and the pairs' own facts")
     try:
         # The one check of a one-hot column's name, which goes into SQL here
         onehot_names = pair_features.checked_onehot_names(columns[len(fixed):])
@@ -1605,11 +1618,13 @@ def _read_database(conn: sqlite3.Connection, path: Path) -> _Database:
     if set(onehot_map) != set(onehot_names):
         raise ModelLabError(f"{path}: its one-hot input columns are not the columns "
                             "onehot_columns lists")
+    # Each pair's own facts, after the 19 columns read by their place below
+    own_facts = ", ".join(f"p.{_quoted(name)}" for name in pair_features.PAIR_INPUT_COLUMNS)
     rows = conn.execute(
-        """SELECT p.pair_id, p.ticker_a, p.ticker_b, p.ladder, p.gap_days, p.pair_paid,
+        f"""SELECT p.pair_id, p.ticker_a, p.ticker_b, p.ladder, p.gap_days, p.pair_paid,
   p.a_resolved_yes, p.b_resolved_yes, p.label_known_ts, p.first_ts, p.last_ts,
   ca.event_ticker, cb.event_ticker, cb.stated_deadline, ca.stated_deadline,
-  ca.category, ca.tags, cb.category, cb.tags
+  ca.category, ca.tags, cb.category, cb.tags, {own_facts}
 FROM pairs AS p
 JOIN contracts AS ca ON ca.ticker = p.ticker_a
 JOIN contracts AS cb ON cb.ticker = p.ticker_b
@@ -1626,15 +1641,16 @@ ORDER BY p.ticker_a, p.ticker_b""").fetchall()
         "SELECT p.pair_id, SUM(s.buyable) FROM pairs AS p "
         "CROSS JOIN snapshots AS s ON s.pair_id = p.pair_id "
         "WHERE p.impossible = 0 GROUP BY p.pair_id").fetchall())
-    pair_inputs = np.zeros((len(rows), 2 + len(onehot_names)), dtype=np.float32)
+    width = len(pair_features.PAIR_INPUT_COLUMNS)
+    pair_inputs = np.zeros((len(rows), width + len(onehot_names)), dtype=np.float32)
     signatures = []
     for index, row in enumerate(rows):
         values = onehot_rows.get(row[0], (0,) * len(onehot_names))
-        pair_inputs[index, 0] = row[3]
-        pair_inputs[index, 1] = row[4]
-        pair_inputs[index, 2:] = values
+        facts = row[-width:]
+        pair_inputs[index, :width] = facts
+        pair_inputs[index, width:] = values
         carried = [name for name, value in zip(onehot_names, values, strict=True) if value]
-        signatures.append(np.array([row[3], row[4]], dtype=np.float64).tobytes()
+        signatures.append(np.array(facts, dtype=np.float64).tobytes()
                           + "\x00".join(carried).encode())
     group, groups = _event_groups([row[11] for row in rows], [row[12] for row in rows])
     return _Database(
@@ -1748,8 +1764,8 @@ def _row_digests(db: _Database, pair: np.ndarray, snapshots: np.ndarray) -> list
     """
     Fingerprint each row's input values, so a later run can tell a changed row.
 
-    The fingerprint covers the row's snapshot values and its pair's ladder,
-    gap and carried one-hot columns by name, so a one-hot column added to
+    The fingerprint covers the row's snapshot values and its pair's own
+    facts and carried one-hot columns by name, so a one-hot column added to
     the database for other pairs leaves it unchanged.
 
     Args:
@@ -1848,12 +1864,14 @@ def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
     A pair trains the model when its later stated deadline plus the settle
     days falls before the cutoff and both its contracts had settled before
     the cutoff's first moment (00:00 UTC). A one-hot column is kept when the
-    training pairs carry it on at least min_onehot_events groups. The
-    training groups are put in order of their newest later deadline (ties by
-    group name, the later name first), and the newest are kept back until
-    they hold calibration_share of the training pairs and
-    min_calibration_events groups; when that takes more groups than the
-    rest, nothing is kept back.
+    training pairs carry it on at least min_onehot_events groups. The extra
+    columns (pair_features.EXTRA_INPUT_COLUMNS) are kept only while
+    extra_inputs is on, and those that say what kind of event it is and who
+    decides it then follow the one-hot columns' rule. The training groups are
+    put in order of their newest later deadline (ties by group name, the
+    later name first), and the newest are kept back until they hold
+    calibration_share of the training pairs and min_calibration_events
+    groups; when that takes more groups than the rest, nothing is kept back.
 
     Args:
         db (_Database): The database's facts.
@@ -1872,12 +1890,18 @@ def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
     for index in late:
         dropped[db.outcome[index]] += 1
     groups = db.group[pairs]
-    # The snapshot columns, ladder and gap_days are always kept; only one-hot
-    # columns, which follow them, can be dropped
+    # The other snapshot columns, ladder and gap_days are always kept. An extra
+    # fact about the pair (its event's type or decider) is 0 or 1, as a one-hot
+    # column is: found on one event alone, either would tell a model that
+    # event's result
     fixed_width = len(pair_features.SNAPSHOT_COLUMNS) + len(pair_features.PAIR_INPUT_COLUMNS)
+    extra = pair_features.EXTRA_INPUT_COLUMNS
+    marks = set(extra) & set(pair_features.PAIR_INPUT_COLUMNS)
     keep = []
-    for place in range(len(db.columns)):
-        if place < fixed_width:
+    for place, name in enumerate(db.columns):
+        if name in extra and not constants.extra_inputs:
+            continue
+        if place < fixed_width and name not in marks:
             keep.append(place)
             continue
         carried = db.pair_inputs[pairs, place - len(pair_features.SNAPSHOT_COLUMNS)] > 0.5
@@ -2631,7 +2655,8 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
     step of the first two, and the check that stops the third's neural
     network. So each names the bounds a chance is held within before it
     becomes one. The last, reshaped inputs, names the numbers its first step
-    uses, the columns it makes and XGBoost's limits on them.
+    uses, the columns it makes and XGBoost's limits on them. Extra inputs
+    need no entry: every key and file lists the columns the model reads.
 
     Args:
         training (_TrainingSet): Its training rows.
@@ -2748,7 +2773,7 @@ def _change_text(model: Any) -> str:
         str: e.g. ", starts from the price (k 0.812, level -0.05, share 23%,
             fitted on 41 events)" or ", on every event (level +0.10, slope
             0.85, fitted on 205 events)", after ", reads 46 reshaped columns"
-            for one whose inputs are reshaped; empty for a model with no
+            (more with extra columns) for one whose inputs are reshaped; empty for a model with no
             such step.
     """
     from . import model_wrappers
@@ -2904,15 +2929,30 @@ def _estimator(kind: str, constants: _Constants) -> Any:
     raise ValueError(f"not a model kind: {kind!r}")
 
 
+def _reshaped_names(columns: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    List the columns a model reads once its inputs are reshaped, in order.
+
+    Args:
+        columns (tuple[str, ...]): The pair database's columns its rows hold.
+
+    Returns:
+        tuple[str, ...]: config.MODEL_RESHAPED_COLUMNS, then each extra column
+            (pair_features.EXTRA_INPUT_COLUMNS) that is among columns.
+    """
+    return (*config.MODEL_RESHAPED_COLUMNS,
+            *(name for name in pair_features.EXTRA_INPUT_COLUMNS if name in columns))
+
+
 def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any:
     """
     Build one kind's untrained model, reshaping its inputs first when that is switched on.
 
     With config.MODEL_RESHAPED_INPUTS on, the model becomes the rest of a
     pipeline whose first step, "reshape", is model_wrappers.ReshapedInputs:
-    it reads the plan's columns and hands on config.MODEL_RESHAPED_COLUMNS.
-    Being part of the model, it learns its category scores from the same rows
-    the model learns from, and is saved with it.
+    it reads the plan's columns and hands on those of _reshaped_names. Being
+    part of the model, it learns its category scores from the same rows the
+    model learns from, and is saved with it.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -2927,7 +2967,7 @@ def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> An
     from sklearn.pipeline import Pipeline
 
     from . import model_wrappers
-    names = tuple(config.MODEL_RESHAPED_COLUMNS)
+    names = _reshaped_names(columns)
     model = _own_kind(kind, names, constants)
     steps = model.steps if isinstance(model, Pipeline) else [("model", model)]
     # Turns the database's columns into the ones the rest of the model reads
@@ -3279,7 +3319,7 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
             pairs, heaviest first (ties in column order), every share above
             0; () when no column has any weight.
     """
-    columns = (tuple(config.MODEL_RESHAPED_COLUMNS) if constants.reshaped_inputs
+    columns = (_reshaped_names(training.plan.columns) if constants.reshaped_inputs
                else training.plan.columns)
     base = _base_model(model)
     if kind == "logit":
