@@ -15,8 +15,8 @@ Purpose:
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live and model_wrappers, whose
-    source code is read from disk, the list of extra columns in its
-    pair_features, and the made-up pair database of
+    source code is read from disk, the list of columns kept as stored in
+    its pair_features, and the made-up pair database of
     tests/model_lab_fixture.py with the small settings of
     tests/test_model_lab.py. tests/training_code.json holds the code and the
     versions as they were last recorded.
@@ -76,8 +76,8 @@ _TRAINING_CODE = {
     "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
     "model_lab._LIMITS_COUNT_WEIGHT": ("_SIZED_VERSION",),
     "model_lab._reshaped_names": ("_RESHAPED_VERSION",),
-    # The names themselves, in order (_trees): what a reshaped model reads of the extra columns
-    "pair_features.EXTRA_INPUT_COLUMNS": ("_RESHAPED_VERSION",),
+    # The names themselves, in order (_trees): what a reshaped model reads beside the columns made
+    "pair_features.KEPT_AS_STORED_COLUMNS": ("_RESHAPED_VERSION",),
     "model_lab._final_average": ("_AVERAGE_VERSION",)}
 # What that code uses of its own module and is left out of the record, with why a change to it
 # needs no version
@@ -108,12 +108,12 @@ _WRAPPERS = {"PriceStart": "_PRICE_START_VERSION", "OffsetLogit": "_PRICE_START_
 # ── Reading the code ──────────────────────────────────────────────────────────
 
 def _trees() -> dict[str, ast.Module]:
-    """The parsed code of the three modules, docstrings left out, and the extra columns' list."""
+    """The parsed code of the three modules, docstrings left out, and the list of columns kept as stored."""
     trees = {name: backtest._without_docstrings(ast.parse(
         (_PACKAGE / f"{name}.py").read_text(encoding="utf-8")))
         for name in ("model_lab", "model_live", "model_wrappers")}
     # pair_features.py puts this list together from others, so it is taken with every name written out
-    names = f"EXTRA_INPUT_COLUMNS = {pair_features.EXTRA_INPUT_COLUMNS!r}"
+    names = f"KEPT_AS_STORED_COLUMNS = {pair_features.KEPT_AS_STORED_COLUMNS!r}"
     return {**trees, "pair_features": ast.parse(names)}
 
 
@@ -307,13 +307,13 @@ def test_a_helper_moved_out_of_the_training_code_is_noticed(moved):
 
 @pytest.mark.parametrize("change", [lambda names: names[::-1], lambda names: names[1:]],
                          ids=["another order", "a name removed"])
-def test_another_list_of_extra_columns_asks_for_the_reshaped_word(monkeypatch, change):
-    """With both switches on a reshaped model reads other columns then, and its key is the same."""
+def test_another_list_of_columns_kept_as_stored_asks_for_the_reshaped_word(monkeypatch, change):
+    """A reshaped model reads other columns then, and its key is the same."""
     record = _record_now()
-    monkeypatch.setattr(pair_features, "EXTRA_INPUT_COLUMNS",
-                        change(pair_features.EXTRA_INPUT_COLUMNS))
+    monkeypatch.setattr(pair_features, "KEPT_AS_STORED_COLUMNS",
+                        change(pair_features.KEPT_AS_STORED_COLUMNS))
     (problem,) = _to_raise(record, _trees(), _versions())
-    assert problem.startswith("pair_features.EXTRA_INPUT_COLUMNS changed: raise ")
+    assert problem.startswith("pair_features.KEPT_AS_STORED_COLUMNS changed: raise ")
     assert "_RESHAPED_VERSION" in problem
 
 
@@ -395,7 +395,6 @@ def _keys_now(path: Path) -> list[str]:
 @pytest.mark.parametrize("name, value", [
     ("MODEL_PRICE_START", True), ("MODEL_CALIBRATION", "all_events"),
     ("MODEL_SIZED_TO_EVENTS", True), ("MODEL_RESHAPED_INPUTS", True),
-    ("MODEL_EXTRA_INPUTS", True),
     ("MODEL_ROW_WEIGHTS", "pair_planned"), ("MODEL_TRAIN_MAX_ROWS", 500)])
 def test_a_change_to_training_gives_every_kind_another_key(base_db, monkeypatch, name, value):
     """So the next training trains every kind again."""

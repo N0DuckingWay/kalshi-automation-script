@@ -58,7 +58,7 @@ Dependencies:
     (_point_kpis, the one definition of the money figures: trades, win rate,
     return, end value, max drawdown, Sharpe and Sortino ratios), glossary
     (the Terms link and section), pair_features (COLUMN_MEANINGS, what each
-    extra input column holds) and treasury (RiskFreeRates, the Treasury
+    input column handed on as stored holds) and treasury (RiskFreeRates, the Treasury
     bill yields the two ratios subtract). plotly.graph_objects is imported
     inside one function (_plotly), not at the top of the module, so a failed
     import is caught for one build and a test can stand in for it; dashboard
@@ -523,7 +523,6 @@ CHOICES_START = ("Starts from", "Nothing", "Kalshi's price")
 CHOICES_CALIBRATED = ("Calibrated on", "Newest events", "Every event")
 CHOICES_SETTINGS = ("Model settings", "Standard", "Simpler, for few events")
 CHOICES_INPUTS = ("Input columns", "As stored", "Reshaped")
-CHOICES_EXTRA = ("Extra columns", "Off", "On")
 CHOICES_AVERAGE = ("Average of the four", "Off", "On")
 CHOICES_ROWS = "Training rows"
 CHOICES_ROW_LABELS = {"hour": "Every hour equal", "pair_planned": "One vote a pair",
@@ -2191,7 +2190,7 @@ def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
 
     Returns:
         list[tuple[str, str]]: Each choice's name and what was chosen, always
-            the same seven in the same order.
+            the same six in the same order.
     """
     def pick(texts: tuple[str, str, str], name: str) -> tuple[str, str]:
         """
@@ -2208,7 +2207,6 @@ def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
 
     return [pick(CHOICES_START, "price_start"), pick(CHOICES_CALIBRATED, "all_events"),
             pick(CHOICES_SETTINGS, "sized_to_events"), pick(CHOICES_INPUTS, "reshaped_inputs"),
-            pick(CHOICES_EXTRA, "extra_inputs"),
             (CHOICES_ROWS, CHOICES_ROW_LABELS[_rows_choice(changes)]),
             pick(CHOICES_AVERAGE, "equal_average")]
 
@@ -2655,10 +2653,10 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     listed = {name for kind in kinds
               for name, _ in results.importance[kind][:config.MODEL_IMPORTANCE_TOP]}
     # The database's own columns are told on the Pairs page; the ones made from them only
-    # here, with any extra column handed on beside them, in pair_features' words
+    # here, with those handed on beside them as stored, in pair_features' words
     told = {**config.MODEL_RESHAPED_COLUMNS,
             **{name: pair_features.COLUMN_MEANINGS[name]
-               for name in pair_features.EXTRA_INPUT_COLUMNS}}
+               for name in pair_features.KEPT_AS_STORED_COLUMNS}}
     meanings = [[name, what] for name, what in told.items() if reshaped and name in listed]
     return (_note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=INPUTS_NAMES[reshaped]))
             + _inputs_table(results, kinds)

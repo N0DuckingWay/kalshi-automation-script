@@ -238,15 +238,15 @@ def test_a_change_to_every_model_on_top_of_reshaped_columns_gives_a_full_run(tmp
     """
     The settings as config.py has them, and the next change to them.
 
-    The saved run's models read the reshaped columns. Then they read the
-    extra ones beside them.
+    The saved run's models read the reshaped columns. Then they start from
+    Kalshi's price as well.
     """
     monkeypatch.setattr(config, "MODEL_RESHAPED_INPUTS", True)
     (tmp_path / "run").mkdir()
     run = fixture.full_run(tmp_path / "run")
     fixture.point_at(monkeypatch, run.folder)
     old = _results(run.folder)
-    monkeypatch.setattr(config, "MODEL_EXTRA_INPUTS", True)
+    monkeypatch.setattr(config, "MODEL_PRICE_START", True)
     said = nm.run(DAY)
     assert "Logit, Random forest, XGBoost and Neural network retrained December 26." in said
     whole = _full_run_page(tmp_path, run, monkeypatch)
@@ -254,7 +254,7 @@ def test_a_change_to_every_model_on_top_of_reshaped_columns_gives_a_full_run(tmp
     assert _same(results, _results(whole))
     assert {key[0] for key in results if results[key] != old[key]} == set(config.MODEL_KINDS)
     mine, theirs = _saved(run.folder).models, _saved(whole).models
-    assert mine.changes == theirs.changes == ("reshaped_inputs", "extra_inputs")
+    assert mine.changes == theirs.changes == ("price_start", "reshaped_inputs")
     # Everything the Models page shows too, but for the files' names, which hold their own time
     assert nm.results_difference(replace(theirs, final_models=mine.final_models), mine,
                                  config.MODEL_KINDS) is None

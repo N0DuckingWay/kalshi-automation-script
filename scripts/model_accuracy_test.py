@@ -873,13 +873,12 @@ def try_facts(name: str, inputs: Inputs, months: Sequence[date]) -> dict:
     # Reshaped inputs are named only when they are on, with all that decides how: a try
     # kept without them then stays the same try
     reshaped = {"reshaped_inputs": model_lab._reshape_facts()} if training.reshaped_inputs else {}
-    # The same for the extra columns, named one by one: another list is another try
-    extra = ({"extra_inputs": list(pair_features.EXTRA_INPUT_COLUMNS)}
-             if training.extra_inputs else {})
     return {"try": name, "months": [f"{months[0]:%Y-%m}", f"{months[-1]:%Y-%m}"],
             "last_day_of_data": inputs.db.data_through.isoformat(),
-            "training": repr(training).replace(", reshaped_inputs=False", "").replace(
-                ", extra_inputs=False", ""), **reshaped, **extra,
+            "training": repr(training).replace(", reshaped_inputs=False", ""), **reshaped,
+            # The columns the models also read as stored, named one by one: models that
+            # read another list, or none of them, are another try
+            "kept_as_stored": list(pair_features.KEPT_AS_STORED_COLUMNS),
             # What the last step reads from config.py for itself
             "last_step": [config.MODEL_LAST_STEP_PULL, config.MODEL_LEAST_SLOPE,
                           *config.MODEL_PROBABILITY_BOUNDS],

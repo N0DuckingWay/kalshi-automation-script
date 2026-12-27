@@ -214,7 +214,7 @@ config.py (constants), _http.py (retry + raw-response fetch + one-line error tex
     backtester.py ──→ model_page.py  (the Models page builder: build_model_page
     dashboard.py ──→ model_page.py    turns backtester.ModelResults into one
     glossary.py ──→ model_page.py     self-contained HTML file. model_page.py
-    pair_features.py ──→ model_page.py  reads what each extra input column
+    pair_features.py ──→ model_page.py  reads what each kept-as-stored column
     treasury.py ──→ model_page.py     holds from pair_features.py, the
                                       results' classes and
                                       model_results_problems from backtester.py,
