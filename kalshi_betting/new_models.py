@@ -2272,7 +2272,8 @@ def run(today: date | None = None) -> str:
         if (work / _RECORD_NAME).exists():
             # Stopped between two renames, so the pages may already be of both kinds
             raise Refused("The new results are ready, but putting them in place was not finished "
-                          f"({exc}). Run this again to finish.", FIX_NOTHING) from exc
+                          f"({exc}). Once that is put right, run this again to finish.",
+                          FIX_NOTHING) from exc
         if isinstance(exc, OSError):
             # The disk filled up, say
             stopped = Refused(f"A file could not be read or written ({exc}).", FIX_CAUSE)

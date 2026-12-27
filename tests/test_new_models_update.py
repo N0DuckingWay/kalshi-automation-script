@@ -673,7 +673,9 @@ def test_a_rename_that_fails_says_to_run_it_again(folder, monkeypatch, uninterru
         patcher.setattr(nm.os, "replace", failing)
         with pytest.raises(nm.Refused) as refused:
             nm.run(DAY)
-    assert "Permission denied" in str(refused.value) and "Run this again" in str(refused.value)
+    # The same thing would stop the next start too
+    assert "Permission denied" in str(refused.value)
+    assert "Once that is put right, run this again to finish." in str(refused.value)
     assert "not changed" not in str(refused.value)
     assert "now finished" in nm.run(DAY)
     assert _same(_results(folder), uninterrupted["results"])
