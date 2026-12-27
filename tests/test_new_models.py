@@ -548,12 +548,17 @@ def test_a_locked_file_is_waited_for_whatever_the_other_one_holds(folder, monkey
     assert refused.value.fix == nm.FIX_WAIT
 
 
-def test_the_saved_run_s_forecasts_are_found_under_either_name(folder):
-    """Training replaces the forecasts file; the saved run's then stay under a second name."""
+@pytest.mark.parametrize("change", [
+    "UPDATE finals SET digest = 'newer' WHERE kind = 'logit'",
+    "UPDATE meta SET value = '2026-12-01T00:00:00Z' "
+    f"WHERE key = '{model_lab._PREDICTIONS_META_BUILT_AT}'"],
+    ids=["other models", "the same models, from another pair database"])
+def test_the_saved_run_s_forecasts_are_found_under_either_name(folder, change):
+    """One file holds the saved run's; the other, looked at first, holds another run's."""
     ours = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
     second = ours.with_name("second")
     shutil.copyfile(ours, second)
-    _edit(ours, "UPDATE finals SET digest = 'newer' WHERE kind = 'logit'")
+    _edit(ours, change)
     saved = nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME)
     assert nm.forecasts_of(saved, [ours, second], config.PAIR_DATA_FILE)[0] == second
 

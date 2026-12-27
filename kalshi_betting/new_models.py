@@ -56,7 +56,7 @@ from typing import Any
 import pandas as pd
 
 from . import backtest, backtester, config, dashboard, model_lab, model_page, pair_db
-from .resume import KEPT_PREFIX
+from .resume import kept_prefix
 from .step_log import log_step
 from .treasury import SOURCE_CACHE, SOURCE_UNAVAILABLE, RiskFreeRates
 
@@ -712,12 +712,13 @@ def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tup
                 # It may be the saved run's, whatever the other file holds
                 raise refusal from exc
             continue
-        if holds == wanted:
-            if pair_data_built_at(pair_data) != built_at:
-                raise Refused("The pair database was built again since the saved backtest.")
+        if holds != wanted:
+            refusal = Refused("The saved backtest's forecasts are gone: the models on this "
+                              "computer were trained again after it.")
+        elif pair_data_built_at(pair_data) != built_at:
+            refusal = Refused("The pair database was built again since the saved backtest.")
+        else:
             return path, built_at
-        refusal = Refused("The saved backtest's forecasts are gone: the models on this computer "
-                          "were trained again after it.")
     raise refusal
 
 
@@ -1711,22 +1712,24 @@ def finish_swap(root: Path, work: Path, builds: Path) -> bool:
 
 # ── The whole update ───────────────────────────────────────────────────────────
 
-def refuse_unfinished_builds(saved_file: Path, builds: Path) -> None:
+def refuse_unfinished_builds(saved_file: Path, page: Path, builds: Path) -> None:
     """
     Refuse while the page is being built, or a build of it from the saved run was stopped.
 
     Args:
         saved_file (Path): The saved run.
+        page (Path): The backtest page; it need not exist.
         builds (Path): The folder of every page build's files.
 
     Raises:
         Refused: Saying which.
     """
-    # The finished work of a stopped build carries the saved run's own mark (resume.open_kept)
-    kept = f"{KEPT_PREFIX}{(_hash_of(saved_file) or '')[:16]}-"
+    # How resume.py names the finished work of a stopped build. A page built since then
+    # took its place, though a build that takes up no such work leaves the folder there
+    kept, built = kept_prefix(saved_file), page.stat().st_mtime if page.exists() else 0
     now = time.time()
     for folder in sorted(builds.iterdir()) if builds.is_dir() else ():
-        if folder.name.startswith(kept):
+        if folder.name.startswith(kept) and folder.stat().st_mtime > built:
             raise Refused("A build of the backtest page from the saved run was stopped before it "
                           "finished.", FIX_REBUILD)
         name = folder.name.removeprefix(dashboard._PARKING_PREFIX)
@@ -1814,7 +1817,7 @@ def publish(checked: Checked, update: Update, root: Path, work: Path,
 
 def _unlisted_models(saved: SavedRun) -> list[str]:
     """
-    Name the models trained since the saved run whose results no page shows.
+    Name the models whose newest file, trained since the saved run, has its results on no page.
 
     Args:
         saved (SavedRun): The saved run.
@@ -1824,9 +1827,10 @@ def _unlisted_models(saved: SavedRun) -> list[str]:
     """
     shown = {digest for _, _, digest, *_ in saved.models.final_models}
     ran = datetime.fromisoformat(saved.header["saved_at"])
-    kinds = {entry.kind for entry in config.read_model_manifest()
-             if entry.digest not in shown and entry.trained_at > ran}
-    return [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS if kind in kinds]
+    # The newest file of each kind: the list has the newest first
+    newest = {entry.kind: entry for entry in reversed(config.read_model_manifest())}
+    return [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS if kind in newest
+            and newest[kind].digest not in shown and newest[kind].trained_at > ran]
 
 
 def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
@@ -1845,7 +1849,11 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
         Refused: The whole message.
     """
     command = "python3 -m kalshi_betting.backtest"
-    start = f" --start-date {saved.header['start_date']}" if saved is not None else ""
+    start = ""
+    with contextlib.suppress(backtest.SavedSweepError):
+        # The run's first line, which can be read even when the run itself cannot be used
+        header = backtest._read_saved_header(backtest.PROJECT_ROOT / config.BACKTEST_SWEEP_FILENAME)
+        start = f" --start-date {header['start_date']}"
     parts = [str(refused), " ".join([*done, "Nothing else was changed."]) if done
              else "Your saved backtest and its pages were not changed."]
     if refused.fix == FIX_FULL_RUN:
@@ -1900,7 +1908,9 @@ def run(today: date | None = None) -> str:
             before = {name: _hash_of(root / name) for name in _SWAPPED}
             with log_step("Reading the saved backtest"):
                 saved = load_saved_run(saved_file)
-            refuse_unfinished_builds(saved_file, builds)
+            # First, since without them a rebuild of the page would be for nothing
+            forecasts_of(saved, (kept, live), config.PAIR_DATA_FILE)
+            refuse_unfinished_builds(saved_file, root / config.DASHBOARD_FILENAME, builds)
             free = shutil.disk_usage(root).free / 1e9
             if free < config.NEW_MODELS_MIN_FREE_GB:
                 raise Refused(f"This needs {config.NEW_MODELS_MIN_FREE_GB} GB of free disk space, "

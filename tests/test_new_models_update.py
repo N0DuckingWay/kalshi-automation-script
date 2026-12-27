@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kalshi_betting import backtest, config, dashboard, model_lab, model_page
+from kalshi_betting import backtest, config, dashboard, model_lab, model_page, resume
 from kalshi_betting import new_models as nm
 from tests import new_models_fixture as fixture
 from tests.conftest import apply_pre_toggle_defaults
@@ -702,9 +702,10 @@ def test_a_missing_saved_run_asks_for_a_full_one(folder):
     assert said.endswith("A full backtest is needed: python3 -m kalshi_betting.backtest")
 
 
-def test_a_full_run_is_asked_for_from_the_same_first_day(folder, monkeypatch):
-    monkeypatch.setattr(nm, "check_same_results", lambda *_: (_ for _ in ()).throw(
-        nm.Refused("They differ.")))
+@pytest.mark.parametrize("check", ["check_same_results", "code_added_since"],
+                         ids=["the saved run was read", "it cannot be used"])
+def test_a_full_run_is_asked_for_from_the_same_first_day(folder, monkeypatch, check):
+    monkeypatch.setattr(nm, check, lambda *_: (_ for _ in ()).throw(nm.Refused("They differ.")))
     assert _refused(folder).endswith(
         "A full backtest is needed: python3 -m kalshi_betting.backtest --start-date 2026-03-01")
 
@@ -718,6 +719,15 @@ def test_a_rebuild_is_asked_for_with_the_flag_an_added_name_needs(folder, monkey
     (folder / PAGE).unlink()
     assert _refused(folder).endswith("Rebuild the page first, then run this again: python3 -m "
                                      f"kalshi_betting.backtest --dashboard-only{flag}")
+
+
+def test_no_rebuild_is_asked_for_when_only_a_full_run_would_help(folder):
+    """A rebuild takes hours, and without the run's forecasts it would be for nothing."""
+    (folder / PAGE).unlink()
+    _build_folder(folder, f"{resume.kept_prefix(folder / SAVED)}0123456789abcdef", marked=False)
+    (config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME).unlink()
+    said = _refused(folder)
+    assert "no file of the models' forecasts" in said and "A full backtest is needed: " in said
 
 
 def _build_folder(folder: Path, name: str, *, marked: bool = True) -> Path:
@@ -752,11 +762,18 @@ def test_what_a_build_that_is_over_left_does_not_stop_it(folder, name, marked):
     assert nm.run(DAY).startswith("No model changed")
 
 
-def test_a_stopped_build_of_this_run_has_to_be_finished_first(folder):
-    mark = nm._hash_of(folder / SAVED)[:16]
-    _build_folder(folder, f".kept-{mark}-0123456789abcdef", marked=False)
-    said = _refused(folder)
-    assert "was stopped before it finished" in said and "--dashboard-only" in said
+@pytest.mark.parametrize("older", [False, True], ids=["stopped since the page", "before it"])
+def test_a_stopped_build_of_this_run_has_to_be_finished_first(folder, older):
+    """A page built since then, with --no-resume say, leaves the stopped build's folder there."""
+    kept = _build_folder(folder, f"{resume.kept_prefix(folder / SAVED)}0123456789abcdef",
+                         marked=False)
+    if older:
+        before = (folder / PAGE).stat().st_mtime - 60
+        os.utime(kept, (before, before))
+        assert nm.run(DAY).startswith("No model changed")
+    else:
+        said = _refused(folder)
+        assert "was stopped before it finished" in said and "--dashboard-only" in said
 
 
 def test_too_little_disk_space_says_how_much_is_needed(folder, monkeypatch):
@@ -791,11 +808,19 @@ def test_a_refusal_after_a_stopped_update_was_finished_says_so(folder, monkeypat
 
 
 def test_only_a_model_trained_since_the_saved_run_is_called_new(folder, monkeypatch):
-    """The models' list keeps every file ever trained, and those from before were never new here."""
+    """
+    The models' list keeps every file ever trained, the newest first.
+
+    Files from before the run were never new here, and one a later update
+    replaced is no news either: the newest of its kind is the one shown.
+    """
     saved = _saved(folder)
     ran = datetime.fromisoformat(saved.header["saved_at"])
-    entries = [SimpleNamespace(kind=kind, digest="ab" * 32, trained_at=ran + timedelta(days=days))
-               for kind, days in (("logit", -1), ("xgboost", 1))]
+    shown = {kind: digest for kind, _, digest, *_ in saved.models.final_models}
+    entries = [SimpleNamespace(kind=kind, digest=digest, trained_at=ran + timedelta(days=days))
+               for kind, digest, days in (
+                   ("neural_network", shown["neural_network"], 3), ("neural_network", "cd" * 32, 2),
+                   ("xgboost", "ab" * 32, 1), ("logit", "ab" * 32, -1))]
     monkeypatch.setattr(config, "read_model_manifest", lambda: entries)
     assert nm._unlisted_models(saved) == ["XGBoost"]
 
