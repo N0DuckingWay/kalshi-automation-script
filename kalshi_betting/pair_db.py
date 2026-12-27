@@ -53,8 +53,8 @@ Dependencies:
     model_lab (which opens one with open_read_only to train the models, and
     reads the meta key of the model input columns,
     MODEL_INPUT_COLUMNS_KEY), new_models (which opens one with
-    open_read_only to read when it was built, and names files_beside where it
-    asks for a full backtest), tests/pair_data_fixture.py,
+    open_read_only to read when it was built, and uses files_beside for this
+    database and for the models' forecasts), tests/pair_data_fixture.py,
     tests/model_lab_fixture.py and the tests.
 
 Notes:
@@ -1802,12 +1802,14 @@ def files_beside(target: Path) -> list[Path]:
     """
     List the files SQLite left beside a database that stop a new one from taking its place.
 
-    The writer refuses to swap while there is one (_refuse_side_files), and
-    new_models.py names them where it asks for a full backtest, which would
-    fail to rebuild the database.
+    The writer refuses to swap while there is one (_refuse_side_files).
+    new_models.py asks about the models' forecasts too, a SQLite file like
+    this one: it trains and publishes nothing while another program's change
+    to them is unfinished, and its messages name these files wherever they
+    have to be deleted.
 
     Args:
-        target (Path): The database.
+        target (Path): The database, or another SQLite file; it need not exist.
 
     Returns:
         list[Path]: Those that are there; usually none.

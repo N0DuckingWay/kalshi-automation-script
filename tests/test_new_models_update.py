@@ -1205,6 +1205,162 @@ def test_a_second_name_that_is_locked_is_never_deleted(folder, monkeypatch):
     assert "Neural network retrained" in nm.run(DAY)
 
 
+def _killed_while_changing(path: Path, sql: str, *, log: bool) -> list[str]:
+    """
+    Leave a SQLite file as a program that was killed while it changed it leaves it.
+
+    With a log the change is only in the file beside it, else half of it is in
+    the file itself. Gives the names of the files beside it.
+    """
+    there = path.parent / "elsewhere"
+    there.mkdir()
+    other = sqlite3.connect(shutil.copyfile(path, there / path.name), isolation_level=None)
+    if log:
+        other.execute("PRAGMA journal_mode = WAL")
+    # So little memory that the change is written out before it is finished
+    other.execute("PRAGMA cache_size = 5")
+    other.execute("BEGIN IMMEDIATE")
+    other.execute(sql)
+    if log:
+        other.execute("COMMIT")
+    # A new file, never written through to a second name of the old one
+    path.unlink()
+    beside = [f"{path.name}{suffix}" for suffix in (["-wal", "-shm"] if log else ["-journal"])]
+    assert {side.name for side in there.iterdir()} == {path.name, *beside}
+    for name in (path.name, *beside):
+        shutil.copyfile(there / name, path.with_name(name))
+    if not log:
+        other.execute("ROLLBACK")
+    other.close()
+    shutil.rmtree(there)
+    return beside
+
+
+def _advice(path: Path, beside: list[str], folder: Path, then: str = "run this again.") -> str:
+    """What the command says to do about files left beside a SQLite file."""
+    name = str(path.relative_to(folder))
+    return (f"If another program has {name} open, close it, then run this again. If you still "
+            f"find {backtest.join_names(beside)} beside it, the file may be half changed: delete "
+            f"{backtest.join_names([name, *beside])}, then {then}")
+
+
+HALF = "UPDATE forecasts SET p = p / 2 WHERE kind = 'xgboost'"
+
+
+@pytest.mark.parametrize("log", [False, True], ids=["journal", "log"])
+def test_nothing_is_done_while_a_change_to_the_forecasts_is_unfinished(folder, no_training, log):
+    """SQLite would read what is beside the file into the new one a training puts there."""
+    live = folder / FORECASTS
+    beside = _killed_while_changing(live, HALF, log=log)
+    said = _refused(folder)
+    assert said.startswith(f"Another program is changing {FORECASTS}, or was stopped")
+    assert said.endswith(_advice(live, beside, folder)) and "full backtest" not in said
+    # Doing it leads on, to a full backtest here: these were the saved run's only forecasts
+    for name in (live.name, *beside):
+        live.with_name(name).unlink()
+    said = _refused(folder)
+    assert "no file of the models' forecasts" in said and "A full backtest is needed: " in said
+
+
+@pytest.mark.parametrize("log", [False, True], ids=["journal", "log"])
+def test_what_is_left_beside_the_forecasts_goes_first_whatever_else_is_wrong(folder, log):
+    """A full backtest would train beside it too, and end with no model's results."""
+    beside = _killed_while_changing(folder / FORECASTS, HALF, log=log)
+    (folder / SAVED).unlink()
+    said = _refused(folder)
+    assert "There is no saved backtest" in said and "A full backtest is needed" not in said
+    assert _advice(folder / FORECASTS, beside, folder) in said
+
+
+def test_a_program_that_is_done_with_the_forecasts_stops_nothing(folder, monkeypatch):
+    """One that put the file in SQLite's write-ahead form leaves it so, and reading it leaves files."""
+    other = sqlite3.connect(folder / FORECASTS, isolation_level=None)
+    other.execute("PRAGMA journal_mode = WAL")
+    other.execute("CREATE TABLE another_program_s (a)")
+    said = _refused(folder)
+    assert "If another program has models/predictions.sqlite open, close it" in said
+    other.close()
+    assert nm.run(DAY).startswith("No model changed")
+    # None of them is left where the next update puts the second name
+    assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
+    fixture.give(monkeypatch, "neural_network")
+    assert "Neural network retrained" in nm.run(DAY)
+
+
+@pytest.mark.parametrize("log", [False, True], ids=["journal", "log"])
+@pytest.mark.parametrize("which", ["live", "kept"], ids=["the new forecasts", "the saved run's"])
+def test_forecasts_someone_else_changed_are_never_read_into_new_ones(folder, monkeypatch, log,
+                                                                     which):
+    """After a try that stopped, following the message gives what an update without it gives."""
+    fixture.give(monkeypatch, "neural_network")
+    before = _results(folder)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "bring_up_to_date", _stop)
+        with pytest.raises(_Stopped):
+            nm.run(DAY)
+    live, kept = folder / FORECASTS, folder / config.NEW_MODELS_DIRNAME / nm._FORECASTS_NAME
+    changed = live if which == "live" else kept
+    beside = _killed_while_changing(changed, HALF, log=log)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+        said = _refused(folder)
+    assert said.endswith(_advice(changed, beside, folder))
+    for name in (changed.name, *beside):
+        changed.with_name(name).unlink()
+    if which == "kept":
+        # The training that stopped replaced the only other copy
+        said = _refused(folder)
+        assert "forecasts are gone" in said and "A full backtest is needed: " in said
+        return
+    assert "Neural network retrained" in nm.run(DAY)
+    after = _results(folder)
+    same = [key for key in before if key[0] != "neural_network"]
+    assert same and {key: after[key] for key in same} == {key: before[key] for key in same}
+
+
+@pytest.mark.parametrize("where, step, time", [
+    (nm, "results_for", 1), (nm, "starting_checks", 1), (nm, "train_again", 0),
+    (model_lab, "train_in_process", 1), (nm, "results_for", 2), (backtest, "_write_saved_run", 1)],
+    ids=["in the checks", "after them", "before the training", "after it", "in the replays",
+         "after the pages"])
+@pytest.mark.parametrize("log", [False, True], ids=["journal", "log"])
+def test_a_change_to_the_forecasts_that_starts_later_is_seen_before_anything_is_published(
+        folder, monkeypatch, where, step, time, log):
+    fixture.give(monkeypatch, "neural_network")
+    real, calls, beside = getattr(where, step), [], []
+
+    def and_a_change(*args, **kwargs):
+        """The real step, and another program that is killed while it changes them, after it or before."""
+        def change(when):
+            if when == time and not beside:
+                beside.extend(_killed_while_changing(folder / FORECASTS, HALF, log=log))
+
+        change(len(calls))
+        done = real(*args, **kwargs)
+        calls.append(step)
+        change(len(calls))
+        return done
+
+    monkeypatch.setattr(where, step, and_a_change)
+    if (step, time) in (("results_for", 1), ("starting_checks", 1)):
+        monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+    said = _refused(folder)
+    assert said.startswith(f"Another program is changing {FORECASTS}, or was stopped")
+    assert _advice(folder / FORECASTS, beside, folder) in said
+
+
+def test_forecasts_damaged_while_this_ran_have_to_be_deleted_first_too(folder, monkeypatch):
+    """The full backtest asked for would otherwise stop at the damage and keep no model's results."""
+    def stop(*_given):
+        """Damage the file the training left, then refuse."""
+        _damage(folder / FORECASTS)
+        raise nm.Refused("Something differs.")
+
+    monkeypatch.setattr(nm, "bring_up_to_date", stop)
+    said = _refused(folder)
+    assert f"First delete {FORECASTS}: it is damaged" in said and "A full backtest is needed: " in said
+
+
 def test_a_change_to_the_pair_database_that_is_not_finished_is_waited_out(folder):
     """The file SQLite keeps beside it goes when the other program is done, and nothing is wrong then."""
     path = folder / config.PAIR_DATA_FILENAME
@@ -1213,7 +1369,7 @@ def test_a_change_to_the_pair_database_that_is_not_finished_is_waited_out(folder
     other.execute("CREATE TABLE another_program_s (a)")
     said = _refused(folder)
     assert f"{path.name}-journal beside it" in said
-    assert "If another program has the pair database open, close it, then run this again." in said
+    assert f"If another program has {path.name} open, close it, then run this again." in said
     other.execute("ROLLBACK")
     other.close()
     assert nm.run(DAY).startswith("No model changed")
@@ -1231,18 +1387,36 @@ def test_a_full_run_is_only_asked_for_once_nothing_is_beside_the_pair_database(
         (folder / SAVED).unlink()
     elif why == "an odd error":
         monkeypatch.setattr(nm, "load_saved_run", lambda *_: 1 / 0)
-    names = " and ".join(path.name + suffix for suffix in left)
+    names = [path.name + suffix for suffix in left]
     said = _refused(folder)
-    assert (f"If another program has the pair database open, close it, then run this again. If you "
-            f"still find {names} beside it, the database may be half changed: delete {names}, then "
-            "run a full backtest: python3 -m kalshi_betting.backtest") in said
-    # It is never said without the file that has to go first
+    assert _advice(path, names, folder,
+                   "run a full backtest: python3 -m kalshi_betting.backtest") in said
+    # It is never said without the files that have to go first
     assert "full backtest is needed" not in said
     with pytest.raises(pair_db.PairDataError, match="is not replaced"):
         pair_db._refuse_side_files(path)
-    for suffix in left:
-        path.with_name(path.name + suffix).unlink()
+    for name in (path.name, *names):
+        path.with_name(name).unlink()
     pair_db._refuse_side_files(path)
+    # A full backtest that then cannot build the database trains nothing, where it would else
+    # train on one that is half changed
+    assert config.PAIR_DATA_FILE == path
+    assert backtest._train_models(
+        database=backtest._DATABASE_KEPT) == backtest._NO_PAIR_DATABASE_WRITTEN
+
+
+@pytest.mark.parametrize("damaged", [True, False], ids=["damaged", "other numbers"])
+def test_a_pair_database_that_cannot_be_trusted_is_deleted_before_the_full_run(
+        folder, monkeypatch, damaged):
+    """A full backtest that cannot build it again goes on with the old one, and trains on it."""
+    if damaged:
+        _damage(folder / config.PAIR_DATA_FILENAME, 0.9)
+    else:
+        monkeypatch.setattr(model_lab, "same_hours_differ", lambda *_: True)
+    said = _refused(folder)
+    assert ("Delete pair_data.sqlite before the full backtest, which would use the old one if it "
+            "could not build it again.") in said
+    assert "A full backtest is needed: " in said
 
 
 # ── Settings that change more of the results than the models ──────────────────
