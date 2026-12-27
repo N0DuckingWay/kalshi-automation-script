@@ -70,6 +70,7 @@ from kalshi_betting import (
     backtester,
     config,
     depth_model,
+    event_types,
     historical,
     pair_db,
     pair_features,
@@ -95,6 +96,7 @@ _SNAPSHOT_COLUMNS = (
     "volume_diff_pct_1h", "volume_diff_pct_1d", "volume_diff_pct_1w",
     "volume_abs_diff_pct_1h", "volume_abs_diff_pct_1d", "volume_abs_diff_pct_1w",
     "open_interest_diff_pct", "open_interest_abs_diff_pct",
+    "a_net_buying_1w", "b_net_buying_1w", "net_buying_diff_1w", "gap_over_neighbour_pace",
     "a_hours_to_deadline", "b_hours_to_deadline",
     "buyable",
 )
@@ -111,6 +113,9 @@ NEVER_MODEL_INPUTS = frozenset({
     "title", "a_title", "b_title", "event_title", "subtitle", "group_key",
 })
 
+# The facts about a whole pair a model may read
+_PAIR_FACTS = ("ladder", "gap_days", *event_types.EVENT_TYPE_COLUMNS)
+
 _ONEHOT = ("a_cat_crypto", "a_tag_btc", "b_cat_crypto", "b_tag_btc")
 
 
@@ -119,7 +124,7 @@ class TestSnapshotColumns:
 
     def test_the_columns_written_out(self):
         assert pair_features.SNAPSHOT_COLUMNS == _SNAPSHOT_COLUMNS
-        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 58
+        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 62
 
     def test_the_window_names_follow_config_s_windows(self, monkeypatch):
         # The movement and volume names are built from config's window
@@ -134,7 +139,7 @@ class TestSnapshotColumns:
             "a_volume_2h", "a_volume_3d", "b_volume_2h", "b_volume_3d"]
         assert [name for name in rebuilt if name.startswith("volume_")] == [
             "volume_diff_pct_3d", "volume_abs_diff_pct_3d"]
-        assert len(rebuilt) == 58 - 7 * 2 - 2 * 2
+        assert len(rebuilt) == 62 - 7 * 2 - 2 * 2
 
     def test_volumes_are_compared_over_the_last_hour_day_and_week(self):
         assert config.PAIR_VOLUME_DIFF_WINDOWS == ("1h", "1d", "1w")
@@ -147,11 +152,19 @@ class TestModelInputColumns:
 
     def test_the_order(self):
         assert pair_features.model_input_columns(_ONEHOT) == (
-            _SNAPSHOT_COLUMNS + ("ladder", "gap_days") + _ONEHOT)
+            _SNAPSHOT_COLUMNS + _PAIR_FACTS + _ONEHOT)
         # The one-hot names keep the order given
         assert pair_features.model_input_columns(reversed(_ONEHOT))[-4:] == tuple(
             reversed(_ONEHOT))
-        assert pair_features.model_input_columns(()) == _SNAPSHOT_COLUMNS + ("ladder", "gap_days")
+        assert pair_features.model_input_columns(()) == _SNAPSHOT_COLUMNS + _PAIR_FACTS
+
+    def test_the_columns_a_switch_hands_the_models(self):
+        # Every new column the models read only while config.MODEL_EXTRA_INPUTS
+        # is on: the four hourly ones, then the event types
+        assert pair_features.EXTRA_INPUT_COLUMNS == (
+            "a_net_buying_1w", "b_net_buying_1w", "net_buying_diff_1w",
+            "gap_over_neighbour_pace", *event_types.EVENT_TYPE_COLUMNS)
+        assert set(pair_features.EXTRA_INPUT_COLUMNS) <= set(pair_features.model_input_columns(()))
 
     def test_it_never_holds_a_column_that_could_give_the_outcome_away(self):
         for onehot in ((), _ONEHOT):
@@ -270,10 +283,25 @@ _HAND_B = [
 # 14 days (336 hours) after _H; B's, Mar 31, 2025, ends at 2025-04-01 00:00
 # UTC, 28 + 31 = 59 days (1,416 hours) after _H
 _HAND_DEADLINES = (date(2025, 2, 14), date(2025, 3, 31))
+# The trades of the two contracts: (Unix milliseconds, YES price, contracts,
+# the side whose ask was paid). A's first is exactly 7 days before _H, so
+# outside the window, and B's last is a millisecond after _H
+_HAND_TRADES_A = [
+    (_at(576) * 1_000, 0.20, 900, "yes"), (_at(600) * 1_000, 0.22, 10, "yes"),
+    (_at(650) * 1_000, 0.23, 20, "no"), (_at(700) * 1_000, 0.24, 30, "yes"),
+    (_at(742) * 1_000, 0.28, 4.5, "no"), (_at(744) * 1_000, 0.30, 5.5, "yes")]
+_HAND_TRADES_B = [
+    (_at(577) * 1_000, 0.30, 8, "yes"), (_at(650) * 1_000, 0.33, 2, "no"),
+    (_at(719) * 1_000, 0.36, 10, "no"), (_at(735) * 1_000, 0.39, 10, "no"),
+    (_at(743) * 1_000, 0.45, 10, "no"), (_at(744) * 1_000 + 1, 0.45, 700, "yes")]
+# Contract C, the same question by Apr 30, 2025, which ends at 2025-05-01
+# 00:00 UTC, 30 days after B's: its price at _H is 0.55
+_HAND_C = [_candle(_at(740), 0.57, 0.53, 1, 10), _candle(_at(746), 0.98, 0.96, 1, 10)]
+_HAND_C_DEADLINE = 1_746_057_600
 
 
 def _columns(a_candles, b_candles, hours, *, deadlines=_HAND_DEADLINES,
-             multipliers=(1.0, 1.0)) -> dict:
+             multipliers=(1.0, 1.0), trades=(None, None), later=()) -> dict:
     """
     Work out every hourly column of a pair from its candles.
 
@@ -283,6 +311,8 @@ def _columns(a_candles, b_candles, hours, *, deadlines=_HAND_DEADLINES,
         hours: The hours, Unix seconds.
         deadlines (tuple[date, date]): The two stated deadlines.
         multipliers (tuple[float, float]): The two fee multipliers.
+        trades (tuple): The two contracts' TradeHistory, or None each.
+        later: The contracts at later deadlines, nearest first.
 
     Returns:
         dict[str, np.ndarray]: snapshot_columns' answer.
@@ -292,7 +322,23 @@ def _columns(a_candles, b_candles, hours, *, deadlines=_HAND_DEADLINES,
         np.asarray(hours, dtype=np.int64),
         deadline_a_ts=pair_features.deadline_end_ts(deadlines[0]),
         deadline_b_ts=pair_features.deadline_end_ts(deadlines[1]),
-        fee_multiplier_a=multipliers[0], fee_multiplier_b=multipliers[1])
+        fee_multiplier_a=multipliers[0], fee_multiplier_b=multipliers[1],
+        trades_a=trades[0], trades_b=trades[1], later_contracts=later)
+
+
+def _later(candles, deadline_ts: int, closed_ts: int | None = None):
+    """
+    A contract at a later deadline than a pair's contract B.
+
+    Args:
+        candles (list[dict]): Its candles.
+        deadline_ts (int): When its stated deadline ends, Unix seconds.
+        closed_ts (int | None): When its market closed; None while open.
+
+    Returns:
+        pair_features.LaterContract: The contract.
+    """
+    return pair_features.LaterContract(pair_features.leg_history(candles), deadline_ts, closed_ts)
 
 
 def _row(columns: dict, i: int = 0) -> dict:
@@ -319,7 +365,11 @@ class TestHandComputed:
     def test_every_column_at_one_hour(self):
         # The fee below is the bot's 7% taker fee rate
         assert config.TAKER_FEE_RATE == 0.07
-        row = _row(_columns(_HAND_A, _HAND_B, [_H]))
+        # Contract C asks the same question by Apr 30, 2025, 30 days after B
+        trades = (pair_features.trade_history(_HAND_TRADES_A),
+                  pair_features.trade_history(_HAND_TRADES_B))
+        row = _row(_columns(_HAND_A, _HAND_B, [_H], trades=trades,
+                            later=[_later(_HAND_C, _HAND_C_DEADLINE)]))
         # At _H, A's latest candle is its own at _H (age 0) and B's the one
         # at 743 (age 1 hour): B's candle at 745 ends after _H and is not read
         quotes = {
@@ -358,7 +408,18 @@ class TestHandComputed:
             "volume_diff_pct_1w": -3_200 / 56, "volume_abs_diff_pct_1w": 3_200 / 56,
             # Open interest: 90 against 190 is -100 over 140
             "open_interest_diff_pct": -10_000 / 140, "open_interest_abs_diff_pct": 10_000 / 140,
+            # A's trades in (576, 744] hours: 10 + 30 + 5.5 bought as YES, 20 + 4.5
+            # as NO, so 21 over 70. B's: 8 as YES, 2 + 10 + 10 + 10 as NO, so -24 over 40
+            "a_net_buying_1w": 0.30, "b_net_buying_1w": -0.60, "net_buying_diff_1w": -0.90,
+            # The prices are 0.29 (A), 0.43 (B) and 0.55 (C). Before A's deadline
+            # "not yet" falls from 1 to 0.71 in 14 days, a pace of 0.0244636 a day;
+            # after B's from 0.57 to 0.45 in 30 days, 0.0078796 a day. Their
+            # average, 0.0161716, over the 45 days between A and B gives a gap of
+            # 0.71 * (1 - exp(-0.7277224)) = 0.3670644, against the real 0.14
+            "gap_over_neighbour_pace": 0.14 - 0.71 * (1.0 - math.exp(
+                -45 * (-math.log(0.71) / 14 + math.log(0.57 / 0.45) / 30) / 2)),
         }
+        assert quotes["gap_over_neighbour_pace"] == pytest.approx(-0.2270644, abs=1e-7)
         exact = {
             "a_quote_age_h": 0.0, "b_quote_age_h": 1.0,
             # A's candles ending in (743, 744]: 744 (21). In (720, 744]: 730
@@ -451,17 +512,227 @@ class TestNoCandleFromAfterTheHour:
         added = [junk(hour + rng.randint(1, 900 * _HOUR)) for _ in range(5)]
         return kept + replaced + added
 
+    @staticmethod
+    def _trades_after(trades: list[tuple], hour: int, rng: random.Random):
+        """
+        Drop every trade made after hour and add others after it.
+
+        Args:
+            trades (list[tuple]): The trades.
+            hour (int): Unix seconds.
+            rng (random.Random): The source of the added trades.
+
+        Returns:
+            pair_features.TradeHistory: The trades up to hour, then others.
+        """
+        kept = [trade for trade in trades if trade[0] <= hour * 1_000]
+        return pair_features.trade_history(kept + [
+            (hour * 1_000 + rng.randint(1, 10**9), 0.5, rng.randint(1, 10**6),
+             rng.choice(["yes", "no"])) for _ in range(8)])
+
     def test_garbage_after_the_hour_changes_nothing(self):
         rng = random.Random(20261216)
         hours = list(range(_at(10), _at(760), _HOUR))
-        whole = _columns(_HAND_A, _HAND_B, hours)
+        trades = (_HAND_TRADES_A, _HAND_TRADES_B)
+        read = tuple(pair_features.trade_history(t) for t in trades)
+        whole = _columns(_HAND_A, _HAND_B, hours, trades=read,
+                         later=[_later(_HAND_C, _HAND_C_DEADLINE)])
         for hour in (_at(10), _at(23), _at(575), _at(719), _at(742), _at(743), _H, _at(745)):
             i = hours.index(hour)
             for _ in range(3):
                 mutated = _columns(self._garbage_after(_HAND_A, hour, rng),
-                                   self._garbage_after(_HAND_B, hour, rng), [hour])
+                                   self._garbage_after(_HAND_B, hour, rng), [hour],
+                                   trades=tuple(self._trades_after(t, hour, rng) for t in trades),
+                                   later=[_later(self._garbage_after(_HAND_C, hour, rng),
+                                                 _HAND_C_DEADLINE)])
                 for name in pair_features.SNAPSHOT_COLUMNS:
                     assert _same(mutated[name], whole[name][i:i + 1]), (hour, name)
+
+
+class TestNetBuying:
+    """Which side of a contract was being bought, from its own trades."""
+
+    @staticmethod
+    def _bought(trades, hours=(_H,)) -> list[float | None]:
+        """
+        Contract A's net buying at each hour.
+
+        Args:
+            trades: Its trades, or None when they are not known.
+            hours: The hours, Unix seconds.
+
+        Returns:
+            list[float | None]: The values, None for a missing one.
+        """
+        read = None if trades is None else pair_features.trade_history(trades)
+        columns = _columns(_HAND_A, _HAND_B, list(hours), trades=(read, None))
+        return [_row(columns, i)["a_net_buying_1w"] for i in range(len(hours))]
+
+    @staticmethod
+    def _run(sides: str, size: float = 1.0) -> list[tuple]:
+        """
+        One trade an hour, the last at _H.
+
+        Args:
+            sides (str): "y" or "n" for each trade, oldest first.
+            size (float): Contracts in each.
+
+        Returns:
+            list[tuple]: The trades.
+        """
+        return [((_H - i * _HOUR) * 1_000, 0.3, size, "yes" if side == "y" else "no")
+                for i, side in enumerate(reversed(sides))]
+
+    def test_all_one_way_and_even(self):
+        assert self._bought(self._run("yyyyy")) == [1.0]
+        assert self._bought(self._run("nnnnnn")) == [-1.0]
+        assert self._bought(self._run("ynynyn")) == [0.0]
+
+    def test_a_trade_counts_by_its_size(self):
+        trades = [*self._run("nnnn"), (_H * 1_000, 0.3, 12, "yes")]
+        assert self._bought(trades) == [0.5]
+
+    def test_fewer_than_five_trades_give_no_value(self):
+        assert config.PAIR_NET_BUYING_MIN_TRADES == 5
+        assert self._bought(self._run("yyyy")) == [None]
+        # None at all: known, but nothing to read
+        assert self._bought([]) == [None]
+        # A trade that names no side, or no size, is not one of the five
+        assert self._bought([*self._run("yyyy"), (_H * 1_000, 0.3, 9, None)]) == [None]
+        assert self._bought([*self._run("yyyy"), (_H * 1_000, 0.3, 0, "yes")]) == [None]
+        assert self._bought([*self._run("yyyy"), (_H * 1_000, 0.3, None, "yes")]) == [None]
+
+    def test_trades_that_are_not_known_give_no_value(self):
+        assert self._bought(None) == [None]
+
+    def test_the_window_opens_after_seven_days_and_closes_on_the_hour(self):
+        week = 7 * 24 * _HOUR
+        trades = [*self._run("yyyyy"), ((_H - week) * 1_000, 0.3, 100, "no")]
+        # Exactly 7 days old is outside; a millisecond later is inside
+        assert self._bought(trades) == [1.0]
+        trades[-1] = ((_H - week) * 1_000 + 1, 0.3, 5, "no")
+        assert self._bought(trades) == [0.0]
+
+    def test_the_difference_needs_both(self):
+        both = pair_features.trade_history(self._run("yyyyy"))
+        row = _row(_columns(_HAND_A, _HAND_B, [_H], trades=(both, None)))
+        assert row["net_buying_diff_1w"] is None and row["a_net_buying_1w"] == 1.0
+        other = pair_features.trade_history(self._run("nnnnn"))
+        assert _row(_columns(_HAND_A, _HAND_B, [_H], trades=(both, other)))[
+            "net_buying_diff_1w"] == -2.0
+
+    def test_the_order_of_the_trades_does_not_matter(self):
+        trades = list(_HAND_TRADES_A)
+        random.Random(3).shuffle(trades)
+        assert self._bought(trades) == self._bought(_HAND_TRADES_A)
+
+    def test_sizes_add_up_exactly_after_a_long_history(self):
+        # 400,000 trades of 33,333.33 contracts more than 7 days ago change nothing
+        old = [((_H - 8 * 86_400) * 1_000 - i, 0.3, 33_333.33, "yes") for i in range(400_000)]
+        assert self._bought(old + self._run("yynnn", 0.01)) == [-0.2]
+
+    @pytest.mark.parametrize("change", [
+        {"ts_ms": np.array([2, 1])}, {"ts_ms": np.array([1])}, {"ts_ms": [1, 2]},
+        {"yes_bought": np.array([1.0, 2.0])},
+    ])
+    def test_a_trade_history_is_checked(self, change):
+        fields = {"ts_ms": np.array([1, 2]), "yes_bought": np.array([5, 0]),
+                  "no_bought": np.array([0, 5]), **change}
+        with pytest.raises(ValueError):
+            pair_features.TradeHistory(**fields)
+
+    def test_a_changed_window_is_refused(self, monkeypatch):
+        monkeypatch.setattr(config, "PAIR_NET_BUYING_WINDOW", "1d")
+        with pytest.raises(ValueError, match="PAIR_NET_BUYING_WINDOW"):
+            _columns(_HAND_A, _HAND_B, [_H])
+
+
+class TestGapOverNeighbourPace:
+    """The price gap against the one the deadlines around it suggest."""
+
+    _DAY = 86_400
+    # Three deadlines 20 days apart, the first 20 days after _H
+    _ENDS = (_H + 20 * _DAY, _H + 40 * _DAY, _H + 60 * _DAY)
+
+    def _gap(self, prices, *, later=None, ends=None, hour=_H) -> float | None:
+        """
+        The column for contracts A, B and C at these prices.
+
+        Args:
+            prices: The three prices; each quoted 1 cent either side.
+            later: The later contracts; contract C at prices[2] by default.
+            ends: When the three deadlines end; _ENDS by default.
+            hour (int): The hour, Unix seconds.
+
+        Returns:
+            float | None: The value; None when missing.
+        """
+        ends = ends or self._ENDS
+        a, b, c = ([_candle(_H, price + 0.01, price - 0.01, 1, 1)] for price in prices)
+        columns = pair_features.snapshot_columns(
+            pair_features.leg_history(a), pair_features.leg_history(b),
+            np.array([hour], dtype=np.int64), deadline_a_ts=ends[0], deadline_b_ts=ends[1],
+            fee_multiplier_a=1.0, fee_multiplier_b=1.0, trades_a=None, trades_b=None,
+            later_contracts=[_later(c, ends[2])] if later is None else later)
+        return _row(columns)["gap_over_neighbour_pace"]
+
+    def test_an_even_pace_reads_as_zero(self):
+        # The same 10% chance in every 20 days: nothing between A and B stands out
+        prices = [1 - 0.9**n for n in (1, 2, 3)]
+        assert self._gap(prices) == pytest.approx(0.0, abs=1e-12)
+
+    def test_a_gap_priced_likelier_than_its_neighbours_is_above_zero(self):
+        assert self._gap([0.10, 0.40, 0.45]) > 0.2
+        # And one priced less likely is below it
+        assert self._gap([0.30, 0.32, 0.60]) < -0.2
+
+    def test_no_later_contract_gives_no_value(self):
+        assert self._gap([0.10, 0.20, 0.30], later=[]) is None
+
+    def test_a_later_contract_priced_below_b_counts_as_no_pace(self):
+        # Later deadlines can only be likelier: a lower price reads as an even one
+        assert self._gap([0.10, 0.30, 0.20]) == pytest.approx(self._gap([0.10, 0.30, 0.30]))
+
+    def test_the_nearest_one_with_a_usable_quote_is_read(self):
+        def later(price: float, days: int, *, ts: int = _H, closed: int | None = None):
+            """A contract at one price whose deadline ends days after _H."""
+            return _later([_candle(ts, price + 0.01, price - 0.01, 1, 1)],
+                          _H + days * self._DAY, closed)
+        prices = [0.10, 0.20, 0.35]
+        far = later(0.35, 60)
+        want = self._gap(prices)
+        # Each of these is nearer than far, and cannot be read at _H: its last
+        # candle is too old, or comes later, its market has closed, or its ask is $1
+        too_old = later(0.25, 50, ts=_H - 169 * _HOUR)
+        not_yet = later(0.25, 50, ts=_H + _HOUR)
+        closed = later(0.25, 50, closed=_H)
+        no_seller = _later([_candle(_H, 1.0, 0.98, 1, 1)], _H + 50 * self._DAY)
+        for unusable in (too_old, not_yet, closed, no_seller):
+            assert self._gap(prices, later=[unusable, far]) == pytest.approx(want)
+        # One still open is read instead of the further one
+        assert self._gap(prices, later=[later(0.25, 50, closed=_H + 1), far]) != pytest.approx(want)
+
+    def test_a_contract_nobody_bids_on_still_has_a_price(self):
+        # Contract C with no YES bid: priced on the $0.99 NO ask the candle stores
+        no_bid = [_candle(_H, 0.41, 0.0, 1, 1)]
+        priced = [_candle(_H, 0.41, 0.01, 1, 1)]
+        got, want = (self._gap([0.05, 0.10, 0.0], later=[_later(c, self._ENDS[2])])
+                     for c in (no_bid, priced))
+        assert got is not None and got == pytest.approx(want)
+
+    def test_less_than_a_day_to_the_first_deadline_gives_no_value(self):
+        assert config.PAIR_PACE_MIN_DAYS == 1.0
+        ends = (_H + self._DAY, _H + 20 * self._DAY, _H + 40 * self._DAY)
+        assert self._gap([0.10, 0.20, 0.30], ends=ends) is not None
+        ends = (_H + self._DAY - 1, *ends[1:])
+        assert self._gap([0.10, 0.20, 0.30], ends=ends) is None
+
+    def test_it_is_always_between_minus_one_and_one(self):
+        rng = random.Random(11)
+        for _ in range(200):
+            prices = [rng.uniform(0.02, 0.98) for _ in range(3)]
+            value = self._gap(prices)
+            assert value is not None and -1.0 <= value <= 1.0
 
 
 class TestCarryLimit:
@@ -853,7 +1124,8 @@ class TestVolumeRule:
                               *(c["ts"] + 86_400 for c in candles[:10])})
             got = pair_features.snapshot_columns(
                 leg, leg, np.array(moments, dtype=np.int64), deadline_a_ts=_H,
-                deadline_b_ts=_H, fee_multiplier_a=1.0, fee_multiplier_b=1.0)["a_volume_1d"]
+                deadline_b_ts=_H, fee_multiplier_a=1.0, fee_multiplier_b=1.0,
+                trades_a=None, trades_b=None, later_contracts=())["a_volume_1d"]
             for moment, value in zip(moments, got, strict=True):
                 want = depth_model.volume_24h(candles, moment)
                 if want is None:
@@ -990,17 +1262,27 @@ class TestStatedOrder:
 
 
 class TestPairColumns:
-    """The two pair facts a model may read: ladder and gap_days."""
+    """The pair facts a model may read: ladder, gap_days and the event types."""
 
     def test_values(self):
-        assert pair_features.pair_columns(date(2025, 3, 14), date(2025, 3, 28),
-                                          same_event=True) == {"ladder": 1, "gap_days": 14}
-        assert pair_features.pair_columns(date(2025, 2, 14), date(2025, 2, 28),
-                                          same_event=False) == {"ladder": 0, "gap_days": 14}
+        no_type = dict.fromkeys(event_types.EVENT_TYPE_COLUMNS, 0)
+        assert pair_features.pair_columns(
+            date(2025, 3, 14), date(2025, 3, 28), same_event=True,
+            event_title="When will Anduril officially announce an IPO?",
+            title="Will Anduril IPO by Mar 14, 2025?") == {
+                "ladder": 1, "gap_days": 14, **no_type, "type_ipo": 1, "decided_by_one": 1}
+        assert pair_features.pair_columns(
+            date(2025, 2, 14), date(2025, 2, 28), same_event=False,
+            event_title=None, title=None) == {"ladder": 0, "gap_days": 14, **no_type}
         # The keys are the pair facts a model may read
         assert tuple(pair_features.pair_columns(
-            date(2025, 1, 1), date(2025, 1, 2), same_event=False)) == (
-            pair_features.PAIR_INPUT_COLUMNS)
+            date(2025, 1, 1), date(2025, 1, 2), same_event=False, event_title="x", title="y")
+        ) == pair_features.PAIR_INPUT_COLUMNS == _PAIR_FACTS
+
+    def test_a_title_that_is_not_text_is_refused(self):
+        with pytest.raises(ValueError):
+            pair_features.pair_columns(date(2025, 3, 14), date(2025, 3, 28), same_event=True,
+                                       event_title=5, title=None)
 
     @pytest.mark.parametrize(("deadline_a", "deadline_b"), [
         (date(2025, 3, 28), date(2025, 3, 14)),          # the wrong way round
@@ -1010,13 +1292,14 @@ class TestPairColumns:
     ])
     def test_a_deadline_order_other_than_a_before_b_is_refused(self, deadline_a, deadline_b):
         with pytest.raises(ValueError):
-            pair_features.pair_columns(deadline_a, deadline_b, same_event=True)
+            pair_features.pair_columns(deadline_a, deadline_b, same_event=True,
+                                       event_title=None, title=None)
 
     @pytest.mark.parametrize("same_event", [1, None, "yes", np.bool_(True)])
     def test_same_event_must_be_true_or_false(self, same_event):
         with pytest.raises(ValueError):
             pair_features.pair_columns(date(2025, 3, 14), date(2025, 3, 28),
-                                       same_event=same_event)
+                                       same_event=same_event, event_title=None, title=None)
 
 
 class TestOnehotRow:
@@ -1159,12 +1442,19 @@ class TestSnapshotColumnsShape:
         {"fee_multiplier_a": True},
         {"fee_multiplier_a": -0.5},
         {"fee_multiplier_b": -1e-9},
+        {"trades_a": []},
+        {"trades_b": [(_H * 1_000, 0.5, 1, "yes")]},
+        {"later_contracts": ["not a contract"]},
+        # A deadline that is not after contract B's
+        {"later_contracts": [_later(_HAND_B, _H)]},
+        # The later of the two given first
+        {"later_contracts": [_later(_HAND_B, _H + 7_200), _later(_HAND_B, _H + 3_600)]},
     ])
     def test_bad_arguments_are_refused(self, change):
         leg = pair_features.leg_history(_HAND_A)
         arguments = {"a": leg, "b": leg, "hours": np.array([_H]), "deadline_a_ts": _H,
                      "deadline_b_ts": _H, "fee_multiplier_a": 1.0, "fee_multiplier_b": 1.0,
-                     **change}
+                     "trades_a": None, "trades_b": None, "later_contracts": (), **change}
         with pytest.raises(ValueError):
             pair_features.snapshot_columns(
                 arguments.pop("a"), arguments.pop("b"), arguments.pop("hours"), **arguments)
@@ -1215,8 +1505,9 @@ class TestQuoteRangeParity:
 class TestImports:
     """
     pair_features may sit on the live trading path: from the package it
-    imports config, historical (the usable YES ask rule) and scanner (the
-    shared order of two stated deadlines), never the backtest, the depth
+    imports config, event_types (the kind of event a title is about),
+    historical (the usable YES ask rule) and scanner (the shared order of
+    two stated deadlines), never the backtest, the depth
     model or a dashboard.
     """
 
@@ -1234,4 +1525,4 @@ class TestImports:
             elif isinstance(node, ast.Import):
                 package |= {alias.name for alias in node.names
                             if alias.name.startswith("kalshi_betting")}
-        assert package == {"config", "historical", "scanner"}
+        assert package == {"config", "event_types", "historical", "scanner"}

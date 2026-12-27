@@ -112,6 +112,7 @@ def test_only_reshaped_inputs_is_on_as_shipped():
     assert "\nMODEL_SIZED_TO_EVENTS = False\n" in source
     assert "\nMODEL_EQUAL_AVERAGE = False\n" in source
     assert "\nMODEL_RESHAPED_INPUTS = True\n" in source
+    assert "\nMODEL_EXTRA_INPUTS = False\n" in source
     # This module turns every change off (_SMALL), whatever config.py ships
     off = model_lab._constants_now()
     assert off.changes == ()
@@ -120,6 +121,7 @@ def test_only_reshaped_inputs_is_on_as_shipped():
     assert replace(off, sized_to_events=True).changes == ("sized_to_events",)
     assert replace(off, equal_average=True).changes == ("equal_average",)
     assert replace(off, reshaped_inputs=True).changes == ("reshaped_inputs",)
+    assert replace(off, extra_inputs=True).changes == ("extra_inputs",)
     # How much each row counts is recorded too, unless the change that sets it itself is on
     assert replace(off, row_weights="pair_leaf").changes == ("pair_leaf",)
     assert replace(off, row_weights="pair_leaf", sized_to_events=True).changes == (
@@ -128,11 +130,12 @@ def test_only_reshaped_inputs_is_on_as_shipped():
     # What the Models page compares a run's record with
     assert config.model_training_changes_now() == off.changes
     assert set(config.MODEL_CHANGES) == {"price_start", "all_events", "sized_to_events",
-                                         "equal_average", "reshaped_inputs"}
+                                         "equal_average", "reshaped_inputs", "extra_inputs"}
 
 
 @pytest.mark.parametrize("name", ["MODEL_PRICE_START", "MODEL_SIZED_TO_EVENTS",
-                                  "MODEL_EQUAL_AVERAGE", "MODEL_RESHAPED_INPUTS"])
+                                  "MODEL_EQUAL_AVERAGE", "MODEL_RESHAPED_INPUTS",
+                                  "MODEL_EXTRA_INPUTS"])
 @pytest.mark.parametrize("value", [None, 1, "yes"])
 def test_a_switch_that_is_neither_on_nor_off_is_refused(monkeypatch, name, value):
     monkeypatch.setattr(config, name, value)
@@ -1049,6 +1052,55 @@ def test_a_wider_gap_never_raises_xgboosts_forecast_from_reshaped_inputs(base_db
         last = told
 
 
+# ── Extra columns ─────────────────────────────────────────────────────────────
+
+# The extra columns enough of the made-up database's events have: the wide event alone
+# is a meeting, and nothing in it is any other type
+_EXTRA_KEPT = (*pair_features.TRADE_COLUMNS, pair_features.NEIGHBOUR_COLUMN, "type_ipo",
+               "type_vote", "type_price_level", "decided_by_one", "decided_by_group",
+               "decided_by_no_one")
+
+
+def test_extra_columns_reach_the_models_only_when_they_are_on(base_db, facts):
+    off = _rows_with(base_db, facts, model_lab._constants_now())
+    on = _rows_with(base_db, facts, replace(model_lab._constants_now(), extra_inputs=True))
+    extra = set(pair_features.EXTRA_INPUT_COLUMNS)
+    assert not extra & set(off.plan.columns)
+    # In the database's order, and only the event types found on enough events
+    assert [name for name in on.plan.columns if name in extra] == list(_EXTRA_KEPT)
+    # Everything else is as it was: the same rows, results and other columns
+    assert [name for name in on.plan.columns if name not in extra] == list(off.plan.columns)
+    kept = [place for place, name in enumerate(on.plan.columns) if name not in extra]
+    np.testing.assert_array_equal(on.inputs[:, kept], off.inputs)
+    np.testing.assert_array_equal(on.paid, off.paid)
+    for name in _EXTRA_KEPT:
+        assert np.nanstd(on.inputs[:, on.plan.columns.index(name)]) > 0, name
+
+
+@pytest.mark.parametrize("reshaped", [False, True], ids=["as stored", "reshaped"])
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_every_kind_learns_from_the_extra_columns(base_db, facts, kind, reshaped):
+    constants = replace(model_lab._constants_now(), extra_inputs=True, reshaped_inputs=reshaped)
+    training = _rows_with(base_db, facts, constants)
+    model, _ = model_lab._fit(kind, training, constants)
+    column = training.plan.columns.index("decided_by_one")
+    assert model.n_features_in_ == len(training.plan.columns)
+    if reshaped:
+        first = model_lab._base_model(model).named_steps["reshape"]
+        assert first.names == (*_MADE, *_EXTRA_KEPT)
+        assert f", reads {46 + len(_EXTRA_KEPT)} reshaped columns" in model_lab._change_text(model)
+    # Results that follow one extra column alone are learned from it, or from the event type
+    # that marks the same pairs here
+    told = replace(training, paid=training.inputs[:, column].astype(np.int8))
+    taught, _ = model_lab._fit(kind, told, constants)
+    ranked = [name for name, _ in model_lab._importance(kind, taught, told, constants)]
+    assert {"decided_by_one", "type_ipo"} & set(ranked[:3])
+    # The extra columns are part of the model's key
+    off = replace(constants, extra_inputs=False)
+    assert model_lab._model_key(kind, "2026-08", training, constants, {}) != model_lab._model_key(
+        kind, "2026-08", _rows_with(base_db, facts, off), off, {})
+
+
 # ── Keys ──────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("name", ["MODEL_RESHAPE_LEAST_PRICE", "MODEL_RESHAPE_LEAST_HOURS",
@@ -1242,7 +1294,7 @@ def reshaped_run(base_db, tmp_path_factory) -> tuple[Path, str]:
 # Every change switched on
 _TOGETHER = {**_SMALL, "MODEL_PRICE_START": True, "MODEL_CALIBRATION": "all_events",
              "MODEL_SIZED_TO_EVENTS": True, "MODEL_EQUAL_AVERAGE": True,
-             "MODEL_RESHAPED_INPUTS": True}
+             "MODEL_RESHAPED_INPUTS": True, "MODEL_EXTRA_INPUTS": True}
 
 
 @pytest.fixture(scope="module")
@@ -1328,8 +1380,10 @@ def test_a_run_reshapes_every_models_inputs_and_says_so(reshaped_run):
             "version": "reshaped-inputs-1", "columns": list(_MADE),
             "limits": {"price_odds": 1, "gap_over_pace": -1}, "least_price": 0.005,
             "least_hours": 12, "score_pull": 20, "score_parts": 5}}
-        # The file lists the pair database's columns, which a live run builds its rows from
-        assert set(pair_features.SNAPSHOT_COLUMNS) < set(held["columns"])
+        # The file lists the pair database's columns, which a live run builds its rows from,
+        # and none of the extra ones, which are switched off
+        assert set(pair_features.SNAPSHOT_COLUMNS) - set(held["columns"]) == set(
+            pair_features.EXTRA_INPUT_COLUMNS) & set(pair_features.SNAPSHOT_COLUMNS)
     assert log.count(", reads 46 reshaped columns") == len(files)
 
 
@@ -1340,8 +1394,14 @@ def test_every_change_at_once_trains_every_kind(together_run):
     assert {kind for kind, *_ in finals} == set(config.MODEL_FILE_KINDS)
     for kind, file, _ in finals:
         held = joblib.load(folder / file)
-        # What the four learned with; averaging them is the average's own
-        assert set(held["changes"]) == set(config.MODEL_CHANGES) - {"equal_average"}
+        # What the four learned with; averaging them is the average's own, and the
+        # extra columns are in the file's list of columns
+        assert set(held["changes"]) == set(config.MODEL_CHANGES) - {"equal_average",
+                                                                    "extra_inputs"}
+        assert set(_EXTRA_KEPT) <= set(held["columns"])
+        # So a live run that scores with it reads trades and later deadlines too
+        listed = SimpleNamespace(columns=tuple(held["columns"]))
+        assert model_live.reads_trades(listed) and model_live.reads_later_deadlines(listed)
         assert held["calibration_events"] == held["training_events"]
         inside = held["model"].models if kind == "equal_average" else {kind: held["model"]}
         for model in inside.values():

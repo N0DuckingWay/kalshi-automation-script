@@ -99,6 +99,7 @@ _SMALL = {
     "MODEL_SIZED_TO_EVENTS": False,
     "MODEL_EQUAL_AVERAGE": False,
     "MODEL_RESHAPED_INPUTS": False,
+    "MODEL_EXTRA_INPUTS": False,
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
@@ -1419,8 +1420,11 @@ def test_final_model_files_are_named_hashed_and_hold_what_a_run_needs(base_run, 
         assert held["onehot"]["a_tag_btc"] == ("tag", "a", "BTC")
         assert held["history"] == [[entry[0].isoformat(), *entry[1:]]
                                    for entry in base_run.history[kind]]
-        assert held["columns"][:len(pair_features.SNAPSHOT_COLUMNS)] == list(
-            pair_features.SNAPSHOT_COLUMNS)
+        # Every stored column but the extra ones, which a switch adds
+        stored = [name for name in pair_features.model_input_columns(())
+                  if name not in pair_features.EXTRA_INPUT_COLUMNS]
+        assert held["columns"][:len(stored)] == stored and len(stored) == 60
+        assert not set(held["columns"]) & set(pair_features.EXTRA_INPUT_COLUMNS)
         rows = np.zeros((3, len(held["columns"])), dtype=np.float32)
         forecasts = held["model"].predict_proba(rows)[:, 1]
         assert ((forecasts >= 0) & (forecasts <= 1)).all()

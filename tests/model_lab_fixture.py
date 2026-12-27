@@ -43,9 +43,13 @@ Purpose:
 
     Some events' B contract settles NO late (LATE_SETTLE_DAYS after its
     deadline), so the pair waits for its outcome past the 14 days a month's
-    model allows. Every pair's hours run from its event's opening
-    (OPEN_DAYS_BEFORE days or a little more before its first deadline) to
-    contract A's close; about one hour in eleven is not buyable. The
+    model allows. Each event's kind goes with its category (EVENT_TYPES), but
+    the wide event alone is a meeting, and each pair's net buying and
+    neighbouring pace are made-up numbers, empty in some hours: the extra
+    columns a switch hands the models (config.MODEL_EXTRA_INPUTS). Every
+    pair's hours run from its event's opening (OPEN_DAYS_BEFORE days or a
+    little more before its first deadline) to contract A's close; about one
+    hour in eleven is not buyable. The
     snapshot columns this fixture does not fill (most movements and
     volumes) are empty, as columns are in the real database when a quote
     is missing.
@@ -109,6 +113,11 @@ EXTRA_FIRST_DEADLINES = (date(2026, 10, 19), date(2026, 10, 27))
 EXTRA_EVENTS = len(EXTRA_FIRST_DEADLINES)
 # Each event's category, cycling, with its one tag
 CATEGORIES = (("Crypto", "BTC"), ("Economics", "CPI"), ("Politics", "Congress"))
+# The event type and the decider of each category's pairs, and of the wide event's
+EVENT_TYPES = {"BTC": ("type_price_level", "decided_by_no_one"),
+               "CPI": ("type_ipo", "decided_by_one"),
+               "Congress": ("type_vote", "decided_by_group"),
+               SOLO_TAG: ("type_meeting", "decided_by_group")}
 # Half the gap between each contract's ask and bid, in dollars; the fee per
 # pair, in dollars; and each contract's fee multiplier
 HALF_WIDTH = 0.005
@@ -324,6 +333,13 @@ def _snapshot_rows(a: _Contract, b: _Contract, rng: np.random.Generator) -> list
             "a_hours_to_deadline": (pair_features.deadline_end_ts(a.deadline) - hour) / _HOUR,
             "b_hours_to_deadline": (pair_features.deadline_end_ts(b.deadline) - hour) / _HOUR,
             "buyable": int(number % UNBUYABLE_EVERY != 5 and cost + FEE < 1.0)})
+        # Made up from the hour alone, so the random numbers above stay as they were
+        if number % 7:
+            row["a_net_buying_1w"] = round(math.sin(number), 3)
+            row["b_net_buying_1w"] = round(math.cos(number / 5), 3)
+            row["net_buying_diff_1w"] = round(row["b_net_buying_1w"] - row["a_net_buying_1w"], 6)
+        if number % 5:
+            row["gap_over_neighbour_pace"] = round(math.sin(number / 9) / 10, 4)
         row["ts"] = hour
         rows.append(row)
     return rows
@@ -388,13 +404,14 @@ def write_model_lab_fixture(path: Path, *, extra: bool = False) -> Path:
                 pair_id += 1
                 impossible = a.yes and not b.yes
                 paid = None if impossible else int(not (b.yes and not a.yes))
-                conn.execute(
-                    "INSERT INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (pair_id, a.ticker, b.ticker, f"{a.series} | rungs",
-                     int(a.event_ticker == b.event_ticker), (b.deadline - a.deadline).days,
-                     a.category, int(a.yes), int(b.yes), paid, int(impossible),
-                     max(a.settlement_ts, b.settlement_ts), rows[0]["ts"], rows[-1]["ts"],
-                     len(rows)))
+                own = {**pair_features.pair_columns(
+                    a.deadline, b.deadline, same_event=a.event_ticker == b.event_ticker,
+                    event_title=None, title=None), **dict.fromkeys(EVENT_TYPES[a.tags[0]], 1)}
+                values = (pair_id, a.ticker, b.ticker, f"{a.series} | rungs", *own.values(),
+                          a.category, int(a.yes), int(b.yes), paid, int(impossible),
+                          max(a.settlement_ts, b.settlement_ts), rows[0]["ts"], rows[-1]["ts"],
+                          len(rows))
+                conn.execute(f"INSERT INTO pairs VALUES ({', '.join('?' * len(values))})", values)
                 conn.executemany(
                     f"INSERT INTO snapshots ({', '.join(snapshot_names)}) "
                     f"VALUES ({', '.join('?' * len(snapshot_names))})",

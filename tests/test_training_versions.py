@@ -74,6 +74,7 @@ _TRAINING_CODE = {
     "model_lab._PRICE_KEYWORDS": ("_PRICE_START_VERSION",),
     "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
     "model_lab._LIMITS_COUNT_WEIGHT": ("_SIZED_VERSION",),
+    "model_lab._reshaped_names": ("_RESHAPED_VERSION",),
     "model_lab._final_average": ("_AVERAGE_VERSION",)}
 # What that code uses of its own module and is left out of the record, with why a change to it
 # needs no version
@@ -376,6 +377,7 @@ def _keys_now(path: Path) -> list[str]:
 @pytest.mark.parametrize("name, value", [
     ("MODEL_PRICE_START", True), ("MODEL_CALIBRATION", "all_events"),
     ("MODEL_SIZED_TO_EVENTS", True), ("MODEL_RESHAPED_INPUTS", True),
+    ("MODEL_EXTRA_INPUTS", True),
     ("MODEL_ROW_WEIGHTS", "pair_planned"), ("MODEL_TRAIN_MAX_ROWS", 500)])
 def test_a_change_to_training_gives_every_kind_another_key(base_db, monkeypatch, name, value):
     """So the next training trains every kind again."""

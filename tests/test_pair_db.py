@@ -96,13 +96,13 @@ import re
 import sqlite3
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from kalshi_betting import config, pair_db, pair_features, scanner
+from kalshi_betting import config, event_types, pair_db, pair_features, scanner
 
 from . import pair_data_fixture as fx
 from .test_pair_features import _fixture_candles
@@ -344,7 +344,7 @@ class TestRefusals:
         with pytest.raises(pair_db.PairDataError, match="no format row"):
             pair_db.open_read_only(path)
 
-    @pytest.mark.parametrize("stored", ["pair-data-v1", "pair-data-v3", "", "PAIR-DATA-V2"])
+    @pytest.mark.parametrize("stored", ["pair-data-v2", "pair-data-v4", "", "PAIR-DATA-V3"])
     def test_another_format_is_refused(self, tmp_path, stored):
         path = _copy(tmp_path)
         _change(path, f"UPDATE meta SET value = '{stored}' WHERE key = 'format'")
@@ -527,8 +527,11 @@ class TestLayout:
     @pytest.mark.parametrize("statement", [
         # The same two tickers twice
         "INSERT INTO pairs SELECT 99, ticker_a, ticker_b, group_key, ladder, gap_days, "
-        "category, a_resolved_yes, b_resolved_yes, pair_paid, impossible, label_known_ts, "
+        + ", ".join(event_types.EVENT_TYPE_COLUMNS) + ", category, a_resolved_yes, "
+        "b_resolved_yes, pair_paid, impossible, label_known_ts, "
         "first_ts, last_ts, hours FROM pairs WHERE pair_id = 1",
+        # An event type other than 0 or 1
+        "UPDATE pairs SET type_ipo = 2 WHERE pair_id = 1",
         # A result other than yes or no, and a resolution that disagrees with it
         "UPDATE contracts SET result = 'void' WHERE ticker = 'KXBTCREACH-25-MAR14'",
         "UPDATE contracts SET resolved_yes = 0 WHERE ticker = 'KXBTCREACH-25-MAR14'",
@@ -786,8 +789,24 @@ def _fixture_candles_for(calls: list[str] | None = None):
     return candles_for
 
 
-def _write(path: Path, pairs, candles_for, *, series=None,
-           provenance=None) -> pair_db.PairDataSummary:
+def _fixture_trades_for(ticker: str) -> list[tuple] | None:
+    """
+    Read one of the test database's contracts' trades, as trades_for.
+
+    Args:
+        ticker (str): The contract.
+
+    Returns:
+        list[tuple] | None: Its trades; None when they are not known in full
+            or the test database lacks it.
+    """
+    trades = {c.ticker: c.trades for c in fx.CONTRACTS}.get(ticker)
+    return None if trades is None else list(trades)
+
+
+def _write(path: Path, pairs, candles_for, *, series=None, provenance=None,
+           trades_for=_fixture_trades_for, data_through: date = _DATA_THROUGH
+           ) -> pair_db.PairDataSummary:
     """
     Run the writer with this file's defaults.
 
@@ -797,13 +816,16 @@ def _write(path: Path, pairs, candles_for, *, series=None,
         candles_for: The candle reader.
         series: Kalshi's list of series; the test database's by default.
         provenance: The caller's facts; _PROVENANCE by default.
+        trades_for: The trade reader; the test database's by default.
+        data_through (date): The day the data was gathered.
 
     Returns:
         pair_db.PairDataSummary: What was written.
     """
     return pair_db.write_pair_data(
-        pairs, candles_for, series_categories=_FIXTURE_SERIES if series is None else series,
-        data_through=_DATA_THROUGH, out=path,
+        pairs, candles_for, trades_for=trades_for,
+        series_categories=_FIXTURE_SERIES if series is None else series,
+        data_through=data_through, out=path,
         provenance=_PROVENANCE if provenance is None else provenance)
 
 
@@ -1072,7 +1094,8 @@ class TestWriterHandsEachContractItsOwnFacts:
             return pair_features.snapshot_columns(
                 leg, leg, hours, deadline_a_ts=pair_features.deadline_end_ts(a.stated_deadline),
                 deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
-                fee_multiplier_a=multiplier_a, fee_multiplier_b=multiplier_b)
+                fee_multiplier_a=multiplier_a, fee_multiplier_b=multiplier_b,
+                trades_a=None, trades_b=None, later_contracts=())
 
         conn = pair_db.open_read_only(path)
         try:
@@ -1083,6 +1106,161 @@ class TestWriterHandsEachContractItsOwnFacts:
         assert multipliers == {"FEE-A": 1.0, "FEE-B": 0.5}
         own, swapped = columns(1.0, 0.5)["fee"].tolist(), columns(0.5, 1.0)["fee"].tolist()
         assert stored == own and own != swapped
+
+
+class TestWriterTradesAndLaterDeadlines:
+    """The two readings beyond a pair's own candles: its trades, and the next deadline's contract."""
+
+    # The hours both markets were open: every hand-made contract closes at hour 30
+    _HOURS = 30
+    # When the market data was gathered: _write's data_through, 2025-07-01
+    _LAST_USABLE = _DATA_THROUGH - timedelta(days=config.MODEL_LABEL_SETTLE_DAYS)
+
+    @staticmethod
+    def _rungs(deadline_c: date, **change_c) -> list[pair_db.PotentialPair]:
+        """
+        One question at three deadlines: the three pairs its contracts make.
+
+        Args:
+            deadline_c (date): The third contract's stated deadline.
+            change_c: Fields of the third contract to change.
+
+        Returns:
+            list[pair_db.PotentialPair]: The pairs R1-R2, R1-R3 and R2-R3.
+        """
+        a = _hand_leg("LAD-R1", date(2025, 5, 20), event="LAD")
+        b = _hand_leg("LAD-R2", date(2025, 6, 1), event="LAD")
+        c = dataclasses.replace(_hand_leg("LAD-R3", deadline_c, event="LAD"), **change_c)
+        return [_hand_pair(a, b), _hand_pair(a, c), _hand_pair(b, c)]
+
+    @staticmethod
+    def _candles(ticker: str) -> list[dict]:
+        """
+        Three hourly candles, priced higher the later the deadline.
+
+        Args:
+            ticker (str): The contract.
+
+        Returns:
+            list[dict]: Its candles.
+        """
+        ask = {"LAD-R1": 0.20, "LAD-R2": 0.35, "LAD-R3": 0.40}[ticker]
+        return _hand_candles(_T, 3, ask=ask, bid=round(ask - 0.02, 2))
+
+    @staticmethod
+    def _column(path: Path, name: str) -> dict[tuple[str, str], list]:
+        """
+        One hourly column of every stored pair.
+
+        Args:
+            path (Path): The database.
+            name (str): The column.
+
+        Returns:
+            dict[tuple[str, str], list]: The pair's two tickers to its values, by hour.
+        """
+        conn = pair_db.open_read_only(path)
+        try:
+            found: dict[tuple[str, str], list] = {}
+            for a, b, value in conn.execute(
+                    f"SELECT ticker_a, ticker_b, {name} FROM snapshots JOIN pairs "
+                    "USING (pair_id) ORDER BY pair_id, ts"):
+                found.setdefault((a, b), []).append(value)
+            return found
+        finally:
+            conn.close()
+
+    def test_the_pair_with_a_later_deadline_has_the_column(self, tmp_path):
+        path = tmp_path / "db.sqlite"
+        _write(path, self._rungs(self._LAST_USABLE), self._candles)
+        gaps = self._column(path, "gap_over_neighbour_pace")
+        # By hand: prices 0.19, 0.34 and 0.39; R1's deadline ends 81 days after
+        # _T, R2's 12 days later and R3's 16 days after that
+        assert self._LAST_USABLE == date(2025, 6, 17)
+        want = [0.15 - 0.81 * (1 - math.exp(-12 * (
+            -math.log(0.81) / (81 - h / 24) + math.log(0.66 / 0.61) / 16) / 2))
+            for h in range(self._HOURS)]
+        assert gaps[("LAD-R1", "LAD-R2")] == pytest.approx(want)
+        # R1-R3 and R2-R3 have no contract after R3 to compare with
+        assert gaps[("LAD-R1", "LAD-R3")] == gaps[("LAD-R2", "LAD-R3")] == [None] * self._HOURS
+
+    def test_a_later_deadline_too_recent_to_have_settled_for_sure_is_not_read(self, tmp_path):
+        # Kalshi's settled markets hold such a contract only when its event had
+        # already happened, so reading it would tell a model how the pair ended
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, self._rungs(self._LAST_USABLE + timedelta(days=1)), self._candles)
+        assert summary.pairs == 3
+        for values in self._column(path, "gap_over_neighbour_pace").values():
+            assert values == [None] * self._HOURS
+
+    def test_a_later_contract_is_not_read_once_its_market_closed(self, tmp_path):
+        # R3 settled two hours in: only the first two hours can read it
+        path = tmp_path / "db.sqlite"
+        _write(path, self._rungs(self._LAST_USABLE, settlement_ts=_T + 2 * _HOUR), self._candles)
+        values = self._column(path, "gap_over_neighbour_pace")[("LAD-R1", "LAD-R2")]
+        assert [value is None for value in values] == [False] * 2 + [True] * (self._HOURS - 2)
+
+    def test_a_later_contract_with_no_candles_is_passed_over(self, tmp_path):
+        # R3 never had a quote, so nothing at any hour may depend on it: the
+        # pair reads as if R3 had never been listed, with R4 to compare with
+        # and without it
+        want = {}
+        for name, with_r4 in (("alone", False), ("with R4", True)):
+            for r3_exists in (True, False):
+                pairs = self._rungs(self._LAST_USABLE - timedelta(days=5))
+                a, b = pairs[0].leg_1, pairs[0].leg_2
+                if not r3_exists:
+                    pairs = pairs[:1]
+                if with_r4:
+                    d = _hand_leg("LAD-R4", self._LAST_USABLE, event="LAD")
+                    pairs += [_hand_pair(a, d), _hand_pair(b, d)]
+                path = tmp_path / f"{name}-{r3_exists}.sqlite"
+                _write(path, pairs, lambda ticker: None if ticker == "LAD-R3"
+                       else self._candles("LAD-R3" if ticker == "LAD-R4" else ticker))
+                want[name, r3_exists] = self._column(
+                    path, "gap_over_neighbour_pace")[("LAD-R1", "LAD-R2")]
+        assert want["alone", True] == want["alone", False] == [None] * self._HOURS
+        assert want["with R4", True] == want["with R4", False]
+        assert None not in want["with R4", True]
+
+    def test_each_contract_is_read_on_its_own_trades(self, tmp_path):
+        path = tmp_path / "db.sqlite"
+        moment = (_T - _HOUR) * 1_000
+        trades = {"LAD-R1": [(moment + i, 0.2, 1, "yes") for i in range(5)],
+                  "LAD-R2": [(moment + i, 0.3, 1, "no") for i in range(5)]}
+        asked = []
+        _write(path, self._rungs(self._LAST_USABLE), self._candles,
+               trades_for=lambda ticker: asked.append(ticker) or trades.get(ticker))
+        assert self._column(path, "a_net_buying_1w")[("LAD-R1", "LAD-R2")] == [1.0] * self._HOURS
+        assert self._column(path, "b_net_buying_1w")[("LAD-R1", "LAD-R2")] == [-1.0] * self._HOURS
+        assert self._column(path, "net_buying_diff_1w")[
+            ("LAD-R1", "LAD-R2")] == [-2.0] * self._HOURS
+        # R3's trades are not known: its pairs have no net buying for it
+        assert self._column(path, "b_net_buying_1w")[("LAD-R1", "LAD-R3")] == [None] * self._HOURS
+        # Each contract's trades are read once
+        assert sorted(asked) == ["LAD-R1", "LAD-R2", "LAD-R3"]
+
+    def test_a_trade_reader_that_gives_something_else_stops_the_build(self, tmp_path):
+        with pytest.raises(pair_db.PairDataError, match="trades_for"):
+            _write(tmp_path / "db.sqlite", self._rungs(self._LAST_USABLE), self._candles,
+                   trades_for=lambda ticker: "no trades")
+
+    def test_the_event_type_comes_from_contract_a_s_titles(self, tmp_path):
+        a = dataclasses.replace(_hand_leg("IPO-A", date(2025, 5, 20)),
+                                title="Will Anduril IPO by May 20, 2025?")
+        path = tmp_path / "db.sqlite"
+        _write(path, [_hand_pair(a, _hand_leg("IPO-B", date(2025, 6, 1)))],
+               lambda ticker: _hand_candles(_T, 3))
+        conn = pair_db.open_read_only(path)
+        try:
+            [row] = _rows(conn, "SELECT * FROM pairs")
+            modelled = _rows(conn, "SELECT * FROM modelling")
+        finally:
+            conn.close()
+        marked = {name for name in event_types.EVENT_TYPE_COLUMNS if row[name]}
+        assert marked == {"type_ipo", "decided_by_one"}
+        # A model reads them on every hourly row
+        assert [hour["type_ipo"] for hour in modelled] == [1] * self._HOURS
 
 
 class TestWriterOrder:
@@ -1329,8 +1507,10 @@ class TestWriterCandleCache:
         assert summary.pairs == 6
         # The pairs in ticker order (R1-R2, R1-R3, R1-R4, R2-R3, R2-R4, R3-R4),
         # each contract read again only once it was dropped
-        assert calls == ["LAD-R1", "LAD-R2", "LAD-R3", "LAD-R4", "LAD-R2", "LAD-R3", "LAD-R4",
-                         "LAD-R3"]
+        # (a pair whose contract B has later rungs also reads those: R1-R2 reads
+        # R3 and R4, R1-R3 reads R4)
+        assert calls == ["LAD-R1", "LAD-R2", "LAD-R3", "LAD-R4", "LAD-R1", "LAD-R3", "LAD-R4",
+                         "LAD-R1", "LAD-R2", "LAD-R3", "LAD-R4", "LAD-R2", "LAD-R3"]
 
     def test_unreadable_candles_are_not_read_again(self, tmp_path):
         calls = []
@@ -1461,6 +1641,7 @@ class TestWriterSafeSwap:
         with pytest.raises(pair_db.TooFewPairsError,
                            match="would hold 4 pairs, fewer than the 5 it must keep"):
             pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
+                                    trades_for=_fixture_trades_for,
                                     series_categories=_FIXTURE_SERIES,
                                     data_through=_DATA_THROUGH, out=path,
                                     provenance=_PROVENANCE, min_pairs=5)
@@ -1475,6 +1656,7 @@ class TestWriterSafeSwap:
         # Exactly the floor, a floor of 0 and no floor all swap the new file in
         path, before = old
         summary = pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
+                                          trades_for=_fixture_trades_for,
                                           series_categories=_FIXTURE_SERIES,
                                           data_through=_DATA_THROUGH, out=path,
                                           provenance=_PROVENANCE, min_pairs=floor)
@@ -1676,6 +1858,7 @@ class TestWriterRefusesBadInput:
         path = tmp_path / "db.sqlite"
         with pytest.raises(ValueError):
             pair_db.write_pair_data(arguments.pop("pairs"), _fixture_candles_for(),
+                                    trades_for=_fixture_trades_for,
                                     out=path, **arguments)
         assert list(tmp_path.iterdir()) == []
 
@@ -1772,8 +1955,13 @@ class TestWriterLog:
         assert "4 potential pairs" in start
         assert "4 pairs of 8 contracts, 52 hourly rows" in end
         assert "impossible 1" in end and "never open together 0" in end
-        assert end.endswith("contracts of the list whose recorded close is later than "
-                            "their settlement (no row of their pairs is from after it): 0")
+        assert ("contracts of the list whose recorded close is later than "
+                "their settlement (no row of their pairs is from after it): 0; ") in end
+        # Only the Starship pair's trades are known, and no contract asks a
+        # question at a third deadline
+        assert end.endswith("contracts whose trades are not known in full (their net buying "
+                            "is empty): 6; pairs with a contract at a later deadline to "
+                            "compare with: 0")
         assert all(m.isascii() for m in (start, end))
         # memory_use's line, whenever this system reports memory
         if summary.peak_mib is not None:
@@ -1792,7 +1980,7 @@ class TestWriterLog:
         _write(tmp_path / "db.sqlite", pairs, lambda ticker: _hand_candles(_T, 40))
         [end] = [r.getMessage() for r in caplog.records
                  if r.getMessage().startswith("Pair database: wrote")]
-        assert end.endswith("(no row of their pairs is from after it): 1")
+        assert "(no row of their pairs is from after it): 1; " in end
 
 
 class TestLayoutSteps:
