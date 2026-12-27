@@ -967,6 +967,21 @@ def test_a_second_name_that_is_locked_is_never_deleted(folder, monkeypatch):
     assert "Neural network retrained" in nm.run(DAY)
 
 
+def test_another_training_while_the_pages_are_written_stops_it(folder, monkeypatch):
+    """The update would name models whose forecasts are gone, so nothing could be added to it again."""
+    fixture.give(monkeypatch, "neural_network")
+    real = backtest._build_models_page
+
+    def build(*args, **kwargs):
+        """The real Models page, written just after another training ended."""
+        _another_training(folder, config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backtest, "_build_models_page", build)
+    said = _refused(folder)
+    assert "trained again by another command" in said and "then run this again" in said
+
+
 def test_a_full_disk_leaves_everything_as_it_was(folder, monkeypatch):
     fixture.give(monkeypatch, "neural_network")
 

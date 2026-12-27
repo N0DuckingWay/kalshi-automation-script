@@ -660,6 +660,41 @@ def _final_files(results: backtester.ModelResults | model_lab.TrainingRun
     return {kind: (file, digest) for kind, file, digest, *_ in results.final_models}
 
 
+def _damaged(path: Path) -> bool:
+    """
+    Whether some part of a SQLite file is damaged, though its first tables may still be read.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        bool: True when it is; False for a file that is missing or locked.
+    """
+    try:
+        with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro",
+                                                uri=True)) as conn:
+            return conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        return True
+
+
+def _delete_first() -> str:
+    """
+    Tell the reader to delete the forecasts file, when it is damaged.
+
+    Returns:
+        str: The sentence, after a space; "" when the file is not damaged.
+            A full backtest needs it too: every training starts from a copy
+            of the file, damage included.
+    """
+    if not _damaged(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME):
+        return ""
+    return (f" Delete {config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME} first: it is "
+            "damaged, and every training would start from a copy of it.")
+
+
 def _unreadable(what: str, exc: Exception) -> Refused:
     """
     Refuse for a SQLite file that cannot be read.
@@ -673,7 +708,9 @@ def _unreadable(what: str, exc: Exception) -> Refused:
             damaged, so waiting is enough.
     """
     locked = getattr(exc.__cause__ or exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
-    return Refused(f"{what} cannot be read: {exc}.", FIX_WAIT if locked else FIX_FULL_RUN)
+    if locked:
+        return Refused(f"{what} cannot be read: {exc}.", FIX_WAIT)
+    return Refused(f"{what} cannot be read: {exc}.{_delete_first()}")
 
 
 def forecasts_of(saved: SavedRun, files: Iterable[Path], pair_data: Path) -> tuple[Path, str]:
@@ -1318,6 +1355,29 @@ class Update:
     sweep: backtester.BacktestSweep
 
 
+def _not_trained(why: str) -> Refused:
+    """
+    Refuse for models that did not train, with what to do when a damaged file is the reason.
+
+    The checks before the training read little of either file, so the
+    training can be the first to meet the damage.
+
+    Args:
+        why (str): What failed, in whole sentences.
+
+    Returns:
+        Refused: The refusal.
+    """
+    delete = _delete_first()
+    if delete:
+        # The saved run's own forecasts passed the checks, and stay under their second name
+        return Refused(why + delete, FIX_AGAIN)
+    if _damaged(config.PAIR_DATA_FILE):
+        # Which a full backtest makes anew
+        return Refused(f"{why} The pair database is damaged.")
+    return Refused(why, FIX_NOTHING)
+
+
 def train_again(checked: Checked) -> model_lab.TrainingRun:
     """
     Train the models whose settings or code changed, and make sure the rest of the run still fits.
@@ -1341,7 +1401,7 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
     run = model_lab.train_in_process(config.PAIR_DATA_FILE, config.MODELS_DIR,
                                      log_file=config.MODEL_LAB_LOG_FILE)
     if isinstance(run, str):
-        raise Refused(f"The models could not be trained: {run.rstrip('.')}.", FIX_NOTHING)
+        raise _not_trained(f"The models could not be trained: {run.rstrip('.')}.")
     trained = {kind for kind, *_ in run.final_models}
     # A kind that did not train in the saved run either may stay that way
     failed = [kind for kind in model_lab.kinds_asked_for()
@@ -1350,8 +1410,7 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
         # Each reason is a whole sentence of its own
         why = " ".join(run.not_trained.get(kind, f"{config.MODEL_NAMES[kind]} was not trained.")
                        for kind in failed)
-        raise Refused(f"No results were changed, because a model did not train. {why}",
-                      FIX_NOTHING)
+        raise _not_trained(f"No results were changed, because a model did not train. {why}")
     # The database may have been built again while the models trained
     if not (checked.built_at == model_lab.forecasts_belong_to(run.predictions_file)[1]
             == pair_data_built_at(config.PAIR_DATA_FILE)):
@@ -1361,6 +1420,51 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
             models.data_through, models.first_month, months):
         raise Refused("The models are tested on other months now than in the saved backtest.")
     return run
+
+
+def check_same_numbers(before: Path, after: Path) -> None:
+    """
+    Make sure the training read the same numbers from the pair database as the saved run's did.
+
+    The moment the database was built stays the same when a byte of the file
+    goes bad, and SQLite's own check can miss it too. A model that learned
+    from the wrong number would then pass for a changed one. Both forecasts
+    files hold a fingerprint of what the database says of each hour they
+    forecast, and no setting of the training changes one.
+
+    Args:
+        before (Path): The saved run's forecasts file.
+        after (Path): The one the training left.
+
+    Raises:
+        Refused: If an hour in both has two different fingerprints.
+    """
+    with contextlib.closing(sqlite3.connect(f"{after.resolve().as_uri()}?mode=ro",
+                                            uri=True)) as conn:
+        conn.execute("ATTACH ? AS saved", (f"{before.resolve().as_uri()}?mode=ro",))
+        changed = conn.execute(
+            "SELECT 1 FROM test_rows AS new JOIN saved.test_rows AS old "
+            "USING (ticker_a, ticker_b, ts) WHERE new.row_digest != old.row_digest "
+            "LIMIT 1").fetchone()
+    if changed:
+        raise Refused("The pair database holds other numbers than when the saved backtest's models "
+                      "were trained, though it was not built again, so it may be damaged.")
+
+
+def check_last_training(forecasts: Path, trained: Mapping[str, tuple[str, str]]) -> None:
+    """
+    Make sure no other command has trained the models since, which replaces their forecasts.
+
+    Args:
+        forecasts (Path): The file every training leaves.
+        trained (Mapping[str, tuple[str, str]]): The models it must hold (_final_files).
+
+    Raises:
+        Refused: If it holds others.
+    """
+    if model_lab.forecasts_belong_to(forecasts)[0] != trained:
+        raise Refused("The models were trained again by another command while this ran, so the "
+                      "new results may not be theirs.", FIX_WAIT)
 
 
 def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | None:
@@ -1382,13 +1486,15 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
 
     Raises:
         Refused: If the results cannot be worked out, an unchanged model's
-            differ, or another training replaced the forecasts meanwhile.
+            differ, the pair database changed, or another training replaced
+            the forecasts meanwhile.
     """
     saved, pairs, before = checked.saved, checked.pairs, checked.saved.models
     files, trained = _final_files(before), _final_files(run)
     changed = tuple(kind for kind in trained if files.get(kind) != trained[kind])
     if not changed:
         return None
+    check_same_numbers(checked.forecasts, run.predictions_file)
     logging.info("Replaying the models over the saved backtest's pairs (new: %s)",
                  backtest.join_names([config.MODEL_NAMES[kind] for kind in changed]))
     after = results_for(saved, pairs, run)
@@ -1403,12 +1509,12 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
             start_date=pairs.family.start_date, initial_balance=pairs.family.initial_balance,
             end_date=backtester._curve_end_date(sweep.primary), run_k=sweep.primary.k,
             series_categories=saved.inputs["series_categories"])
-        missing = "The comparison of the two rankings" if ranking is None else None
+        # In its place a sentence says why there is none, as the saved run may have too
+        if isinstance(ranking, str) and not isinstance(sweep.ranking_replays, str):
+            missing = "The comparison of the two rankings"
     # Everything above read the forecasts file, which every training replaces. That
     # comes before what is missing, since it can be the reason
-    if model_lab.forecasts_belong_to(run.predictions_file)[0] != trained:
-        raise Refused("The models were trained again by another command while this ran, so the "
-                      "new results may not be theirs.", FIX_WAIT)
+    check_last_training(run.predictions_file, trained)
     if missing:
         raise Refused(f"{missing} could not be worked out; the log says why.", FIX_NOTHING)
     same = [kind for kind in saved.kinds if kind not in changed]
@@ -1804,6 +1910,10 @@ def publish(checked: Checked, update: Update, root: Path, work: Path,
             if missing:
                 raise Refused(f"The Models page could not be drawn again: {missing}", FIX_NOTHING)
             backtest._write_saved_run(work / config.BACKTEST_SWEEP_FILENAME, header, after.inputs)
+        # Once more: writing the pages takes a while, and a page whose models' forecasts
+        # are gone could never be added to again
+        check_last_training(config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME,
+                            _final_files(update.sweep.models))
         record = record_swap(root, work, page.folder, files, before)
     except BaseException:
         # Once the record is there, the next start publishes the page that names them
@@ -1927,6 +2037,7 @@ def run(today: date | None = None) -> str:
                 os.link(live, kept)
                 # Another training may have replaced it since the checks read it
                 forecasts_of(saved, [kept], config.PAIR_DATA_FILE)
+                checked = replace(checked, forecasts=kept)
             trained = True
             with log_step("Training the models that changed"):
                 training = train_again(checked)

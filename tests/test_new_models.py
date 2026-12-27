@@ -505,10 +505,13 @@ def test_forecasts_another_training_replaced_are_said_to_be_gone(folder, monkeyp
     (lambda path: path.write_bytes(b"not a database"), "not a database")],
     ids=["missing", "cut short", "damaged"])
 def test_forecasts_that_cannot_be_read_are_refused_with_the_reason(folder, damage, says):
-    damage(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME)
+    path = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
+    damage(path)
     refused = _refusal(folder)
     assert says in str(refused) and "trained again" not in str(refused)
     assert refused.fix == nm.FIX_FULL_RUN
+    # The full backtest would train from a copy of a damaged one
+    assert ("Delete models/predictions.sqlite first" in str(refused)) == path.exists()
 
 
 @pytest.mark.parametrize("name", [
@@ -526,7 +529,7 @@ def test_a_file_another_program_has_locked_is_waited_for(folder, monkeypatch, na
             _checks(folder)
     finally:
         other.close()
-    assert refused.value.fix == nm.FIX_WAIT
+    assert refused.value.fix == nm.FIX_WAIT and "Delete" not in str(refused.value)
 
 
 def test_a_locked_file_is_waited_for_whatever_the_other_one_holds(folder, monkeypatch):
@@ -573,6 +576,7 @@ def test_another_pair_database_is_refused(folder, change, says):
     change(folder / config.PAIR_DATA_FILENAME)
     refused = _refusal(folder)
     assert says in str(refused) and refused.fix == nm.FIX_FULL_RUN
+    assert "Delete" not in str(refused)
 
 
 # Why each module the simulator imports is left out of the check of its code
@@ -1190,6 +1194,27 @@ def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other,
     assert refused.value.fix == nm.FIX_WAIT
 
 
+def test_a_number_that_changed_in_the_pair_database_stops_it(folder, monkeypatch):
+    """
+    The database still says it was built at the same moment, and SQLite finds nothing wrong with it.
+
+    The models that learned from the wrong number would pass for changed ones.
+    """
+    checked = _checks(folder)
+    # The saved run's forecasts under their second name, as the command keeps them
+    kept = folder / "kept.sqlite"
+    shutil.copyfile(checked.forecasts, kept)
+    _edit(config.PAIR_DATA_FILE, "UPDATE snapshots SET a_volume_1w = 9e9 WHERE (pair_id, ts) "
+                                 "= (SELECT pair_id, ts FROM snapshots WHERE buyable = 1 LIMIT 1 "
+                                 "OFFSET (SELECT count(*) / 2 FROM snapshots WHERE buyable = 1))")
+    # No price, so the saved settings' own figures stay as they are; and with every
+    # model changed, no unchanged one is left to come out differently
+    _give(monkeypatch, *config.MODEL_KINDS)
+    with pytest.raises(nm.Refused, match="other numbers") as refused:
+        nm.bring_up_to_date(replace(checked, forecasts=kept), nm.train_again(checked))
+    assert refused.value.fix == nm.FIX_FULL_RUN
+
+
 def test_a_try_that_stopped_after_training_is_published_by_the_next(folder, monkeypatch):
     """The second try trains nothing, and the model is still new."""
     _give(monkeypatch, "xgboost")
@@ -1222,6 +1247,33 @@ def _refused_after_training(folder: Path) -> nm.Refused:
 def test_a_training_that_fails_is_told_with_its_reason(folder, monkeypatch):
     monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: "the training failed: disk.")
     assert str(_refused_after_training(folder)).endswith("the training failed: disk.")
+
+
+@pytest.mark.parametrize("name, says, fix", [
+    (f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}",
+     "Delete models/predictions.sqlite first", nm.FIX_AGAIN),
+    (config.PAIR_DATA_FILENAME, "The pair database is damaged", nm.FIX_FULL_RUN),
+    (None, "malformed)", nm.FIX_NOTHING)], ids=["forecasts", "pair database", "neither"])
+@pytest.mark.parametrize("every", [True, False], ids=["the whole training", "one model"])
+def test_a_damaged_page_only_the_training_reads_is_told_with_its_remedy(
+        folder, full_run, monkeypatch, name, says, fix, every):
+    """A new training starts from a copy of the forecasts file; only a full backtest makes a new database."""
+    checked = _checked_run(folder, full_run.inputs)
+    if name is not None:
+        path = folder / name
+        whole = bytearray(path.read_bytes())
+        # One page in the middle; the first pages, which say what the file holds, stay as they are
+        page = len(whole) // 4096 // 2 * 4096
+        whole[page:page + 4096] = bytes(4096)
+        path.write_bytes(bytes(whole))
+    why = "it failed (DatabaseError: database disk image is malformed)"
+    run = why if every else replace(full_run.trained, not_trained={"neural_network": f"{why}."},
+                                    final_models=full_run.trained.final_models[:-1])
+    monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: run)
+    with pytest.raises(nm.Refused) as refused:
+        nm.train_again(checked)
+    assert why in str(refused.value) and says in str(refused.value)
+    assert refused.value.fix == fix
 
 
 def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):
@@ -1358,9 +1410,15 @@ def test_results_that_cannot_be_worked_out_are_refused(folder, full_run, monkeyp
         nm.bring_up_to_date(checked, run)
     monkeypatch.setattr(nm, "results_for", lambda *_: models)
     monkeypatch.setattr(nm.Pairs, "of_the_live_model", [])
-    monkeypatch.setattr(backtester, "_ranking_replays", lambda *_, **__: None)
+    # It never raises: it says in a sentence why there is none, for the page to show
+    why = "the logit model's forecasts could not be read (database is locked)"
+    monkeypatch.setattr(backtester, "_ranking_replays", lambda *_, **__: why)
     with pytest.raises(nm.Refused, match="comparison of the two rankings"):
         nm.bring_up_to_date(checked, run)
+    # A saved run that had none either has nothing to lose
+    without = {**inputs, "sweep": replace(inputs["sweep"], ranking_replays="there was none")}
+    checked = replace(checked, saved=replace(checked.saved, inputs=without))
+    assert nm.bring_up_to_date(checked, run).sweep.ranking_replays == why
 
 
 def test_kinds_are_named_in_a_sentence():
