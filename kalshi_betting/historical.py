@@ -37,8 +37,8 @@ Dependencies:
     EVENT_TITLE_LISTING_MAX_BARREN_PAGES, MVE_SERIES_FAMILY_PREFIX,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
     CANDLESTICK_MAX_CANDLES_PER_REQUEST, CANDLE_NO_ASK_CEILING,
-    RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS,
-    INCLUDE_MVE_MARKETS, PROD_URL, PRICE_EPSILON) from config.py. Exports
+    RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS, MARKET_DETAILS_PAGE_SIZE,
+    SCANNER_MAX_PAGES, INCLUDE_MVE_MARKETS, PROD_URL, PRICE_EPSILON) from config.py. Exports
     build_historical_client() and build_prod_live_client(), both called by
     backtest.py (NOT backtester.py, which never builds its own clients;
     build_prod_live_client() also by depth_model.py, market_details.py and
@@ -76,7 +76,12 @@ Dependencies:
     recent_candles, the never-cached candle fetch of a live run (each candle
     keeps the six fields the pair database reads; the seller reads its end
     time and two asks, and model_live, which builds a live pair's model row,
-    reads all six through pair_features.leg_history). For seller.plan_trims:
+    reads all six through pair_features.leg_history), and recent_trades, the
+    same for a market's trades, which model_live reads for a model that
+    learned from net buying. parse_trade, with finite_number, parse_time and
+    time_ms, is the one reading of a trade in Kalshi's replies:
+    market_details.py reads the backtest's trades with it too, so both sides
+    see the same trades. For seller.plan_trims:
     ask_before (a side's price at a past moment, which seller.plan_add_ons reads
     too) and candle_reads_bid (whether a candle could show a given best bid).
     usable_candle_ask is also read by eda.py (the Data page's prices) and by
@@ -220,6 +225,7 @@ from .config import (
     EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS,
     EVENT_TITLE_LISTING_MAX_BARREN_PAGES,
     INCLUDE_MVE_MARKETS,
+    MARKET_DETAILS_PAGE_SIZE,
     MARKET_PAGE_SIZE,
     MVE_SERIES_FAMILY_PREFIX,
     MVE_TITLE_LOOKUP_MAX_PAGES,
@@ -227,6 +233,7 @@ from .config import (
     PROD_URL,
     PROJECT_ROOT,
     RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS,
+    SCANNER_MAX_PAGES,
     SETTLED_FETCH_CHUNK_RECORDS,
     SETTLED_FETCH_MAX_WORKERS,
 )
@@ -7483,6 +7490,165 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
                         ticker, unplaced, len(candles))
         return None
     return candles
+
+
+# ─── One market's trades ──────────────────────────────────────────────────────
+
+def finite_number(value: Any) -> float | None:
+    """
+    A finite float from a number or a numeric string, else None.
+
+    Args:
+        value (Any): A JSON value.
+
+    Returns:
+        float | None: The value, or None for a bool, a missing value or text
+            that is not a finite number.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def parse_time(value: Any) -> datetime | None:
+    """
+    An aware datetime from one of Kalshi's ISO timestamps, else None.
+
+    Kalshi writes 0 to 6 fractional digits and a trailing Z; a time with no
+    offset is read as UTC.
+
+    Args:
+        value (Any): A JSON value.
+
+    Returns:
+        datetime | None: The moment, or None when it cannot be read.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def time_ms(value: Any) -> int | None:
+    """
+    Unix milliseconds of an ISO timestamp, whole-integer exact.
+
+    Args:
+        value (Any): A JSON value.
+
+    Returns:
+        int | None: Milliseconds since the epoch, or None when unreadable.
+    """
+    moment = parse_time(value)
+    if moment is None:
+        return None
+    try:
+        delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
+    except OverflowError:
+        return None
+    return (delta.days * 86_400 + delta.seconds) * 1000 + delta.microseconds // 1000
+
+
+def parse_trade(raw: Any) -> tuple[tuple[int, float, float, str], str, bool] | None:
+    """
+    Read one trade from one of Kalshi's lists of trades.
+
+    The one reading of a trade: the backtest reads a settled market's trades
+    through it (market_details.load_market_trades) and a live run an open
+    market's recent ones (recent_trades below).
+
+    Args:
+        raw (Any): An object from the trades listing.
+
+    Returns:
+        tuple | None: ((time in ms, YES price, contracts, taker side), trade id,
+            whether the prices are sound: both in (0, 1) and summing to 1), or
+            None when the trade cannot be read at all.
+    """
+    if not isinstance(raw, dict):
+        return None
+    when = time_ms(raw.get("created_time"))
+    yes = finite_number(raw.get("yes_price_dollars"))
+    no = finite_number(raw.get("no_price_dollars"))
+    count = finite_number(raw.get("count_fp"))
+    trade_id = raw.get("trade_id")
+    if when is None or yes is None or count is None or count < 0 or not isinstance(trade_id, str):
+        return None
+    # The side whose asking price was paid. Kalshi names it taker_outcome_side;
+    # taker_side is its older name for the same value, read when the new one is missing
+    side = raw.get("taker_outcome_side")
+    if not isinstance(side, str):
+        side = raw.get("taker_side")
+    sound = (0.0 < yes < 1.0 and no is not None and 0.0 < no < 1.0
+             and abs(yes + no - 1.0) <= PRICE_EPSILON)
+    return (when, yes, count, side if isinstance(side, str) else ""), trade_id, sound
+
+
+def recent_trades(client: Any, ticker: str, start_ts: int, end_ts: int) -> list[tuple] | None:
+    """
+    Fetch every trade of one open market over [start_ts, end_ts] for a live run, never cached.
+
+    Live model scoring reads it (model_live.CandleReads) when the pinned
+    model reads how much each side of a contract was being bought, which the
+    pair database works out from the same trades of settled markets. Read-only
+    GETs of Kalshi's live list of trades, a page at a time. The window must be
+    recent: Kalshi moves older trades to an archive this does not ask.
+
+    Args:
+        client (Any): An authenticated KalshiClient for the production API.
+        ticker (str): The market's ticker.
+        start_ts (int): Window start, Unix seconds.
+        end_ts (int): Window end, Unix seconds, included.
+
+    Returns:
+        list[tuple] | None: The trades as parse_trade reads them, (time in
+            Unix milliseconds, YES price, contracts, side whose asking price
+            was paid), oldest first and each once; [] when there were none.
+            None, with one WARNING, when a request fails, a trade cannot be
+            read or the list does not end: part of the trades would give a
+            wrong answer.
+    """
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    trades: list[tuple] = []
+    cursor: str | None = None
+    try:
+        for _ in range(SCANNER_MAX_PAGES):
+            data = _historical_get(client, f"{_API_PREFIX}/markets/trades", ticker=ticker,
+                                   min_ts=start_ts, max_ts=end_ts,
+                                   limit=MARKET_DETAILS_PAGE_SIZE, cursor=cursor)
+            page = data.get("trades") if isinstance(data, dict) else None
+            if not isinstance(page, list):
+                raise ValueError("the reply has no list of trades")
+            for raw in page:
+                parsed = parse_trade(raw)
+                if parsed is None:
+                    raise ValueError("a trade could not be read")
+                trade, trade_id, _prices_sound = parsed
+                if trade_id not in seen_ids:
+                    seen_ids.add(trade_id)
+                    trades.append(trade)
+            time.sleep(RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS)
+            cursor = data.get("cursor") or None
+            if cursor is None:
+                trades.sort(key=lambda trade: trade[0])
+                return trades
+            if cursor in seen_cursors:
+                raise ValueError("a page's cursor was repeated")
+            seen_cursors.add(cursor)
+        raise ValueError(f"the list is more than {SCANNER_MAX_PAGES} pages long")
+    except Exception as e:
+        # One line, never the SDK's multi-line text with every header
+        logging.warning("Recent trades could not be read for %s: HTTP %s %s",
+                        ticker, getattr(e, "status", "?"), _exception_summary(e))
+        return None
 
 
 # ─── What a sale would fetch, read from candles ───────────────────────────────

@@ -29,9 +29,11 @@ Purpose:
 Dependencies:
     config (the MARKET_DETAILS_* and INTEGRITY_* settings), _http (one-line
     error text) and historical (the retried read-only signed GET, the cache
-    folder, the gzip JSON helpers, series_ticker, the client builder). Every
+    folder, the gzip JSON helpers, series_ticker, the client builder and the
+    one reading of a number, a time and a trade, parse_trade). Every
     request is a read-only GET: it never places an order and never imports
-    trader. Backtest-only: imported by backtester.py alone,
+    trader. Backtest-only: imported by backtester.py alone (which also fills
+    and reads the trades cache for the pair database's net buying),
     never by a live module (tests/test_market_details.py::TestIsolation).
 
 Notes:
@@ -200,66 +202,12 @@ def _status_of(exc: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
-def _number(value: Any) -> float | None:
-    """
-    A finite float from a number or a numeric string, else None.
-
-    Args:
-        value (Any): A JSON value.
-
-    Returns:
-        float | None: The value, or None for a bool, a missing value or text
-            that is not a finite number.
-    """
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
-
-
-def _parse_time(value: Any) -> datetime | None:
-    """
-    An aware datetime from one of Kalshi's ISO timestamps, else None.
-
-    Kalshi writes 0 to 6 fractional digits and a trailing Z; a time with no
-    offset is read as UTC.
-
-    Args:
-        value (Any): A JSON value.
-
-    Returns:
-        datetime | None: The moment, or None when it cannot be read.
-    """
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-
-
-def _time_ms(value: Any) -> int | None:
-    """
-    Unix milliseconds of an ISO timestamp, whole-integer exact.
-
-    Args:
-        value (Any): A JSON value.
-
-    Returns:
-        int | None: Milliseconds since the epoch, or None when unreadable.
-    """
-    moment = _parse_time(value)
-    if moment is None:
-        return None
-    try:
-        delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
-    except OverflowError:
-        return None
-    return (delta.days * 86_400 + delta.seconds) * 1000 + delta.microseconds // 1000
+# One reading of a number, a time and a trade in Kalshi's replies, shared with
+# the live run's own read of a market's recent trades (historical.recent_trades)
+_number = historical.finite_number
+_parse_time = historical.parse_time
+_time_ms = historical.time_ms
+_parse_trade = historical.parse_trade
 
 
 def timing_epochs(record: dict) -> tuple[int | None, int | None, int | None]:
@@ -607,31 +555,22 @@ def _trades_path(ticker: str) -> Path | None:
     return _TRADES_DIR / f"{ticker}.json.gz" if _FILE_SAFE_TICKER.match(ticker) else None
 
 
-def _parse_trade(raw: Any) -> tuple[tuple[int, float, float, str], str, bool] | None:
+def trades_cached(ticker: str) -> bool:
     """
-    Read one trade.
+    Say whether one market's trades are in the cache, without reading them.
+
+    A cache file is written only once every trade was read and they added up
+    to the market's own total (load_market_trades), and a settled market
+    trades no more, so a file never needs fetching again.
 
     Args:
-        raw (Any): An object from the trades listing.
+        ticker (str): The market.
 
     Returns:
-        tuple | None: ((time in ms, YES price, contracts, taker side), trade id,
-            whether the prices are sound: both in (0, 1) and summing to 1), or
-            None when the trade cannot be read at all.
+        bool: True when its cache file exists.
     """
-    if not isinstance(raw, dict):
-        return None
-    when = _time_ms(raw.get("created_time"))
-    yes = _number(raw.get("yes_price_dollars"))
-    no = _number(raw.get("no_price_dollars"))
-    count = _number(raw.get("count_fp"))
-    trade_id = raw.get("trade_id")
-    if when is None or yes is None or count is None or count < 0 or not isinstance(trade_id, str):
-        return None
-    side = raw.get("taker_side")
-    sound = (0.0 < yes < 1.0 and no is not None and 0.0 < no < 1.0
-             and abs(yes + no - 1.0) <= config.PRICE_EPSILON)
-    return (when, yes, count, side if isinstance(side, str) else ""), trade_id, sound
+    path = _trades_path(ticker)
+    return path is not None and path.is_file()
 
 
 def _walk_trades(client: Any, path: str, ticker: str) -> tuple[list[tuple], int]:
