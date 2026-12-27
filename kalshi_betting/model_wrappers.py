@@ -338,7 +338,8 @@ class ReshapedInputs(_Versioned):
     model's file and every reader of the model (training, the monthly tests,
     the backtest's replays and a live run) hands over the database's own
     columns. The columns it makes are config.MODEL_RESHAPED_COLUMNS, which
-    says what each holds. The rules behind them:
+    says what each holds; any other name it is given is one of the database's
+    columns, handed on as it is stored. The rules behind the ones it makes:
 
     - No bid. A contract with a YES ask and no YES bid counts as having a bid
       of $0. With no ask either, everything worked out from its price is empty.
@@ -599,7 +600,7 @@ class ReshapedInputs(_Versioned):
 
     def _reshape(self, inputs: np.ndarray, scores: dict[str, np.ndarray]) -> np.ndarray:
         """
-        Make every column of config.MODEL_RESHAPED_COLUMNS.
+        Make every column of config.MODEL_RESHAPED_COLUMNS, and hand on the rest of the names.
 
         Args:
             inputs (np.ndarray): Rows in the columns' order.
@@ -695,7 +696,9 @@ class ReshapedInputs(_Versioned):
                 longest[name] = np.where(known, move, longest[name])
         made |= {f"{name}_longest": move for name, move in longest.items()}
         made["longest_hours_log"] = np.log1p(hours)
-        return np.stack([made[name] for name in self.names], axis=1).astype(np.float32)
+        # A name that is not made here is one of the database's columns (raw says so if not)
+        return np.stack([made[name] if name in made else raw(name) for name in self.names],
+                        axis=1).astype(np.float32)
 
     def transform(self, inputs: np.ndarray) -> np.ndarray:
         """
