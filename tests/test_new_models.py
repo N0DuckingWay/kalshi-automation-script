@@ -28,7 +28,6 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -790,14 +789,11 @@ def test_another_model_s_change_is_not_counted_against_this_one(full_run):
 def test_two_values_are_the_same_only_when_everything_in_them_is():
     nan = float("nan")
     same = [(1, 1), (nan, nan), ("a", "a"), ([1, nan], [1, nan]), ({"a": 1}, {"a": 1}),
-            (np.array([1.0, nan]), np.array([1.0, nan])),
             (pd.DataFrame({"a": [1.0, nan]}), pd.DataFrame({"a": [1.0, nan]}))]
     for one, two in same:
         assert nm.first_difference(one, two, "it") is None
     for one, two in [(1, 2), (1, 1.0), (nan, 1.0), (True, 1), ([1], (1,)), ([1], [1, 2]),
                      ({"a": 1, "b": 2}, {"b": 2, "a": 1}), ({"a": 1}, {"a": 2}),
-                     (np.array([1.0]), np.array([1])), (np.array([1.0]), np.array([[1.0]])),
-                     (np.array([1.0]), np.array([2.0])),
                      (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [2.0]})),
                      (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"b": [1.0]})),
                      (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [1.0]}, index=[1])),

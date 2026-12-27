@@ -53,7 +53,6 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from . import backtest, backtester, config, dashboard, model_lab, model_page, pair_db
@@ -933,10 +932,6 @@ def first_difference(old: Any, new: Any, where: str = "", _seen: set | None = No
             return f"{where} (its columns or rows)"
         return next((f"{where}.{name}" for name in old.columns
                      if not old[name].equals(new[name])), None)
-    if isinstance(old, np.ndarray):
-        same = (old.dtype == new.dtype and old.shape == new.shape
-                and np.array_equal(old, new, equal_nan=old.dtype.kind == "f"))
-        return None if same else where
     return None if old == new or (old != old and new != new) else where
 
 
