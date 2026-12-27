@@ -3488,6 +3488,18 @@ class TestDashboardOnly:
         assert run_only | rebuild == dests
         assert not run_only & rebuild
 
+    @pytest.mark.parametrize("notes", ["guide/backtest.md", "claude/run-commands.md",
+                                       "claude/module-map/backtest-modules.md"])
+    def test_every_list_of_the_run_flags_is_whole(self, notes):
+        text = (Path(__file__).parents[1] / "docs" / notes).read_text(encoding="utf-8")
+        listed = re.search(r"flags that shape a run \((.*?)\)\s+are\W+refused", text, re.S)[1]
+        # The lists name these in words ("the ladder flags", say)
+        in_words = {"same_event_ladders", "scheduled_close", "stale_quote_hours",
+                    "no_stale_quote_check", "max_volume_share", "no_volume_cap",
+                    "buy_min_days_to_close", "no_buy_min_days_to_close"}
+        assert [flag for dest, flag in backtest._RUN_ONLY_FLAGS
+                if dest not in in_words and flag not in listed] == []
+
     def test_a_bad_worker_count_is_refused(self, rebuild, monkeypatch):
         with pytest.raises(SystemExit) as exc:
             _run(monkeypatch, "--dashboard-only", "--workers", "0")

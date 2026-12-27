@@ -2203,8 +2203,10 @@ def run(today: date | None = None) -> str:
         str: What was done, for the person who ran it.
 
     Raises:
-        Refused: With the reason and what to do; the saved run and its pages
-            are as they were.
+        Refused: With the reason and what to do. The saved run and its pages
+            are as they were, unless this start first finished an earlier
+            update or a rename failed after the first of the three; the
+            message then says so.
     """
     root = backtest.PROJECT_ROOT
     work, builds = root / config.NEW_MODELS_DIRNAME, root / config.DASHBOARD_FILES_DIRNAME

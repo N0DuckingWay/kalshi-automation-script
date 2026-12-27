@@ -848,9 +848,15 @@ def test_another_model_s_change_is_not_counted_against_this_one(full_run):
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit", "xgboost"))
 
 
+def test_each_setting_the_forecasts_keep_has_its_words():
+    """A change to one without them would stop the command on an error, with no reason given."""
+    assert set(nm._SHARED_SETTINGS) == set(model_lab._PREDICTIONS_META_SETTINGS)
+
+
 def test_two_values_are_the_same_only_when_everything_in_them_is():
-    nan = float("nan")
-    same = [(1, 1), (nan, nan), ("a", "a"), ([1, nan], [1, nan]), ({"a": 1}, {"a": 1}),
+    # Two of them: one compared with itself would be the same whatever the rule for them is
+    nan, another = float("nan"), float("nan")
+    same = [(1, 1), (nan, another), ("a", "a"), ([1, nan], [1, another]), ({"a": 1}, {"a": 1}),
             (pd.DataFrame({"a": [1.0, nan]}), pd.DataFrame({"a": [1.0, nan]}))]
     for one, two in same:
         assert nm.first_difference(one, two, "it") is None

@@ -1321,9 +1321,9 @@ NEW_MODELS_COMMAND = "python3 -m kalshi_betting.backtest --new-models-only"
 # The folder that command prepares its files in before it swaps them into place,
 # in the checkout's own folder so that a swap is a rename.
 NEW_MODELS_DIRNAME = ".new-models"
-# It needs this much free disk, in GB (10^9 bytes): a second copy of the forecasts
-# file (under 1 GB in December 2026) and of the saved backtest, both pages, and
-# room for the new files beside the page.
+# It needs this much free disk, in GB (10^9 bytes): room for a second copy of the
+# forecasts file, of the saved backtest and of both pages, and for the new files
+# beside the page.
 NEW_MODELS_MIN_FREE_GB = 3
 
 # The file in PROJECT_ROOT (gitignored) where every full backtest run saves

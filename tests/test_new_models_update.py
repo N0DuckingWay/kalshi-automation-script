@@ -236,8 +236,11 @@ def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path
     for name in (folder, whole):
         bar = (name / PAGE).read_text("utf-8")
         assert f">{average}</option>" in bar
-    # It is in the saved run too, so the next update finds nothing left to add
+    # It is in the saved run too, so the next update finds nothing left to add, and a rebuild keeps it
     assert nm.run(DAY).startswith("No model changed")
+    _dashboard_only(monkeypatch)
+    assert _same(_results(folder), _results(whole))
+    assert f">{average}</option>" in (folder / PAGE).read_text("utf-8")
 
 
 def test_a_change_to_every_model_on_top_of_reshaped_columns_gives_a_full_run(tmp_path,
