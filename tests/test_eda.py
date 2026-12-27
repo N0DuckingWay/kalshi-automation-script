@@ -669,13 +669,18 @@ class TestIsolation:
                        "def f():\n    from . import config, eda"):
             assert "eda" in self._package_modules(ast.parse(source)), source
 
-    def test_no_module_imports_backtest(self):
-        # backtest.py is the CLI that builds the Data page; nothing imports it,
-        # so eda never reaches a live module through it either
+    def test_only_new_models_imports_backtest(self):
+        # backtest.py is the CLI that builds the Data page. Only new_models,
+        # which does the work of its --new-models-only, imports it, and only
+        # backtest.py imports new_models, so eda never reaches a live module
+        # through either
         package = Path(eda.__file__).parent
-        importers = {path.name for path in package.glob("*.py")
-                     if "backtest" in self._package_modules(ast.parse(path.read_text()))}
-        assert importers == set()
+        imports = {path.name: self._package_modules(ast.parse(path.read_text()))
+                   for path in package.glob("*.py")}
+        assert {name for name, named in imports.items() if "backtest" in named} == {
+            "new_models.py"}
+        assert {name for name, named in imports.items() if "new_models" in named} == {
+            "backtest.py"}
 
     @staticmethod
     def _package_modules(tree):
