@@ -891,14 +891,17 @@ SALE_PARTNER_MAX_WIDER_LOOKUPS = 20
 # held market is neither sold nor trimmed.
 SALE_PARTNER_REVENUE_TOLERANCE_DOLLARS = 0.005
 
-# How many days ago, at most, a held market's partner may have paid out for live
-# selling to use it. A pair's two markets stop trading at most MAX_DEADLINE_GAP_DAYS
-# apart and the held market still trades, so its partner normally paid out less
-# than that long ago; this allows twice that. An older settlement is never taken
-# for a partner, so an old trade can neither pose as one nor make the real one look
-# ambiguous; a real partner older than this is not found, and the held market is
-# not sold.
-SALE_PARTNER_MAX_AGE_DAYS = 2 * MAX_DEADLINE_GAP_DAYS
+# How many days ago, at most, a held market's partner may have paid out for a
+# take-profit sale or a Kelly trim to use it. A pair's deadlines are at most
+# MAX_DEADLINE_GAP_DAYS whole days apart and the held market still trades, so its
+# partner's deadline passed less than one day more than that ago; a late payout
+# only makes it more recent. One further day is spare. It must stay below 35:
+# Kalshi's live market lookup is to reach back only that many days, and one
+# settled market that cannot be looked up stops the search. An older settlement
+# is never taken for a partner, so an old trade can neither pose as one nor make
+# the real one look ambiguous; a real partner older than this is not found, and
+# the held market is neither sold nor trimmed.
+SALE_PARTNER_MAX_AGE_DAYS = MAX_DEADLINE_GAP_DAYS + 2
 
 # The size cap's grid: BUDGET_FRACTION, the saved live defaults' size cap and
 # main.py's --size-cap (in percent) must each be a multiple of it from 5% to

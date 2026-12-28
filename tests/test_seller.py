@@ -900,6 +900,27 @@ class TestPartners:
         assert plan.legs[1].ticker == _SAME_EVENT
         assert world.calls["lookup"] == [_SAME_EVENT]
 
+    def test_an_unrelated_payout_57_days_ago_that_cannot_be_looked_up_blocks_nothing(
+            self, monkeypatch):
+        # Kalshi's live market lookup no longer finds a market that paid out this
+        # long ago. The search must not reach it: one lookup that fails leaves the
+        # held market with no partner. Its count fits, and it is listed first
+        world = _lone_world(_settled("KXOLDNEWS-26-X", "KXOLDNEWS-26",
+                                     at=datetime.fromtimestamp(_CK - 57 * _DAY, UTC)),
+                            _settled(_SAME_EVENT, _EV_B,
+                                     at=datetime.fromtimestamp(_CK - 10 * _DAY, UTC)))
+        (plan,) = world.plan(monkeypatch, 0.01)
+        assert plan.legs[1].ticker == _SAME_EVENT
+        assert world.calls["lookup"] == [_SAME_EVENT]
+
+    def test_a_partner_31_days_old_is_still_found(self, monkeypatch):
+        # A pair's deadlines are under 31 days apart, so no partner that paid out
+        # at its deadline is older while the held market still trades
+        world = _lone_world(_settled(_SAME_EVENT, _EV_B,
+                                     at=datetime.fromtimestamp(_CK - 31 * _DAY, UTC)))
+        (plan,) = world.plan(monkeypatch, 0.01)
+        assert plan.legs[1].ticker == _SAME_EVENT
+
     @pytest.mark.parametrize("result", ["void", "scalar"])
     def test_a_partner_that_settled_other_than_yes_or_no_is_not_used(self, monkeypatch,
                                                                        caplog, result):
@@ -3024,6 +3045,19 @@ class TestPlanTrims:
         # Refused before any order book is read
         assert world.calls["book"] == []
         assert "Lone legs to trim this run (partner paid out): 0 of 1" in caplog.text
+
+    def test_a_payout_too_old_to_look_up_does_not_stop_a_lone_legs_trim(self, monkeypatch):
+        # An unrelated market of the partner's count paid out 57 days ago, and a
+        # lookup no longer finds it: the lone leg is trimmed as without it
+        def trims(*settlements):
+            world = _lone_trim(*settlements)
+            (plan,) = _lone_trims(world, monkeypatch)
+            assert world.calls["lookup"] == [_SAME_EVENT]
+            return plan.count
+
+        old = _settled("KXOLDNEWS-26-X", "KXOLDNEWS-26", yes=129.0,
+                       at=datetime.fromtimestamp(_CK - 57 * _DAY, UTC))
+        assert trims(old, _lone_partner()) == trims(_lone_partner()) > 0
 
     @pytest.mark.parametrize("unreadable, problem", [
         (None, "the account's settlements could not be read"),
