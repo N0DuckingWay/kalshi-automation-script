@@ -81,7 +81,7 @@ An edit to a document or a comment can fail the suite. `tests/claude_docs.py` re
 
 | Test | What it reads |
 |---|---|
-| `tests/test_claude_docs.py` | Root `CLAUDE.md`: at most 40,000 bytes, an index that names every notes file, and no notes file loaded with every request |
+| `tests/test_claude_docs.py` | Root `CLAUDE.md`: under 200 lines and at most 40,000 bytes, an index that names every notes file, and no notes file loaded with every request. README, `CLAUDE.md` and every page under `docs/`: `##` sections with no level skipped, no line over 1,500 characters outside code, and links that work |
 | `tests/test_rebalance_docs.py` | The first-run order for rebalancing, in the notes and in the guide's "Turn on live rebalancing": its log words and settings count |
 | `tests/test_backtest.py` | The list of flags `--dashboard-only` refuses, in three documents |
 | `tests/test_new_models.py` | The "You changed / What is trained again" table in the backtest guide |

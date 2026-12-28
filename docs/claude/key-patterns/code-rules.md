@@ -432,7 +432,7 @@ Money appears in three units. Never mix them, and never assume that two fields c
 - **A shard's dollar string is turned into cents with `Decimal` and rounded down** (`auth._balance_cents_by_shard`), so the bot never counts money it does not have.
 - **Only `trader._cents_to_centicents` converts to centicents.** A missing × 100 would move 1% of the money needed; a doubled one would move 100 times too much.
 - **`portfolio_value` is the open positions alone. It never includes cash.** Treating it as the whole account would size every trade wrongly.
-- **`auth._positions_value_cents` reads that value.** It prefers `portfolio_value_dollars`, a dollar string rounded down to the cent, because Kalshi has deprecated the cents field. It returns `None`, never 0 and never an error, for a value that is missing, negative, unreadable, neither a string nor a plain number, or above 2**53 cents.
+- **`auth._positions_value_cents` reads that value.** It prefers `portfolio_value_dollars`, a dollar string rounded down to the cent, because Kalshi has deprecated the cents field. It returns `None`, never 0 and never an error, for a value that is missing, negative, unreadable, neither a string nor a plain number, or above `2**53` cents.
 - **It cannot catch a value in the wrong unit.** `main._checked_positions_value` does that later, against the contracts held. See [the sizing page](sizing.md#when-kalshis-value-of-the-positions-is-refused).
 
 ## Exit codes
