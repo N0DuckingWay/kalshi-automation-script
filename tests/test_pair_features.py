@@ -61,6 +61,7 @@ import os
 import random
 import time
 from datetime import UTC, date, datetime
+from itertools import pairwise
 from types import SimpleNamespace
 
 import numpy as np
@@ -97,6 +98,9 @@ _SNAPSHOT_COLUMNS = (
     "volume_abs_diff_pct_1h", "volume_abs_diff_pct_1d", "volume_abs_diff_pct_1w",
     "open_interest_diff_pct", "open_interest_abs_diff_pct",
     "a_net_buying_1w", "b_net_buying_1w", "net_buying_diff_1w", "gap_over_neighbour_pace",
+    "a_volatility_1d", "a_volatility_1w", "a_volatility_1m",
+    "b_volatility_1d", "b_volatility_1w", "b_volatility_1m",
+    "spread_volatility_1d", "spread_volatility_1w", "spread_volatility_1m",
     "a_hours_to_deadline", "b_hours_to_deadline",
     "buyable",
 )
@@ -124,7 +128,7 @@ class TestSnapshotColumns:
 
     def test_the_columns_written_out(self):
         assert pair_features.SNAPSHOT_COLUMNS == _SNAPSHOT_COLUMNS
-        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 62
+        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 71
 
     def test_the_window_names_follow_config_s_windows(self, monkeypatch):
         # The movement and volume names are built from config's window
@@ -139,12 +143,20 @@ class TestSnapshotColumns:
             "a_volume_2h", "a_volume_3d", "b_volume_2h", "b_volume_3d"]
         assert [name for name in rebuilt if name.startswith("volume_")] == [
             "volume_diff_pct_3d", "volume_abs_diff_pct_3d"]
-        assert len(rebuilt) == 62 - 7 * 2 - 2 * 2
+        assert len(rebuilt) == 71 - 7 * 2 - 2 * 2
 
     def test_volumes_are_compared_over_the_last_hour_day_and_week(self):
         assert config.PAIR_VOLUME_DIFF_WINDOWS == ("1h", "1d", "1w")
         # Each is a window the volumes themselves are added up over
         assert set(config.PAIR_VOLUME_DIFF_WINDOWS) <= dict(config.PAIR_FEATURE_WINDOWS).keys()
+
+    def test_volatility_is_measured_over_the_last_day_week_and_month(self):
+        assert config.PAIR_VOLATILITY_WINDOWS == ("1d", "1w", "1m")
+        lengths = dict(config.PAIR_FEATURE_WINDOWS)
+        for suffix in config.PAIR_VOLATILITY_WINDOWS:
+            # A whole number of hours, and at least two: one change alone has no spread
+            assert lengths[suffix] % _HOUR == 0 and lengths[suffix] >= 2 * _HOUR, suffix
+        assert 0 < config.PAIR_VOLATILITY_MIN_SHARE <= 1
 
 
 class TestModelInputColumns:
@@ -159,10 +171,14 @@ class TestModelInputColumns:
         assert pair_features.model_input_columns(()) == _SNAPSHOT_COLUMNS + _PAIR_FACTS
 
     def test_the_columns_reshaping_hands_on_as_stored(self):
-        # The four hourly ones, then the event types
+        # The thirteen hourly ones, then the event types
         assert pair_features.KEPT_AS_STORED_COLUMNS == (
             "a_net_buying_1w", "b_net_buying_1w", "net_buying_diff_1w",
-            "gap_over_neighbour_pace", *event_types.EVENT_TYPE_COLUMNS)
+            "gap_over_neighbour_pace",
+            "a_volatility_1d", "a_volatility_1w", "a_volatility_1m",
+            "b_volatility_1d", "b_volatility_1w", "b_volatility_1m",
+            "spread_volatility_1d", "spread_volatility_1w", "spread_volatility_1m",
+            *event_types.EVENT_TYPE_COLUMNS)
         assert set(pair_features.KEPT_AS_STORED_COLUMNS) <= set(
             pair_features.model_input_columns(()))
 
@@ -359,6 +375,20 @@ def _row(columns: dict, i: int = 0) -> dict:
     return row
 
 
+def _spread_of(moves: list[float], count: int) -> float:
+    """
+    The standard deviation of a window's hourly moves, most of them no move at all.
+
+    Args:
+        moves (list[float]): The moves that were not 0, in dollars.
+        count (int): How many hourly moves the window holds, those of 0 included.
+
+    Returns:
+        float: Their standard deviation, in dollars.
+    """
+    return math.sqrt(sum(move * move for move in moves) / count - (sum(moves) / count) ** 2)
+
+
 class TestHandComputed:
     """Every hourly column, worked out by hand on two contracts of ten candles each."""
 
@@ -418,7 +448,27 @@ class TestHandComputed:
             # 0.71 * (1 - exp(-0.7277224)) = 0.3670644, against the real 0.14
             "gap_over_neighbour_pace": 0.14 - 0.71 * (1.0 - math.exp(
                 -45 * (-math.log(0.71) / 14 + math.log(0.57 / 0.45) / 30) / 2)),
+            # A's price moved 3 cents at hour 100 and 2 cents at each of 600, 700, 730, 742
+            # and 744. B's moved 3 cents at 650, 719, 735 and 743 and 2.5 cents at 741. In
+            # every other hour neither moved. The day holds 24 hourly moves, the week 168
+            "a_volatility_1d": _spread_of([0.02] * 3, 24),
+            "a_volatility_1w": _spread_of([0.02] * 5, 168),
+            "b_volatility_1d": _spread_of([0.03, 0.025, 0.03], 24),
+            "b_volatility_1w": _spread_of([0.03] * 4 + [0.025], 168),
+            # The gap is B less A, so A's moves count the other way
+            "spread_volatility_1d": _spread_of([-0.02] * 3 + [0.03, 0.025, 0.03], 24),
+            "spread_volatility_1w": _spread_of([-0.02] * 5 + [0.03] * 4 + [0.025], 168),
+            # 30 days would hold 720, but a candle's price lasts only 168 hours. A's is known
+            # from hour 24 to 268, 400 to 568 and 570 to 744, so 244 + 168 + 174 moves; its
+            # jumps at 400 and 570 come after a hole and do not count
+            "a_volatility_1m": _spread_of([0.03] + [0.02] * 5, 586),
+            # B's from 24 to 190, 300 to 468 and 575 to 744: 166 + 168 + 169
+            "b_volatility_1m": _spread_of([0.03] * 4 + [0.025], 503),
+            # Both at once from 24 to 190, 400 to 468 and 575 to 744: 166 + 68 + 169
+            "spread_volatility_1m": _spread_of(
+                [-0.03] + [-0.02] * 5 + [0.03] * 4 + [0.025], 403),
         }
+        assert quotes["a_volatility_1d"] == pytest.approx(0.0066144, abs=1e-7)
         assert quotes["gap_over_neighbour_pace"] == pytest.approx(-0.2270644, abs=1e-7)
         exact = {
             "a_quote_age_h": 0.0, "b_quote_age_h": 1.0,
@@ -1157,6 +1207,152 @@ class TestVolumeRule:
             depth_model.volume_24h(candles, _T0 + 30_000 * _HOUR), rel=1e-14)
 
 
+def _hourly(prices, *, start: int = 0) -> list[dict]:
+    """
+    One candle an hour, each with a YES ask and bid 1 cent either side of a price.
+
+    Args:
+        prices: The prices, in dollars, one an hour; None for an hour with no candle.
+        start (int): The first one's hour after _T0.
+
+    Returns:
+        list[dict]: The candles.
+    """
+    return [_candle(_at(start + i), round(price + 0.01, 4), round(price - 0.01, 4), 1, 1)
+            for i, price in enumerate(prices) if price is not None]
+
+
+def _slow_volatility(candles_of: list[list[dict]], hour: int, hours: int) -> float | None:
+    """
+    Work out a volatility the slow way: one reading at a time, straight from the candles.
+
+    Args:
+        candles_of (list[list[dict]]): One contract's candles, or contract A's then
+            contract B's for the gap between them.
+        hour (int): The window's end, Unix seconds.
+        hours (int): The window's length, in hours.
+
+    Returns:
+        float | None: The standard deviation of the known hourly moves, in dollars;
+            None when fewer than half of them are known.
+    """
+    readings = []
+    for moment in range(hour - hours * _HOUR, hour + 1, _HOUR):
+        prices = []
+        for candles in candles_of:
+            latest = max((c for c in candles if c["ts"] <= moment), key=lambda c: c["ts"],
+                         default=None)
+            if latest is None or moment - latest["ts"] > 168 * _HOUR:
+                prices.append(None)
+            else:
+                prices.append((latest["yes_ask_close"] + 1 - latest["no_ask_close"]) / 2)
+        readings.append(None if None in prices else prices[-1] - (prices[0] if prices[1:] else 0))
+    moves = [now - then for then, now in pairwise(readings)
+             if now is not None and then is not None]
+    return float(np.std(moves)) if len(moves) * 2 >= hours else None
+
+
+class TestVolatility:
+    """How much a price jumps from one hour to the next, over a day, 7 days and 30 days."""
+
+    _WINDOWS = {"1d": 24, "1w": 168, "1m": 720}
+
+    @pytest.mark.parametrize("prices", [[0.40] * 731, [0.10 + 0.001 * i for i in range(731)]],
+                             ids=["a still price", "a steady climb"])
+    def test_a_price_that_never_changes_pace_reads_exactly_0(self, prices):
+        row = _row(_columns(_hourly(prices), _hourly([0.9] * 731), [_at(730)]))
+        for name in pair_features.VOLATILITY_COLUMNS:
+            assert row[name] == 0.0, name
+
+    def test_a_price_that_jumps_4_cents_up_and_down_every_hour_reads_4_cents(self):
+        row = _row(_columns(_hourly([0.40, 0.44] * 366), _hourly([0.60] * 732), [_at(731)]))
+        for suffix, hours in self._WINDOWS.items():
+            # As many moves up as down in an even number of hours, so their average is 0
+            assert hours % 2 == 0
+            assert row[f"a_volatility_{suffix}"] == pytest.approx(0.04, abs=1e-12)
+            assert row[f"b_volatility_{suffix}"] == 0.0
+            assert row[f"spread_volatility_{suffix}"] == pytest.approx(0.04, abs=1e-12)
+
+    def test_two_contracts_that_jump_together_leave_the_gap_still(self):
+        row = _row(_columns(_hourly([0.40, 0.44] * 366), _hourly([0.50, 0.54] * 366), [_at(731)]))
+        for suffix in self._WINDOWS:
+            assert row[f"a_volatility_{suffix}"] == row[f"b_volatility_{suffix}"] > 0.039
+            assert row[f"spread_volatility_{suffix}"] == 0.0
+
+    @pytest.mark.parametrize(("suffix", "hours"), _WINDOWS.items())
+    def test_half_the_window_s_moves_must_be_known(self, suffix, hours):
+        # The contracts' first candles are at hour 0, so hour n has n moves behind it
+        prices = [0.40 + 0.01 * (i % 3) for i in range(hours + 1)]
+        columns = _columns(_hourly(prices), _hourly([0.6] * (hours + 1)),
+                           [_at(hours // 2 - 1), _at(hours // 2)])
+        for name in ("a", "b", "spread"):
+            before, at_half = columns[f"{name}_volatility_{suffix}"]
+            assert math.isnan(before) and not math.isnan(at_half), name
+
+    def test_the_gap_needs_both_prices(self):
+        # Contract B's candles start at hour 700: hour 730 has 30 moves of its price, enough
+        # for a day but not for 7 days, while contract A's is known all along
+        row = _row(_columns(_hourly([0.40, 0.44] * 366), _hourly([0.60] * 40, start=700),
+                            [_at(730)]))
+        assert row["a_volatility_1w"] is not None and row["b_volatility_1w"] is None
+        assert row["spread_volatility_1d"] is not None and row["spread_volatility_1w"] is None
+
+    def test_an_hour_with_no_candle_keeps_the_last_price_until_it_is_a_week_old(self):
+        # One jump of 10 cents, after 100 hours with no candle: one move in the window
+        quiet = _hourly([0.40, *[None] * 99, 0.50, *[None] * 20])
+        row = _row(_columns(quiet, _hourly([0.7] * 121), [_at(110)]))
+        assert row["a_volatility_1d"] == pytest.approx(_spread_of([0.10], 24), abs=1e-12)
+        # After 200 hours the old price has expired, so the jump has nothing to jump from
+        gone = _hourly([0.40, *[None] * 199, 0.50, *[None] * 20])
+        row = _row(_columns(gone, _hourly([0.7] * 221), [_at(215)]))
+        assert row["a_volatility_1d"] == 0.0
+
+    def test_a_missing_bid_counts_as_1_cent(self):
+        # The ask stays at 20 cents while the 18 cent bid comes and goes: the price is
+        # halfway to 18 cents, then halfway to 1 cent, a jump of 8.5 cents each hour
+        candles = [_candle(_at(i), 0.20, 0.0 if i % 2 else 0.18, 1, 1) for i in range(49)]
+        row = _row(_columns(candles, _hourly([0.6] * 49), [_at(48)]))
+        assert row["a_volatility_1d"] == pytest.approx(0.085, abs=1e-12)
+        # The price-change columns read real bids alone
+        assert row["a_mid_chg_1h"] is None
+
+    def test_it_agrees_with_a_slow_separate_calculation(self):
+        rng = random.Random(20261228)
+        filled = dict.fromkeys(pair_features.VOLATILITY_COLUMNS, 0)
+        for _ in range(12):
+            legs = []
+            for _leg in range(2):
+                hours = sorted(rng.sample(range(900), rng.choice([8, 60, 500])))
+                asks = [rng.randint(3, 97) / 100 for _ in hours]
+                legs.append([_candle(_at(h), ask, rng.choice([0.0, round(ask - 0.02, 2)]), 1, 1)
+                             for h, ask in zip(hours, asks, strict=True)])
+            # Whole hours, and moments that are not on one
+            moments = [_at(h) for h in rng.sample(range(1_000), 6)] + [
+                _at(h) + rng.randint(1, 3_599) for h in rng.sample(range(1_000), 3)]
+            columns = _columns(*legs, moments)
+            for i, moment in enumerate(moments):
+                for name, read in (("a", legs[:1]), ("b", legs[1:]), ("spread", legs)):
+                    for suffix, hours in self._WINDOWS.items():
+                        got = columns[f"{name}_volatility_{suffix}"][i]
+                        want = _slow_volatility(read, moment, hours)
+                        if want is None:
+                            assert math.isnan(got), (moment, name, suffix)
+                        else:
+                            assert got == pytest.approx(want, abs=1e-12), (moment, name, suffix)
+                            filled[f"{name}_volatility_{suffix}"] += 1
+        # The comparison above compared numbers, not only empty values
+        assert min(filled.values()) > 0, filled
+
+    def test_one_hour_alone_reads_the_same_as_among_many(self):
+        # A live run asks for one hour and the database's writer for all of them
+        hours = list(range(_at(10), _at(760), _HOUR))
+        many = _columns(_HAND_A, _HAND_B, hours)
+        for i in range(0, len(hours), 37):
+            alone = _columns(_HAND_A, _HAND_B, [hours[i]])
+            for name in pair_features.VOLATILITY_COLUMNS:
+                assert _same(alone[name], many[name][i:i + 1]), (i, name)
+
+
 class TestPercentDifferences:
     """How far apart the two contracts' volumes, and their open interests, are in percent."""
 
@@ -1428,6 +1624,11 @@ class TestSnapshotColumnsShape:
     def test_changed_volume_difference_windows_are_refused(self, monkeypatch):
         monkeypatch.setattr(config, "PAIR_VOLUME_DIFF_WINDOWS", ("1h", "1d", "1w", "1m"))
         with pytest.raises(ValueError, match="PAIR_VOLUME_DIFF_WINDOWS"):
+            _columns(_HAND_A, _HAND_B, [_H])
+
+    def test_changed_volatility_windows_are_refused(self, monkeypatch):
+        monkeypatch.setattr(config, "PAIR_VOLATILITY_WINDOWS", ("1d", "1w"))
+        with pytest.raises(ValueError, match="PAIR_VOLATILITY_WINDOWS"):
             _columns(_HAND_A, _HAND_B, [_H])
 
     @pytest.mark.parametrize("change", [

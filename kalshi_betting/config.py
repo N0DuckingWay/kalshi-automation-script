@@ -1620,7 +1620,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v3"
+PAIR_DATA_FORMAT = "pair-data-v4"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and
@@ -1676,6 +1676,18 @@ PAIR_NET_BUYING_WINDOW = "1w"
 # The fewest trades in that window for a contract to have a net buying: with one
 # or two trades it would read as all one way, which says nothing
 PAIR_NET_BUYING_MIN_TRADES = 5
+# The windows the pair database measures volatility over, by suffix: the last
+# day, week and month. Volatility is how much a price jumps from one hour to the
+# next (a_volatility_1d, ...), and so does the gap between the two contracts'
+# prices (spread_volatility_1m, ...); the month's is the pair's usual level, to
+# hold the day's against. Each must be a suffix of PAIR_FEATURE_WINDOWS, a whole
+# number of hours and at least two of them: a single hour holds one move, and
+# one number has no spread
+PAIR_VOLATILITY_WINDOWS: tuple[str, ...] = ("1d", "1w", "1m")
+# The share of a window's hourly moves that must be known for it to have a
+# volatility: half. With fewer, a contract listed two days ago would show a
+# 30-day figure
+PAIR_VOLATILITY_MIN_SHARE = 0.5
 # The fewest days left to contract A's deadline for a pace (the chance of the
 # event per day) to be read from its price: a price on the last day, spread over
 # a few hours, would give a pace nothing else could match

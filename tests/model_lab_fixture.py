@@ -44,8 +44,8 @@ Purpose:
     Some events' B contract settles NO late (LATE_SETTLE_DAYS after its
     deadline), so the pair waits for its outcome past the 14 days a month's
     model allows. Each event's kind goes with its category (EVENT_TYPES), but
-    the wide event alone is a meeting, and each pair's net buying and
-    neighbouring pace are made-up numbers, empty in some hours
+    the wide event alone is a meeting, and each pair's net buying,
+    neighbouring pace and volatilities are made-up numbers, empty in some hours
     (pair_features.KEPT_AS_STORED_COLUMNS). Every
     pair's hours run from its event's opening (OPEN_DAYS_BEFORE days or a
     little more before its first deadline) to contract A's close; about one
@@ -340,6 +340,9 @@ def _snapshot_rows(a: _Contract, b: _Contract, rng: np.random.Generator) -> list
             row["net_buying_diff_1w"] = round(row["b_net_buying_1w"] - row["a_net_buying_1w"], 6)
         if number % 5:
             row["gap_over_neighbour_pace"] = round(math.sin(number / 9) / 10, 4)
+        if number % 11:
+            for place, name in enumerate(pair_features.VOLATILITY_COLUMNS):
+                row[name] = round(0.015 + 0.01 * math.sin(number / (4 + place)), 4)
         row["ts"] = hour
         rows.append(row)
     return rows

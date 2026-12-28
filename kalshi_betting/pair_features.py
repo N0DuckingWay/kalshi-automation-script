@@ -37,7 +37,9 @@ Purpose:
 
 Dependencies:
     Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the windows
-    the two volumes are compared over, PAIR_VOLUME_DIFF_WINDOWS; the quote age
+    the two volumes are compared over, PAIR_VOLUME_DIFF_WINDOWS; the volatility
+    windows and the share of their moves that must be known,
+    PAIR_VOLATILITY_WINDOWS and PAIR_VOLATILITY_MIN_SHARE; the quote age
     limit, PAIR_FEATURE_MAX_CARRY_HOURS; the range of a buyable quote,
     PAIR_FEATURE_QUOTE_RANGE; the net buying window and its fewest trades,
     PAIR_NET_BUYING_WINDOW and PAIR_NET_BUYING_MIN_TRADES; the fewest days a
@@ -66,8 +68,8 @@ Dependencies:
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
     imported, from config.PAIR_FEATURE_WINDOWS,
-    config.PAIR_VOLUME_DIFF_WINDOWS and config.PAIR_NET_BUYING_WINDOW:
-    patching the windows in a
+    config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW and
+    config.PAIR_VOLATILITY_WINDOWS: patching the windows in a
     test afterwards changes neither, and snapshot_columns refuses to run on
     windows changed since import (a new name or a new length). A meaning
     says what the column holds, including how it is measured, which is part
@@ -114,9 +116,16 @@ TRADE_COLUMNS = tuple(f"{name}_{config.PAIR_NET_BUYING_WINDOW}"
 # deadline after contract B's
 NEIGHBOUR_COLUMN = "gap_over_neighbour_pace"
 
+# The hourly columns that say how much a price jumps from one hour to the next:
+# contract A's, contract B's and the gap between the two, each over every window
+# of config.PAIR_VOLATILITY_WINDOWS
+VOLATILITY_COLUMNS = tuple(f"{name}_volatility_{suffix}" for name in ("a", "b", "spread")
+                           for suffix in config.PAIR_VOLATILITY_WINDOWS)
+
 # The columns a model reads as they are stored even when its other inputs are
 # reshaped (config.MODEL_RESHAPED_INPUTS): each is one fact, and none is ever huge
-KEPT_AS_STORED_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *event_types.EVENT_TYPE_COLUMNS)
+KEPT_AS_STORED_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS,
+                          *event_types.EVENT_TYPE_COLUMNS)
 
 # The shape every one-hot column name takes: lower-case letters, digits and
 # underscores, starting with a letter. It keeps a name safe to put in SQL
@@ -136,6 +145,10 @@ _MS_PER_SECOND = 1_000
 _SECONDS_PER_HOUR = 3_600
 _SECONDS_PER_DAY = 86_400
 
+# Prices are held in millionths of a dollar, as whole numbers, to add up their
+# moves: the sums are then exact, so a price that never moves reads exactly 0
+_VOLATILITY_UNITS_PER_DOLLAR = 1_000_000
+
 
 def _snapshot_columns() -> tuple[str, ...]:
     """
@@ -148,7 +161,8 @@ def _snapshot_columns() -> tuple[str, ...]:
     open interests, how far apart the two contracts' volumes are in percent
     (with its sign for each window, then without) and their open interests the
     same way, the two contracts' net buying and how far apart they are, the
-    price gap against the neighbouring deadlines' pace, the two times to
+    price gap against the neighbouring deadlines' pace, the volatilities
+    (contract A's windows, contract B's, then the gap's), the two times to
     deadline, and whether the pair could be bought.
     The movement and volume names end in the window suffixes of
     config.PAIR_FEATURE_WINDOWS, in that tuple's order, and the volume
@@ -175,18 +189,20 @@ def _snapshot_columns() -> tuple[str, ...]:
             "a_open_interest", "b_open_interest",
             *volume_differences,
             "open_interest_diff_pct", "open_interest_abs_diff_pct",
-            *TRADE_COLUMNS, NEIGHBOUR_COLUMN,
+            *TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS,
             "a_hours_to_deadline", "b_hours_to_deadline",
             "buyable")
 
 
-# The movement and volume windows, and the windows the two volumes are
-# compared over, as config.py gives them when this module is imported:
+# The movement and volume windows, and the windows the two volumes are compared,
+# net buying is added up and volatility is measured over, as config.py gives
+# them when this module is imported:
 # SNAPSHOT_COLUMNS' names and COLUMN_MEANINGS' window lengths are built from
 # them, so snapshot_columns refuses to run once config's windows differ
 _IMPORT_WINDOWS: tuple[tuple[str, int], ...] = tuple(config.PAIR_FEATURE_WINDOWS)
 _IMPORT_VOLUME_DIFF_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLUME_DIFF_WINDOWS)
 _IMPORT_NET_BUYING_WINDOW: str = config.PAIR_NET_BUYING_WINDOW
+_IMPORT_VOLATILITY_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLATILITY_WINDOWS)
 
 # The snapshots table's columns after its key (pair_id, the pair, and ts, the
 # hour), in table order. Every one is a REAL, a number that may be missing,
@@ -410,6 +426,35 @@ def _trade_and_neighbour_meanings() -> dict[str, str]:
     return meanings
 
 
+def _volatility_meanings() -> dict[str, str]:
+    """
+    Give the meanings of the volatility columns.
+
+    Returns:
+        dict[str, str]: Column name to meaning, for VOLATILITY_COLUMNS.
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    cent = f"${config.PAIR_FEATURE_QUOTE_RANGE[0]:.2f}"
+    measured = {
+        "a": "the price of contract A (the earlier stated deadline)",
+        "b": "the price of contract B (the later stated deadline)",
+        "spread": "the gap between the two contracts' prices (contract B's minus contract A's)"}
+    return {
+        f"{name}_volatility_{suffix}": (
+            f"How much {what} jumped from one hour to the next over the last "
+            f"{_window_words(lengths[suffix])}, in dollars: the standard deviation of its "
+            "hourly moves, so 0.02 means a usual hour's move was about 2 cents away from the "
+            "average one. 0 when it never moved, or moved by the same amount every hour. A "
+            "price is halfway between the YES ask and 1 minus the NO ask the candle stores, as "
+            f"in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, and an "
+            "offer that appears, goes or shifts counts as a move even when nobody trades. In a "
+            "contract few people trade that can be most of it. An hour with no candle keeps "
+            f"the last price for up to {config.PAIR_FEATURE_MAX_CARRY_HOURS} hours. Empty "
+            f"(NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
+            "hourly moves are known, as when the contract was listed only lately.")
+        for name, what in measured.items() for suffix in config.PAIR_VOLATILITY_WINDOWS}
+
+
 def _column_meanings() -> dict[str, str]:
     """
     Build one plain meaning for every column of every table and view of the
@@ -582,6 +627,7 @@ def _column_meanings() -> dict[str, str]:
         meanings.update(_window_meanings(suffix, seconds))
     meanings.update(_difference_meanings())
     meanings.update(_trade_and_neighbour_meanings())
+    meanings.update(_volatility_meanings())
     meanings.update(event_types.EVENT_TYPE_MEANINGS)
     return meanings
 
@@ -1429,6 +1475,80 @@ def _gap_over_neighbour_pace(qa: _Quotes, qb: _Quotes, gap: np.ndarray,
     return gap - expected
 
 
+def _volatility(prices: np.ndarray, places: np.ndarray, hours: int) -> np.ndarray:
+    """
+    Work out how much a price jumped from hour to hour, in windows ending at many places.
+
+    Args:
+        prices (np.ndarray): The price at each hour of an unbroken run of
+            hours, in dollars; NaN where it is not known.
+        places (np.ndarray): Each window's last hour, as its position in
+            prices; at least hours.
+        hours (int): How many hourly moves a window holds, so it reads one
+            more price than that.
+
+    Returns:
+        np.ndarray: For each window, the standard deviation of its known moves,
+            in dollars; NaN when fewer than config.PAIR_VOLATILITY_MIN_SHARE of
+            its moves are known. A move is known when both its prices are.
+    """
+    moves = np.diff(np.round(prices * _VOLATILITY_UNITS_PER_DOLLAR))
+    known = ~np.isnan(moves)
+    whole = np.where(known, moves, 0.0).astype(np.int64)
+    # Running totals with a leading 0: what a window holds is the total at its
+    # end less the total at its start
+    count, total, squares = (
+        running[places] - running[places - hours]
+        for running in (np.concatenate(([0], np.cumsum(values, dtype=np.int64)))
+                        for values in (known, whole, whole * whole)))
+    # The number of moves squared times their variance: exact in whole numbers,
+    # and never below 0. Moves of up to $1 stay far inside 64 bits over 30 days
+    spread = np.sqrt((count * squares - total * total).astype(np.float64))
+    return np.where(count >= config.PAIR_VOLATILITY_MIN_SHARE * hours,
+                    spread / np.maximum(count, 1) / _VOLATILITY_UNITS_PER_DOLLAR, np.nan)
+
+
+def _volatilities(a: LegHistory, b: LegHistory, moments: np.ndarray) -> dict[str, np.ndarray]:
+    """
+    Work out every volatility column of a pair at many moments.
+
+    Each window reads a price at its end and at every whole hour before it
+    back to its start, by the rules every quote is read by (_quotes_at), so
+    nothing after the moment is read. The prices are those gate_mid_spread
+    compares (_Quotes.gate_mid): they exist when nobody bids YES, where a
+    price that needs a real bid would leave many more windows empty.
+
+    Args:
+        a (LegHistory): Contract A's candles.
+        b (LegHistory): Contract B's candles.
+        moments (np.ndarray): The windows' ends, in Unix seconds (64-bit whole
+            numbers).
+
+    Returns:
+        dict[str, np.ndarray]: The names of VOLATILITY_COLUMNS, each with one
+            value for every moment, in dollars; NaN where too few of a window's
+            moves are known.
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    windows = {suffix: lengths[suffix] // _SECONDS_PER_HOUR
+               for suffix in config.PAIR_VOLATILITY_WINDOWS}
+    longest = max(windows.values()) * _SECONDS_PER_HOUR
+    columns = {name: np.full(moments.shape, np.nan) for name in VOLATILITY_COLUMNS}
+    # The windows of moments equally far past a whole hour share one run of
+    # hourly prices. A pair's hours are all whole ones, so they make one run
+    past_the_hour = moments % _SECONDS_PER_HOUR
+    for past in np.unique(past_the_hour):
+        at = np.flatnonzero(past_the_hour == past)
+        first = moments[at].min() - longest
+        run = np.arange(first, moments[at].max() + 1, _SECONDS_PER_HOUR)
+        places = (moments[at] - first) // _SECONDS_PER_HOUR
+        price_a, price_b = _quotes_at(a, run).gate_mid, _quotes_at(b, run).gate_mid
+        for name, prices in (("a", price_a), ("b", price_b), ("spread", price_b - price_a)):
+            for suffix, hours in windows.items():
+                columns[f"{name}_volatility_{suffix}"][at] = _volatility(prices, places, hours)
+    return columns
+
+
 def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
                      deadline_a_ts: int, deadline_b_ts: int,
                      fee_multiplier_a: float, fee_multiplier_b: float,
@@ -1470,6 +1590,11 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
     - gap_over_neighbour_pace (_gap_over_neighbour_pace) compares
       gate_mid_spread with the gap the prices of the days before contract A's
       deadline and after contract B's suggest.
+    - A volatility over a window of config.PAIR_VOLATILITY_WINDOWS is the
+      standard deviation of the hour-to-hour moves of a contract's price, or
+      of the gap between the two, up to the hour (_volatilities), on the
+      prices gate_mid_spread compares; NaN when fewer than
+      config.PAIR_VOLATILITY_MIN_SHARE of the moves are known.
     - Hours to deadline run to each contract's deadline_end_ts.
     - buyable is 1 exactly when both YES asks and both NO asks are there,
       both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
@@ -1515,13 +1640,15 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             neither a TradeHistory nor None, a later contract is not a
             LaterContract, has a deadline not after contract B's or is out of
             order, or config.PAIR_FEATURE_WINDOWS,
-            config.PAIR_VOLUME_DIFF_WINDOWS or config.PAIR_NET_BUYING_WINDOW
-            has changed since this module was imported (SNAPSHOT_COLUMNS and
-            COLUMN_MEANINGS describe the windows they had then).
+            config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW or
+            config.PAIR_VOLATILITY_WINDOWS has changed since this module was
+            imported (SNAPSHOT_COLUMNS and COLUMN_MEANINGS describe the windows
+            they had then).
     """
     for name, imported in (("PAIR_FEATURE_WINDOWS", _IMPORT_WINDOWS),
                            ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS),
-                           ("PAIR_NET_BUYING_WINDOW", _IMPORT_NET_BUYING_WINDOW)):
+                           ("PAIR_NET_BUYING_WINDOW", _IMPORT_NET_BUYING_WINDOW),
+                           ("PAIR_VOLATILITY_WINDOWS", _IMPORT_VOLATILITY_WINDOWS)):
         if tuple(getattr(config, name)) != tuple(imported):
             raise ValueError(f"config.{name} has changed since import, so "
                              "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
@@ -1597,6 +1724,7 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
     columns[NEIGHBOUR_COLUMN] = _gap_over_neighbour_pace(
         qa, qb, gate, later_contracts, moments,
         deadline_a_ts=int(deadline_a_ts), deadline_b_ts=int(deadline_b_ts))
+    columns.update(_volatilities(a, b, moments))
     columns["a_hours_to_deadline"] = (int(deadline_a_ts) - moments) / _SECONDS_PER_HOUR
     columns["b_hours_to_deadline"] = (int(deadline_b_ts) - moments) / _SECONDS_PER_HOUR
     # Each test is written so that NaN fails it (every comparison with NaN

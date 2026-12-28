@@ -948,9 +948,9 @@ def test_it_refuses_to_guess_a_starting_value():
 _MADE = tuple(config.MODEL_RESHAPED_COLUMNS)
 # The columns kept as stored that enough of the made-up database's events have: the
 # wide event alone is a meeting, and nothing in it is any other type
-_STORED_KEPT = (*pair_features.TRADE_COLUMNS, pair_features.NEIGHBOUR_COLUMN, "type_ipo",
-                "type_vote", "type_price_level", "decided_by_one", "decided_by_group",
-                "decided_by_no_one")
+_STORED_KEPT = (*pair_features.TRADE_COLUMNS, pair_features.NEIGHBOUR_COLUMN,
+                *pair_features.VOLATILITY_COLUMNS, "type_ipo", "type_vote", "type_price_level",
+                "decided_by_one", "decided_by_group", "decided_by_no_one")
 # What a model of those events reads once its inputs are reshaped
 _READ = (*_MADE, *_STORED_KEPT)
 # The other changes a model can be trained with: none, each one alone, and all three
@@ -1081,8 +1081,12 @@ def test_every_kind_learns_from_the_columns_kept_as_stored(base_db, facts, kind,
         assert first.names == _READ
         assert f", reads {len(_READ)} reshaped columns" in model_lab._change_text(model)
     # Results that follow one of them alone are learned from it, or from the event type
-    # that marks the same pairs here
-    told = replace(training, paid=training.inputs[:, column].astype(np.int8))
+    # that marks the same pairs here. A category and a tag mark those pairs too, so they
+    # are blanked: nothing but the columns kept as stored can tell the results
+    inputs = training.inputs.copy()
+    inputs[:, [i for i, name in enumerate(training.plan.columns)
+               if "_cat_" in name or "_tag_" in name]] = 0.0
+    told = replace(training, inputs=inputs, paid=inputs[:, column].astype(np.int8))
     taught, _ = model_lab._fit(kind, told, constants)
     ranked = [name for name, _ in model_lab._importance(kind, taught, told, constants)]
     assert {"decided_by_one", "type_ipo"} & set(ranked[:3])
@@ -1371,7 +1375,7 @@ def test_a_run_reshapes_every_models_inputs_and_says_so(reshaped_run):
     for path in files:
         held = joblib.load(path)
         assert held["changes"] == {"reshaped_inputs": {
-            "version": "reshaped-inputs-1", "columns": list(_MADE),
+            "version": "reshaped-inputs-2", "columns": list(_MADE),
             "limits": {"price_odds": 1, "gap_over_pace": -1}, "least_price": 0.005,
             "least_hours": 12, "score_pull": 20, "score_parts": 5}}
         # The file lists the pair database's columns, which a live run builds its rows from

@@ -88,6 +88,7 @@ import inspect
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -1593,6 +1594,35 @@ class TestLivePathsGiveTheDatabaseRow:
         # The old candle counts in B's month of volume, and its quote is stale
         last = _row_at(stored, _QUIET_HOUR)
         assert last["b_volume_1m"] == 12 + 5 and last["b_mid_chg_1m"] is None
+
+    def test_a_long_history_s_volatilities_are_the_database_s(self, tmp_path, monkeypatch):
+        # 60 days of prices with holes in them, so a run, which reads 37 days, starts its
+        # reads in the middle: the 30-day volatility needs nearly all it reads
+        rng = random.Random(1228)
+        legs = []
+        for leg, low in zip(_quiet_pair(20), (0.30, 0.50), strict=True):
+            candles = []
+            for hour in range(60 * 24 + 1):
+                # Eight hours in every fifty have no candle, and now and then nobody bids
+                if hour % 50 >= 8:
+                    ask = round(low + rng.randint(0, 9) / 100, 2)
+                    bid = rng.choice([None, round(ask - 0.03, 2)])
+                    candles.append(fx.Candle(_QUIET_HOUR - (60 * 24 - hour) * _HOUR, ask, bid, 1, 100))
+            legs.append(dataclasses.replace(leg, candles=tuple(candles)))
+        path = tmp_path / "long" / "pair_data.sqlite"
+        _stub_reads(monkeypatch, _write_pair(path, *legs))
+        onehot, stored = _stored(path, legs[0].ticker)
+        columns = pair_features.model_input_columns(onehot)
+        series = {leg.series: (leg.category, leg.tags) for leg in legs}
+        # Twelve hours over the last 45 days that have prices
+        late = [row for row in stored if row["ts"] <= _QUIET_HOUR][::-97][:12]
+        assert len(late) == 12
+        for want in late:
+            row = model_live.build_row(*(_market_of(leg) for leg in legs), _reads(want["ts"]),
+                                       series_categories=series, model=_loaded(columns, onehot))
+            for name in pair_features.VOLATILITY_COLUMNS:
+                # A number, and the same one to the last digit
+                assert want[name] is not None and row.values[name] == want[name], name
 
     def test_a_market_quiet_past_the_read_window_differs_only_in_unscored_columns(
             self, tmp_path, monkeypatch):

@@ -1170,7 +1170,7 @@ class TestSample:
                     "hourly rows could not be read (OperationalError: disk I/O error))") in text
         # The Columns table is drawn with what the whole table gives, and says so
         columns = _table_after(_Dom(text), "Column")
-        assert len(columns) == 1 + 83
+        assert len(columns) == 1 + 92
         assert columns[1][2] == "100.0%" and columns[1][4:] == ["—", "—", "—"]
         assert "The sample of hourly rows could not be read (OperationalError: disk I/O error)" \
             in _section_text(text, "sec-columns")
@@ -1390,7 +1390,7 @@ class TestColumns:
                             "95th percentile"]
         names = [row[0] for row in table[1:]]
         assert names == [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS]
-        assert len(names) == 83
+        assert len(names) == 92
         for row in table[1:]:
             assert row[1] == pair_features.COLUMN_MEANINGS[row[0]]
 
@@ -1464,7 +1464,7 @@ class TestColumns:
                                                                     monkeypatch):
         text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
         table = _table_after(_Dom(text), "Column")
-        assert len(table) == 1 + 83
+        assert len(table) == 1 + 92
         assert all(row[2:] == ["—"] * 5 for row in table[1:])
         assert 'class="warn"' not in text
 
@@ -1522,7 +1522,7 @@ class TestCorrelations:
         (heat,), kwargs = charts["corr-heatmap"]
         names = [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS, "paid"]
         assert tuple(heat.x) == tuple(heat.y) == tuple(names)
-        assert len(names) == 84
+        assert len(names) == 93
         assert (heat.zmin, heat.zmax) == (-1, 1)
         assert heat.colorscale[0][1] != heat.colorscale[-1][1]
         assert heat.colorscale[1][1] == "#ffffff"
