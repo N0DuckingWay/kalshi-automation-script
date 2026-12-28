@@ -25,6 +25,8 @@ import math
 import random
 import re
 import shutil
+import subprocess
+import sys
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -316,6 +318,40 @@ class TestReadAccount:
         assert (first.ticker, first.result, first.revenue, first.yes_value) == (
             "M1", "yes", D("13.00"), D("1.00"))
         assert (second.result, second.revenue, second.yes_value) == ("scalar", D("0"), D("0.35"))
+
+    @pytest.mark.parametrize("fields, value, revenue", [
+        # The exact dollar fields alone
+        ({"value_dollars": "0.9550", "revenue_dollars": "95.5000"}, D("0.955"), D("95.5")),
+        # The older whole-cent fields alone
+        ({"value": 35, "revenue": 1300}, D("0.35"), D("13")),
+        # Both: the exact one wins over the one rounded down
+        ({"value_dollars": "0.0081", "value": 0, "revenue_dollars": "0.8100", "revenue": 81},
+         D("0.0081"), D("0.81")),
+        ({"value_dollars": "0.0000", "value": 5, "revenue_dollars": "0.0000", "revenue": 5},
+         D(0), D(0)),
+        # A null dollar field counts as missing; with neither, the amount is unknown, not $0
+        ({"value_dollars": None, "value": None, "revenue_dollars": None, "revenue": 500},
+         None, D(5)),
+        ({}, None, None),
+    ])
+    def test_a_settlement_is_read_in_exact_dollars(self, kalshi, fields, value, revenue):
+        kalshi.rows["/portfolio/settlements"] = [
+            {"ticker": "M1", "settled_time": _iso(T0), "market_result": "scalar", **fields}]
+        [payout] = live_portfolio.read_account(object()).payouts
+        assert (payout.yes_value, payout.revenue) == (value, revenue)
+
+    @pytest.mark.parametrize("fields", [
+        # An unreadable dollar field is never replaced by the cents beside it
+        {"revenue_dollars": "abc", "revenue": 500}, {"revenue_dollars": "", "revenue": 500},
+        {"revenue_dollars": True, "revenue": 500}, {"value_dollars": "nan", "value": 50},
+        # Under a cents name, anything but a whole number may be dollars
+        {"revenue": "5.00"}, {"revenue": 5.0}, {"value": True},
+    ])
+    def test_an_unreadable_settlement_amount_stops_the_read(self, kalshi, fields):
+        kalshi.rows["/portfolio/settlements"] = [
+            {"ticker": "M1", "settled_time": _iso(T0), "market_result": "yes", **fields}]
+        with pytest.raises(ValueError):
+            live_portfolio.read_account(object())
 
     def test_positions_are_signed_and_zero_is_left_out(self, kalshi):
         kalshi.rows["/portfolio/positions"] = [
@@ -1242,6 +1278,40 @@ class TestLedger:
         assert _ledger(fills, payouts=[Payout("Y", settled, "yes", None, D("9.98"))]).warnings == (
             "Y paid $9.98 but the contracts held add up to $10",)
 
+    @pytest.mark.parametrize("result, buys_yes, count, fields, paid", [
+        # A scalar result pays both sides to the fraction of a cent
+        ("scalar", True, 100, {"value_dollars": "0.3550", "value": 35,
+                               "revenue_dollars": "35.5000", "revenue": 3550}, D("35.50")),
+        ("scalar", False, 100, {"value_dollars": "0.3550", "value": 35,
+                                "revenue_dollars": "64.5000", "revenue": 6450}, D("64.50")),
+        ("scalar", True, 100, {"value_dollars": "0.0081", "value": 0,
+                               "revenue_dollars": "0.8100", "revenue": 81}, D("0.81")),
+        # With no amounts at all, a yes result still says what each contract pays
+        ("yes", True, 13, {}, D(13)),
+    ])
+    def test_a_settlement_record_is_booked_exactly(self, result, buys_yes, count, fields, paid):
+        settled = T0 + timedelta(days=1)
+        payout = live_portfolio._payout_record(
+            {"ticker": "S", "settled_time": _iso(settled), "market_result": result, **fields})
+        ledger = _ledger([_fill("f", "S", T0, buys_yes, count)], payouts=[payout])
+        assert [e.cash for e in ledger.events if e.time == settled] == [paid]
+        assert ledger.held_now == {} and ledger.warnings == ()
+
+    def test_a_scalar_settlement_with_no_amounts_warns_and_keeps_the_contracts(self):
+        payout = live_portfolio._payout_record(
+            {"ticker": "S", "settled_time": _iso(T0 + timedelta(days=1)),
+             "market_result": "scalar"})
+        ledger = _ledger([_fill("f", "S", T0, True, 10)], payouts=[payout])
+        assert ledger.held_now == {"S": D(10)}
+        assert ledger.warnings == ("S settled as 'scalar' with no payout this page can read",)
+
+    def test_exact_revenue_that_disagrees_warns(self):
+        payout = live_portfolio._payout_record(
+            {"ticker": "S", "settled_time": _iso(T0 + timedelta(days=1)),
+             "market_result": "yes", "revenue_dollars": "9.980000", "revenue": 1000})
+        [warning] = _ledger([_fill("f", "S", T0, True, 10)], payouts=[payout]).warnings
+        assert warning == "S paid $9.98 but the contracts held add up to $10"
+
     def test_an_unreadable_result_warns_and_keeps_the_contracts(self):
         ledger = _ledger([_fill("y", "Y", T0, True, 10)],
                          payouts=[Payout("Y", T0 + timedelta(days=1), "void", None, D(0))])
@@ -1258,6 +1328,15 @@ def _account(fills=(), payouts=(), positions=None, read_at=None) -> Account:
     """An Account built directly, as read_account would return it."""
     return Account(read_at or T0 + timedelta(days=10), D(100), 1, None, positions or {},
                    tuple(fills), tuple(payouts), (), False)
+
+
+def test_live_trading_never_loads_this_module():
+    # A fresh Python, so nothing another test imported counts
+    code = ("import sys, kalshi_betting.main, kalshi_betting.scheduler; "
+            "print([m for m in sys.modules if m.startswith('kalshi_betting.live_')])")
+    done = subprocess.run([sys.executable, "-c", code], cwd=config.PROJECT_ROOT,
+                          capture_output=True, text=True, check=True, timeout=120)
+    assert done.stdout.strip().splitlines()[-1] == "[]"
 
 
 class TestRebuiltPayouts:
