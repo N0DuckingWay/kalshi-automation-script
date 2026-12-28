@@ -1196,8 +1196,8 @@ def _train_models(*, database: str) -> model_lab.TrainingRun | str:
         "Training the %d models (%s) on %s (%s) into %s, in a separate process: on an empty "
         "models folder this took about 8 minutes for about 3,200 pairs, and a later run "
         "trains again only the month models whose data or settings changed and the four "
-        "final models whenever the database's last day of data moved (about 1 minute when "
-        "nothing changed); --no-models skips it; progress in %s",
+        "final models whenever the database's last day of data moved or the saved forecasts do "
+        "not match their checksum (about 1 minute when nothing changed); --no-models skips it; progress in %s",
         len(config.MODEL_KINDS), names, db_file, database, out_dir, log_file)
     started = time.monotonic()
     try:
@@ -2748,7 +2748,8 @@ def _build_parser() -> argparse.ArgumentParser:
              f"{config.MODEL_LAB_LOG_FILENAME}: on an empty models folder this took about 8 "
              "minutes for about 3,200 pairs, and a later run trains again only the month "
              "models whose data or settings changed and the four final models whenever the "
-             "database's last day of data moved (about 1 minute when nothing changed). A "
+             "database's last day of data moved or the saved forecasts do not match their "
+             "checksum (about 1 minute when nothing changed). A "
              "failed training is one WARNING, and the backtest goes on: the Models page lists "
              "the reason each kind was not trained, and with --no-models it says there are "
              "no results (so a run given --no-models without --no-model-page replaces an "

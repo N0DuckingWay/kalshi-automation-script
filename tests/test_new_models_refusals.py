@@ -35,6 +35,7 @@ from kalshi_betting import backtest, config, dashboard, model_lab, model_page, p
 from kalshi_betting import new_models as nm
 from tests import new_models_fixture as fixture
 from tests.conftest import apply_pre_toggle_defaults
+from tests.model_lab_fixture import keep_checksum
 
 _same, _saved, _results = fixture.same, fixture.saved_run, fixture.results_shown
 _refused, _Stopped, _stop = fixture.refused, fixture.Stopped, fixture.stop
@@ -459,6 +460,8 @@ def _another_training(folder: Path, target: Path) -> None:
     conn.close()
     target.parent.mkdir(exist_ok=True)
     os.replace(other, target)
+    if target.parent == config.MODELS_DIR:
+        keep_checksum(target.parent)
 
 
 def test_a_second_name_that_holds_the_saved_run_s_forecasts_is_kept_and_used(folder, monkeypatch):
@@ -597,18 +600,80 @@ def test_what_is_left_beside_the_forecasts_goes_first_whatever_else_is_wrong(fol
 
 
 def test_a_program_that_is_done_with_the_forecasts_stops_nothing(folder, monkeypatch):
-    """One that put the file in SQLite's write-ahead form leaves it so, and reading it leaves files."""
+    """
+    One that put the file in SQLite's write-ahead form leaves it so, and reading it leaves files.
+
+    Training cannot tell what the program did to the file, so it makes every
+    forecast again, once.
+    """
     other = sqlite3.connect(folder / FORECASTS, isolation_level=None)
     other.execute("PRAGMA journal_mode = WAL")
     other.execute("CREATE TABLE another_program_s (a)")
     said = _refused(folder)
     assert "If another program has models/predictions.sqlite open, close it" in said
     other.close()
+    said = nm.run(DAY)
+    assert all(config.MODEL_NAMES[kind] in said for kind in config.MODEL_KINDS), said
     assert nm.run(DAY).startswith("No model changed")
     # None of them is left where the next update puts the second name
     assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
     fixture.give(monkeypatch, "neural_network")
     assert "Neural network retrained" in nm.run(DAY)
+
+
+def _forecasts(path: Path) -> list[tuple]:
+    """Every forecast in a file: its model, pair, hour and number."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return conn.execute("SELECT kind, ticker_a, ticker_b, ts, p FROM forecasts "
+                            "ORDER BY 1, 2, 3, 4").fetchall()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("log", [False, True], ids=["journal", "log"])
+def test_no_training_puts_new_forecasts_beside_someone_else_s_change(folder, log):
+    """
+    A full backtest's training refuses too: the change is outside the file, so no checksum shows it.
+
+    SQLite would read it into the new forecasts, which are laid out as the old
+    ones were, so the wrong numbers would fit.
+    """
+    path = folder / FORECASTS
+    right = _forecasts(path)
+    beside = _killed_while_changing(path, HALF, log=log)
+
+    def train():
+        """The training a full backtest makes."""
+        return model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                               log_file=config.MODEL_LAB_LOG_FILE)
+
+    with pytest.raises(model_lab.ModelLabError, match="delete predictions.sqlite-"):
+        train()
+    # What the message says to do is enough: the file itself is checked as always
+    for name in beside:
+        path.with_name(name).unlink()
+    train()
+    found = _forecasts(path)
+    assert [row[:4] for row in found] == [row[:4] for row in right]
+    # The random forest's threads can leave a last digit apart
+    assert [row[4] for row in found] == pytest.approx([row[4] for row in right], abs=1e-9)
+
+
+def test_a_change_begun_during_a_training_stops_it(folder, monkeypatch):
+    """Looked for once more right before the new forecasts take the old ones' place."""
+    path, real = folder / FORECASTS, model_lab._finish_predictions
+    before = path.read_bytes()
+
+    def finish(*given):
+        """Finish the forecasts, and leave another program's journal beside the old ones."""
+        real(*given)
+        path.with_name(f"{path.name}-journal").write_bytes(b"unfinished")
+
+    monkeypatch.setattr(model_lab, "_finish_predictions", finish)
+    with pytest.raises(model_lab.ModelLabError, match="Another program is changing"):
+        model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR, log_file=config.MODEL_LAB_LOG_FILE)
+    assert _same(path.read_bytes(), before)
 
 
 @pytest.mark.parametrize("log", [False, True], ids=["journal", "log"])
@@ -668,6 +733,9 @@ def test_a_change_to_the_forecasts_that_starts_later_is_seen_before_anything_is_
     monkeypatch.setattr(where, step, and_a_change)
     if (step, time) in (("results_for", 1), ("starting_checks", 1)):
         monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
+    elif step == "train_again":
+        # The training itself refuses then, and hands that back as text
+        monkeypatch.setattr(model_lab, "train_in_process", _IN_A_PROCESS)
     said = _refused(folder)
     assert said.startswith(f"Another program is changing {FORECASTS}, or was stopped")
     assert _advice(folder / FORECASTS, beside, folder) in said
@@ -817,19 +885,20 @@ def test_a_pair_database_that_cannot_be_trusted_is_deleted_before_the_full_run(
     # A model whose scores changed too would count as trained again
     ("logit", 0.25, 0), ("random_forest", 0.25, 0), ("logit", 2.0, 1)],
     ids=["the model checked first", "another", "no share at all"])
-def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_advice(folder, monkeypatch, kind,
-                                                                     wrong, scored):
-    """SQLite sees nothing wrong with it, and every training copies what it need not work out."""
+def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_next_training(
+        folder, monkeypatch, kind, wrong, scored):
+    """
+    SQLite sees nothing wrong with it, but the training that comes next makes it right.
+
+    That is this update's own training, unless the wrong number belongs to the
+    model whose saved results are worked out again before anything is trained.
+    Then it is the training of the full backtest the message asks for.
+    """
     path = folder / FORECASTS
 
     def forecasts():
-        """Every forecast in the file."""
-        conn = sqlite3.connect(path)
-        try:
-            return conn.execute("SELECT kind, ticker_a, ticker_b, ts, p FROM forecasts "
-                                "WHERE kind != 'neural_network' ORDER BY 1, 2, 3, 4").fetchall()
-        finally:
-            conn.close()
+        """Every forecast in the file but those of the model that changes."""
+        return [row for row in _forecasts(path) if row[0] != "neural_network"]
 
     right = forecasts()
     conn = sqlite3.connect(path)
@@ -841,14 +910,16 @@ def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_advice(folder, mon
     conn.close()
     assert not nm._damaged(path)
     fixture.give(monkeypatch, "neural_network")
-    said = _refused(folder)
-    assert f"{FORECASTS}, since a full backtest could take a wrong number" in said
-    # The training a full backtest makes: without the deletion first, then after it
-    for gone in (False, True):
-        if gone:
-            path.unlink()
+    if kind == "logit":
+        assert COMMAND in _refused(folder)
+        # The training a full backtest makes, with nothing deleted first
         model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR, log_file=config.MODEL_LAB_LOG_FILE)
-        assert (forecasts() == right) == gone
+    else:
+        assert "retrained" in nm.run(DAY)
+    found = forecasts()
+    assert [row[:4] for row in found] == [row[:4] for row in right]
+    # The random forest's threads can leave a last digit apart
+    assert [row[4] for row in found] == pytest.approx([row[4] for row in right], abs=1e-9)
 
 
 @pytest.mark.parametrize("name", [FORECASTS, f"{config.NEW_MODELS_DIRNAME}/{nm._FORECASTS_NAME}"],
@@ -873,7 +944,7 @@ def test_a_name_in_a_forecasts_file_that_is_no_text_counts_as_damage(folder, nam
 
 
 @pytest.mark.parametrize("name, look", [(config.PAIR_DATA_FILENAME, (pair_db, "files_beside")),
-                                        (FORECASTS, (nm, "_unfinished"))],
+                                        (FORECASTS, (model_lab, "unfinished_change"))],
                          ids=["pair database", "forecasts"])
 def test_a_journal_that_goes_while_the_message_is_written_does_not_stop_it(folder, monkeypatch,
                                                                            name, look):
@@ -972,10 +1043,10 @@ def test_another_least_life_is_named_when_the_forecasts_do_not_say_theirs(least_
                                    "differently than in the saved backtest. That happens when "
                                    "MODEL_WEIGHT_MIN_LIFE_HOURS was changed")
             assert FULL_RUN in said and "today's code" not in said
-    # The saved run's own forecasts are still there, so putting the number back is enough
+    # The saved run's own forecasts are still there, so putting the number back is enough. No
+    # checksum matches a file from older code, so the training made every final model again
     assert nm.run(DAY).startswith(
-        "Logit, Random forest, XGBoost and Neural network retrained December 26."
-        if config.MODEL_RESHAPED_INPUTS else "No model changed")
+        "Logit, Random forest, XGBoost and Neural network retrained December 26.")
     fixture.give(monkeypatch, "logit")
     assert "Logit retrained December 28." in nm.run(date(2026, 12, 28))
 

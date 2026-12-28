@@ -616,7 +616,7 @@ python3 -m kalshi_betting.backtest --no-pair-data
 # database, 503 s (about 8 minutes, 1,270 MiB peak) on an empty models folder and 65 s (996 MiB)
 # when nothing had changed, since a later run trains again only the month models whose data or
 # settings changed and the four final models whenever the database's last day of data moved
-# (which a rebuild on a later day does). One INFO line before (naming which database it trains
+# (which a rebuild on a later day does) or the saved forecasts do not match their checksum. One INFO line before (naming which database it trains
 # on) and one after (minutes, each kind's months trained and reused, peak memory). No database
 # file, a training that fails, or one refused because another training run (the command line,
 # say) is writing the models folder is one WARNING: the backtest goes on, its exit code
@@ -653,9 +653,11 @@ sqlite3 -readonly pair_data.sqlite "SELECT count(*) FROM modelling"
 # pair_data.sqlite read-only (--db names another file) and writes into models/ in the repo
 # root (config.MODELS_DIR, gitignored; --out names another folder, which may be outside the
 # repo root): each kind's final model file, the manifest that lists them (manifest.json), the
-# kept forecasts (predictions.sqlite) and each tested month's models (walk_forward/). A later
-# run trains again only the month models whose data or settings changed, and the four final
-# models whenever the database's last day of data moved. One run at a time writes a folder: a
+# kept forecasts (predictions.sqlite) with their checksum (predictions.sha256) and each tested
+# month's models (walk_forward/). A later run trains again only the month models whose data or
+# settings changed, and the four final models whenever the database's last day of data moved.
+# When the forecasts do not match their checksum, it makes every forecast again from the month
+# models it kept, and trains the final models again. One run at a time writes a folder: a
 # second run on the same folder stops at once with one line saying another run is writing it.
 # Its lines go to the terminal and to kalshi_model_lab.log in the repo root; it ends by
 # printing each kind's final model file (or why there is none), the files' paths, its time

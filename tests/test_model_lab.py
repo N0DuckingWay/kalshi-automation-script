@@ -15,7 +15,7 @@ Purpose:
     calibration split (no calibration group in the first fit, and no
     calibration, never a crash, when either side has no training hour),
     the keys that let a later run reuse a month's model, the forecasts file
-    and its three readers, the k each month's training pairs give and each
+    and its three readers, the checksum without which nothing in that file is kept, the k each month's training pairs give and each
     test pair's facts, several forecasts scored against one of them, the
     daily checkpoint hours across both 2026 clock changes, the hourly first-buy check's Monday-eligible pairs, the final
     model files and the manifest, the temporary files a stopped run left,
@@ -66,7 +66,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -1284,6 +1284,95 @@ def test_changing_one_setting_rekeys_every_month_of_its_kind(base_db, base_run, 
         [file for _, file, *_ in base_run.final_models] + [again.final_models[0][1]])
 
 
+def _alike(one, other) -> bool:
+    """
+    Whether two results are the same, but for the last digits of a number.
+
+    The random forest adds its trees' chances up in whatever order its threads
+    finish, so the same model can give a chance a last digit apart.
+    """
+    if is_dataclass(one):
+        return type(one) is type(other) and _alike(vars(one), vars(other))
+    if isinstance(one, dict):
+        return list(one) == list(other) and _alike(list(one.values()), list(other.values()))
+    if isinstance(one, (list, tuple)):
+        return len(one) == len(other) and all(map(_alike, one, other))
+    if isinstance(one, float) and isinstance(other, float):
+        return one == other or abs(one - other) < 1e-9 or (math.isnan(one) and math.isnan(other))
+    return one == other
+
+
+def _made_again(base_run: model_lab.TrainingRun, again: model_lab.TrainingRun) -> None:
+    """Check that a run made every forecast and final model again, as they were, and no month's model."""
+    assert all(months == () for months in again.months_trained.values())
+    assert again.finals_trained == config.MODEL_KINDS
+    for name in ("entry_check", "calibration", "importance", "history", "month_checks",
+                 "rows_scored", "not_trained"):
+        assert _alike(getattr(again, name), getattr(base_run, name)), name
+    for table in ("forecasts", "first_buys"):
+        rows = [_rows(run.predictions_file, f"SELECT * FROM {table} ORDER BY 1, 2, 3, 4")
+                for run in (base_run, again)]
+        assert rows[0] and _alike(*rows), table
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE forecasts SET p = 0.25 WHERE (kind, ticker_a, ticker_b, ts) = "
+    "(SELECT kind, ticker_a, ticker_b, ts FROM first_buys WHERE kind = 'random_forest' LIMIT 1)",
+    "UPDATE month_checks SET learned = replace(learned, '0.', '0.1') WHERE kind = 'logit'",
+    "UPDATE finals SET importance = '[[\"mid_spread\", 1.0]]' WHERE kind = 'xgboost'",
+    b"KXFIX", None],
+    ids=["a forecast", "a learned score", "a heaviest column", "a ticker", "cut short"])
+def test_a_changed_forecasts_file_is_made_again(base_db, base_run, tmp_path, caplog, change):
+    """Training keeps nothing from a forecasts file that is not as the last training left it."""
+    out = _copy_models(base_run, tmp_path / "models")
+    path = out / config.MODEL_PREDICTIONS_FILENAME
+    if isinstance(change, str):
+        conn = sqlite3.connect(path)
+        with conn:
+            assert conn.execute(change).rowcount > 0
+        conn.close()
+    else:
+        whole = path.read_bytes()
+        at = whole.rindex(change) if change else len(whole) // 2
+        path.write_bytes(whole[:at] + b"Z" + whole[at + 1:] if change else whole[:at])
+    again = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
+    _made_again(base_run, again)
+    assert "is not as the last training left it" in caplog.text
+    # What it leaves is whole again, so the next run carries on from it
+    third = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
+    assert not any(third.rows_scored.values()) and third.finals_trained == ()
+
+
+@pytest.mark.parametrize("checksum", [None, b"\xff\xfe", b"0" * 64 + b"\n"],
+                         ids=["missing", "not text", "another file's"])
+def test_forecasts_with_no_usable_checksum_are_made_again(base_db, base_run, tmp_path, checksum):
+    """A forecasts file nothing vouches for is treated as a changed one: nobody could tell."""
+    out = _copy_models(base_run, tmp_path / "models")
+    path = out / config.MODEL_PREDICTIONS_CHECKSUM_FILENAME
+    # What training left beside the file: its SHA-256, on one line
+    assert path.read_text() == hashlib.sha256(
+        (out / config.MODEL_PREDICTIONS_FILENAME).read_bytes()).hexdigest() + "\n"
+    path.unlink()
+    if checksum is not None:
+        path.write_bytes(checksum)
+    _made_again(base_run, model_lab.train(base_db, out, log_file=tmp_path / "lab.log"))
+
+
+def test_a_forecasts_file_that_cannot_be_read_is_made_again(base_db, base_run, tmp_path, caplog):
+    """A file the disk no longer gives back is a damaged one, and stops no training."""
+    out = _copy_models(base_run, tmp_path / "models")
+    path = out / config.MODEL_PREDICTIONS_FILENAME
+    path.unlink()
+    # Opening a link that leads to itself fails, whoever runs the tests
+    path.symlink_to(path)
+    real = Path.is_file
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(Path, "is_file", lambda self: self == path or real(self))
+        again = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
+    _made_again(base_run, again)
+    assert "could not be copied" in caplog.text
+
+
 def test_a_run_after_the_database_gains_test_pairs_scores_only_their_rows(extra_db, base_run,
                                                                          tmp_path):
     """New test pairs that train no month are the only rows forecast again."""
@@ -1967,6 +2056,7 @@ def test_a_forecasts_file_from_before_the_yardstick_gains_its_tables(base_db, ba
         conn.execute("DROP TABLE month_k")
         conn.execute("DROP TABLE pair_facts")
     conn.close()
+    fixture.keep_checksum(folder)
     again = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
     assert again.rows_scored == dict.fromkeys(config.MODEL_KINDS, 0)
     assert again.final_models == base_run.final_models
@@ -2157,6 +2247,7 @@ def test_a_kept_model_with_no_check_is_read_once_for_it(base_db, base_run, tmp_p
     with conn:
         conn.execute("DROP TABLE month_checks")
     conn.close()
+    fixture.keep_checksum(folder)
     read = []
     load = model_lab._load_month_model
     monkeypatch.setattr(model_lab, "_load_month_model",
@@ -2181,6 +2272,7 @@ def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path
     with conn:
         conn.execute("INSERT INTO month_checks VALUES ('logit', '2020-01', 'x', '[]', NULL, '[]', '[]')")
     conn.close()
+    fixture.keep_checksum(folder)
     before = dict(_rows(path, "SELECT kind || month, key FROM months"))
     params = {**config.MODEL_PARAMS, "logit": {**config.MODEL_PARAMS["logit"], "C": 0.5}}
     monkeypatch.setattr(config, "MODEL_PARAMS", params)

@@ -698,30 +698,6 @@ def _with_files_beside(path: Path) -> list[str]:
             *(side.name for side in pair_db.files_beside(path))]
 
 
-def _unfinished(forecasts: Path) -> bool:
-    """
-    Whether something SQLite would read as part of a forecasts file sits beside it.
-
-    Another program leaves a journal or a log there while it changes the
-    file, and for good when it is killed in the middle. SQLite reads it into
-    any file of that name, so also into the new one a training puts there.
-    An empty one holds nothing: only reading a file that is in SQLite's
-    write-ahead form leaves one.
-
-    Args:
-        forecasts (Path): The forecasts file; it need not exist.
-
-    Returns:
-        bool: True when there is one.
-    """
-    # Gone again since it was listed: the other program is done
-    with contextlib.suppress(FileNotFoundError):
-        # "-shm" is only an index to the log
-        return any(side.stat().st_size for side in pair_db.files_beside(forecasts)
-                   if not side.name.endswith("-shm"))
-    return False
-
-
 def refuse_unfinished_changes(forecasts: Iterable[Path]) -> None:
     """
     Refuse while another program's unfinished change sits beside a forecasts file.
@@ -733,7 +709,7 @@ def refuse_unfinished_changes(forecasts: Iterable[Path]) -> None:
         Refused: Naming the file; _with_advice adds what to do.
     """
     for path in forecasts:
-        if _unfinished(path):
+        if model_lab.unfinished_change(path):
             raise Refused(f"Another program is changing {os.path.relpath(path, backtest.PROJECT_ROOT)}"
                           ", or was stopped in the middle of it.", FIX_WAIT)
 
@@ -1510,7 +1486,9 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
     Train the models whose settings or code changed, and make sure the rest of the run still fits.
 
     Training reuses every monthly and final model whose settings, code and
-    data are unchanged, so only the changed ones take time.
+    data are unchanged, so only the changed ones take time. When the forecasts
+    file does not match its checksum, it also makes every forecast and every
+    final model again.
 
     Args:
         checked (Checked): The saved run (starting_checks).
@@ -1528,6 +1506,8 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
     run = model_lab.train_in_process(config.PAIR_DATA_FILE, config.MODELS_DIR,
                                      log_file=config.MODEL_LAB_LOG_FILE)
     if isinstance(run, str):
+        # A training refuses such a change itself. Said the way every other step here says it
+        refuse_unfinished_changes([config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME])
         raise _not_trained(f"The models could not be trained: {run.rstrip('.')}.")
     trained = {kind for kind, *_ in run.final_models}
     # A kind that did not train in the saved run either may stay that way
@@ -2171,7 +2151,7 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
     # Listed once each: what is beside a file can be gone a moment later. FIX_NOTHING says itself
     # what to delete
     unfinished = [names for path in (work / _FORECASTS_NAME, live)
-                  if refused.fix != FIX_NOTHING and _unfinished(path)
+                  if refused.fix != FIX_NOTHING and model_lab.unfinished_change(path)
                   and len(names := _with_files_beside(path)) > 1]
     pair_data = _with_files_beside(config.PAIR_DATA_FILE)
     # A full backtest copies forecasts from the old file, and trains on the old pair database when

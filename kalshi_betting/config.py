@@ -1932,7 +1932,7 @@ MODEL_SCORE_READ_WORKERS = 4
 # The models folder's name, and the folder: PROJECT_ROOT / "models". It holds
 # each kind's final model files (MODEL_FILE_PATTERN), the list of them
 # (MODEL_MANIFEST_FILENAME), the kept forecasts (MODEL_PREDICTIONS_FILENAME)
-# and the month models (MODEL_WALK_FORWARD_DIRNAME). Read at call time
+# with their checksum (MODEL_PREDICTIONS_CHECKSUM_FILENAME) and the month models (MODEL_WALK_FORWARD_DIRNAME). Read at call time
 # through this module's global, so tests can point it elsewhere
 MODELS_DIRNAME = "models"
 MODELS_DIR = PROJECT_ROOT / MODELS_DIRNAME
@@ -1954,6 +1954,11 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # same_hours_differ and run_from_file are the only code that reads its tables;
 # no other module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
+# The SHA-256 of the forecasts file as training left it, in a text file beside
+# it. A training run carries on with the forecasts file only when the two agree;
+# otherwise it makes every forecast again from the months' models and trains the
+# final models again. Deleting this file only makes the next training do that
+MODEL_PREDICTIONS_CHECKSUM_FILENAME = "predictions.sha256"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file
 # instead of reusing one. Changing a table's columns, or what a value in one

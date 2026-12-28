@@ -123,7 +123,10 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     full backtest run unless `--no-models`, and by
                                     `python3 -m kalshi_betting.model_lab`): each kind's final
                                     model files, manifest.json listing them, predictions.sqlite
-                                    (the forecasts kept for testing) and walk_forward/ (each
+                                    (the forecasts kept for testing), predictions.sha256 (its
+                                    checksum: when the two do not match, the next training
+                                    makes the forecasts and the
+                                    final models again) and walk_forward/ (each
                                     tested month's models). Model files are pickles: loading
                                     one runs code, so never load one from anywhere else
   kalshi_model_lab.log            ← Model training's log, from a backtest run's training and
