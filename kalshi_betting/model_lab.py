@@ -199,6 +199,7 @@ Notes:
 """
 import argparse
 import contextlib
+import copy
 import fcntl
 import hashlib
 import json
@@ -214,7 +215,7 @@ import sys
 import time
 import traceback
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -222,7 +223,7 @@ from typing import Any
 
 import numpy as np
 
-from . import config, memory_use, model_live, pair_db, pair_features
+from . import config, input_effects, memory_use, model_live, pair_db, pair_features
 
 logger = logging.getLogger(__name__)
 
@@ -449,6 +450,19 @@ _MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
   new_events TEXT,
   PRIMARY KEY (kind, month, key)
 ) WITHOUT ROWID"""
+# One row per kind: what each input column does to its final model's forecast
+# (_input_effects' two lists, as JSON), the key of that model and how the figures
+# were worked out (_effects_method). They are worked out again when either has
+# changed. Made only where the file has none, since an earlier version wrote none
+_INPUT_EFFECTS_TABLE = """CREATE TABLE IF NOT EXISTS input_effects (
+  kind TEXT PRIMARY KEY,
+  key TEXT NOT NULL,
+  method TEXT NOT NULL,
+  effects TEXT NOT NULL,
+  shap TEXT NOT NULL
+) WITHOUT ROWID"""
+# Change this with any change to how those figures are worked out
+_INPUT_EFFECTS_VERSION = "input-effects-1"
 
 
 # ── What a run returns ─────────────────────────────────────────────────────────
@@ -537,6 +551,11 @@ class TrainingRun:
             Shaped like the backtester's ModelResults.month_checks.
         changes (tuple[str, ...]): The changes to training that were switched
             on, by their names in config.MODEL_TRAINING_CHANGES; () for none.
+        input_effects (dict[str, tuple]): By trained kind, what each input
+            column does to the final model's forecast (_input_effects),
+            shaped as the backtester's ModelResults.input_effects.
+        shap (dict[str, tuple]): By trained kind, what pushed each sampled
+            hour's forecast, shaped as ModelResults.shap.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -559,6 +578,8 @@ class TrainingRun:
     peak_mib: float | None = None
     month_checks: dict[str, tuple] = field(default_factory=dict)
     changes: tuple[str, ...] = ()
+    input_effects: dict[str, tuple] = field(default_factory=dict)
+    shap: dict[str, tuple] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -756,6 +777,9 @@ class _Constants:
         importance_top (int): config.MODEL_IMPORTANCE_TOP.
         permutation_rows (int): config.MODEL_PERMUTATION_ROWS.
         permutation_repeats (int): config.MODEL_PERMUTATION_REPEATS.
+        effect_rows (int): config.MODEL_EFFECT_ROWS.
+        shap_rows (int): config.MODEL_SHAP_ROWS.
+        shap_walks (int): config.MODEL_SHAP_WALKS.
         range_level (float): config.MODEL_RANGE_LEVEL.
         resamples (int): config.MODEL_BOOTSTRAP_RESAMPLES.
         metric_bins (int): config.MODEL_METRIC_BINS.
@@ -788,6 +812,9 @@ class _Constants:
     importance_top: int
     permutation_rows: int
     permutation_repeats: int
+    effect_rows: int
+    shap_rows: int
+    shap_walks: int
     range_level: float
     resamples: int
     metric_bins: int
@@ -890,6 +917,8 @@ def _constants_now() -> _Constants:
         importance_top=config.MODEL_IMPORTANCE_TOP,
         permutation_rows=config.MODEL_PERMUTATION_ROWS,
         permutation_repeats=config.MODEL_PERMUTATION_REPEATS,
+        effect_rows=config.MODEL_EFFECT_ROWS, shap_rows=config.MODEL_SHAP_ROWS,
+        shap_walks=config.MODEL_SHAP_WALKS,
         range_level=config.MODEL_RANGE_LEVEL, resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
         metric_bins=config.MODEL_METRIC_BINS, row_weights=config.MODEL_ROW_WEIGHTS,
         weight_min_life_hours=config.MODEL_WEIGHT_MIN_LIFE_HOURS,
@@ -905,7 +934,8 @@ def _constants_now() -> _Constants:
             raise ValueError(f"the training constant {name} must be a whole number of at least "
                              f"0, got {value!r}")
     for name in ("max_rows", "test_sample_rows", "calibration_bins", "importance_top",
-                 "permutation_rows", "permutation_repeats", "resamples", "metric_bins",
+                 "permutation_rows", "permutation_repeats", "effect_rows", "shap_rows",
+                 "shap_walks", "resamples", "metric_bins",
                  "weight_min_life_hours", "pair_row_cap"):
         value = getattr(constants, name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -3308,10 +3338,10 @@ def _ranking(model: Any) -> str | None:
     return "reversed" if slope > 0.0 else "kept"
 
 
-def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Constants
-                ) -> tuple[tuple[str, float], ...]:
+def _shares(kind: str, model: Any, training: _TrainingSet, constants: _Constants
+            ) -> tuple[tuple[str, float], ...]:
     """
-    List a final model's heaviest input columns, each weight a share of the total.
+    Give every input column of a final model its weight, as a share of the total.
 
     Logit: each column's coefficient's size on its scaled input, its "was
     empty" column's added to it. Random forest and XGBoost: their own
@@ -3333,9 +3363,9 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
         constants (_Constants): The run's constants.
 
     Returns:
-        tuple[tuple[str, float], ...]: Up to importance_top (column, share)
-            pairs, heaviest first (ties in column order), every share above
-            0; () when no column has any weight.
+        tuple[tuple[str, float], ...]: A (column, share) pair for each
+            column the model reads, heaviest first (ties in column order);
+            every share is 0 when no column has any weight.
     """
     columns = (_reshaped_names(training.plan.columns) if constants.reshaped_inputs
                else training.plan.columns)
@@ -3374,13 +3404,202 @@ def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Const
                 sample_weight=None if training.weights is None else training.weights[places])
         weights = np.clip(np.asarray(result.importances_mean, dtype=np.float64), 0.0, None)
     weights = np.where(np.isfinite(weights), weights, 0.0)
-    total = float(weights.sum())
-    if total <= 0.0:
-        return ()
-    shares = weights / total
+    shares = weights / (float(weights.sum()) or 1.0)
     order = sorted(range(len(columns)), key=lambda place: (-shares[place], place))
-    return tuple((columns[place], float(shares[place])) for place in order[:constants.importance_top]
-                 if shares[place] > 0.0)
+    return tuple((columns[place], float(shares[place])) for place in order)
+
+
+def _importance(shares: tuple[tuple[str, float], ...], constants: _Constants
+                ) -> tuple[tuple[str, float], ...]:
+    """
+    Keep a final model's heaviest input columns.
+
+    Args:
+        shares (tuple): Every column's weight, heaviest first (_shares).
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[tuple[str, float], ...]: The first importance_top of them, less
+            those with no weight; () when no column has any.
+    """
+    return tuple(entry for entry in shares[:constants.importance_top] if entry[1] > 0.0)
+
+
+def _reads_its_columns(model: Any, training: _TrainingSet, constants: _Constants
+                       ) -> tuple[np.ndarray, Callable[[np.ndarray], input_effects.Forecast]]:
+    """
+    Give a final model's training rows in the columns the Models page names, and its forecast from them.
+
+    A model that reshapes its inputs does so in its first step. That step is
+    done here once and then left out, so that moving a column moves what the
+    rest of the model reads. Calibration, or a last step, still follows. A
+    model that starts from Kalshi's price keeps each row's own price, whatever
+    its columns are moved to.
+
+    Args:
+        model (Any): The fitted model.
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple: The rows, and a function that takes the places of some of them
+            and gives the forecast for rows made from those.
+    """
+    if not constants.reshaped_inputs:
+        return training.inputs, lambda places: lambda rows, _: _forecast(model, rows)
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.frozen import FrozenEstimator
+
+    from . import model_wrappers
+    base = _base_model(model)
+    inputs, rest = base.named_steps["reshape"].transform(training.inputs), base[1:]
+    if isinstance(model, model_wrappers.LastStepModel):
+        inner = copy.copy(model)
+        inner.model = rest
+        prices = model.price_odds(training.inputs)
+
+        def after_last_step(places: np.ndarray) -> input_effects.Forecast:
+            """Forecast rows made from these, each starting from its own row's price."""
+            def forecast(rows: np.ndarray, which: np.ndarray) -> np.ndarray:
+                """One batch of rows, and which of the places each was made from."""
+                price = prices[places[which]]
+                return model_wrappers.chance_of(model_wrappers.last_step(
+                    price, inner.own_odds(rows, price), inner.level_, inner.share_))
+            return forecast
+        return inputs, after_last_step
+    inner = rest
+    if isinstance(model, CalibratedClassifierCV):
+        # The one fitted calibration, on the model without its first step
+        inner = copy.copy(model.calibrated_classifiers_[0])
+        inner.estimator = FrozenEstimator(rest)
+    return inputs, lambda places: lambda rows, _: _forecast(inner, rows)
+
+
+def _effects_method(constants: _Constants) -> str:
+    """
+    Say how the input columns' effects are worked out, so a change to it is noticed.
+
+    Args:
+        constants (_Constants): The run's constants.
+
+    Returns:
+        str: The version of the code and every setting it reads.
+    """
+    return " ".join(map(str, (_INPUT_EFFECTS_VERSION, constants.effect_rows, constants.shap_rows,
+                              constants.shap_walks, constants.importance_top, constants.seed)))
+
+
+def _input_effects(shares: tuple[tuple[str, float], ...], model: Any, training: _TrainingSet,
+                   constants: _Constants) -> tuple[tuple, tuple]:
+    """
+    Work out what each input column does to a final model's forecast that a pair pays.
+
+    The standard deviations and correlations come from every training row; the
+    average effects from effect_rows of them, and the SHAP values from
+    shap_rows of those, all picked with the run's seed.
+
+    Args:
+        shares (tuple): Every column's weight, heaviest first (_shares).
+        model (Any): The fitted model.
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[tuple, tuple]: The backtester's ModelResults.input_effects and
+            ModelResults.shap entries for this model.
+    """
+    columns = (_reshaped_names(training.plan.columns) if constants.reshaped_inputs
+               else training.plan.columns)
+    inputs, forecast_from = _reads_its_columns(model, training, constants)
+    # How far each column usually strays from its average, and which move together
+    spreads, correlations = input_effects.spreads_and_correlations(inputs)
+    rng = np.random.default_rng(constants.seed)
+    places = np.sort(rng.choice(len(inputs), min(constants.effect_rows, len(inputs)),
+                                replace=False))
+    rows = inputs[places]
+    # Each column moved up by one standard deviation, alone and with the others
+    moved = dict(zip(columns, input_effects.average_effects(
+        forecast_from(places), rows, spreads, correlations), strict=True))
+    told = np.sort(rng.choice(len(rows), min(constants.shap_rows, len(rows)), replace=False))
+    # What each column pushed each of these rows' forecasts by
+    pushes = input_effects.shap_values(forecast_from(places[told]), rows[told], rows,
+                                       constants.shap_walks, rng)
+    size = np.abs(pushes).mean(axis=0)
+    top = sorted(range(len(columns)), key=lambda place: (-size[place], place))
+    shap = tuple(
+        (columns[place], tuple(
+            (float(f"{value:.4g}") if np.isfinite(value) else None, round(float(push), 5))
+            for value, push in zip(rows[told, place], pushes[:, place], strict=True)))
+        for place in top[:constants.importance_top])
+    return tuple((name, share, *moved[name]) for name, share in shares), shap
+
+
+def _read_effects(pconn: sqlite3.Connection, kind: str) -> tuple[str, str, tuple, tuple] | None:
+    """
+    Read one kind's kept input effects from the forecasts file.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file.
+        kind (str): The kind.
+
+    Returns:
+        tuple | None: (the model's key, how they were worked out, the effects,
+            the SHAP values), in the shapes of _input_effects. Returns None if
+            the file holds none, as one an earlier version wrote.
+    """
+    if pconn.execute("SELECT 1 FROM sqlite_master WHERE name = 'input_effects'").fetchone() is None:
+        return None
+    found = pconn.execute("SELECT key, method, effects, shap FROM input_effects WHERE kind = ?",
+                          (kind,)).fetchone()
+    if found is None:
+        return None
+    key, method, effects, shap = found
+    return (key, method, tuple(tuple(entry) for entry in json.loads(effects)),
+            tuple((name, tuple(tuple(dot) for dot in dots)) for name, dots in json.loads(shap)))
+
+
+def _keep_effects(pconn: sqlite3.Connection, kind: str, key: str, given: tuple | None,
+                  file: Path, training: _TrainingSet, constants: _Constants) -> tuple[tuple, tuple]:
+    """
+    Give one final model's input effects, worked out only when the forecasts file has none for it.
+
+    They only feed the Models page, so a failure is logged and leaves them
+    out: the model itself is kept.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        key (str): The final model's key.
+        given (tuple | None): (the model, its _shares) when this run has just
+            trained it; None reads a kept model back from its file.
+        file (Path): The final model's file.
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[tuple, tuple]: As _input_effects gives them; ((), ()) when they
+            could not be worked out.
+    """
+    try:
+        method = _effects_method(constants)
+        kept = _read_effects(pconn, kind)
+        if kept is not None and kept[:2] == (key, method):
+            return kept[2:]
+        began = time.monotonic()
+        if given is None:
+            import joblib
+            model = joblib.load(file)["model"]
+            given = model, _shares(kind, model, training, constants)
+        effects, shap = _input_effects(given[1], given[0], training, constants)
+        pconn.execute("INSERT OR REPLACE INTO input_effects VALUES (?, ?, ?, ?, ?)",
+                      (kind, key, method, json.dumps(effects), json.dumps(shap)))
+        logger.info("Model training: %s input effects worked out: %d columns, %.1f s",
+                    config.MODEL_NAMES[kind], len(effects), time.monotonic() - began)
+        return effects, shap
+    except Exception as exc:
+        logger.warning("Model training: %s input effects failed, so the Models page has none "
+                       "for it: %s", config.MODEL_NAMES[kind], _one_line(exc))
+        return (), ()
 
 
 # ── Files ──────────────────────────────────────────────────────────────────────
@@ -3784,7 +4003,7 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
         conn.execute(_TEST_ROWS_TABLE.replace("CREATE TABLE test_rows",
                                               "CREATE TABLE old_test_rows"))
     conn.execute(_TEST_ROWS_TABLE)
-    for statement in (*_YARDSTICK_TABLES, _MONTH_CHECKS_TABLE):
+    for statement in (*_YARDSTICK_TABLES, _MONTH_CHECKS_TABLE, _INPUT_EFFECTS_TABLE):
         conn.execute(statement)
     # Both are filled afresh by every run, from the pair database
     conn.execute("DELETE FROM month_k")
@@ -4257,7 +4476,8 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
         finals = {row[0]: row[1:] for row in conn.execute(
             "SELECT kind, file, digest, trained_at, data_through, importance FROM finals")}
         parts: dict[str, dict] = {name: {} for name in (
-            "entry_check", "calibration", "importance", "history", "month_checks")}
+            "entry_check", "calibration", "importance", "history", "month_checks",
+            "input_effects", "shap")}
         final_models = []
         tested: tuple[date, ...] = ()
         for kind in asked:
@@ -4279,6 +4499,9 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             columns = tuple((str(name), float(share)) for name, share in json.loads(importance))
             if columns:
                 parts["importance"][kind] = columns
+            kept = _read_effects(conn, kind)
+            if kept is not None:
+                parts["input_effects"][kind], parts["shap"][kind] = kept[2:]
             parts["entry_check"][kind] = _entry_check(conn, kind)
             parts["month_checks"][kind] = _month_checks(conn, kind)
             final_models.append((
@@ -4929,7 +5152,7 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         constants (_Constants): The run's constants.
     """
     kept = list(kinds)
-    for table in ("months", "month_checks", "forecasts", "finals"):
+    for table in ("months", "month_checks", "forecasts", "finals", "input_effects"):
         pconn.execute(f"DELETE FROM {table} WHERE kind NOT IN ({', '.join('?' * len(kept))})",
                       kept)
     tested = [_month_text(month) for month in months]
@@ -5063,6 +5286,7 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
     return TrainingRun(
         entry_check=parts["entry_check"], calibration=parts["calibration"],
         importance=parts["importance"], history=parts["history"],
+        input_effects=parts["input_effects"], shap=parts["shap"],
         settle_dropped=run["settle_dropped"] if any_trained else {},
         first_month=months[0] if any_trained else None,
         data_through=db.data_through, trained_at=trained_at,
@@ -5422,14 +5646,18 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                             "training": facts}
             logger.info("Model training: %s final model reused: %s", config.MODEL_NAMES[kind],
                         held[1])
+            if not average:
+                finals[kind]["effects"] = _keep_effects(pconn, kind, key, None,
+                                                        out_dir / held[1], training, constants)
             continue
         try:
             if average:
                 # Its heaviest columns are those of the models in it, listed under each
-                model, warned, importance = _final_average(out_dir, finals, training), 0, ()
+                model, warned, shares = _final_average(out_dir, finals, training), 0, ()
             else:
                 model, warned = _fit(kind, training, constants)
-                importance = _importance(kind, model, training, constants)
+                shares = _shares(kind, model, training, constants)
+            importance = _importance(shares, constants)
             stamp = datetime.now(UTC).replace(microsecond=0)
             payload = {"format": config.MODEL_FILE_FORMAT, "kind": kind, "model": model,
                        "columns": list(training.plan.columns),
@@ -5456,6 +5684,9 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                        json.dumps([list(item) for item in importance])))
         finals[kind] = {"key": key, "file": name, "digest": digest, "trained_at": stamp,
                         "importance": importance, "training": facts}
+        if not average:
+            finals[kind]["effects"] = _keep_effects(pconn, kind, key, (model, shares),
+                                                    out_dir / name, training, constants)
         written.append(kind)
         logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
                     "%d rows, %s, calibrated %s%s, %.1f s%s)", config.MODEL_NAMES[kind], name,
@@ -5489,7 +5720,8 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
     finals = run["finals"]
     trained = [kind for kind in config.MODEL_FILE_KINDS if kind in finals]
     out = {"entry_check": {}, "calibration": {}, "importance": {}, "history": {},
-           "month_checks": {}, "final_models": (), "entries": [], "trained": trained}
+           "month_checks": {}, "input_effects": {}, "shap": {}, "final_models": (), "entries": [],
+           "trained": trained}
     final_models = []
     for kind in trained:
         history, slices, pooled, hours = run["scores"][kind]
@@ -5498,6 +5730,9 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
             out["calibration"][kind] = slices
         if finals[kind]["importance"]:
             out["importance"][kind] = finals[kind]["importance"]
+        effects, shap = finals[kind].get("effects", ((), ()))
+        if effects:
+            out["input_effects"][kind], out["shap"][kind] = effects, shap
         out["entry_check"][kind] = _entry_check(pconn, kind)
         out["month_checks"][kind] = _month_checks(pconn, kind)
         final = finals[kind]

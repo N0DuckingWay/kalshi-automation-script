@@ -2391,6 +2391,18 @@ MODEL_IMPORTANCE_TOP = 20
 # its calibration rows, each column shuffled this many times
 MODEL_PERMUTATION_ROWS = 10_000
 MODEL_PERMUTATION_REPEATS = 5
+# What each input column does to a final model's forecast (input_effects.py),
+# for the Models page. The average effect of moving a column is taken over this
+# many of the model's training rows: 20,000, which puts an effect within about a
+# tenth of a point of the one over every row
+MODEL_EFFECT_ROWS = 20_000
+# The page's SHAP charts draw one dot for each of this many of those rows, in
+# each of a model's heaviest columns: 400, enough to show a column's spread
+MODEL_SHAP_ROWS = 400
+# How many random orders each of those rows' columns are changed in, each walked
+# both ways, to share out its forecast: 32. More make a dot steadier and take
+# longer in proportion
+MODEL_SHAP_WALKS = 32
 # Each forecast score's range: the middle 90% of the score over 200
 # resamples, each drawing whole event groups (pairs on one event resolve
 # together, so a group is one draw). For speed a resample reads each group's

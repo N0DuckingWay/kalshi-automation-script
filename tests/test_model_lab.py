@@ -97,6 +97,9 @@ _SMALL = {
     "MODEL_BOOTSTRAP_RESAMPLES": 40,
     "MODEL_PERMUTATION_ROWS": 400,
     "MODEL_PERMUTATION_REPEATS": 2,
+    "MODEL_EFFECT_ROWS": 300,
+    "MODEL_SHAP_ROWS": 20,
+    "MODEL_SHAP_WALKS": 2,
     # Every row counts the same, whatever config.py ships, in each test here that
     # does not choose a weighting
     "MODEL_ROW_WEIGHTS": "hour",
@@ -682,7 +685,7 @@ def test_the_networks_column_importance_counts_rows_by_their_weights(month_sets,
         training = month_sets[choice]
         constants = _weighted_constants(choice)
         model, _ = model_lab._fit("neural_network", training, constants)
-        assert model_lab._importance("neural_network", model, training, constants)
+        assert model_lab._shares("neural_network", model, training, constants)
     (rows, weights), (_, none) = seen
     assert none is None and len(weights) == len(rows)
     training = month_sets["pair_planned"]
@@ -2571,5 +2574,6 @@ def test_its_package_imports():
 
     folder = Path(inspect.getsourcefile(model_lab)).parent
     assert imported(folder / "model_lab.py") == {
-        "config", "memory_use", "model_live", "model_wrappers", "pair_db", "pair_features"}
+        "config", "input_effects", "memory_use", "model_live", "model_wrappers", "pair_db",
+        "pair_features"}
     assert imported(folder / "model_wrappers.py") <= {"config", "pair_features"}

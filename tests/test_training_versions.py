@@ -67,7 +67,7 @@ _ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_
 _TRAINING_CODE = {
     **{f"model_lab.{name}": _ANY for name in (
         "_fit", "_estimator", "_untrained", "_own_kind", "_learn", "_forecast", "_month_rows",
-        "_importance", "_base_model", "_last_part", "_ranking", "_learned_scores",
+        "_shares", "_importance", "_base_model", "_last_part", "_ranking", "_learned_scores",
         "_scores_beside_price", "_price_chance", "_point_scores", "_auc", "YARDSTICK_SCORES",
         "_GAP_COLUMN")},
     "model_live.forecast": _ANY,

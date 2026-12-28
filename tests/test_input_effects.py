@@ -6,19 +6,30 @@ Last edited by: Claude
 Purpose:
     Checks what the Models page says each input column does to a model's
     forecast: the sums themselves (kalshi_betting/input_effects.py) against
-    answers worked out by hand.
+    answers worked out by hand, and that a training run measures the final
+    models it writes, keeps the figures and works them out again only when the
+    model or the method has changed.
 
 Dependencies:
-    kalshi_betting's input_effects, numpy, pandas and scikit-learn.
+    kalshi_betting's input_effects, model_lab, pair_db and config, and the
+    made-up pair database of tests/model_lab_fixture.py with the small
+    settings of tests/test_model_lab.py.
 
 Notes:
     Offline; no test reads a real model or asks Kalshi anything.
 """
+import sqlite3
+from dataclasses import replace
+from datetime import date
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from kalshi_betting import input_effects
+import tests.model_lab_fixture as fixture
+from kalshi_betting import config, input_effects, model_lab, pair_db
+
+from .test_model_lab import _SMALL
 
 _NAN = float("nan")
 
@@ -106,3 +117,104 @@ def test_a_yes_or_no_column_has_no_average_effect_in_a_tree_but_does_push_foreca
     assert input_effects.average_effects(forecast, rows, spreads, correlations)[0][0] == 0.0
     pushes = input_effects.shap_values(forecast, rows[:50], rows, 8, np.random.default_rng(0))
     assert np.abs(pushes[:, 0]).mean() > 0.05
+
+
+# ── In a training run ─────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module", autouse=True)
+def _small_constants():
+    """Patch the training constants small, as shipped otherwise: inputs are reshaped."""
+    small = _SMALL | {"MODEL_RESHAPED_INPUTS": True}
+    with pytest.MonkeyPatch.context() as patcher:
+        for name, value in small.items():
+            patcher.setattr(config, name, value)
+        yield
+
+
+@pytest.fixture(scope="module")
+def base_db(tmp_path_factory):
+    """The made-up pair database, written once for the module."""
+    return fixture.write_model_lab_fixture(tmp_path_factory.mktemp("effects_db") / "pairs.sqlite")
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"reshaped_inputs": False}, {"price_start": True}, {"calibration": "all_events"},
+    {"sized_to_events": True}], ids=lambda changes: "+".join(changes) or "as shipped")
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_the_effects_ask_the_same_model_the_file_holds(base_db, kind, changes):
+    constants = replace(model_lab._constants_now(), **changes)
+    conn = pair_db.open_read_only(base_db)
+    try:
+        facts = model_lab._read_database(conn, base_db)
+        training = model_lab._training_set(
+            conn, facts, model_lab._plan(facts, date(2026, 8, 1), constants), constants)
+    finally:
+        conn.close()
+    model, _ = model_lab._fit(kind, training, constants)
+    inputs, forecast_from = model_lab._reads_its_columns(model, training, constants)
+    places = np.arange(5, 60, 3)
+    np.testing.assert_allclose(forecast_from(places)(inputs[places], np.arange(len(places))),
+                               model_lab._forecast(model, training.inputs[places]))
+
+
+@pytest.fixture(scope="module")
+def run_and_folder(base_db, tmp_path_factory):
+    """One training run on the made-up database, and its models folder."""
+    folder = tmp_path_factory.mktemp("effects_run")
+    return model_lab.train(base_db, folder / "models", log_file=folder / "lab.log"), folder
+
+
+def _again(base_db, folder):
+    """Train into the same folder once more; nothing about the models has changed."""
+    run = model_lab.train(base_db, folder / "models", log_file=folder / "lab.log")
+    assert run.finals_trained == ()
+    return run
+
+
+def test_a_run_measures_every_column_its_models_read(run_and_folder):
+    run, _ = run_and_folder
+    assert set(run.input_effects) == set(run.shap) == set(config.MODEL_KINDS)
+    for kind in config.MODEL_KINDS:
+        columns = [entry[0] for entry in run.input_effects[kind]]
+        assert set(config.MODEL_RESHAPED_COLUMNS) <= set(columns)
+        # The same weights the table of the heaviest columns shows, and every other column's
+        assert tuple(entry[:2] for entry in run.input_effects[kind]
+                     if entry[1] > 0)[:config.MODEL_IMPORTANCE_TOP] == run.importance[kind]
+        assert sum(entry[1] for entry in run.input_effects[kind]) == pytest.approx(1.0)
+        sizes = [np.mean([abs(push) for _, push in dots]) for _, dots in run.shap[kind]]
+        assert len(sizes) == config.MODEL_IMPORTANCE_TOP
+        assert all(low <= high + 1e-5 for high, low in zip(sizes, sizes[1:]))
+
+
+def test_the_figures_are_kept_and_worked_out_again_only_when_they_must_be(
+        base_db, run_and_folder, monkeypatch):
+    run, folder = run_and_folder
+    asked = []
+    real = input_effects.average_effects
+    monkeypatch.setattr(input_effects, "average_effects",
+                        lambda *given: asked.append(1) or real(*given))
+    again = _again(base_db, folder)
+    assert not asked and again.input_effects == run.input_effects and again.shap == run.shap
+    # A forecasts file from before there were any: worked out from the kept model files
+    with sqlite3.connect(folder / "models" / config.MODEL_PREDICTIONS_FILENAME) as conn:
+        conn.execute("DROP TABLE input_effects")
+    again = _again(base_db, folder)
+    assert len(asked) == 4 and again.input_effects == run.input_effects and again.shap == run.shap
+    # Read back with nothing trained, as the update of changed models alone does
+    back = model_lab.run_from_file(folder / "models" / config.MODEL_PREDICTIONS_FILENAME,
+                                   ["xgboost"], settle_dropped={}, changes=run.changes)
+    assert back.input_effects == {"xgboost": run.input_effects["xgboost"]}
+    monkeypatch.setattr(config, "MODEL_EFFECT_ROWS", 200)
+    assert _again(base_db, folder).input_effects != run.input_effects and len(asked) == 8
+
+
+def test_a_failure_leaves_the_figures_out_and_keeps_the_models(base_db, run_and_folder,
+                                                                monkeypatch, tmp_path):
+    def broken(*_):
+        raise RuntimeError("no figures today")
+    monkeypatch.setattr(input_effects, "shap_values", broken)
+    monkeypatch.setattr(config, "MODEL_EFFECT_ROWS", 150)
+    run, folder = run_and_folder
+    again = _again(base_db, folder)
+    assert again.input_effects == again.shap == {}
+    assert again.final_models == run.final_models and again.importance == run.importance
