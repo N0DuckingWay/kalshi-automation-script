@@ -385,4 +385,4 @@ It checks with about 1 cent of real money that Kalshi reads the bot's orders as 
 - **Exit codes:** 0 is PASS, 1 is FAIL, and 2 is no verdict, a wrong argument or a lock held by a live run.
 - **It holds the live-run lock** until its step ends, so a scheduled run that starts meanwhile stops with exit 50.
 - **What must PASS:** `no-mapping` and `unfillable-ask` before the bot trades unattended, and `yes-close` before a sell level is saved or rebalancing is turned on. The bot does not check that any of them passed.
-- **After a FAIL, stop trading** until you understand it: stop the scheduler and the defaults server, and do not run `main.py --mode prod`. The bot has no other way to send orders. The probe prints what to check by hand.
+- **After a FAIL, stop trading** until you understand it: stop the scheduler and the defaults server, and do not run `main.py --mode prod`. The bot has no other way to send orders. The probe prints what to check by hand. After a failed `transfer`, look at each shard's cash before moving any: a transfer whose POST raised may still land.

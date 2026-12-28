@@ -399,7 +399,7 @@ The markets are saved in `backtest_cache/settled_markets_2024-01-01_pair-data-v1
 
 - **Candles** go into the cache the backtest uses, one file for each market. See [when a saved candle file is reused](backtest-data.md#when-a-saved-candle-file-is-reused). A market whose request failed is not saved as empty, so the next build asks again.
 - **Trades** go into `backtest_cache/trades/`. A file is written only when the trades add up to the market's total volume, so a saved file always holds every trade. It is never downloaded again, even with `--no-cache`, because a settled market trades no more.
-- **A market whose trades cannot be read to the end** gets no file and an empty net buying. One WARNING counts such markets, and the next build asks again. It never stops a build.
+- **A market gets no file and an empty net buying** when its trades cannot be read to the end, do not add up to its volume, or its volume cannot be read. One WARNING counts such markets, and the next build asks again. It never stops a build.
 
 ## The rebuild on every full backtest
 

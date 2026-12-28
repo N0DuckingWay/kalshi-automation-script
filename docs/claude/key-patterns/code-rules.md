@@ -202,6 +202,11 @@ The volume cap reads hours a live run cannot see, and it only ever makes a trade
 
 These constants share a value and nothing else. Changing one must not change the other, so always name the one you mean.
 
+**Two exceptions, where the values must be changed together:**
+
+- `KELLY_TRIM_MAX_BID_DROP` equals the last of `DEPTH_MODEL_DISTANCES`, so a live trim reaches as deep as the backtest's modeled order book (`tests/test_config.py::TestKellyTrimBids`).
+- `PAIR_FEATURE_QUOTE_RANGE` equals the prices the backtest's entry step and the candle reader use, `CANDLE_NO_ASK_CEILING` among them (`tests/test_pair_features.py::TestQuoteRangeParity`).
+
 | Value | Constants that hold it |
 |---|---|
 | 0.15 | `MIN_PRICE_DIFF_SHORT_GAP` (dollars); `EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS` (seconds) |
@@ -225,8 +230,6 @@ Three sets of names look alike but are different rules:
 - **Two price ranges in the live scan.** `MIN_ACTIVE_PRICE_DOLLARS` / `MAX_ACTIVE_PRICE_DOLLARS` (0.0001 / 0.9999) bound the order-book levels the bot reads. `scanner._MIN_ACTIVE_PRICE` / `scanner._MAX_ACTIVE_PRICE` (0.01 / 0.99) decide which markets it considers at all. Never merge the two (TS-14): the wider range would let in markets about to settle, where a leg could cost $0.0001.
 - **Two rules about days before a close.** "Rebalance until" (`REBALANCE_MATURITY_DAYS`) holds back trims and add-ons, reads the pair's later market and counts UTC calendar dates (`config.days_to_maturity`). "Skip if closing within" (`BUY_MIN_DAYS_TO_CLOSE_CHOICES`) holds back purchases only, reads every market bought, so the earlier one decides, and counts 24-hour spans from the run's moment (`config.closes_far_enough`).
 - **Three waits of seven days.** The backtest waits `REBALANCE_MIN_DAYS_SINCE_TRADE`; a live run waits `LiveSettings.rebalance_wait_days`; a saved file without that setting reads `REBALANCE_WAIT_DAYS_DEFAULT`.
-
-`tests/test_pair_features.py::TestQuoteRangeParity` holds `PAIR_FEATURE_QUOTE_RANGE` equal to the prices the backtest and the candle reader use, because those must agree.
 
 ## Which name to patch in a test
 

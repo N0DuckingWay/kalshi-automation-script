@@ -227,7 +227,7 @@ Each run is its own `python -m kalshi_betting.main --mode prod` process, given a
 
 **A button that does not apply** is shown disabled with the reason beside it: no saved defaults for a dry run, a run from this server still going, or, for Confirm and trade only, another live run or the order probe holding this computer's [live-run lock](scheduler.md#scheduler-daemon).
 
-**A run is never stopped by the server.** Ctrl-C on the server or closing its terminal leaves it going, and its page works again after a restart (`http://127.0.0.1:8765/` lists the newest runs). Keep the Mac awake until it finishes. A page calls a run possibly hung after four hours: check Kalshi before stopping it by hand. A run stopped by a kill signal writes no result, and its page says to check your positions.
+**A run is never stopped by the server.** Ctrl-C on the server or closing its terminal leaves it going, and its page works again after a restart (`http://127.0.0.1:8765/` lists the newest runs). Keep the Mac awake until it finishes. A page calls a run possibly hung after four hours: check Kalshi before stopping it by hand. When the V2 probe holds the lock and waits at a question, the page says to finish the probe in its terminal instead, because stopping it there can leave a small position open. A run stopped by a kill signal writes no result, and its page says to check your positions.
 
 **A second click does nothing twice.** It lands on the page the first one produced.
 
@@ -277,10 +277,11 @@ The probe checks on the real account that Kalshi's order system ("V2") does what
 | Exit code | Result | What to do |
 |---|---|---|
 | `0` | PASS | Go on |
-| `1` | FAIL | Stop trading (the scheduler, the dashboard and `main.py --mode prod`) and read its warnings. After a failed `transfer`, check each shard's cash |
+| `1` | FAIL | Stop trading (the scheduler, the dashboard and `main.py --mode prod`) and read its warnings |
 | `2` | NEUTRAL: nothing proven, a bad argument, or the lock was held | Read why and run it again. It is no reason to stop the bot |
 
 - **After a FAIL,** close a position in the Kalshi UI only when the printed warnings say to, and never one the bot holds. When a reply cannot be read or the mapping is disproven, the probe does not send the closing order, because that order relies on the mapping. It names what to close by hand.
+- **After a failed `transfer`,** check each shard's cash in the Kalshi UI before you move anything, even if the probe says the cent is stranded. The transfer may still land, and moving it by hand would then move it twice.
 - **After an interrupted probe,** check the account in the Kalshi UI: a position of 0.01 contracts may be open.
 - **Short waits are normal.** Kalshi's position record can lag an order, so the probe reads it again after 1, 2 and 4 seconds before judging.
 - **`yes-close` passes only** when the account reads exactly flat and the sale's reply reports the 0.01 sold with nothing left.

@@ -107,7 +107,7 @@ Two scripts outside the package, `scripts/model_weight_test.py` and `scripts/mod
 
 ### Import rules that must hold
 
-Tests check most of these rules. The full list, with the reason for each import, is in [the dependency notes](../claude/module-map/dependencies.md).
+Tests check most of these rules. The full list, with the reason for each rule, is in [the dependency notes](../claude/module-map/dependencies.md).
 
 - **`config.py` imports no other project file.** Everything else reads it.
 - **`scanner.py` and `strategy.py` never import `trader.py`.** `trader.py` imports both, so that would be a cycle. This is why the arithmetic of an order's limit price lives in `scanner.py`: the sizer can then test a trade against the very limit the trader will send.

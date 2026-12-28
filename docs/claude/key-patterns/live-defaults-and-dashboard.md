@@ -180,7 +180,7 @@ The tab shows the server's `/scheduler` page: a Start scheduler button and one r
 ### How the money is worked out
 
 - **A fill's direction comes from `book_side` alone.** A bid buys YES or closes NO, and an ask sells YES or opens NO. Never read Kalshi's `side` and `action`: a NO purchase arrives with `action` "sell".
-- **The cash check:** the fills, replayed in order, must rebuild each run's logged "Balance before" and each market's held count. A difference is a warning on the page.
+- **The cash check:** the fills, replayed in order, must rebuild each run's logged "Balance before" and each market's held count. A held count that differs is a warning on the page. Cash that differs is not: the notes under the holdings say how many runs' logged cash matched.
 - **Rebuilt payouts:** Kalshi lists only recent settlements. For an older market still showing contracts, the payout is rebuilt from the market's own result. One that cannot be read is a warning, and its contracts stay held.
 - **A settlement's `fee_cost`** is fees already charged. Never subtract it again.
 - **A holding is worth,** in this order: its decided result; the midpoint of its quote (an empty side counts as 0 or 1); the last trade when both sides are empty; the latest earlier daily price; its cost.
