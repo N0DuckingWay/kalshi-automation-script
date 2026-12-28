@@ -21,7 +21,7 @@ The full description is in `docs/claude/overview.md`.
 
 ## Where the Detail Is
 
-Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-category-k.md`, `pair-choice-and-k-by-days.md` and `pair-data-and-models.md` was moved word for word from this file, and most start with a list of their paragraphs. Read the one for the code you are changing.
+Every file here but `finding-tags.md`, `writing-for-people.md` and, under `known-gotchas/`, `per-category-k.md`, `pair-choice-and-k-by-days.md` and `pair-data-and-models.md` was moved word for word from this file, and most start with a list of their paragraphs. Read the one for the code you are changing.
 
 | File (under `docs/claude/`) | What it holds |
 |---|---|
@@ -29,6 +29,7 @@ Every file here but `writing-for-people.md` and, under `known-gotchas/`, `per-ca
 | `what-not-to-do.md` | The full "What NOT To Do" rules (their short forms are below) |
 | `run-commands.md` | Every run command with its notes: live and dry runs, one-run overrides, every backtest flag, the dashboards, the probes |
 | `ci-and-packaging.md` | CI, packaging, every test file and fixture, `conftest.py`'s autouse fixtures, the golden dashboard digests, the tests that read these notes |
+| `finding-tags.md` | What the finding tags mean that no other notes page explains (the BS and some TS ones) |
 | `writing-for-people.md` | How to write code comments, docstrings, commit messages, pull requests and GitHub replies that someone who has not read the code can follow: the rules, plain meanings for the project's terms, before-and-after examples |
 | `module-map/live-modules.md` | Module Map rows for `__init__`, `config`, `auth`, `_http`, `scanner`, `strategy`, `trader`, `reporter`, `seller`, `main`, `scheduler`, `run_lock` |
 | `module-map/backtest-modules.md` | Module Map rows for `historical`, `treasury`, `depth_model`, `eda`, `pair_page`, `model_page`, `glossary`, `market_details`, `backtester`, `dashboard`, `backtest`, `data_pull`, `pair_features`, `pair_db`, `model_lab`, `new_models` |
