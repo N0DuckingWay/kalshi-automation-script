@@ -6639,3 +6639,10 @@ class TestKByDaysFile:
         path.mkdir()
         with pytest.raises(ValueError, match="not a regular file"):
             config.read_k_by_days_file()
+
+
+def test_the_partner_window_fits_the_deadline_gap_and_kalshis_live_window():
+    # Until the held market's own deadline, its partner's passed under 31 days ago
+    # (30 whole days and a part); Kalshi's live lookups are to reach back 35 days
+    assert config.SALE_PARTNER_MAX_AGE_DAYS == 32
+    assert config.MAX_DEADLINE_GAP_DAYS + 1 < config.SALE_PARTNER_MAX_AGE_DAYS < 35
