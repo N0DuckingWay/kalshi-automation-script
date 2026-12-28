@@ -471,12 +471,14 @@ def signed_request_json(
     Perform a signed request of any HTTP method against an arbitrary API path.
 
     The pinned SDK has no generated method for the V2 order endpoint
-    (/portfolio/events/orders, used by trader._submit_order_v2) or the
+    (/portfolio/events/orders, used by trader._submit_order_v2), the
     intra-exchange collateral transfer endpoint (used by
-    trader._execute_transfer), and its modeled calls deserialize through
-    response models that live API drift keeps breaking. (The /historical
-    archive is reached through a separate, dedicated helper,
-    historical._signed_raw_get, not this function.) This helper signs the
+    trader._execute_transfer) or the archive of the account's older fills
+    (/historical/fills, read by scanner.add_archived_fills), and its modeled
+    calls deserialize through response models that live API drift keeps
+    breaking. (The archive's settled markets and their candles are reached
+    through a separate, dedicated helper, historical._signed_raw_get, not this
+    function.) This helper signs the
     request the way every SDK call is signed (KalshiAuth:
     RSA-PSS over timestamp + method + path — method-agnostic, query string
     stripped, body NOT part of the signature), executes it with the client's own

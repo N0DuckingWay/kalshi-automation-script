@@ -32,9 +32,10 @@ Purpose:
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
     its pairs paid, as a chart), "Top 20 input columns" (what each model
-    leaned on most; the 20 is config.MODEL_IMPORTANCE_TOP), "By month" (how
-    each month's model did and what it trained on, and the pairs left out of
-    training) and "How to read this page" (plain notes, the final model files
+    leaned on most; the 20 is config.MODEL_IMPORTANCE_TOP), "By month" (one
+    table with a row for each tested month and a column for Kalshi's price,
+    the saved settings and each model, whose menu picks the figure shown, and
+    the pairs left out of training) and "How to read this page" (plain notes, the final model files
     and the kinds of model with no results). A page with no results, results
     of the wrong shape or no tested month says so in words.
 
@@ -58,7 +59,8 @@ Dependencies:
     MODEL_IMPORTANCE_TOP, whose figures the page's texts and its cut of the
     input columns read, and the pinned chart library), dashboard
     (_point_kpis, the one definition of the money figures: trades, win rate,
-    return, end value, max drawdown, Sharpe and Sortino ratios), glossary
+    return, end value, max drawdown, Sharpe and Sortino ratios; and the
+    functions behind its last three, for single months), glossary
     (the Terms link and section), pair_features (COLUMN_MEANINGS, what each
     input column handed on as stored holds) and treasury (RiskFreeRates, the Treasury
     bill yields the two ratios subtract). plotly.graph_objects is imported
@@ -72,7 +74,9 @@ Dependencies:
 Notes:
     - The figures are never worked out here, except for the profit chart's
       percent (a replay's value over its first value), the average over the
-      months that opens "Old events against new events", and the page's text.
+      months that opens "Old events against new events", each single month's
+      money in "By month" (_month_money, which cuts one replay into months
+      with dashboard's own ratio functions), and the page's text.
       The forecast scores are read from the results; the money figures come
       from each column's replay through dashboard._point_kpis, the function
       the backtest page uses, so the two pages define them once.
@@ -103,7 +107,8 @@ Notes:
       shows a warning above the page when they are no longer the saved ones.
     - The ten sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
-      first has menus; the rest are plain tables, notes and one chart. A
+      first and "By month" have menus; the rest are plain tables, notes and
+      one chart. A
       page with no tested month builds only the sections marked
       without_views: the first (which says no month was tested), "Accuracy
       tests" (whose reports come from a test of its own) and the last
@@ -121,7 +126,8 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -461,37 +467,27 @@ INPUTS_MISSING = "input columns"
 # By month
 MONTHS_EMPTY = ("No month-by-month figures were saved for any model, so there is nothing to "
                 "show here.")
-MONTHS_LEAD = ("For each model, the model trained for each tested month, scored on that month's "
-               "own hours, and what it learned from. Calibration events are "
-               "{calibrated_on}, and Calibrated says whether it was calibrated on them. Ranking "
-               "reversed says whether calibration turned the model's order around, so the pairs "
-               "it ranked highest got its lowest forecasts.")
-# Which events calibrate a model: the newest, or every one with the change
-# "all_events" of config.MODEL_CHANGES
-MONTHS_NEWEST = "the newest events kept back from its training to calibrate it"
-MONTHS_EVERY = ("every event it learned from (or, in a month with too few, the newest ones, kept "
-                "back from its training)")
-MONTHS_HEADERS = ("Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
-                  "Training events", "Calibration events", "Calibrated", "Ranking reversed")
-MONTHS_TIPS = {
-    3: "The hours of the month the model was scored on.",
-    4: "The settled pairs the model learned from.",
-    5: "The events those pairs belong to.",
-    6: "The events that calibrated the model.",
-    7: "Whether the model was calibrated on its calibration events.",
-    8: "Whether calibration turned the model's order of the pairs around. Empty when the model "
-       "was not calibrated.",
-}
-# The same for the average of the four, whose last column is always empty
-MONTHS_TIP_AVERAGE = ("Empty: the average has no calibration of its own. Each of the four models it "
-                      "averages says so in its own table.")
-# What the last column says for each of config.MODEL_RANKINGS; None is a model
-# with no calibration
-MONTHS_REVERSED = {"kept": "No", "reversed": "Yes", "fixed": "Can't reverse", None: ""}
-MONTHS_REVERSED_NOTE = ("Calibration reversed this model's ranking in: {months}. On the newest "
+MONTHS_LABEL = "Show"
+MONTHS_HEADER = "Month"
+# A last month the data does not cover whole
+MONTHS_PART = "{month} (to {day})"
+# The menu's groups; each figure is a row of the first table, by its key
+MONTHS_ACCURACY = ("Accuracy", ("accuracy_ratio", "precision", "recall", "f1", "f0_5"))
+MONTHS_LOSS = ("Loss", ("brier_score", "log_loss"))
+MONTHS_RETURN = "Return, under your rules"
+MONTHS_SCORED = "{rows} from {events}"
+MONTHS_FORECAST_NOTE = ("Each month is scored on its own hours only, the same hours in every "
+                        "column. Hover over a month for how many, and over a figure for its 90% "
+                        "range.")
+MONTHS_MONEY_NOTE = ("Every column buys only what your saved rules allow. Each is one account that "
+                     "opens on {start} and is never reset, so a month starts with what the "
+                     "months before it left. {price} buys nothing: as a forecast it never beats "
+                     "a pair's cost plus fee.")
+MONTHS_NO_RULES = ("The menu has no return figures: no live settings are saved, so there are no "
+                   "rules of yours to trade under.")
+MONTHS_REVERSED_NOTE = ("Calibration reversed a model's ranking in: {months}. On the newest "
                         "events, kept back from its training, the pairs it ranked highest did "
                         "worse than the pairs it ranked lowest.")
-MONTHS_MISSING = "month-by-month figures"
 LEFT_OUT_HEADING = "Pairs left out of training"
 LEFT_OUT_EMPTY = "No pairs were left out of any month's training."
 # One column for each of config.MODEL_OUTCOMES: its header and what it means
@@ -507,7 +503,6 @@ LEFT_OUT_NOTE = ("For each tested month, these pairs' later deadline passed at l
                  "then, so the month's model could not learn from them. A is the contract "
                  "with the earlier deadline and B the later one; each pair is counted by how "
                  "it settled.")
-YES_NO = {True: "Yes", False: "No"}
 
 # Training choices
 CHOICES_LEAD = ("How the models on this page were trained, beside your settings when the page was "
@@ -1090,6 +1085,27 @@ _MONEY_ROWS = (
     _Row("sortino", "Sortino ratio", _two,
          "Like the Sharpe ratio, but only the days that fell short of the Treasury bill "
          "yield count as risk.", needs_trades=True),
+)
+
+# The money figures of "By month", in menu order: each month's own part of one replay
+_MONTH_MONEY_ROWS = (
+    _Row("total_return", "Return", _signed_share,
+         "How much the account grew or shrank during the month."),
+    _Row("trades", "Trades", _whole, "How many trades were bought in the month."),
+    _Row("win_rate", "Win rate", _share,
+         "Of the trades bought in the month, the share that made money after fees, whenever they "
+         "settled."),
+    _Row("final_balance", "End value", _dollars,
+         "The account's value at the end of the month, in dollars. Every column starts the first "
+         "month with the same amount."),
+    _Row("max_drawdown", "Max drawdown", _share,
+         "The biggest fall of the account within the month, from a high point to a later low."),
+    _Row("sharpe", "Sharpe ratio", _two,
+         "Return per unit of risk over the month's days, less the Treasury bill yield when one "
+         "is known, scaled to a year. One month is few days, so expect big swings."),
+    _Row("sortino", "Sortino ratio", _two,
+         "Like the Sharpe ratio, but only the days that fell short of the Treasury bill yield "
+         "count as risk. One month is few days, so expect big swings."),
 )
 
 
@@ -2668,25 +2684,156 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
 
 # ── By month ──
 
-def _history_row(entry: tuple, rankings: dict) -> list[str]:
+def _month_end(start: date) -> date:
     """
-    One tested month of one model's history, as table cells.
+    The last day of a month.
 
     Args:
-        entry (tuple): (month, accuracy ratio, Brier score, rows, training
-            pairs, training events, calibration events, calibrated).
-        rankings (dict): Month -> what calibration did to that month's
-            model's ranking (backtester.ModelResults.month_checks).
+        start (date): The month's first day.
 
     Returns:
-        list[str]: The cells, "n/a" for a figure that is missing.
+        date: Its last day.
     """
-    month, ratio, brier, rows, pairs, events, calibration_events, calibrated = entry
-    return [_month_text(month) if _is_day(month) else NOT_AVAILABLE,
-            _figure_text(ratio, _two), _figure_text(brier, _three), _count_text(rows),
-            _count_text(pairs), _count_text(events), _count_text(calibration_events),
-            YES_NO.get(calibrated, NOT_AVAILABLE),
-            MONTHS_REVERSED[rankings[month]] if month in rankings else NOT_AVAILABLE]
+    return (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+
+def _month_money(point: Any, months: list[date], risk_free: Any) -> dict[date, dict]:
+    """
+    Cut one replay into months and work out each month's money figures.
+
+    The Treasury bill yield is charged on the money in open trades, which
+    can have been bought in an earlier month, so it is worked out over the
+    whole replay and then cut, never from one month's days alone.
+
+    Args:
+        point (Any): The backtester.SweepPoint, from the first month on.
+        months (list[date]): The months' first days, each on or after the
+            replay's start.
+        risk_free (Any): The treasury.RiskFreeRates, or None.
+
+    Returns:
+        dict[date, dict]: Month -> each of _MONTH_MONEY_ROWS' keys -> its
+            figure. The win rate is None in a month with no trade bought, and
+            the drawdown and two ratios in one that bought nothing and whose
+            account never moved.
+    """
+    curve = point.equity_df
+    days = [date.fromisoformat(str(day)[:10]) for day in curve["date"]]
+    # The backtest page's own hurdle for its ratios, one yearly rate a day
+    hurdle = dashboard._rf_hurdle(risk_free, curve, point.trades)
+    found = {}
+    for start in months:
+        end = _month_end(start)
+        rows = [place for place, day in enumerate(days) if start <= day <= end]
+        # The day before the month opens it: the curve always holds one
+        values = curve["portfolio_value"].iloc[rows[0] - 1:rows[-1] + 1]
+        returns = curve["daily_return"].iloc[rows]
+        bought = [trade for trade in point.trades if start <= trade.entry_date <= end]
+        opening, closing = float(values.iloc[0]), float(values.iloc[-1])
+        idle = not bought and values.nunique() == 1
+        # Without rates the hurdle is one 0 for every day
+        rate = hurdle if risk_free is None else hurdle[rows]
+        found[start] = {
+            "total_return": (closing - opening) / opening if opening else None,
+            "trades": len(bought),
+            "win_rate": (sum(trade.profit > 0 for trade in bought) / len(bought) if bought
+                         else None),
+            "final_balance": closing,
+            # The page's other money figures use these same three functions
+            "max_drawdown": None if idle else dashboard._max_drawdown(values)[0],
+            "sharpe": None if idle else dashboard._sharpe(returns, rf=rate),
+            "sortino": None if idle else dashboard._sortino(returns, rf=rate),
+        }
+    return found
+
+
+def _months_columns(results: Any, view: Any) -> tuple[str, ...]:
+    """
+    The columns of the "By month" table, in order.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        view (backtester.ModelView): Any of its views.
+
+    Returns:
+        tuple[str, ...]: Kalshi's price, the saved settings' own column when
+            they have one, then each model.
+    """
+    saved = tuple(name for name in view.columns if name == results.saved_name)
+    return (config.MODEL_YARDSTICK_NAMES["price"], *saved,
+            *(name for name in view.columns if name not in saved))
+
+
+def _months_money(ctx: _Build, columns: tuple[str, ...]) -> dict[str, dict[date, dict]]:
+    """
+    Every column's money in each month, trading only what the saved rules allow.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        columns (tuple[str, ...]): _months_columns' columns.
+
+    Returns:
+        dict[str, dict[date, dict]]: Column -> month -> _month_money's
+            figures, without the months a column was not measured in.
+    """
+    rules, money = ctx.results.rules_replays, {}
+    for column in columns[1:]:
+        for start in ctx.starts:
+            view = _view_at(ctx, start, config.MODEL_ROW_SETS[0])
+            if column in view.not_measured:
+                continue
+            # A model's replay under the saved rules. A saved model that buys all
+            # pairs has no narrower rules, so each model's own replay follows them
+            mine = (rules.replays[start] if isinstance(rules, backtester.ModelRulesReplays)
+                    else {})
+            # The first month's replay runs to the last day, so it holds every later month
+            money[column] = _month_money(mine.get(column, view.replays[column]),
+                                         [month for month in ctx.starts if month >= start],
+                                         ctx.risk_free)
+            break
+        else:
+            money[column] = {}
+    # A forecast at Kalshi's price never beats a pair's cost plus fee, so it holds cash
+    opening = float(_view_at(ctx, ctx.starts[0], config.MODEL_ROW_SETS[0]).replays[
+        columns[-1]].equity_df["portfolio_value"].iloc[0])
+    money[columns[0]] = {start: {"total_return": 0.0, "trades": 0, "win_rate": None,
+                                 "final_balance": opening, "max_drawdown": None,
+                                 "sharpe": None, "sortino": None} for start in ctx.starts}
+    return money
+
+
+def _months_table(ctx: _Build, columns: tuple[str, ...], cell: Callable[[date, str], str],
+                  *, counts: bool) -> str:
+    """
+    The "By month" table for one figure: a row for each month, a column for each forecast.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        columns (tuple[str, ...]): _months_columns' columns.
+        cell (Callable[[date, str], str]): Draws the cell of a month and column.
+        counts (bool): Whether a month's hover says how many hours were scored.
+
+    Returns:
+        str: HTML.
+    """
+    results = ctx.results
+    # These figures follow the saved rules, so a saved model's column stands for the settings
+    marked = config.MODEL_NAMES.get(results.saved_model_kind)
+    head = (f'<th scope="col">{_esc(MONTHS_HEADER)}</th>'
+            + "".join(_header_cell(ctx, column, marked) for column in columns))
+    lines = []
+    for start in ctx.starts:
+        name = _month_text(start)
+        if results.data_through < _month_end(start):
+            name = MONTHS_PART.format(month=name,
+                                      day=_day_text(results.data_through, results.data_through))
+        scored = results.month_scores[start]
+        title = _tip(MONTHS_SCORED.format(rows=_noun(scored.rows, "hour"),
+                                          events=_noun(scored.events, "event"))
+                     if counts else None)
+        lines.append(f'<tr><th scope="row"{title}>{_esc(name)}</th>'
+                     + "".join(cell(start, column) for column in columns) + "</tr>")
+    return f'<div class="scroll"><table><tr>{head}</tr>{"".join(lines)}</table></div>'
 
 
 def _left_out_table(results: Any) -> str:
@@ -2717,35 +2864,17 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
 
     Args:
         ctx (_Build): What the build gives every section.
-        reg (_Reg): Unused: the section has no menu.
+        reg (_Reg): Where the section registers its menu and views.
 
     Returns:
-        str: HTML for the body: a small table for each model (its accuracy
-            ratio, Brier score and training for each tested month), then the
-            pairs left out of training; each part says so in one line when it
-            has nothing to show.
+        str: HTML for the body: a menu of figures and one table that shows
+            the figure chosen, by month, for Kalshi's price, the saved
+            settings and every model; then the pairs left out of training.
+            Every figure's table is in the page and all but the first are
+            hidden.
     """
     results = ctx.results
-    kinds = _kinds_with(results, results.history)
-    if kinds:
-        parts = [_note(MONTHS_LEAD.format(
-            calibrated_on=MONTHS_EVERY if "all_events" in results.changes else MONTHS_NEWEST))]
-        for kind in kinds:
-            parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
-            tips = (MONTHS_TIPS if kind != config.MODEL_AVERAGE_KIND
-                    else {**MONTHS_TIPS, 8: MONTHS_TIP_AVERAGE})
-            # What calibration did to each month's model, kept with its scores
-            rankings = {entry[0]: entry[-1] for entry in results.month_checks.get(kind, ())}
-            parts.append(_table(MONTHS_HEADERS,
-                                [_history_row(entry, rankings) for entry in results.history[kind]],
-                                numeric=tuple(range(1, 7)), tips=tips))
-            reversed_in = [_month_text(month) for month, ranking in rankings.items()
-                           if ranking == "reversed"]
-            if reversed_in:
-                parts.append(_note(MONTHS_REVERSED_NOTE.format(months=", ".join(reversed_in))))
-        parts.append(_missing_note(results, kinds, MONTHS_MISSING))
-    else:
-        parts = [_note(MONTHS_EMPTY)]
+    parts = [_months_block(ctx, reg) if results.month_scores else _note(MONTHS_EMPTY)]
     parts.append(f"<h3>{_esc(LEFT_OUT_HEADING)}</h3>")
     if results.settle_dropped:
         parts.append(_left_out_table(results))
@@ -2753,6 +2882,94 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
     else:
         parts.append(_note(LEFT_OUT_EMPTY))
     return "".join(parts)
+
+
+def _months_block(ctx: _Build, reg: _Reg) -> str:
+    """
+    The menu of the "By month" table and the table for each of its figures.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Where the menu and views are registered.
+
+    Returns:
+        str: HTML: the menu, each figure's table with what the figure means
+            (all but the first hidden), and which months' rankings
+            calibration reversed, if any.
+    """
+    results = ctx.results
+    columns = _months_columns(results, _view_at(ctx, ctx.starts[0], config.MODEL_ROW_SETS[0]))
+    forecast_rows = {row.key: row for row in _FORECAST_ROWS}
+    groups = [(label, [forecast_rows[key] for key in keys])
+              for label, keys in (MONTHS_ACCURACY, MONTHS_LOSS)]
+    money, money_note = {}, ""
+    if results.saved_read_on is not None:
+        groups.append((MONTHS_RETURN, list(_MONTH_MONEY_ROWS)))
+        money = _months_money(ctx, columns)
+        money_note = MONTHS_MONEY_NOTE.format(start=_full_day_text(ctx.starts[0]),
+                                              price=columns[0])
+
+    def forecast(row: _Row, start: date, column: str) -> str:
+        """
+        Draw one forecast score.
+
+        Args:
+            row (_Row): The score.
+            start (date): The month.
+            column (str): The column.
+
+        Returns:
+            str: HTML for the cell.
+        """
+        if column in _view_at(ctx, start, config.MODEL_ROW_SETS[0]).not_measured:
+            return _not_measured_cell()
+        scored = results.month_scores[start]
+        return _forecast_cell(row, scored.metrics[row.key][column], scored.rows)
+
+    def amount(row: _Row, start: date, column: str) -> str:
+        """
+        Draw one money figure.
+
+        Args:
+            row (_Row): The figure.
+            start (date): The month.
+            column (str): The column.
+
+        Returns:
+            str: HTML for the cell.
+        """
+        figures = money[column].get(start)
+        return _not_measured_cell() if figures is None else _money_cell(row, figures)
+
+    options, blocks, views = "", [], []
+    for label, rows in groups:
+        options += f'<optgroup label="{_esc(label)}">'
+        for row in rows:
+            first = not blocks
+            draw, note = ((forecast, MONTHS_FORECAST_NOTE) if row.key in forecast_rows
+                          else (amount, money_note))
+            div = f"months-{row.key}"
+            options += (f'<option value="{_esc(row.key)}"{" selected" if first else ""}>'
+                        f"{_esc(row.label)}</option>")
+            blocks.append(f'<div id="{div}"{"" if first else " hidden"}>'
+                          + _note(f"{row.label}: {row.tip}")
+                          + _months_table(ctx, columns, partial(draw, row),
+                                          counts=draw is forecast)
+                          + _note(note) + "</div>")
+            views.append({"div": div, "use": [0], "key": [row.key], "charts": []})
+        options += "</optgroup>"
+    reg.panel(["sel-months"], views)
+    # Which months' models calibration turned around, kept with each model's checks
+    reversed_in = [f"{_month_text(entry[0])} ({config.MODEL_NAMES[kind]})"
+                   for kind in _kinds_with(results, results.month_checks)
+                   for entry in results.month_checks[kind] if entry[-1] == "reversed"]
+    return ('<div class="menus"><span>'
+            f'<label for="sel-months">{_esc(MONTHS_LABEL)}</label>'
+            f'<select id="sel-months" autocomplete="off">{options}</select></span></div>'
+            + "".join(blocks)
+            + ("" if money else _note(MONTHS_NO_RULES))
+            + (_note(MONTHS_REVERSED_NOTE.format(months=", ".join(reversed_in)))
+               if reversed_in else ""))
 
 
 # ── How to read this page ──

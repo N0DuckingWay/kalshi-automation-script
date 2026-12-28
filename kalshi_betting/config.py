@@ -891,14 +891,19 @@ SALE_PARTNER_MAX_WIDER_LOOKUPS = 20
 # held market is neither sold nor trimmed.
 SALE_PARTNER_REVENUE_TOLERANCE_DOLLARS = 0.005
 
-# How many days ago, at most, a held market's partner may have paid out for live
-# selling to use it. A pair's two markets stop trading at most MAX_DEADLINE_GAP_DAYS
-# apart and the held market still trades, so its partner normally paid out less
-# than that long ago; this allows twice that. An older settlement is never taken
-# for a partner, so an old trade can neither pose as one nor make the real one look
-# ambiguous; a real partner older than this is not found, and the held market is
-# not sold.
-SALE_PARTNER_MAX_AGE_DAYS = 2 * MAX_DEADLINE_GAP_DAYS
+# How many days ago, at most, a held market's partner may have paid out for a
+# take-profit sale or a Kelly trim to use it. A pair's deadlines are at most
+# MAX_DEADLINE_GAP_DAYS whole days apart, so until the held market's own deadline
+# its partner's passed less than one day more than that ago; a late payout only
+# makes it more recent. One further day is spare. A few markets trade on for days
+# after their stated deadline, and a partner can then be older than this at the
+# end. It must stay below 35:
+# Kalshi's live market lookup is to reach back only that many days, and one
+# settled market that cannot be looked up stops the search. An older settlement
+# is never taken for a partner, so an old trade can neither pose as one nor make
+# the real one look ambiguous; a real partner older than this is not found, and
+# the held market is neither sold nor trimmed.
+SALE_PARTNER_MAX_AGE_DAYS = MAX_DEADLINE_GAP_DAYS + 2
 
 # The size cap's grid: BUDGET_FRACTION, the saved live defaults' size cap and
 # main.py's --size-cap (in percent) must each be a multiple of it from 5% to
@@ -1344,10 +1349,11 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v17 adds a third view to each tested month of
+# v18 adds ModelResults.month_scores, every column's and Kalshi's price's
+# forecast scores on each tested month's own hours; a v17 file lacks them.
+# (v17 added a third view to each tested month of
 # ModelResults.views, scored only on the hours the saved rules allow
-# (MODEL_ROW_SET_RULES), when there are such rules; a v16 file lacks it.
-# (v16 added the F1 and F0.5 scores to each view's forecast rows
+# (MODEL_ROW_SET_RULES), when there are such rules. v16 added the F1 and F0.5 scores to each view's forecast rows
 # (ModelView.metrics, config.MODEL_METRICS). v15 added ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
@@ -1390,7 +1396,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v17"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v18"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -3580,6 +3586,12 @@ SETTLEMENT_PAGE_SIZE = 200
 # Fills per page from /portfolio/fills (scanner.get_fill_times); 200 is the
 # most the pinned SDK lets one request ask for.
 FILLS_PAGE_SIZE = 200
+
+# Kalshi's archive of the account's older fills, which leave the list above after
+# some weeks, and the most fills one page of it holds (scanner.add_archived_fills).
+# The path is written in full because the full path is what is signed.
+HISTORICAL_FILLS_PATH    = "/trade-api/v2/historical/fills"
+ARCHIVED_FILLS_PAGE_SIZE = 1000
 
 # Orders per page from /portfolio/orders (scanner.get_resting_orders, which
 # counts the orders resting on the account before a run trims); 200 is the

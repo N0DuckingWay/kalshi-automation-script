@@ -2732,6 +2732,8 @@ class TestTimeSeriesKellyParity:
             assert len([f for f in found if f[0] == name]) == len(every_call), name
             assert mids_in_defs == len(every_mid), name
         assert sorted(found) == [("backtester", "_in_between_forecast"),
+                                 # Kalshi's price in the Models page's months
+                                 ("backtester", "_price_forecasts"),
                                  ("backtester", "_saved_forecasts"),
                                  ("backtester", "_simulate_at_discount"),
                                  # The simple forecasts the models are
@@ -2778,6 +2780,8 @@ class TestTimeSeriesKellyParity:
             ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # ... and so do the simple forecasts the models are compared with
             ("backtester", "yardstick_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
+            # ... and Kalshi's own price in the Models page's table of months
+            ("backtester", "_price_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # Training scores Kalshi's own price on each month's test hours
             ("model_lab", "_check_new_months"): [["yes_a", "no_a", "yes_b", "no_b"]],
             ("backtester", "_calibration_observation"): [["entry['pA']", "entry['nA']",
@@ -7495,6 +7499,13 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
         readers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                    and _calls_to(f, "get_fill_times")}
         assert readers == {"_markets_always_kept"}
+        # ... and the archive of older fills too, once, after the live list
+        archive_readers = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                           and _calls_to(f, "add_archived_fills")]
+        assert [f.name for f in archive_readers] == ["_markets_always_kept"]
+        [live] = _calls_to(archive_readers[0], "get_fill_times")
+        [archive] = _calls_to(archive_readers[0], "add_archived_fills")
+        assert live.lineno < archive.lineno
 
     def test_one_category_test_for_the_fetch_and_the_finders_list(self):
         tree = ast.parse(inspect.getsource(main))
