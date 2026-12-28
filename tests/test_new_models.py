@@ -880,7 +880,7 @@ def test_results_that_cannot_be_reproduced_are_refused(folder, monkeypatch):
     refused = _refusal(folder)
     assert str(refused).startswith("The Logit model's results came out differently than in the "
                                    "saved backtest (")
-    assert "That happens when the code behind them was changed" in str(refused)
+    assert "That happens when a setting or the code behind them was changed" in str(refused)
     assert refused.fix == nm.FIX_FULL_RUN
 
 

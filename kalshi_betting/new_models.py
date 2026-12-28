@@ -1201,8 +1201,8 @@ def _not_the_saved_results(where: str, otherwise: str) -> Refused:
             return Refused(f"{what} came out differently than in the saved backtest. That happens "
                            f"when {setting} was changed, when the code behind it was, and {wrong}.",
                            pair_data=True)
-    return Refused(f"{otherwise} That happens when the code behind them was changed, and {wrong}.",
-                   pair_data=True)
+    return Refused(f"{otherwise} That happens when a setting or the code behind them was changed, "
+                   f"and {wrong}.", pair_data=True)
 
 
 def kind_to_check(saved: SavedRun) -> str:
@@ -2176,8 +2176,9 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
     pair_data = _with_files_beside(config.PAIR_DATA_FILE)
     # A full backtest copies forecasts from the old file, and trains on the old pair database when
     # it cannot build a new one. It would not notice one wrong number in either
+    # (os.path's own look says no, and raises nothing, for a folder that cannot be opened)
     old = [*(pair_data if refused.pair_data or len(pair_data) > 1 else ()),
-           *(_with_files_beside(live) if live.exists() else ())]
+           *(_with_files_beside(live) if os.path.exists(live) else ())]
     delete = (f"delete {backtest.join_names(old)}, since a full backtest could take a wrong number "
               "from there. The trained model of each month is kept, so this adds only minutes."
               if old else "")

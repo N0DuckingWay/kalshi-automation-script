@@ -897,6 +897,18 @@ def test_a_journal_that_goes_while_the_message_is_written_does_not_stop_it(folde
         assert said.endswith(f"\nFirst {_deletion(FORECASTS)}\n{FULL_RUN}")
 
 
+def test_a_models_folder_that_cannot_be_opened_does_not_stop_the_message(folder):
+    """The message looks for the forecasts file in there, to say whether to delete it."""
+    models = folder / FORECASTS.split("/")[0]
+    models.chmod(0)
+    try:
+        said = str(nm._with_advice(nm.Refused("Something is wrong.", nm.FIX_CAUSE), None, False,
+                                   []))
+    finally:
+        models.chmod(0o755)
+    assert said.endswith("\nOnce that is put right, run this again.")
+
+
 @pytest.mark.parametrize("beside", [False, True], ids=["nothing beside it", "a journal beside it"])
 def test_a_message_that_says_itself_what_to_delete_is_not_told_twice(folder, beside):
     path = folder / FORECASTS
