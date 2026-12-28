@@ -512,8 +512,8 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-resume
 # dashboard step, less what a build of that run that stopped had finished. --workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --latest-data, --max-horizon-days, --interval-discount, --no-sweep, --rank-by, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
-# within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
-# It never trains the models: the Models page is drawn from the model results the saved run
+# within" flags, --no-pair-data, --pair-data-only, --no-models and --new-models-only) are refused
+# with it (exit 2). It never trains the models: the Models page is drawn from the model results the saved run
 # keeps. It ends by building the Data page, then the Pairs page, then the Models page, as a full
 # run does (--no-eda, --no-pair-page and --no-model-page skip them). A missing file exits 2, a damaged one 1
 # (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude, before per-category k's
@@ -536,6 +536,17 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalan
 # the lazy cells would then come from the new code and the run's other figures from the old.
 # This builds the page anyway, with a WARNING naming the files that changed
 python3 -m kalshi_betting.backtest --dashboard-only --accept-changed-simulator
+
+# After a change to the models alone: train only the kinds that changed, replay them, check that
+# every other model comes out exactly as the last full run saved it, and add the new results to
+# that run's backtest page, Models page and saved run (new_models.py; the notes are "Updating
+# only the models" in known-gotchas/pair-data-and-models.md). No request, no account read, no
+# live setting read or changed. Refuses every other flag, since its settings are the saved
+# run's (exit 2). Any doubt is a refusal (exit 2) that names the reason and the command to run
+# instead, with the saved run and pages unchanged; it never starts a full run
+python3 -m kalshi_betting.backtest --new-models-only
+# Every kalshi_betting.backtest command holds one lock per checkout (config.BACKTEST_LOCK_FILE)
+# from start to end; a second one exits 2 at once and names the first
 
 # A backtest (or a --dashboard-only rebuild) without rebuilding the Data page at its end. By
 # default the Data page is rebuilt after the backtest page, with at most config.EDA_MAX_WORKERS

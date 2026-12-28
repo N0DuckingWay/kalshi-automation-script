@@ -94,7 +94,11 @@ Dependencies:
     backtester; train is called by this module's command line (main),
     train_in_process's own training process and the tests. No live run
     calls either. The command line reads the manifest and checks pins through
-    config's read_model_manifest and check_model_pin.
+    config's read_model_manifest and check_model_pin. The rerun of changed
+    models only (new_models.py) calls train_in_process too, reads the saved
+    run back with forecasts_belong_to and run_from_file, asks
+    settings_changed_since which settings its forecasts were made with, and
+    compares the two files' hours with same_hours_differ.
 
 Notes:
     - Rows. Training, calibration, the test hours and the scores read only
@@ -290,12 +294,21 @@ _PREDICTIONS_META_FORMAT = "format"
 _PREDICTIONS_META_DATA_THROUGH = "data_through"
 _PREDICTIONS_META_BUILT_AT = "pair_data_built_at"
 _PREDICTIONS_META_TRAINED_AT = "trained_at"
+# Two settings change more in the file than the models' forecasts: the least
+# planned hours of a pair, which the monthly k uses whatever the models use, and
+# the most test hours of a month the scores count. The value of each is kept
+# there under its config.py name (here beside its name in _Constants), so that
+# a later run can tell that one changed (settings_changed_since)
+_SAMPLE_SETTING = "MODEL_TEST_SAMPLE_ROWS"
+_PREDICTIONS_META_SETTINGS = {"MODEL_WEIGHT_MIN_LIFE_HOURS": "weight_min_life_hours",
+                              _SAMPLE_SETTING: "test_sample_rows"}
 
 # The forecasts file's tables, each with what one row is. Tickers are stored
 # as the pair database orders them (A, the earlier stated deadline, first)
 _PREDICTIONS_TABLES = (
     # Facts about the whole file: its format, the pair database's last day
-    # of data and when that database was built, and when training last ran
+    # of data and when that database was built, when training last ran, and
+    # the two settings of _PREDICTIONS_META_SETTINGS it ran with
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     # One row per kind and tested month: the month model's key and file,
     # when it was trained, what it learned from (pairs, event groups and
@@ -758,6 +771,8 @@ class _Constants:
         sized_params (dict[str, dict]): A copy of config.MODEL_SIZED_PARAMS.
         equal_average (bool): config.MODEL_EQUAL_AVERAGE.
         reshaped_inputs (bool): config.MODEL_RESHAPED_INPUTS.
+        training_versions (dict[str, int]): A copy of
+            config.MODEL_TRAINING_VERSIONS.
     """
     settle_days: int
     max_rows: int
@@ -786,6 +801,7 @@ class _Constants:
     sized_params: dict
     equal_average: bool
     reshaped_inputs: bool
+    training_versions: dict
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -837,7 +853,8 @@ def _constants_now() -> _Constants:
             settle days and the event and pair gates may be 0), a share or
             level is not between 0 and 1, MODEL_PARAMS or
             MODEL_SIZED_PARAMS does not hold a dict for exactly the kinds of
-            config.MODEL_KINDS,
+            config.MODEL_KINDS, MODEL_TRAINING_VERSIONS does not hold a whole
+            number of at least 1 for exactly those kinds,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
             not a whole number of rows, MODEL_PRICE_START,
@@ -854,6 +871,13 @@ def _constants_now() -> _Constants:
                              f"of {config.MODEL_KINDS}")
         settings[name] = {kind: json.loads(json.dumps(dict(params[kind])))
                           for kind in config.MODEL_KINDS}
+    training_versions = config.MODEL_TRAINING_VERSIONS
+    if (not isinstance(training_versions, Mapping)
+            or set(training_versions) != set(config.MODEL_KINDS)
+            or any(type(number) is not int or number < 1
+                   for number in training_versions.values())):
+        raise ValueError(f"config.MODEL_TRAINING_VERSIONS must hold one whole number of at least "
+                         f"1 for each kind of {config.MODEL_KINDS}, got {training_versions!r}")
     constants = _Constants(
         settle_days=config.MODEL_LABEL_SETTLE_DAYS, max_rows=config.MODEL_TRAIN_MAX_ROWS,
         min_pairs=config.MODEL_MIN_TRAIN_PAIRS, min_events=config.MODEL_MIN_TRAIN_EVENTS,
@@ -872,7 +896,8 @@ def _constants_now() -> _Constants:
         pair_row_cap=config.MODEL_PAIR_ROW_CAP, price_start=config.MODEL_PRICE_START,
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
         sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
-        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS)
+        equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS,
+        training_versions=dict(training_versions))
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -2783,6 +2808,8 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
     """
     The key of one model: a SHA-256 of everything it learned from and how.
 
+    The training code itself is not in it, so the kind's training version
+    (config.MODEL_TRAINING_VERSIONS) stands for it, left out while it is 1.
     When rows do not all count the same it also covers the weighting's name,
     its two numbers, the month's leaf size and every row's weight. With a
     change to training switched on it covers the change's name, version and
@@ -2795,7 +2822,8 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
         label (str): Its month (YYYY-MM), or "final <last day of data>".
         training (_TrainingSet): Its training rows (their digest covers the
             columns, values, outcomes and calibration split).
-        constants (_Constants): The run's constants (the kind's settings and the seed).
+        constants (_Constants): The run's constants (the kind's settings and
+            training version, and the seed).
         versions (dict[str, str]): The installed library versions.
 
     Returns:
@@ -2806,6 +2834,9 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
                  str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
                  config.MODEL_FILE_FORMAT):
         digest.update(part.encode())
+        digest.update(b"\x00")
+    if constants.training_versions[kind] != 1:
+        digest.update(json.dumps({"training_version": constants.training_versions[kind]}).encode())
         digest.update(b"\x00")
     if training.weights is not None:
         digest.update(json.dumps(_weighting_facts(training, constants), sort_keys=True).encode())
@@ -3774,16 +3805,27 @@ def _open_predictions(predictions_file: Path | str) -> sqlite3.Connection:
 
     Raises:
         ModelLabError: If the file is missing or not a forecasts file of
-            config.MODEL_PREDICTIONS_FORMAT.
+            config.MODEL_PREDICTIONS_FORMAT, or SQLite cannot read it (its
+            own error, which says whether the file is damaged or only
+            locked, is then the cause).
     """
     path = Path(predictions_file)
     if not path.is_file():
         raise ModelLabError(f"no forecasts file at {path}")
-    found = _predictions_format(path)
-    if found != config.MODEL_PREDICTIONS_FORMAT:
-        raise ModelLabError(f"{path} is not a forecasts file of format "
-                            f"{config.MODEL_PREDICTIONS_FORMAT} (it holds {found!r})")
-    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                           (_PREDICTIONS_META_FORMAT,)).fetchone()
+        found = None if row is None else str(row[0])
+        if found != config.MODEL_PREDICTIONS_FORMAT:
+            raise ModelLabError(f"{path} is not a forecasts file of format "
+                                f"{config.MODEL_PREDICTIONS_FORMAT} (it holds {found!r})")
+    except BaseException as exc:
+        conn.close()
+        if isinstance(exc, sqlite3.Error):
+            raise ModelLabError(f"the forecasts file {path} cannot be read ({exc})") from exc
+        raise
+    return conn
 
 
 def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, str, int], float]:
@@ -4063,6 +4105,197 @@ def yardstick_hours(predictions_file: Path | str, kinds: Iterable[str]) -> Yards
         label_known_ts=np.array([row[10] for row in facts], dtype=np.int64),
         pair=pair, ts=ts, month=month, group=group[pair], live_run=live, paid=paid,
         break_even=prices[:, 0].copy(), asks=prices[:, 1:].copy(), forecasts=forecasts)
+
+
+# ── A finished training run, read back from its forecasts file ─────────────────
+
+def forecasts_belong_to(predictions_file: Path | str) -> tuple[dict[str, tuple[str, str]], str]:
+    """
+    Read which final models, and which pair database, a forecasts file was written with.
+
+    The rerun of changed models only (new_models.py) uses it to tell whether
+    the forecasts file is still the saved backtest's. The time of the
+    training is left out on purpose: a training run that found nothing to
+    train writes a new time beside the same models.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+
+    Returns:
+        tuple[dict[str, tuple[str, str]], str]: Each kind with a final model
+            -> (its file's bare name, that file's SHA-256), and the moment
+            the pair database was built ("" when the file does not say).
+
+    Raises:
+        ModelLabError: If the file is missing or not of this format.
+        sqlite3.Error: If its tables cannot be read.
+    """
+    conn = _open_predictions(predictions_file)
+    try:
+        models = {kind: (file, digest) for kind, file, digest in conn.execute(
+            "SELECT kind, file, digest FROM finals")}
+        row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                           (_PREDICTIONS_META_BUILT_AT,)).fetchone()
+        return models, "" if row is None else str(row[0])
+    finally:
+        conn.close()
+
+
+def settings_changed_since(predictions_file: Path | str) -> dict[str, tuple[int, int]]:
+    """
+    Tell which of the settings a forecasts file keeps have changed since it was written.
+
+    The rerun of changed models only (new_models.py) uses it before it trains
+    anything: each of them (_PREDICTIONS_META_SETTINGS) can change the results
+    of a model that learned nothing new.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+
+    Returns:
+        dict[str, tuple[int, int]]: Each one's config.py name -> its value
+            then and now. One the file does not say (older code wrote none)
+            is left out, and so is a limit on the scored hours that no month
+            of the file reaches, then or now.
+
+    Raises:
+        ModelLabError: If the file is missing or not of this format.
+        sqlite3.Error: If its tables cannot be read.
+    """
+    conn = _open_predictions(predictions_file)
+    try:
+        then = {name: int(value) for name, value in conn.execute("SELECT key, value FROM meta")
+                if name in _PREDICTIONS_META_SETTINGS}
+        changed = {name: (was, getattr(config, name)) for name, was in then.items()
+                   if was != getattr(config, name)}
+        if _SAMPLE_SETTING in changed:
+            busiest = max((hours for (hours,) in conn.execute(
+                "SELECT COUNT(*) FROM test_rows WHERE test = 1 GROUP BY month")), default=0)
+            if busiest <= min(changed[_SAMPLE_SETTING]):
+                del changed[_SAMPLE_SETTING]
+        return changed
+    finally:
+        conn.close()
+
+
+def same_hours_differ(before: Path | str, after: Path | str) -> bool:
+    """
+    Tell whether two forecasts files were made from different numbers for one same hour.
+
+    The rerun of changed models only (new_models.py) uses it to find a number
+    of the pair database that changed though the database was not built again.
+    Each file holds a fingerprint of what the database said of every hour it
+    forecasts, and no setting of the training changes one. Hours that only
+    one of the files holds are left out.
+
+    Args:
+        before (Path | str): The older forecasts file.
+        after (Path | str): The newer one.
+
+    Returns:
+        bool: True when at least one hour in both has two fingerprints.
+
+    Raises:
+        ModelLabError: If a file is missing or not of this format.
+        sqlite3.Error: If their tables cannot be read.
+    """
+    _open_predictions(before).close()
+    conn = _open_predictions(after)
+    try:
+        # Read-only too: the connection above allows addresses, so this one keeps its mode
+        conn.execute("ATTACH ? AS saved", (f"{Path(before).resolve().as_uri()}?mode=ro",))
+        return conn.execute(
+            "SELECT 1 FROM test_rows AS new JOIN saved.test_rows AS old "
+            "USING (ticker_a, ticker_b, ts) WHERE new.row_digest != old.row_digest "
+            "LIMIT 1").fetchone() is not None
+    finally:
+        conn.close()
+
+
+def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
+                  settle_dropped: dict[date, dict[str, int]],
+                  changes: tuple[str, ...]) -> TrainingRun:
+    """
+    Rebuild what a finished training run handed the backtest, for some of its kinds, training nothing.
+
+    The rerun of changed models only (new_models.py) works one saved model's
+    results out again before it trains anything, to be sure that today's code
+    and files still give the saved figures. Every table is worked out from
+    the forecasts file by the functions the run itself used. Two things are
+    not in that file and are handed in: the pairs left out of each month's
+    training, and the names of the changes to training that were on.
+
+    Args:
+        predictions_file (Path | str): The forecasts file the run wrote.
+        kinds (Iterable[str]): The kinds to read back, from
+            config.MODEL_FILE_KINDS.
+        settle_dropped (dict[date, dict[str, int]]): Keyword-only. The run's
+            TrainingRun.settle_dropped.
+        changes (tuple[str, ...]): Keyword-only. The run's TrainingRun.changes.
+
+    Returns:
+        TrainingRun: The run with those kinds alone. Every other kind of
+            config.MODEL_KINDS is listed as not trained, since the results'
+            layout needs each of them in one list or the other. The fields
+            that say what the run cost, and what it trained or reused, are
+            left empty.
+
+    Raises:
+        ModelLabError: If the file is missing, is not of this format, or
+            holds no final model of a kind asked for.
+        sqlite3.Error: If its tables cannot be read.
+        ValueError: If a value in it cannot be read, or one of config's
+            training constants is out of range.
+    """
+    path = Path(predictions_file)
+    kinds = set(kinds)
+    asked = [kind for kind in config.MODEL_FILE_KINDS if kind in kinds]
+    constants = _constants_now()
+    conn = _open_predictions(path)
+    try:
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        finals = {row[0]: row[1:] for row in conn.execute(
+            "SELECT kind, file, digest, trained_at, data_through, importance FROM finals")}
+        parts: dict[str, dict] = {name: {} for name in (
+            "entry_check", "calibration", "importance", "history", "month_checks")}
+        final_models = []
+        tested: tuple[date, ...] = ()
+        for kind in asked:
+            if kind not in finals:
+                raise ModelLabError(f"{path} holds no {config.MODEL_NAMES[kind]} model")
+            # What each month's model learned from, as the month's record holds it
+            records = {datetime.strptime(month, _MONTH_FORMAT).date():
+                       (int(pairs), int(events), int(held_back), bool(calibrated))
+                       for month, pairs, events, held_back, calibrated in conn.execute(
+                           "SELECT month, training_pairs, training_events, calibration_events, "
+                           "calibrated FROM months WHERE kind = ? ORDER BY month", (kind,))}
+            tested = tuple(records)
+            history, slices, _pooled, _hours = _history_and_calibration(
+                conn, kind, list(tested), records, constants)
+            file, digest, stamp, through, importance = finals[kind]
+            parts["history"][kind] = history
+            if slices:
+                parts["calibration"][kind] = slices
+            columns = tuple((str(name), float(share)) for name, share in json.loads(importance))
+            if columns:
+                parts["importance"][kind] = columns
+            parts["entry_check"][kind] = _entry_check(conn, kind)
+            parts["month_checks"][kind] = _month_checks(conn, kind)
+            final_models.append((
+                kind, file, digest,
+                datetime.strptime(stamp, config.MODEL_MOMENT_FORMAT).replace(tzinfo=UTC),
+                date.fromisoformat(through)))
+    finally:
+        conn.close()
+    return TrainingRun(
+        **parts, settle_dropped=settle_dropped, first_month=tested[0] if tested else None,
+        data_through=date.fromisoformat(meta[_PREDICTIONS_META_DATA_THROUGH]),
+        trained_at=datetime.strptime(meta[_PREDICTIONS_META_TRAINED_AT],
+                                     config.MODEL_MOMENT_FORMAT).replace(tzinfo=UTC),
+        final_models=tuple(final_models),
+        not_trained={kind: f"{config.MODEL_NAMES[kind]} was not asked for"
+                     for kind in config.MODEL_KINDS if kind not in asked},
+        out_dir=path.parent, predictions_file=path, tested_months=tested, changes=changes)
 
 
 # ── One month's scored rows ────────────────────────────────────────────────────
@@ -4675,7 +4908,8 @@ def _entry_check(pconn: sqlite3.Connection, kind: str) -> dict:
 
 
 def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Database,
-                        trained_at: datetime, kinds: Iterable[str]) -> None:
+                        trained_at: datetime, kinds: Iterable[str],
+                        constants: _Constants) -> None:
     """
     Make the forecasts file agree with this run: drop what no longer applies, and list first buys.
 
@@ -4692,6 +4926,7 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         db (_Database): The database's facts.
         trained_at (datetime): When the run started.
         kinds (Iterable[str]): The kinds with results this run (a final model).
+        constants (_Constants): The run's constants.
     """
     kept = list(kinds)
     for table in ("months", "month_checks", "forecasts", "finals"):
@@ -4724,7 +4959,9 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
     meta = {_PREDICTIONS_META_FORMAT: config.MODEL_PREDICTIONS_FORMAT,
             _PREDICTIONS_META_DATA_THROUGH: db.data_through.isoformat(),
             _PREDICTIONS_META_BUILT_AT: db.built_at,
-            _PREDICTIONS_META_TRAINED_AT: trained_at.strftime(config.MODEL_MOMENT_FORMAT)}
+            _PREDICTIONS_META_TRAINED_AT: trained_at.strftime(config.MODEL_MOMENT_FORMAT),
+            **{name: str(getattr(constants, field))
+               for name, field in _PREDICTIONS_META_SETTINGS.items()}}
     pconn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta.items())
 
 
@@ -4800,7 +5037,7 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         try:
             run = _walk_forward(conn, pconn, db, months, out_dir, constants, versions,
                                 not_trained)
-            _finish_predictions(pconn, months, db, trained_at, run["finals"])
+            _finish_predictions(pconn, months, db, trained_at, run["finals"], constants)
             pconn.commit()
             parts = _results(pconn, db, months, run)
             pconn.close()

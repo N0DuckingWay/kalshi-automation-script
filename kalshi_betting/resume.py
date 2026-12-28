@@ -11,8 +11,9 @@ Purpose:
 
 Dependencies:
     Imports config.py (the folder's place) and parallel.py (the code a run
-    started with). Imported by backtest.py, which opens the folder, and by
-    dashboard.py, which fills and reads it.
+    started with). Imported by backtest.py, which opens the folder, by
+    dashboard.py, which fills and reads it, and by new_models.py, which
+    refuses to start while a stopped build of the saved run has one.
 
 Notes:
     The folder is named for the saved run and the code, so results of
@@ -174,6 +175,24 @@ def _remove(root: Path, unwanted: Callable[[str], bool]) -> None:
                             "built tries again", folder, exc_info=True)
 
 
+def kept_prefix(saved_run: Path) -> str:
+    """
+    How the name of every folder of finished cells of one saved run starts.
+
+    Args:
+        saved_run (Path): The run's saved file (config.BACKTEST_SWEEP_FILENAME).
+
+    Returns:
+        str: KEPT_PREFIX, 16 hex digits of the file's SHA-256 and "-". What
+            follows in a folder's name says which code its cells are from.
+
+    Raises:
+        OSError: If the file cannot be read.
+    """
+    with saved_run.open("rb") as handle:
+        return f"{KEPT_PREFIX}{hashlib.file_digest(handle, 'sha256').hexdigest()[:16]}-"
+
+
 def open_kept(page_folder: Path, saved_run: Path) -> KeptWork | None:
     """
     Open the folder of finished cells for a saved run and the code as it is now.
@@ -192,13 +211,12 @@ def open_kept(page_folder: Path, saved_run: Path) -> KeptWork | None:
     """
     root = page_folder / DASHBOARD_FILES_DIRNAME
     try:
-        with saved_run.open("rb") as handle:
-            run = hashlib.file_digest(handle, "sha256").hexdigest()[:16]
+        prefix = kept_prefix(saved_run)
         code = _digest({"code": code_hashes(), "python": platform.python_version(),
                         "libraries": {name: importlib.metadata.version(name)
                                       for name in _LIBRARIES}})
-        _remove(root, lambda name: not name.startswith(f"{KEPT_PREFIX}{run}-"))
-        folder = root / f"{KEPT_PREFIX}{run}-{code}"
+        _remove(root, lambda name: not name.startswith(prefix))
+        folder = root / f"{prefix}{code}"
         folder.mkdir(parents=True, exist_ok=True)
         lock = (folder / _LOCK_NAME).open("a", encoding="utf-8")
         try:

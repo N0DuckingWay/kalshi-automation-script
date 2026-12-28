@@ -94,7 +94,12 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     them, and no live run reads it)
   backtest_sweep.pkl.gz           ← What the last full backtest run handed the dashboard
                                     (gitignored; replaced by every run): `--dashboard-only`
-                                    rebuilds the page from it
+                                    rebuilds the page from it, and `--new-models-only`
+                                    replaces only the changed models' results in it
+  .backtest.lock                  ← Held while a backtest command runs, so a second one stops
+                                    (gitignored)
+  .new-models/                    ← What `--new-models-only` keeps while it is unfinished
+                                    (gitignored; empty between runs)
   pair_data.sqlite                ← The pair database: every potential time-series pair settled
                                     since 2024-01-01 (config.PAIR_DATA_START_DATE), YES on the
                                     earlier deadline and NO on the later, one row per pair per

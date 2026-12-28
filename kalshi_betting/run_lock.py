@@ -23,7 +23,10 @@ Purpose:
     (config.SCHEDULER_LOCK_FILE, acquire_scheduler / scheduler_held /
     scheduler_holder), so only one scheduler runs on this machine, and a third
     for the hourly data pull (config.DATA_PULL_LOCK_FILE, acquire_data_pull),
-    so only one pull at a time saves files into this checkout's cache.
+    so only one pull at a time saves files into this checkout's cache, and a
+    fourth for the backtest commands (config.BACKTEST_LOCK_FILE,
+    acquire_backtest / backtest_holder), so only one at a time writes this
+    checkout's backtest results.
 
 Dependencies:
     Imports config (the lock files' paths, the waits, and PROJECT_ROOT, which
@@ -33,7 +36,8 @@ Dependencies:
     lock with held() before it offers a real-money run, naming the run in the
     way with holder(), and the scheduler lock with scheduler_held() before it
     offers to start a scheduler. data_pull.py takes its own lock, and asks
-    held() before each request, to stop when a live run is going.
+    held() before each request, to stop when a live run is going. backtest.py
+    takes the backtest commands' lock, which no live run reads.
 
 Notes:
     The lock is an flock on config.LIVE_RUN_LOCK_FILE, read at call time so
@@ -195,7 +199,39 @@ def acquire_data_pull() -> int | None:
     return _acquire(config.DATA_PULL_LOCK_FILE)
 
 
-def _acquire(path, what: str | None = None) -> int | None:
+def acquire_backtest(what: str) -> int | None:
+    """
+    Take the backtest commands' lock (config.BACKTEST_LOCK_FILE), without waiting; see _acquire.
+
+    backtest.main() holds it for as long as a command runs, so a second one
+    in the same checkout finds it taken and stops. It has no bearing on
+    whether a live run may start. Nothing checks it for a moment only, as
+    held() does the live-run lock, so there is nothing to wait out.
+
+    Args:
+        what (str): The command, which the other one's message names.
+
+    Returns:
+        int | None: The open file descriptor holding the lock, or None when
+            another backtest command holds it.
+
+    Raises:
+        OSError: When the lock file cannot be made, opened, locked or written.
+    """
+    return _acquire(config.BACKTEST_LOCK_FILE, what, wait_seconds=0.0)
+
+
+def backtest_holder() -> LockHolder:
+    """
+    Read the backtest commands' lock file's record of its holder; see _holder.
+
+    Returns:
+        LockHolder: The recorded holder.
+    """
+    return _holder(config.BACKTEST_LOCK_FILE)
+
+
+def _acquire(path, what: str | None = None, wait_seconds: float | None = None) -> int | None:
     """
     Take a lock, retrying for a moment if another process holds it.
 
@@ -212,11 +248,13 @@ def _acquire(path, what: str | None = None) -> int | None:
         path (pathlib.Path): The lock file.
         what (str | None): What is taking the lock, recorded when given;
             None (default) records nothing.
+        wait_seconds (float | None): How long to keep trying; None (default)
+            is config.LIVE_RUN_LOCK_WAIT_SECONDS.
 
     Returns:
         int | None: The open file descriptor holding the lock (close it to
             release the lock), or None when another process still holds it
-            after config.LIVE_RUN_LOCK_WAIT_SECONDS.
+            after that long.
 
     Raises:
         OSError: When the lock file's folder or the file cannot be made or
@@ -224,7 +262,8 @@ def _acquire(path, what: str | None = None) -> int | None:
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    deadline = time.monotonic() + config.LIVE_RUN_LOCK_WAIT_SECONDS
+    deadline = time.monotonic() + (config.LIVE_RUN_LOCK_WAIT_SECONDS if wait_seconds is None
+                                   else wait_seconds)
     try:
         while True:
             try:

@@ -17,7 +17,8 @@ Purpose:
     --no-category-k-sweep, --workers (or its old name --sell-workers),
     --no-eda, --no-pair-page, --no-model-page,
     --no-pair-data / --pair-data-only, --no-models,
-    --dashboard-only, --accept-changed-simulator), configures logging to
+    --dashboard-only, --new-models-only, --accept-changed-simulator),
+    configures logging to
     kalshi_backtest.log, constructs the necessary API clients, works out the
     starting balance (--balance, or else what the Kalshi account is worth
     when the run starts), fits the depth model from the saved order-book
@@ -56,6 +57,9 @@ Purpose:
     --pair-data-only rebuilds the pair database and then the Pairs page
     (unless --no-pair-page) and stops, with no account read, no model
     training, no backtest, no backtest page, no Data page and no Models page.
+    --new-models-only runs no backtest either: it trains and replays only the
+    models that changed since the last full run and adds their results to its
+    page and Models page (new_models.run, which makes no request).
     Prints a summary of key metrics (trade count, win rate, total return) to
     the log on completion, closed on every run by what settled-market corpus
     the run read (its assembly time, whether it was cached, and the archive
@@ -72,9 +76,8 @@ Dependencies:
     worked out): this module is the one place the two meet, since pair_db
     never imports the backtester. Imports model_lab, whose train_in_process
     trains the models in a separate process on every full run (unless
-    --no-models); this is the one module of the package that starts a
-    training, besides model_lab's own command line, and no live module
-    imports model_lab.
+    --no-models); besides model_lab's own command line, only this module and
+    new_models start a training, and no live module imports model_lab.
     Imports generate_dashboard from dashboard.py, build_historical_client /
     build_prod_live_client / load_series_categories (Kalshi's /series
     listing, read once and handed to the sweep, which files each candidate
@@ -92,12 +95,14 @@ Dependencies:
     build_pair_page (the Pairs page, built after the Data page; this is the
     one module of the package that imports pair_page, which reads the pair
     database through pair_db.open_read_only) from pair_page.py,
-    build_model_page (the Models page, built last; this is the one module of
-    the package that imports model_page, which reads the models' results the
+    build_model_page (the Models page, built last; only this module and
+    new_models import model_page, which reads the models' results the
     sweep holds and never the models' files) from model_page.py,
     keep_mac_awake (started before anything is fetched) from keep_awake.py,
     log_step and log_free_disk (each step's time, peak memory and free disk
-    space in the log) from step_log.py, and
+    space in the log) from step_log.py, run_lock (the lock that keeps two
+    backtest commands from running at once in one checkout), new_models (what
+    --new-models-only runs; imported only then, since it reads this module), and
     api_error_summary (the one-line reason a failed balance read, a failed
     save or load of the saved sweep file, or a failed rebuild of the pair
     database is reported with) from _http.py.
@@ -190,6 +195,16 @@ Notes:
     and --pair-data-only never train. Nothing here reaches live trading: a
     live run trades with a model file only once it is picked on the
     dashboard's Trading tab and saved (or given to main.py with --model).
+
+    --new-models-only starts from the saved run (config.BACKTEST_SWEEP_FILENAME)
+    and takes every setting from it, so it refuses every other flag. The
+    file's first line then holds one more entry, _MODELS_UPDATED: the day each
+    newer model was added, which both pages show and a --dashboard-only
+    rebuild keeps. The line's date stays the full run's.
+
+    One backtest command runs at a time in a checkout: main() holds
+    config.BACKTEST_LOCK_FILE from start to end, and exits 2, naming the
+    other command, when it is taken.
 
     --workers N sets how many worker processes the dashboard simulates its
     Rebalance, "Skip if closing within" and Sell menus in (default: what the
@@ -439,7 +454,8 @@ Notes:
     --max-horizon-days, --interval-discount, --no-sweep, the ladder flags,
     the scheduled-close, stale-quote, volume-cap and "Skip if closing
     within" flags, --rank-by, --spread-min/--spread-max, --no-band-sweep,
-    --no-pair-data, --pair-data-only and --no-models) are refused with it;
+    --no-pair-data, --pair-data-only, --no-models and --new-models-only) are
+    refused with it;
     the other --no-*-sweep flags drop their lazy family (or, for
     --no-category-k-sweep, per-category k's results) from the loaded sweep
     (_without_families), giving the page a run with those flags would have
@@ -471,6 +487,7 @@ Notes:
 """
 import argparse
 import ast
+import contextlib
 import functools
 import gzip
 import hashlib
@@ -478,17 +495,19 @@ import json
 import logging
 import logging.handlers
 import math
+import os
 import pickle
 import platform
+import sys
 import time
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import config, model_lab
+from . import config, model_lab, run_lock
 from ._http import api_error_summary
 from .auth import read_account_balance
 from .backtester import BacktestSweep, potential_pairs, run_backtest_sweep
@@ -1252,8 +1271,14 @@ _RUN_ONLY_FLAGS = (
     ("spread_min", "--spread-min"), ("spread_max", "--spread-max"),
     ("no_band_sweep", "--no-band-sweep"),
     ("no_pair_data", "--no-pair-data"), ("pair_data_only", "--pair-data-only"),
-    ("no_models", "--no-models"),
+    ("no_models", "--no-models"), ("new_models_only", "--new-models-only"),
 )
+
+# The entry a saved run's header gains when only its models were brought up to
+# date (new_models.py): each such model's kind, with the day and whether it was
+# trained again or added. A reader that does not know the entry ignores it.
+_MODELS_UPDATED = "models_updated"
+_RETRAINED, _ADDED = "retrained", "added"
 
 
 class SavedSweepError(Exception):
@@ -1386,6 +1411,29 @@ def _config_closure(tree: ast.Module, names: set[str]) -> list[tuple[str, str]]:
     return sorted(reached.items())
 
 
+def _config_fingerprint(tree: ast.Module, read: set[str]) -> str:
+    """
+    Fingerprint the part of config.py the simulator uses.
+
+    Its own function because the rerun of changed models only (new_models.py)
+    asks what this part would be without a kind of model, or a change to
+    training, that was added since the saved run.
+
+    Args:
+        tree (ast.Module): config.py, parsed; its docstrings are removed here.
+        read (set[str]): The names the simulator modules read from it
+            (_config_names_read).
+
+    Returns:
+        str: The SHA-256 hex digest of the statements behind those names
+            (_config_closure).
+    """
+    digest = hashlib.sha256()
+    for name, dump in _config_closure(_without_docstrings(tree), read):
+        digest.update(f"{name}\0{dump}\0".encode())
+    return digest.hexdigest()
+
+
 def _simulator_fingerprint_parts(sources: Mapping[str, str]) -> dict[str, str]:
     """
     Fingerprint the simulator's code, module by module.
@@ -1415,10 +1463,7 @@ def _simulator_fingerprint_parts(sources: Mapping[str, str]) -> dict[str, str]:
         tree = _without_docstrings(ast.parse(sources[name]))
         read |= _config_names_read(tree)
         parts[name] = hashlib.sha256(ast.dump(tree).encode("utf-8")).hexdigest()
-    digest = hashlib.sha256()
-    for name, dump in _config_closure(_without_docstrings(ast.parse(sources["config"])), read):
-        digest.update(f"{name}\0{dump}\0".encode())
-    parts["config"] = digest.hexdigest()
+    parts["config"] = _config_fingerprint(ast.parse(sources["config"]), read)
     return parts
 
 
@@ -1496,9 +1541,98 @@ def _dashboard_inputs(sweep: BacktestSweep, start_date: date, start: StartingBal
     }
 
 
+def _models_updated(header: Mapping[str, Any] | None) -> dict[str, tuple[date, str]]:
+    """
+    Read which models of a saved run are newer than the rest of it.
+
+    Args:
+        header (Mapping[str, Any] | None): The saved run's first line; None
+            for a run that has just ended.
+
+    Returns:
+        dict[str, tuple[date, str]]: Each such model's kind, with the day its
+            results were added and _RETRAINED or _ADDED; {} when every result
+            is the full run's own.
+    """
+    return {kind: (date.fromisoformat(day), how)
+            for kind, (day, how) in ((header or {}).get(_MODELS_UPDATED) or {}).items()}
+
+
+def _day_words(day: date) -> str:
+    """
+    Write a day as the note about newer models does.
+
+    Args:
+        day (date): The day.
+
+    Returns:
+        str: Such as "December 26".
+    """
+    return f"{day:%B} {day.day}"
+
+
+def _models_note(header: Mapping[str, Any] | None) -> str:
+    """
+    Say which models are newer than the rest of the page, for the two pages that show them.
+
+    Args:
+        header (Mapping[str, Any] | None): As for _models_updated.
+
+    Returns:
+        str: Such as "Neural network retrained December 26. Everything else
+            is from the full run of December 25."; "" when none is newer.
+    """
+    updated = _models_updated(header)
+    if not updated:
+        return ""
+    # The models brought up to date on one day, in one way, share a sentence
+    groups: dict[tuple[date, str], list[str]] = {}
+    for kind in config.MODEL_FILE_KINDS:
+        if kind in updated:
+            groups.setdefault(updated[kind], []).append(config.MODEL_NAMES[kind])
+    lines = [f"{join_names(names)} {how} {_day_words(day)}."
+             for (day, how), names in sorted(groups.items(), key=lambda item: item[0])]
+    # The saved time is UTC; the note names the reader's own day
+    ran = datetime.fromisoformat(header["saved_at"]).astimezone().date()
+    return " ".join([*lines, f"Everything else is from the full run of {_day_words(ran)}."])
+
+
+def join_names(names: list[str]) -> str:
+    """
+    Write some names as a sentence lists them.
+
+    Args:
+        names (list[str]): The names, at least one.
+
+    Returns:
+        str: Such as "Logit, XGBoost and Neural network".
+    """
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _live_model_is_older(header: Mapping[str, Any] | None, sweep: BacktestSweep) -> bool:
+    """
+    Tell whether the live settings a run read trade an older version of a model it now shows.
+
+    Args:
+        header (Mapping[str, Any] | None): As for _models_updated.
+        sweep (BacktestSweep): The run's results, which hold the live settings it read.
+
+    Returns:
+        bool: True when those settings name a model of a kind that was
+            brought up to date since, and not the file shown now.
+    """
+    updated = _models_updated(header)
+    if sweep.live_model is None or sweep.live_model[0] not in updated:
+        return False
+    kind, _file, digest = sweep.live_model
+    return {one: mark for one, _name, mark, *_ in sweep.models.final_models}.get(kind) != digest
+
+
 def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
                      remove_stale_k_table: bool = False,
-                     kept: KeptWork | None = None) -> Path:
+                     kept: KeptWork | None = None,
+                     header: Mapping[str, Any] | None = None) -> Path:
     """
     Write the dashboard from a run's inputs: the one call a full run and a rebuild share.
 
@@ -1518,6 +1652,9 @@ def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
             a --dashboard-only rebuild. False (default) never removes it.
         kept (KeptWork | None): Keyword-only. Where finished cells are kept in
             case the build stops (_kept_work). None (default) keeps none.
+        header (Mapping[str, Any] | None): Keyword-only. The saved run's first
+            line, which says whether some models are newer than the rest;
+            None (default) for a run that has just ended.
 
     Returns:
         Path: The page written.
@@ -1534,7 +1671,8 @@ def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
                               risk_free=risk_free, workers=workers,
                               balance_source=inputs["balance_source"],
                               period_end=inputs["period_end"],
-                              remove_stale_k_table=remove_stale_k_table, kept=kept)
+                              remove_stale_k_table=remove_stale_k_table, kept=kept,
+                              models_note=_models_note(header))
 
 
 def _build_data_page(inputs: Mapping[str, Any], *, workers: int) -> None:
@@ -1607,6 +1745,24 @@ def _build_pairs_page(*, k_reference: float | None) -> None:
         logging.info("Pairs page written: %s (the live dashboard's Pairs tab)", page)
 
 
+def live_values(sweep: BacktestSweep) -> dict[str, Any]:
+    """
+    Gather the saved live settings a sweep read, which it keeps in a field each.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep, or a saved one, that read some.
+
+    Returns:
+        dict[str, Any]: Each setting's field name (config.LIVE_TOGGLE_FIELDS)
+            and its value.
+    """
+    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
+    if values["model"] is not None:
+        # The sweep keeps the chosen model as plain (kind, file, digest)
+        values["model"] = config.ModelPin(*values["model"])
+    return values
+
+
 def _settings_used(sweep: BacktestSweep) -> dict[str, str] | None:
     """
     Word every saved live setting this sweep read, for the Models page to keep.
@@ -1624,14 +1780,12 @@ def _settings_used(sweep: BacktestSweep) -> dict[str, str] | None:
     """
     if sweep.live_origin is None:
         return None
-    values = {name: getattr(sweep, f"live_{name}") for name in config.LIVE_TOGGLE_FIELDS}
-    if values["model"] is not None:
-        # The sweep keeps the chosen model as plain (kind, file, digest)
-        values["model"] = config.ModelPin(*values["model"])
-    return {name: live_setting_text(name, value) for name, value in values.items()}
+    return {name: live_setting_text(name, value) for name, value in live_values(sweep).items()}
 
 
-def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
+def _build_models_page(inputs: Mapping[str, Any], *, risk_free,
+                       header: Mapping[str, Any] | None = None,
+                       out_path: Path | None = None) -> Path | None:
     """
     Write the Models page (the live dashboard's Models tab) from the run's model results, never stopping the run.
 
@@ -1653,6 +1807,12 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
             of it (its sweep's models are read).
         risk_free: treasury.load_risk_free_rates' bill yields, the same ones
             the backtest page's Sharpe and Sortino ratios subtract.
+        header (Mapping[str, Any] | None): As for _build_dashboard.
+        out_path (Path | None): Where to write it; None (default) is its
+            place beside the other pages.
+
+    Returns:
+        Path | None: The page; None when none could be written (the log says why).
     """
     # Before the call, so a slow build is not taken for a hang
     logging.info("Building the Models page from the run's model results; "
@@ -1660,25 +1820,30 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
     try:
         # Where the live dashboard's Models tab reads the page
         page = build_model_page(inputs["sweep"].models, risk_free_rates=risk_free,
-                                out_path=PROJECT_ROOT / config.MODEL_PAGE_FILENAME,
+                                out_path=out_path or PROJECT_ROOT / config.MODEL_PAGE_FILENAME,
                                 # The accuracy test's reports, if one was ever run
                                 reports_dir=PROJECT_ROOT / config.MODEL_ACCURACY_TEST_DIRNAME,
                                 # So the Models tab can say when they have changed since
-                                settings_used=_settings_used(inputs["sweep"]))
+                                settings_used=_settings_used(inputs["sweep"]),
+                                note=_models_note(header),
+                                live_model_older=_live_model_is_older(header,
+                                                                      inputs["sweep"]))
     except Exception as e:
         logging.warning("Models page not built (%s); the pages built before it are unchanged",
                         api_error_summary(e), exc_info=True)
-        return
+        return None
     if page is None:
         logging.warning("Models page: no page could be written (the WARNING above says why); "
                         "the pages built before it are unchanged")
     else:
         logging.info("Models page written: %s (the live dashboard's Models tab)", page)
+    return page
 
 
 def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
                  data_page: bool, pairs_page: bool, models_page: bool,
-                 remove_stale_k_table: bool = False, kept: KeptWork | None = None) -> None:
+                 remove_stale_k_table: bool = False, kept: KeptWork | None = None,
+                 header: Mapping[str, Any] | None = None) -> None:
     """
     Write the backtest page and then, unless told not to, the Data, Pairs and Models pages: what a full run and a rebuild both end on.
 
@@ -1704,12 +1869,13 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
             passes True for a full run, _rebuild_dashboard False. False
             (default) never removes it.
         kept (KeptWork | None): Keyword-only. As for _build_dashboard.
+        header (Mapping[str, Any] | None): Keyword-only. As for _build_dashboard.
     """
     # The page and the files beside it; only a full run may remove an
     # earlier run's per-category k table file
     with log_step("building the results page, all steps"):
         _build_dashboard(inputs, risk_free=risk_free, workers=workers,
-                         remove_stale_k_table=remove_stale_k_table, kept=kept)
+                         remove_stale_k_table=remove_stale_k_table, kept=kept, header=header)
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
         with log_step("building the Data page"):
@@ -1723,7 +1889,26 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
         # Last, after the Pairs page: it reads the model results the sweep
         # already holds, so what the pages before it did costs it nothing
         with log_step("building the Models page"):
-            _build_models_page(inputs, risk_free=risk_free)
+            _build_models_page(inputs, risk_free=risk_free, header=header)
+
+
+def _write_saved_run(path: Path, header: Mapping[str, Any], inputs: Mapping[str, Any]) -> None:
+    """
+    Write a saved run's file: one line of JSON, then its inputs pickled, as one gzip stream.
+
+    Args:
+        path (Path): Where to write it.
+        header (Mapping[str, Any]): The first line (_read_header_line).
+        inputs (Mapping[str, Any]): _dashboard_inputs' result.
+
+    Raises:
+        Exception: Whatever stopped it (a full disk, an object that cannot be
+            pickled); a part of the file may then be there.
+    """
+    # compresslevel 1, like the day slices: the file is large and written once
+    with gzip.open(path, "wb", compresslevel=1) as handle:
+        handle.write(json.dumps(header, sort_keys=True).encode("utf-8") + b"\n")
+        pickle.dump(dict(inputs), handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
@@ -1765,10 +1950,7 @@ def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
             "python": platform.python_version(),
             "start_date": inputs["start_date"].isoformat(),
         }
-        # compresslevel 1, like the day slices: the file is large and written once
-        with gzip.open(tmp, "wb", compresslevel=1) as handle:
-            handle.write(json.dumps(header, sort_keys=True).encode("utf-8") + b"\n")
-            pickle.dump(dict(inputs), handle, protocol=pickle.HIGHEST_PROTOCOL)
+        _write_saved_run(tmp, header, inputs)
         tmp.replace(path)
     except Exception as e:
         for leftover in (tmp, path):
@@ -2174,8 +2356,43 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     _build_pages({**inputs, "sweep": sweep}, risk_free=risk_free,
                  workers=workers, data_page=not args.no_eda,
                  pairs_page=not args.no_pair_page, models_page=not args.no_model_page,
-                 remove_stale_k_table=False, kept=kept)
+                 remove_stale_k_table=False, kept=kept, header=header)
     _log_how_to_open()
+
+
+def _update_models(parser: argparse.ArgumentParser) -> None:
+    """
+    Bring the last full backtest up to date with only the models that changed (--new-models-only).
+
+    new_models.run does the work and either finishes it or refuses and
+    changes nothing. It fetches nothing, reads no account and takes every
+    setting from the saved run, so every other flag is refused with it.
+
+    Exits 2, with the reason on stderr and in the log, for another flag or a
+    refusal. Otherwise it says what it did, on the screen and in the log.
+
+    Args:
+        parser (argparse.ArgumentParser): The CLI's parser, for its errors.
+    """
+    # As typed, so that a flag given its default value counts too. argparse lets
+    # an option be shortened, this one included
+    given = [word for word in sys.argv[1:] if not "--new-models-only".startswith(word)]
+    if given:
+        parser.error(f"{' '.join(given)} cannot be used with --new-models-only: every setting "
+                     "comes from the saved run")
+    # Read here, not at the top: it reads this module for the saved run
+    from . import new_models
+    _configure_logging()
+    # Training can take a while, and sleep pauses it
+    keep_mac_awake()
+    log_free_disk()
+    try:
+        done = new_models.run()
+    except new_models.Refused as refused:
+        logging.error("The models' results were not brought up to date: %s", refused)
+        parser.exit(2, f"backtest: {refused}\n")
+    logging.info("%s", done)
+    print(done)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2549,6 +2766,14 @@ def _build_parser() -> argparse.ArgumentParser:
              "saved run for a quicker page; the flags that shape a run are refused",
     )
     parser.add_argument(
+        "--new-models-only", action="store_true",
+        help="After a change to the forecasting models: train only the models that "
+             "changed, work out their results on the last full backtest's own pairs, and "
+             "add them to its pages. Everything else is kept, and checked to come out the "
+             "same. No fetch and no Kalshi request. It says why and changes nothing when a "
+             "full run is needed. Every other flag is refused with it",
+    )
+    parser.add_argument(
         "--accept-changed-simulator", action="store_true",
         help="With --dashboard-only: build the page even though the simulator's code "
              "(backtester, strategy, scanner, depth_model, historical, or the config they "
@@ -2559,11 +2784,57 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextlib.contextmanager
+def _only_backtest_command(parser: argparse.ArgumentParser) -> Iterator[None]:
+    """
+    Hold the lock every backtest command in this checkout takes, or stop if another holds it.
+
+    A full run, --pair-data-only, --dashboard-only and --new-models-only all
+    write the same results, so one that ended in the middle of another could
+    be undone by it. The lock goes with the process, so a stopped command
+    never leaves it behind.
+
+    Args:
+        parser (argparse.ArgumentParser): The CLI's parser, which exits 2
+            with a message naming the other command when there is one.
+
+    Yields:
+        None: While the lock is held.
+    """
+    command = " ".join(["python3 -m kalshi_betting.backtest", *sys.argv[1:]])
+    try:
+        # An flock on config.BACKTEST_LOCK_FILE, which names the command to the next one
+        lock = run_lock.acquire_backtest(command)
+    except OSError as e:
+        raise SystemExit(f"backtest: the lock file {config.BACKTEST_LOCK_FILE} cannot be used "
+                         f"({api_error_summary(e)})") from None
+    if lock is None:
+        parser.exit(2, "backtest: another backtest command is running here "
+                       f"({run_lock.backtest_holder().describe()}). Wait for it to finish, "
+                       "then run this one again.\n")
+    try:
+        yield
+    finally:
+        os.close(lock)
+
+
 def main() -> None:
     """
-    CLI entry point for the Kalshi backtester.
+    Read the command line and run it, as the only backtest command in this checkout.
 
-    Parses command-line arguments (--start-date, --balance, --no-cache,
+    Exits 2 when another one is running (_only_backtest_command).
+    """
+    parser = _build_parser()
+    args = parser.parse_args()
+    with _only_backtest_command(parser):
+        _run_command(parser, args)
+
+
+def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """
+    Run the backtest command the flags ask for.
+
+    Reads the command-line arguments (--start-date, --balance, --no-cache,
     --max-horizon-days, --interval-discount, --no-sweep,
     --same-event-ladders / --no-same-event-ladders, --scheduled-close /
     --no-scheduled-close, --stale-quote-hours / --no-stale-quote-check,
@@ -2573,7 +2844,8 @@ def main() -> None:
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
     --no-close-sweep, --no-category-k-sweep, --workers (or --sell-workers), --no-eda,
     --no-pair-page, --no-model-page, --no-pair-data, --pair-data-only, --no-models,
-    --dashboard-only, --accept-changed-simulator); with
+    --dashboard-only, --new-models-only, --accept-changed-simulator); with
+    --new-models-only it hands over to _update_models, and with
     --dashboard-only it
     hands over to _rebuild_dashboard, which rebuilds the page from the saved
     inputs and runs nothing below. Every other flag's value is checked next
@@ -2635,9 +2907,15 @@ def main() -> None:
     results at "Yes" from trade lists packed beside the page's other chunks,
     and, when the four runs exist, the table is written beside the page
     (config.K_TABLE_FILENAME).
+
+    Args:
+        parser (argparse.ArgumentParser): The CLI's parser, for its errors.
+        args (argparse.Namespace): The parsed arguments.
     """
-    parser = _build_parser()
-    args = parser.parse_args()
+    if args.new_models_only:
+        # Bring only the models up to date and stop: nothing below runs
+        _update_models(parser)
+        return
     if args.dashboard_only:
         # Rebuild the page from the saved run and stop: nothing below runs
         _rebuild_dashboard(parser, args)

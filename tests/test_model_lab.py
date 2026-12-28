@@ -54,11 +54,13 @@ Notes:
       points the models folder at its own copy of the base run's folder.
 """
 import ast
+import contextlib
 import hashlib
 import inspect
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -1652,6 +1654,104 @@ def test_a_last_month_with_no_test_hour_keeps_every_model_result(base_db, base_r
     text = page.read_text(encoding="utf-8")
     listed = text[text.index(model_page.PRICE_MONTHS_HEADING):]
     assert "2026-12" in listed or "December 2026" in listed or "Dec 2026" in listed
+
+
+# ── A training run read back from its forecasts file ──────────────────────────
+
+_RUN_TABLES = ("entry_check", "calibration", "importance", "history", "month_checks")
+
+
+def test_a_training_run_can_be_read_back_from_its_forecasts_file(base_run):
+    """Every table the backtest takes from a training run comes back from the file exactly as the run handed it over."""
+    kinds = tuple(kind for kind, *_ in base_run.final_models)
+    assert kinds == config.MODEL_KINDS
+    again = model_lab.run_from_file(base_run.predictions_file, kinds,
+                                    settle_dropped=base_run.settle_dropped,
+                                    changes=base_run.changes)
+    for name in (*_RUN_TABLES, "settle_dropped", "first_month", "data_through", "trained_at",
+                 "final_models", "not_trained", "tested_months", "predictions_file", "out_dir",
+                 "changes"):
+        assert getattr(again, name) == getattr(base_run, name), name
+
+
+@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+def test_one_kind_can_be_read_back_alone(base_run, kind):
+    """With one kind asked for, the run holds that kind's tables and says the others were not asked for."""
+    again = model_lab.run_from_file(base_run.predictions_file, (kind,),
+                                    settle_dropped=base_run.settle_dropped,
+                                    changes=base_run.changes)
+    for name in _RUN_TABLES:
+        assert getattr(again, name) == {kind: getattr(base_run, name)[kind]}, name
+    assert again.final_models == tuple(final for final in base_run.final_models
+                                       if final[0] == kind)
+    assert set(again.not_trained) == set(config.MODEL_KINDS) - {kind}
+    assert again.tested_months == base_run.tested_months
+
+
+def test_a_kind_the_forecasts_file_lacks_is_refused(base_run, tmp_path):
+    """A kind with no final model in the file has nothing to read back."""
+    copy = tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copyfile(base_run.predictions_file, copy)
+    conn = sqlite3.connect(copy)
+    with conn:
+        conn.execute("DELETE FROM finals WHERE kind = 'xgboost'")
+    conn.close()
+    with pytest.raises(model_lab.ModelLabError, match="holds no XGBoost model"):
+        model_lab.run_from_file(copy, ("xgboost",), settle_dropped={}, changes=())
+
+
+def test_a_forecasts_file_says_which_models_and_data_it_belongs_to(base_run, base_db):
+    """The file names each final model by file and fingerprint, and the pair database it was made from."""
+    models, built_at = model_lab.forecasts_belong_to(base_run.predictions_file)
+    assert models == {kind: (file, digest) for kind, file, digest, *_ in base_run.final_models}
+    assert [(built_at,)] == _rows(base_db, "SELECT value FROM meta WHERE key = 'built_at'")
+
+
+def test_a_forecasts_file_says_which_of_its_settings_have_changed(base_run, tmp_path, monkeypatch):
+    """The least planned life always counts; the scored hours only when a month has more of them."""
+    ours = base_run.predictions_file
+    life, sample = "MODEL_WEIGHT_MIN_LIFE_HOURS", "MODEL_TEST_SAMPLE_ROWS"
+    was = {name: getattr(config, name) for name in (life, sample)}
+    assert model_lab.settings_changed_since(ours) == {}
+    busiest = max(hours for hours, in _rows(
+        ours, "SELECT COUNT(*) FROM test_rows WHERE test = 1 GROUP BY month"))
+    assert 1 < busiest < was[sample]
+    for name, now, counts in ((life, 100, True), (sample, busiest, False),
+                              (sample, busiest - 1, True)):
+        with monkeypatch.context() as patch:
+            patch.setattr(config, name, now)
+            expected = {name: (was[name], now)} if counts else {}
+            assert model_lab.settings_changed_since(ours) == expected
+    # A file that does not say them names none
+    copy = tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copyfile(ours, copy)
+    with contextlib.closing(sqlite3.connect(copy)) as conn, conn:
+        conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'")
+    monkeypatch.setattr(config, life, 100)
+    assert model_lab.settings_changed_since(copy) == {}
+
+
+def test_two_forecasts_files_are_compared_by_the_hours_both_hold(base_run, tmp_path):
+    """One changed fingerprint is found from either side, and an hour only one file holds is left out."""
+    ours, copy = base_run.predictions_file, tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copyfile(ours, copy)
+    assert not model_lab.same_hours_differ(ours, copy)
+    a_row = ("(ticker_a, ticker_b, ts) = "
+             "(SELECT ticker_a, ticker_b, ts FROM test_rows ORDER BY 1, 2, 3 LIMIT 1)")
+    for change, differ in ((f"UPDATE test_rows SET row_digest = 'other' WHERE {a_row}", True),
+                           (f"DELETE FROM test_rows WHERE {a_row}", False)):
+        with contextlib.closing(sqlite3.connect(copy)) as conn, conn:
+            conn.execute(change)
+        assert model_lab.same_hours_differ(ours, copy) is differ
+        assert model_lab.same_hours_differ(copy, ours) is differ
+
+
+def test_no_other_module_reads_the_forecasts_files_tables():
+    """Its tables may then change without a search for who reads them."""
+    package = Path(model_lab.__file__).parent
+    named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?(test_rows|forecasts|finals|first_buys|month_k)\b")
+    assert [path.name for path in sorted(package.glob("*.py"))
+            if named.search(path.read_text(encoding="utf-8"))] == ["model_lab.py"]
 
 
 # ── The monthly k, each test pair's facts and every test hour ─────────────────

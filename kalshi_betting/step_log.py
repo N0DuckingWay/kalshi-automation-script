@@ -13,8 +13,9 @@ Purpose:
 Dependencies:
     Imports config.py (the folder whose disk is measured and the free space
     a page needs) and memory_use.py (the process's peak memory). Imported by
-    backtest.py (a run's own steps) and dashboard.py (the steps of building
-    the results page).
+    backtest.py (a run's own steps), dashboard.py (the steps of building
+    the results page) and new_models.py (the steps of updating only the
+    models).
 
 Notes:
     Only the log changes: nothing here raises, and a figure that cannot be

@@ -311,8 +311,9 @@ def rebalance_reads_fills(settings: LiveSettings) -> bool:
     (LiveSettings.rebalance_wait_days above 0) or a minimum price move
     (LiveSettings.min_price_move). main._markets_always_kept asks the same
     question before the market fetch, so a run that rebalances reads its
-    fills once, there, keeps the markets it has traded in its market list,
-    and hands that one read to both planners.
+    fills once, there (with Kalshi's archive of older fills when the price
+    move needs it), keeps the markets it has traded in its market list, and
+    hands that one read to both planners.
 
     Args:
         settings (LiveSettings): The run's settings (rebalance_wait_days and
@@ -1196,7 +1197,12 @@ def _last_fill(pair: HeldPair, reads: _Reads, fills: FillTimes | None) -> dateti
 
     Counts fills on the position's own markets and, for a lone leg, on any
     unheld market of its ladder in this run's list. Trims and add-ons both
-    wait and measure price moves from this moment.
+    wait and measure price moves from this moment. It may be older than the
+    live list of fills reaches, when the run also read Kalshi's archive
+    (scanner.add_archived_fills). Such a fill counts only when every market
+    held has a fill in one of the lists: a held market must have traded, and
+    with its fill missing that trade could be the later one. (A fill in the
+    live list is later than any the list lacks, so there nothing is unclear.)
 
     Args:
         pair (HeldPair): An exact held pair or a lone leg.
@@ -1204,7 +1210,8 @@ def _last_fill(pair: HeldPair, reads: _Reads, fills: FillTimes | None) -> dateti
         fills (FillTimes | None): Each market's last fill; None if not read.
 
     Returns:
-        datetime | None: The newest such fill; None if fills is None or none is listed.
+        datetime | None: The newest such fill; None if fills is None, none is
+            listed, or a missing fill could be newer (one INFO line).
     """
     if fills is None:
         return None
@@ -1215,7 +1222,16 @@ def _last_fill(pair: HeldPair, reads: _Reads, fills: FillTimes | None) -> dateti
         listed += [when for ticker, when in fills.latest.items()
                    if ticker not in held and ticker in reads.markets_by_ticker
                    and market_ladder_keys(reads.markets_by_ticker[ticker]) & pair.labels]
-    return max(listed) if listed else None
+    if not listed:
+        return None
+    last = max(listed)
+    missing = [ticker for ticker, _side in pair.sides if ticker not in fills.latest]
+    if missing and fills.oldest is not None and last < fills.oldest:
+        # Fail closed: only an archived fill was found, and a held market has none
+        logging.info("%s is in neither Kalshi's live list of fills nor its archive, so when "
+                     "the position last traded is not known", missing[0])
+        return None
+    return last
 
 
 def _too_near_maturity(pair: HeldPair, markets_by_ticker: dict, utc_date: date,
@@ -1775,7 +1791,8 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             or lone leg with one is not looked at.
         fills (Any): Keyword-only. The account's fills as the run already read
             them (FillTimes, or None when that read failed), used in place of
-            reading them here; FILLS_NOT_READ (the default) reads them here.
+            reading them here; FILLS_NOT_READ (the default) reads the live
+            list here, without the archive.
 
     Returns:
         list[SalePlan]: The part sales in ticker order (kind config.SALE_KIND_KELLY_TRIM);
@@ -2154,7 +2171,8 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
         now (datetime): The run's moment, timezone-aware.
         fills (Any): Keyword-only. The account's fills as the run already read
             them (FillTimes, or None when that read failed), used in place of
-            reading them here; FILLS_NOT_READ (the default) reads them here.
+            reading them here; FILLS_NOT_READ (the default) reads the live
+            list here, without the archive.
 
     Returns:
         dict: The entries of add_on_pairs the run may add to, the same HeldPair

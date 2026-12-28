@@ -3709,9 +3709,14 @@ class TestTimeSeriesKellyParity:
         # model_page is reporting only (the Models page): it imports backtester
         # and dashboard at module level to read the models' results and work
         # out the same money figures the backtest page shows, and only
-        # backtest.py imports it, to build the page
+        # backtest.py and new_models import it, to build the page
+        # new_models is part of the backtest's command line: it brings a saved
+        # backtest up to date with the models that changed, reads the settings
+        # that backtest saved instead of the live ones
+        # (test_ast_the_reports_never_write_the_saved_live_defaults), and only
+        # backtest.py imports it
         band_readers = {"config", "backtester", "backtest", "dashboard", "live_portfolio",
-                        "live_dashboard", "eda", "model_page"}
+                        "live_dashboard", "eda", "model_page", "new_models"}
         names = {m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)}
         # A rename must fail here, not silently shrink the allowlist
         assert band_readers <= names, band_readers - names
@@ -4321,8 +4326,10 @@ class TestTimeSeriesKellyParity:
         # backtest's own k-hat observations). live_dashboard names one reader,
         # once: _models_settings, which shows what has changed since the
         # Models page was built, calls read_saved_live_defaults; every other
-        # reader, and every writer, stays forbidden to it
-        from kalshi_betting import backtest, eda, live_dashboard, live_portfolio
+        # reader, and every writer, stays forbidden to it. new_models updates a
+        # saved backtest under the settings that backtest read, so it names no
+        # reader of today's either
+        from kalshi_betting import backtest, eda, live_dashboard, live_portfolio, new_models
 
         writes = {"save_live_defaults", "_saved_text", "_sync_directory"}
         names = writes | self._SAVED_FILE_INTERNALS
@@ -4333,7 +4340,8 @@ class TestTimeSeriesKellyParity:
         forbidden_in = {backtester: names, backtest: names, dashboard: names,
                         live_portfolio: names | readers,
                         live_dashboard: names | readers - {"read_saved_live_defaults"},
-                        eda: names | readers}
+                        eda: names | readers,
+                        new_models: names | readers}
         for module, forbidden in forbidden_in.items():
             mod = module.__name__.rsplit(".", 1)[-1]
             for node in ast.walk(ast.parse(inspect.getsource(module))):
@@ -4360,7 +4368,7 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(live_dashboard, "_models_settings", "read_saved_live_defaults")
         # Non-vacuous: both report reads are there, through the one reader
         assert _function_calls(backtester, "_live_settings_for_report", "live_defaults")
-        assert _function_calls(backtest, "main", "live_defaults")
+        assert _function_calls(backtest, "_run_command", "live_defaults")
 
     @staticmethod
     def _fee_call_problems(source: str) -> list[str]:
@@ -5625,7 +5633,7 @@ class TestTimeSeriesKellyParity:
 
         import kalshi_betting
 
-        backtest_side = {"backtester", "backtest", "dashboard"}
+        backtest_side = {"backtester", "backtest", "dashboard", "new_models"}
         names = {m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)}
         assert "model_lab" in names and backtest_side <= names
         walked = sorted(names - backtest_side - {"model_lab"})
@@ -7491,6 +7499,13 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
         readers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                    and _calls_to(f, "get_fill_times")}
         assert readers == {"_markets_always_kept"}
+        # ... and the archive of older fills too, once, after the live list
+        archive_readers = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                           and _calls_to(f, "add_archived_fills")]
+        assert [f.name for f in archive_readers] == ["_markets_always_kept"]
+        [live] = _calls_to(archive_readers[0], "get_fill_times")
+        [archive] = _calls_to(archive_readers[0], "add_archived_fills")
+        assert live.lineno < archive.lineno
 
     def test_one_category_test_for_the_fetch_and_the_finders_list(self):
         tree = ast.parse(inspect.getsource(main))

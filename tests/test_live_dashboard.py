@@ -3602,7 +3602,7 @@ class TestIsolation:
         # are loaded here without the dashboard asking; test_it_never_opens_the_pair_database
         # checks that the dashboard's own imports never name them
         for name in ("trader", "main", "scheduler", "run_lock", "defaults_server", "v2_probe",
-                     "eda", "backtest", "pair_page", "model_page"):
+                     "eda", "backtest", "pair_page", "model_page", "new_models"):
             assert f"kalshi_betting.{name}" not in loaded, name
 
     def test_it_never_opens_the_pair_database(self):

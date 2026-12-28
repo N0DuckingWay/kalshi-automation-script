@@ -891,14 +891,19 @@ SALE_PARTNER_MAX_WIDER_LOOKUPS = 20
 # held market is neither sold nor trimmed.
 SALE_PARTNER_REVENUE_TOLERANCE_DOLLARS = 0.005
 
-# How many days ago, at most, a held market's partner may have paid out for live
-# selling to use it. A pair's two markets stop trading at most MAX_DEADLINE_GAP_DAYS
-# apart and the held market still trades, so its partner normally paid out less
-# than that long ago; this allows twice that. An older settlement is never taken
-# for a partner, so an old trade can neither pose as one nor make the real one look
-# ambiguous; a real partner older than this is not found, and the held market is
-# not sold.
-SALE_PARTNER_MAX_AGE_DAYS = 2 * MAX_DEADLINE_GAP_DAYS
+# How many days ago, at most, a held market's partner may have paid out for a
+# take-profit sale or a Kelly trim to use it. A pair's deadlines are at most
+# MAX_DEADLINE_GAP_DAYS whole days apart, so until the held market's own deadline
+# its partner's passed less than one day more than that ago; a late payout only
+# makes it more recent. One further day is spare. A few markets trade on for days
+# after their stated deadline, and a partner can then be older than this at the
+# end. It must stay below 35:
+# Kalshi's live market lookup is to reach back only that many days, and one
+# settled market that cannot be looked up stops the search. An older settlement
+# is never taken for a partner, so an old trade can neither pose as one nor make
+# the real one look ambiguous; a real partner older than this is not found, and
+# the held market is neither sold nor trimmed.
+SALE_PARTNER_MAX_AGE_DAYS = MAX_DEADLINE_GAP_DAYS + 2
 
 # The size cap's grid: BUDGET_FRACTION, the saved live defaults' size cap and
 # main.py's --size-cap (in percent) must each be a multiple of it from 5% to
@@ -1307,23 +1312,45 @@ PAIR_PAGE_TOP_TAGS = 25
 # estimate: the 365-day page's Sell select at under an hour).
 DASHBOARD_BUILD_STALE_SECONDS = 2 * 86_400
 
+# ── One backtest command at a time, and the update of only the models ─────────
+
+# The file every backtest command in this checkout keeps locked while it runs
+# (backtest.main, through run_lock.py): a full run, --pair-data-only,
+# --dashboard-only and --new-models-only all write the same results, so two at
+# once could undo each other. In the checkout, since each has results of its
+# own. Read when used, so tests move it.
+BACKTEST_LOCK_FILE = PROJECT_ROOT / ".backtest.lock"
+# What to type to rerun the backtest for only the models that changed; the
+# Models page shows it, to copy.
+NEW_MODELS_COMMAND = "python3 -m kalshi_betting.backtest --new-models-only"
+# The folder that command prepares its files in before it swaps them into place,
+# in the checkout's own folder so that a swap is a rename.
+NEW_MODELS_DIRNAME = ".new-models"
+# It needs this much free disk, in GB (10^9 bytes): room for a second copy of the
+# forecasts file, of the saved backtest and of both pages, and for the new files
+# beside the page.
+NEW_MODELS_MIN_FREE_GB = 3
+
 # The file in PROJECT_ROOT (gitignored) where every full backtest run saves
 # what it hands the dashboard, right after the sweep: the BacktestSweep, the
 # start date, the starting balance and where it came from, Kalshi's /series
 # listing, the primary k and the window's last day. `python3 -m
 # kalshi_betting.backtest --dashboard-only` rebuilds the page from it without
-# running the backtest again. Each full run replaces it.
+# running the backtest again, and --new-models-only puts the results of the
+# models that changed since into it (new_models.py). Each full run replaces it.
 BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 
 # The format the saved sweep file is written in: a gzip stream holding one
 # line of JSON (this tag, the simulator fingerprint, when it was saved,
 # under which Python, and the run's start date) and then the pickled inputs.
-# A rebuild refuses a file with any other tag; change it whenever the line's
-# keys, the pickled inputs' keys or the fields of the classes pickled in them
-# (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v18 adds ModelResults.month_scores, every
-# column's and Kalshi's price's forecast scores on each tested month's own
-# hours; a v17 file lacks them.
+# A rebuild refuses a file with any other tag; change it whenever a key of the
+# line that its readers need, the pickled inputs' keys or the fields of the
+# classes pickled in them (BacktestSweep and the lazy families it holds)
+# change, so an older file is refused rather than misread. A key of the line
+# that its readers do without needs no new tag, such as models_updated, the
+# models --new-models-only brought up to date.
+# v18 adds ModelResults.month_scores, every column's and Kalshi's price's
+# forecast scores on each tested month's own hours; a v17 file lacks them.
 # (v17 added a third view to each tested month of
 # ModelResults.views, scored only on the hours the saved rules allow
 # (MODEL_ROW_SET_RULES), when there are such rules. v16 added the F1 and F0.5 scores to each view's forecast rows
@@ -1928,9 +1955,10 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # break-even price, event group and four asks). It also holds each month's
 # single k, each test pair's deadlines, categories and tags, and how each
 # month's model scored on the hours it learned from. Outside
-# model_lab's own training, its four readers daily_forecasts, scored_rows,
-# pair_facts and yardstick_hours are the only code that reads its tables; no
-# other module reads its SQL
+# model_lab's own training, its eight readers daily_forecasts, scored_rows,
+# pair_facts, yardstick_hours, forecasts_belong_to, settings_changed_since,
+# same_hours_differ and run_from_file are the only code that reads its tables;
+# no other module reads its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The text the forecasts file's meta table holds under "format": a reader
 # refuses a file that holds any other, and a training run starts a new file
@@ -2008,7 +2036,10 @@ MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
 # The fewest planned hours a pair is counted as having: 24, so a pair first
-# listed on contract A's deadline day does not count for many times its share
+# listed on contract A's deadline day does not count for many times its share.
+# The monthly k every model is compared with counts pairs this way whatever
+# MODEL_ROW_WEIGHTS says, so a change here needs a full backtest
+# (new_models.check_shared_settings)
 MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # About how many rows "pair_capped" keeps of a pair that could be bought in
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
@@ -2081,7 +2112,10 @@ MODEL_RESHAPE_SCORE_PARTS = 5
 # The columns each model then reads, in order, each with what it holds in plain
 # words (the Models page shows them). "Log-odds" is the natural log of a chance over
 # its opposite: 0 for 50%, about 2.2 for 90%. A column "in log form" holds the
-# natural log of 1 + the number
+# natural log of 1 + the number. No statement here that the simulator reads, itself
+# or through another, may use the names of its loops' variables: the check of the
+# code behind a saved backtest follows names (backtest._config_closure), and would
+# then refuse that backtest after any edit to this list
 MODEL_RESHAPED_COLUMNS: dict[str, str] = {
     "price_odds": "Kalshi's own chance that the pair pays, 1 less the price gap, in log-odds",
     "a_price_odds": "Contract A's mid price in log-odds; a missing bid counts as $0",
@@ -2105,9 +2139,9 @@ MODEL_RESHAPED_COLUMNS: dict[str, str] = {
                   "difference of the two in log form",
     "b_pickup": "Contract B's trades in the last day against its usual day of the last 7, as "
                 "the difference of the two in log form",
-    **{f"volume_{size}diff_pct_{suffix}": f"{what} in the last {words}, in percent of the average "
-                                          f"of the two: {ends}"
-       for size, what, ends in (
+    **{f"volume_{absolute}diff_pct_{suffix}": f"{what} in the last {words}, in percent of the "
+                                              f"average of the two: {ends}"
+       for absolute, what, ends in (
            ("", "Contract B's trades less contract A's", "200 when only B traded, -200 when only "
                                                          "A did, 0 when neither did"),
            ("abs_", "How far apart the two contracts' trades were", "from 0 when they were equal to "
@@ -2316,10 +2350,26 @@ MODEL_SIZED_PARAMS: dict[str, dict] = {
         "penalty": 2_000, "held_share": 0.15, "batch_rows": 200, "look_every": 50,
         "patience": 10, "least_gain": 0.0001, "most_passes": 20},
 }
+# Each kind's training version: how many times the code that trains it has
+# changed what it learns. A trained model is used again for as long as its rows,
+# settings and libraries are the same, and nothing in those says that the code
+# changed, so raise a kind's number by 1 with any change to the training code
+# that could give that kind another model or other scores. Its models are then
+# trained again and no other kind's are. Code that only runs with a switch of
+# MODEL_CHANGES on has a version word of its own in model_lab.py, to change
+# instead. tests/test_training_versions.py fails when the training code changes
+# and neither was raised. 1 is where every kind starts and is left out of a
+# model's key (model_lab._model_key). Each kind is spelled out: a loop over
+# MODEL_KINDS here would make every saved backtest look like another version's
+# (backtest._config_closure counts a loop's variable as a setting)
+MODEL_TRAINING_VERSIONS: dict[str, int] = {
+    "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 1}
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
 # hours than this, the scores read only those whose row_draw is below
-# min(1, this / the month's test hours), the same rule as the training rows
+# min(1, this / the month's test hours), the same rule as the training rows.
+# A change that leaves other hours in the scores needs a full backtest
+# (new_models.check_shared_settings)
 MODEL_TEST_SAMPLE_ROWS = 1_000_000
 # How many slices calibration cuts a kind's test hours into, lowest forecast
 # first, each about the same size: 10 (tenths). Each slice holds its mean
@@ -2362,7 +2412,8 @@ MODEL_LIBRARY_MISSING = "not installed"
 # Data pages. model_page.build_model_page writes the page to whatever path its
 # caller gives it, and backtest.py, the one caller, reads this name to make
 # that path (every full backtest and every --dashboard-only rebuild writes the
-# page there, unless --no-model-page). The dashboard's Models tab reads it on
+# page there, unless --no-model-page, and so does every --new-models-only that
+# finds a changed model). The dashboard's Models tab reads it on
 # each request to serve the page. model_page.py and the backtester never read
 # it, so it is not one of the model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
@@ -3530,6 +3581,12 @@ SETTLEMENT_PAGE_SIZE = 200
 # Fills per page from /portfolio/fills (scanner.get_fill_times); 200 is the
 # most the pinned SDK lets one request ask for.
 FILLS_PAGE_SIZE = 200
+
+# Kalshi's archive of the account's older fills, which leave the list above after
+# some weeks, and the most fills one page of it holds (scanner.add_archived_fills).
+# The path is written in full because the full path is what is signed.
+HISTORICAL_FILLS_PATH    = "/trade-api/v2/historical/fills"
+ARCHIVED_FILLS_PAGE_SIZE = 1000
 
 # Orders per page from /portfolio/orders (scanner.get_resting_orders, which
 # counts the orders resting on the account before a run trims); 200 is the
@@ -6851,7 +6908,8 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
     back into that file's pin, to list the files its Model menu offers and
     to check that a pin is exactly one of its entries, and once for each
     load of its Scheduler tab while the saved defaults hold a model; each
-    check_model_pin call the server makes reads it once more.
+    check_model_pin call the server makes reads it once more. new_models.py
+    reads it to name the models trained since the last full backtest.
 
     Returns:
         tuple[ModelEntry, ...]: The entries, the most recently trained first

@@ -48,8 +48,9 @@ Purpose:
     live-run lock (config.LIVE_RUN_LOCK_FILE) at each test's own tmp_path and
     shortens its waits, so no test takes or waits on the machine's real lock
     in the home folder, and points the defaults server's run folders
-    (config.LIVE_RUNS_DIR) there too, so no test writes a run folder into the
-    checkout; one keeps the hourly data pull off and points its lock, log and
+    (config.LIVE_RUNS_DIR) and the backtest commands' lock
+    (config.BACKTEST_LOCK_FILE) there too, so no test writes a run folder into
+    the checkout, or stops a backtest running in it; one keeps the hourly data pull off and points its lock, log and
     error file at each test's own tmp_path; and one points the live
     dashboard's files (its JSON log of
     reads, its kept daily prices and its server log) and the trade log it
@@ -132,6 +133,7 @@ Dependencies:
     the live-run lock's
     LIVE_RUN_LOCK_FILE, LIVE_RUN_LOCK_WAIT_SECONDS and
     LIVE_RUN_LOCK_POLL_SECONDS, the defaults server's LIVE_RUNS_DIR, the
+    backtest commands' BACKTEST_LOCK_FILE, the
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
     LIVE_DASHBOARD_LOG_FILE, the pair database's PAIR_DATA_FILE and
     PAIR_DATA_FILENAME, the models folder's MODELS_DIR and MODELS_DIRNAME,
@@ -640,7 +642,8 @@ def _isolate_live_runs(tmp_path, monkeypatch):
     tmp_path is not made here: run_lock.acquire() makes it, as it would the
     real one. config.LIVE_RUNS_DIR, where defaults_server keeps each run it
     starts, is read at call time too, so no test writes one into the
-    checkout's live_runs/.
+    checkout's live_runs/. So is config.BACKTEST_LOCK_FILE, which every
+    backtest command takes.
 
     Args:
         tmp_path (Path): pytest's per-test temporary directory.
@@ -651,6 +654,7 @@ def _isolate_live_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LIVE_RUN_LOCK_POLL_SECONDS", 0.01)
     monkeypatch.setattr(config, "LIVE_RUNS_DIR", tmp_path / "live_runs")
     monkeypatch.setattr(config, "SCHEDULER_LOCK_FILE", tmp_path / "lock" / "scheduler.lock")
+    monkeypatch.setattr(config, "BACKTEST_LOCK_FILE", tmp_path / "lock" / "backtest.lock")
 
 
 @pytest.fixture(autouse=True)

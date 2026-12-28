@@ -108,6 +108,9 @@
  "tests/test_model_page.py::TestLowerSections": 4.5,
  "tests/test_model_page.py::TestPage": 3.1,
  "tests/test_model_results.py::TestEachRule": 10.3,
+ "tests/test_new_models.py": 583.0,
+ "tests/test_new_models_refusals.py": 510.4,
+ "tests/test_new_models_update.py": 691.2,
  "tests/test_pair_page.py::TestBuild": 7.2,
  "tests/test_pair_page.py::TestIsolation": 2.7,
  "tests/test_pair_page.py::TestMovement": 2.1,
@@ -121,5 +124,6 @@
  "tests/test_strategy.py::TestForecastReadsTheMidSpread": 2.5,
  "tests/test_strategy.py::TestRepricedCostFitsTheBudget": 9.7,
  "tests/test_strategy.py::TestTimeSeriesKellyParity": 145.7,
- "tests/test_trader.py::TestV2IsTheOnlyOrderPath": 6.7
+ "tests/test_trader.py::TestV2IsTheOnlyOrderPath": 6.7,
+ "tests/test_training_versions.py": 30.0
 }
