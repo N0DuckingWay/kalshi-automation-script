@@ -171,6 +171,7 @@ The bar has 19 menus. Each offers the values the backtest tests, plus the value 
 - **Model rules** says which pairs the model may buy. "All pairs" is every pair it gives a chance. "My rules" keeps your own Spread band and Skip if closing within, and puts your saved values of both back. It does not keep your Tier floors, and the page says so in red when your saved settings use them. A red line also warns when your rules would leave no pair out. With no model there is only "All pairs".
 - **Per-category k** offers No, Yes (the saved table, or with none saved the latest backtest's `k_table.json`) and Yes (new table), the latest backtest's table where it differs. A new backtest never changes live trading until you pick its table and save.
   - At Yes nine settings are held at the values the table needs, `k` is kept but unused, and nothing is excluded. Size cap and Wait after a trade still apply, but their menus offer only the value they have. Pick No first to change them. Pair choice, Rebalance and Rebalance until stay free.
+  - Do not save a table measured before 2026-12-16: it was measured mostly on pairs the bot no longer buys, and nothing refuses it. The page shows the dates after "Built from".
   - The page shows the whole table when a proposal turns it on or changes it. In red it says what turning it off keeps, and that turning it on lifts a minimum price movement.
   - Picking No opens every menu again, but the held settings keep their fixed values until you change them.
 - **Pair choice** is "Widest gap" or "Highest expected return".
@@ -422,7 +423,7 @@ With rebalancing on, a run first trims each held pair that has grown past its Ke
 **While rebalancing is on, some changes of settings sell.** A lower size cap or a higher `k` makes Kelly sizes smaller, so the next run trims each held pair now above its new size, once its wait has passed, before it buys. This is so whether the change is a flag, a save or Confirm and trade.
 
 - A shorter wait after a trade can make those sales come sooner.
-- With per-category k or K by days, a higher `k` anywhere in the table does the same. Turning one of them off can also trim pairs it never trimmed. For per-category k, those are pairs whose series Kalshi's category listing lacks. For K by days, they are pairs whose days between deadlines cannot be read or are over 30.
+- With per-category k or K by days, a higher `k` anywhere in the table does the same. Turning one of them off can also trim pairs it never trimmed. For per-category k, those are pairs whose series Kalshi's category listing lacks. For K by days, they are pairs whose days between deadlines cannot be read or are over 30, and lone legs whose partner closed away from its deadline.
 - The trading page shows a red line, `with Rebalance yes, these settings can sell more of the held pairs: …`, before you save. That is the only warning for a saved change: later runs log none. A real-money run logs the same line as a WARNING only when its own flags make the change. Dry-run new settings first.
 
 Turn it on in this order:

@@ -210,7 +210,7 @@ How it works:
 What it costs and what it misses:
 
 - **Genuine pairs inside one series are refused too:** the group key holds the event title, so nearly every cross-event pair in one series matches the second test. That is a missed trade, never a wrong one. Ladders inside one event are not affected.
-- **Do not reuse a `k̂` or a per-category k table measured before 2026-12-14:** the event-title test then removed about two thirds of the backtest's pairs, so those figures partly describe pairs the bot no longer buys.
+- **Do not reuse a `k̂` or a per-category k table measured before 2026-12-16:** the event-title test then removed about two thirds of the backtest's pairs, so those figures partly describe pairs the bot no longer buys.
 - **One question listed by two different series still pairs.** See the [known residuals](#known-residuals-of-the-cumulative-deadline-rule).
 - **A ticker with no hyphen looks like its own series:** `KXTRUMPSAY26DEC28` does not read as `KXTRUMPSAY`, so the rule cannot see the match. The settled cache holds 554 such records.
 
