@@ -994,9 +994,35 @@ def test_a_refusal_after_training_that_made_no_new_file_does_not(folder, monkeyp
 def test_a_training_that_cannot_even_start_is_refused(folder, monkeypatch, error):
     monkeypatch.setattr(model_lab, "train_in_process", lambda *a, **k: (_ for _ in ()).throw(error))
     said = _refused(folder)
-    assert str(error) in said and "First delete" not in said
-    assert ("Once that is put right, run this again." if isinstance(error, OSError) else
-            "Run this again. If it stops the same way, a full backtest is needed: ") in said
+    assert str(error) in said
+    if isinstance(error, OSError):
+        assert said.endswith("Once that is put right, run this again.") and "elete" not in said
+    else:
+        assert said.endswith("Run this again. If it stops the same way, "
+                             f"{_full_after(FORECASTS)}")
+
+
+FORECASTS = f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}"
+COMMAND = "python3 -m kalshi_betting.backtest --start-date 2026-03-01"
+FULL_RUN = f"A full backtest is needed: {COMMAND}"
+
+
+def _deletion(*names: str) -> str:
+    """What the command says has to be deleted before a full backtest, and why."""
+    return (f"delete {backtest.join_names(list(names))}, since a full backtest could take a wrong "
+            "number from there. The trained model of each month is kept, so this adds only "
+            "minutes.")
+
+
+def _full_after(*names: str) -> str:
+    """The same with the full backtest, when that is only one of two things to do."""
+    return f"first {_deletion(*names)} Then run a full backtest: {COMMAND}"
+
+
+def _beside(name: str, beside: list[str], then: str) -> str:
+    """What the command says to do about files left beside a SQLite file."""
+    return (f"If another program has {name} open, close it, then run this again. If you still "
+            f"find {backtest.join_names(beside)} beside it, the file may be half changed: {then}")
 
 
 def _damage(path: Path, part: float = 1 / 3, kept: float = 1.0) -> None:
@@ -1015,9 +1041,6 @@ def no_training(monkeypatch):
     monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
 
 
-FORECASTS = f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}"
-
-
 @pytest.mark.parametrize("kept, says", [(0.5, "malformed"), (1.0, "their file is damaged")],
                          ids=["cut short", "one bad page"])
 def test_a_damaged_forecasts_file_has_to_be_deleted_first(folder, no_training, kept, says):
@@ -1030,7 +1053,7 @@ def test_a_damaged_forecasts_file_has_to_be_deleted_first(folder, no_training, k
     _damage(path, kept=kept)
     said = _refused(folder)
     assert says in said and "Run this again" not in said
-    assert f"First delete {FORECASTS}: it is damaged" in said and "A full backtest is needed: " in said
+    assert said.endswith(f"\nFirst {_deletion(FORECASTS)}\n{FULL_RUN}")
     # Doing the first half alone changes nothing about the second
     path.unlink()
     said = _refused(folder)
@@ -1054,15 +1077,26 @@ def test_a_damaged_file_is_found_before_anything_else_is_asked_for(folder, monke
     assert "Rebuild" not in said and "disk space" not in said and "un this again" not in said
 
 
-def test_a_damaged_forecasts_file_goes_first_when_the_command_has_to_run_again(folder, monkeypatch):
-    """An error none of the checks looks for says to try again, and the training would still fail."""
-    _damage(folder / FORECASTS)
+@pytest.mark.parametrize("beside, there, says", [
+    ((), True, f"Run this again. If it stops the same way, {_full_after(FORECASTS)}"),
+    ((), False, f"Run this again. If it stops the same way, a full backtest is needed: {COMMAND}"),
+    (("-journal",), True, _beside(
+        config.PAIR_DATA_FILENAME, ["pair_data.sqlite-journal"], _full_after(
+            config.PAIR_DATA_FILENAME, "pair_data.sqlite-journal", FORECASTS))),
+    (("-journal",), False, _beside(
+        config.PAIR_DATA_FILENAME, ["pair_data.sqlite-journal"], _full_after(
+            config.PAIR_DATA_FILENAME, "pair_data.sqlite-journal")))],
+    ids=["the forecasts", "nothing", "all of it", "the pair database"])
+def test_what_has_to_go_is_only_deleted_for_the_full_run(folder, monkeypatch, beside, there, says):
+    """An error none of the checks looks for says to try again first, which needs no file gone."""
     monkeypatch.setattr(nm, "load_saved_run", lambda *_: (_ for _ in ()).throw(
         RuntimeError("something odd")))
+    for suffix in beside:
+        (folder / f"{config.PAIR_DATA_FILENAME}{suffix}").write_bytes(bytes(512))
+    if not there:
+        (folder / FORECASTS).unlink()
     said = _refused(folder)
-    first, again = said.find(f"First delete {FORECASTS}: it is damaged"), said.find(
-        "Run this again. If it stops the same way, a full backtest is needed: ")
-    assert "something odd" in said and 0 < first < again
+    assert "something odd" in said and said.endswith(f"\n{says}")
 
 
 def test_a_mistyped_setting_never_asks_to_delete_the_forecasts(folder, monkeypatch):
@@ -1100,8 +1134,8 @@ def test_a_damaged_second_name_is_never_used(folder, monkeypatch, live):
     if live == "newer":
         _another_training(folder, folder / FORECASTS)
         said = _refused(folder)
-        assert "forecasts are gone" in said and "A full backtest is needed: " in said
-        assert "First delete" not in said
+        assert "forecasts are gone" in said
+        assert said.endswith(f"\nFirst {_deletion(FORECASTS)}\n{FULL_RUN}")
     else:
         fixture.give(monkeypatch, "neural_network")
         assert "Neural network retrained" in nm.run(DAY)
@@ -1133,7 +1167,7 @@ def test_a_forecasts_file_without_its_last_day_is_refused(folder):
         conn.execute("DELETE FROM meta WHERE key = 'data_through'")
     conn.close()
     said = _refused(folder)
-    assert "data_through" in said and "a full backtest is needed: " in said
+    assert "data_through" in said and "If it stops the same way, first delete " in said
 
 
 def test_a_second_name_that_holds_another_run_s_forecasts_is_replaced(folder, monkeypatch):
@@ -1264,12 +1298,11 @@ def _killed_while_changing(path: Path, sql: str, *, log: bool) -> list[str]:
     return beside
 
 
-def _advice(path: Path, beside: list[str], folder: Path, then: str = "run this again.") -> str:
-    """What the command says to do about files left beside a SQLite file."""
+def _advice(path: Path, beside: list[str], folder: Path) -> str:
+    """What the command says to do about files left beside one that holds forecasts."""
     name = str(path.relative_to(folder))
-    return (f"If another program has {name} open, close it, then run this again. If you still "
-            f"find {backtest.join_names(beside)} beside it, the file may be half changed: delete "
-            f"{backtest.join_names([name, *beside])}, then {then}")
+    return _beside(name, beside, f"delete {backtest.join_names([name, *beside])}, then run this "
+                                 "again.")
 
 
 HALF = "UPDATE forecasts SET p = p / 2 WHERE kind = 'xgboost'"
@@ -1386,7 +1419,7 @@ def test_forecasts_damaged_while_this_ran_have_to_be_deleted_first_too(folder, m
 
     monkeypatch.setattr(nm, "bring_up_to_date", stop)
     said = _refused(folder)
-    assert f"First delete {FORECASTS}: it is damaged" in said and "A full backtest is needed: " in said
+    assert said.endswith(f"\nFirst {_deletion(FORECASTS)}\n{FULL_RUN}")
 
 
 def test_a_change_to_the_pair_database_that_is_not_finished_is_waited_out(folder):
@@ -1417,8 +1450,10 @@ def test_a_full_run_is_only_asked_for_once_nothing_is_beside_the_pair_database(
         monkeypatch.setattr(nm, "load_saved_run", lambda *_: 1 / 0)
     names = [path.name + suffix for suffix in left]
     said = _refused(folder)
-    assert _advice(path, names, folder,
-                   "run a full backtest: python3 -m kalshi_betting.backtest") in said
+    says = "\n" + _beside(path.name, names, _full_after(path.name, *names, FORECASTS))
+    # Without a saved run nothing says which day to start from
+    assert said.endswith(says.removesuffix(" --start-date 2026-03-01")
+                         if why == "no saved run" else says)
     # It is never said without the files that have to go first
     assert "full backtest is needed" not in said
     with pytest.raises(pair_db.PairDataError, match="is not replaced"):
@@ -1434,8 +1469,9 @@ def test_a_full_run_is_only_asked_for_once_nothing_is_beside_the_pair_database(
 
 
 @pytest.mark.parametrize("change, then", [
-    ("BEGIN IMMEDIATE", "delete pair_data.sqlite and pair_data.sqlite-journal, then run a full "
-                        "backtest: python3 -m kalshi_betting.backtest --start-date 2026-03-01"),
+    ("BEGIN IMMEDIATE", _beside(
+        config.PAIR_DATA_FILENAME, ["pair_data.sqlite-journal"], _full_after(
+            config.PAIR_DATA_FILENAME, "pair_data.sqlite-journal", FORECASTS))),
     ("BEGIN EXCLUSIVE", "Wait for it to finish, then run this again.")],
     ids=["being changed", "locked"])
 def test_a_pair_database_in_use_when_the_training_starts_is_waited_for(
@@ -1487,18 +1523,105 @@ def test_a_training_that_fails_for_another_reason_says_what_to_do(folder, monkey
     assert _refused(folder).endswith("Once that is put right, run this again.")
 
 
-@pytest.mark.parametrize("damaged", [True, False], ids=["damaged", "other numbers"])
+@pytest.mark.parametrize("wrong, says", [
+    ("damaged", "The pair database is damaged."), ("an hour", "though it was not built again"),
+    ("an early hour", "or in the pair database is wrong"), ("the months", "on other months now")])
 def test_a_pair_database_that_cannot_be_trusted_is_deleted_before_the_full_run(
-        folder, monkeypatch, damaged):
+        folder, monkeypatch, wrong, says):
     """A full backtest that cannot build it again goes on with the old one, and trains on it."""
-    if damaged:
+    if wrong == "damaged":
         _damage(folder / config.PAIR_DATA_FILENAME, 0.9)
-    else:
+    elif wrong == "an hour":
         monkeypatch.setattr(model_lab, "same_hours_differ", lambda *_: True)
+    elif wrong == "the months":
+        monkeypatch.setattr(config, "MODEL_MIN_TRAIN_PAIRS", 60)
+    else:
+        # Before the first month with forecasts, so no forecasts file says what it was
+        conn = sqlite3.connect(folder / config.PAIR_DATA_FILENAME)
+        with conn:
+            assert conn.execute(
+                f"UPDATE snapshots SET {model_lab._GAP_COLUMN} = 40 * {model_lab._GAP_COLUMN} "
+                "WHERE (pair_id, ts) = (SELECT s.pair_id, s.ts FROM snapshots s JOIN pairs p USING "
+                f"(pair_id) WHERE p.impossible = 0 AND s.{model_lab._BUYABLE_COLUMN} = 1 AND "
+                f"s.{model_lab._GAP_COLUMN} > 0 ORDER BY s.ts LIMIT 1)").rowcount == 1
+        conn.close()
     said = _refused(folder)
-    assert ("Delete pair_data.sqlite before the full backtest, which would use the old one if it "
-            "could not build it again.") in said
-    assert "A full backtest is needed: " in said
+    assert says in said
+    assert f"\nFirst {_deletion(config.PAIR_DATA_FILENAME, FORECASTS)}\n{FULL_RUN}" in said
+
+
+@pytest.mark.parametrize("kind, wrong, scored", [
+    # A model whose scores changed too would count as trained again
+    ("logit", 0.25, 0), ("random_forest", 0.25, 0), ("logit", 2.0, 1)],
+    ids=["the model checked first", "another", "no share at all"])
+def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_advice(folder, monkeypatch, kind,
+                                                                     wrong, scored):
+    """SQLite sees nothing wrong with it, and every training copies what it need not work out."""
+    path = folder / FORECASTS
+
+    def forecasts():
+        """Every forecast in the file."""
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute("SELECT kind, ticker_a, ticker_b, ts, p FROM forecasts "
+                                "WHERE kind != 'neural_network' ORDER BY 1, 2, 3, 4").fetchall()
+        finally:
+            conn.close()
+
+    right = forecasts()
+    conn = sqlite3.connect(path)
+    with conn:
+        # In the weekly hours the replays buy in
+        conn.execute("UPDATE forecasts SET p = ? WHERE kind = ? AND (ticker_a, ticker_b, ts) IN "
+                     "(SELECT ticker_a, ticker_b, ts FROM test_rows WHERE monday = 1 AND test = ?)",
+                     (wrong, kind, scored))
+    conn.close()
+    assert not nm._damaged(path)
+    fixture.give(monkeypatch, "neural_network")
+    said = _refused(folder)
+    assert f"{FORECASTS}, since a full backtest could take a wrong number" in said
+    # The training a full backtest makes: without the deletion first, then after it
+    for gone in (False, True):
+        if gone:
+            path.unlink()
+        model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR, log_file=config.MODEL_LAB_LOG_FILE)
+        assert (forecasts() == right) == gone
+
+
+@pytest.mark.parametrize("name, look", [(config.PAIR_DATA_FILENAME, (pair_db, "files_beside")),
+                                        (FORECASTS, (nm, "_unfinished"))],
+                         ids=["pair database", "forecasts"])
+def test_a_journal_that_goes_while_the_message_is_written_does_not_stop_it(folder, monkeypatch,
+                                                                           name, look):
+    """Another program makes and deletes one many times a second while it writes."""
+    path = folder / name
+    journal, real = path.with_name(f"{path.name}-journal"), getattr(*look)
+    journal.write_bytes(bytes(512))
+
+    def once(target):
+        """What the real look finds, with the journal gone right after it."""
+        found = real(target)
+        if target == path:
+            journal.unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(*look, once)
+    said = str(nm._with_advice(nm.Refused("Something is wrong."), None, False, []))
+    if path.name == config.PAIR_DATA_FILENAME:
+        assert "If you still find pair_data.sqlite-journal beside it" in said
+    else:
+        assert said.endswith(f"\nFirst {_deletion(FORECASTS)}\n{FULL_RUN}")
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["nothing beside it", "a journal beside it"])
+def test_a_message_that_says_itself_what_to_delete_is_not_told_twice(folder, beside):
+    path = folder / FORECASTS
+    if beside:
+        path.with_name(f"{path.name}-journal").write_bytes(bytes(512))
+    said = str(nm._with_advice(nm.Refused(
+        f"Delete {backtest.join_names(nm._with_files_beside(path))}, then run this again.",
+        nm.FIX_NOTHING), None, False, []))
+    assert said.count("elete") == 1 and said.count("run this again") == 1
 
 
 # ── Settings that change more of the results than the models ──────────────────
@@ -1525,9 +1648,6 @@ def _without_its_settings(folder: Path) -> None:
     with conn:
         assert conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'").rowcount == 2
     conn.close()
-
-
-FULL_RUN = "A full backtest is needed: python3 -m kalshi_betting.backtest --start-date 2026-03-01"
 
 
 def test_another_least_life_is_refused_before_anything_is_trained(least_life, monkeypatch):

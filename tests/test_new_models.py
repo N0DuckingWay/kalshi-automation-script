@@ -878,7 +878,9 @@ def test_results_that_cannot_be_reproduced_are_refused(folder, monkeypatch):
     monkeypatch.setattr(backtester, "model_interval_discount", config.model_interval_discount,
                         raising=False)
     refused = _refusal(folder)
-    assert "cannot be reproduced" in str(refused) and "Logit" in str(refused)
+    assert str(refused).startswith("The Logit model's results came out differently than in the "
+                                   "saved backtest (")
+    assert "That happens when the code behind them was changed" in str(refused)
     assert refused.fix == nm.FIX_FULL_RUN
 
 

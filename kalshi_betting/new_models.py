@@ -96,18 +96,21 @@ class Refused(Exception):
             FIX_CAUSE (a full backtest would stop at the same thing: put
             right what the message names, then try again) or FIX_NOTHING
             (the message itself says what to do).
+        pair_data (bool): Whether a number in the pair database may be
+            wrong, so a full backtest must not start from it.
     """
 
-    def __init__(self, reason: str, fix: str = FIX_FULL_RUN) -> None:
+    def __init__(self, reason: str, fix: str = FIX_FULL_RUN, *, pair_data: bool = False) -> None:
         """
         Say why, in one or two plain sentences.
 
         Args:
             reason (str): Why, for the person who ran the command.
             fix (str): One of the FIX_ values above.
+            pair_data (bool): Keyword-only. As above.
         """
         super().__init__(reason)
-        self.fix = fix
+        self.fix, self.pair_data = fix, pair_data
 
 
 # ── The saved run ──────────────────────────────────────────────────────────────
@@ -680,18 +683,18 @@ def _damaged(path: Path) -> bool:
         return True
 
 
-def _with_files_beside(path: Path) -> str:
+def _with_files_beside(path: Path) -> list[str]:
     """
-    Name a SQLite file and every file SQLite left beside it, for a message that says to delete it.
+    Name a SQLite file and every file SQLite left beside it, for a message that says to delete them.
 
     Args:
         path (Path): The file; it need not exist.
 
     Returns:
-        str: Such as "models/predictions.sqlite and predictions.sqlite-journal".
+        list[str]: Such as "models/predictions.sqlite" and "predictions.sqlite-journal".
     """
-    return backtest.join_names([os.path.relpath(path, backtest.PROJECT_ROOT),
-                                *(side.name for side in pair_db.files_beside(path))])
+    return [os.path.relpath(path, backtest.PROJECT_ROOT),
+            *(side.name for side in pair_db.files_beside(path))]
 
 
 def _unfinished(forecasts: Path) -> bool:
@@ -1180,20 +1183,25 @@ def _not_the_saved_results(where: str, otherwise: str) -> Refused:
     """
     Refuse for results that came out differently than the full run saved them.
 
+    A wrong number in a file does that too, and nothing here can tell which
+    it was: SQLite's own check looks at no number.
+
     Args:
         where (str): Where they first differ (results_difference).
-        otherwise (str): The reason, unless they differ in what depends on
-            one of _SHARED_SETTINGS.
+        otherwise (str): What to say of them, in a whole sentence, unless they
+            differ in what depends on one of _SHARED_SETTINGS.
 
     Returns:
         Refused: The refusal.
     """
+    wrong = "when a number in the saved forecasts or in the pair database is wrong"
     for setting, (what, place) in _SHARED_SETTINGS.items():
         if place.match(where):
             return Refused(f"{what} came out differently than in the saved backtest. That happens "
-                           f"when {setting} was changed, and when the code behind it or a number "
-                           "in the pair database was.")
-    return Refused(otherwise)
+                           f"when {setting} was changed, when the code behind it was, and {wrong}.",
+                           pair_data=True)
+    return Refused(f"{otherwise} That happens when the code behind them was changed, and {wrong}.",
+                   pair_data=True)
 
 
 def kind_to_check(saved: SavedRun) -> str:
@@ -1250,8 +1258,8 @@ def check_same_results(saved: SavedRun, pairs: Pairs, forecasts: Path, kind: str
     where = results_difference(saved.models, again, (kind,))
     if where:
         raise _not_the_saved_results(
-            where, f"The saved results cannot be reproduced with today's code: the "
-                   f"{config.MODEL_NAMES[kind]} model came out differently ({where}).")
+            where, f"The {config.MODEL_NAMES[kind]} model's results came out differently than in "
+                   f"the saved backtest ({where}).")
 
 
 # ── Check 3: the same page code ────────────────────────────────────────────────
@@ -1465,23 +1473,6 @@ class Update:
     sweep: backtester.BacktestSweep
 
 
-def _bad_pair_data(why: str) -> Refused:
-    """
-    Refuse for a pair database whose numbers may be wrong.
-
-    A full backtest builds it again, but goes on with the old one when it
-    cannot, and would then train on those numbers.
-
-    Args:
-        why (str): What is wrong with it, in whole sentences.
-
-    Returns:
-        Refused: The refusal, which says to delete it before the full backtest.
-    """
-    return Refused(f"{why} Delete {_with_files_beside(config.PAIR_DATA_FILE)} before the full "
-                   "backtest, which would use the old one if it could not build it again.")
-
-
 def _not_trained(why: str) -> Refused:
     """
     Refuse for models that did not train.
@@ -1509,7 +1500,7 @@ def _not_trained(why: str) -> Refused:
     except sqlite3.Error as exc:
         fix = _unreadable("The pair database", exc).fix
     if _damaged(path):
-        return _bad_pair_data(f"{why} The pair database is damaged.")
+        return Refused(f"{why} The pair database is damaged.", pair_data=True)
     return Refused(why, fix)
 
 
@@ -1555,7 +1546,8 @@ def train_again(checked: Checked) -> model_lab.TrainingRun:
     months = tuple(sorted({start for start, _ in models.views}))
     if (run.data_through, run.first_month, tuple(run.tested_months)) != (
             models.data_through, models.first_month, months):
-        raise Refused("The models are tested on other months now than in the saved backtest.")
+        raise Refused("The models are tested on other months now than in the saved backtest.",
+                      pair_data=True)
     return run
 
 
@@ -1581,9 +1573,9 @@ def check_same_numbers(before: Path, after: Path) -> None:
     except (model_lab.ModelLabError, sqlite3.Error) as exc:
         raise _unreadable("The models' forecasts", exc) from exc
     if differ:
-        raise _bad_pair_data("The pair database holds other numbers than when the saved backtest's "
-                             "models were trained, though it was not built again, so it may be "
-                             "damaged.")
+        raise Refused("The pair database holds other numbers than the saved forecasts say it held, "
+                      "though it was not built again. So a number in one of the two is wrong.",
+                      pair_data=True)
 
 
 def check_last_training(forecasts: Path, trained: Mapping[str, tuple[str, str]]) -> None:
@@ -1673,8 +1665,8 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
     where = results_difference(before, after, same)
     if where:
         raise _not_the_saved_results(
-            where, f"The results of a model that did not change came out differently ({where}), "
-                   "so the saved results cannot be reproduced with today's code.")
+            where, "The results of a model that did not change came out differently than in the "
+                   f"saved backtest ({where}).")
     # Everything else is the saved run's own, K by days' four results among it
     return Update(changed=changed, sweep=replace(sweep, models=after, ranking_replays=ranking))
 
@@ -2129,7 +2121,7 @@ def _unlisted_models(saved: SavedRun) -> list[str]:
             and newest[kind].digest not in shown and newest[kind].trained_at > ran]
 
 
-def _close_or_delete(path: Path, then: str) -> str:
+def _close_or_delete(names: Sequence[str], then: str) -> str:
     """
     Say what to do about the files another program left beside a SQLite file.
 
@@ -2138,16 +2130,16 @@ def _close_or_delete(path: Path, then: str) -> str:
     hold half of its change.
 
     Args:
-        path (Path): The file.
-        then (str): What to do once all of them are deleted.
+        names (Sequence[str]): The file, then what is beside it: one name or
+            more (_with_files_beside).
+        then (str): What to do when they are still there.
 
     Returns:
         str: The sentences.
     """
-    left = backtest.join_names([side.name for side in pair_db.files_beside(path)])
-    return (f"If another program has {os.path.relpath(path, backtest.PROJECT_ROOT)} open, close "
-            f"it, then run this again. If you still find {left} beside it, the file may be half "
-            f"changed: delete {_with_files_beside(path)}, then {then}")
+    file, *left = names
+    return (f"If another program has {file} open, close it, then run this again. If you still "
+            f"find {backtest.join_names(left)} beside it, the file may be half changed: {then}")
 
 
 def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
@@ -2165,36 +2157,45 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
     Returns:
         Refused: The whole message.
     """
-    command = "python3 -m kalshi_betting.backtest"
-    start = ""
+    command = full = "python3 -m kalshi_betting.backtest"
     with (contextlib.suppress(OSError, EOFError, zlib.error, ValueError, LookupError, TypeError),
           gzip.open(backtest.PROJECT_ROOT / config.BACKTEST_SWEEP_FILENAME, "rb") as handle):
         # The run's first line, whose date can be read even when the run itself cannot be used
         header = json.loads(handle.readline(config.BACKTEST_SWEEP_HEADER_MAX_BYTES))
-        start = f" --start-date {date.fromisoformat(header['start_date'])}"
+        full += f" --start-date {date.fromisoformat(header['start_date'])}"
     parts = [str(refused), " ".join([*done, "Nothing else was changed."]) if done
              else "No saved results or pages were changed."]
+    work = backtest.PROJECT_ROOT / config.NEW_MODELS_DIRNAME
     live = config.MODELS_DIR / config.MODEL_PREDICTIONS_FILENAME
-    unfinished = [path for path in (backtest.PROJECT_ROOT / config.NEW_MODELS_DIRNAME
-                                    / _FORECASTS_NAME, live) if _unfinished(path)]
-    full = refused.fix in (FIX_FULL_RUN, FIX_AGAIN)
-    if full and not unfinished and _damaged(live):
-        # A full backtest would go on without any model when its training stops there
-        parts.append(f"First delete {_with_files_beside(live)}: it is damaged, and a training "
-                     "that starts from a copy of it fails.")
+    # Listed once each: what is beside a file can be gone a moment later. FIX_NOTHING says itself
+    # what to delete
+    unfinished = [names for path in (work / _FORECASTS_NAME, live)
+                  if refused.fix != FIX_NOTHING and _unfinished(path)
+                  and len(names := _with_files_beside(path)) > 1]
+    pair_data = _with_files_beside(config.PAIR_DATA_FILE)
+    # A full backtest copies forecasts from the old file, and trains on the old pair database when
+    # it cannot build a new one. It would not notice one wrong number in either
+    old = [*(pair_data if refused.pair_data or len(pair_data) > 1 else ()),
+           *(_with_files_beside(live) if live.exists() else ())]
+    delete = (f"delete {backtest.join_names(old)}, since a full backtest could take a wrong number "
+              "from there. The trained model of each month is kept, so this adds only minutes."
+              if old else "")
+    # What to do when running this again does not help
+    last = (f"first {delete} Then run a full backtest: {full}" if delete
+            else f"a full backtest is needed: {full}")
     if unfinished:
         # First, whatever else is wrong: SQLite would read these files into the new forecasts that
         # every training puts there, a full backtest's too. The next start says what is left to do
-        parts.append(_close_or_delete(unfinished[0], "run this again."))
-    elif full and pair_db.files_beside(config.PAIR_DATA_FILE):
+        parts.append(_close_or_delete(unfinished[0], f"delete {backtest.join_names(unfinished[0])}, "
+                                                     "then run this again."))
+    elif refused.fix in (FIX_FULL_RUN, FIX_AGAIN) and len(pair_data) > 1:
         # A full backtest can neither replace the database then nor train from it
-        parts.append(_close_or_delete(config.PAIR_DATA_FILE,
-                                      f"run a full backtest: {command}{start}"))
+        parts.append(_close_or_delete(pair_data, last))
     elif refused.fix == FIX_FULL_RUN:
-        parts.append(f"A full backtest is needed: {command}{start}")
+        parts += [f"First {delete}"] if delete else []
+        parts.append(f"A full backtest is needed: {full}")
     elif refused.fix == FIX_AGAIN:
-        parts.append("Run this again. If it stops the same way, a full backtest is needed: "
-                     f"{command}{start}")
+        parts.append(f"Run this again. If it stops the same way, {last}")
     elif refused.fix == FIX_REBUILD:
         # A name added to a list since is the one difference that is safe to accept
         added = saved is not None and saved.since != CodeSince()
@@ -2257,13 +2258,13 @@ def run(today: date | None = None) -> str:
             # Only now that its own reader took it: opening a file in SQLite's write-ahead form
             # leaves files beside it, and a rebuild of the database refuses those
             if _damaged(config.PAIR_DATA_FILE):
-                raise _bad_pair_data("The pair database is damaged.")
+                raise Refused("The pair database is damaged.", pair_data=True)
             if live in damaged:
                 # Only the second name holds the saved run's then, so deleting this one is safe
-                raise Refused(f"Delete {_with_files_beside(live)}, then run this again: it is "
-                              "damaged, and a training that starts from a copy of it fails. The "
-                              "saved backtest's own forecasts are safe in another file.",
-                              FIX_NOTHING)
+                raise Refused(f"Delete {backtest.join_names(_with_files_beside(live))}, then run "
+                              "this again: it is damaged, and a training that starts from a copy "
+                              "of it fails. The saved backtest's own forecasts are safe in "
+                              "another file.", FIX_NOTHING)
             refuse_unfinished_builds(saved_file, root / config.DASHBOARD_FILENAME, builds)
             free = shutil.disk_usage(root).free / 1e9
             if free < config.NEW_MODELS_MIN_FREE_GB:
