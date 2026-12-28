@@ -502,7 +502,7 @@ SHAP_LEAD = ("One dot is one hour of one pair. Right of the line, the column pus
              "top. Each chart has its own scale.")
 SHAP_COLOURS = ("Low value of the column", "High value", "No value")
 SHAP_AXIS = "Push on the forecast (points)"
-SHAP_HOVER = "Value %{customdata}<br>Push %{x:+.1f} pts<extra></extra>"
+SHAP_HOVER = "Value %{customdata}<br>Push %{x:.1f} pts<extra></extra>"
 SHAP_ROWS = ("Rest the pointer on a row to see what its column means. Contract A has the earlier "
              "deadline, contract B the later. A price is halfway between the best offers to buy "
              "and to sell. In a formula, ln is the natural logarithm.")
@@ -644,7 +644,7 @@ _CHART_HEIGHT = 380
 # A dot chart: the height of one input column's row and of everything else, in
 # pixels, how many slices of the width dots are stacked in, and how far from its
 # row's middle a dot may sit, as a share of the row
-_SWARM_ROW, _SWARM_REST, _SWARM_SLICES, _SWARM_REACH = 23, 64, 90, 0.42
+_SWARM_ROW, _SWARM_REST, _SWARM_SLICES, _SWARM_REACH = 23, 88, 90, 0.42
 # A dot's colour, from the column's lowest values to its highest, as SHAP charts
 # are usually drawn, and grey where the row has no value
 _SWARM_COLOURS = ((0.0, "#257de0"), (0.5, "#9a5bb5"), (1.0, "#ec4647"))
@@ -711,6 +711,8 @@ summary { cursor: pointer; font-size: 14px; line-height: 1.4; }
 .tip p { font-size: 13px; margin: 4px 0 0 0; }
 td.num { white-space: nowrap; }
 .tight th, .tight td { padding: 5px 7px; font-size: 13px; }
+/* A column's name stands clear of the figures of the model before it */
+.wide.tight td:not(.num), .wide.tight tr + tr th:not(.num) { padding-left: 18px; }
 button.link { background: none; border: 0; padding: 0; font: inherit; font-size: 14px;
               color: #0b57d0; text-decoration: underline; cursor: pointer; }
 dialog { width: min(96vw, 1500px); max-height: 90vh; padding: 0; border: 1px solid #9e9e9e;
@@ -3036,7 +3038,8 @@ def _swarm_chart(go: Any, kind: str, columns: tuple) -> str:
                   x_axis={"title": {"text": SHAP_AXIS}, "zeroline": True, "zerolinewidth": 1,
                           "zerolinecolor": "#7a7a7a"},
                   height=_SWARM_ROW * len(columns) + _SWARM_REST,
-                  layout={"margin": {"l": 8, "r": 8, "t": 4, "b": 44}, "hovermode": "closest",
+                  # The top margin keeps Plotly's buttons off the first row's dots
+                  layout={"margin": {"l": 8, "r": 8, "t": 28, "b": 44}, "hovermode": "closest",
                           "font": {"color": _INK, "size": 11}})
 
 

@@ -1370,6 +1370,8 @@ class TestLowerSections:
         assert coloured["x"] == [round(push * 100, 2) for value, push in dots if value is not None]
         assert coloured["name"] == name and coloured["marker"]["color"][0] == 0.0
         assert layout["yaxis"]["ticktext"] == [column for column, _ in results.shap["logit"]]
+        # Plotly shows the raw figure for a format that asks for a plus sign
+        assert "%{x:.1f} pts" in coloured["hovertemplate"]
         # No model with SHAP values: no row, and everything below it still there
         results.shap = {}
         section = _section(_build(tmp_path / "x.html", results), "inputs")
