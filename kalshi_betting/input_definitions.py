@@ -29,7 +29,7 @@ _A, _B = "the earlier contract (A)", "the later contract (B)"
 # What a column's name ends in -> the time it looks back over, and when that began
 _PERIODS = {"1h": ("the last hour", "an hour ago"), "1d": ("the last day", "a day ago"),
             "1w": ("the last 7 days", "7 days ago"), "1m": ("the last 30 days", "30 days ago"),
-            "longest": ("the longest time prices are known for, up to 30 days", "at its start")}
+            "longest": ("the longest time known, up to 30 days", "at its start")}
 _LOG = "Counted so that going from 10 to 100 is about as big a step as from 100 to 1,000."
 _YES_NO = "1 = yes, 0 = no."
 
@@ -44,11 +44,14 @@ def _single_columns() -> dict[str, tuple[str, str]]:
     least = config.MODEL_RESHAPE_LEAST_PRICE
     kept = f"kept between {least:.1%} and {1 - least:.1%}"
     pull = config.MODEL_RESHAPE_SCORE_PULL
+    # Kalshi's price records store no offer to buy YES as this much (pair_features' gate_mid)
+    cent = f"{round(100 * (1 - config.PAIR_FEATURE_QUOTE_RANGE[1]))} cent"
     return {
         "price_odds": (
             "The chance that the pair pays, going by Kalshi's prices. 0 means 50%, above 0 more. "
             "Stretched near 0% and 100%, where a small move means more.",
-            f"ln(c ÷ (1 − c)), where c = 1 − (price of B − price of A), {kept}"),
+            "ln(c ÷ (1 − c)), where c = 1 − (price of B − price of A), a missing bid counting as "
+            f"{cent}, {kept}"),
         "a_price_odds": (
             f"The price of {_A}: the market's chance that the event happens by the first deadline. "
             "0 means 50%, above 0 more. Stretched near 0% and 100%.",
@@ -59,8 +62,8 @@ def _single_columns() -> dict[str, tuple[str, str]]:
             "equally likely on every day left. Above 0: the days between the two deadlines are "
             "priced as unusually likely.",
             "(B − A) − [1 − (1 − A)^(1 + time between the deadlines ÷ time to A's) − A], where A "
-            "and B are the prices and A's time counts as at least "
-            f"{config.MODEL_RESHAPE_LEAST_HOURS} hours"),
+            f"and B are the prices, a missing bid counts as {cent} in B − A and as $0 in the rest, "
+            f"and A's time counts as at least {config.MODEL_RESHAPE_LEAST_HOURS} hours"),
         "gap_days": ("How many days apart the two deadlines are.", ""),
         "b_turnover": (
             f"How much {_B} traded over the last 7 days, next to how many contracts people hold. "
@@ -96,7 +99,7 @@ def _single_columns() -> dict[str, tuple[str, str]]:
             "between the two deadlines are priced as likelier than the days before and after.",
             "(B − A) − (1 − A) × (1 − e^(−pace × days between the deadlines)), where pace is the "
             "average of −ln(1 − A) ÷ (days to A's deadline) and ln((1 − B) ÷ (1 − C)) ÷ (days from "
-            "B's deadline to C's), the second at least 0"),
+            f"B's deadline to C's), the second at least 0, and a missing bid counts as {cent}"),
         "open_interest_diff_pct": (
             "Which contract people hold more of. Above 0: the later one (B); below 0: the earlier "
             "one (A). 200 means only B is held, −200 only A.",
@@ -164,17 +167,24 @@ def _period_columns() -> dict[str, tuple[str, str]]:
             "200 × |B − A| ÷ (B + A), where A and B are the contracts traded")
     for end in ("1h", "1d", "1w", "longest"):
         period, then = _PERIODS[end]
+        # With no bid now, ReshapedInputs takes A as having had none then either, but for so
+        # short a time as an hour it says nothing
+        no_bid = ("Empty when nobody is offering to buy A now." if end == "1h" else
+                  "When nobody is offering to buy A now, only its asking prices are compared.")
         told[f"a_price_move_{end}"] = (
             f"How far the price of {_A} moved over {period}. Above 0: it rose. A move near 0% or "
-            "100% counts for more than the same move near 50%.",
-            f"ln(p ÷ (1 − p)) now − the same {then}, where p is the price of A, {kept}")
+            f"100% counts for more. {no_bid}",
+            f"ln(p ÷ (1 − p)) now − the same {then}, where p is the price of A, a missing bid "
+            f"counting as $0, {kept}")
         told[f"price_move_{end}"] = (
             f"How far the chance that the pair pays, going by Kalshi's prices, moved over {period}. "
-            "Above 0: it rose. A move near 0% or 100% counts for more.",
-            f"ln(c ÷ (1 − c)) now − the same {then}, where c = 1 − (price of B − price of A), {kept}")
+            f"Above 0: it rose. A move near 0% or 100% counts for more. {no_bid}",
+            f"ln(c ÷ (1 − c)) now − the same {then}, where c = 1 − (price of B − price of A), a "
+            f"missing bid counting as $0, {kept}")
         told[f"width_move_{end}"] = (
-            f"Whether {_B} became costlier to trade than {_A} over {period}, in dollars. Above 0: "
-            "the gap between its buying and selling prices grew more than A's.",
+            f"How much more the gap between buying and selling prices grew on {_B} than on {_A} "
+            f"over {period}, in dollars. Below 0: B's grew less. Empty when either had nobody "
+            "offering to buy it, now or then.",
             f"(width of B − width of A) now − the same {then}, where width = YES ask − YES bid")
     return told
 

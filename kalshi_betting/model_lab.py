@@ -215,7 +215,7 @@ import sys
 import time
 import traceback
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -3426,15 +3426,15 @@ def _importance(shares: tuple[tuple[str, float], ...], constants: _Constants
 
 
 def _reads_its_columns(model: Any, training: _TrainingSet, constants: _Constants
-                       ) -> tuple[np.ndarray, Callable[[np.ndarray], input_effects.Forecast]]:
+                       ) -> tuple[np.ndarray, input_effects.Forecast]:
     """
     Give a final model's training rows in the columns the Models page names, and its forecast from them.
 
     A model that reshapes its inputs does so in its first step. That step is
     done here once and then left out, so that moving a column moves what the
     rest of the model reads. Calibration, or a last step, still follows. A
-    model that starts from Kalshi's price keeps each row's own price, whatever
-    its columns are moved to.
+    model that starts from Kalshi's price reads that price from its column too
+    (price_odds), so moving the column moves where the forecast starts.
 
     Args:
         model (Any): The fitted model.
@@ -3442,11 +3442,11 @@ def _reads_its_columns(model: Any, training: _TrainingSet, constants: _Constants
         constants (_Constants): The run's constants.
 
     Returns:
-        tuple: The rows, and a function that takes the places of some of them
-            and gives the forecast for rows made from those.
+        tuple[np.ndarray, input_effects.Forecast]: The rows, and the model's
+            forecast for rows of those columns.
     """
     if not constants.reshaped_inputs:
-        return training.inputs, lambda places: lambda rows, _: _forecast(model, rows)
+        return training.inputs, lambda rows: _forecast(model, rows)
     from sklearn.calibration import CalibratedClassifierCV
     from sklearn.frozen import FrozenEstimator
 
@@ -3456,23 +3456,23 @@ def _reads_its_columns(model: Any, training: _TrainingSet, constants: _Constants
     if isinstance(model, model_wrappers.LastStepModel):
         inner = copy.copy(model)
         inner.model = rest
-        prices = model.price_odds(training.inputs)
+        # price_odds is all the first step leaves of the price gap: the starting price is
+        # worked out from the gap it says
+        inner.columns = (model_wrappers.GAP_COLUMN,)
+        place = _reshaped_names(training.plan.columns).index("price_odds")
 
-        def after_last_step(places: np.ndarray) -> input_effects.Forecast:
-            """Forecast rows made from these, each starting from its own row's price."""
-            def forecast(rows: np.ndarray, which: np.ndarray) -> np.ndarray:
-                """One batch of rows, and which of the places each was made from."""
-                price = prices[places[which]]
-                return model_wrappers.chance_of(model_wrappers.last_step(
-                    price, inner.own_odds(rows, price), inner.level_, inner.share_))
-            return forecast
+        def after_last_step(rows: np.ndarray) -> np.ndarray:
+            """Forecast rows of the reshaped columns, the last step included."""
+            price = inner.price_odds(model_wrappers.chance_of(-rows[:, [place]]))
+            return model_wrappers.chance_of(model_wrappers.last_step(
+                price, inner.own_odds(rows, price), inner.level_, inner.share_))
         return inputs, after_last_step
     inner = rest
     if isinstance(model, CalibratedClassifierCV):
         # The one fitted calibration, on the model without its first step
         inner = copy.copy(model.calibrated_classifiers_[0])
         inner.estimator = FrozenEstimator(rest)
-    return inputs, lambda places: lambda rows, _: _forecast(inner, rows)
+    return inputs, lambda rows: _forecast(inner, rows)
 
 
 def _effects_method(constants: _Constants) -> str:
@@ -3507,10 +3507,14 @@ def _input_effects(shares: tuple[tuple[str, float], ...], model: Any, training: 
     Returns:
         tuple[tuple, tuple]: The backtester's ModelResults.input_effects and
             ModelResults.shap entries for this model.
+
+    Raises:
+        ValueError: If the model gave a forecast that is not a number, which
+            the results have no place for.
     """
     columns = (_reshaped_names(training.plan.columns) if constants.reshaped_inputs
                else training.plan.columns)
-    inputs, forecast_from = _reads_its_columns(model, training, constants)
+    inputs, forecast = _reads_its_columns(model, training, constants)
     # How far each column usually strays from its average, and which move together
     spreads, correlations = input_effects.spreads_and_correlations(inputs)
     rng = np.random.default_rng(constants.seed)
@@ -3519,11 +3523,12 @@ def _input_effects(shares: tuple[tuple[str, float], ...], model: Any, training: 
     rows = inputs[places]
     # Each column moved up by one standard deviation, alone and with the others
     moved = dict(zip(columns, input_effects.average_effects(
-        forecast_from(places), rows, spreads, correlations), strict=True))
+        forecast, rows, spreads, correlations), strict=True))
     told = np.sort(rng.choice(len(rows), min(constants.shap_rows, len(rows)), replace=False))
     # What each column pushed each of these rows' forecasts by
-    pushes = input_effects.shap_values(forecast_from(places[told]), rows[told], rows,
-                                       constants.shap_walks, rng)
+    pushes = input_effects.shap_values(forecast, rows[told], rows, constants.shap_walks, rng)
+    if not np.isfinite(pushes).all():
+        raise ValueError("the model gave a forecast that is not a number")
     size = np.abs(pushes).mean(axis=0)
     top = sorted(range(len(columns)), key=lambda place: (-size[place], place))
     shap = tuple(
@@ -4474,7 +4479,7 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
     try:
         meta = dict(conn.execute("SELECT key, value FROM meta"))
         finals = {row[0]: row[1:] for row in conn.execute(
-            "SELECT kind, file, digest, trained_at, data_through, importance FROM finals")}
+            "SELECT kind, file, digest, trained_at, data_through, importance, key FROM finals")}
         parts: dict[str, dict] = {name: {} for name in (
             "entry_check", "calibration", "importance", "history", "month_checks",
             "input_effects", "shap")}
@@ -4492,7 +4497,7 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             tested = tuple(records)
             history, slices, _pooled, _hours = _history_and_calibration(
                 conn, kind, list(tested), records, constants)
-            file, digest, stamp, through, importance = finals[kind]
+            file, digest, stamp, through, importance, key = finals[kind]
             parts["history"][kind] = history
             if slices:
                 parts["calibration"][kind] = slices
@@ -4500,7 +4505,8 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             if columns:
                 parts["importance"][kind] = columns
             kept = _read_effects(conn, kind)
-            if kept is not None:
+            # The file still holds an older model's when measuring this one failed
+            if kept is not None and kept[0] == key:
                 parts["input_effects"][kind], parts["shap"][kind] = kept[2:]
             parts["entry_check"][kind] = _entry_check(conn, kind)
             parts["month_checks"][kind] = _month_checks(conn, kind)

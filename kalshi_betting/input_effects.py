@@ -19,17 +19,14 @@ Dependencies:
     trading path imports it.
 
 Notes:
-    - A forecast function takes rows and, for each, the number of the sampled
-      row it was made from (Forecast), since a model can need a fact of the
-      original row that its input columns do not hold.
     - An empty value stays empty when its column moves.
 """
 from collections.abc import Callable
 
 import numpy as np
 
-# Rows of input columns, and the sampled row each was made from -> each row's chance of paying
-Forecast = Callable[[np.ndarray, np.ndarray], np.ndarray]
+# Rows of input columns -> each row's chance of paying
+Forecast = Callable[[np.ndarray], np.ndarray]
 
 
 def spreads_and_correlations(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -88,7 +85,7 @@ def average_effects(forecast: Forecast, rows: np.ndarray, spreads: np.ndarray,
             change alone and combined, as shares of 1. None for a column that
             is empty in every row, or when the model gave no number.
     """
-    before = forecast(rows, np.arange(len(rows)))
+    before = forecast(rows)
     effects = []
     for column, spread in enumerate(spreads):
         places = np.flatnonzero(np.isfinite(rows[:, column]))
@@ -99,7 +96,7 @@ def average_effects(forecast: Forecast, rows: np.ndarray, spreads: np.ndarray,
             if not len(places):
                 moved.append(None)
                 continue
-            after = forecast((rows[places] + steps).astype(rows.dtype), places)
+            after = forecast((rows[places] + steps).astype(rows.dtype))
             change = float(np.mean(after - before[places]))
             moved.append(change if np.isfinite(change) else None)
         effects.append((moved[0], moved[1]))
@@ -140,6 +137,6 @@ def shap_values(forecast: Forecast, rows: np.ndarray, others: np.ndarray, walks:
             # Each column's place in the order: it holds the row's own value from then on
             place = np.argsort(way, axis=1)[:, None, :]
             path = np.where(place < turns, rows[:, None, :], start[:, None, :])
-            chances = forecast(path.reshape(-1, width), np.repeat(each, width + 1))
+            chances = forecast(path.reshape(-1, width))
             pushes[each[:, None], way] += np.diff(chances.reshape(count, width + 1), axis=1)
     return pushes / (2 * walks)

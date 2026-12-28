@@ -18,6 +18,7 @@ Dependencies:
 Notes:
     Offline; no test reads a real model or asks Kalshi anything.
 """
+import shutil
 import sqlite3
 from dataclasses import replace
 from datetime import date
@@ -61,7 +62,7 @@ def test_the_two_effects_of_a_straight_line_model_are_the_formula():
     rows[:, 2] = np.nan_to_num(rows[:, 2])
     slopes = np.array([0.02, -0.01, 0.03, 0.5])
     spreads, correlations = input_effects.spreads_and_correlations(rows)
-    effects = input_effects.average_effects(lambda moved, _: moved @ slopes, rows, spreads,
+    effects = input_effects.average_effects(lambda moved: moved @ slopes, rows, spreads,
                                             correlations)
     for column, (alone, together) in enumerate(effects):
         assert alone == pytest.approx(slopes[column] * spreads[column])
@@ -74,15 +75,15 @@ def test_an_empty_value_stays_empty_and_is_left_out_of_its_columns_average():
     rows = np.array([[1.0, 5.0], [2.0, _NAN], [3.0, 9.0], [4.0, _NAN]])
     seen = []
 
-    def forecast(moved, places):
-        seen.append((moved.copy(), places.copy()))
+    def forecast(moved):
+        seen.append(moved.copy())
         return np.where(np.isnan(moved[:, 1]), 0.5, 0.01 * moved[:, 1])
 
     effects = input_effects.average_effects(forecast, rows, np.array([1.0, 2.0]), np.eye(2))
     assert effects == [(0.0, 0.0), (pytest.approx(0.02), pytest.approx(0.02))]
     first, second = seen[1], seen[3]
-    assert np.isnan(first[0][[1, 3], 1]).all() and list(first[1]) == [0, 1, 2, 3]
-    assert list(second[1]) == [0, 2] and list(second[0][:, 1]) == [7.0, 11.0]
+    assert np.isnan(first[[1, 3], 1]).all() and list(first[:, 0]) == [2.0, 3.0, 4.0, 5.0]
+    assert list(second[:, 1]) == [7.0, 11.0]
     empty = input_effects.average_effects(forecast, np.full((3, 2), _NAN), np.ones(2), np.eye(2))
     assert empty == [(None, None), (None, None)]
 
@@ -91,16 +92,16 @@ def test_shap_values_add_up_and_are_exact_for_a_sum_of_columns():
     rows = _made_rows(30)[:, :2]
     start = rows[:1]
     pushes = input_effects.shap_values(
-        lambda moved, _: 0.02 * moved[:, 0] + 0.001 * moved[:, 1], rows, start, 3,
+        lambda moved: 0.02 * moved[:, 0] + 0.001 * moved[:, 1], rows, start, 3,
         np.random.default_rng(0))
     np.testing.assert_allclose(pushes, (rows - start) * [0.02, 0.001], atol=1e-12)
     # With columns that act together, the pushes still add up to the forecast less the start's
-    def together(moved, _):
+    def together(moved):
         """A forecast in which the two columns act on each other."""
         return np.tanh(moved[:, 0] * (moved[:, 1] - 1000.0))
 
     pushes = input_effects.shap_values(together, rows, start, 3, np.random.default_rng(0))
-    np.testing.assert_allclose(pushes.sum(axis=1), together(rows, None) - together(start, None))
+    np.testing.assert_allclose(pushes.sum(axis=1), together(rows) - together(start))
 
 
 def test_a_yes_or_no_column_has_no_average_effect_in_a_tree_but_does_push_forecasts():
@@ -109,7 +110,7 @@ def test_a_yes_or_no_column_has_no_average_effect_in_a_tree_but_does_push_foreca
     rows = np.column_stack([flag, np.arange(400) % 7]).astype(np.float32)
     tree = DecisionTreeClassifier(max_depth=2, random_state=0).fit(rows, flag.astype(int))
 
-    def forecast(moved, _):
+    def forecast(moved):
         """The tree's chance of the second outcome."""
         return tree.predict_proba(moved)[:, 1]
 
@@ -151,10 +152,15 @@ def test_the_effects_ask_the_same_model_the_file_holds(base_db, kind, changes):
     finally:
         conn.close()
     model, _ = model_lab._fit(kind, training, constants)
-    inputs, forecast_from = model_lab._reads_its_columns(model, training, constants)
-    places = np.arange(5, 60, 3)
-    np.testing.assert_allclose(forecast_from(places)(inputs[places], np.arange(len(places))),
-                               model_lab._forecast(model, training.inputs[places]))
+    inputs, forecast = model_lab._reads_its_columns(model, training, constants)
+    rows = training.inputs[5:60:3].copy()
+    np.testing.assert_allclose(forecast(inputs[5:60:3]), model_lab._forecast(model, rows),
+                               rtol=1e-5)
+    # With every price gap 10c wider too, which moves the price a forecast may start from
+    rows[:, training.plan.columns.index("gate_mid_spread")] += 0.1
+    moved = (model_lab._base_model(model).named_steps["reshape"].transform(rows)
+             if constants.reshaped_inputs else rows)
+    np.testing.assert_allclose(forecast(moved), model_lab._forecast(model, rows), rtol=1e-5)
 
 
 @pytest.fixture(scope="module")
@@ -208,12 +214,35 @@ def test_the_figures_are_kept_and_worked_out_again_only_when_they_must_be(
     assert _again(base_db, folder).input_effects != run.input_effects and len(asked) == 8
 
 
+def _raises(*_):
+    """Measuring that fails outright."""
+    raise RuntimeError("no figures today")
+
+
+def _no_number(_, rows, *__):
+    """Measuring that ends in one push that is no number, as one odd forecast would give."""
+    pushes = np.zeros(rows.shape)
+    pushes[0, 0] = _NAN
+    return pushes
+
+
+def test_figures_kept_for_another_model_are_not_handed_on(run_and_folder, tmp_path):
+    """They stay in the file when a new model's measuring fails."""
+    run, folder = run_and_folder
+    path = tmp_path / config.MODEL_PREDICTIONS_FILENAME
+    shutil.copy(folder / "models" / config.MODEL_PREDICTIONS_FILENAME, path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE input_effects SET key = 'an older model' WHERE kind = 'logit'")
+    back = model_lab.run_from_file(path, ["logit", "xgboost"], settle_dropped={},
+                                   changes=run.changes)
+    assert list(back.input_effects) == list(back.shap) == ["xgboost"]
+
+
+@pytest.mark.parametrize("broken, rows", [(_raises, 150), (_no_number, 160)])
 def test_a_failure_leaves_the_figures_out_and_keeps_the_models(base_db, run_and_folder,
-                                                                monkeypatch, tmp_path):
-    def broken(*_):
-        raise RuntimeError("no figures today")
+                                                                monkeypatch, broken, rows):
     monkeypatch.setattr(input_effects, "shap_values", broken)
-    monkeypatch.setattr(config, "MODEL_EFFECT_ROWS", 150)
+    monkeypatch.setattr(config, "MODEL_EFFECT_ROWS", rows)
     run, folder = run_and_folder
     again = _again(base_db, folder)
     assert again.input_effects == again.shap == {}

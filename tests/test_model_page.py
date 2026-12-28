@@ -2046,6 +2046,9 @@ class TestScript:
         steps = [["snap", "start"]]
         for row, y in enumerate(middle):
             steps += [["move", chart, y], ["snap", f"row{row}"]]
+            # A pixel inside the row's own top and bottom edges
+            for edge in (0.5 * high - 1, 1 - 0.5 * high):
+                steps += [["move", chart, y + edge], ["snap", f"row{row} {edge}"]]
         steps += [["move", chart, 201], ["snap", "top edge"], ["move", chart, 599.9],
                   ["snap", "bottom edge"], ["move", chart, 605], ["snap", "axis"],
                   ["move", chart, middle[3]], ["leave", chart], ["snap", "left"],
@@ -2054,7 +2057,10 @@ class TestScript:
         shown = {name: [box for box in snap["hidden"]
                         if box.startswith("tip-") and not snap["hidden"][box]]
                  for name, snap in snaps.items()}
-        assert [shown[f"row{row}"] for row in range(len(tips))] == [[tip] for tip in tips]
+        for row, tip in enumerate(tips[:-1]):
+            assert {tuple(shown[name]) for name in shown
+                    if name.split()[0] == f"row{row}"} == {(tip,)}
+        assert shown["row19"] == [tips[19]]
         assert (shown["top edge"], shown["bottom edge"]) == ([tips[0]], [tips[-1]])
         assert [shown[name] for name in ("start", "axis", "left", "scrolled")] == [[]] * 4
         # Under its row, or above it where the window (700 pixels high) ends too soon

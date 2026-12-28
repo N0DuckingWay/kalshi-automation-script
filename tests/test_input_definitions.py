@@ -49,7 +49,7 @@ def test_a_definition_is_short_and_whole(name):
 # no bid. Each earlier price is known over 1 hour and 7 days in the first
 _HOURS = dict(
     a_yes_ask=[0.40, 0.03], a_yes_bid=[0.36, np.nan], b_yes_ask=[0.60, 0.22],
-    b_yes_bid=[0.58, 0.18], gate_mid_spread=[0.21, 0.185], a_hours_to_deadline=[240, 5],
+    b_yes_bid=[0.58, 0.18], gate_mid_spread=[0.21, 0.18], a_hours_to_deadline=[240, 5],
     b_hours_to_deadline=[480, 197], gap_days=[10, 8], a_quote_age_h=[0, 7],
     b_quote_age_h=[3, 40], a_open_interest=[0, 12_000], b_open_interest=[99, 450],
     **{f"{leg}_volume_{end}": [size * step, 3 * size] for leg, step in (("a", 2), ("b", 5))
@@ -76,12 +76,15 @@ def _by_formula() -> dict[str, np.ndarray]:
     was = {name: np.array(values, dtype=float) for name, values in _HOURS.items()}
     bid = {leg: np.nan_to_num(was[f"{leg}_yes_bid"]) for leg in "ab"}
     price = {leg: (was[f"{leg}_yes_ask"] + bid[leg]) / 2 for leg in "ab"}
+    # Where its definition says so, a missing bid counts as 1 cent
+    cent = {leg: (was[f"{leg}_yes_ask"] + np.nan_to_num(was[f"{leg}_yes_bid"], nan=0.01)) / 2
+            for leg in "ab"}
     first = np.maximum(was["a_hours_to_deadline"], config.MODEL_RESHAPE_LEAST_HOURS)
     between = was["b_hours_to_deadline"] - was["a_hours_to_deadline"]
     out = {
-        "price_odds": _ln_odds(1 - (price["b"] - price["a"])),
+        "price_odds": _ln_odds(1 - (cent["b"] - cent["a"])),
         "a_price_odds": _ln_odds(price["a"]),
-        "gap_over_pace": (price["b"] - price["a"]) - (
+        "gap_over_pace": (cent["b"] - cent["a"]) - (
             1 - (1 - price["a"]) ** (1 + between / first) - price["a"]),
         "b_turnover": np.log(1 + was["b_volume_1w"]) - np.log(1 + was["b_open_interest"]),
         "b_pickup": np.log(1 + was["b_volume_1d"]) - np.log(1 + was["b_volume_1w"] / 7),
@@ -117,6 +120,20 @@ def test_each_formula_gives_the_number_the_model_reads():
                          } - handed_on - {"category_score", "tag_score"}
     for name, values in told.items():
         np.testing.assert_allclose(made[name], values, rtol=1e-4, atol=2e-5, err_msg=name)
+
+
+def test_with_no_bid_now_a_price_move_compares_asking_prices_alone():
+    # A day ago somebody offered 36c for contract A. Now nobody does, and its asking price is
+    # the same 40c, so its price halfway between the two has fallen but the column says no move
+    still = {f"{name}_{end}": 0.0 for name in ("b_mid_chg", "ask_spread_chg")
+             for end in ("1h", "1d")}
+    made = _made(_stored(a_yes_bid=np.nan, **still))
+    for column in ("a_price_move", "price_move"):
+        assert made[f"{column}_1d"] == made[f"{column}_longest"] == 0.0
+        assert np.isnan(made[f"{column}_1h"])
+        for end in ("1d", "1w", "longest"):
+            assert "only its asking prices are compared" in _DEFINITIONS[f"{column}_{end}"][0]
+        assert "Empty when nobody is offering to buy A now" in _DEFINITIONS[f"{column}_1h"][0]
 
 
 def test_the_percent_differences_are_200_times_the_gap_over_the_sum():
