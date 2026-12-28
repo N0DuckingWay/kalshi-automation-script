@@ -1,53 +1,181 @@
 # Scheduler daemon
 
-Part of the project's guide; [README.md](../../README.md) is the overview. Where this page cites `CLAUDE.md` (a decision record, a DR-number or a section such as Key Patterns), it means the project notes: `CLAUDE.md` and the files under `docs/claude/`, where `grep -rln '<words>' docs/claude` finds the paragraph.
+The scheduler is a program that keeps running and starts a real-money run of the bot every hour. This page says when it trades, how to stop it, what it does after a missed or failed run, and what each exit code means. [README.md](../../README.md) is the overview of the whole guide.
 
-```bash
-python3 -m kalshi_betting.scheduler
-```
+## In this file
 
-The dashboard's **Scheduler** tab does the same from a button (Start scheduler, which places real orders), and lists each scheduled run with its date, time and trades. Only one scheduler runs on a machine at a time. It keeps running when the dashboard stops; the tab shows the `kill` command that stops it. Runs made by an older version have no row. The command takes no flag but `--log-file-only` (log to `kalshi_scheduler.log` only, with nothing on the console, which is how the Scheduler tab starts it): any other argument (a flag, or a stray word such as `dev`) prints the usage and stops with exit `2`, and `--help` prints the help and stops with exit `0`, both before it takes the scheduler lock or runs anything, so a mistyped `--dry-run` or `--mode dev`, which the daemon does not have, never starts a run.
+- [Start it](#start-it)
+- [Stop it](#stop-it)
+- [What each run trades](#what-each-run-trades)
+- [Run times and the computer's clock](#run-times-and-the-computers-clock)
+- [Missed runs and catch-up](#missed-runs-and-catch-up)
+- [Runs that scan nothing](#runs-that-scan-nothing)
+- [Long and hung runs](#long-and-hung-runs)
+- [One real-money run at a time](#one-real-money-run-at-a-time)
+- [Exit codes](#exit-codes)
+- [Logs and records](#logs-and-records)
+- [Run from cron instead](#run-from-cron-instead)
+- [Hourly data pull](#hourly-data-pull)
 
-Runs the production bot every day in a blocking loop, at `config.SCHEDULER_RUN_TIMES`' times — every hour on the hour from 01:00 to 23:00 Pacific — on the **host's clock**, each run spawned as a `python3 -m kalshi_betting.main --mode prod` subprocess and killed once it has run for `SCHEDULER_JOB_TIMEOUT_SECONDS` (14400 s, four hours of the computer's awake time: the count stops while the Mac sleeps, so on the wall clock a run can last longer; with combo markets read (`config.INCLUDE_MVE_MARKETS` on; it is off by default, and then a run reads its markets in about a minute), reading up to `SCANNER_MAX_PAGES` (20,000) pages of combo markets takes about 2 hours 30 minutes at the slowest pace measured, and the kill stops a run wherever it is, even mid-order). While the daemon waits for a run, it starts no other run, so a hung run holds up every run that comes due meanwhile until it ends or is killed; the hourly runs that came due then fire back to back at the next poll (about a minute later), the first starts a run for the latest run time and the rest start nothing. Several exit-`50` runs in a row mean the run holding the live-run lock was started by something else (the dashboard's Run tab, or by hand), not by the scheduler. Each run starts in its own session, so a Ctrl-C in the daemon's terminal, or closing that terminal, never reaches it. **Stopping the daemon** (Ctrl-C, `kill <pid>`, or closing its terminal) between runs stops it at once, with exit `0`. While a run is in progress the stop is held, never acted on mid-run: the daemon logs a WARNING naming the run's process id (do not stop that process by hand: it may be placing orders, and a run stopped between its two legs can leave one leg unhedged), lets the run finish, records it as usual, and then stops, with exit `0` (the time limit, four hours of the computer's awake time, still applies); a stop that comes while the scheduler is still checking whether a run is due stops the daemon before that run starts. A daemon started with `nohup` keeps running when its terminal closes. `kill -9` and `Ctrl-\` are not caught: they end the daemon at once, and a run in progress then carries on to its end unwatched, its record left with no finish time. The log also gives `crontab` lines if you prefer cron (cron fires on the host's clock too): they start the same production run at the same times, but without the daemon's checks (no host-clock check, no slot record, no catch-up run). A project or Python path holding a line break or a backslash gets no `crontab` lines, only a WARNING saying why: a line break would split the entry, and a backslash would undo the escape cron needs for a `%`.
+## Start it
 
-**Run times and zone.** `config.SCHEDULER_RUN_TIMES` names the run times and their zone, America/Los_Angeles (the zone of `config.SCHEDULED_RUN`, the bot's own clock), where 07:00 is 14:00 UTC under daylight time and 15:00 UTC under standard time, and 21:00 is 04:00 or 05:00 UTC the next day. The shipped schedule is every hour on the hour from 01:00 to 23:00: the 00:00 hour is left out because Kalshi's nightly maintenance window is around 00:30 Pacific. A run that scans nothing is not retried (`SCHEDULER_BLIND_MAX_RETRIES` is 0): the next hourly run is the retry. The daemon still fires on the host's clock rather than converting: the `schedule` library's own zone support goes through `pytz`, whose America/Los_Angeles table has no daylight time after 2037, so from 2038 it would fire an hour late all summer. Instead, at startup the daemon checks that the host's clock places every run of the next 730 days at the schedule's own UTC instants. **Keep the host's time zone set to America/Los_Angeles.** On a host whose clock keeps different UTC offsets over those two years (a UTC host, or a zone without the same daylight-saving rules), the daemon logs CRITICAL, naming the first mismatched date and run (and, whatever the host, it logs one for the 02:00 run on the spring clock-change day, which the Pacific clock skips: that line is expected at every start); a zone with the same rules under another name (`US/Pacific`, `PST8PDT`) passes. The daemon also checks the runs of the day and the next day on every poll between runs (about once a minute), and again as each run comes due: while the host's clock places one of them at another moment than the schedule names (the host's time zone was changed while the daemon runs, say), every run is skipped, each with a CRITICAL line, and nothing is started or recorded; once the time zone is set back, runs go ahead from the next run time the host's clock did not pass while it was off (a run time it passed was skipped and comes due again the next day). The check compares the operating system's time-zone rules with the ones Python reads (in a conda environment, that environment's own `tzdata`); if they ever differ on a host already set to Pacific time, every run is skipped too, and the CRITICAL line names both so you can update the older one. To move the runs, edit `config.SCHEDULER_RUN_TIMES` (its times and zone form one value). The backtest does not follow these times: it enters trades once a week, at `config.SCHEDULED_RUN` (Monday 09:00 Los Angeles), so it does not replay the daemon's runs one for one. A time the zone skips at a clock change (02:00 on the spring-forward Sunday, which the shipped schedule includes) cannot fire at one UTC instant on any host, and the startup check logs that CRITICAL against the schedule, not the host.
+> **Starting the scheduler can trade real money at once.** When it starts, it looks for a record of a run at the latest run time. If there is none, it starts a real-money run immediately instead of waiting for the next hour. That is the case on a first start, when `scheduler_state.json` does not exist yet, and on any restart after a run time passed while the scheduler was down.
 
-Every scheduled run trades exactly the saved live defaults (`live_defaults.json` in the checkout the daemon runs from; see [Live trading toggles](live-trading.md#live-trading-toggles)). With none saved, or a saved file that cannot be used, each run exits `2` (`Job failed (exit 2)`) and its slot is spent, so the daemon logs an ERROR as soon as it starts while that is so, naming the fix: with none saved, the checkout they must be saved in and how to save them (run the save from that directory: `python3 -m` saves into the checkout whose root it is run from, and from any other directory into the checkout pip installed, so a save from another checkout, a worktree say, does not count; the defaults server's first log line names the file it saves to); with an unusable file, that it must be fixed, or deleted before new defaults are saved. Saved defaults in model mode are traded too: every scheduled run trades real money at the saved model's chances, and the daemon names the model on an INFO line at start; when the pinned model file cannot be used (`config.check_model_pin`), every run exits `2` before any request, so the daemon logs an ERROR at start naming the problem and its fix (train the models again, then save the defaults again with the new file, or turn model mode off), and the Scheduler tab offers no Start scheduler button over such defaults, and says why.
+1. [Save the live defaults](live-trading.md#save-the-live-defaults-do-this-first-after-upgrading) in the checkout (the copy of the repository) the scheduler will run from. Without them, every run stops with exit code `2` before trading.
+2. See what a run would do now, without sending orders:
 
-The daemon logs to its own `kalshi_scheduler.log` (and the console), deliberately separate from `kalshi_arb.log`, which the spawned run writes and rotates — a second process holding an open handle on a rotated file would keep writing into the renamed backup.
+   ```bash
+   python3 -m kalshi_betting.main --mode prod --dry-run
+   ```
 
-**Slot record and startup catch-up.** Each run claims its slot (the latest run time at or before its start) in `scheduler_state.json` (repo root) *before* spawning the subprocess and finalizes the record — `finished_at`, `exit_code` — on every exit path, including timeout and spawn failure. On startup, the daemon compares the most recent slot against that record: if the slot has **no** recorded attempt (daemon not running when it came around — never started, crashed, host rebooted, mid-deploy), it runs a catch-up job immediately rather than waiting for the next run time. If the Mac sleeps through a run time, `schedule` fires that job on waking; if it sleeps through several, their jobs all fire on waking but only the first trades, since an ordinary fire whose slot is already recorded spawns nothing. A restart a few minutes before a run time runs the catch-up for the previous slot and then, at the run time, the new slot's run; if the catch-up is still running at the run time, that run starts as soon as the catch-up ends, for the new slot (the jobs are registered before the catch-up). A slot whose recorded attempt merely *failed* is not retried; only a slot with no attempt at all triggers catch-up. A hand-edited or partially-written state file with a non-integer or missing `retries`, or a non-integer `exit_code`, degrades to an unknown, typed reading (`0` / `None`) with a WARNING. For `retries` that is a real crash fix: a string or `null` there used to raise `TypeError` out of the daemon at startup, before the run jobs were ever registered, silently stopping the bot from trading at all. For `exit_code` it is typing hygiene only — a non-integer value already compared unequal to `30` and so already left the slot unretried; it is now named in a WARNING instead of failing silently.
+   Exit code `0` is normal. `30` means the check itself scanned nothing, not that there was nothing to buy. `2` means the live defaults, or the model file they name, cannot be used.
+3. Start the scheduler from the repository root:
 
-**Blind-run retry.** There is one exception to "a failed attempt satisfies the slot": a run that exits `30` (`EXIT_NO_TRADEABLE_SHARDS`) scanned **nothing at all** — every advertised exchange shard trading-inactive (a Kalshi maintenance window overlapping a run), or an ingest that came back empty for a cause `/exchange/status` could not name. The scheduler sees only the exit code, so its own WARNING/ERROR name both possibilities; the run's own `kalshi_arb.log` carries the line saying which one fired. Since the bot trades only at its scheduled runs, such a slot would otherwise cost that run while both logs reported success. With the shipped hourly schedule `SCHEDULER_BLIND_MAX_RETRIES` is 0, so `run_job` registers no retry and the next hourly run is the retry. With a cap above 0, `run_job` registers a one-shot retry `SCHEDULER_BLIND_RETRY_SECONDS` (3600s) later, at most `SCHEDULER_BLIND_MAX_RETRIES` times per slot, and the startup catch-up check re-runs a slot whose recorded attempt exited `30` while that cap is not used up. The attempt count is persisted as the `retries` key in `scheduler_state.json`. Once the cap is reached the daemon logs an ERROR and gives up on that slot rather than retrying through a multi-day outage.
+   ```bash
+   python3 -m kalshi_betting.scheduler
+   ```
 
-**One real-money run at a time.** A production run that sends orders — a scheduled run, one started by hand, or one started from the defaults server's pages, from any checkout or worktree — takes a machine-wide lock, `~/.kalshi_betting/live_run.lock` in your home folder, before it contacts Kalshi, and keeps it until it ends; every checkout and worktree shares it, since they all trade the same account. Two such runs at once would each size on the whole balance, could pick the same pair, and would confuse each other's reading of whether a leg filled. So a run that finds the lock taken waits up to 2 s and then stops without contacting Kalshi, with exit `50`. The operating system drops the lock however its holder ends (it finishes, crashes, is killed or the Mac restarts), so only a run that is still alive but hung, or a V2 probe waiting at one of its prompts, can hold it for long. When a scheduled run stops this way, the scheduler logs `Job did not trade (exit 50): another live trading run on this machine was in progress (process …, since …)` and counts that slot as done, with no retry an hour later, so that hour's sales and buys are left to the next scheduled run. When the holder is the V2 probe, the message names it (`the V2 probe --step …`) and says to finish it in its terminal, answering yes at its close or sale prompt, since stopping it there leaves 0.01 contracts open; the Trading page says the same. If that run started over four hours ago (`SCHEDULER_JOB_TIMEOUT_SECONDS`), or its start time is not recorded, the scheduler logs an ERROR instead: the run may be hung or stopped, no trade was made for that slot, and every scheduled run will stop the same way until it ends. A dry run (`--dry-run`, or `--mode dev`) sends no orders, so it neither takes the lock nor stops for it and never blocks a scheduled run. While another run holds the lock, the defaults server shows its Confirm and trade button disabled, naming that run (see [Trade from the browser](live-trading.md#trade-from-the-browser)). The V2 probe (`v2_probe`) takes the same lock for each step: it stops with exit 2 when a live run holds it, and while the probe holds it a scheduled run stops with exit `50` and skips that hour. Runs on another computer are not covered.
+The dashboard's **Scheduler** tab does the same with its **Start scheduler** button, which places real orders. The button is not offered while a scheduler is running, while no live defaults are saved or the saved file is refused, or while the saved model file cannot be used; the tab says which. If the tab warns that an earlier run needs a person to check it, read that run's result, then tick the box before you press the button. The tab also lists the latest 168 scheduled runs, about a week, with each one's date, time and trades.
 
-**Registration guard.** The `schedule` library reschedules a job only *after* its function **returns**, so an exception escaping a job leaves its next fire time in the past. The daemon's poll loop catches the exception and survives, but the job is still overdue — so it is re-entered on the very next 60-second poll tick, which would turn a scheduled production run into a once-a-minute one for as long as the fault lasts. Every job is therefore registered through `scheduler._guarded_job`, which catches at that boundary, logs the traceback once, and lets the library reschedule normally. On a healthy host nothing changes; on a fault the daemon abandons that slot and waits for the next scheduled fire. The blind retry additionally passes `on_error=schedule.CancelJob`, so a retry that *raises* still deregisters itself instead of becoming a recurring job that never advances the retry cap — which also means a raising retry **ends the retry chain for that slot**: the slot is then recoverable only by the startup catch-up check on a daemon restart, never while the daemon keeps polling. That is the deliberate trade: the alternative is a real production trading run every 60 seconds for as long as the fault lasts.
+- **One per machine:** a second scheduler stops with exit code `1` and names the one already running.
+- **No dry-run or dev mode:** every run it starts trades real money.
+- **Flags:** the command takes only `--log-file-only`, which logs to `kalshi_scheduler.log` and nothing to the screen (the Scheduler tab starts it this way), and `--help`. Anything else, such as a mistyped `--dry-run`, stops it with exit code `2` before anything runs.
 
-> ⚠️ **The first daemon start after this upgrade immediately runs a live production trade.** `scheduler_state.json` does not exist yet, so the startup check sees no record for the most recent slot and fires a real `--mode prod` run right away — not at the next run time. The same applies to **any** restart after a run time passed while the daemon was down, and to the first restart after the move from the old weekly Monday 09:00 run to runs every day: the state file then records an old Monday slot, so the latest run time's slot has no record. Save the live defaults first, in this checkout (see [Save the live defaults](live-trading.md#save-the-live-defaults-do-this-first-after-upgrading)): without them the catch-up run exits `2` and spends that slot, and so does every scheduled run after it. Start the daemon only when you are prepared for it to trade immediately; if you are not, run `python3 -m kalshi_betting.main --mode prod --dry-run` first to confirm what it would do. That pre-flight exits `0` on a normal exchange, `30` if it could not scan anything (halt, or an empty ingest) — a `30` from the pre-flight means the check itself saw nothing, not that the bot found no edge — and `2`, before scanning anything, while no usable live defaults are saved. The table below lists every exit code.
+## Stop it
 
-<a id="hourly-data-pull"></a>
-**Hourly data pull (off).** After a live run that ends with exit code `0`, the scheduler can start a small separate program that saves the markets settled since it last ran, so a later backtest has less to download. It places no trades and sends Kalshi nothing but reads. Each pull saves the last three finished days that are not on disk yet, once they ended six hours ago, and brings the file of today's markets up to date; a backtest run from the same folder as the scheduler uses both without being told to (each checkout has its own `backtest_cache/`). It saves no price history.
+Press Ctrl-C in its terminal, close that terminal, or run `kill <process id>`. The Scheduler tab shows the `kill` command. Closing the dashboard does not stop the scheduler, and neither does closing the terminal of one started with `nohup`.
 
-It is off: `HOURLY_DATA_PULL_ENABLED` in `config.py`. To turn it on, set it to `True` in the checkout the scheduler runs from and restart the scheduler, which reads the setting when it starts. Restart it soon after a live run has finished: a scheduler that starts and finds no record of a run for the latest run time starts one at once, with real money (see "Slot record and startup catch-up" above). Change the setting, on or off, only when no backtest is running or waiting to be continued, because building a results page checks whether `config.py` changed: a running one may then have to finish without its worker processes, which is slower, and one that stopped partway starts over. The dashboard's servers need a restart too, since `./start_dashboard.sh` does not reopen a defaults server that was started before the package was edited. Each pull also reads the setting itself, so once it is off the next pull does nothing.
+- **Between runs**, it stops at once, with exit code `0`.
+- **During a run**, it waits for that run to finish, records it, and then stops with exit code `0`. It logs a WARNING with the run's process id. Do not stop that process by hand: a run stopped between a pair's two orders can leave the account holding only one of them.
+- **`kill -9` and `Ctrl-\`** end the scheduler at once. A run in progress then carries on unwatched, and its record keeps no finish time. A restarted scheduler counts that run as done.
 
-A pull cannot hold up trading. It starts after the live run is recorded, runs at a low priority, stops before its next request to Kalshi when another live run starts (a request already waiting for a reply can take about 20 seconds more), and stops itself after 10 minutes. When Kalshi's list for a day holds clearly fewer markets than were saved before, or a finished day comes back empty, the pull fails and what was saved stays. One that cannot start, fails or gets stuck is a WARNING in `kalshi_scheduler.log`, and changes nothing about the live run or the next one. Its own log is `kalshi_data_pull.log`. To run one by hand, whatever the setting says:
+## What each run trades
+
+Every scheduled run trades exactly the saved live defaults, in the `live_defaults.json` of the checkout the scheduler runs from (see [Live trading toggles](live-trading.md#live-trading-toggles)). Defaults saved in another checkout or worktree do not count. Save them with a dashboard started from the same folder.
+
+- **No usable defaults:** when none are saved, or the file is refused, every run stops with exit code `2`. The scheduler logs an ERROR as soon as it starts, naming the fix. A refused file must be fixed, or deleted before new defaults can be saved.
+- **Model based trading:** when the saved defaults use a trained model, every scheduled run trades real money at that model's forecasts, and the scheduler names the model in its log as it starts. If the model file cannot be used, every run stops with exit code `2` before contacting Kalshi, and the scheduler logs an ERROR as it starts. Train the models again and save the defaults with the new file, or turn Model based trading off.
+
+## Run times and the computer's clock
+
+Runs start every hour on the hour from 01:00 to 23:00 Pacific time. Midnight is left out because Kalshi's nightly maintenance is around 00:30 Pacific. To change the times, edit `SCHEDULER_RUN_TIMES` in `config.py`. The backtest does not follow them: it enters trades once a week, on Monday at 09:00 Pacific, so it does not replay the scheduler's runs one for one.
+
+**Keep the computer's time zone set to America/Los_Angeles.** The scheduler fires on the computer's own clock, so on another zone the bot would trade at hours nobody set. It checks for this and skips runs rather than trade at the wrong time:
+
+- **At start**, it checks the next two years of runs and logs a CRITICAL line for the first one that the clock would start at the wrong moment. A zone with the same rules under another name, such as `US/Pacific`, passes.
+- **About once a minute between runs, and before each run**, it checks the runs of that day and the next. While one of them is off, or the clock cannot be checked, every run is skipped with a CRITICAL line, and nothing is started or recorded.
+- **Once the zone is set back**, runs go ahead from the next run time. A run time that passed while the zone was wrong comes due again the next day.
+- **If the computer is already on Pacific time and runs are still skipped**, the operating system and Python hold different versions of the time-zone rules. The CRITICAL line names both; update the older one.
+
+**One CRITICAL line is expected at every start.** On the spring clock-change day the clock jumps from 02:00 to 03:00, so the 02:00 run cannot happen that day, and the two-year check always finds it. On that day the 02:00 and 03:00 runs come due together, and the bot runs once, at 03:00. The day's other runs are as usual. On the autumn day, when 01:00 comes twice, the bot runs once at that hour.
+
+## Missed runs and catch-up
+
+The scheduler records each run in `scheduler_state.json` before it starts it, and adds how it ended afterwards. It starts at most one run for each run time.
+
+- **The scheduler was down at the latest run time:** it starts a catch-up run as soon as it is started again. Only the latest run time is caught up, never earlier ones.
+- **A run time comes while the catch-up run is still going:** that run starts as soon as the catch-up ends.
+- **The Mac slept through run times:** one run starts when it wakes, however many it slept through.
+- **A run failed:** it counts as done and is not repeated. The next hourly run is the next try. This includes a run that could not be started and one stopped at the time limit.
+- **`scheduler_state.json` is damaged:** a file that cannot be read counts as no record, so a start runs the bot at once. A bad retry count or exit code in it is ignored with a WARNING. A run time edited by hand to carry a time zone counts as recorded, with an ERROR, so it starts no catch-up run. A recorded run time that is later than now stops every ordinary run until then.
+
+If the scheduler itself fails while handling a run, for example because it cannot write that record, it logs the error, gives up on that run time and waits for the next one. A run whose record cannot be written first is never started.
+
+## Runs that scan nothing
+
+Exit code `30` means a run scanned nothing: every section of the exchange was closed for trading, as during maintenance, or Kalshi returned no markets. The scheduler logs an ERROR, and `kalshi_arb.log` says which it was. The next hourly run is the retry.
+
+If you space the runs further apart, set `SCHEDULER_BLIND_MAX_RETRIES` in `config.py` above its default of 0. The scheduler then repeats such a run after an hour (`SCHEDULER_BLIND_RETRY_SECONDS`), at most that many times, and also repeats it when it is restarted. Choose a number whose retries end before the next run time.
+
+## Long and hung runs
+
+The scheduler stops a run once it has run for four hours (`SCHEDULER_JOB_TIMEOUT_SECONDS`). Only the time the computer is awake counts, so on the wall clock a run can last longer.
+
+**The stop comes wherever the run is, even between a pair's two orders**, so check the account after a `Job killed after …` ERROR. Do not lower the limit if you turn combo markets on (`INCLUDE_MVE_MARKETS`): reading them alone can take about two and a half hours.
+
+While one run is going, the scheduler starts no other. If run times pass meanwhile, one run starts once it ends, for the latest of them, and the others are dropped.
+
+## One real-money run at a time
+
+Two real-money runs at once would each size on the whole balance, could buy the same pair, and would confuse each other's reading of whether an order filled. So a production run that sends orders first takes a lock, `~/.kalshi_betting/live_run.lock` in your home folder, and keeps it until it ends. Every checkout and worktree on the machine shares it. Runs on another computer are not covered.
+
+- **The lock is taken:** the new run waits up to 2 seconds, then stops with exit code `50` without contacting Kalshi. The scheduler does not retry it, so that hour's sales and purchases are left to the next run.
+- **The lock file cannot be made or opened:** the run crashes with exit code `1`, and nothing is sent.
+- **Dry runs and dev runs** send no orders, so they neither take the lock nor wait for it.
+- **The V2 probe** takes the same lock for each step. It stops with exit code `2` while a live run is going, and a scheduled run that starts during a probe stops with `50`.
+- **The dashboard** disables Confirm and trade while another run holds the lock, and names that run (see [Trade from the browser](live-trading.md#trade-from-the-browser)).
+
+The lock is freed however its holder ends, a crash included. Only a run that is still alive but hung, or a probe waiting for an answer, can hold it for long:
+
+- **A probe is waiting:** finish it in its terminal, and answer yes at its close or sale prompt. Stopping it there leaves 0.01 contracts open.
+- **A run has held the lock for over four hours, or its start is not recorded:** the scheduler logs an ERROR instead of a WARNING. The run may be hung, and every scheduled run will stop the same way until it ends. Check the account on the Kalshi website before you stop it.
+- **Several runs in a row exit `50`:** what is in the way was not started by this scheduler. It is a run started by hand or from the dashboard, a V2 probe, or a run left going by a scheduler that was ended with `kill -9`. The log line names its process.
+
+## Exit codes
+
+A run's exit code is the only thing the scheduler knows about what happened in it.
+
+| Code | Meaning | In the scheduler's log |
+|---|---|---|
+| `0` | Finished, whether or not it found a pair to buy | INFO |
+| `10` | Skipped: the portfolio value was below $50 | WARNING |
+| `20` | **A person must check the account and `trade_log.xlsx`** | ERROR |
+| `30` | Nothing was scanned | ERROR |
+| `40` | No pair was bought: the run could not tell what the account already holds | ERROR |
+| `50` | Another real-money run, or the V2 probe, was going | WARNING, or ERROR if it may be hung |
+| `2` | The run refused to start: a setting or a file cannot be used | ERROR, with the reason |
+| `1` | The run crashed | ERROR, with the crash message |
+
+- **`1`:** the crash can come after orders were sent, so check the account and `kalshi_arb.log`.
+- **`10`:** the portfolio value is the cash plus Kalshi's value of the open positions, or the cash alone when that value cannot be read or trusted. Cash alone below $50 only logs a WARNING, and the run goes on.
+- **`20`:** one of these happened. The scheduler only logs an ERROR and trades again at its next run time, so [stop it](#stop-it) until you have checked the account.
+  - The first half of a pair could not be closed after the second half did not fill (`rollback_failed`).
+  - The outcome of a trade or a sale is not known (`manual_review`).
+  - A sale left a pair uneven (`unbalanced`).
+  - A move of cash between two sections (shards) of the exchange was not confirmed: Kalshi accepted it without a transfer ID, or it was not seen to arrive in time. The money may still be on its way, so check each shard's cash on the Kalshi website.
+- **`30`:** see [Runs that scan nothing](#runs-that-scan-nothing).
+- **`40`:** a held market could not be identified, or Kalshi's list of positions was cut short or showed fewer contracts than its value of the positions needs. An ERROR in `kalshi_arb.log` says which. A run that also needs a person to check something exits `20` instead.
+- **`50`:** see [One real-money run at a time](#one-real-money-run-at-a-time).
+- **`2`:** a scheduled run gives this code when no live defaults are saved, the saved file is refused, the saved model file cannot be used, or `ORDER_API_VERSION` in `config.py` is not `"v2"`. A run started by hand also gives it for a bad flag. `kalshi_arb.log` records nothing; the reason is in `kalshi_scheduler.log` under `Job failed (exit 2)`.
+
+## Logs and records
+
+- **`kalshi_scheduler.log`:** the scheduler's own log, also shown on the screen.
+- **`kalshi_arb.log`:** what each run did.
+- **`scheduler_state.json`:** the latest run time the scheduler has started a run for, and how that run ended.
+- **`scheduled_runs/`:** one small record and one result file for each run, which the Scheduler tab lists. They hold balances and trades, so do not share them.
+
+## Run from cron instead
+
+When it starts, the scheduler logs lines you can paste into `crontab -e` to run the bot at the same times without it. Cron makes none of the scheduler's checks: no clock check, no record of each run, and no catch-up run. Cron also goes by the computer's own clock, so on another time zone it trades at the wrong hours and nothing warns you. Each run's output goes to `kalshi_cron.log`, which nothing trims.
+
+If the path of the project or of Python holds a line break or a backslash, a crontab line cannot be written for it. The scheduler then logs a WARNING instead.
+
+## Hourly data pull
+
+After a live run that ends with exit code `0`, the scheduler can start a small separate program that saves the markets settled since it last ran, so a later backtest has less to download. It places no trades and only reads from Kalshi. **It is off by default.**
+
+Each pull saves any of the last three finished days not on disk yet, once a day has been over for six hours, and brings the file of today's markets up to date. A backtest run from the same checkout uses both without being told to. A pull saves no price history, and does nothing while combo markets are turned on (`INCLUDE_MVE_MARKETS`).
+
+### Turn it on or off
+
+1. Make sure no backtest is running or waiting to be continued. Building a results page checks whether `config.py` changed: a running backtest may then finish more slowly, without its worker processes, and one that stopped partway starts over.
+2. Set `HOURLY_DATA_PULL_ENABLED` in `config.py` to `True` (on) or `False` (off), in the checkout the scheduler runs from.
+3. Restart the scheduler soon after a live run has finished. Restarted later, it can [start a real-money run at once](#start-it).
+4. Restart the dashboard's servers too: `./start_dashboard.sh` does not reopen a defaults server that was started before the code changed.
+
+Each pull also reads the setting itself, so once it is off the next pull does nothing.
+
+### It cannot hold up trading
+
+- **Order:** it starts only after the live run is recorded, and runs at a low priority.
+- **When a live run starts:** it stops before its next request to Kalshi. A request already waiting for a reply can take about 20 seconds more.
+- **Time limit:** it stops itself after 10 minutes. The files it finished stay, and the next pull carries on from them.
+- **A bad reply from Kalshi:** when a day's list holds clearly fewer markets than were saved before, or a finished day comes back empty, the pull fails and what was saved stays.
+- **Failure:** a pull that cannot start, fails or gets stuck is a WARNING in `kalshi_scheduler.log` and changes nothing about the live runs.
+
+Its own log is `kalshi_data_pull.log`. To run one pull by hand, whatever the setting says:
 
 ```bash
 python3 -m kalshi_betting.data_pull --ignore-setting
 ```
-
-**Process exit codes.** `main.py`'s exit code is the only signal the scheduler has for what happened inside a run:
-
-| Code | Meaning |
-|------|---------|
-| `0`  | `EXIT_OK` — run completed (including a clean run that found no qualifying pairs) |
-| `10` | `EXIT_SKIPPED_LOW_BALANCE` — run skipped because the portfolio value (cash on every shard plus Kalshi's value of the open positions, or the cash alone when that value is unread or refused) was below the $50 minimum; cash alone below it only logs a WARNING, and the run goes on |
-| `20` | `EXIT_TRADES_NEED_ATTENTION` — at least one trade came back `rollback_failed` or `manual_review`, a sale was left unbalanced or of unknown outcome (`unbalanced`, `manual_review`), or a collateral transfer between exchange shards was accepted with no transfer ID or not seen to arrive in time (money may be on its way between shards); **a human must check the account and trade log** |
-| `30` | `EXIT_NO_TRADEABLE_SHARDS` — **nothing was scanned**: either every advertised exchange shard reported `trading_active=false` (an exchange-wide halt or maintenance window), so ingest dropped every market, or ingest produced **zero markets** for a reason `/exchange/status` could not name (`fetch_shard_statuses` is fail-soft and returns `None` on any internal failure, so the all-halted test is unevaluable exactly when something went wrong). Deliberately distinct from `0`'s "scanned everything, found no edge" |
-| `40` | `EXIT_TIME_SERIES_SKIPPED` — production only: the run could not tell which ladders the account already holds — a held market could not be identified, or the list of the account's positions was cut short or showed fewer contracts than Kalshi's value of the open positions needs — and **bought no pair**. `20` wins over it when a sale also needs a human. The scheduler logs it as an ERROR (pointing at the ERROR in `kalshi_arb.log` that says which) and counts the slot as done — a retry an hour later would most likely meet the same problem |
-| `50` | `EXIT_RUN_IN_PROGRESS` — production without `--dry-run` only: another live trading run on this machine, or the V2 probe, held the live-run lock (`~/.kalshi_betting/live_run.lock`), so this run stopped after a 2 s wait, before building a client or contacting Kalshi, and sent nothing. Its WARNING names the run in the way (process, checkout and start time, and for the V2 probe its name and step). The scheduler counts the slot as done and does not retry it, leaving that hour's sales and buys to the next scheduled run: a WARNING naming that run, or an ERROR when it has held the lock for over `SCHEDULER_JOB_TIMEOUT_SECONDS` (four hours) or its start is not recorded — it may be hung, and every scheduled run stops the same way until it ends |
-| `2`  | Usage error — argparse's code for an invalid flag, a `config.ORDER_API_VERSION` other than `"v2"`, or no live defaults saved, or a saved `live_defaults.json` that cannot be used, refused before logging is configured or any request is made. A scheduled run passes no toggle flag, so a `2` there means `config.ORDER_API_VERSION` is not `"v2"`, or no live defaults are saved or the saved file is refused: `kalshi_arb.log` records nothing, and the reason is on stderr, which the scheduler logs under `Job failed (exit 2)` (the scheduler also logs an ERROR at start while none are usable). Like `1`, it satisfies the slot |
-| `1`  | Unhandled exception — the interpreter's default for a crash; not part of the contract above |
-
-The constants live in `config.py` (`EXIT_OK` / `EXIT_SKIPPED_LOW_BALANCE` / `EXIT_TRADES_NEED_ATTENTION` / `EXIT_NO_TRADEABLE_SHARDS` / `EXIT_TIME_SERIES_SKIPPED` / `EXIT_RUN_IN_PROGRESS`) and the scheduler maps each to a distinct log level and message, so a low-balance skip or a manual-review run is never logged as "completed successfully". Exit `30` additionally means the slot was **not** satisfied: nothing was scanned, so the run must never count as that slot's scan — see the blind-run retry above.
