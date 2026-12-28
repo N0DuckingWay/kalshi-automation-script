@@ -55,7 +55,7 @@ A pair's chance of profit is `1 − k × mid spread` ([the forecast](forecast.md
 
 **The two ends:**
 
-- **k of 0:** the pair reads as sure to pay, so only the size cap limits its size. Guard test: `tests/test_strategy.py::TestEachPairIsSizedAtItsOwnK::test_a_k_of_zero_sizes_at_the_size_cap_and_never_above`.
+- **k of 0:** the pair reads as sure to pay, so only the size cap holds back its Kelly share. The cash, the order books and the unwind limit (DR-80) still limit the trade. Guard test: `tests/test_strategy.py::TestEachPairIsSizedAtItsOwnK::test_a_k_of_zero_sizes_at_the_size_cap_and_never_above`.
 - **k of 1:** the pair is never bought.
 
 **What a table refuses:**
