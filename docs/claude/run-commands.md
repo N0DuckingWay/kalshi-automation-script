@@ -250,7 +250,7 @@ Most of the page's menus are simulated while the page is built, so leaving one o
 | `--no-model-page` | Building the Models page |
 
 - **`--no-sell-sweep` saves the most time.** The Sell menu alone took 1.4 to 4.6 hours on 365-day runs. Its results are files in `backtest_dashboard_files/` beside the page, and must be kept with it.
-- **Daily checks of held pairs:** quotes hold a checkpoint each day while the Rebalance menu or the per-category k runs are on. They go back to weekly only with both `--no-rebalance-sweep` and `--no-category-k-sweep`.
+- **Daily checks of held pairs:** quotes hold a checkpoint each day while anything in the run rebalances: the Rebalance menu, the per-category k runs, the model replays, or the comparisons of pair rankings and K by days when the saved live defaults rebalance. They go back to weekly only with `--no-rebalance-sweep`, `--no-category-k-sweep` and `--no-models` together, and only when no usable saved live defaults have rebalancing on.
 - **`--no-category-k-sweep`:** per-category k is simulated during the run, not while the page is built. It needs `config.CATEGORY_K_MIN_TABLE_CANDIDATES` (100) settled candidates before the last Monday. A full run with this flag also removes an earlier `k_table.json`. A rebuild never removes that file.
 - **`--no-eda`:** the Data page's first build reads every cached day file and can take about 10 minutes. Later builds take seconds.
 

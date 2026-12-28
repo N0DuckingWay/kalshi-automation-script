@@ -33,7 +33,7 @@ With `LiveSettings.sell_at` set, a production run sells each held position that 
 - **The check now** walks each held market's real order book for the whole count (`scanner.walk_bids`). A book that holds too few contracts means no sale.
 - **An earlier check** reads the market's last hourly candle that ended in the 24 hours before it, as one bid good for any size (`historical.recent_candles`, never cached, then `historical.bid_before`). A partner that had paid out by then counts at its settlement's payout.
 - **Fees:** each sale is charged its own market's fee (`config.fee_leg_exact`). A payout carries none.
-- **Minimum days to maturity (`sell_min_days`):** each held market must close at least that many days from today, in UTC dates. An unknown close fails. This is checked before any request for the position.
+- **Minimum days to maturity (`sell_min_days`):** the latest close among its held markets must be at least that many days from today, in UTC dates. An unknown close fails. This is checked before any request for the position.
 - **Shared arithmetic:** the verdict comes from `config.take_profit_reached` and `config.reached_every_check`, the functions the backtest decides with.
 
 **Never sold, with a `Not selling …` line giving the reason:**

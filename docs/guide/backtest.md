@@ -238,7 +238,7 @@ Kalshi keeps no historical order books, so the backtest models one.
 
 A settled market shows when it really closed, which can be much earlier than the close a live run saw. The backtest works out the scheduled close from the closes you save with [`capture-closes`](#market-details-capture-closes-and-check-the-side-data), and falls back to the real one where it has no rule. The header says how many markets had one.
 
-**Selling still looks ahead a little:** its minimum of days to maturity counts to the day a market really stopped trading. For an event decided early, the backtest sees the end coming sooner than a live run would.
+**Where a market has no rule, selling looks ahead a little:** the minimum of days to maturity then counts to the day the market really stopped trading. For an event decided early, the backtest sees the end coming sooner than a live run would.
 
 ## Market data and caches
 
