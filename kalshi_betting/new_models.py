@@ -179,13 +179,10 @@ def _without_names(tree: ast.Module, kinds: Iterable[str], changes: Iterable[str
         return isinstance(node, ast.Constant) and node.value in names
 
     for statement in tree.body:
-        if isinstance(statement, ast.AnnAssign):
-            target, value = statement.target, statement.value
-        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-            target, value = statement.targets[0], statement.value
-        else:
+        # config.py gives each of these lists a type, which makes it this kind of statement
+        if not (isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name)):
             continue
-        names = drop.get(target.id) if isinstance(target, ast.Name) else None
+        names, value = drop.get(statement.target.id), statement.value
         if not names:
             continue
         if isinstance(value, ast.Tuple):
