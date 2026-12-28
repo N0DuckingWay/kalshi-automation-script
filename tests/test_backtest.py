@@ -4056,12 +4056,14 @@ class TestNewModelsOnly:
 
     def test_it_runs_the_update_alone_and_says_what_was_done(self, cli, monkeypatch, capsys,
                                                              caplog, update):
-        for name in ("keep_mac_awake", "log_free_disk"):
+        for name in ("_configure_logging", "keep_mac_awake", "log_free_disk"):
             monkeypatch.setattr(backtest, name, lambda name=name: update.append(name))
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--new-models-only")
-        # Its command holds the lock, and its name, while it works
-        assert update == ["keep_mac_awake", "log_free_disk", config.NEW_MODELS_COMMAND]
+        # It writes the backtest's log from the start, and its command holds the lock, and its
+        # name, while it works
+        assert update == ["_configure_logging", "keep_mac_awake", "log_free_disk",
+                          config.NEW_MODELS_COMMAND]
         assert capsys.readouterr().out == "Logit retrained December 26.\n"
         assert "Logit retrained December 26." in caplog.text
         assert "sweep_kwargs" not in cli and cli["pages"] == [] == cli["balance_reads"]

@@ -952,6 +952,10 @@ def test_a_refusal_after_training_warns_about_the_file_no_page_shows(folder, mon
     # But not when running it again is all it takes
     said = str(nm._with_advice(nm.Refused("Locked.", nm.FIX_WAIT), _saved(folder), True, []))
     assert "run this again before you choose it" in said
+    # Nor when what is beside the forecasts has to go first, since no full backtest is named then
+    (folder / f"{FORECASTS}-journal").write_bytes(bytes(512))
+    said = str(nm._with_advice(nm.Refused("Something differs."), _saved(folder), True, []))
+    assert "full backtest" not in said and "run this again before you choose it" in said
 
 
 def test_a_refusal_after_a_stopped_update_was_finished_says_so(folder, monkeypatch):
