@@ -4039,7 +4039,8 @@ class TestRebuildFromTheSavedSweep:
 class TestNewModelsOnly:
     """--new-models-only hands the work to new_models.run and does nothing else: no
     fetch, no request, no other flag. new_models itself is tested in
-    test_new_models.py and test_new_models_update.py."""
+    test_new_models.py, test_new_models_update.py and
+    test_new_models_refusals.py."""
 
     @pytest.fixture
     def update(self, monkeypatch):

@@ -5,20 +5,23 @@ Last edited by: Claude
 
 Purpose:
     Runs one small full backtest for the tests of the rerun of changed models
-    only (tests/test_new_models.py), and leaves in one folder everything a
+    only (tests/test_new_models*.py), and leaves in one folder everything a
     real one leaves: the pair database, the trained models with their
     forecasts file, the saved run, the backtest page with its folder of
     files, and the Models page. Nothing is stubbed between them: the markets
     the backtest trades are the made-up contracts of the pair database
     (tests/model_lab_fixture.py), so the models' forecasts are about the very
     pairs it finds, and the models buy and leave out real (made-up) trades.
+    It also holds what the tests of the whole command share, such as reading
+    the page's results back.
 
 Dependencies:
     Imports kalshi_betting.backtest, backtester, config, dashboard and
     model_lab (the parts of a full run, in the order backtest.main calls
-    them), new_models (how it takes added names out of config.py) and
-    tests/model_lab_fixture.py. tests/test_new_models.py and
-    tests/test_new_models_update.py import it.
+    them), new_models (how it takes added names out of config.py, and the
+    command itself) and tests/model_lab_fixture.py. tests/test_new_models.py,
+    tests/test_new_models_update.py and tests/test_new_models_refusals.py
+    import it.
 
 Notes:
     - It makes no request: the settled markets and their price history come
@@ -430,3 +433,92 @@ def saved_settings() -> dict[str, config.LiveSettings | None]:
         "the average": replace(base, **{**model,
                                         "model": make_model_pin(config.MODEL_AVERAGE_KIND)}),
     }
+
+
+# ── The whole command, on a copy of the folder ────────────────────────────────
+
+# The day the pages name after an update
+DAY = date(2026, 12, 26)
+# The three files an update replaces
+SAVED, PAGE, MODELS_PAGE = new_models._SWAPPED
+
+
+class Stopped(BaseException):
+    """The computer stopping, which no handler in the code may take for an ordinary error."""
+
+
+def stop(*_args, **_kwargs) -> None:
+    """
+    Stand in for a function of the command at which the computer stops.
+
+    Raises:
+        Stopped: Always.
+    """
+    raise Stopped
+
+
+def saved_run(folder: Path) -> new_models.SavedRun:
+    """
+    Load a folder's saved run.
+
+    Args:
+        folder (Path): The full backtest's folder, or a copy of it.
+
+    Returns:
+        new_models.SavedRun: The run.
+    """
+    return new_models.load_saved_run(folder / SAVED)
+
+
+def results_shown(folder: Path) -> dict:
+    """
+    Read every model menu choice of the page, with the whole content of the file it shows.
+
+    Args:
+        folder (Path): As for saved_run.
+
+    Returns:
+        dict: The results, by (kind, size cap, choice).
+    """
+    page = new_models.open_page(folder / PAGE)
+    caps = [cap["value"] for cap in page.block["caps"]]
+    return {(kind, cap, choice): new_models._page_chunk(page, number)
+            for kind, rows in page.block["grid_model"].items()
+            for cap, cell in zip(caps, rows, strict=True) for choice, number in cell.items()}
+
+
+def changed_files(before: dict, after: dict) -> set[str]:
+    """
+    List the files that are new, gone or different, without the models folder and the log.
+
+    Args:
+        before (dict): Every file, as files_of gives them.
+        after (dict): The same later.
+
+    Returns:
+        set[str]: Their paths in the folder.
+    """
+    return {name for name in before.keys() | after.keys()
+            if before.get(name) != after.get(name)
+            and not name.startswith(f"{config.MODELS_DIRNAME}/")
+            and name != config.MODEL_LAB_LOG_FILENAME}
+
+
+def refused(folder: Path) -> str:
+    """
+    Run the command, which must refuse and leave the run and its pages as they were.
+
+    Args:
+        folder (Path): As for saved_run, with every path pointed at it.
+
+    Returns:
+        str: The whole message.
+    """
+    before = files_of(folder)
+    with pytest.raises(new_models.Refused) as raised:
+        new_models.run(DAY)
+    after = files_of(folder)
+    work = f"{config.NEW_MODELS_DIRNAME}/"
+    assert {name for name in changed_files(before, after) if not name.startswith(work)} == set()
+    assert "No saved results or pages were changed." in str(raised.value)
+    return str(raised.value)
