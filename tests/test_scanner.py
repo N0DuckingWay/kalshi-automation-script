@@ -7403,6 +7403,111 @@ class TestGetFillTimes:
                 in caplog.text)
 
 
+def _archive_client(*replies) -> MagicMock:
+    """A client whose signed GETs (the archive of older fills) get `replies` in order."""
+    client = MagicMock()
+    client.configuration.host = "https://api.example.test/trade-api/v2"
+    client.rest_client.request = MagicMock(side_effect=list(replies))
+    return client
+
+
+class TestAddArchivedFills:
+    """add_archived_fills: the newest fill per market over the live list and
+    Kalshi's archive of older fills. An archive that cannot be read whole adds
+    nothing, so a held pair it alone knows stays without a last trade."""
+
+    _LIVE = scanner.FillTimes(
+        latest={"KXEXAMPLE-26NOV": datetime(2026, 10, 6, tzinfo=UTC),
+                "KXSTAR-14-MAR20": datetime(2026, 10, 1, tzinfo=UTC)},
+        oldest=datetime(2026, 9, 28, tzinfo=UTC))
+    _NOT_USED = ("The archived fills are not used this run: a held pair with no fill in the "
+                 "live list is neither trimmed nor added to")
+
+    def test_a_market_only_the_archive_has_gets_its_newest_fill(self, caplog):
+        client = _archive_client(_fills_page([
+            _fill_row("KXOLD-1", "2026-08-01T10:00:00Z"),
+            _fill_row("KXOLD-1", "2026-08-20T10:00:00Z"),
+            _fill_row("KXOLD-1", "2026-08-05T10:00:00Z")], cursor=""))
+        with caplog.at_level(logging.INFO):
+            got = scanner.add_archived_fills(client, self._LIVE)
+        assert got.latest == {**self._LIVE.latest,
+                              "KXOLD-1": datetime(2026, 8, 20, 10, tzinfo=UTC)}
+        # How far back the live list reaches is not changed by the archive
+        assert got.oldest == self._LIVE.oldest
+        # The reading handed in is left as it was
+        assert "KXOLD-1" not in self._LIVE.latest
+        assert [r.getMessage() for r in caplog.records] == [
+            "Archived fills read: 3 on 1 market(s), 2026-08-01 to 2026-08-20 (UTC)"]
+
+    @pytest.mark.parametrize("archived, newest", [
+        ("2026-10-06T00:00:00Z", datetime(2026, 10, 6, tzinfo=UTC)),
+        ("2026-09-01T00:00:00Z", datetime(2026, 10, 6, tzinfo=UTC)),
+        ("2026-10-07T00:00:00Z", datetime(2026, 10, 7, tzinfo=UTC)),
+    ], ids=["in both lists", "older in the archive", "newer in the archive"])
+    def test_the_newer_of_the_two_lists_wins(self, archived, newest):
+        client = _archive_client(_fills_page([_fill_row("KXEXAMPLE-26NOV", archived)]))
+        got = scanner.add_archived_fills(client, self._LIVE)
+        assert got == scanner.FillTimes(
+            latest={**self._LIVE.latest, "KXEXAMPLE-26NOV": newest}, oldest=self._LIVE.oldest)
+
+    def test_every_page_is_read_with_one_signed_get_each(self):
+        # The newest fill is on the second page: no order is relied on
+        client = _archive_client(
+            _fills_page([_fill_row("KXOLD-1", "2026-08-01T10:00:00Z")], cursor="C1"),
+            _fills_page([_fill_row("KXOLD-1", "2026-08-20T10:00:00Z")], cursor=""))
+        got = scanner.add_archived_fills(client, self._LIVE)
+        assert got.latest["KXOLD-1"] == datetime(2026, 8, 20, 10, tzinfo=UTC)
+        base = "https://api.example.test/trade-api/v2/historical/fills?limit=1000"
+        assert [c.args[:2] for c in client.rest_client.request.call_args_list] == [
+            ("GET", base), ("GET", base + "&cursor=C1")]
+        # The live list is not read again
+        client.get_fills_without_preload_content.assert_not_called()
+
+    @pytest.mark.parametrize("body", [{"fills": [], "cursor": ""}, {"fills": None}])
+    def test_an_empty_archive_changes_nothing(self, body, caplog):
+        with caplog.at_level(logging.WARNING):
+            got = scanner.add_archived_fills(_archive_client(_json_reply(body)), self._LIVE)
+        assert got == self._LIVE and caplog.records == []
+
+    _GOOD = _fill_row("KXOLD-1", "2026-08-20T10:00:00Z")
+
+    @pytest.mark.parametrize("replies, problem", [
+        ([_error_reply(400, "Bad Request")],
+         "Could not read the account's archived fills (page 1): HTTP 400 Bad Request"),
+        ([_fills_page([_GOOD], cursor="C1"), _error_reply(404, "Not Found")],
+         "Could not read the account's archived fills (page 2): HTTP 404 Not Found"),
+        ([_json_reply({"market_fills": []})],
+         "Could not read the account's archived fills: page 1 is not a list of fills"),
+        ([_fills_page([_GOOD, dict(_GOOD, ticker=None)])],
+         "Could not read the account's archived fills: a fill on page 1 has no readable"),
+        ([_fills_page([_GOOD, dict(_GOOD, created_time="1970-01-01T00:00:00Z")])],
+         "Could not read the account's archived fills: a fill on page 1 has no readable"),
+        ([_fills_page([_GOOD], cursor="C1"), _fills_page([_GOOD], cursor="C1")],
+         "Archived fills fetch: cursor did not advance"),
+        ([_fills_page([_GOOD], cursor="C1"), _fills_page([_GOOD], cursor="C2"),
+          _fills_page([_GOOD], cursor="C3")],
+         "Archived fills fetch: reached SCANNER_MAX_PAGES (3)"),
+    ], ids=["refused", "a later page refused", "malformed", "no ticker", "no time",
+            "repeated cursor", "page cap"])
+    def test_an_archive_not_read_whole_adds_nothing(self, monkeypatch, caplog, replies,
+                                                    problem):
+        monkeypatch.setattr(scanner, "SCANNER_MAX_PAGES", 3)
+        with caplog.at_level(logging.INFO):
+            got = scanner.add_archived_fills(_archive_client(*replies), self._LIVE)
+        # The live reading itself: not one archived fill is kept
+        assert got is self._LIVE
+        first, second = [r.getMessage() for r in caplog.records]
+        assert first.startswith(problem) and second == self._NOT_USED
+        assert "HEADER-DUMP" not in caplog.text
+
+    def test_a_connection_failure_is_retried(self):
+        client = _archive_client(ProtocolError("Connection broken"), _fills_page([self._GOOD]))
+        with patch.object(_http.time, "sleep"):
+            got = scanner.add_archived_fills(client, self._LIVE)
+        assert "KXOLD-1" in got.latest
+        assert client.rest_client.request.call_count == 2
+
+
 def _order_row(status: str = "resting", **extra) -> dict:
     """One order as /portfolio/orders sends it; only its status is read."""
     return {"order_id": f"O-{status}", "ticker": "KXA-1", "side": "yes", "action": "buy",

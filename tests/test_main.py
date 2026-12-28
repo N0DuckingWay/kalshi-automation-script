@@ -5556,6 +5556,42 @@ class TestRunProdAddsToHeldPairs:
         assert f"Held pairs that may be added to this run: {int(adds)} of 1" in caplog.text
         assert self._warned(caplog) == []
 
+    @pytest.mark.parametrize("readable", [True, False])
+    def test_a_last_trade_the_live_list_lacks_is_looked_up_in_the_archive(
+            self, monkeypatch, caplog, readable):
+        """
+        Pins that a held pair whose last trade has left Kalshi's live list of
+        fills (it starts 30 days ago; the pair traded 50 days ago) is added to
+        once its price has moved since the archived fill, and is left alone,
+        its markets blocked from the finder, when the archive cannot be read.
+        """
+        ts = (_TICKER_TS_EARLY, _TICKER_TS_LATE)
+        client = self._client(monkeypatch, fill_rows=_trim_fills(_TICKER_HELD_A))
+        candles = self._candles({_TICKER_TS_EARLY: ("0.20", "0.18"),
+                                 _TICKER_TS_LATE: ("0.62", "0.60")})
+
+        def request(verb, url, headers=None, body=None):
+            if urlparse(url).path != config.HISTORICAL_FILLS_PATH:
+                return candles(verb, url, headers=headers, body=body)
+            if not readable:
+                return _raw_json_response({"error": "bad request"}, status=400,
+                                          reason="Bad Request")
+            return _raw_json_response({"fills": list(_trim_fills(*ts, days_ago=50)[1:]),
+                                       "cursor": ""})
+
+        client.rest_client.request = MagicMock(side_effect=request)
+        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True,
+                                      min_price_move=0.10)
+        if readable:
+            assert [set(pairs) for pairs in seen["ts"]] == [{frozenset(ts)}]
+            assert "price $0.60 then, $0.70 now (+10c, minimum 10c) -> may add" in caplog.text
+        else:
+            assert seen["ts"] == [{}] and self._traded(results) == {self._MAIN}
+            for blocked, markets in seen["blocked"]:
+                assert set(ts) <= blocked and not markets & set(ts)
+            assert ("Not adding to YES TS-EARLY / NO TS-LATE: no fill is listed on either "
+                    "market") in caplog.text
+
     def test_fills_that_cannot_be_read_mean_no_add_on(self, monkeypatch, caplog):
         """
         Pins that a run whose fills list cannot be read adds to no held pair,
@@ -6289,8 +6325,8 @@ class _SellExchange:
         fill_rows (list): The fills listing's records (_fill_row), oldest first.
         now (datetime | None): The exchange's clock for the fills its orders
             add; None reads the real time.
-        events (list): ("balance",), ("listing",), ("fills",), ("orders", the
-            read's query), ("candles", ticker) and ("order", body), in the
+        events (list): ("balance",), ("listing",), ("fills",), ("archived
+            fills",), ("orders", the read's query), ("candles", ticker) and ("order", body), in the
             order they happened.
     """
 
@@ -6302,7 +6338,8 @@ class _SellExchange:
                  books: dict | None = None, resting_orders: tuple = (),
                  orders_unreadable: str | None = None, more_events: tuple = (),
                  settlements: tuple = (), lookups: dict | None = None,
-                 sell_closes: tuple | None = None, main_pair: bool = True):
+                 sell_closes: tuple | None = None, main_pair: bool = True,
+                 archived_fills: tuple | None = ()):
         """
         Build the exchange and its client.
 
@@ -6340,7 +6377,10 @@ class _SellExchange:
                 client's main pair (MAIN-EARLY / MAIN-LATE), the pair a run
                 buys; False leaves a run nothing to buy unless include_time_series
                 or more_events offer it.
+            archived_fills (tuple | None): The records in Kalshi's archive of
+                older fills (_fill_row); None gives every read of it an HTTP 400.
         """
+        self.archived_fills = archived_fills
         self.ledger = {r["ticker"]: Decimal(r["position_fp"]) for r in held_rows}
         self.costs = {r["ticker"]: (r.get("market_exposure_dollars"),
                                     r.get("fees_paid_dollars")) for r in held_rows}
@@ -6355,6 +6395,8 @@ class _SellExchange:
         self.candles = {**_SELL_CANDLES, **(candles or {})}
         self.now: datetime | None = None
         self.reads: Counter = Counter()
+        # Ticker -> the end of each candle window asked for, in Unix seconds
+        self.candle_ends: dict = {}
         self.events: list = []
         client = _live_shape_client(
             monkeypatch, balance_payload=before, balance_payload_after=after,
@@ -6441,12 +6483,19 @@ class _SellExchange:
         return _raw_json_response({"market_positions": rows, "cursor": None})
 
     def _request(self, verb, url, headers=None, body=None):
-        """Serve a candle request (a GET) or an order (a POST)."""
+        """Serve the archive of older fills or a candle request (GETs), or an order (a POST)."""
+        if verb == "GET" and urlparse(url).path == config.HISTORICAL_FILLS_PATH:
+            self.events.append(("archived fills",))
+            if self.archived_fills is None:
+                return _raw_json_response({"error": "bad request"}, status=400,
+                                          reason="Bad Request")
+            return _raw_json_response({"fills": list(self.archived_fills), "cursor": ""})
         if verb == "GET":
             ticker = re.search(r"/markets/([^/?]+)/candlesticks", url).group(1)
             self.events.append(("candles", ticker))
             query = parse_qs(urlparse(url).query)
             start, end = int(query["start_ts"][0]), int(query["end_ts"][0])
+            self.candle_ends.setdefault(ticker, []).append(end)
             quotes = self.candles.get(ticker)
             candles = [] if quotes is None else [
                 {"end_period_ts": ts, "yes_ask": {"close_dollars": quotes[0]},
@@ -7729,7 +7778,7 @@ def _settlement_row(ticker: str, event_ticker: str, result: str, *, days_ago: fl
             "settled_time": settled.isoformat()}
 
 
-def _lone_exchange(monkeypatch, **kwargs) -> _SellExchange:
+def _lone_exchange(monkeypatch, *, mates: tuple = (), **kwargs) -> _SellExchange:
     """
     A _SellExchange for the lone leg above: NO on LONE-LATE, its pair-mate paid out.
 
@@ -7740,6 +7789,8 @@ def _lone_exchange(monkeypatch, **kwargs) -> _SellExchange:
 
     Args:
         monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+        mates (tuple): Keyword-only. More open markets (_mk_market) of the
+            same event, on LONE-LATE's ladder, which the account does not hold.
         **kwargs: _trim_exchange's other arguments (the balance replies, say).
 
     Returns:
@@ -7756,7 +7807,8 @@ def _lone_exchange(monkeypatch, **kwargs) -> _SellExchange:
     settlement = _settlement_row(_TICKER_LONE_PAID, "EVL-LONE", "no")
     return _trim_exchange(
         monkeypatch, held_rows=_LONE_ROWS, before=kwargs.pop("before", _LONE_BEFORE),
-        books=_LONE_BOOKS, more_events=(_ev("Lone Event", late),), settlements=(settlement,),
+        books=_LONE_BOOKS, settlements=(settlement,),
+        more_events=tuple(_ev("Lone Event", market) for market in (late, *mates)),
         lookups={_TICKER_LONE_PAID: (paid, "Lone Event")}, **kwargs)
 
 
@@ -8114,6 +8166,34 @@ class TestRunProdTrimsInADryRun:
         assert row[17].startswith("[sale: NO A / YES B, Kelly trim: 84 of 100 contracts, ")
         assert row[17].endswith("fees=$0.63] ")
 
+    def test_a_lone_legs_last_trade_may_be_an_archived_one_on_its_ladder(self, monkeypatch,
+                                                                         caplog):
+        # LONE-LATE last traded 60 days ago, and another market of its ladder,
+        # no longer held, 45 days ago: both only in the archive. The later one is
+        # its last trade, so the price move is measured from there. That market
+        # has no usable price, so only its fill keeps it in the run's list
+        mate = _mk_market("LONE-MATE", "EVL-LONE", "Will L happen by November 9, 2026?",
+                          "Outcome", "0.00", "1.00", price_level_structure="linear_cent",
+                          close_time=(datetime.now(UTC) + timedelta(days=38)).strftime(
+                              "%Y-%m-%dT%H:%M:%SZ"))
+        now = datetime.now(UTC)
+        traded = now - timedelta(days=45)
+        exchange = _lone_exchange(
+            monkeypatch, mates=(mate,), fill_rows=_trim_fills(),
+            archived_fills=(_fill_row("LONE-MATE", traded),
+                            _fill_row(_TICKER_LONE_LATE, now - timedelta(days=60))),
+            # NO asked 0.70 then, 0.90 now
+            candles={_TICKER_LONE_LATE: ("0.32", "0.30")})
+        code, _seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                            rebalance=True, size_cap=0.10,
+                                            min_price_move=0.20)
+        assert code == EXIT_OK
+        [check] = [m for m in _messages(caplog) if m.startswith("Kelly trim check: ")]
+        assert "45 day(s) ago" in check
+        assert "price $0.70 then, $0.90 now (+20c, minimum 20c)" in check
+        assert check.endswith("-> sell 84")
+        assert exchange.candle_ends == {_TICKER_LONE_LATE: [int(traded.timestamp())]}
+
     def test_a_lone_leg_trimmed_is_not_added_to(self, monkeypatch, caplog):
         # With no size cap, Kelly's own share sets the trim (41 of 100), so the leg is
         # not at its cap: it is left out as picked for a trim, its market blocked
@@ -8365,7 +8445,7 @@ class TestRunProdTrimsAfterAPriceMove:
     _CANDLES_THEN = {_TICKER_SELL_EARLY: ("0.50", "0.48"), _TICKER_SELL_LATE: ("0.64", "0.62"),
                      _TICKER_TS_EARLY: ("0.26", "0.24"), _TICKER_TS_LATE: ("0.66", "0.64")}
 
-    def _run(self, monkeypatch, caplog, argv: list) -> tuple:
+    def _run(self, monkeypatch, caplog, argv: list, **kwargs) -> tuple:
         """
         Run main() as a production dry run with --rebalance and a 10% cap.
 
@@ -8373,6 +8453,7 @@ class TestRunProdTrimsAfterAPriceMove:
             monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
             caplog (pytest.LogCaptureFixture): Captures the run's log.
             argv (list): The minimum price move's flags.
+            **kwargs: _trim_exchange's other arguments (the fills, say).
 
         Returns:
             tuple: (the exchange, seen, main's exit code); seen holds
@@ -8381,7 +8462,7 @@ class TestRunProdTrimsAfterAPriceMove:
         """
         exchange = _trim_exchange(monkeypatch, held_rows=_SELL_ROWS + _HELD_TS_PAIR,
                                   before=_TWO_PAIRS_BEFORE, include_time_series=True,
-                                  candles=self._CANDLES_THEN)
+                                  candles=self._CANDLES_THEN, **kwargs)
         seen: dict = {"plan_sales": [], "plan_trims": [], "log": []}
         real_sales, real_trims = main.plan_sales, main.plan_trims
 
@@ -8429,6 +8510,44 @@ class TestRunProdTrimsAfterAPriceMove:
         # Each market's price then was read once, from its candles
         assert sorted(e[1] for e in exchange.events if e[0] == "candles") == sorted(
             [_TICKER_SELL_EARLY, _TICKER_SELL_LATE, _TICKER_TS_EARLY, _TICKER_TS_LATE])
+
+    def test_a_last_trade_only_the_archive_has_is_measured_from(self, monkeypatch, caplog):
+        # The sellable pair last traded 50 days ago, before the live list begins
+        # (30 days ago): its fills come from the archive, and the trim is the one
+        # the pair gets when the live list still has them
+        [early, late] = _trim_fills(_TICKER_SELL_EARLY, _TICKER_SELL_LATE, days_ago=50)[1:]
+        exchange, seen, code = self._run(
+            monkeypatch, caplog, ["--min-price-move", "10"],
+            fill_rows=_trim_fills(_TICKER_TS_EARLY, _TICKER_TS_LATE),
+            archived_fills=(early, late))
+        assert code == EXIT_OK
+        [check] = [m for m in _messages(caplog) if m.startswith("Kelly trim check: ")]
+        assert "YES SELL-EARLY / NO SELL-LATE" in check and "50 day(s) ago" in check
+        assert "price $0.88 then, $1.01 now (+13c, minimum 10c)" in check
+        assert check.endswith("may keep 10.0% of $112.00 -> sell 19")
+        [sales] = [written for written in seen["log"] if written]
+        assert [(s.plan.legs[0].ticker, s.plan.count) for s in sales] == [
+            (_TICKER_SELL_EARLY, 19)]
+        # One read of each list, the live one first
+        assert [e[0] for e in exchange.events if "fills" in e[0]] == ["fills", "archived fills"]
+
+    def test_an_archive_that_cannot_be_read_holds_back_only_the_pair_that_needs_it(
+            self, monkeypatch, caplog):
+        exchange, seen, code = self._run(
+            monkeypatch, caplog, ["--min-price-move", "5"],
+            fill_rows=_trim_fills(_TICKER_TS_EARLY, _TICKER_TS_LATE), archived_fills=None)
+        assert code == EXIT_OK
+        assert any(m.startswith("Not trimming YES SELL-EARLY / NO SELL-LATE: no fill is "
+                                "listed on either market") for m in _messages(caplog))
+        # The pair with live fills, up 8c, is still trimmed
+        [sales] = [written for written in seen["log"] if written]
+        assert [s.plan.legs[0].ticker for s in sales] == [_TICKER_TS_EARLY]
+        assert exchange.candle_ends.keys() == {_TICKER_TS_EARLY, _TICKER_TS_LATE}
+
+    def test_a_run_whose_live_list_has_every_last_trade_never_asks_the_archive(
+            self, monkeypatch, caplog):
+        exchange, _seen, _code = self._run(monkeypatch, caplog, ["--min-price-move", "10"])
+        assert ("archived fills",) not in exchange.events
 
     def test_in_model_mode_the_minimum_still_holds_a_trim_back(self, monkeypatch, caplog):
         # main() in model mode as a dry run, from --model: the sellable pair, up
@@ -13511,6 +13630,40 @@ class TestMarketsAlwaysKept:
                                                     {"H1": object()}, True)
         assert keep is None and fills is None
         assert any("Keeping every market this run" in m for m in caplog.messages)
+
+    @pytest.mark.parametrize("minimum, held, asked", [
+        (0.1, ("H1", "GONE"), True), (0.1, ("H1",), False),
+        (None, ("H1", "GONE"), False), (None, ("H1",), False)])
+    def test_the_archive_is_read_only_for_a_price_move_with_a_last_trade_missing(
+            self, monkeypatch, minimum, held, asked):
+        when = datetime(2026, 11, 1, tzinfo=UTC)
+        live = scanner_mod.FillTimes(latest={"H1": when}, oldest=when)
+        merged = scanner_mod.FillTimes(
+            latest={"H1": when, "GONE": when - timedelta(days=9),
+                    "MATE": when - timedelta(days=5)}, oldest=when)
+        client, archive = MagicMock(), MagicMock(return_value=merged)
+        monkeypatch.setattr(main, "get_fill_times", lambda client: live)
+        monkeypatch.setattr(main, "add_archived_fills", archive)
+        keep, fills = main._markets_always_kept(client, self._settings(True, minimum),
+                                                dict.fromkeys(held, object()), True)
+        if asked:
+            # Every market traded is kept, and both planners get the merged reading
+            archive.assert_called_once_with(client, live)
+            assert fills is merged and keep == frozenset({"H1", "GONE", "MATE"})
+        else:
+            archive.assert_not_called()
+            assert fills is live and keep == frozenset(held) | {"H1"}
+
+    @pytest.mark.parametrize("live", [None, scanner_mod.FillTimes(latest={}, oldest=None)],
+                             ids=["unread", "empty"])
+    def test_the_archive_never_stands_in_for_the_live_list(self, monkeypatch, live):
+        archive = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", lambda client: live)
+        monkeypatch.setattr(main, "add_archived_fills", archive)
+        _keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1),
+                                                 {"H1": object()}, True)
+        assert fills is live
+        archive.assert_not_called()
 
 
 class TestMarketExclusion:

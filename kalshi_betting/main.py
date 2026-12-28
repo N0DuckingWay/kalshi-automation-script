@@ -282,6 +282,7 @@ from .reporter import (
     write_run_report,
 )
 from .scanner import (
+    add_archived_fills,
     check_shard_coverage,
     display_title,
     enrich_with_orderbook_prices,
@@ -1790,6 +1791,10 @@ def _markets_always_kept(client, settings: LiveSettings, held_positions: dict,
     (rebalancing on, with a wait or a minimum price move:
     seller.rebalance_reads_fills), every ticker in those fills. The fills are
     then read here, once, and handed back so both planners use this one read.
+    With a minimum price move set and a held market missing from Kalshi's live
+    list of fills, its archive of older fills is read too
+    (scanner.add_archived_fills), so the move can still be measured from a
+    pair's last trade; an archive that cannot be read adds nothing.
     Fails closed: None, meaning keep every market, when the positions listing
     was cut short (a held market may be missing from it) or the fills could
     not be read (the planners then refuse, as when their own read fails).
@@ -1824,6 +1829,13 @@ def _markets_always_kept(client, settings: LiveSettings, held_positions: dict,
             logging.info("Keeping every market this run: the account's fills could not "
                          "be read, so the markets it has traded are not known")
             return None, fills
+        # The price move is measured from a pair's last trade. A held market with
+        # no fill in the live list may have last traded before that list begins
+        if (settings.min_price_move is not None and fills.oldest is not None
+                and any(ticker not in fills.latest for ticker in held_positions)):
+            # Cross-module: one more read-only walk, of the archive. It comes after
+            # the live list, so a fill that moves between the two reads is still seen
+            fills = add_archived_fills(client, fills)
         keep |= set(fills.latest)
     return frozenset(keep), fills
 
@@ -2575,7 +2587,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     counted from a moment taken before the fetch (so no later than
     looked_at). It keeps every held market and, when a trim or add-on would
     wait on the account's fills, every market the account has traded: those
-    fills are read once, before the fetch (_markets_always_kept), and that
+    fills are read once, before the fetch (_markets_always_kept, which also
+    reads Kalshi's archive of older fills when the price move needs it), and that
     one read is handed to plan_trims and plan_add_ons. It keeps every market
     when the positions list was cut short or the fills could not be read,
     or when the run's model compares pairs with contracts at later deadlines
