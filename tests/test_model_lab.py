@@ -1591,6 +1591,34 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
                                                                           column, metric)
             assert view.metrics["share_paid"][column] == view.metrics["share_paid"][columns[0]]
     assert scored
+    # Each month alone: the "all" hours of that month and no other, Kalshi's price beside the rest
+    price = config.MODEL_YARDSTICK_NAMES["price"]
+    assert list(results.month_scores) == list(base_run.tested_months)
+    for start, found in results.month_scores.items():
+        after = date(start.year + start.month // 12, start.month % 12 + 1, 1)
+        for column in (*columns, price):
+            kind = next((kind for kind in trained if config.MODEL_NAMES[kind] == column),
+                        trained[0])
+            rows = model_lab.scored_rows(base_run.predictions_file, kind, _ts(start), "all")
+            here = rows.ts < _ts(after)
+            assert found.rows == here.sum()
+            names = np.array(rows.groups, dtype=object)[rows.group][here]
+            assert found.events == len(set(names.tolist()))
+            k = {rule.name: _REPLAY_K, price: 1.0}.get(column)
+            p = rows.p[here] if k is None else np.array([
+                config.time_series_profit_prob(
+                    config.time_series_mid_spread(*map(float, asks)), k=k)
+                for asks in rows.asks[here]])
+            want = model_lab.forecast_metrics(p, rows.paid[here], model_lab.would_buy(
+                p, rows.break_even[here]), names, seed=config.MODEL_SEED)
+            for metric in config.MODEL_METRICS:
+                assert found.metrics[metric][column] == want[metric], (start, column, metric)
+    # The months split the first view's hours between them, none twice
+    assert sum(found.rows for found in results.month_scores.values()) == results.views[
+        (base_run.tested_months[0], "all")].rows
+    # A forecast at the price never beats the cost plus fee, so it never buys
+    assert all(found.metrics["precision"][price][0] is None
+               for found in results.month_scores.values())
 
 
 def test_a_last_month_with_no_test_hour_keeps_every_model_result(base_db, base_run, tmp_path):

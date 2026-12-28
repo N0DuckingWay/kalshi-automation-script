@@ -3290,6 +3290,7 @@ class TestDashboardOnly:
                                         "before the pair ranking",
                                         "before the yardstick", "before the F scores",
                                         "before the my-rules rows",
+                                        "before the month scores",
                                         "before the input effects",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
@@ -3369,10 +3370,14 @@ class TestDashboardOnly:
             # A complete v16 file, whose months have no view scored only on
             # the hours the saved rules allow
             _rewrite_header(path, format="backtest-sweep-v16")
+        elif damage == "before the month scores":
+            # The format a run saved before ModelResults held each tested
+            # month's own scores (month_scores)
+            _rewrite_header(path, format="backtest-sweep-v17")
         elif damage == "before the input effects":
             # The format a run saved before ModelResults said what each input
             # column does to a model's forecast (input_effects and shap)
-            _rewrite_header(path, format="backtest-sweep-v17")
+            _rewrite_header(path, format="backtest-sweep-v18")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3388,7 +3393,7 @@ class TestDashboardOnly:
                       "before exact payout times", "before the saved model",
                       "before the pair ranking", "before the yardstick",
                       "before the F scores", "before the my-rules rows",
-                      "before the input effects"):
+                      "before the month scores", "before the input effects"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3402,10 +3407,11 @@ class TestDashboardOnly:
                    "before the yardstick": "v14",
                    "before the F scores": "v15",
                    "before the my-rules rows": "v16",
-                   "before the input effects": "v17"}[damage]
+                   "before the month scores": "v17",
+                   "before the input effects": "v18"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v18"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v19"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

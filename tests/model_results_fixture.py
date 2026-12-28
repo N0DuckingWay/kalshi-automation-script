@@ -693,6 +693,36 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
     return rows
 
 
+def _month_scores(trained: tuple[str, ...], saved_name: str | None
+                  ) -> dict[date, backtester.ModelMonthScores]:
+    """
+    Make up each month's own scores: every column's and Kalshi's price's.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds.
+        saved_name (str | None): The saved settings' column name, when they have one.
+
+    Returns:
+        dict[date, backtester.ModelMonthScores]: ModelResults.month_scores.
+    """
+    columns = (*(config.MODEL_NAMES[kind] for kind in trained),
+               *((saved_name,) if saved_name else ()), config.MODEL_YARDSTICK_NAMES["price"])
+    slots = (*(_slot(kind) for kind in trained), *((4,) if saved_name else ()), 4)
+    scores = {}
+    for month, start in enumerate(MONTHS):
+        metrics = _metrics(columns, slots, month, "all")
+        if len(MONTHS) - 1 > month:
+            # A forecast at the price never beats the cost plus fee, so it buys nothing
+            metrics["precision"][columns[-1]] = (None, None, None)
+            for metric in ("recall", "f1", "f0_5"):
+                metrics[metric][columns[-1]] = (0.0, 0.0, 0.0)
+        # The layout's own record of one month's scores
+        scores[start] = backtester.ModelMonthScores(
+            rows=(10_440, 14_465, 20_563, 412)[month], events=(96, 88, 101, 6)[month],
+            metrics=metrics)
+    return scores
+
+
 # Each view's rows and events, by From month: the "all" hours, the Monday 9am hours
 # and the "all" hours the saved rules allow
 _ROWS = {"all": (45_880, 35_440, 20_975, 412), "monday": (318, 244, 141, 0),
@@ -1107,4 +1137,5 @@ def model_results(*, saved: str | None = "band",
         held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
                         else None),
         yardstick=_yardstick(kinds, saved) if kinds else None,
-        month_checks={kind: _month_checks(kind, slot[kind]) for kind in kinds})
+        month_checks={kind: _month_checks(kind, slot[kind]) for kind in kinds},
+        month_scores=_month_scores(kinds, saved_name) if kinds else {})
