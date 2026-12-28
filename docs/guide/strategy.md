@@ -17,8 +17,6 @@ The strategy in full: what the bot buys, when it pays, how much it stakes, and h
 - [Trimming a held pair](#trimming-a-held-pair)
 - [Reading the outputs](#reading-the-outputs)
 
-**The flowchart is out of date:** `kalshi_bot_flowchart.pdf` in the repo root shows an older version of the strategy. Go by this page.
-
 ## What a time-series pair is
 
 A Kalshi market is a yes-or-no question. A YES contract pays $1 if the answer is yes, and a NO contract pays $1 if it is no. The other side pays nothing.
