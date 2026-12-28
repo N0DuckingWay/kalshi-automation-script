@@ -1111,6 +1111,11 @@ def test_a_models_key_covers_what_reshaping_its_inputs_adds(reshaped_rows, monke
     keys = [key(), key(off), key(training=replace(reshaped_rows, votes=votes)),
             key(training=replace(reshaped_rows, events=np.zeros_like(reshaped_rows.events)))]
     assert len(set(keys)) == len(keys)
+    with monkeypatch.context() as patcher:
+        # What the pages say of a column is not something a model learns from
+        patcher.setattr(config, "MODEL_RESHAPED_COLUMNS",
+                        dict.fromkeys(config.MODEL_RESHAPED_COLUMNS, "in other words"))
+        assert key() == keys[0]
     value = getattr(config, name)
     monkeypatch.setattr(config, name, dict(list(value.items())[1:]) if isinstance(value, dict)
                         else value + 1)

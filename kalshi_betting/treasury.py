@@ -19,9 +19,10 @@ Dependencies:
     backtest (load_risk_free_rates), dashboard (RiskFreeRates,
     SOURCE_CACHE, day_numbers), live_portfolio (RiskFreeRates, for the Portfolio
     tab's ratios), live_dashboard (load_risk_free_rates,
-    RiskFreeRates, SOURCE_CACHE) and model_page (RiskFreeRates, only as the
-    type of the yields the Models page is handed), the last three only
-    reading.
+    RiskFreeRates, SOURCE_CACHE), model_page (RiskFreeRates, only as the
+    type of the yields the Models page is handed) and new_models
+    (RiskFreeRates, SOURCE_CACHE, SOURCE_UNAVAILABLE, for the yields a
+    published page was drawn with), the last four only reading.
 
 Notes:
     Cash-management bills are filtered out. A date before the first auction

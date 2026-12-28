@@ -17201,6 +17201,23 @@ def _remove_old_builds(root: Path, keep: str | None) -> None:
                             exc_info=True)
 
 
+def models_note_html(text: str) -> str:
+    """
+    The line above the filter bar that says which models are newer than the rest of the page.
+
+    Args:
+        text (str): The sentence, or "" when every result is the full run's own.
+
+    Returns:
+        str: The line and its line break; "" for no text, which leaves the
+            page exactly as it is without one.
+    """
+    if not text:
+        return ""
+    return ('<p id="models-note" style="color:#616161; font-size:14px;">'
+            f"{html.escape(text)}</p>\n")
+
+
 def _publish_page(tmp_path: Path, out_path: Path, folder: Path | None) -> None:
     """
     Replace the dashboard with a written page, then delete the folders it no longer reads.
@@ -24213,6 +24230,7 @@ def generate_dashboard(
     period_end: date | None = None,
     remove_stale_k_table: bool = False,
     kept: KeptWork | None = None,
+    models_note: str = "",
 ) -> Path:
     """
     Assemble the dashboard's sections (nine, or ten with a per-category k table) into an HTML file, with a folder of chunk files beside it.
@@ -24432,6 +24450,9 @@ def generate_dashboard(
             --dashboard-only rebuild passes False, so a rebuild never removes
             one. False (default) never removes it. A sweep that holds the
             four runs writes its table whatever this says.
+        models_note (str): A line above the filter bar, for a page some of
+            whose models are newer than the rest (models_note_html). ""
+            (default) shows none.
         kept (KeptWork | None): Where the worker processes' finished cells
             are kept (resume.open_kept), so that a build that stops can be
             taken up again; what an earlier build left there is not
@@ -24862,7 +24883,7 @@ def generate_dashboard(
 {extra_data_note}
 {rf_note}
 {header_note}
-{filter_bar}
+{models_note_html(models_note)}{filter_bar}
 """
         # Where the page is streamed before it is renamed over the target
         # (below); the pid in its name keeps two concurrent runs apart. Named
