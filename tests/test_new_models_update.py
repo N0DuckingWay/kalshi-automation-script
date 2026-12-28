@@ -137,7 +137,7 @@ def _full_run_page(tmp_path: Path, full_run, monkeypatch, name: str = "whole") -
 def test_an_updated_page_shows_what_a_full_run_shows(full_run, folder, tmp_path, monkeypatch):
     page = nm.open_page(folder / PAGE)
     # The Sell menu's files are numbered above every one the page names itself
-    sell = max(nm._numbers_named(page)) + 1
+    sell = nm._highest_number(page) + 1
     dashboard._write_chunk_file(page.folder, sell, dashboard._packed_element(
         f"dash-chunk-{sell}", dashboard._pack_text("{}")))
     before, block = fixture.files_of(folder), page.block
@@ -168,6 +168,22 @@ def test_an_updated_page_shows_what_a_full_run_shows(full_run, folder, tmp_path,
     assert _block(folder)["model_known"] == {
         **block["model_known"], digest["neural_network"]: "neural_network"}
     assert "Neural network retrained December 26." in said
+
+
+@pytest.mark.parametrize("menu", ["dash-sell-0", "grid_catk", "grid_wait_off"])
+def test_a_new_file_never_takes_the_number_of_one_the_page_has_lost(folder, menu):
+    """The page says a lost file is missing. It would show another choice's figures as that one's."""
+    page = nm.open_page(folder / PAGE)
+    # One choice of the menu had the last file of all, which is gone
+    lost = max(int(re.search(r"chunk-(\d+)", path.name)[1]) for path in page.folder.iterdir()) + 1
+    name, held = ((nm._BLOCK_ID, {**page.block, menu: [[[None, [[lost]]]]]}) if menu in page.block
+                  else (menu, [[[-1, lost]]]))
+    old, new = (dashboard._packed_element(name, nm.packed_in(page.text, name)),
+                dashboard._packed_json_script(name, held))
+    assert page.text.count(old) == 1
+    (folder / PAGE).write_text(page.text.replace(old, new), "utf-8")
+    _rows, files = nm.add_model_files(_saved(folder), nm.open_page(folder / PAGE), ["logit"])
+    assert files and files[0] == dashboard._chunk_file(page.folder, lost + 1)
 
 
 def test_the_saved_run_keeps_its_date_and_names_the_newer_model(full_run, folder, monkeypatch):

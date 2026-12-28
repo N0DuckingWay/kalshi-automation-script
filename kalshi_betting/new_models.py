@@ -1278,18 +1278,22 @@ def _page_chunk(page: Page, number: int) -> dict:
                       FIX_REBUILD) from exc
 
 
-def _numbers_named(page: Page) -> set[int]:
+def _numbers_in(value: Any) -> Iterator[int]:
     """
-    List the files beside the page that its models' menus read.
+    Go through the numbers of files that a part of the page's data holds.
 
     Args:
-        page (Page): The page.
+        value (Any): The part: lists and dicts, one inside another, of
+            numbers and gaps.
 
-    Returns:
-        set[int]: Their numbers.
+    Yields:
+        int: Each number. A Sell block has -1 where it needs no file.
     """
-    return {number for rows in page.block["grid_model"].values() for cell in rows if cell
-            for number in cell.values()}
+    if isinstance(value, int):
+        yield value
+    elif isinstance(value, list | dict):
+        for one in value.values() if isinstance(value, dict) else value:
+            yield from _numbers_in(one)
 
 
 def check_model_files_are_there(page: Page) -> None:
@@ -1306,7 +1310,7 @@ def check_model_files_are_there(page: Page) -> None:
         Refused: Naming the first that is missing.
     """
     for path in (dashboard._chunk_file(page.folder, number)
-                 for number in sorted(_numbers_named(page))):
+                 for number in sorted(set(_numbers_in(page.block["grid_model"])))):
         if not path.is_file():
             raise Refused(f"A file the backtest page uses ({path.name}) is missing or damaged.",
                           FIX_REBUILD)
@@ -1677,13 +1681,38 @@ def bring_up_to_date(checked: Checked, run: model_lab.TrainingRun) -> Update | N
 
 # ── The page, with the new results in it ───────────────────────────────────────
 
+def _highest_number(page: Page) -> int:
+    """
+    Find the highest number of the files beside the page, those it names but has lost included.
+
+    A new file with the number of a lost one would be shown in its place.
+
+    Args:
+        page (Page): The page.
+
+    Returns:
+        int: The number.
+    """
+    there = map(_CHUNK_NAME.fullmatch, os.listdir(page.folder))
+    numbers = {int(name[1]) for name in there if name}
+    # What each menu of the page reads; Sell's numbers are in blocks of their own
+    numbers.update(_numbers_in([menu for name, menu in page.block.items()
+                                if name.startswith("grid")]))
+    for block in set(_numbers_in(page.block["sell_blocks"])):
+        # The page cannot open a missing or damaged one either, so it reads no file through it
+        with contextlib.suppress(TypeError, ValueError):
+            numbers.update(_numbers_in(unpack(packed_in(page.text, f"dash-sell-{block}"))))
+    return max(numbers)
+
+
 def add_model_files(saved: SavedRun, page: Page, changed: Iterable[str]
                     ) -> tuple[dict[str, list], list[Path]]:
     """
     Write the changed models' results as new files beside the page.
 
-    Each file is numbered above every file the page already uses, so nothing
-    shows them until the page names them, and none the page reads is touched.
+    Each file is numbered above every file the page already uses
+    (_highest_number), so nothing shows them until the page names them, and
+    none the page reads is touched.
 
     Args:
         saved (SavedRun): The run with its new results in place.
@@ -1700,8 +1729,7 @@ def add_model_files(saved: SavedRun, page: Page, changed: Iterable[str]
         OSError: If a file cannot be written; none of them is left then.
     """
     changed = frozenset(changed)
-    there = map(_CHUNK_NAME.fullmatch, os.listdir(page.folder))
-    first = max(_numbers_named(page) | {int(name[1]) for name in there if name}) + 1
+    first = _highest_number(page) + 1
     packer = page_packer(saved, page)
     # As if every file there were packed already, so each new one gets the next number
     packer.chunks = [None] * first
