@@ -210,7 +210,8 @@ class Payout:
         yes_value (Decimal | None): What one YES contract pays on a scalar
             result, in dollars (a NO contract pays 1 less this).
         revenue (Decimal | None): What Kalshi credited the account, in
-            dollars; None for a settlement rebuilt from the market itself.
+            dollars; None when Kalshi's record gives none, or for a
+            settlement rebuilt from the market itself.
     """
     ticker: str
     time: datetime
@@ -490,27 +491,60 @@ def _fill(row: dict) -> Fill:
                 _dec(row.get("fee_cost") or "0"))
 
 
+def _settlement_dollars(row: dict, dollars_key: str, cents_key: str) -> Decimal | None:
+    """
+    Read one amount of a settlement record in dollars.
+
+    Kalshi sends each amount twice: exactly, as dollar text, and in an older
+    field as whole cents rounded down. The dollar text is used whenever it is
+    there, and the cents only when it is missing or null. Dollar text that
+    cannot be read is an error, never a reason to use the cents. The cents
+    must be a whole number, so that a dollar amount is never divided by 100.
+
+    Args:
+        row (dict): A record from /portfolio/settlements.
+        dollars_key (str): The dollar field's name, e.g. "revenue_dollars".
+        cents_key (str): The older cents field's name, e.g. "revenue".
+
+    Returns:
+        Decimal | None: The amount in dollars; None if the record has neither.
+
+    Raises:
+        ValueError: If the field used cannot be read.
+    """
+    if row.get(dollars_key) is not None:
+        return _dec(row[dollars_key])
+    cents = row.get(cents_key)
+    if cents is None:
+        return None
+    if isinstance(cents, bool) or not isinstance(cents, int):
+        raise ValueError(f"{cents_key} is not a whole number of cents: {cents!r}")
+    return Decimal(cents) / 100
+
+
 def _payout_record(row: dict) -> Payout:
     """
     Read one settlement record.
 
-    Kalshi gives its revenue and value in whole cents; both are read as dollars.
+    Its amounts are read by _settlement_dollars. One the record does not give
+    is None, never $0: _book_payout then has no revenue to check against, and
+    cannot pay a scalar result.
 
     Args:
         row (dict): A record from /portfolio/settlements.
 
     Returns:
-        Payout: The settlement, with the revenue Kalshi credited.
+        Payout: The settlement, with the revenue Kalshi credited (None if
+            the record does not say).
 
     Raises:
         ValueError: If a number or time cannot be read.
         KeyError: If the ticker or the settlement time is missing.
     """
-    value = row.get("value")
     return Payout(str(row["ticker"]), _when(row["settled_time"]),
                   str(row.get("market_result") or ""),
-                  None if value is None else _dec(value) / 100,
-                  _dec(row.get("revenue") or 0) / 100)
+                  _settlement_dollars(row, "value_dollars", "value"),
+                  _settlement_dollars(row, "revenue_dollars", "revenue"))
 
 
 def _payout_key(row: dict) -> tuple[datetime, str]:
@@ -1507,8 +1541,9 @@ def _book_payout(lots: list[_Lot], payout: Payout) -> tuple[list[LedgerEvent], s
     lots.clear()
     tolerance = Decimal(config.LIVE_PAYOUT_TOLERANCE_DOLLARS)
     if payout.revenue is not None and abs(paid - payout.revenue) > tolerance:
-        return events, (f"{payout.ticker} paid ${payout.revenue} but the contracts held "
-                        f"add up to ${paid}")
+        # Kalshi's text can end in zeros ("9.980000"); normalize drops them
+        return events, (f"{payout.ticker} paid ${payout.revenue.normalize():f} but the "
+                        f"contracts held add up to ${paid.normalize():f}")
     return events, None
 
 
