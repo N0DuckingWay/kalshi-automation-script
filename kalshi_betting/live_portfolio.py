@@ -1541,8 +1541,9 @@ def _book_payout(lots: list[_Lot], payout: Payout) -> tuple[list[LedgerEvent], s
     lots.clear()
     tolerance = Decimal(config.LIVE_PAYOUT_TOLERANCE_DOLLARS)
     if payout.revenue is not None and abs(paid - payout.revenue) > tolerance:
-        return events, (f"{payout.ticker} paid ${payout.revenue} but the contracts held "
-                        f"add up to ${paid}")
+        # Kalshi's text can end in zeros ("9.980000"); normalize drops them
+        return events, (f"{payout.ticker} paid ${payout.revenue.normalize():f} but the "
+                        f"contracts held add up to ${paid.normalize():f}")
     return events, None
 
 

@@ -1308,9 +1308,9 @@ class TestLedger:
     def test_exact_revenue_that_disagrees_warns(self):
         payout = live_portfolio._payout_record(
             {"ticker": "S", "settled_time": _iso(T0 + timedelta(days=1)),
-             "market_result": "yes", "revenue_dollars": "9.9800", "revenue": 1000})
+             "market_result": "yes", "revenue_dollars": "9.980000", "revenue": 1000})
         [warning] = _ledger([_fill("f", "S", T0, True, 10)], payouts=[payout]).warnings
-        assert warning.startswith("S paid $9.98")
+        assert warning == "S paid $9.98 but the contracts held add up to $10"
 
     def test_an_unreadable_result_warns_and_keeps_the_contracts(self):
         ledger = _ledger([_fill("y", "Y", T0, True, 10)],
