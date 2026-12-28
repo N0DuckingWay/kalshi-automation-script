@@ -760,6 +760,9 @@ def _first_quote(models):
     lambda m: _view(m).metrics["brier_score"].__setitem__(m.saved_name, 0.5),
     lambda m: m.cap_replays["logit", 0.1, "7"].trades.pop(),
     lambda m: m.month_checks.__setitem__("logit", ()),
+    lambda m: m.month_scores[date(2026, 3, 1)].metrics["log_loss"].__setitem__("Logit", 0.5),
+    lambda m: m.month_scores[date(2026, 3, 1)].metrics["log_loss"].__setitem__(
+        "Kalshi's price", 0.5),
     lambda m: m.calibration.__setitem__("logit", ()),
     lambda m: m.rules_replays.replays[date(2026, 3, 1)]["Logit"].trades.pop(),
     lambda m: _set(m, "settle_dropped", -1),
@@ -782,7 +785,8 @@ def _first_quote(models):
     lambda m: m.rules_replays.trades_excluded[date(2026, 3, 1)].__setitem__("Logit", 99)],
     ids=["a profit", "a trade's prices while open", "a balance", "a score", "hours scored",
          "events under My rules", "the saved settings' score", "a trade at another cap",
-         "a month's check", "a calibration", "a trade under My rules", "pairs left out",
+         "a month's check", "a month's own score", "the price's score in a month",
+         "a calibration", "a trade under My rules", "pairs left out",
          "a score beside the price", "the price's own score",
          "the price's score without the first hour", "a final model's last day of data",
          "a column not measured", "hours looked at", "purchases looked at",
@@ -800,12 +804,13 @@ def test_one_difference_anywhere_is_found(full_run, change):
                             "kept_settings settle_dropped first_month data_through "
                             "held_rebalance rank_by"),
     (_view, "start end row_set rows events set_aside_pairs saved_trades_set_aside"),
+    (lambda models: models.month_scores[date(2026, 3, 1)], "rows events"),
     (lambda models: models.rules_replays,
      "spread_band buy_min_days_to_close tier_floors_dropped"),
     (lambda models: models.yardstick, "months rules why_no_purchases first_hour_purchases"),
     (lambda models: models.yardstick.hours, "events share_paid"),
     (lambda models: models.yardstick.purchases, "events share_paid")],
-    ids=["the run", "one view", "My rules", "beside the price", "its hours", "its purchases"])
+    ids=["the run", "one view", "one month alone", "My rules", "beside the price", "its hours", "its purchases"])
 def test_every_fact_that_depends_on_no_model_is_compared(full_run, part, names):
     changed = _models(full_run)
     for name in names.split():

@@ -854,6 +854,10 @@ class TestTheModelsPage:
         results = self._results(monkeypatch, entries, self._saved(), months)
         view = results.views[(months[0], "all")]
         assert view.not_measured == (self._NAME,) and view.replays["Logit"].trades
+        # Nor does the month alone have a score for them, while the price's has one
+        scores = results.month_scores[months[0]].metrics["brier_score"]
+        assert scores[self._NAME] == (None, None, None)
+        assert scores["Logit"][0] is not None and scores["Kalshi's price"][0] is not None
 
     def test_the_page_says_not_measured_and_never_zero(self, monkeypatch, tmp_path):
         results = self._results(monkeypatch, self._entries(), self._saved())
