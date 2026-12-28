@@ -1019,7 +1019,9 @@ backtest.py --new-models-only                — instead of all of the above, af
        └─ starting_checks()                  — the saved run, its page, the pair database and the
                                                 forecasts are one run's, and one saved model comes out
                                                 the same with today's code
-       └─ train_again()                      — model_lab.train_in_process: the changed kinds only
+       └─ train_again()                      — model_lab.train_in_process: the changed kinds only, or
+                                                every final model when the saved forecasts do not
+                                                match their checksum
        └─ bring_up_to_date()                 — replays and scores every kind; each one that did not
                                                 change must come out exactly as it was saved
        └─ publish()                          — new chunk files beside the page, then the page, the
