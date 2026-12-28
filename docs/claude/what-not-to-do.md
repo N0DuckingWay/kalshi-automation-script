@@ -474,7 +474,7 @@ The defaults server (`defaults_server.py`) is a tool a person runs. Its pages wr
 
 - **GETs only, all through the gate:** every request of `data_pull.py` goes through `data_pull._gate`, which refuses every other method and stops the pull while a live run holds the live-run lock.
 - **Give the pull no second client, no request that skips the gate and no thread pool:** its time limit is an alarm, which reaches only the main thread.
-- **Never let it load a trading module.**
+- **Never let it load a module that trades, sizes, backtests or runs a server,** directly or through another import: `trader`, `seller`, `strategy`, `main`, `backtester`, `backtest`, `scheduler`, `defaults_server`, `live_dashboard` or `v2_probe`. `scanner.py` and `auth.py` do load, through `historical.py`, and may: neither sends an order. `tests/test_data_pull.py::TestItCannotTradeOrGetInTheWay` checks this list.
 - **It must never hold up a live run:** `scheduler._start_data_pull` stays the last step of `run_job`, after the final `_save_state` and inside its own `try`. It never waits for the pull it starts, and never reads a pipe from it.
 - **More detail:** "The scheduler can start a data pull" in [scheduler-and-credentials.md](known-gotchas/scheduler-and-credentials.md).
 

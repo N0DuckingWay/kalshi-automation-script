@@ -134,7 +134,7 @@ A run's exit code is the only thing the scheduler knows about what happened in i
   - A sale left a pair uneven (`unbalanced`).
   - A move of cash between two sections (shards) of the exchange was not confirmed: Kalshi accepted it without a transfer ID, or it was not seen to arrive in time. The money may still be on its way, so check each shard's cash on the Kalshi website.
 - **`30`:** see [Runs that scan nothing](#runs-that-scan-nothing).
-- **`40`:** a held market could not be identified, or Kalshi's list of positions was cut short or showed fewer contracts than its value of the positions needs. An ERROR in `kalshi_arb.log` says which. A run that also needs a person to check something exits `20` instead.
+- **`40`:** a held market could not be identified, or Kalshi's list of positions was cut short or showed fewer contracts than its value of the positions needs, or, after the run's sales, the account held a market it did not hold at the start. An ERROR in `kalshi_arb.log` says which. A run that also needs a person to check something exits `20` instead.
 - **`50`:** see [One real-money run at a time](#one-real-money-run-at-a-time).
 - **`2`:** a scheduled run gives this code when no live defaults are saved, the saved file is refused, the saved model file cannot be used, or `ORDER_API_VERSION` in `config.py` is not `"v2"`. A run started by hand also gives it for a bad flag. `kalshi_arb.log` records nothing; the reason is in `kalshi_scheduler.log` under `Job failed (exit 2)`.
 
