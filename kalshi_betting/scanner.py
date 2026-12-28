@@ -206,8 +206,14 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import Any
 
-from ._http import api_call_with_retry, api_error_summary, fetch_json_page
+from ._http import (
+    api_call_with_retry,
+    api_error_summary,
+    fetch_json_page,
+    signed_request_json,
+)
 from .config import (
+    ARCHIVED_FILLS_PAGE_SIZE,
     BUY_SLIPPAGE_TICKS,
     COMBO_SHARD_DESCRIPTION,
     DEFAULT_EXCHANGE_INDEX,
@@ -219,6 +225,7 @@ from .config import (
     FILLS_EARLIEST_YEAR,
     FILLS_PAGE_SIZE,
     HELD_PAIR_CLOSE_GAP_SECONDS,
+    HISTORICAL_FILLS_PATH,
     INCLUDE_MVE_MARKETS,
     MARKET_PAGE_SIZE,
     MAX_ACTIVE_PRICE_DOLLARS,
@@ -3900,30 +3907,33 @@ def get_settlements(client: Any, *, unreadable_out: dict | None = None,
 @dataclass(frozen=True)
 class FillTimes:
     """
-    When the account last traded each market, from GET /portfolio/fills.
+    When the account last traded each market, from Kalshi's lists of its fills.
 
     A fill is one execution of one of the account's orders, placed by the bot
     or by a person. Every time carries its UTC zone (config.trade_day needs one)
     and falls in FILLS_EARLIEST_YEAR or later.
 
     Attributes:
-        latest (dict[str, datetime]): Market ticker -> time of its newest fill.
-        oldest (datetime | None): Time of the oldest fill in the list, on any
-            market; None for an empty list. A market missing from `latest`
-            has not traded since then (see get_fill_times).
+        latest (dict[str, datetime]): Market ticker -> time of its newest fill,
+            from the live list and, when add_archived_fills read it, the
+            archive of older fills.
+        oldest (datetime | None): Time of the oldest fill in the live list, on
+            any market; None for an empty list. A market missing from `latest`
+            has not traded since then (see get_fill_times). A time in `latest`
+            that came from the archive may be older.
     """
     latest: dict[str, datetime]
     oldest: datetime | None
 
 
-def get_fill_times(client: Any) -> FillTimes | None:
+def _walk_fills(read_page: Callable[..., Any],
+                kind: str = "") -> tuple[dict[str, datetime], datetime | None] | None:
     """
-    Read when the account last traded each market (GET /portfolio/fills).
+    Read one of Kalshi's two lists of the account's fills to its end.
 
-    Walks every page of the account's fills (retried, read-only GETs with no
-    time filter) and keeps each market's newest fill time and the list's
-    oldest. seller.plan_trims and seller.plan_add_ons read it for the wait
-    after a pair's last trade and the minimum price movement.
+    The live list (get_fill_times) and the archive (add_archived_fills) send
+    the same records, so both are read, and refused, by this one rule. It
+    relies on no order of the records.
 
     Fails closed: returns None, with one WARNING, when a page cannot be read,
     a cursor repeats, SCANNER_MAX_PAGES cuts the list short, or any one fill's
@@ -3931,18 +3941,19 @@ def get_fill_times(client: Any) -> FillTimes | None:
     A time before FILLS_EARLIEST_YEAR counts as unreadable: it is a server's
     stand-in for "no time". An empty list is a valid read.
 
-    `oldest` assumes the list holds every fill newer than its oldest one:
-    Kalshi moves the oldest fills to an archive (GET /historical/fills, which
-    this read skips) oldest first, so a market with no fill listed has not
-    traded since `oldest`.
-
     Args:
-        client (Any): An authenticated KalshiClient from auth.build_client().
+        read_page (Callable[..., Any]): Reads one page and returns its parsed
+            JSON; called with cursor= for every page after the first. Raises
+            when the page cannot be read.
+        kind (str): Which list this is, for the log: "" for the live one,
+            "archived " for the archive.
 
     Returns:
-        FillTimes | None: The fill times, in UTC; None (with a WARNING) when
-            the list could not be read whole.
+        tuple[dict[str, datetime], datetime | None] | None: Each market's newest
+            fill time and the list's oldest (None for an empty list), in UTC;
+            None (with a WARNING) when the list could not be read whole.
     """
+    label = f"{kind}fills".capitalize()
     latest: dict[str, datetime] = {}
     oldest: datetime | None = None
     newest: datetime | None = None
@@ -3952,18 +3963,12 @@ def get_fill_times(client: Any) -> FillTimes | None:
     seen_cursors: set[str] = set()
     pages = 0
     while True:
-        kwargs: dict = {"limit": FILLS_PAGE_SIZE}
-        if cursor:
-            kwargs["cursor"] = cursor
         try:
-            # Raw, retried read-only GET; a non-2xx reply raises here
-            data = api_call_with_retry(
-                fetch_json_page, client.get_fills_without_preload_content, **kwargs
-            )
+            data = read_page(**({"cursor": cursor} if cursor else {}))
         except Exception as exc:
             # One line, never the SDK's multi-line text with every header
-            logging.warning("Could not read the account's fills (page %d): %s",
-                            pages + 1, api_error_summary(exc))
+            logging.warning("Could not read the account's %sfills (page %d): %s",
+                            kind, pages + 1, api_error_summary(exc))
             return None
         pages += 1
         rows = data.get("fills") if isinstance(data, dict) else None
@@ -3972,8 +3977,8 @@ def get_fill_times(client: Any) -> FillTimes | None:
         if (not isinstance(data, dict) or "fills" not in data
                 or not isinstance(rows, (list, type(None)))
                 or not isinstance(new_cursor, (str, type(None)))):
-            logging.warning("Could not read the account's fills: page %d is not "
-                            "a list of fills with a cursor", pages)
+            logging.warning("Could not read the account's %sfills: page %d is not "
+                            "a list of fills with a cursor", kind, pages)
             return None
         for row in rows or []:
             raw_ticker = row.get("ticker") if isinstance(row, dict) else None
@@ -3985,9 +3990,10 @@ def get_fill_times(client: Any) -> FillTimes | None:
                     or when.year < FILLS_EARLIEST_YEAR):
                 # Fail closed on the first; each value is cut short in the log
                 logging.warning(
-                    "Could not read the account's fills: a fill on page %d has no readable "
+                    "Could not read the account's %sfills: a fill on page %d has no readable "
                     "market ticker or time (ticker %.80r, created_time %.80r), so when each "
-                    "market last traded is not known this run", pages, raw_ticker, raw_time)
+                    "market last traded is not known this run", kind, pages, raw_ticker,
+                    raw_time)
                 return None
             fills += 1
             if raw_ticker not in latest or when > latest[raw_ticker]:
@@ -3998,27 +4004,105 @@ def get_fill_times(client: Any) -> FillTimes | None:
                 newest = when
         if new_cursor and new_cursor in seen_cursors:
             logging.warning(
-                "Fills fetch: cursor did not advance (repeated) on page %d — "
-                "stopping; the list may be incomplete, so no fill time is used this run",
-                pages)
+                "%s fetch: cursor did not advance (repeated) on page %d — "
+                "stopping; the list may be incomplete, so no %sfill time is used this run",
+                label, pages, kind)
             return None
         # A list that ends on the last allowed page was not cut short
         if new_cursor and pages >= SCANNER_MAX_PAGES:
             logging.warning(
-                "Fills fetch: reached SCANNER_MAX_PAGES (%d) — stopping; the list "
-                "may be incomplete, so no fill time is used this run", SCANNER_MAX_PAGES)
+                "%s fetch: reached SCANNER_MAX_PAGES (%d) — stopping; the list "
+                "may be incomplete, so no %sfill time is used this run", label,
+                SCANNER_MAX_PAGES, kind)
             return None
         if not new_cursor:
             break
         seen_cursors.add(new_cursor)
         cursor = new_cursor
     if oldest is None or newest is None:
-        logging.info("Fills read: 0 on 0 market(s)")
+        logging.info("%s read: 0 on 0 market(s)", label)
     else:
         # The days are UTC dates; a caller counts days on the bot's own clock
-        logging.info("Fills read: %d on %d market(s), %s to %s (UTC)", fills, len(latest),
+        logging.info("%s read: %d on %d market(s), %s to %s (UTC)", label, fills, len(latest),
                      oldest.date().isoformat(), newest.date().isoformat())
-    return FillTimes(latest=latest, oldest=oldest)
+    return latest, oldest
+
+
+def get_fill_times(client: Any) -> FillTimes | None:
+    """
+    Read when the account last traded each market (GET /portfolio/fills).
+
+    Walks every page of the account's live fills list (retried, read-only GETs
+    with no time filter) and keeps each market's newest fill time and the
+    list's oldest. seller.plan_trims and seller.plan_add_ons read it for the
+    wait after a pair's last trade and the minimum price movement. Fails
+    closed on anything it cannot read (_walk_fills).
+
+    `oldest` assumes the list holds every fill newer than its oldest one:
+    Kalshi moves the oldest fills to an archive (GET /historical/fills, which
+    add_archived_fills reads) oldest first, so a market with no fill listed
+    has not traded since `oldest`.
+
+    Args:
+        client (Any): An authenticated KalshiClient from auth.build_client().
+
+    Returns:
+        FillTimes | None: The fill times, in UTC; None (with a WARNING) when
+            the list could not be read whole.
+    """
+    def read_page(**kwargs):
+        # Raw, retried read-only GET; a non-2xx reply raises here
+        return api_call_with_retry(fetch_json_page, client.get_fills_without_preload_content,
+                                   limit=FILLS_PAGE_SIZE, **kwargs)
+
+    walked = _walk_fills(read_page)
+    return None if walked is None else FillTimes(latest=walked[0], oldest=walked[1])
+
+
+def add_archived_fills(client: Any, fills: FillTimes) -> FillTimes:
+    """
+    Add the account's archived fills to a reading of its live ones (GET /historical/fills).
+
+    Kalshi moves fills some weeks old out of the live list into an archive. A
+    held pair whose last trade has moved there would have no last trade, and
+    a minimum price move could not be measured. main._markets_always_kept
+    calls this when that may be so.
+
+    The whole archive is read (retried, read-only GETs), with no market filter:
+    a lone leg's last trade may be on another market of its ladder that the
+    account no longer holds. Kalshi copies a fill to the archive before it
+    leaves the live list, so with the live list read first no fill is missed.
+    Each market keeps the newer of its two times, so a fill in both lists
+    changes nothing.
+
+    Fails closed: when the archive cannot be read whole (_walk_fills), none of
+    it is used, with one more WARNING.
+
+    Args:
+        client (Any): An authenticated KalshiClient from auth.build_client().
+        fills (FillTimes): The live list's reading, from get_fill_times just before.
+
+    Returns:
+        FillTimes: Each market's newest fill over both lists, with `oldest`
+            still the live list's; `fills` itself when the archive could not
+            be read whole.
+    """
+    def read_page(**kwargs):
+        # The pinned SDK has no method for the archive: a signed, retried, read-only GET
+        return api_call_with_retry(signed_request_json, client, "GET", HISTORICAL_FILLS_PATH,
+                                   query={"limit": ARCHIVED_FILLS_PAGE_SIZE, **kwargs})
+
+    walked = _walk_fills(read_page, "archived ")
+    if walked is None:
+        logging.warning("The archived fills are not used this run: a held pair with no fill in "
+                        "the live list is neither trimmed nor added to")
+        return fills
+    latest = dict(fills.latest)
+    for ticker, when in walked[0].items():
+        if ticker not in latest or when > latest[ticker]:
+            latest[ticker] = when
+    # `oldest` says how far back the live list reaches, which the archive does not change
+    return FillTimes(latest=latest, oldest=fills.oldest)
 
 
 # Every status GET /portfolio/orders gives an order (the pinned SDK's OrderStatus)

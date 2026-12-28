@@ -893,9 +893,11 @@ SALE_PARTNER_REVENUE_TOLERANCE_DOLLARS = 0.005
 
 # How many days ago, at most, a held market's partner may have paid out for a
 # take-profit sale or a Kelly trim to use it. A pair's deadlines are at most
-# MAX_DEADLINE_GAP_DAYS whole days apart and the held market still trades, so its
-# partner's deadline passed less than one day more than that ago; a late payout
-# only makes it more recent. One further day is spare. It must stay below 35:
+# MAX_DEADLINE_GAP_DAYS whole days apart, so until the held market's own deadline
+# its partner's passed less than one day more than that ago; a late payout only
+# makes it more recent. One further day is spare. A few markets trade on for days
+# after their stated deadline, and a partner can then be older than this at the
+# end. It must stay below 35:
 # Kalshi's live market lookup is to reach back only that many days, and one
 # settled market that cannot be looked up stops the search. An older settlement
 # is never taken for a partner, so an old trade can neither pose as one nor make
@@ -3531,6 +3533,12 @@ SETTLEMENT_PAGE_SIZE = 200
 # Fills per page from /portfolio/fills (scanner.get_fill_times); 200 is the
 # most the pinned SDK lets one request ask for.
 FILLS_PAGE_SIZE = 200
+
+# Kalshi's archive of the account's older fills, which leave the list above after
+# some weeks, and the most fills one page of it holds (scanner.add_archived_fills).
+# The path is written in full because the full path is what is signed.
+HISTORICAL_FILLS_PATH    = "/trade-api/v2/historical/fills"
+ARCHIVED_FILLS_PAGE_SIZE = 1000
 
 # Orders per page from /portfolio/orders (scanner.get_resting_orders, which
 # counts the orders resting on the account before a run trims); 200 is the

@@ -914,8 +914,8 @@ class TestPartners:
         assert world.calls["lookup"] == [_SAME_EVENT]
 
     def test_a_partner_31_days_old_is_still_found(self, monkeypatch):
-        # A pair's deadlines are under 31 days apart, so no partner that paid out
-        # at its deadline is older while the held market still trades
+        # A pair's deadlines may be just under 31 days apart, so a partner that
+        # paid out at its deadline can be this old on the held market's own
         world = _lone_world(_settled(_SAME_EVENT, _EV_B,
                                      at=datetime.fromtimestamp(_CK - 31 * _DAY, UTC)))
         (plan,) = world.plan(monkeypatch, 0.01)
@@ -3647,6 +3647,14 @@ class TestPlanTrims:
         assert [seller._price_text(d) for d in (0.97, 0.874, 0.8701, 1.0, 0.5, 0.34 + 0.53)] == [
             "$0.97", "$0.874", "$0.8701", "$1.00", "$0.50", "$0.87"]
 
+    @pytest.mark.parametrize("known", [_A, _B])
+    def test_a_trim_too_needs_an_archived_fill_on_every_held_market(self, monkeypatch, known):
+        case = self._risen(6, 4)
+        _with_wait(monkeypatch, 2)
+        for latest, trims in (({known: _BOUGHT}, False), ({_A: _BOUGHT, _B: _BOUGHT}, True)):
+            case.world.fills = _fills(latest, oldest=_BOUGHT + timedelta(days=2))
+            assert bool(case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10)) == trims
+
     def test_the_rise_is_the_two_markets_together(self, monkeypatch):
         # 6c on one market and 4c on the other is a 10c rise of the pair
         assert self._risen(6, 4).live(monkeypatch, 10_000, cap=0.10, min_move=0.10)
@@ -4169,6 +4177,40 @@ class TestPlanAddOns:
             assert _add_ons(case, monkeypatch)
         assert (f"Add-on check: {_PAIR_TEXT}, 30 contracts each, no fill listed (the fills "
                 "list starts 2025-12-13) -> may add") in caplog.text
+
+    def test_a_last_fill_older_than_the_live_list_is_measured_from(self, monkeypatch,
+                                                                   caplog):
+        # The live list starts two days after the pair last traded; its fill
+        # came from Kalshi's archive (scanner.add_archived_fills)
+        case = _moved(20)
+        case.world.fills = _fills({_A: _BOUGHT, _B: _BOUGHT},
+                                  oldest=_BOUGHT + timedelta(days=2))
+        _with_wait(monkeypatch, 2)
+        with caplog.at_level(logging.INFO):
+            assert _add_ons(case, monkeypatch, min_move=0.10)
+        assert (f"Add-on check: {_PAIR_TEXT}, 30 contracts each, last traded 2026-01-05, "
+                "7 day(s) ago, price $0.77 then, $0.97 now (+20c, minimum 10c) -> may add"
+                in caplog.text)
+        # The price then is read at that fill's moment
+        assert {end for _t, _e, _start, end in case.world.calls["candles"]} == {_FIRST}
+
+    @pytest.mark.parametrize("known, lone", [(_A, False), (_B, False), (_A, True)])
+    def test_an_archived_fill_is_not_the_last_trade_while_a_held_market_has_none(
+            self, monkeypatch, caplog, known, lone):
+        # A held market must have traded. With no fill for it in either list, its
+        # trade may be later than the archived one found on the other market (or,
+        # for a lone leg, on a market of its ladder), so the last trade is unknown
+        case = _lone(_moved(0, 20)) if lone else _moved(20)
+        _with_wait(monkeypatch, 2)
+        case.world.fills = _fills({known: _BOUGHT}, oldest=_BOUGHT + timedelta(days=2))
+        with caplog.at_level(logging.INFO):
+            assert _add_ons(case, monkeypatch, min_move=0.10) == {}
+        assert "is in neither Kalshi's live list of fills nor its archive" in caplog.text
+        assert "no fill is listed on" in caplog.text
+        assert case.world.calls["candles"] == []
+        # A fill the live list holds is later than any fill it lacks: that is known
+        case.world.fills = _fills({known: _BOUGHT}, oldest=_BOUGHT - timedelta(days=2))
+        assert _add_ons(case, monkeypatch, min_move=0.10)
 
     @pytest.mark.parametrize("ticker, side", [(_A, "YES"), (_B, "NO")])
     def test_candles_that_cannot_be_read_are_not_a_move(self, monkeypatch, caplog, ticker,
