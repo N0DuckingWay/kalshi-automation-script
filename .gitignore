@@ -70,6 +70,11 @@ eda_dashboard.html
 # Large, specific to one run, and a pickle (loading one runs code), so never shared
 /backtest_sweep.pkl.gz
 /backtest_sweep.pkl.gz.tmp
+# The lock every backtest command holds while it runs (config.BACKTEST_LOCK_FILE),
+# and the folder --new-models-only keeps the last run's forecasts and its
+# unfinished files in (config.NEW_MODELS_DIRNAME)
+/.backtest.lock
+/.new-models/
 # The pair database (config.PAIR_DATA_FILENAME): settled potential pairs, one
 # row per pair per hour. Large, and made from one checkout's market data, so
 # never shared. Also every file SQLite can leave beside it (its journal and
