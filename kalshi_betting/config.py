@@ -1349,11 +1349,13 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v17 adds a third view to each tested month of
-# ModelResults.views, scored only on the hours the saved rules allow
-# (MODEL_ROW_SET_RULES), when there are such rules; a v16 file lacks it.
-# (v16 added the F1 and F0.5 scores to each view's forecast rows
-# (ModelView.metrics, config.MODEL_METRICS). v15 added ModelResults.yardstick, every trained
+# v18 adds ModelResults.input_effects and ModelResults.shap, what each input
+# column does to each final model's forecast; a v17 file lacks them.
+# (v17 added a third view to each tested month of ModelResults.views, scored
+# only on the hours the saved rules allow (MODEL_ROW_SET_RULES), when there
+# are such rules. v16 added the F1 and F0.5 scores to each view's forecast
+# rows (ModelView.metrics, config.MODEL_METRICS). v15 added
+# ModelResults.yardstick, every trained
 # model compared with Kalshi's own price (backtester.ModelYardstick), and
 # ModelResults.month_checks, each month's model scored on the hours it
 # learned from, with what calibration did to its ranking, and
@@ -1395,7 +1397,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v17"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v18"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past

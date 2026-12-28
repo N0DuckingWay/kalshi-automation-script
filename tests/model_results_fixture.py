@@ -847,6 +847,42 @@ def _importance(slot: int) -> tuple:
                  for place, name in enumerate(ranked))
 
 
+def _input_effects(slot: int) -> tuple:
+    """
+    Make up what every input column does to one kind's forecast: its 20 heaviest and four lighter ones.
+
+    Args:
+        slot (int): The kind's place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.input_effects[kind]. The first 20 weights are
+            _importance's; the last column has no weight and no effects.
+    """
+    heaviest = _importance(slot)
+    lighter = [name for name in pair_features.model_input_columns(()) if name not in
+               input_columns()][:4]
+    weights = [*heaviest, *((name, 0.001 * (3 - place)) for place, name in enumerate(lighter))]
+    # Up for every second column, and more when the other columns move too
+    return tuple((name, weight, *((None, None) if weight == 0 else
+                                  (round(weight * (-1) ** place, 4), round(weight * 1.5, 4))))
+                 for place, (name, weight) in enumerate(weights))
+
+
+def _shap(slot: int) -> tuple:
+    """
+    Make up one kind's SHAP values: 12 hours in each of its 20 heaviest columns.
+
+    Args:
+        slot (int): The kind's place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.shap[kind]. The third hour has no value in any column.
+    """
+    return tuple((name, tuple((None if hour == 2 else float(hour),
+                               round((hour - 5.5) * weight / 6, 5)) for hour in range(12)))
+                 for name, weight in _importance(slot))
+
+
 def _history(kind: str, slot: int) -> tuple:
     """
     Make up one kind's month-by-month record: one entry per tested month.
@@ -1054,6 +1090,9 @@ def model_results(*, saved: str | None = "band",
         # The average lists no heaviest columns of its own
         importance={kind: _importance(slot[kind]) for kind in kinds
                     if kind != config.MODEL_AVERAGE_KIND},
+        input_effects={kind: _input_effects(slot[kind]) for kind in kinds
+                       if kind != config.MODEL_AVERAGE_KIND},
+        shap={kind: _shap(slot[kind]) for kind in kinds if kind != config.MODEL_AVERAGE_KIND},
         history={kind: _history(kind, slot[kind]) for kind in kinds},
         settle_dropped=({start: {"yes/yes": 3 + month, "no/no": 11 + 2 * month,
                                  "no/yes": 2 + month % 2}

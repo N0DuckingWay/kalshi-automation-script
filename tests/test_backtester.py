@@ -22246,7 +22246,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v17"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v18"
 
     # ── In the sweep: the entries' three sources ──
 
@@ -26494,6 +26494,8 @@ def _training_run(kinds: tuple[str, ...], months: tuple[date, ...], through: dat
         entry_check={kind: fx._entry_check(slot[kind]) for kind in trained},
         calibration={kind: fx._calibration(slot[kind]) for kind in trained},
         importance={kind: fx._importance(slot[kind]) for kind in trained},
+        input_effects={kind: fx._input_effects(slot[kind]) for kind in trained},
+        shap={kind: fx._shap(slot[kind]) for kind in trained},
         history={kind: tuple((month, 0.3, 0.16, 100, 500, 60, 10, True) for month in months)
                  for kind in trained},
         settle_dropped=({month: dict.fromkeys(config.MODEL_OUTCOMES, 0) for month in months}

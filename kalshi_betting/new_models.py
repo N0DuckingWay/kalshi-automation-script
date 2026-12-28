@@ -1031,8 +1031,11 @@ def _part_of(results: backtester.ModelResults, kinds: Iterable[str]) -> dict[str
 
     Returns:
         dict[str, Any]: Everything they hold about those kinds and about the
-            saved settings, but the time of the training and the comparison
-            with Kalshi's price (_yardstick_difference compares that).
+            saved settings, but the time of the training, the comparison
+            with Kalshi's price (_yardstick_difference compares that) and
+            what each input column does to a forecast (input_effects and
+            shap), which training measures again when only the way of
+            measuring changed and which no other result depends on.
     """
     kinds = set(kinds)
     kinds = [kind for kind in config.MODEL_FILE_KINDS if kind in kinds]
