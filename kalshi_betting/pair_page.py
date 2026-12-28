@@ -1474,7 +1474,8 @@ def _windows_of(marker: str, legs: tuple[str, ...] | None = None) -> list[str]:
 
     Args:
         marker (str): What sits between a column's start and its window suffix,
-            "_chg_" for movements and "_volume_" for volumes.
+            "_chg_" for movements, "_volume_" for volumes and "_volatility_"
+            for volatilities.
         legs (tuple[str, ...] | None): The only column starts to read ("a",
             "b"); None reads every column that has the marker.
 
@@ -1529,6 +1530,52 @@ def _measure_words(measure: str) -> str:
 
 # ─── Movement ─────────────────────────────────────────────────────────────────
 
+def _paid_and_lost_chart(ctx: _Build, sample: _Sample, columns: str, windows: list[str],
+                         masks: tuple, *, chart_id: str, title: str, figure: str, what: str,
+                         x_title: str, y_title: str) -> str:
+    """
+    One figure over each of its windows, as boxes for paid and for lost pairs.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        sample (_Sample): The sample.
+        columns (str): What the figure's column names start with, up to their
+            window suffix, such as "mid_spread_chg_".
+        windows (list[str]): The window suffixes, in column order.
+        masks (tuple): (name, colour, mask) for paid and for lost: the mask is
+            True for the sample's rows of pairs that paid (or lost).
+        chart_id (str): Keyword-only. The chart's id on the page.
+        title (str): Keyword-only. The chart's title.
+        figure (str): Keyword-only. The figure in words, after "has a", such as
+            "change in mid spread".
+        what (str): Keyword-only. The note's first words: what the figure is.
+        x_title (str): Keyword-only. The windows' axis title.
+        y_title (str): Keyword-only. The figure's axis title.
+
+    Returns:
+        str: HTML for the chart, or one line saying there is nothing to draw
+            when no sampled row has the figure.
+    """
+    labels = [_window_label(window) for window in windows]
+    series = []
+    counts = []
+    for name, color, mask in masks:
+        boxes = [_box_of(sample.columns[f"{columns}{window}"][mask]) for window in windows]
+        counts.append([0 if box is None else box.count for box in boxes])
+        series.append(_box_trace(ctx.go, name, color, labels, boxes))
+    traces = [trace for trace in series if trace is not None]
+    if not traces:
+        return _note(f"No sampled row of a pair that paid or lost has a {figure}, "
+                     "so there is no chart for it.")
+    per_window = "; ".join(f"{label} {_count(p)} / {_count(lo)}"
+                           for label, p, lo in zip(labels, counts[0], counts[1], strict=True))
+    note = f"{what} Rows with a figure, paid / lost: {per_window}."
+    return _chart(
+        ctx.go, title, note, traces, chart_id, x_title=x_title, y_title=y_title,
+        layout={"boxmode": "group"},
+        xaxis={"type": "category", "categoryorder": "array", "categoryarray": labels})
+
+
 def _movement_chart(ctx: _Build, sample: _Sample, measure: str, windows: list[str],
                     masks: tuple) -> str:
     """
@@ -1539,40 +1586,54 @@ def _movement_chart(ctx: _Build, sample: _Sample, measure: str, windows: list[st
         sample (_Sample): The sample.
         measure (str): The measure, such as "mid_spread".
         windows (list[str]): The window suffixes, in column order.
-        masks (tuple): (name, colour, mask) for paid and for lost: the mask is
-            True for the sample's rows of pairs that paid (or lost).
+        masks (tuple): As _paid_and_lost_chart takes them.
 
     Returns:
         str: HTML for the chart, or one line saying there is nothing to draw
             when no sampled row has a change figure.
     """
-    labels = [_window_label(window) for window in windows]
     words = _measure_words(measure)
-    series = []
-    counts = []
-    for name, color, mask in masks:
-        boxes = [_box_of(sample.columns[f"{measure}_chg_{window}"][mask]) for window in windows]
-        counts.append([0 if box is None else box.count for box in boxes])
-        series.append(_box_trace(ctx.go, name, color, labels, boxes))
-    traces = [trace for trace in series if trace is not None]
-    if not traces:
-        return _note(f"No sampled row of a pair that paid or lost has a change in {words}, "
-                     "so there is no chart for it.")
-    per_window = "; ".join(f"{label} {_count(p)} / {_count(lo)}"
-                           for label, p, lo in zip(labels, counts[0], counts[1], strict=True))
-    note = (f"The change in {words} (dollars): its value at the sampled hour minus its value "
-            "one window earlier. Rows with a change figure, paid / lost: "
-            f"{per_window}.")
-    return _chart(
-        ctx.go, f"Change in {words}", note, traces, f"move-{measure.replace('_', '-')}",
-        x_title="Window the change is measured over", y_title="Change (dollars)",
-        layout={"boxmode": "group"},
-        xaxis={"type": "category", "categoryorder": "array", "categoryarray": labels})
+    return _paid_and_lost_chart(
+        ctx, sample, f"{measure}_chg_", windows, masks,
+        chart_id=f"move-{measure.replace('_', '-')}", title=f"Change in {words}",
+        figure=f"change in {words}",
+        what=(f"The change in {words} (dollars): its value at the sampled hour minus its value "
+              "one window earlier."),
+        x_title="Window the change is measured over", y_title="Change (dollars)")
+
+
+def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, windows: list[str],
+                      masks: tuple) -> str:
+    """
+    How much one price jumped from hour to hour, as boxes for paid and for lost pairs.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        sample (_Sample): The sample.
+        start (str): What the columns' names start with: "a", "b" or "spread".
+        words (str): Whose price it is, such as "contract A's price".
+        windows (list[str]): The window suffixes, in column order.
+        masks (tuple): As _paid_and_lost_chart takes them.
+
+    Returns:
+        str: HTML for the chart, or one line saying there is nothing to draw
+            when no sampled row has a volatility.
+    """
+    return _paid_and_lost_chart(
+        ctx, sample, f"{start}_volatility_", windows, masks,
+        chart_id=f"move-{start}-volatility", title=f"Volatility of {words}",
+        figure=f"volatility of {words}",
+        what=(f"How much {words} jumped from one hour to the next in the window (dollars): 0.02 "
+              "means a usual hour's move was about 2 cents away from the average one. An offer "
+              "that appears, goes or shifts counts as a move, so in a contract few people trade "
+              "much of it is not trading."),
+        x_title="Window the volatility is measured over", y_title="Volatility (dollars)")
 
 
 def _movement_section(ctx: _Build) -> str:
     """
-    Movement: how each contract's mid and each spread moved over each window, paid against lost.
+    Movement: how each contract's mid and each spread moved over each window, and how much
+    the prices jumped from hour to hour on the way, paid against lost.
 
     Reads the sample. A sampled row of an impossible pair is in neither group.
 
@@ -1597,11 +1658,18 @@ def _movement_section(ctx: _Build) -> str:
     intro = _note(
         f"{_sample_words(sample)} Each chart takes one measure and shows, for each window, "
         "how it changed in the sampled rows of pairs that paid (green) and of pairs that lost "
-        f"(orange). {_BOX_READING} A row's change is empty, and not counted, when either value "
-        "it needs is missing, as in a pair's first hours. Rows of an impossible pair are "
-        "left out.")
-    return intro + "".join(_movement_chart(ctx, sample, measure, windows, masks)
-                           for measure in _movement_measures())
+        "(orange), then how much each price, and the gap between the two, jumped from hour to "
+        f"hour on the way (volatility). {_BOX_READING} A row's change is empty, and not counted, "
+        "when either value it needs is missing, as in a pair's first hours, and its volatility "
+        f"when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's hourly moves are "
+        "known. Rows of an impossible pair are left out.")
+    jumps = _windows_of("_volatility_")
+    return (intro
+            + "".join(_movement_chart(ctx, sample, measure, windows, masks)
+                      for measure in _movement_measures())
+            + "".join(_volatility_chart(ctx, sample, start, words, jumps, masks)
+                      for start, words in (("a", "contract A's price"), ("b", "contract B's price"),
+                                           ("spread", "the gap between the two prices"))))
 
 
 # ─── Volume and open interest ─────────────────────────────────────────────────

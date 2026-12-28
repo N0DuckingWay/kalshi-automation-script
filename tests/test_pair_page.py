@@ -1184,6 +1184,53 @@ class TestSample:
 
 # ─── Movement ─────────────────────────────────────────────────────────────────
 
+# What each volatility chart is about: its columns' start -> the words of its title
+VOLATILITIES = {"a": "contract A's price", "b": "contract B's price",
+                "spread": "the gap between the two prices"}
+VOLATILITY_WINDOWS = [("1d", "1 day"), ("1w", "7 days"), ("1m", "30 days")]
+
+
+class TestVolatility:
+    """The Movement section's charts of how much each price jumped from hour to hour."""
+
+    @pytest.mark.parametrize("start", VOLATILITIES)
+    def test_a_box_for_paid_and_one_for_lost_in_each_window(self, tmp_path, monkeypatch, start):
+        columns = [f"{start}_volatility_{suffix}" for suffix, _ in VOLATILITY_WINDOWS]
+        specs = [_Spec(1, rows=[dict.fromkeys(columns[:2], v / 100) for v in (1, 2, 3, 4, 5)]),
+                 _Spec(0, rows=[dict.fromkeys(columns, v / 100) for v in (10, 20)]),
+                 # An impossible pair's rows are left out
+                 _Spec(None, rows=[dict.fromkeys(columns, 9.0)])]
+        _, charts = _build(tmp_path, monkeypatch, _small(tmp_path, specs))
+        (paid, lost), kwargs = charts[f"move-{start}-volatility"]
+        # 5th, 25th, 50th, 75th, 95th percentile, linear between neighbours
+        five = pytest.approx((0.012, 0.02, 0.03, 0.04, 0.048))
+        assert _drawn(paid) == {"1 day": five, "7 days": five}
+        two = pytest.approx((0.105, 0.125, 0.15, 0.175, 0.195))
+        assert _drawn(lost) == {"1 day": two, "7 days": two, "30 days": two}
+        assert (paid.name, lost.name) == ("Paid", "Lost")
+        assert (paid.marker.color, lost.marker.color) == (pair_page._PAID_COLOR,
+                                                          pair_page._LOST_COLOR)
+        assert kwargs["xaxis"]["categoryarray"] == [words for _, words in VOLATILITY_WINDOWS]
+        assert "1 day 5 / 2; 7 days 5 / 2; 30 days 0 / 2" in kwargs["note"]
+
+    def test_the_titles_say_whose_price_it_is(self, tmp_path, monkeypatch):
+        row = dict.fromkeys(pair_features.VOLATILITY_COLUMNS, 0.01)
+        text, charts = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[row])]))
+        section = _section_text(text, "sec-movement")
+        for start, words in VOLATILITIES.items():
+            assert f"move-{start}-volatility" in charts
+            assert f"Volatility of {words}" in section
+
+    def test_one_with_no_figure_anywhere_has_no_chart_and_one_line(self, tmp_path, monkeypatch):
+        specs = [_Spec(1, rows=[{"a_volatility_1d": 0.01}]), _Spec(0, rows=[{}])]
+        text, charts = _build(tmp_path, monkeypatch, _small(tmp_path, specs))
+        assert [c for c in charts if c.startswith("move-")] == ["move-a-volatility"]
+        section = _section_text(text, "sec-movement")
+        for start in ("b", "spread"):
+            assert (f"No sampled row of a pair that paid or lost has a volatility of "
+                    f"{VOLATILITIES[start]}, so there is no chart for it.") in section
+
+
 class TestMovement:
     @pytest.mark.parametrize("measure", MEASURES)
     def test_a_box_for_paid_and_one_for_lost_in_each_window_worked_out_by_numpy(
@@ -1627,8 +1674,9 @@ class TestWholePage:
         assert len(dom.order) == len(set(dom.order)), "an id is used twice"
         plan = ["who-category", "who-gap", "who-mid", "who-hours", "spreads-ask", "spreads-bid",
                 "spreads-mid", "spreads-width", "move-a-mid", "move-b-mid", "move-mid-spread",
-                "move-ask-spread", "move-bid-spread", "vol-volume", "vol-oi", "cat-pairs",
-                "cat-tags", "time-new", "time-rows", "time-paid", "corr-heatmap"]
+                "move-ask-spread", "move-bid-spread", "move-a-volatility", "move-b-volatility",
+                "move-spread-volatility", "vol-volume", "vol-oi", "cat-pairs", "cat-tags",
+                "time-new", "time-rows", "time-paid", "corr-heatmap"]
         assert list(charts) == plan
         for chart_id in plan:
             assert dom.ids[chart_id][0] == "div"
@@ -1636,7 +1684,7 @@ class TestWholePage:
         def charts_in(sec_id):
             return re.findall(r'<div id="([^"]+)"', _section_text(text, sec_id))
 
-        assert charts_in("sec-movement") == plan[8:13]
+        assert charts_in("sec-movement") == [c for c in plan if c.startswith("move-")]
         assert charts_in("sec-volume") == ["vol-volume", "vol-oi"]
         assert charts_in("sec-correlations") == ["corr-heatmap"]
         assert charts_in("sec-columns") == []
