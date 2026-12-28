@@ -3392,7 +3392,7 @@ class TestDashboardOnly:
                    "before the my-rules rows": "v16"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v17"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v18"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

@@ -696,6 +696,17 @@ _RULES = [
     ({}, lambda r: _check(r, unseen=(10**9, 2, (0.1, 0.1, 0.1), (0.1, 0.1, 0.1))),
      "counts more hours of new events than hours in the month"),
     ({}, lambda r: _check(r, ranking="upside down"), "'upside down' is not one of"),
+    # Each month's own scores
+    ({}, lambda r: setattr(r, "month_scores", []), "month_scores is a list, not a dict"),
+    ({}, lambda r: r.month_scores.pop(date(2026, 10, 1)),
+     "month_scores: its months are not the tested months in order"),
+    ({}, lambda r: r.month_scores.update({date(2026, 9, 1): 3}), "is a int, not a ModelMonthScores"),
+    ({}, lambda r: r.month_scores.update({date(2026, 9, 1): replace(
+        r.month_scores[date(2026, 9, 1)], events=10**9)}), "no more events than rows"),
+    ({}, lambda r: r.month_scores[date(2026, 9, 1)].metrics["log_loss"].pop("Kalshi's price"),
+     "its log_loss row has the columns"),
+    ({}, lambda r: r.month_scores[date(2026, 9, 1)].metrics["brier_score"].update(
+        Logit=(1.5, None, None)), "brier_score of 'Logit'"),
     # The changes to training that were switched on
     # The average of the four: beside all of them, or left out
     ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),

@@ -5612,6 +5612,33 @@ class ModelView:
 
 
 @dataclass(frozen=True)
+class ModelMonthScores:
+    """
+    One tested month's forecast scores, over that month's own hours only.
+
+    A ModelView runs from its From month to the last day of data; this holds
+    a single month, so the Models page's "By month" table can put the
+    months one under another. The hours are the "all" row set's (the same
+    fixed-rate sample) from the month's first moment to its last (UTC).
+
+    Attributes:
+        rows (int): The hours the scores count (at least 0), the same for
+            every column.
+        events (int): The distinct event groups behind them, counted as
+            ModelView.events is.
+        metrics (dict[str, dict[str, tuple[float | None, float | None, float | None]]]):
+            Shaped like ModelView.metrics, with one more column: Kalshi's
+            own price as a forecast (config.MODEL_YARDSTICK_NAMES["price"]),
+            the chance 1 minus the pair's mid spread. The saved settings'
+            column is (None, None, None) but for share_paid in a month whose
+            view names it in not_measured.
+    """
+    rows: int
+    events: int
+    metrics: dict[str, dict[str, tuple[float | None, float | None, float | None]]]
+
+
+@dataclass(frozen=True)
 class ForecastComparison:
     """
     Several forecasts scored on the same rows, each beside its difference from Kalshi's price.
@@ -5950,6 +5977,10 @@ class ModelResults:
             that says why there are none (nothing is saved, or the saved
             settings are a model that buys from all pairs, so there are no
             rules to keep); None exactly when views is empty.
+        month_scores (dict[date, ModelMonthScores]): Each tested month (one of
+            the views' From months, every one of them) -> every column's
+            forecast scores, and Kalshi's price's, on that month's own hours;
+            {} exactly when views is empty.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5974,6 +6005,7 @@ class ModelResults:
     changes: tuple[str, ...] = ()
     saved_model_rules: str = MODEL_RULES_ALL
     rules_replays: ModelRulesReplays | str | None = None
+    month_scores: dict[date, ModelMonthScores] = field(default_factory=dict)
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6174,6 +6206,7 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
                         f"{', '.join(map(repr, RANK_BY_CHOICES))}, or None")
     _cap_replays_problems(results, trained, problems)
     _rules_replays_problems(results, trained, problems)
+    _month_scores_problems(results.month_scores, columns, starts, problems)
     if results.yardstick is not None:
         _yardstick_problems(results.yardstick, trained, starts, problems)
 
@@ -6980,6 +7013,37 @@ def _month_checks_problems(checks: Any, trained: tuple[str, ...], starts: list[d
             elif parts[2][0] > parts[1][0]:
                 problems.append(f"{where}: {month!r} counts more hours of new events than hours "
                                 f"in the month")
+
+
+def _month_scores_problems(scores: Any, columns: tuple[str, ...], starts: list[date],
+                           problems: list[str]) -> None:
+    """
+    Check month_scores: every tested month, each with every column's scores and Kalshi's price's.
+
+    Args:
+        scores (Any): ModelResults.month_scores.
+        columns (tuple[str, ...]): The columns every view has.
+        starts (list[date]): The views' From months, the tested months.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(scores, dict):
+        problems.append(f"month_scores is a {type(scores).__name__}, not a dict")
+        return
+    if list(scores) != starts:
+        problems.append("month_scores: its months are not the tested months in order")
+    for month, found in scores.items():
+        where = f"month_scores[{month!r}]"
+        if not isinstance(found, ModelMonthScores):
+            problems.append(f"{where} is a {type(found).__name__}, not a ModelMonthScores")
+            continue
+        if not (_is_count(found.rows) and _is_count(found.events)
+                and found.events <= found.rows and bool(found.events) == bool(found.rows)):
+            problems.append(f"{where}: its rows {found.rows!r} and events {found.events!r} are "
+                            f"not two counts, with an event behind any row and no more events "
+                            f"than rows")
+        # The same rules as a view's scores, with the price's column beside the rest
+        _view_metrics_problems(where, found.metrics, (*columns, MODEL_YARDSTICK_NAMES["price"]),
+                               found.rows, problems)
 
 
 def _settle_dropped_problems(settle_dropped: Any, starts: list[date],
@@ -23197,6 +23261,69 @@ def _group_ranks(groups: Sequence[str], group: np.ndarray) -> np.ndarray:
     return rank[np.asarray(group, dtype=np.int64)]
 
 
+def _column_scores(
+    columns: Sequence[str],
+    forecasts: Mapping[str, np.ndarray],
+    missing: Sequence[str],
+    mask: np.ndarray,
+    rows: Any,
+    group: np.ndarray,
+) -> dict[str, dict[str, tuple[float | None, float | None, float | None]]]:
+    """
+    Score every column's forecasts on one set of hours, for a view or for one month.
+
+    Args:
+        columns (Sequence[str]): The columns, in order; the first is never
+            one of `missing`.
+        forecasts (Mapping[str, np.ndarray]): Column -> its forecast for each
+            of `rows`' hours.
+        missing (Sequence[str]): The columns with nothing to score here.
+        mask (np.ndarray): bool, True for each hour that counts.
+        rows (Any): The hours (model_lab.ScoredRows).
+        group (np.ndarray): Each hour's event group (_group_ranks).
+
+    Returns:
+        dict: Each of config.MODEL_METRICS -> each column -> (value, low,
+            high), shaped as ModelView.metrics. share_paid's cell, which no
+            forecast changes, is the first column's in every column.
+    """
+    from . import model_lab
+    paid, break_even, groups = rows.paid[mask], rows.break_even[mask], group[mask]
+    metrics: dict[str, dict[str, tuple]] = {metric: {} for metric in MODEL_METRICS}
+    for column in columns:
+        if column in missing:
+            for metric in MODEL_METRICS:
+                metrics[metric][column] = (None, None, None)
+            continue
+        p = forecasts[column][mask]
+        # Each figure and its 90% range, the would-buy rule the same for every column
+        scores = model_lab.forecast_metrics(p, paid, model_lab.would_buy(p, break_even),
+                                            groups, seed=MODEL_SEED)
+        for metric in MODEL_METRICS:
+            metrics[metric][column] = tuple(None if value is None else float(value)
+                                            for value in scores[metric])
+    metrics["share_paid"] = dict.fromkeys(columns, metrics["share_paid"][columns[0]])
+    return metrics
+
+
+def _price_forecasts(rows: Any) -> np.ndarray:
+    """
+    Work out Kalshi's own price as a forecast of each hour: 1 minus the pair's mid spread.
+
+    Args:
+        rows (Any): The hours (model_lab.ScoredRows), each with all four asks.
+
+    Returns:
+        np.ndarray: float64, one chance per hour.
+    """
+    forecasts = np.empty(len(rows.asks), dtype=np.float64)
+    for number, (yes_a, no_a, yes_b, no_b) in enumerate(rows.asks.tolist()):
+        # The one rule for a pair's chance of paying, at a k of 1, as yardstick_forecasts reads it
+        mid = time_series_mid_spread(yes_a, no_a, yes_b, no_b)
+        forecasts[number] = time_series_profit_prob(mid, k=1.0)
+    return forecasts
+
+
 def _model_views(
     model_run: Any,
     replays: _ModelReplays,
@@ -23204,9 +23331,13 @@ def _model_views(
     *,
     gap_days: Mapping[frozenset, int],
     series_categories: Mapping | None,
-) -> dict[tuple[date, str], ModelView] | None:
+) -> tuple[dict[tuple[date, str], ModelView], dict[date, ModelMonthScores]] | None:
     """
     Lay out the Models tab's views: each From month and row set's forecast scores beside its replays.
+
+    It also scores each tested month alone, for the page's "By month" table:
+    every column, and Kalshi's own price (_price_forecasts), on the "all"
+    hours from the month's first moment to the next month's.
 
     For each row set (config.MODEL_ROW_SETS), each trained kind's scored
     hours are read once from the forecasts file (model_lab.scored_rows:
@@ -23248,9 +23379,10 @@ def _model_views(
         series_categories (Mapping | None): Kalshi's /series listing.
 
     Returns:
-        dict[tuple[date, str], ModelView] | None: (From month, row set) ->
-            its view, months in order and every row set of each month; None
-            when the kinds' hours differ or the saved settings' forecast
+        tuple[dict[tuple[date, str], ModelView], dict[date, ModelMonthScores]] | None:
+            (From month, row set) -> its view, months in order and every row
+            set of each month; and each month -> its own scores, in order.
+            None when the kinds' hours differ or the saved settings' forecast
             could not be worked out, each with one WARNING.
 
     Raises:
@@ -23265,7 +23397,7 @@ def _model_views(
     # Each From month's first moment, where model_lab's months begin (00:00 UTC)
     starts = [(month, _day_start_ts(month)) for month in replays.months]
     if not kinds or not starts:
-        return {}
+        return {}, {}
     month_tables = None
     # K by days reads each hour's own day's values, never the saved ones
     day_values = (replays.day_tables if saved.settings is not None
@@ -23293,6 +23425,8 @@ def _model_views(
                          "month, or its own table was too large to keep",
                          ", ".join(all_time_months), CATEGORY_K_MIN_TABLE_CANDIDATES)
     built: dict[tuple[date, str], ModelView] = {}
+    month_scores: dict[date, ModelMonthScores] = {}
+    price = MODEL_YARDSTICK_NAMES["price"]
     for row_set in MODEL_ROW_SETS:
         base = None
         forecasts: dict[str, np.ndarray] = {}
@@ -23316,6 +23450,8 @@ def _model_views(
             if saved_p is None:
                 return None
             forecasts[saved.name] = saved_p
+        if row_set == MODEL_ROW_SETS[0]:
+            forecasts[price] = _price_forecasts(base)
         group = _group_ranks(base.groups, base.group)
         # The hours each view counts: the row set's own, and beside "all" the
         # ones of them the saved rules allow, when there are rules to keep
@@ -23333,27 +23469,19 @@ def _model_views(
                             if replays.replays[month][column] is None)
             if day_values is not None and not missing:
                 mask &= ~np.isnan(forecasts[saved.name])
-            paid, break_even, groups = base.paid[mask], base.break_even[mask], group[mask]
-            metrics: dict[str, dict[str, tuple]] = {metric: {} for metric in MODEL_METRICS}
-            for column in replays.columns:
-                if column in missing:
-                    for metric in MODEL_METRICS:
-                        metrics[metric][column] = (None, None, None)
-                    continue
-                p = forecasts[column][mask]
-                # Each figure and its 90% range, the would-buy rule the same for every column
-                scores = model_lab.forecast_metrics(p, paid, model_lab.would_buy(p, break_even),
-                                                    groups, seed=MODEL_SEED)
-                for metric in MODEL_METRICS:
-                    metrics[metric][column] = tuple(None if value is None else float(value)
-                                                    for value in scores[metric])
-            # The share paid, which no forecast changes: one cell in every column
-            share_paid = metrics["share_paid"][replays.columns[0]]
-            metrics["share_paid"] = dict.fromkeys(replays.columns, share_paid)
+            metrics = _column_scores(replays.columns, forecasts, missing, mask, base, group)
+            if name == MODEL_ROW_SETS[0]:
+                # The same hours, cut at the end of the month: this month alone
+                next_month = (month.replace(day=28) + timedelta(days=4)).replace(day=1)
+                alone = mask & (base.ts < _day_start_ts(next_month))
+                month_scores[month] = ModelMonthScores(
+                    rows=int(alone.sum()), events=len(np.unique(group[alone])),
+                    metrics=_column_scores((*replays.columns, price), forecasts, missing,
+                                           alone, base, group))
             set_aside_trades = replays.saved_trades_set_aside[month]
             built[(month, name)] = ModelView(
                 start=month, end=replays.data_through, row_set=name, rows=int(mask.sum()),
-                events=len(np.unique(groups)),
+                events=len(np.unique(group[mask])),
                 set_aside_pairs=int(replays.set_aside_pairs[month]),
                 saved_trades_set_aside=(None if set_aside_trades is None
                                         else int(set_aside_trades)),
@@ -23361,8 +23489,9 @@ def _model_views(
                 replays=dict(replays.replays[month]), not_measured=missing,
                 trades_excluded={column: int(count) for column, count
                                  in replays.trades_excluded[month].items()})
-    return {(month, name): built[(month, name)] for month, _moment in starts
-            for name in (*MODEL_ROW_SETS, MODEL_ROW_SET_RULES) if (month, name) in built}
+    views = {(month, name): built[(month, name)] for month, _moment in starts
+             for name in (*MODEL_ROW_SETS, MODEL_ROW_SET_RULES) if (month, name) in built}
+    return views, month_scores
 
 
 def yardstick_forecasts(hours: Any, saved_k: float | None) -> dict[str, np.ndarray]:
@@ -23799,7 +23928,8 @@ def _model_results(
             # The four kinds, and their average when it is switched on
             not_trained=dict.fromkeys(model_lab.kinds_asked_for(), reason), rank_by=rank_by)
     else:
-        views: dict[tuple[date, str], ModelView] | None = {}
+        views: dict[tuple[date, str], ModelView] = {}
+        month_scores: dict[date, ModelMonthScores] = {}
         yardstick = rules_replays = None
         if not _replays_wanted(model_run):
             logging.info("Models tab: the training run left nothing to replay (no forecasts "
@@ -23825,11 +23955,11 @@ def _model_results(
                 # which the entries hold
                 # K by days is scored only on pairs whose days hold however they ended
                 by_days = saved.settings is not None and saved.settings.k_by_days is not None
-                views = _model_views(model_run, replayed, _market_event_tickers(entries),
-                                     gap_days=_pair_gap_days(
-                                         [rec for rec in entries if _days_known_ahead(rec)]
-                                         if by_days else entries),
-                                     series_categories=series_categories)
+                scored = _model_views(model_run, replayed, _market_event_tickers(entries),
+                                      gap_days=_pair_gap_days(
+                                          [rec for rec in entries if _days_known_ahead(rec)]
+                                          if by_days else entries),
+                                      series_categories=series_categories)
             except (model_lab.ModelLabError, sqlite3.Error) as exc:
                 # A missing file or one of another format (ModelLabError), or
                 # one whose tables cannot be read (sqlite3.Error: a missing
@@ -23846,8 +23976,9 @@ def _model_results(
                 logging.warning("Models tab: the saved settings (K by days) cannot be "
                                 "replayed: %s, so this run keeps no model results", exc)
                 return None
-            if views is None:
+            if scored is None:
                 return None
+            views, month_scores = scored
             rules_replays = replayed.rules_replays if views else None
             try:
                 yardstick = _model_yardstick(model_run, live)
@@ -23894,7 +24025,8 @@ def _model_results(
             final_models=tuple(model_run.final_models),
             not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
             held_rebalance=held_rebalance, rank_by=rank_by, yardstick=yardstick,
-            month_checks=dict(model_run.month_checks), changes=tuple(model_run.changes))
+            month_checks=dict(model_run.month_checks), changes=tuple(model_run.changes),
+            month_scores=month_scores)
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:
