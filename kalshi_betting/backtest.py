@@ -183,8 +183,9 @@ Notes:
     (config.MODEL_LAB_LOG_FILE). A later run trains again only the month
     models whose data or settings changed, and the four final models
     whenever the database's last day of data moved, which a daily rebuild
-    does. The sweep is handed the training run (model_run), and the Models
-    page's results replay each trained model and the saved live settings.
+    does, or the saved forecasts do not match their checksum. The sweep is
+    handed the training run (model_run), and the Models page's results
+    replay each trained model and the saved live settings.
     No database file, a training that fails (another training run holding
     the models folder's lock among the reasons) or one that cannot be
     started is one WARNING: the sweep is handed the one-line reason, which

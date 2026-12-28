@@ -661,29 +661,6 @@ def _final_files(results: backtester.ModelResults | model_lab.TrainingRun
     return {kind: (file, digest) for kind, file, digest, *_ in results.final_models}
 
 
-def _damaged(path: Path) -> bool:
-    """
-    Whether some part of a SQLite file is damaged, though its first tables may still be read.
-
-    It reads the whole file, a few seconds for the largest.
-
-    Args:
-        path (Path): The file.
-
-    Returns:
-        bool: True when it is; False for a file that is missing or locked.
-    """
-    try:
-        with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro",
-                                                uri=True)) as conn:
-            return conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
-    except sqlite3.OperationalError:
-        return False
-    except (sqlite3.DatabaseError, UnicodeDecodeError):
-        # The second is Python's, for damage in the name of a table or a column
-        return True
-
-
 def _with_files_beside(path: Path) -> list[str]:
     """
     Name a SQLite file and every file SQLite left beside it, for a message that says to delete them.
@@ -745,7 +722,7 @@ def forecasts_of(saved: SavedRun, files: Sequence[Path], pair_data: Path,
             the saved run's.
         pair_data (Path): The pair database.
         damaged (Collection[Path]): Those of the files known to be damaged
-            somewhere (_damaged). None of their forecasts can be trusted.
+            somewhere (model_lab.damaged). None of their forecasts can be trusted.
 
     Returns:
         tuple[Path, str]: The file, and when the pair database it was made
@@ -1476,7 +1453,7 @@ def _not_trained(why: str) -> Refused:
         return Refused(why, _unreadable("The pair database", exc).fix)
     except sqlite3.Error as exc:
         fix = _unreadable("The pair database", exc).fix
-    if _damaged(path):
+    if model_lab.damaged(path):
         return Refused(f"{why} The pair database is damaged.", pair_data=True)
     return Refused(why, fix)
 
@@ -2120,7 +2097,7 @@ def _close_or_delete(names: Sequence[str], then: str) -> str:
     """
     file, *left = names
     return (f"If another program has {file} open, close it, then run this again. If you still "
-            f"find {backtest.join_names(left)} beside it, the file may be half changed: {then}")
+            f"find {backtest.join_names(left)} beside it, {then}")
 
 
 def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
@@ -2154,25 +2131,26 @@ def _with_advice(refused: Refused, saved: SavedRun | None, trained: bool,
                   if refused.fix != FIX_NOTHING and model_lab.unfinished_change(path)
                   and len(names := _with_files_beside(path)) > 1]
     pair_data = _with_files_beside(config.PAIR_DATA_FILE)
-    # A full backtest copies forecasts from the old file, and trains on the old pair database when
-    # it cannot build a new one. It would not notice one wrong number in either
-    # (os.path's own look says no, and raises nothing, for a folder that cannot be opened)
-    old = [*(pair_data if refused.pair_data or len(pair_data) > 1 else ()),
-           *(_with_files_beside(live) if os.path.exists(live) else ())]
-    delete = (f"delete {backtest.join_names(old)}, since a full backtest could take a wrong number "
-              "from there. The trained model of each month is kept, so this adds only minutes."
-              if old else "")
+    # A full backtest that cannot build the pair database again trains on the old one, and would
+    # not notice a wrong number in it. Its training checks the forecasts file itself
+    why = ("a full backtest cannot replace the pair database while another file is beside it"
+           if len(pair_data) > 1 else
+           "a full backtest that cannot build the pair database again would use it as it is")
+    delete = (f"delete {backtest.join_names(pair_data)}, since {why}."
+              if refused.pair_data or len(pair_data) > 1 else "")
     # What to do when running this again does not help
     last = (f"first {delete} Then run a full backtest: {full}" if delete
             else f"a full backtest is needed: {full}")
     if unfinished:
-        # First, whatever else is wrong: SQLite would read these files into the new forecasts that
-        # every training puts there, a full backtest's too. The next start says what is left to do
-        parts.append(_close_or_delete(unfinished[0], f"delete {backtest.join_names(unfinished[0])}, "
-                                                     "then run this again."))
+        # First, whatever else is wrong: every training refuses while these files are there, a full
+        # backtest's too, since SQLite would read them into the new forecasts. The forecasts file
+        # itself stays, since the training checks it. The next start says what is left to do
+        file, *left = unfinished[0]
+        parts.append(_close_or_delete(unfinished[0], f"delete {backtest.join_names(left)} but keep "
+                                                     f"{file}, then run this again."))
     elif refused.fix in (FIX_FULL_RUN, FIX_AGAIN) and len(pair_data) > 1:
         # A full backtest can neither replace the database then nor train from it
-        parts.append(_close_or_delete(pair_data, last))
+        parts.append(_close_or_delete(pair_data, f"the file may be half changed: {last}"))
     elif refused.fix == FIX_FULL_RUN:
         parts += [f"First {delete}"] if delete else []
         parts.append(f"A full backtest is needed: {full}")
@@ -2227,10 +2205,10 @@ def run(today: date | None = None) -> str:
                 done.append("The update that was stopped before is now finished: both tabs show "
                             "its results.")
             before = {name: _hash_of(root / name) for name in _SWAPPED}
-            # Whole, once: the checks below read little of them, and the training that finds the
-            # damage stops with nothing done. Before the saved run is read, since its refusals
-            # can ask for a full backtest, which trains from the live one too
-            damaged = {path for path in (kept, live) if _damaged(path)}
+            # Whole, once: the checks below read little of them, and a damaged one must not pass
+            # for the saved run's. A damaged live file is no reason to stop when the second name
+            # holds those: the training makes it again
+            damaged = {path for path in (kept, live) if model_lab.damaged(path)}
             with log_step("Reading the saved backtest"):
                 saved = load_saved_run(saved_file)
             # First, since without them a rebuild of the page would be for nothing. The second
@@ -2239,14 +2217,8 @@ def run(today: date | None = None) -> str:
             check_shared_settings(found)
             # Only now that its own reader took it: opening a file in SQLite's write-ahead form
             # leaves files beside it, and a rebuild of the database refuses those
-            if _damaged(config.PAIR_DATA_FILE):
+            if model_lab.damaged(config.PAIR_DATA_FILE):
                 raise Refused("The pair database is damaged.", pair_data=True)
-            if live in damaged:
-                # Only the second name holds the saved run's then, so deleting this one is safe
-                raise Refused(f"Delete {backtest.join_names(_with_files_beside(live))}, then run "
-                              "this again: it is damaged, and a training that starts from a copy "
-                              "of it fails. The saved backtest's own forecasts are safe in "
-                              "another file.", FIX_NOTHING)
             refuse_unfinished_builds(saved_file, root / config.DASHBOARD_FILENAME, builds)
             free = shutil.disk_usage(root).free / 1e9
             if free < config.NEW_MODELS_MIN_FREE_GB:

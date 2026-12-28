@@ -11,7 +11,9 @@ Purpose:
     contract A, whose wording states the earlier deadline, and NO on
     contract B, the later one; it pays $1 unless the event happens between
     the two deadlines. The database is big enough to train small models on
-    in a few seconds and holds a signal they can learn:
+    in a few seconds. keep_checksum writes the checksum of a forecasts file
+    a test changed, so that training carries on with it. The database holds
+    a signal the models can learn:
 
       - LADDER_EVENTS events, one starting every EVENT_SPACING_DAYS days
         from FIRST_DEADLINE, each a ladder of three rungs (contracts whose

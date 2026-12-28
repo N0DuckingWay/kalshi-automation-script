@@ -1373,6 +1373,20 @@ def test_a_forecasts_file_that_cannot_be_read_is_made_again(base_db, base_run, t
     assert "could not be copied" in caplog.text
 
 
+def test_forecasts_damaged_before_their_checksum_was_taken_are_made_again(base_db, base_run,
+                                                                          tmp_path, caplog):
+    """The checksum matches then, and training would stop at the damage every time."""
+    out = _copy_models(base_run, tmp_path / "models")
+    path = out / config.MODEL_PREDICTIONS_FILENAME
+    whole = bytearray(path.read_bytes())
+    page = len(whole) // 4096 // 3 * 4096
+    whole[page:page + 4096] = bytes(4096)
+    path.write_bytes(bytes(whole))
+    fixture.keep_checksum(out)
+    _made_again(base_run, model_lab.train(base_db, out, log_file=tmp_path / "lab.log"))
+    assert "is damaged" in caplog.text
+
+
 def test_a_run_after_the_database_gains_test_pairs_scores_only_their_rows(extra_db, base_run,
                                                                          tmp_path):
     """New test pairs that train no month are the only rows forecast again."""
@@ -2241,7 +2255,7 @@ def test_new_events_are_those_the_month_trained_no_pair_of(base_db, base_run, fa
 
 
 def test_a_kept_model_with_no_check_is_read_once_for_it(base_db, base_run, tmp_path, monkeypatch):
-    """A folder from before the checks gains them with nothing trained and no row forecast again."""
+    """A forecasts file with no checks that is carried on with gains them, with nothing trained."""
     folder = _copy_models(base_run, tmp_path / "models")
     conn = sqlite3.connect(folder / config.MODEL_PREDICTIONS_FILENAME)
     with conn:
