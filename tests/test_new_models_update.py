@@ -1588,6 +1588,27 @@ def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_advice(folder, mon
         assert (forecasts() == right) == gone
 
 
+@pytest.mark.parametrize("name", [FORECASTS, f"{config.NEW_MODELS_DIRNAME}/{nm._FORECASTS_NAME}"],
+                         ids=["the file", "its second name"])
+def test_a_name_in_a_forecasts_file_that_is_no_text_counts_as_damage(folder, name):
+    """Python stops at it with an error of its own, before SQLite can say anything."""
+    whole, path = (folder / FORECASTS).read_bytes(), folder / name
+    at = whole.index(b"PRIMARY KEY (kind, month)") + len(b"PRIMARY KEY (kind, ")
+    path.parent.mkdir(exist_ok=True)
+    path.unlink(missing_ok=True)
+    path.write_bytes(whole[:at] + b"\xe5" + whole[at + 1:])
+    with pytest.raises(UnicodeDecodeError):
+        model_lab.forecasts_belong_to(path)
+    assert nm._damaged(path)
+    if name == FORECASTS:
+        said = _refused(folder)
+        assert said.startswith("The models' forecasts cannot be read: ")
+        assert said.endswith(f"\nFirst {_deletion(FORECASTS)}\n{FULL_RUN}")
+    else:
+        # The saved run's own are in the other file, which is whole
+        assert nm.run(DAY).startswith("No model changed")
+
+
 @pytest.mark.parametrize("name, look", [(config.PAIR_DATA_FILENAME, (pair_db, "files_beside")),
                                         (FORECASTS, (nm, "_unfinished"))],
                          ids=["pair database", "forecasts"])

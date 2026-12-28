@@ -679,7 +679,8 @@ def _damaged(path: Path) -> bool:
             return conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
     except sqlite3.OperationalError:
         return False
-    except sqlite3.DatabaseError:
+    except (sqlite3.DatabaseError, UnicodeDecodeError):
+        # The second is Python's, for damage in the name of a table or a column
         return True
 
 
@@ -787,7 +788,7 @@ def forecasts_of(saved: SavedRun, files: Sequence[Path], pair_data: Path,
         try:
             # Which final models, and which pair database, the file was written with
             holds, built_at = model_lab.forecasts_belong_to(path)
-        except (model_lab.ModelLabError, sqlite3.Error) as exc:
+        except (model_lab.ModelLabError, sqlite3.Error, UnicodeDecodeError) as exc:
             refusal = _unreadable("The models' forecasts", exc)
             if refusal.fix == FIX_WAIT:
                 # It may be the saved run's, whatever the other file holds
