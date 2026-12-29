@@ -221,7 +221,7 @@ META_KEYS: dict[str, str] = {
                              "when the candle cache was filled: none were served, or "
                              "the contract has no close time to end a request at."),
     "minute_fill_failures": ("How many of that list's contracts with hourly candles got no "
-                             "one-minute candles, so their one-hour volatilities are empty."),
+                             "one-minute candles, so their volatilities are empty."),
     "peak_memory_mib": (
         "The most memory the process that built the database had held in RAM "
         "by the end of the build (its peak resident set size, which counts "
@@ -1148,11 +1148,11 @@ class _Stored:
         without_trades (set[str]): The stored contracts whose trades are not
             known in full, so whose net buying is empty.
         without_minutes (set[str]): The stored contracts with no one-minute
-            candles, so whose one-hour volatility is empty.
+            candles, so whose volatilities are empty.
         incomplete_minutes (int): How many stored hourly rows have a contract
             whose one-minute candles are not complete
-            (pair_features.minutes_complete), so whose one-hour volatility
-            is empty.
+            (pair_features.minutes_complete), so whose moves in that hour
+            count as not known.
         with_later (int): How many stored pairs had at least one contract at
             a later deadline to read gap_over_neighbour_pace from.
     """
@@ -1787,8 +1787,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
         stored.without_minutes.update(
             leg.ticker for leg, read in ((a, minutes_a), (b, minutes_b)) if read is None)
         # Hours in which a contract's one-minute candles stop short of its
-        # hourly price: some are missing, so snapshot_columns left the hour's
-        # one-hour volatility empty
+        # hourly price: some are missing, so snapshot_columns counted none of
+        # the hour's moves
         incomplete = np.zeros(hours.shape, dtype=bool)
         for candles, read in ((candles_a, minutes_a), (candles_b, minutes_b)):
             if read is not None:
@@ -2067,7 +2067,7 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         minutes_for (Callable[[str], list[dict] | None]): Keyword-only.
             Reads one contract's cached one-minute candles by ticker, the
             dicts historical.fetch_candlesticks stores for them; None when
-            they are not known, which leaves its one-hour volatility empty.
+            they are not known, which leaves its volatilities empty.
         series_categories (Mapping[str, tuple[str, tuple[str, ...]]]):
             historical.load_series_categories' mapping, series ticker to
             (category, tags), "" for no category.
@@ -2221,8 +2221,8 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         "aside: %s; contracts of the list whose recorded close is later than their "
         "settlement (no row of their pairs is from after it): %d; contracts whose trades "
         "are not known in full (their net buying is empty): %d; contracts with no one-minute "
-        "prices (their one-hour volatility is empty): %d; hourly rows whose one-minute prices "
-        "are incomplete (the same): %d; pairs with a contract at a "
+        "prices (their volatilities are empty): %d; hourly rows whose one-minute prices "
+        "are incomplete (that hour's moves are not known): %d; pairs with a contract at a "
         "later deadline to compare with: %d", target, summary.pairs,
         summary.contracts, summary.rows, size_bytes / _BYTES_PER_MIB, seconds,
         "not reported" if peak is None else f"{peak:.0f} MiB", summary.reordered,

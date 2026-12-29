@@ -1682,11 +1682,10 @@ PAIR_NET_BUYING_MIN_TRADES = 5
 # contract's price (a_volatility_1d, ...) and the gap between the two prices
 # (spread_volatility_1m, ...). The month's is the pair's usual level, to hold
 # the day's against. Each must be a suffix of PAIR_FEATURE_WINDOWS and a whole
-# number of hours. A window of several hours is measured from one hour to the
-# next; one hour holds a single such move, so it is measured from one minute to
-# the next, on one-minute prices (MINUTE_CANDLE_PERIOD_MINUTES). Minute moves
-# are smaller than hourly ones, so the hour's figure is not to be held against
-# the others
+# number of hours. Every window is measured from one minute to the next, on
+# one-minute prices (MINUTE_CANDLE_PERIOD_MINUTES), so the figures can be held
+# against one another. A live run whose model reads one asks for the longest
+# window's minutes for each contract it scores (model_live.CandleReads.minutes)
 PAIR_VOLATILITY_WINDOWS: tuple[str, ...] = ("1h", "1d", "1w", "1m")
 # The share of a window's moves that must be known for it to have a
 # volatility: half. With fewer, a contract listed two days ago would show a
@@ -1747,8 +1746,8 @@ PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 # counted by how long the markets without any were open and not by market
 # (backtester._fill_minute_candles), because a long-lived market fills more
 # hourly rows. It cannot see a market Kalshi answers only in part: such hours
-# are found one by one (pair_features.minutes_complete), left empty, and
-# counted in the writer's last log line
+# are found one by one (pair_features.minutes_complete), their moves count as
+# not known, and the writer's last log line counts them
 PAIR_DATA_MAX_FAILED_SHARE = 0.05
 # The smallest share of the old pair database's pairs a rebuild must keep:
 # 0.90, 90%. backtest._refresh_pair_data counts the pairs the old file holds
@@ -1940,7 +1939,9 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 # multiple of the one-at-a-time rate live selling already reads at. In the
 # first production dry run in model mode (18 December 2026) the scorer of
 # pairs to buy read 126 markets in about 5 seconds (about 25 a second),
-# with no HTTP 429 and no retry. A read Kalshi turns away
+# with no HTTP 429 and no retry. One-minute candles take more: 30 days of
+# them are up to 9 requests a market (7 on average over 30 open markets on
+# 2026-12-29), so at that rate 120 markets would add about 35 seconds. A read Kalshi turns away
 # for its rate limit (HTTP 429) is retried with a pause, as every read-only
 # request is, and a read that still fails leaves its pairs unscored. A run
 # reads them only in model mode
@@ -4162,12 +4163,12 @@ SCANNER_PROGRESS_LOG_EVERY_PAGES = 25
 # across a UTC midnight, and most Kalshi markets open and close within one
 # day, so daily candles would leave most markets with no prices at all.
 # Kalshi serves one-minute candles too (MINUTE_CANDLE_PERIOD_MINUTES), which
-# only the pair database's one-hour volatility reads.
+# only the pair database's volatilities read.
 # The backtest's prefilter reads this period too (backtester._checkpoint_floor):
 # changing it requires a new SETTLED_PREFILTER_CACHE_TAG.
 CANDLESTICK_PERIOD_INTERVAL_MINUTES = 60
 
-# Minutes per candle in the minute prices the pair database measures one-hour
+# Minutes per candle in the minute prices the pair database measures
 # volatility from (PAIR_VOLATILITY_WINDOWS). Kalshi makes a record only for a
 # minute in which something happened: about 9 for each hour that has an hourly
 # record, checked on 48 contracts on 2026-12-29
@@ -4260,8 +4261,9 @@ CANDLE_NO_ASK_CEILING = 0.99
 # Seconds historical.recent_candles pauses after each candlestick request: live
 # selling reads a few days of candles per market, one market at a time, so a
 # short pause keeps it well inside the account's read limit. Live model
-# scoring (model_live) reads through it too, about 37 days per market on
-# MODEL_SCORE_READ_WORKERS threads, in model mode.
+# scoring (model_live) reads through it too, in model mode, on
+# MODEL_SCORE_READ_WORKERS threads: about 37 days of hourly candles per market
+# and, for a model that reads a volatility, 30 days of one-minute ones.
 RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS = 0.05
 
 # The backtest's depth model (depth_model.py): a table of how many contracts

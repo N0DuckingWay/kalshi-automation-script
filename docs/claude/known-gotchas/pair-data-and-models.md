@@ -133,7 +133,7 @@ Three more rules keep the future out of a row:
 1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
 2. **Give its meaning,** with its unit and how it is measured, in `COLUMN_MEANINGS`.
 3. **Work it out** in `snapshot_columns` or `pair_columns`. The database's writer and live scoring (`model_live.build_row`) both call these, so there is no second copy of the sum. If it needs data they are not yet given, hand that data over in both callers.
-4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `MINUTE_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
+4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `VOLATILITY_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
 5. **Make the models read it.** With `config.MODEL_RESHAPED_INPUTS` on, as shipped, a stored column reaches a model in one of two ways only. Choose one:
    - **As it is stored:** add it to `pair_features.KEPT_AS_STORED_COLUMNS`. A pair fact there is still left out of a month's model when too few events have it ([the columns a model reads](#the-columns-a-model-reads)).
    - **Reshaped:** work it out in `model_wrappers.ReshapedInputs._reshape`, and add the name it makes, with its meaning, to `config.MODEL_RESHAPED_COLUMNS`. A name missing from that list is dropped without a word.
@@ -250,24 +250,23 @@ Example: A costs 19¢ with 81 days left, B 34¢ with a deadline 12 days later, a
 
 Volatility says how much something jumped on the way: contract A's price, contract B's price, or the gap between them (`a_volatility_1h`, …, `spread_volatility_1m`). A movement cannot say it: a price that goes 40¢, 48¢, 40¢ and one that stays at 40¢ both moved 0.
 
-- **The figure** is the standard deviation of the moves in the window, in dollars. 0.02 means a usual move was about 2¢ away from the average one. It is not scaled to a day or a year.
-- **The windows** are the last hour, day, 7 days and 30 days (`config.PAIR_VOLATILITY_WINDOWS`). The last three are measured from hour to hour, so they compare as they stand, and the 30-day one is the pair's usual level.
-- **The last hour is measured from minute to minute,** because an hour holds a single hourly move, and one number has no spread. See [the one-hour figures](#the-one-hour-volatilities). A minute's move is smaller than an hour's, so never hold the 1-hour figure against the others.
+- **The figure** is the standard deviation of the one-minute moves in the window, in dollars. 0.002 means a usual minute's move was about 0.2¢ away from the average one. It is not scaled to an hour, a day or a year.
+- **The windows** are the last hour, day, 7 days and 30 days (`config.PAIR_VOLATILITY_WINDOWS`). All are measured from minute to minute, so they compare as they stand, and the 30-day one is the pair's usual level. See [how the minutes are read](#volatility-from-one-minute-prices).
 - **The price is the one behind `gate_mid_spread`,** where a missing bid counts as 1¢. So there is a figure when nobody bids, and it can disagree with the movement columns, which read real bids. The gap is measured move by move, never worked out from the two contracts' own figures.
 - **It is empty** when fewer than half of the window's moves are known (`config.PAIR_VOLATILITY_MIN_SHARE`). So a 30-day figure can rest on 15 days.
 - **An hour in which nobody offers YES has no price,** so a move into it, out of it or across it is not counted. A price that stands at 2¢, has no seller for an hour and comes back at 50¢ can read 0 (`tests/test_pair_features.py::TestVolatility`).
-- **Much of it is not trading.** A bid that comes or goes, or an ask that shifts, counts as a move. In real pairs, 70% to 73% of the squared hourly moves came from hours in which the contract did not trade. Never read a high figure as proof of trading, nor as a sign of a market nobody trades: the highest 1-day figures came with more trading than the rest.
-- **Sums are exact,** in whole millionths of a dollar, so a live run, which reads 37 days of candles, gets the database's figure to the last digit however long the contract's history. Keep them whole numbers.
+- **Much of it is not trading.** A bid that comes or goes, or an ask that shifts, counts as a move. An order that leaves and comes back within a minute or two counts twice. In real pairs, 70% to 73% of the squared moves from hour to hour came from hours in which the contract did not trade; the share was not measured for one-minute moves. Never read a high figure as proof of trading, nor as a sign of a market nobody trades: the highest 1-day figures came with more trading than the rest.
+- **Sums are exact,** in whole units of $0.00005, so a live run, which reads only the last 30 days, gets the database's figure to the last digit however long the contract's history. Keep them whole numbers. The unit is half of Kalshi's smallest price step, $0.0001, because a price is halfway between two quotes; a finer one could overflow 64 bits over 30 days.
 - **No accuracy test has been run on these columns.**
 
-### The one-hour volatilities
+### Volatility from one-minute prices
 
-`a_volatility_1h`, `b_volatility_1h` and `spread_volatility_1h` (`pair_features.MINUTE_COLUMNS`) come from the 60 one-minute moves in the hour, on Kalshi's [one-minute prices](backtest-data.md#one-minute-prices).
+Each hour gives 60 one-minute moves, on Kalshi's [one-minute prices](backtest-data.md#one-minute-prices). A window adds up the hours it holds.
 
 - **A minute with no record is a minute in which nothing changed,** so the last price stands. A quiet hour reads 0.
-- **The hour opens at the hourly price,** which stands until the hour's first one-minute record. A live run therefore needs only that hour's records.
-- **Missing records would look like calm, so they are tested for.** The price after the hour's last record must equal the hourly price at its end (`pair_features.minutes_complete`). When it does not, the database leaves the figure empty and a live run gives the pair no score. Never fill it in.
-- **What the test cannot see:** records missing before the last one received, or from an hour whose price ended where it began. So a reply with a record that cannot be read counts as a failed read, in the download and live. In a test build of 363 real pairs (66,234 hourly rows, 29 December 2026) every hour passed the test.
+- **Every hour opens at the hourly price,** which stands until the hour's first one-minute record. So each hour stands alone, and a fault in one never reaches the next. A live run needs the records of its 30 days and none before.
+- **Missing records would look like calm, so they are tested for.** The price after the hour's last record must equal the hourly price at its end (`pair_features.minutes_complete`). When it does not, the database counts none of that hour's 60 moves. A live run gives the pair no score when any hour of its 30 days fails. Never fill the hour in.
+- **What the test cannot see:** records missing before the last one received, or from an hour whose price ended where it began. So a reply with a record that cannot be read counts as a failed read, in the download and live. In a test build of 363 real pairs (66,234 hourly rows, 29 December 2026) every hour passed the test, as did the last 30 days of 30 contracts open that day.
 - **It says something the movements do not.** In 16% of the hours in which a contract A's price moved, it ended where it began (37 real pairs, 29 December 2026).
 
 ## Event types and deciders
@@ -436,7 +435,7 @@ The markets are saved in `backtest_cache/settled_markets_2024-01-01_pair-data-v1
 
 - **The list has no pair,** or no market in it got candles.
 - **More than 5% of its markets got no candles** (`config.PAIR_DATA_MAX_FAILED_SHARE`). On 17 December 2026 it was 22 of 2,292, about 1%. **Open limit:** some markets miss on every run. If those alone ever pass 5%, every rebuild is refused until you raise the share.
-- **The one-minute prices are missing for more than 5% of the time its markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest. It counts markets that got no one-minute price at all. A market Kalshi answers only in part is not refused: its hours that do not end on the hourly price are left empty, and the build's last log line counts them.
+- **The one-minute prices are missing for more than 5% of the time its markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest. It counts markets that got no one-minute price at all. A market Kalshi answers only in part is not refused: the moves of its hours that do not end on the hourly price count as not known, and the build's last log line counts those hours.
 - **It would keep fewer than 90% of the old file's pairs** (`config.PAIR_DATA_MIN_KEPT_SHARE`). Settled markets only ever join the list, so a sound rebuild keeps about as many or more. If you changed the pairing rules on purpose, move the old file aside and run again.
 - **The old file's pairs cannot be counted** because of an unexpected error.
 - **The writer refuses it.** See [What stops the whole build](#what-stops-the-whole-build).
@@ -564,7 +563,7 @@ Each month's model reads the database's model input columns, and its file holds 
 **Columns that are always on.** Every model also reads the 35 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the volatilities, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
 
 - **No accuracy test has compared models with and without them.** A test of models that read them counts as one more try, never as an earlier try run again. Judge them only on events settled since they were chosen, never on the data they were chosen beside.
-- **They make a live run read more:** each scored contract's trades of the last 7 days, its one-minute prices of the last hour, and the later deadlines' candles. The volatilities over a day or more need nothing more than the candles it reads anyway. See [what a score needs](#when-a-pair-gets-no-score).
+- **They make a live run read more:** each scored contract's trades of the last 7 days, its one-minute prices of the last 30 days, and the later deadlines' candles. See [what a score needs](#when-a-pair-gets-no-score).
 
 ### Calibration
 
@@ -818,7 +817,7 @@ The file is read once, its SHA-256 is worked out again on those bytes, and those
 3. The list does not have the series of one of its contracts.
 4. A stated deadline cannot be read, both fall on the same day, or contract A's is not the earlier.
 5. The best prices of its order books were not read.
-6. A read failed that the model needs: either contract's candles, its one-minute prices of the hour (not ending on the hourly price counts as failed), its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
+6. A read failed that the model needs: either contract's candles, its one-minute prices (an hour of the last 30 days that does not end on the hourly price counts as failed), its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
 7. Either contract has no current YES ask, one at most 168 hours old.
 8. The quotes moved too far: any of the four asks, or the mid spread, is more than 2 cents (`config.MODEL_MAX_QUOTE_DRIFT`) from the ones the model read, or is missing. The comparison uses the best prices of the books, never the average price the trade would pay.
 9. The forecast is not a finite number.
@@ -844,7 +843,8 @@ If model mode is on and no scorer was handed in, one WARNING says so and nothing
 - **The columns are the ones the pair database would store** for that hour, worked out by the same code. Guard tests: `tests/test_model_live.py::TestTheRowIsTheDatabaseRow` and `::TestLivePathsGiveTheDatabaseRow`.
 - **Each market's candles are read once a run,** over 37 days and 1 hour. A failed read is remembered and not sent again.
 - **Four markets are read at a time** (`config.MODEL_SCORE_READ_WORKERS`). In a production dry run on 18 December 2026 that read 126 markets in about 5 seconds, with no HTTP 429 (too many requests).
-- **Some models need more reads.** One that reads net buying also reads each scored contract's trades of the last 7 days. One that reads a one-hour volatility also reads each scored contract's one-minute prices of the hour, one small request each. One that reads the later deadlines' pace also reads those contracts' candles, and the run then keeps every market in its list (`Keeping every market this run: …`).
+- **Some models need more reads.** One that reads net buying also reads each scored contract's trades of the last 7 days. One that reads a volatility also reads each scored contract's one-minute prices of the last 30 days, or since it was listed. One that reads the later deadlines' pace also reads those contracts' candles, and the run then keeps every market in its list (`Keeping every market this run: …`).
+- **One-minute prices are the longest read:** up to 9 requests a contract, 7 on average for 30 contracts open on 29 December 2026 (under 3 MB each). At the 25 requests a second above, 120 contracts would add about 35 seconds to a run; that rate was not measured for so long a read. A trim reads its pair's two contracts one after the other, so a held pair can take a few seconds.
 
 ### What the log says
 

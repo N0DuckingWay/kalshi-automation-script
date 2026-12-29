@@ -102,7 +102,7 @@ Notes:
     into consecutive requests and merges them in timestamp order.
     The pair database's contracts have their one-minute candles cached too, in
     backtest_cache/candlesticks_1m_v1/ (MINUTE_CANDLE_PERIOD_MINUTES), for its
-    one-hour volatility.
+    volatilities.
 
     The pinned SDK (kalshi-python-sync==3.2.0) ships no historical_api module,
     and 2026-07 API drift broke its Market response model anyway (legacy
@@ -271,7 +271,7 @@ CACHE_DIR = PROJECT_ROOT / "backtest_cache"
 # the two never refetch over each other; nothing here ever reads or writes that one.
 _CANDLES_DIR = CACHE_DIR / "candlesticks_v3"
 # The same markets' one-minute candles, one file per ticker, for the pair database's
-# one-hour volatility (MINUTE_CANDLE_CACHE_FIELDS_VERSION). Apart from the hourly
+# volatilities (MINUTE_CANDLE_CACHE_FIELDS_VERSION). Apart from the hourly
 # files, so neither is ever read as the other
 _MINUTE_CANDLES_DIR = CACHE_DIR / "candlesticks_1m_v1"
 # A candle file's name is "<ticker>" plus this (eda.py lists the folder by it)

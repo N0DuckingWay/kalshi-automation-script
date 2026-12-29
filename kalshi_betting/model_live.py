@@ -31,7 +31,7 @@ Purpose:
     once per run (historical.recent_candles), on a few threads, and keeps
     only those that ended by that hour. Three more things are read only when
     the model reads a column made from them: each contract's one-minute
-    candles of the last hour, its trades of the last week
+    candles of the last 30 days, its trades of the last week
     (historical.recent_trades), and the candles of the contracts asking the
     same question at a later deadline (scanner.same_question_later). build_row builds a pair's whole
     row through pair_features alone (leg_history, snapshot_columns,
@@ -520,6 +520,20 @@ def candle_span_seconds() -> int:
             + _SECONDS_PER_HOUR)
 
 
+def minute_span_seconds() -> int:
+    """
+    How far back before the scoring hour a market's one-minute candles are read, in seconds.
+
+    The longest window volatility is measured over (config.PAIR_VOLATILITY_WINDOWS).
+    Read from config when called.
+
+    Returns:
+        int: The span, in seconds (30 days with today's values).
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    return max(lengths[suffix] for suffix in config.PAIR_VOLATILITY_WINDOWS)
+
+
 def reads_trades(model: LoadedModel) -> bool:
     """
     Say whether a model reads a column made from the contracts' trades.
@@ -543,7 +557,7 @@ def reads_minutes(model: LoadedModel) -> bool:
     Returns:
         bool: True when it does, so a run must read them.
     """
-    return not set(pair_features.MINUTE_COLUMNS).isdisjoint(model.columns)
+    return not set(pair_features.VOLATILITY_COLUMNS).isdisjoint(model.columns)
 
 
 def reads_later_deadlines(model: LoadedModel) -> bool:
@@ -579,10 +593,10 @@ class CandleReads:
     Each market's recent hourly candles for one scoring hour, read at most once per run.
 
     It also reads a market's trades of the last week (trades) and its
-    one-minute candles of the last hour (minutes) the same way, and finds the
-    markets asking its question at later deadlines among the run's markets
-    (list_markets, later): only a model that reads a column made from those
-    asks for any of them.
+    one-minute candles of the last 30 days (minutes) the same way, and finds
+    the markets asking its question at later deadlines among the run's
+    markets (list_markets, later): only a model that reads a column made from
+    those asks for any of them.
 
     A run that scores pairs shares one of these among every pair (and every
     held pair) it scores, so a market on two pairs is read once. Each read
@@ -732,22 +746,34 @@ class CandleReads:
 
     def minutes(self, market: Any) -> list[dict] | None:
         """
-        Give one market's one-minute candles of the hour up to the scoring hour, reading
-        them the first time.
+        Give one market's one-minute candles up to the scoring hour, reading them the first time.
+
+        They go back over the longest volatility window (minute_span_seconds):
+        up to 9 requests for 30 days, as Kalshi gives at most 5,000 minutes in
+        one. A market listed since has no price before its first hourly
+        candle, so nothing is asked for before that candle's hour.
 
         Args:
             market (Any): A market of the run's market list (its .ticker
                 and .event_ticker).
 
         Returns:
-            list[dict] | None: The candles; [] when nothing changed all hour,
-                or when some went missing, which
+            list[dict] | None: The candles; [] when nothing changed all that
+                time, or when some went missing, which
                 pair_features.minutes_complete tells apart; None when the
-                read failed.
+                read failed, or that of its hourly candles did.
         """
+        hourly = self.candles(market)
+        if hourly is None:
+            return None
+        if not hourly:
+            # No price at all, so nothing to ask for
+            return []
+        start_ts = max(self.hour_ts - minute_span_seconds(),
+                       min(candle["ts"] for candle in hourly) - _SECONDS_PER_HOUR)
         return self._once("minutes", market, lambda: self._read(
             getattr(market, "ticker", None), getattr(market, "event_ticker", ""),
-            self.hour_ts - _SECONDS_PER_HOUR, config.MINUTE_CANDLE_PERIOD_MINUTES))
+            start_ts, config.MINUTE_CANDLE_PERIOD_MINUTES))
 
     def _read(self, ticker: Any, event_ticker: Any, start_ts: int, period_minutes: int
               ) -> list[dict] | None:
@@ -935,12 +961,12 @@ def build_row(market_a: Any, market_b: Any, reads: CandleReads, *,
     (historical.series_ticker of its event ticker). A category or tag the
     model never saw has no column, and one the contract lacks is 0.
 
-    A model that reads a one-hour volatility has both contracts' one-minute
-    candles of that hour read, one that reads net buying both contracts'
-    trades, and one that reads the pace of the neighbouring deadlines has the
+    A model that reads a volatility has both contracts' one-minute candles of
+    the last 30 days read, one that reads net buying both contracts' trades,
+    and one that reads the pace of the neighbouring deadlines has the
     contracts at later deadlines found and their candles read. If any of those
-    reads fails, or a contract's one-minute candles are not complete
-    (pair_features.minutes_complete), the pair gets no row: a missing value
+    reads fails, or a contract's one-minute candles are not complete in every
+    hour (pair_features.minutes_complete), the pair gets no row: a missing value
     there means "no price", "too few trades" or "no such contract" to the
     model, not "Kalshi did not answer".
 
@@ -982,9 +1008,12 @@ def build_row(market_a: Any, market_b: Any, reads: CandleReads, *,
         minutes = [reads.minutes(market_a), reads.minutes(market_b)]
         if None in minutes:
             return MINUTES_UNREAD
-        # The database's own reading of a candle, and its test that none are missing
+        # The database's own reading of a candle, and its test that none are
+        # missing, for every hour of the longest window
         minutes = [pair_features.leg_history(found) for found in minutes]
-        if not all(pair_features.minutes_complete(leg, found, hours)[0]
+        window = np.arange(reads.hour_ts - minute_span_seconds() + _SECONDS_PER_HOUR,
+                           reads.hour_ts + 1, _SECONDS_PER_HOUR, dtype=np.int64)
+        if not all(pair_features.minutes_complete(leg, found, window).all()
                    for leg, found in zip(legs, minutes, strict=True)):
             return MINUTES_UNREAD
     trades: list = [None, None]
@@ -1264,7 +1293,7 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
     - both contracts' candles were read (each market once per run, through
       reads, config.MODEL_SCORE_READ_WORKERS at a time, only for the pairs
       that passed the tests above), and so were their one-minute candles
-      (which must end on the hourly price, pair_features.minutes_complete),
+      (which must end every hour on the hourly price, pair_features.minutes_complete),
       their trades and the candles of the
       contracts at later deadlines when the model reads columns made from them;
     - each contract has a current YES ask in its row (one no older than

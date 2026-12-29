@@ -13682,7 +13682,7 @@ def _fill_minute_candles(hist_client: Any, requests: Sequence[_CandleRequest], u
     """
     Save the one-minute candles of many markets, giving each one that got none a second try.
 
-    The pair database measures its one-hour volatilities on them. A market's
+    The pair database measures its volatilities on them. A market's
     whole life is asked for, 5,000 minutes at a time, and nothing is saved
     unless every one of its requests is answered. The longest markets take
     over a hundred requests, so they are the likeliest to fail once.

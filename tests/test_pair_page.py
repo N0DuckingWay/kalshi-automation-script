@@ -1220,8 +1220,9 @@ class TestVolatility:
         for start, words in VOLATILITIES.items():
             assert f"move-{start}-volatility" in charts
             assert f"Volatility of {words}" in section
-        # The hour's figure is measured differently, and each chart says so
-        assert section.count("The 1 hour window goes from one minute to the next") == 3
+        # Each chart says that its windows are measured alike
+        assert section.count("jumped from one minute to the next in the window (dollars)") == 3
+        assert section.count("Every window is measured the same way") == 3
 
     def test_one_with_no_figure_anywhere_has_no_chart_and_one_line(self, tmp_path, monkeypatch):
         specs = [_Spec(1, rows=[{"a_volatility_1d": 0.01}]), _Spec(0, rows=[{}])]

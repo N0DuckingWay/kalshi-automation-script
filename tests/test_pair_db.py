@@ -1287,7 +1287,7 @@ class TestWriterTradesAndLaterDeadlines:
         # Each contract's candles are read once
         assert sorted(asked) == ["LAD-R1", "LAD-R2", "LAD-R3"]
         [end] = [m for m in caplog.messages if m.startswith("Pair database: wrote")]
-        assert "contracts with no one-minute prices (their one-hour volatility is empty): 1; " in end
+        assert "contracts with no one-minute prices (their volatilities are empty): 1; " in end
 
     def test_a_one_minute_reader_that_gives_something_else_stops_the_build(self, tmp_path):
         with pytest.raises(pair_db.PairDataError, match="minutes_for"):
@@ -2014,8 +2014,8 @@ class TestWriterLog:
         # third deadline
         assert end.endswith("contracts whose trades are not known in full (their net buying "
                             "is empty): 6; contracts with no one-minute prices (their "
-                            "one-hour volatility is empty): 6; hourly rows whose one-minute "
-                            "prices are incomplete (the same): 1; pairs with a contract at a later deadline to "
+                            "volatilities are empty): 6; hourly rows whose one-minute prices are "
+                            "incomplete (that hour's moves are not known): 1; pairs with a contract at a later deadline to "
                             "compare with: 0")
         assert all(m.isascii() for m in (start, end))
         # memory_use's line, whenever this system reports memory

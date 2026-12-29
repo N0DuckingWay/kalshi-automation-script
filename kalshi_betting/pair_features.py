@@ -148,20 +148,17 @@ _MS_PER_SECOND = 1_000
 _SECONDS_PER_HOUR = 3_600
 _SECONDS_PER_DAY = 86_400
 
-# The volatility columns measured from one minute to the next, because their
-# window is a single hour, which holds only one hourly move. They are the only
-# columns that read one-minute candles
-MINUTE_COLUMNS = tuple(
-    f"{name}_volatility_{suffix}" for name in ("a", "b", "spread")
-    for suffix in config.PAIR_VOLATILITY_WINDOWS
-    if dict(config.PAIR_FEATURE_WINDOWS)[suffix] == _SECONDS_PER_HOUR)
-# Seconds from one of those prices to the next, and how many moves an hour holds
+# Seconds from one of the prices volatility is measured on to the next, and how
+# many moves between them an hour holds
 _MINUTE_STEP_SECONDS = 60 * config.MINUTE_CANDLE_PERIOD_MINUTES
 _MINUTE_MOVES = _SECONDS_PER_HOUR // _MINUTE_STEP_SECONDS
 
-# Prices are held in millionths of a dollar, as whole numbers, to add up their
-# moves: the sums are then exact, so a price that never moves reads exactly 0
-_VOLATILITY_UNITS_PER_DOLLAR = 1_000_000
+# Prices are held in units of $0.00005, as whole numbers, to add up their moves:
+# the sums are then exact, so a price that never moves reads exactly 0. Kalshi
+# prices are whole multiples of $0.0001, and a price here is halfway between two
+# of them. A finer unit could overflow: the 43,200 one-minute moves of 30 days,
+# each at most $2, need just under 2**62 (_volatilities)
+_VOLATILITY_UNITS_PER_DOLLAR = 20_000
 
 
 def _snapshot_columns() -> tuple[str, ...]:
@@ -453,36 +450,24 @@ def _volatility_meanings() -> dict[str, str]:
         "a": "the price of contract A (the earlier stated deadline)",
         "b": "the price of contract B (the later stated deadline)",
         "spread": "the gap between the two contracts' prices (contract B's minus contract A's)"}
-    by_minute = {
-        name: (
-            f"How much {what} jumped from one minute to the next over the last hour, in "
-            f"dollars: the standard deviation of its {_MINUTE_MOVES} one-minute moves. 0 when the price "
-            "stood still all hour. The price is the one the other volatilities read (halfway "
-            "between the YES ask and 1 minus the NO ask), from Kalshi's one-minute price "
-            "records. Kalshi makes one only for a minute in which something changed, so a "
-            "minute without one keeps the last price, and the hour starts at the price of the "
-            "hourly record before it. Moves from minute to minute are smaller than moves from "
-            "hour to hour, so this is not to be held against the figures over longer times. "
-            f"Empty (NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the moves "
-            "are known, and when a contract's one-minute records could not be read or do not "
-            "end the hour at the price its hourly record gives, so some are missing.")
-        for name, what in measured.items()}
     return {
-        f"{name}_volatility_{suffix}": by_minute[name] if (
-            f"{name}_volatility_{suffix}" in MINUTE_COLUMNS) else (
-            f"How much {what} jumped from one hour to the next over the last "
+        f"{name}_volatility_{suffix}": (
+            f"How much {what} jumped from one minute to the next over the last "
             f"{_window_words(lengths[suffix])}, in dollars: the standard deviation of its "
-            "hourly moves, so 0.02 means a usual hour's move was about 2 cents away from the "
-            "average one. 0 when every move counted was the same, as when the price stood "
-            "still. A price is halfway between the YES ask and 1 minus the NO ask the candle "
-            f"stores, as in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, "
+            "one-minute moves. 0 when every move counted was the same, as when the price stood "
+            "still. A price is halfway between the YES ask and 1 minus the NO ask Kalshi's price "
+            f"record stores, as in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, "
             "and an offer that appears, goes or shifts counts as a move even when nobody "
-            "trades. In a contract few people trade that can be most of it. An hour in which "
+            "trades. In a contract few people trade that can be most of it. A minute in which "
             "nobody offers YES has no price, so a move into it, out of it or across it is not "
-            "counted. An hour with no candle keeps the last price for up to "
-            f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours. Empty "
-            f"(NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
-            "hourly moves are known, as when the contract was listed only lately.")
+            "counted. Kalshi makes a one-minute record only for a minute in which something "
+            "changed, so a minute without one keeps the last price, for up to "
+            f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours, and each hour starts at the price of "
+            "the hourly record before it. The moves of an hour whose one-minute records do not "
+            "end at the price its hourly record gives are not known, because some are missing. "
+            f"Empty (NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
+            "moves are known, as when the contract was listed only lately, and when a contract's "
+            "one-minute records could not be read.")
         for name, what in measured.items() for suffix in config.PAIR_VOLATILITY_WINDOWS}
 
 
@@ -1506,37 +1491,37 @@ def _gap_over_neighbour_pace(qa: _Quotes, qb: _Quotes, gap: np.ndarray,
     return gap - expected
 
 
-def _volatility(prices: np.ndarray, places: np.ndarray, steps: int) -> np.ndarray:
+def _volatility(prices: np.ndarray, places: np.ndarray, hours: int) -> np.ndarray:
     """
-    Work out how much a price jumped from step to step, in windows ending at many places.
+    Work out how much a price jumped from minute to minute, in windows ending at many hours.
 
     Args:
-        prices (np.ndarray): The price at each step (each hour, or each
-            minute), in dollars; NaN where it is not known.
-        places (np.ndarray): Each window's last price, as its position in
-            prices; at least steps.
-        steps (int): How many moves a window holds, so it reads one more
-            price than that.
+        prices (np.ndarray): One row for each hour, one hour after another,
+            holding the price at the hour's start and after each of its
+            minutes, in dollars; NaN where it is not known.
+        places (np.ndarray): Each window's last hour, as its row in prices; at
+            least hours - 1.
+        hours (int): How many hours a window holds.
 
     Returns:
-        np.ndarray: For each window, the standard deviation of its known moves,
-            in dollars; NaN when fewer than config.PAIR_VOLATILITY_MIN_SHARE of
-            its moves are known. A move is known when both its prices are.
+        np.ndarray: For each window, the standard deviation of its known
+            one-minute moves, in dollars; NaN when fewer than
+            config.PAIR_VOLATILITY_MIN_SHARE of its moves are known. A move is
+            known when both its prices are.
     """
-    moves = np.diff(np.round(prices * _VOLATILITY_UNITS_PER_DOLLAR))
+    moves = np.diff(np.round(prices * _VOLATILITY_UNITS_PER_DOLLAR), axis=1)
     known = ~np.isnan(moves)
     whole = np.where(known, moves, 0.0).astype(np.int64)
-    # Running totals with a leading 0: what a window holds is the total at its
-    # end less the total at its start
+    # Each hour's sums, as running totals with a leading 0: what a window holds
+    # is the total after its last hour less the total before its first
     count, total, squares = (
-        running[places] - running[places - steps]
-        for running in (np.concatenate(([0], np.cumsum(values, dtype=np.int64)))
+        running[places + 1] - running[places + 1 - hours]
+        for running in (np.concatenate(([0], np.cumsum(values.sum(axis=1, dtype=np.int64))))
                         for values in (known, whole, whole * whole)))
     # The number of moves squared times their variance: exact in whole numbers,
-    # and never below 0. A gap between two prices can move by almost $2 at a
-    # step, and a window of 30 days of hourly moves stays well inside 64 bits
+    # and never below 0
     spread = np.sqrt((count * squares - total * total).astype(np.float64))
-    return np.where(count >= config.PAIR_VOLATILITY_MIN_SHARE * steps,
+    return np.where(count >= config.PAIR_VOLATILITY_MIN_SHARE * hours * _MINUTE_MOVES,
                     spread / np.maximum(count, 1) / _VOLATILITY_UNITS_PER_DOLLAR, np.nan)
 
 
@@ -1596,40 +1581,48 @@ def minutes_complete(hourly: LegHistory, minutes: LegHistory, moments: np.ndarra
     return same | (np.isnan(price) & np.isnan(end))
 
 
-def _minute_prices(hourly: LegHistory, minutes: LegHistory | None, moments: np.ndarray
+def _minute_prices(hourly: LegHistory, minutes: LegHistory | None, ends: np.ndarray
                    ) -> np.ndarray:
     """
-    Give a contract's price at each minute of the hour before many moments.
+    Give a contract's price at each minute of many hours that follow one another.
 
-    A minute's price is the one of the latest one-minute candle that ended in
-    the hour, by then. Before the hour's first one it is the price at the
-    hour's start, from the hourly candles: a live run then needs the one
-    hour of one-minute candles and gets the very price the database does.
+    A minute's price is the one of the hour's latest one-minute candle by then.
+    Before the hour's first one it is the price at the hour's start, from the
+    hourly candles. Each hour therefore stands on its own: one whose one-minute
+    candles are not complete leaves the hours after it as they are, and a live
+    run needs only the hours of its longest window to get the very prices the
+    database does.
 
     Args:
         hourly (LegHistory): The contract's hourly candles.
         minutes (LegHistory | None): Its one-minute candles; None when they
             are not known.
-        moments (np.ndarray): The ends of the hours, in Unix seconds (64-bit
-            whole numbers, each on the hour).
+        ends (np.ndarray): The hours' ends, in Unix seconds (64-bit whole
+            numbers, each one hour after the one before it).
 
     Returns:
-        np.ndarray: One row for each moment, holding the price at the hour's
-            start and after each of its minutes, in dollars; NaN where there is
-            none, and through every hour whose one-minute candles are not
-            known or not complete (minutes_complete).
+        np.ndarray: One row for each hour, holding the price at its start and
+            after each of its minutes, in dollars; NaN where there is none, and
+            through every hour whose one-minute candles are not known or not
+            complete (minutes_complete).
     """
-    offsets = np.arange(0, _SECONDS_PER_HOUR + 1, _MINUTE_STEP_SECONDS)
+    prices = np.full((ends.size, _MINUTE_MOVES + 1), np.nan)
     if minutes is None:
-        return np.full((moments.size, offsets.size), np.nan)
-    start = moments - _SECONDS_PER_HOUR
-    read = _quotes_at(minutes, (start[:, None] + offsets).ravel())
-    with np.errstate(invalid="ignore"):
-        # A candle that ended at the hour's start or before belongs to the hour before
-        inside = read.age_h < np.tile(offsets / _SECONDS_PER_HOUR, moments.size)
-    before = np.repeat(_opening_price(hourly, start), offsets.size)
-    prices = np.where(inside, read.gate_mid, before).reshape(moments.size, offsets.size)
-    return np.where(minutes_complete(hourly, minutes, moments)[:, None], prices, np.nan)
+        return prices
+    first = ends[0] - _SECONDS_PER_HOUR
+    prices[:, 0] = _opening_price(hourly, ends - _SECONDS_PER_HOUR)
+    # Which of the run's minutes each candle ended in, counted from 0; a candle
+    # that ended as an hour began belongs to the hour before
+    minute = -((first - minutes.ts) // _MINUTE_STEP_SECONDS) - 1
+    inside = (minute >= 0) & (minute < ends.size * _MINUTE_MOVES)
+    row, column = np.divmod(minute[inside], _MINUTE_MOVES)
+    prices[row, column + 1] = _quotes_at(minutes, minutes.ts).gate_mid[inside]
+    # Each minute reads the latest column by then that a price was put in: the
+    # hour's start, or a candle's own, which has no price when nobody offers YES
+    filled = np.zeros(prices.shape, dtype=np.int64)
+    filled[row, column + 1] = column + 1
+    prices = np.take_along_axis(prices, np.maximum.accumulate(filled, axis=1), axis=1)
+    return np.where(minutes_complete(hourly, minutes, ends)[:, None], prices, np.nan)
 
 
 def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
@@ -1637,13 +1630,11 @@ def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
     """
     Work out every volatility column of a pair at many moments.
 
-    A window of several hours reads a price at its end and at every whole hour
-    before it back to its start, by the rules every quote is read by
-    (_quotes_at), so nothing after the moment is read. A window of one hour
-    reads a price at every minute instead (_minute_prices). The prices are
-    those gate_mid_spread compares (_Quotes.gate_mid): they exist when nobody
-    bids YES, where a price that needs a real bid would leave many more
-    windows empty.
+    Every window is measured from one minute to the next, on the one-minute
+    candles (_minute_prices), so the windows can be held against one another.
+    Nothing after the moment is read. The prices are those gate_mid_spread
+    compares (_Quotes.gate_mid): they exist when nobody bids YES, where a price
+    that needs a real bid would leave many more windows empty.
 
     Args:
         a (LegHistory): Contract A's hourly candles.
@@ -1652,36 +1643,28 @@ def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
             when they are not known.
         minutes_b (LegHistory | None): The same for contract B.
         moments (np.ndarray): The windows' ends, in Unix seconds (64-bit whole
-            numbers).
+            numbers, each on the hour).
 
     Returns:
         dict[str, np.ndarray]: The names of VOLATILITY_COLUMNS, each with one
             value for every moment, in dollars; NaN where too few of a window's
             moves are known.
     """
-    lengths = dict(config.PAIR_FEATURE_WINDOWS)
-    # The hourly moves each window holds, but for the one-hour window
-    windows = {suffix: lengths[suffix] // _SECONDS_PER_HOUR
-               for suffix in config.PAIR_VOLATILITY_WINDOWS
-               if lengths[suffix] > _SECONDS_PER_HOUR}
-    longest = max(windows.values()) * _SECONDS_PER_HOUR
     columns = {name: np.full(moments.shape, np.nan) for name in VOLATILITY_COLUMNS}
-    by_minute_a = _minute_prices(a, minutes_a, moments)
-    by_minute_b = _minute_prices(b, minutes_b, moments)
-    # Laid end to end, with each window ending at its own hour's last price
-    ends = np.arange(moments.size) * (_MINUTE_MOVES + 1) + _MINUTE_MOVES
-    for name, prices in zip(MINUTE_COLUMNS, (by_minute_a, by_minute_b,
-                                             by_minute_b - by_minute_a), strict=True):
-        columns[name] = _volatility(prices.ravel(), ends, _MINUTE_MOVES)
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    # The hours each window holds
+    windows = {suffix: lengths[suffix] // _SECONDS_PER_HOUR
+               for suffix in config.PAIR_VOLATILITY_WINDOWS}
     # The windows of moments equally far past a whole hour share one run of
-    # hourly prices. A pair's hours are all whole ones, so they make one run
+    # hours. A pair's hours are all whole ones, so they make one run
     past_the_hour = moments % _SECONDS_PER_HOUR
     for past in np.unique(past_the_hour):
         at = np.flatnonzero(past_the_hour == past)
-        first = moments[at].min() - longest
-        run = np.arange(first, moments[at].max() + 1, _SECONDS_PER_HOUR)
+        first = moments[at].min() - (max(windows.values()) - 1) * _SECONDS_PER_HOUR
+        ends = np.arange(first, moments[at].max() + 1, _SECONDS_PER_HOUR)
         places = (moments[at] - first) // _SECONDS_PER_HOUR
-        price_a, price_b = _quotes_at(a, run).gate_mid, _quotes_at(b, run).gate_mid
+        price_a, price_b = (_minute_prices(hourly, minutes, ends)
+                            for hourly, minutes in ((a, minutes_a), (b, minutes_b)))
         for name, prices in (("a", price_a), ("b", price_b), ("spread", price_b - price_a)):
             for suffix, hours in windows.items():
                 columns[f"{name}_volatility_{suffix}"][at] = _volatility(prices, places, hours)
@@ -1731,12 +1714,10 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
       gate_mid_spread with the gap the prices of the days before contract A's
       deadline and after contract B's suggest.
     - A volatility over a window of config.PAIR_VOLATILITY_WINDOWS is the
-      standard deviation of the hour-to-hour moves of a contract's price, or
-      of the gap between the two, up to the hour (_volatilities), on the
-      prices gate_mid_spread compares; NaN when fewer than
-      config.PAIR_VOLATILITY_MIN_SHARE of the moves are known. Over one hour
-      it is that of the minute-to-minute moves, on the one-minute candles
-      (_minute_prices).
+      standard deviation of the minute-to-minute moves of a contract's price,
+      or of the gap between the two, up to the hour (_volatilities), on the
+      prices gate_mid_spread compares and the one-minute candles; NaN when
+      fewer than config.PAIR_VOLATILITY_MIN_SHARE of the moves are known.
     - Hours to deadline run to each contract's deadline_end_ts.
     - buyable is 1 exactly when both YES asks and both NO asks are there,
       both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
@@ -1765,8 +1746,9 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             empty.
         trades_b (TradeHistory | None): The same for contract B.
         minutes_a (LegHistory | None): Contract A's one-minute candles, over
-            the hour up to each of the hours at least; None when they are not
-            known, which leaves its one-hour volatility and the gap's empty.
+            the longest of config.PAIR_VOLATILITY_WINDOWS up to each of the
+            hours at least; None when they are not known, which leaves its
+            volatilities and the gap's empty.
         minutes_b (LegHistory | None): The same for contract B.
         later_contracts (Sequence[LaterContract]): The contracts asking the same
             question at deadlines after contract B's, nearest deadline first;

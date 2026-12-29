@@ -37,8 +37,9 @@ Purpose:
     twice in read_all, and a failed read is remembered and not sent
     again; candles that ended after the hour are dropped; the window
     starts 30 days, 168 hours and 1 hour before the hour. One-minute candles
-    are read over the hour alone, once, and only for a model that reads a
-    one-hour volatility; a failed or cut-short read leaves the pair unscored.
+    are read over the 30 days before the hour, or since the market's first
+    hourly candle, once, and only for a model that reads a volatility; a read
+    that failed, or fell short in any hour, leaves the pair unscored.
 
     Scoring: score_pairs gives a pair the model's forecast only when every
     test passes, and leaves every other pair's model_p None with one reason:
@@ -611,20 +612,38 @@ class TestCandleReads:
         assert reads.candles(_market("KX-A", "KX-E")) is None
         assert reads.minutes(_market("KX-A", "KX-E")) is None
 
-    def test_one_minute_candles_are_read_over_the_last_hour_once(self, monkeypatch):
+    def test_one_minute_candles_are_read_once_over_the_longest_volatility_window(
+            self, monkeypatch):
         calls, minute_calls = [], []
-        inside = [{"ts": self._HOUR_TS - _HOUR}, {"ts": self._HOUR_TS - 60}, {"ts": self._HOUR_TS}]
-        _stub_reads(monkeypatch, {}, calls, minute_calls=minute_calls, minutes={
-            "KX-A": [{"ts": self._HOUR_TS - _HOUR - 60}, *inside, {"ts": self._HOUR_TS + 60}],
+        month = 30 * 24 * _HOUR
+        assert model_live.minute_span_seconds() == month
+        inside = [{"ts": self._HOUR_TS - month}, {"ts": self._HOUR_TS - 60}, {"ts": self._HOUR_TS}]
+        old = [{"ts": self._HOUR_TS - month - _HOUR}, {"ts": self._HOUR_TS}]
+        _stub_reads(monkeypatch, {"KX-A": old, "KX-B": old, "KX-C": None, "KX-D": []}, calls,
+                    minute_calls=minute_calls, minutes={
+            "KX-A": [{"ts": self._HOUR_TS - month - 60}, *inside, {"ts": self._HOUR_TS + 60}],
             "KX-B": None})
         reads = model_live.CandleReads(object(), self._HOUR_TS)
-        market, failed = _market("KX-A", "KX-E"), _market("KX-B", "KX-E")
-        reads.read_all(reads.minutes, [market, failed, market])
+        market, failed, unread, empty = (_market(f"KX-{letter}", "KX-E") for letter in "ABCD")
+        reads.read_all(reads.minutes, [market, failed, unread, empty, market])
         assert reads.minutes(market) == inside and reads.minutes(failed) is None
-        assert sorted(minute_calls) == [(ticker, self._HOUR_TS - _HOUR, self._HOUR_TS)
+        # A market whose hourly candles failed, or that has none, costs no request more
+        assert reads.minutes(unread) is None and reads.minutes(empty) == []
+        assert sorted(minute_calls) == [(ticker, self._HOUR_TS - month, self._HOUR_TS)
                                         for ticker in ("KX-A", "KX-B")]
-        # The hourly candles are another read
-        assert calls == []
+        # The hourly candles were read once too, though build_row asks for them again
+        assert reads.candles(market) == old
+        assert sorted(call[0] for call in calls) == ["KX-A", "KX-B", "KX-C", "KX-D"]
+
+    def test_a_market_listed_lately_is_asked_for_no_minute_before_its_first_candle(
+            self, monkeypatch):
+        minute_calls = []
+        _stub_reads(monkeypatch, {"KX-A": [{"ts": self._HOUR_TS - 5 * _HOUR},
+                                           {"ts": self._HOUR_TS}]}, minute_calls=minute_calls)
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        reads.minutes(_market("KX-A", "KX-E"))
+        # Its first candle is of the hour that began six hours before the scoring hour
+        assert minute_calls == [("KX-A", self._HOUR_TS - 6 * _HOUR, self._HOUR_TS)]
 
     def test_candles_that_ended_after_the_hour_are_dropped(self, monkeypatch):
         candles = [{"ts": self._HOUR_TS - _HOUR}, {"ts": self._HOUR_TS},
@@ -758,16 +777,20 @@ class TestTheRowIsTheDatabaseRow:
         model = _loaded(columns, onehot)
         _fixture_reads(monkeypatch)
         # In one hour some of a Starship contract's one-minute candles are missing: the
-        # database leaves that hour's figure empty, and a live run gives the pair no score
+        # database does not know that hour's moves, and a live run gives the pair no score
+        # while the hour is in the 30 days it reads
         cut_short = int(datetime(2025, 6, 1, 19, tzinfo=UTC).timestamp())
-        filled = dict.fromkeys(pair_features.MINUTE_COLUMNS, 0)
+        filled = dict.fromkeys(("a_volatility_1h", "b_volatility_1h", "spread_volatility_1h",
+                                "a_volatility_1d", "a_volatility_1w"), 0)
+        refused = 0
         for want in stored:
             reads = _reads(want["ts"])
             row = model_live.build_row(_market_of(a), _market_of(b), reads,
                                        series_categories=_ALL_SERIES, model=model)
-            if want["ts"] == cut_short:
+            if a.minutes is not None and want["ts"] >= cut_short:
                 assert row == model_live.MINUTES_UNREAD
-                assert want["b_volatility_1h"] is want["spread_volatility_1h"] is None
+                assert (want["b_volatility_1h"] is None) == (want["ts"] == cut_short)
+                refused += 1
                 continue
             assert isinstance(row, model_live.ModelRow), row
             for name in filled:
@@ -783,9 +806,10 @@ class TestTheRowIsTheDatabaseRow:
             assert np.array_equal(row.inputs, expected, equal_nan=True)
             assert row.row_quotes == (row.values["a_yes_ask"], row.values["a_no_ask"],
                                       row.values["b_yes_ask"], row.values["b_no_ask"])
-        # Each one-hour volatility was compared above 0 at least once, not only as empty or 0
+        # These volatilities were compared above 0 at least once, not only as empty or 0
         if a.minutes is not None:
             assert all(count > 0 for count in filled.values()), filled
+            assert refused == 3
 
     def test_a_model_of_a_few_columns_gets_the_whole_row(self, written_db, monkeypatch):
         a, b = fx.PAIRS[0]
@@ -1767,9 +1791,9 @@ def _some_trades(count: int, side: str, *, first_hour: int) -> list[tuple]:
 
 class TestOneMinutePrices:
     """
-    A model that reads a one-hour volatility has both contracts' one-minute
-    candles of the hour read, and a read that failed or came back short
-    costs the pair its score; any other model sends no request for them.
+    A model that reads a volatility has both contracts' one-minute candles
+    read, and a read that failed or came back short in any hour costs the pair
+    its score; any other model sends no request for them.
     """
 
     @staticmethod
@@ -1796,16 +1820,20 @@ class TestOneMinutePrices:
         return got, minute_calls
 
     def test_a_model_that_does_not_read_them_sends_no_request(self, monkeypatch):
-        row, minute_calls = self._build(monkeypatch, ("spread_volatility_1d",), {})
+        row, minute_calls = self._build(monkeypatch, ("mid_spread_chg_1d", "a_yes_ask"), {})
         assert minute_calls == []
-        assert all(math.isnan(row.values[name]) for name in pair_features.MINUTE_COLUMNS)
+        assert all(math.isnan(row.values[name]) for name in pair_features.VOLATILITY_COLUMNS)
 
-    @pytest.mark.parametrize("name", pair_features.MINUTE_COLUMNS)
-    def test_one_of_the_three_columns_is_enough_to_read_both(self, monkeypatch, name):
+    @pytest.mark.parametrize("name", pair_features.VOLATILITY_COLUMNS)
+    def test_one_of_the_columns_is_enough_to_read_both(self, monkeypatch, name):
         a, b = _quiet_pair(20)
         row, minute_calls = self._build(monkeypatch, (name,), {})
-        assert minute_calls == [(leg.ticker, _QUIET_HOUR - _HOUR, _QUIET_HOUR) for leg in (a, b)]
-        assert not any(math.isnan(row.values[column]) for column in pair_features.MINUTE_COLUMNS)
+        firsts = [_fixture_candles(leg)[0]["ts"] - _HOUR for leg in (a, b)]
+        assert minute_calls == [
+            (leg.ticker, max(first, _QUIET_HOUR - 30 * 24 * _HOUR), _QUIET_HOUR)
+            for leg, first in zip((a, b), firsts, strict=True)]
+        assert not any(math.isnan(row.values[f"{what}_volatility_1h"])
+                       for what in ("a", "b", "spread"))
 
     @pytest.mark.parametrize("leg", [0, 1])
     def test_a_failed_read_gives_no_row(self, monkeypatch, leg):

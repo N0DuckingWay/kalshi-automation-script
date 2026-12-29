@@ -1623,13 +1623,12 @@ def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, wind
         ctx, sample, f"{start}_volatility_", windows, masks,
         chart_id=f"move-{start}-volatility", title=f"Volatility of {words}",
         figure=f"volatility of {words}",
-        what=(f"How much {words} jumped from one hour to the next in the window (dollars): 0.02 "
-              "means a usual hour's move was about 2 cents away from the average one. The 1 hour "
-              "window goes from one minute to the next instead, and a minute's move is smaller, "
-              "so do not compare it with the others. An offer that appears, goes or shifts counts "
-              "as a move, so in a contract few people trade much of it is not trading. When nobody "
-              "offers YES there is no price, so moves into, out of or across that time are not "
-              "counted."),
+        what=(f"How much {words} jumped from one minute to the next in the window (dollars): "
+              "0.002 means a usual minute's move was about 0.2 cents away from the average one. "
+              "Every window is measured the same way, so they can be compared. An offer that "
+              "appears, goes or shifts counts as a move, so in a contract few people trade much of "
+              "it is not trading. When nobody offers YES there is no price, so moves into, out of "
+              "or across that time are not counted."),
         x_title="Window the volatility is measured over", y_title="Volatility (dollars)")
 
 

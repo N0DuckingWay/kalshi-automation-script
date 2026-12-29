@@ -839,7 +839,7 @@ def _unbuildable_reason(listed) -> str | None:
     config.PAIR_DATA_MAX_FAILED_SHARE of them (the pairs of those markets
     would be left out), and one-minute prices missing for more than that share
     of the time the markets with candles were open (the models would learn
-    from one-hour volatilities that are empty for want of an answer). The
+    from volatilities that are empty for want of an answer). The
     count of markets covers two kinds of miss: a request Kalshi
     failed or limited, which is not cached, so the next run asks again; and
     a market that misses on every run (one with no close time, which is

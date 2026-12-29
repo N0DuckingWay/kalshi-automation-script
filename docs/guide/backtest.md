@@ -642,10 +642,10 @@ Every model also reads 35 columns that no setting turns off. No accuracy test ha
 
 - **Net buying:** whether each contract's trades in the last 7 days were mostly bought on the YES or the NO side, and the difference between the two. Empty with fewer than 5 trades.
 - **The other deadlines:** how the pair's price gap compares with the pace that the neighbouring deadlines' prices suggest. Empty when Kalshi listed no later deadline.
-- **Volatility:** how much contract A's price, contract B's price and the gap between them jumped, in dollars: from one hour to the next over the last day, 7 days and 30 days, and from one minute to the next over the last hour. 0.02 means a usual move was about 2 cents away from the average one. A minute's move is smaller than an hour's, so the last hour's figure is not to be compared with the others. An offer that comes or goes can count as a jump, so a high figure does not prove that people were trading. Empty when fewer than half of the window's moves are known, or when the hour's one-minute prices do not end on its hourly price, which means some are missing.
+- **Volatility:** how much contract A's price, contract B's price and the gap between them jumped from one minute to the next, in dollars, over the last hour, day, 7 days and 30 days. 0.002 means a usual minute's move was about 0.2 cents away from the average one. An offer that comes or goes can count as a jump, so a high figure does not prove that people were trading. Empty when fewer than half of the window's moves are known. An hour whose one-minute prices do not end on its hourly price has some missing, so its moves count as not known.
 - **The kind of event:** sixteen kinds, such as an IPO or a bill becoming law, and who decides when it happens: one person or company, a group, or no one. Fixed rules read these from the titles, so a few are wrong and some questions get none. A kind found on fewer than 5 events is left out.
 
-A live run whose model reads these columns also reads each scored contract's trades, its one-minute prices of the last hour and the later deadlines' prices.
+A live run whose model reads these columns also reads each scored contract's trades, its one-minute prices of the last 30 days and the later deadlines' prices. The one-minute prices take up to 9 requests a contract, so such a run takes longer.
 
 ### Two tests of the training choices
 

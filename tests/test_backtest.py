@@ -2668,7 +2668,7 @@ class TestRefreshPairData:
     def test_one_minute_prices_missing_for_too_much_of_the_time_keep_the_old_database(
             self, monkeypatch, old_database, caplog, missing, refused):
         # More than 5% of the time the contracts were open: the models would learn
-        # from one-hour volatilities that are empty only because Kalshi did not answer
+        # from volatilities that are empty only because Kalshi did not answer
         monkeypatch.setattr(backtest, "potential_pairs",
                             lambda *a, **k: self._listed(40, 0, missing))
         handed = self._writer(monkeypatch)

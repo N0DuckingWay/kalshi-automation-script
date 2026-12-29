@@ -279,7 +279,7 @@ A candle is one hour of a market's prices. `historical.fetch_candlesticks` gets 
 
 ### One-minute prices
 
-Kalshi also serves one price a minute (`period_interval=1`), on both endpoints and back to the pair database's first contracts. Only [the one-hour volatilities](pair-data-and-models.md#the-one-hour-volatilities) are made from them: the pair database's step downloads them, and a live run whose model reads those columns asks for the last hour's.
+Kalshi also serves one price a minute (`period_interval=1`), on both endpoints and back to the pair database's first contracts. Only [the volatilities](pair-data-and-models.md#volatility-from-one-minute-prices) are made from them: the pair database's step downloads them, and a live run whose model reads those columns asks for the last 30 days'.
 
 - **A record exists only for a minute in which something changed,** about 9 for each hour that has an hourly record. Never read a missing minute as a missing price.
 - **They have a folder of their own,** `backtest_cache/candlesticks_1m_v1/`, one file per market with six fields a record (`config.MINUTE_CANDLE_CACHE_FIELDS_VERSION`). No hourly file is read or changed.

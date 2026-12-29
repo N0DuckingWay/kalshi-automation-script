@@ -55,6 +55,7 @@ Notes:
     rounding; counts, ages and hours are compared exactly.
 """
 import ast
+import bisect
 import inspect
 import math
 import os
@@ -155,11 +156,11 @@ class TestSnapshotColumns:
         assert config.PAIR_VOLATILITY_WINDOWS == ("1h", "1d", "1w", "1m")
         lengths = dict(config.PAIR_FEATURE_WINDOWS)
         assert all(lengths[suffix] % _HOUR == 0 for suffix in config.PAIR_VOLATILITY_WINDOWS)
-        # One hour holds a single hourly move, which has no spread, so it goes by the minute
-        assert pair_features.MINUTE_COLUMNS == (
-            "a_volatility_1h", "b_volatility_1h", "spread_volatility_1h")
         assert config.MINUTE_CANDLE_PERIOD_MINUTES == 1
         assert 0 < config.PAIR_VOLATILITY_MIN_SHARE <= 1
+        # The longest window's sums fit in 64 bits even if the gap moved $2 every minute
+        moves = max(lengths[suffix] for suffix in config.PAIR_VOLATILITY_WINDOWS) // 60
+        assert (moves * 2 * pair_features._VOLATILITY_UNITS_PER_DOLLAR) ** 2 < 2 ** 63
 
 
 class TestModelInputColumns:
@@ -318,13 +319,16 @@ _HAND_TRADES_B = [
 # 00:00 UTC, 30 days after B's: its price at _H is 0.55
 _HAND_C = [_candle(_at(740), 0.57, 0.53, 1, 10), _candle(_at(746), 0.98, 0.96, 1, 10)]
 _HAND_C_DEADLINE = 1_746_057_600
-# The one-minute candles of the hour up to _H: (minutes after 743, YES ask, YES
-# bid). A's first ended as the hour began, so it belongs to the hour before, and
-# its last ended after _H
-_HAND_MINUTES_A = [_candle(_at(743) + 60 * m, ask, bid, 1, 1) for m, ask, bid in (
-    (0, 0.90, 0.88), (10, 0.32, 0.28), (30, 0.30, 0.28), (61, 0.98, 0.96))]
-_HAND_MINUTES_B = [_candle(_at(743) + 60 * m, ask, bid, 1, 1) for m, ask, bid in (
-    (30, 0.47, 0.43), (50, 0.45, 0.41))]
+# The one-minute candles: each hourly price up to 743 is reached half an hour before
+# its hour ends, and then come those of the hour up to _H, as (minutes after 743, YES
+# ask, YES bid). A's last ended after _H, so it is never read
+_HAND_MINUTES_A, _HAND_MINUTES_B = (
+    [{**candle, "ts": candle["ts"] - _HOUR // 2} for candle in candles
+     if candle["ts"] not in (_at(744), _at(745))]
+    + [_candle(_at(743) + 60 * m, ask, bid, 1, 1) for m, ask, bid in last]
+    for candles, last in (
+        (_HAND_A, ((10, 0.32, 0.28), (30, 0.30, 0.28), (61, 0.98, 0.96))),
+        (_HAND_B, ((30, 0.47, 0.43), (50, 0.45, 0.41)))))
 
 
 def _columns(a_candles, b_candles, hours, *, deadlines=_HAND_DEADLINES,
@@ -465,34 +469,37 @@ class TestHandComputed:
             # 0.71 * (1 - exp(-0.7277224)) = 0.3670644, against the real 0.14
             "gap_over_neighbour_pace": 0.14 - 0.71 * (1.0 - math.exp(
                 -45 * (-math.log(0.71) / 14 + math.log(0.57 / 0.45) / 30) / 2)),
-            # A's price moved 3 cents at hour 100 and 2 cents at each of 600, 700, 730, 742
-            # and 744. B's moved 3 cents at 650, 719, 735 and 743 and 2.5 cents at 741. In
-            # every other hour neither moved. The day holds 24 hourly moves, the week 168
-            "a_volatility_1d": _spread_of([0.02] * 3, 24),
-            "a_volatility_1w": _spread_of([0.02] * 5, 168),
-            "b_volatility_1d": _spread_of([0.03, 0.025, 0.03], 24),
-            "b_volatility_1w": _spread_of([0.03] * 4 + [0.025], 168),
-            # The gap is B less A, so A's moves count the other way
-            "spread_volatility_1d": _spread_of([-0.02] * 3 + [0.03, 0.025, 0.03], 24),
-            "spread_volatility_1w": _spread_of([-0.02] * 5 + [0.03] * 4 + [0.025], 168),
-            # 30 days would hold 720, but a candle's price lasts only 168 hours. A's is known
-            # from hour 24 to 268, 400 to 568 and 570 to 744, so 244 + 168 + 174 moves; its
-            # jumps at 400 and 570 come after a hole and do not count
-            "a_volatility_1m": _spread_of([0.03] + [0.02] * 5, 586),
-            # B's from 24 to 190, 300 to 468 and 575 to 744: 166 + 168 + 169
-            "b_volatility_1m": _spread_of([0.03] * 4 + [0.025], 503),
-            # Both at once from 24 to 190, 400 to 468 and 575 to 744: 166 + 68 + 169
-            "spread_volatility_1m": _spread_of(
-                [-0.03] + [-0.02] * 5 + [0.03] * 4 + [0.025], 403),
-            # The last hour has 60 one-minute moves. A starts it at 0.27, its hourly price at
-            # 743, and moves up 3 cents after 10 minutes and down 1 after 30. B starts at 0.43,
-            # its price at 743, and moves up 2 cents after 30 minutes and back down after 50
+            # In the last hour A starts at 0.27, its hourly price at 743, and moves up 3 cents
+            # after 10 minutes and down 1 after 30. B starts at 0.43, its price at 743, and
+            # moves up 2 cents after 30 minutes and back down after 50. The gap is B less A,
+            # so A's moves count the other way
             "a_volatility_1h": _spread_of([0.03, -0.01], 60),
             "b_volatility_1h": _spread_of([0.02, -0.02], 60),
             "spread_volatility_1h": _spread_of([-0.03, 0.03, -0.02], 60),
+            # Before that A moved 3 cents in hour 100 and 2 cents in each of 600, 700, 730 and
+            # 742. B moved 3 cents in 650, 719, 735 and 743 and 2.5 cents in 741. In every
+            # other minute neither moved. The day holds 1,440 one-minute moves, the week 10,080
+            "a_volatility_1d": _spread_of([0.02] * 2 + [0.03, -0.01], 1_440),
+            "a_volatility_1w": _spread_of([0.02] * 4 + [0.03, -0.01], 10_080),
+            "b_volatility_1d": _spread_of([0.03, 0.025, 0.03, 0.02, -0.02], 1_440),
+            "b_volatility_1w": _spread_of([0.03] * 4 + [0.025, 0.02, -0.02], 10_080),
+            "spread_volatility_1d": _spread_of(
+                [-0.02] * 2 + [0.03, 0.025, 0.03] + [-0.03, 0.03, -0.02], 1_440),
+            "spread_volatility_1w": _spread_of(
+                [-0.02] * 4 + [0.03] * 4 + [0.025] + [-0.03, 0.03, -0.02], 10_080),
+            # 30 days would hold 43,200, but a price lasts only 168 hours. A's is known from
+            # hour 24 to 268, from the middle of hour 400 to 568 and from the middle of 570 to
+            # 744, so 244 + 168.5 + 174.5 hours; its jumps in 400 and 570 come after a hole
+            # and do not count
+            "a_volatility_1m": _spread_of([0.03] + [0.02] * 4 + [0.03, -0.01], 587 * 60),
+            # B's from 24 to 190, 300 to 468 and 575 to 744: 166 + 168.5 + 169.5
+            "b_volatility_1m": _spread_of([0.03] * 4 + [0.025, 0.02, -0.02], 504 * 60),
+            # Both at once from 24 to 190, 400 to 468 and 575 to 744: 166 + 68.5 + 169.5
+            "spread_volatility_1m": _spread_of(
+                [-0.03] + [-0.02] * 4 + [0.03] * 4 + [0.025] + [-0.03, 0.03, -0.02], 404 * 60),
         }
         assert quotes["a_volatility_1h"] == pytest.approx(0.0040689, abs=1e-7)
-        assert quotes["a_volatility_1d"] == pytest.approx(0.0066144, abs=1e-7)
+        assert quotes["a_volatility_1d"] == pytest.approx(0.0011173, abs=1e-7)
         assert quotes["gap_over_neighbour_pace"] == pytest.approx(-0.2270644, abs=1e-7)
         exact = {
             "a_quote_age_h": 0.0, "b_quote_age_h": 1.0,
@@ -1251,286 +1258,295 @@ def _hourly(prices, *, start: int = 0) -> list[dict]:
             for i, price in enumerate(prices) if price is not None]
 
 
-def _slow_volatility(candles_of: list[list[dict]], hour: int, hours: int) -> float | None:
+def _by_minute(prices: dict[int, float]) -> tuple[list[dict], list[dict]]:
     """
-    Work out a volatility the slow way: one reading at a time, straight from the candles.
+    A contract's hourly and one-minute candles, each quoted 1 cent either side of a price.
 
     Args:
-        candles_of (list[list[dict]]): One contract's candles, or contract A's then
-            contract B's for the gap between them.
-        hour (int): The window's end, Unix seconds.
-        hours (int): The window's length, in hours.
+        prices (dict[int, float]): Minutes after _T0, in order, to the price from
+            then on, in dollars.
 
     Returns:
-        float | None: The standard deviation of the known hourly moves, in dollars;
-            None when fewer than half of them are known.
+        tuple[list[dict], list[dict]]: The hourly candles, each the hour's last
+            one-minute one, and the one-minute candles.
     """
-    readings = []
-    for moment in range(hour - hours * _HOUR, hour + 1, _HOUR):
-        prices = []
-        for candles in candles_of:
-            latest = max((c for c in candles if c["ts"] <= moment), key=lambda c: c["ts"],
-                         default=None)
-            if latest is None or moment - latest["ts"] > 168 * _HOUR:
-                prices.append(None)
-            else:
-                prices.append((latest["yes_ask_close"] + 1 - latest["no_ask_close"]) / 2)
-        readings.append(None if None in prices else prices[-1] - (prices[0] if prices[1:] else 0))
-    moves = [now - then for then, now in pairwise(readings)
-             if now is not None and then is not None]
-    return float(np.std(moves)) if len(moves) * 2 >= hours else None
+    minutes = [_candle(_T0 + 60 * minute, round(price + 0.01, 4), round(price - 0.01, 4), 1, 1)
+               for minute, price in prices.items()]
+    return _hourly_from(minutes), minutes
 
 
-class TestVolatility:
-    """How much a price jumps from one hour to the next, over a day, 7 days and 30 days."""
-
-    _WINDOWS = {"1d": 24, "1w": 168, "1m": 720}
-    # The nine columns measured from hour to hour
-    _COLUMNS = tuple(name for name in pair_features.VOLATILITY_COLUMNS
-                     if name not in pair_features.MINUTE_COLUMNS)
-
-    @pytest.mark.parametrize("prices", [[0.40] * 731, [0.10 + 0.001 * i for i in range(731)]],
-                             ids=["a still price", "a steady climb"])
-    def test_a_price_that_never_changes_pace_reads_exactly_0(self, prices):
-        row = _row(_columns(_hourly(prices), _hourly([0.9] * 731), [_at(730)]))
-        for name in self._COLUMNS:
-            assert row[name] == 0.0, name
-
-    def test_a_price_that_jumps_4_cents_up_and_down_every_hour_reads_4_cents(self):
-        row = _row(_columns(_hourly([0.40, 0.44] * 366), _hourly([0.60] * 732), [_at(731)]))
-        for suffix, hours in self._WINDOWS.items():
-            # As many moves up as down in an even number of hours, so their average is 0
-            assert hours % 2 == 0
-            assert row[f"a_volatility_{suffix}"] == pytest.approx(0.04, abs=1e-12)
-            assert row[f"b_volatility_{suffix}"] == 0.0
-            assert row[f"spread_volatility_{suffix}"] == pytest.approx(0.04, abs=1e-12)
-
-    def test_two_contracts_that_jump_together_leave_the_gap_still(self):
-        row = _row(_columns(_hourly([0.40, 0.44] * 366), _hourly([0.50, 0.54] * 366), [_at(731)]))
-        for suffix in self._WINDOWS:
-            assert row[f"a_volatility_{suffix}"] == row[f"b_volatility_{suffix}"] > 0.039
-            assert row[f"spread_volatility_{suffix}"] == 0.0
-
-    @pytest.mark.parametrize(("suffix", "hours"), _WINDOWS.items())
-    def test_half_the_window_s_moves_must_be_known(self, suffix, hours):
-        # The contracts' first candles are at hour 0, so hour n has n moves behind it
-        prices = [0.40 + 0.01 * (i % 3) for i in range(hours + 1)]
-        columns = _columns(_hourly(prices), _hourly([0.6] * (hours + 1)),
-                           [_at(hours // 2 - 1), _at(hours // 2)])
-        for name in ("a", "b", "spread"):
-            before, at_half = columns[f"{name}_volatility_{suffix}"]
-            assert math.isnan(before) and not math.isnan(at_half), name
-
-    def test_the_gap_needs_both_prices(self):
-        # Contract B's candles start at hour 700: hour 730 has 30 moves of its price, enough
-        # for a day but not for 7 days, while contract A's is known all along
-        row = _row(_columns(_hourly([0.40, 0.44] * 366), _hourly([0.60] * 40, start=700),
-                            [_at(730)]))
-        assert row["a_volatility_1w"] is not None and row["b_volatility_1w"] is None
-        assert row["spread_volatility_1d"] is not None and row["spread_volatility_1w"] is None
-
-    def test_an_hour_with_no_candle_keeps_the_last_price_until_it_is_a_week_old(self):
-        # One jump of 10 cents, after 100 hours with no candle: one move in the window
-        quiet = _hourly([0.40, *[None] * 99, 0.50, *[None] * 20])
-        row = _row(_columns(quiet, _hourly([0.7] * 121), [_at(110)]))
-        assert row["a_volatility_1d"] == pytest.approx(_spread_of([0.10], 24), abs=1e-12)
-        # After 200 hours the old price has expired, so the jump has nothing to jump from
-        gone = _hourly([0.40, *[None] * 199, 0.50, *[None] * 20])
-        row = _row(_columns(gone, _hourly([0.7] * 221), [_at(215)]))
-        assert row["a_volatility_1d"] == 0.0
-
-    def test_a_missing_bid_counts_as_1_cent(self):
-        # The ask stays at 20 cents while the 18 cent bid comes and goes: the price is
-        # halfway to 18 cents, then halfway to 1 cent, a jump of 8.5 cents each hour
-        candles = [_candle(_at(i), 0.20, 0.0 if i % 2 else 0.18, 1, 1) for i in range(49)]
-        row = _row(_columns(candles, _hourly([0.6] * 49), [_at(48)]))
-        assert row["a_volatility_1d"] == pytest.approx(0.085, abs=1e-12)
-        # The price-change columns read real bids alone
-        assert row["a_mid_chg_1h"] is None
-
-    def test_a_move_across_an_hour_nobody_offers_yes_is_not_counted(self):
-        # 40 cents, an hour with no seller (the candle's ask is $1.00), then 60 cents
-        prices = [0.40] * 30 + [0.60] * 19
-        steady = _hourly([0.7] * 49)
-        whole = _row(_columns(_hourly(prices), steady, [_at(48)]))
-        assert whole["a_volatility_1d"] > 0.03
-        gone = _hourly(prices)
-        gone[30] = _candle(_at(30), 1.0, 0.39, 1, 1)
-        row = _row(_columns(gone, steady, [_at(48)]))
-        assert row["a_volatility_1d"] == 0.0 and row["spread_volatility_1d"] == 0.0
-        # The hour itself has no price, as the bot's own gap has none
-        assert _row(_columns(gone, steady, [_at(30)]))["gate_mid_spread"] is None
-
-    def test_it_agrees_with_a_slow_separate_calculation(self):
-        rng = random.Random(20261228)
-        filled = dict.fromkeys(self._COLUMNS, 0)
-        for _ in range(12):
-            legs = []
-            for _leg in range(2):
-                hours = sorted(rng.sample(range(900), rng.choice([8, 60, 500])))
-                asks = [rng.randint(3, 97) / 100 for _ in hours]
-                legs.append([_candle(_at(h), ask, rng.choice([0.0, round(ask - 0.02, 2)]), 1, 1)
-                             for h, ask in zip(hours, asks, strict=True)])
-            # Whole hours, and moments that are not on one
-            moments = [_at(h) for h in rng.sample(range(1_000), 6)] + [
-                _at(h) + rng.randint(1, 3_599) for h in rng.sample(range(1_000), 3)]
-            columns = _columns(*legs, moments)
-            for i, moment in enumerate(moments):
-                for name, read in (("a", legs[:1]), ("b", legs[1:]), ("spread", legs)):
-                    for suffix, hours in self._WINDOWS.items():
-                        got = columns[f"{name}_volatility_{suffix}"][i]
-                        want = _slow_volatility(read, moment, hours)
-                        if want is None:
-                            assert math.isnan(got), (moment, name, suffix)
-                        else:
-                            assert got == pytest.approx(want, abs=1e-12), (moment, name, suffix)
-                            filled[f"{name}_volatility_{suffix}"] += 1
-        # The comparison above compared numbers, not only empty values
-        assert min(filled.values()) > 0, filled
-
-    def test_one_hour_alone_reads_the_same_as_among_many(self):
-        # A live run asks for one hour and the database's writer for all of them
-        hours = list(range(_at(10), _at(760), _HOUR))
-        many = _columns(_HAND_A, _HAND_B, hours)
-        for i in range(0, len(hours), 37):
-            alone = _columns(_HAND_A, _HAND_B, [hours[i]])
-            for name in pair_features.VOLATILITY_COLUMNS:
-                assert _same(alone[name], many[name][i:i + 1]), (i, name)
-
-
-def _minutely(prices, *, hour: int = 10) -> list[dict]:
+def _hourly_from(minutes: list[dict]) -> list[dict]:
     """
-    One-minute candles in the hour up to a moment, each quoted 1 cent either side of a price.
+    The hourly candles that one-minute candles give: the last one of each hour.
 
     Args:
-        prices (dict[int, float]): Minutes after the hour's start to the price
-            from then on, in dollars.
-        hour (int): The hour's end, in hours after _T0.
+        minutes (list[dict]): The one-minute candles, oldest first.
 
     Returns:
-        list[dict]: The candles.
+        list[dict]: The hourly candles.
     """
-    return [_candle(_at(hour - 1) + 60 * minute, round(price + 0.01, 4), round(price - 0.01, 4),
-                    1, 1) for minute, price in prices.items()]
+    last = {-(-candle["ts"] // _HOUR) * _HOUR: candle for candle in minutes}
+    return [{**candle, "ts": hour} for hour, candle in last.items()]
 
 
-def _slow_minute_volatility(hourly_of: list[list[dict]], minutes_of: list[list[dict]],
-                            hour: int) -> float | None:
+def _figures(a: tuple[list, list], b: tuple[list, list], hour: int) -> dict:
     """
-    Work out a one-hour volatility the slow way: walk through the hour a minute at a time.
+    The row of two contracts at one hour.
 
     Args:
-        hourly_of (list[list[dict]]): One contract's hourly candles, or contract
-            A's then contract B's for the gap between them.
-        minutes_of (list[list[dict]]): The same contracts' one-minute candles.
-        hour (int): The hour's end, Unix seconds.
+        a (tuple[list, list]): Contract A's hourly and one-minute candles.
+        b (tuple[list, list]): Contract B's.
+        hour (int): The hour, in hours after _T0.
 
     Returns:
-        float | None: The standard deviation of the known moves, in dollars; None
-            when fewer than 30 of the 60 are known, or a contract's last price
-            is not its hourly one.
+        dict: The row (_row).
     """
-    def price(candle: dict | None) -> float | None:
+    return _row(_columns(a[0], b[0], [_at(hour)], minutes=(a[1], b[1])))
+
+
+# A contract whose price stays at 60 cents, with a candle every 100 hours so that no quote
+# grows too old
+_STILL = _by_minute(dict.fromkeys(range(0, 60 * 1_000, 6_000), 0.60))
+_WINDOW_HOURS = {"1h": 1, "1d": 24, "1w": 168, "1m": 720}
+
+
+class _SlowPrices:
+    """One contract's price at any minute, worked out one reading at a time from its candles."""
+
+    def __init__(self, hourly: list[dict], minutes: list[dict]) -> None:
+        """
+        Take the contract's candles.
+
+        Args:
+            hourly (list[dict]): Its hourly candles.
+            minutes (list[dict]): Its one-minute candles.
+        """
+        self._hourly, self._minutes = (
+            ([c["ts"] for c in candles], candles)
+            for candles in (sorted(hourly, key=lambda c: c["ts"]),
+                            sorted(minutes, key=lambda c: c["ts"])))
+
+    @staticmethod
+    def _latest(times: list[int], candles: list[dict], after: int, by: int) -> dict | None:
+        """The last candle that ended after one moment and by another; None when there is none."""
+        found = bisect.bisect_right(times, by) - 1
+        return candles[found] if found >= 0 and times[found] > after else None
+
+    @staticmethod
+    def _price(candle: dict | None) -> float | None:
         """Halfway between the YES ask and 1 minus the NO ask; None with no seller."""
         if candle is None or not 0 < candle["yes_ask_close"] < 1:
             return None
         return (candle["yes_ask_close"] + 1 - candle["no_ask_close"]) / 2
 
-    def at(hourly: list[dict], moment: int) -> float | None:
-        """The hourly price at a moment, from a candle at most 168 hours old."""
-        found = [c for c in hourly if moment - 168 * _HOUR <= c["ts"] <= moment]
-        return price(max(found, key=lambda c: c["ts"], default=None))
-
-    runs = []
-    for hourly, minutes in zip(hourly_of, minutes_of, strict=True):
-        changes = {c["ts"]: c for c in minutes}
-        run = [at(hourly, hour - _HOUR)]
-        for moment in range(hour - _HOUR + 60, hour + 1, 60):
-            run.append(price(changes[moment]) if moment in changes else run[-1])
-        end = at(hourly, hour)
-        if (run[-1] is None) != (end is None) or (end is not None and abs(run[-1] - end) > 1e-9):
-            return None
-        runs.append(run)
-    readings = [None if None in now else now[-1] - (now[0] if now[1:] else 0)
-                for now in zip(*runs, strict=True)]
-    moves = [now - then for then, now in pairwise(readings)
-             if now is not None and then is not None]
-    return float(np.std(moves)) if len(moves) >= 30 else None
-
-
-class TestMinuteVolatility:
-    """How much a price jumps from one minute to the next in the last hour."""
-
-    def _hour(self, a: dict | None, b: dict | None, *, starts=(0.40, 0.60), ends=None) -> dict:
+    def hour(self, end: int) -> list[float | None]:
         """
-        The three figures of one hour.
+        Walk through one hour a minute at a time.
 
         Args:
-            a (dict | None): Contract A's prices, as _minutely takes them; None
-                when its one-minute candles are not known.
-            b (dict | None): Contract B's.
-            starts: The two hourly prices as the hour begins; None for none.
-            ends: The two hourly prices at its end; by default the last
-                one-minute price, or the starting one.
+            end (int): The hour's end, Unix seconds.
 
         Returns:
-            dict: Column name to value, None when empty, without "_volatility_1h".
+            list[float | None]: The price at its start and after each minute;
+                all None when the last is not the hourly price.
         """
-        if ends is None:
-            ends = [start if not prices else list(prices.values())[-1]
-                    for prices, start in zip((a, b), starts, strict=True)]
-        row = _row(_columns(*(_hourly([start, end], start=9)
-                              for start, end in zip(starts, ends, strict=True)), [_at(10)],
-                            minutes=[None if p is None else _minutely(p) for p in (a, b)]))
-        return {name.removesuffix("_volatility_1h"): row[name]
-                for name in pair_features.MINUTE_COLUMNS}
+        # An hourly candle may be 168 hours old at the hour's end, and no older
+        opening = self._price(self._latest(*self._hourly, end - 168 * _HOUR - 1, end - _HOUR))
+        run = []
+        for moment in range(end - _HOUR, end + 1, 60):
+            candle = self._latest(*self._minutes, end - _HOUR, moment)
+            run.append(opening if candle is None else self._price(candle))
+        want = self._price(self._latest(*self._hourly, end - 168 * _HOUR - 1, end))
+        if (run[-1] is None) != (want is None) or (want is not None
+                                                   and abs(run[-1] - want) > 1e-9):
+            return [None] * 61
+        return run
 
-    def test_an_hour_in_which_nothing_changed_reads_exactly_0(self):
-        assert self._hour({}, {}) == {"a": 0.0, "b": 0.0, "spread": 0.0}
+
+def _slow_volatility(contracts: list[_SlowPrices], end: int, hours: int) -> float | None:
+    """
+    Work out a volatility the slow way.
+
+    Args:
+        contracts (list[_SlowPrices]): One contract, or contract A then contract B
+            for the gap between them.
+        end (int): The window's end, Unix seconds.
+        hours (int): The window's length.
+
+    Returns:
+        float | None: The standard deviation of the known moves, in dollars; None
+            when fewer than half of them are known.
+    """
+    moves = []
+    for back in range(hours):
+        runs = [contract.hour(end - back * _HOUR) for contract in contracts]
+        readings = [None if None in now else now[-1] - (now[0] if now[1:] else 0)
+                    for now in zip(*runs, strict=True)]
+        moves += [now - then for then, now in pairwise(readings)
+                  if now is not None and then is not None]
+    return float(np.std(moves)) if len(moves) >= 30 * hours else None
+
+
+def _random_pair(rng: random.Random, hours: int = 12, counts: tuple = (5, 60, 400)
+                 ) -> tuple[list, list]:
+    """
+    Two contracts' candles: the one-minute ones, and the hourly ones they give.
+
+    Args:
+        rng (random.Random): The source.
+        hours (int): How many hours after _T0 they cover.
+        counts (tuple): How many one-minute candles a contract may have.
+
+    Returns:
+        tuple[list, list]: Each contract's hourly candles, and its one-minute ones
+            with a few left out.
+    """
+    hourly, minutes = [], []
+    for _leg in range(2):
+        made = []
+        for minute in sorted(rng.sample(range(1, 60 * hours), rng.choice(counts))):
+            # Now and then nobody offers YES (an ask of $1.00) or bids for it
+            ask = 1.0 if rng.random() < 0.05 else rng.randint(3, 97) / 100
+            bid = 0.0 if rng.random() < 0.2 else round(max(ask - 0.02, 0.01), 2)
+            made.append(_candle(_T0 + 60 * minute, ask, bid, 1, 1))
+        hourly.append(_hourly_from(made))
+        minutes.append([candle for candle in made if rng.random() > 0.02])
+    return hourly, minutes
+
+
+class TestVolatility:
+    """How much a price jumps from minute to minute, over an hour, a day, 7 days and 30 days."""
+
+    def test_a_still_price_reads_exactly_0_over_every_window(self):
+        row = _figures(_STILL, _STILL, 730)
+        assert [row[name] for name in pair_features.VOLATILITY_COLUMNS] == [0.0] * 12
 
     def test_a_steady_climb_reads_exactly_0(self):
-        climb = {m: 0.40 + 0.001 * m for m in range(1, 61)}
-        assert self._hour(climb, {}) == {"a": 0.0, "b": 0.0, "spread": 0.0}
+        # A hundredth of a cent a minute, for a day
+        climb = _by_minute({m: 0.40 + 0.0001 * m for m in range(1_501)})
+        row = _figures(climb, _STILL, 25)
+        for suffix in ("1h", "1d"):
+            assert row[f"a_volatility_{suffix}"] == row[f"spread_volatility_{suffix}"] == 0.0
 
-    def test_a_price_that_jumps_2_cents_up_and_down_every_minute_reads_2_cents(self):
-        jumps = {m: 0.42 if m % 2 else 0.40 for m in range(1, 61)}
-        got = self._hour(jumps, {})
-        assert got["a"] == got["spread"] == pytest.approx(0.02, abs=1e-12) and got["b"] == 0.0
+    def test_the_largest_jumps_every_minute_read_the_same_over_every_window(self):
+        # A jumps 96 cents up and down and B the other way, so the gap moves $1.92 a minute:
+        # nearly the most it can, which the sums must still hold
+        a, b = (_by_minute({m: 0.02 + 0.96 * ((m + odd) % 2) for m in range(60 * 721 + 1)})
+                for odd in (0, 1))
+        row = _figures(a, b, 721)
+        for suffix in _WINDOW_HOURS:
+            # As many moves up as down in an even number of minutes, so their average is 0
+            assert row[f"a_volatility_{suffix}"] == pytest.approx(0.96, abs=1e-12)
+            assert row[f"b_volatility_{suffix}"] == pytest.approx(0.96, abs=1e-12)
+            assert row[f"spread_volatility_{suffix}"] == pytest.approx(1.92, abs=1e-12)
 
     def test_two_contracts_that_jump_together_leave_the_gap_still(self):
-        jumps = {m: 0.02 if m % 2 else 0.0 for m in range(1, 61)}
-        got = self._hour({m: 0.40 + j for m, j in jumps.items()},
-                         {m: 0.60 + j for m, j in jumps.items()})
-        assert got["a"] == got["b"] > 0.019 and got["spread"] == 0.0
+        a, b = (_by_minute({m: base + 0.02 * (m % 2) for m in range(1_501)})
+                for base in (0.40, 0.60))
+        row = _figures(a, b, 25)
+        for suffix in ("1h", "1d"):
+            assert row[f"a_volatility_{suffix}"] == row[f"b_volatility_{suffix}"] > 0.019
+            assert row[f"spread_volatility_{suffix}"] == 0.0
 
-    def test_a_jump_inside_the_hour_that_ends_where_it_began_still_counts(self):
-        got = self._hour({20: 0.50, 25: 0.40}, {})
-        assert got["a"] == pytest.approx(_spread_of([0.10, -0.10], 60), abs=1e-12)
+    def test_a_jump_inside_an_hour_that_ends_where_it_began_counts_in_every_window(self):
+        # The hourly prices never move
+        there_and_back = _by_minute({**dict.fromkeys(range(0, 43000, 6000), 0.4),
+                                     43_160: 0.50, 43_165: 0.40})
+        assert {c["yes_ask_close"] for c in there_and_back[0]} == {0.41}
+        row = _figures(there_and_back, _STILL, 720)
+        for suffix, hours in _WINDOW_HOURS.items():
+            want = _spread_of([0.10, -0.10], 60 * hours)
+            assert row[f"a_volatility_{suffix}"] == pytest.approx(want, abs=1e-12)
 
-    def test_a_contract_with_no_one_minute_prices_empties_its_own_figure_and_the_gap_s(self):
-        assert self._hour(None, {5: 0.62}) == {
-            "a": None, "b": pytest.approx(_spread_of([0.02], 60), abs=1e-12), "spread": None}
-        assert self._hour({5: 0.42}, None)["a"] is not None
+    @pytest.mark.parametrize(("suffix", "hours"), _WINDOW_HOURS.items())
+    def test_half_the_window_s_moves_must_be_known(self, suffix, hours):
+        # A contract listed on the way has no price before its first candle. One that comes
+        # half a window before the hour leaves half the moves, and a minute later one too few
+        half = 60 * hours // 2
+        for late, known in ((0, True), (1, False)):
+            first = 60 * 721 - half + late
+            listed = _by_minute(dict.fromkeys(range(first, 60 * 721 + 1, 6000), 0.4))
+            row = _figures(listed, _STILL, 721)
+            for name in ("a", "spread"):
+                assert row[f"{name}_volatility_{suffix}"] == (0.0 if known else None)
+            assert row[f"b_volatility_{suffix}"] == 0.0
 
-    def test_half_the_hour_s_moves_must_be_known(self):
-        # A contract listed during the hour has no price before its first candle, so one
-        # that comes after 30 minutes leaves 30 moves and one a minute later 29
-        assert self._hour({30: 0.40}, {}, starts=(None, 0.60)) == {"a": 0.0, "b": 0.0, "spread": 0.0}
-        assert self._hour({31: 0.40}, {}, starts=(None, 0.60)) == {
-            "a": None, "b": 0.0, "spread": None}
+    def test_a_minute_with_no_candle_keeps_the_last_price_until_it_is_a_week_old(self):
+        # One jump of 10 cents, after 100 hours with no candle: one move in the window
+        row = _figures(_by_minute({0: 0.40, 6_010: 0.50}), _STILL, 110)
+        assert row["a_volatility_1d"] == pytest.approx(_spread_of([0.10], 1_440), abs=1e-12)
+        # After 200 hours the old price has expired, so the jump has nothing to jump from
+        row = _figures(_by_minute({0: 0.40, 12_010: 0.50}), _STILL, 215)
+        assert row["a_volatility_1d"] == 0.0
 
-    @pytest.mark.parametrize("prices", [{}, {20: 0.45}], ids=["none came", "they stop short"])
-    def test_missing_candles_read_as_empty_and_never_as_calm(self, prices):
-        # The hourly price rose 10 cents, and the one-minute candles do not end there
-        got = self._hour(prices, {}, ends=(0.50, 0.60))
-        assert got == {"a": None, "b": 0.0, "spread": None}
+    def test_the_hour_a_quote_grows_too_old_has_no_figure(self):
+        # A's last candle is 168 hours old at the first hour's end: usable then, and not after.
+        # No candle is missing, so each hour counts as complete, with no price in it
+        hourly, minutes = _by_minute({0: 0.40})
+        hours = [_at(168), _at(169), _at(170)]
+        assert pair_features.minutes_complete(
+            pair_features.leg_history(hourly), pair_features.leg_history(minutes),
+            np.array(hours, dtype=np.int64)).tolist() == [True, True, True]
+        columns = _columns(hourly, _STILL[0], hours, minutes=(minutes, _STILL[1]))
+        assert columns["a_volatility_1h"][0] == 0.0
+        assert np.isnan(columns["a_volatility_1h"][1:]).all()
+        assert np.isnan(columns["a_yes_ask"][1:]).all()
+
+    def test_a_missing_bid_counts_as_1_cent(self):
+        # The ask stays at 20 cents while the 18 cent bid comes and goes: the price is
+        # halfway to 18 cents, then halfway to 1 cent, a jump of 8.5 cents each minute
+        minutes = [_candle(_T0 + 60 * m, 0.20, 0.0 if m % 2 else 0.18, 1, 1) for m in range(1_441)]
+        row = _figures((_hourly_from(minutes), minutes), _STILL, 24)
+        assert row["a_volatility_1h"] == pytest.approx(0.085, abs=1e-12)
+        assert row["a_volatility_1d"] == pytest.approx(0.085, abs=1e-12)
+
+    def test_a_move_across_a_minute_nobody_offers_yes_is_not_counted(self):
+        # 40 cents, ten minutes with no seller (the candle's ask is $1.00), then 60 cents
+        _hourly_prices, minutes = _by_minute({0: 0.40, 1_410: 0.40, 1_420: 0.60})
+        gone = [*minutes[:1], {**_candle(0, 1.0, 0.39, 1, 1), "ts": minutes[1]["ts"]}, minutes[2]]
+        for candles, want in ((minutes, _spread_of([0.20], 1_440)), (gone, 0.0)):
+            row = _figures((_hourly_from(candles), candles), _STILL, 24)
+            assert row["a_volatility_1d"] == pytest.approx(want, abs=1e-12)
+            assert row["spread_volatility_1d"] == pytest.approx(want, abs=1e-12)
+
+    def test_a_contract_with_no_one_minute_prices_empties_its_own_figures_and_the_gap_s(self):
+        for known, other in (("b", "a"), ("a", "b")):
+            minutes = {known: _STILL[1], other: None}
+            row = _row(_columns(_STILL[0], _STILL[0], [_at(730)],
+                                minutes=(minutes["a"], minutes["b"])))
+            for suffix in _WINDOW_HOURS:
+                assert row[f"{known}_volatility_{suffix}"] == 0.0
+                assert row[f"{other}_volatility_{suffix}"] is None
+                assert row[f"spread_volatility_{suffix}"] is None
+
+    @pytest.mark.parametrize("left", [0, 1], ids=["none came", "they stop short"])
+    def test_an_hour_with_candles_missing_is_left_out_and_never_read_as_calm(self, left):
+        # In hour 20 the price rose 5 cents twice, and not all its one-minute candles came
+        hourly, minutes = _by_minute({0: 0.40, 310: 0.50, 1_150: 0.55, 1_170: 0.60})
+        cut = [*minutes[:2 + left]]
+        at_20 = _figures((hourly, cut), _STILL, 20)
+        assert at_20["a_volatility_1h"] is None and at_20["spread_volatility_1h"] is None
+        assert at_20["b_volatility_1h"] == 0.0
+        # The hours after it are read from the hourly price it ended on, and a longer window
+        # goes by the moves it still knows: 60 fewer
+        after = _figures((hourly, cut), _STILL, 24)
+        assert after["a_volatility_1h"] == 0.0
+        assert after["a_volatility_1d"] == after["spread_volatility_1d"] == pytest.approx(
+            _spread_of([0.10], 1_440 - 60), abs=1e-12)
+        whole = _figures((hourly, minutes), _STILL, 24)
+        assert whole["a_volatility_1d"] == pytest.approx(
+            _spread_of([0.10, 0.05, 0.05], 1_440), abs=1e-12)
 
     def test_minutes_complete(self):
+        def before(prices: dict[int, float]) -> list[dict]:
+            """One-minute candles in the hour up to hour 10, by minutes after its start."""
+            return _by_minute({540 + minute: price for minute, price in prices.items()})[1]
+
         gone = _candle(_at(10), 1.0, 0.39, 1, 1)
         cases = [
             # (the hourly candles, the one-minute ones, whether they agree)
-            (_hourly([0.40, 0.45], start=9), _minutely({30: 0.45}), True),
-            (_hourly([0.40, 0.45], start=9), _minutely({30: 0.44}), False),
+            (_hourly([0.40, 0.45], start=9), before({30: 0.45}), True),
+            (_hourly([0.40, 0.45], start=9), before({30: 0.44}), False),
             (_hourly([0.40, 0.45], start=9), [], False),
             (_hourly([0.40, 0.40], start=9), [], True),
             # No candle at all in the hour, of either kind: nothing changed
@@ -1539,7 +1555,7 @@ class TestMinuteVolatility:
             ([*_hourly([0.40], start=9), gone], [{**gone, "ts": _at(10) - 60}], True),
             ([*_hourly([0.40], start=9), gone], [], False),
             # The only one-minute candle is from the hour before
-            (_hourly([0.40, 0.45], start=9), _minutely({0: 0.45}), False),
+            (_hourly([0.40, 0.45], start=9), before({0: 0.45}), False),
             # Neither kind has a price yet
             ([], [], True)]
         for hourly, minutes, want in cases:
@@ -1548,78 +1564,62 @@ class TestMinuteVolatility:
                 np.array([_at(10)], dtype=np.int64))
             assert got == want, (hourly, minutes)
 
-    def test_the_hour_a_quote_grows_too_old_has_no_figure(self):
-        # A's last candle is 168 hours old at the hour's start: usable then, and not at its
-        # end. No candle is missing, so the hour counts as complete, with no price in it
-        hours = [_at(168), _at(169), _at(170)]
-        assert pair_features.minutes_complete(
-            pair_features.leg_history(_hourly([0.40])), pair_features.leg_history([]),
-            np.array(hours, dtype=np.int64)).tolist() == [True, True, True]
-        columns = _columns(_hourly([0.40]), _hourly([0.6] * 171), hours, minutes=([], []))
-        assert columns["a_volatility_1h"][0] == 0.0
-        assert np.isnan(columns["a_volatility_1h"][1:]).all()
-        assert np.isnan(columns["a_yes_ask"][1:]).all()
-
-    @staticmethod
-    def _random_pair(rng: random.Random) -> tuple[list, list]:
-        """
-        Two contracts' candles over 12 hours: the one-minute ones, and the hourly ones they give.
-
-        Args:
-            rng (random.Random): The source.
-
-        Returns:
-            tuple[list, list]: Each contract's hourly candles, and its one-minute
-                ones with a few left out.
-        """
-        hourly, minutes = [], []
-        for _leg in range(2):
-            ends = sorted(rng.sample(range(1, 720), rng.choice([5, 60, 400])))
-            made = {}
-            for minute in ends:
-                # Now and then nobody offers YES (an ask of $1.00) or bids for it
-                ask = 1.0 if rng.random() < 0.05 else rng.randint(3, 97) / 100
-                bid = 0.0 if rng.random() < 0.2 else round(max(ask - 0.02, 0.01), 2)
-                made[minute] = _candle(_T0 + 60 * minute, ask, bid, 1, 1)
-            last = {-(-minute // 60): candle for minute, candle in made.items()}
-            hourly.append([{**candle, "ts": _at(h)} for h, candle in last.items()])
-            minutes.append([candle for candle in made.values() if rng.random() > 0.02])
-        return hourly, minutes
-
-    def test_it_agrees_with_a_slow_separate_calculation(self):
+    @pytest.mark.parametrize(("rounds", "hours", "counts"), [
+        (40, 12, (5, 60, 400)), (5, 900, (400, 3_000, 9_000))], ids=["busy hours", "long lives"])
+    def test_it_agrees_with_a_slow_separate_calculation(self, rounds, hours, counts):
         rng = random.Random(20261229)
-        filled, empty = dict.fromkeys("ab", 0) | {"spread": 0}, 0
-        for _ in range(40):
-            hourly, minutes = self._random_pair(rng)
-            hours = [_at(h) for h in range(0, 14)]
-            columns = _columns(*hourly, hours, minutes=minutes)
-            for i, hour in enumerate(hours):
-                for name, which in (("a", [0]), ("b", [1]), ("spread", [0, 1])):
-                    got = columns[f"{name}_volatility_1h"][i]
-                    want = _slow_minute_volatility([hourly[leg] for leg in which],
-                                                   [minutes[leg] for leg in which], hour)
-                    if want is None:
-                        assert math.isnan(got), (hour, name)
-                        empty += 1
-                    else:
-                        assert got == pytest.approx(want, abs=1e-12), (hour, name)
-                        filled[name] += want > 0
-        assert min(filled.values()) > 100 and empty > 100, (filled, empty)
+        windows = {suffix: held for suffix, held in _WINDOW_HOURS.items() if held <= 2 * hours}
+        filled = {f"{name}_volatility_{suffix}": 0 for name in ("a", "b", "spread")
+                  for suffix in windows}
+        empty = 0
+        for _ in range(rounds):
+            hourly, minutes = _random_pair(rng, hours, counts)
+            # Whole hours, and a moment that is not on one
+            moments = [_at(h) for h in rng.sample(range(hours // 2, hours + 3), 5)]
+            moments.append(moments[0] + rng.randint(1, 3_599))
+            columns = _columns(*hourly, moments, minutes=minutes)
+            slow = [_SlowPrices(*candles) for candles in zip(hourly, minutes, strict=True)]
+            for i, moment in enumerate(moments):
+                for name, read in (("a", slow[:1]), ("b", slow[1:]), ("spread", slow)):
+                    for suffix, held in windows.items():
+                        got = columns[f"{name}_volatility_{suffix}"][i]
+                        want = _slow_volatility(read, moment, held)
+                        if want is None:
+                            assert math.isnan(got), (moment, name, suffix)
+                            empty += 1
+                        else:
+                            assert got == pytest.approx(want, abs=1e-12), (moment, name, suffix)
+                            filled[f"{name}_volatility_{suffix}"] += want > 0
+        # The comparison above compared numbers, not only empty values
+        assert min(filled.values()) > 0 and empty > 0, (filled, empty)
 
-    def test_a_live_run_s_one_hour_of_candles_gives_the_stored_figure(self):
-        # The writer hands over a contract's whole life; a live run asks for the scoring
-        # hour alone, and Kalshi returns both ends of what it is asked for
+    def test_one_hour_alone_reads_the_same_as_among_many(self):
+        # A live run asks for one hour and the database's writer for all of them
+        hours = list(range(_at(10), _at(760), _HOUR))
+        minutes = (_HAND_MINUTES_A, _HAND_MINUTES_B)
+        many = _columns(_HAND_A, _HAND_B, hours, minutes=minutes)
+        for i in range(0, len(hours), 37):
+            alone = _columns(_HAND_A, _HAND_B, [hours[i]], minutes=minutes)
+            for name in pair_features.VOLATILITY_COLUMNS:
+                assert _same(alone[name], many[name][i:i + 1]), (i, name)
+
+    def test_a_live_run_s_30_days_of_candles_give_the_stored_figures(self):
+        # The writer hands over a contract's whole life; a live run asks for the longest window
+        # up to the scoring hour, and Kalshi returns both ends of what it is asked for
         rng = random.Random(7)
-        for _ in range(10):
-            hourly, minutes = self._random_pair(rng)
-            hours = [_at(h) for h in range(1, 13)]
+        above_0 = 0
+        for _ in range(4):
+            hourly, minutes = _random_pair(rng, 900, (2_000, 9_000))
+            hours = [_at(h) for h in (30, 400, 725, 800, 890)]
             stored = _columns(*hourly, hours, minutes=minutes)
             for i, hour in enumerate(hours):
                 live = _columns(*hourly, [hour], minutes=[
-                    [c for c in candles if hour - _HOUR <= c["ts"] <= hour]
+                    [c for c in candles if hour - 720 * _HOUR <= c["ts"] <= hour]
                     for candles in minutes])
-                for name in pair_features.MINUTE_COLUMNS:
+                for name in pair_features.VOLATILITY_COLUMNS:
                     assert _same(live[name], stored[name][i:i + 1]), (hour, name)
+                    above_0 += bool(stored[name][i] > 0)
+        assert above_0 > 100
 
 
 class TestPercentDifferences:

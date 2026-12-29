@@ -1691,7 +1691,7 @@ INVENTORY_DESCRIPTIONS = {
                                    "priced and every market of the pair database, one gzipped "
                                    "file per market."),
     historical._MINUTE_CANDLES_DIR.name: ("One-minute prices for the pair database's contracts, "
-                                          "read for the one-hour volatility, one gzipped file "
+                                          "read for the volatilities, one gzipped file "
                                           "per market."),
     "candlesticks": ("The older plain-JSON candle cache, which an older checkout of the bot "
                      "reads and writes; no longer read here."),
