@@ -1,39 +1,180 @@
-# Known Gotchas — the scheduler, the SDK client, credentials and dev mode
+# The scheduler, the hourly data pull and the API keys
 
-Moved word for word from the "Known Gotchas" section of the project's `CLAUDE.md` on 2026-10-26, when that file was cut down to a short root that indexes these notes. Where the text below says "this file", it means the project's notes as a whole: `CLAUDE.md` and the files in `docs/claude/`. Section names the code and README use ("Key Patterns", "Known Gotchas", "Module Map") name the folders of `docs/claude/`. Each paragraph is one line, some of them long: find one with `grep -n`, then read that line by number.
+What someone changing `scheduler.py`, `data_pull.py` or `auth.py` must not break. The scheduler starts runs that trade real money, so a mistake here can trade twice, or stop trading without a word. To run, stop or set up the scheduler, read [the scheduler guide](../../guide/scheduler.md).
 
-In this file:
+## In this file
 
-- Every scheduled job is registered through `scheduler._guarded_job` (DR-59, fixed 2026-09).
-- The scheduler runs every hour on the hour, 01:00 to 23:00 Pacific (2026-12-01); it ran at 07:00 and 21:00 from 2026-11-10.
-- `KalshiClient` monkey-patch pattern
-- `secrets.json` may be missing outer braces.
-- Backtest uses prod credentials
-- Dev mode reads no positions (`get_held_positions`)
-- The host-clock check compares two copies of the time-zone rules (2026-12-15).
-- The scheduler can start a data pull after a successful run (2026-12-23, off).
+- [Every job goes through the job guard (DR-59)](#every-job-goes-through-the-job-guard-dr-59)
+- [Run times and the computer's clock](#run-times-and-the-computers-clock)
+- [One run per time slot (BS-17)](#one-run-per-time-slot-bs-17)
+- [What the scheduler does with a run's exit code](#what-the-scheduler-does-with-a-runs-exit-code)
+- [The time limit on a run](#the-time-limit-on-a-run)
+- [Stopping the scheduler](#stopping-the-scheduler)
+- [Locks](#locks)
+- [Log files](#log-files)
+- [The scheduler can start a data pull](#the-scheduler-can-start-a-data-pull)
+- [KalshiClient monkey-patch pattern](#kalshiclient-monkey-patch-pattern)
+- [How the API keys are found](#how-the-api-keys-are-found)
+- [What dev mode leaves out](#what-dev-mode-leaves-out)
 
-**Every scheduled job is registered through `scheduler._guarded_job` (DR-59, fixed 2026-09).** `schedule.Job.run()` assigns `self.last_run` and calls `self._schedule_next_run()` only AFTER `job_func()` **RETURNS** (verified against the installed library's source), so an exception that ESCAPES a job leaves `next_run` in the past. `scheduler.main()`'s poll loop catches it (`Scheduler tick raised — daemon continues`) and keeps the daemon alive, but the job is still overdue — so `run_pending()` re-enters the SAME job on the very next 60-second poll tick, turning a scheduled production trading run into a once-a-minute one for as long as the fault persists. `run_job` really can raise: the slot-CLAIM `_save_state()` sits OUTSIDE its `try`, the finalizing `_save_state()` sits after that `try` has closed, its `except OSError` is scoped to the `subprocess.Popen` call alone, `_wait_for_run` catches only `TimeoutExpired` (the end of one wait slice, or the time limit) from `communicate()`, and `communicate()` on a `text=True` run decodes the child's streams strictly, so one non-UTF-8 byte raises `UnicodeDecodeError` (a `ValueError`, which none of them catches); only when a stop request was held during the job does `_HeldStops` log such an error and raise the stop in its place. The same mechanism defeats the blind-retry one-shot contract: `_blind_retry` signals "run me once" by RETURNING `schedule.CancelJob` — `schedule._run_job` cancels on the value RETURNED to it, never on the identity of the registered function — so a retry that raises returns nothing, is never deregistered, AND never advances the `SCHEDULER_BLIND_MAX_RETRIES` cap, which rides solely on the `retries` argument each attempt hands its successor. **The guard sits at the REGISTRATION boundary, not inside any one helper**, which is what makes it cover every escape path a job has rather than the ones an individual helper happens to know about; `.do(_guarded_job, job, *args, **kwargs)` forwards everything after the first argument through `functools.partial`, so the wrapper is transparent on the healthy path. Two registration sites, and both must stay wired: `main()`'s `for job in _daily_jobs(): job.do(_guarded_job, run_job)` (no `on_error` — a RECURRING job must be rescheduled by a failure, never cancelled by one) and `run_job`'s blind retry `.do(_guarded_job, _blind_retry, retries + 1, on_error=schedule.CancelJob)` (a ONE-SHOT must deregister itself even when it raises). `_save_state`, `_load_state`, `_maybe_catch_up`, `_startup_catch_up`, `run_job`'s body, the exit-code mapping, the retry cap and BS-17 slot accounting are all deliberately unchanged — in particular `_save_state()` still RAISES, so a failed slot CLAIM still prevents the subprocess spawn (a real-money run with no recorded slot would break BS-17's invariant that a claimed slot always has a record). `KeyboardInterrupt`/`SystemExit` are not `Exception` subclasses and are deliberately not caught, so a stop request (Ctrl-C, SIGTERM or SIGHUP) still stops the daemon; `run_job` holds a stop while it works on a run and raises it as `KeyboardInterrupt` only after that run has ended and been recorded. **The run jobs' wiring is pinned, and the pin must stay:** `main()` can start a real-money run, so the suite runs it only with stand-ins: the tests that fire the real `run_job` through its guard register it with `_register_jobs_as_main_does`, a copy of `main()`'s line, and `tests/test_scheduler.py::TestStartupOrder` reaches the real line only with a stand-in run job (and stand-ins for the logging, the lock, the checks, the catch-up and the poll loop's sleep), checking that each job it registers is `_guarded_job` around that run job. That check (`::TestStartupOrder::test_the_run_jobs_are_registered_when_the_catch_up_runs`) is what fails when an edit reverts to `.do(run_job)`; without it that edit restores DR-59 with a green suite. On a healthy host nothing changes; the only behaviour change is that a raising job abandons its slot and waits for the next scheduled fire instead of re-firing every minute. **That trade-off is deliberate and is the accepted cost:** a TRANSIENT fault at a run time that the old code would have re-entered 60 seconds later now costs that whole slot, and a raising blind retry ENDS the retry chain for that slot (`on_error=CancelJob` deregisters it) — either is recoverable only by `_maybe_catch_up` on a daemon RESTART, never while the daemon keeps polling. It is still strictly better than the alternative it replaces, which is a real production trading run every 60 seconds for the duration of the fault.
+## Every job goes through the job guard (DR-59)
 
-**The scheduler runs every day at 07:00 and 21:00 Pacific (2026-11-10).** It used to run once a week at `config.SCHEDULED_RUN` (Monday 09:00 Pacific). It now registers one `schedule.every().day.at("HH:MM")` job per time in `config.SCHEDULER_RUN_TIMES` (a frozen `config.DailyRuns`: the times, earliest first, and the zone, America/Los_Angeles, taken from `SCHEDULED_RUN`) through `scheduler._daily_jobs`, still on the host's clock and never `.at(…, tz)`. `SCHEDULED_RUN` stays the backtest's weekly entry checkpoint and the bot's own clock (`config.trade_day`, which the live wait rules count days on), and `scheduler.py` no longer imports it. A slot is the latest run time at or before a run's start (`_most_recent_slot`: today's latest passed time, or yesterday's last one before today's first), and `scheduler_state.json` keeps its one-record shape. **The first daemon start after this change runs a catch-up at once:** the state file holds an old Monday slot, so the latest 07:00 or 21:00 slot has no record. **One run per slot:** an ordinary fire whose slot `scheduler_state.json` already records spawns nothing (`_slot_already_run`, `tests/test_scheduler.py::TestOneRunPerSlot`): `schedule` fires every overdue job in one tick, so a host that slept through both run times would otherwise trade twice in a row on waking, both runs taking the same slot. A blind-run retry never asks, since it re-runs a slot on purpose. A retry chain started at a run time (4 retries, an hour apart) ends before the next run, since the runs are at least 10 hours apart (`tests/test_scheduler.py::TestOneRunSchedule::test_the_blind_retries_end_before_the_next_run`); one a startup catch-up starts at another hour can cross a run time and share that slot with the run time's own chain (each retry takes its slot from the wall clock, the deliberate re-targeting design). Both times are clear of Kalshi's nightly maintenance window around 00:30 Pacific, but a blind 21:00 run's retries reach into it. The first start after this change is pinned by `TestMoveFromTheWeeklySchedule`. The startup host-clock check covers every run of the next 730 days (`_HOST_CLOCK_CHECK_DAYS`), reading each day's runs through `DailyRuns.on(d)` and each run's moment through `ScheduledRun.instant`, and the crontab line the daemon logs is `0 7,21 * * *` (`_cron_lines`). The rebalance wait reads no schedule (`config.rebalance_rested` on `config.trade_day` dates), so it holds at this cadence unchanged. The backtest does not follow the new times: it still enters once a week, so it models a weekly cadence, not two runs a day; its log line and dashboard header say the live runs are at other times.
+**Register every scheduled job through `scheduler._guarded_job`.** The `schedule` library works out a job's next time only after the job returns. A job that raises an error therefore stays overdue and runs again at the next check, 60 seconds later. For a real-money run, that means one run a minute until the fault clears.
 
-**`KalshiClient` monkey-patch pattern:** The SDK does NOT accept `api_key_id` or `private_key_pem` as constructor parameters. They must be set as attributes on the `Configuration` object:
+- **The run jobs** are registered in `main()` as `job.do(_guarded_job, run_job)`. Never give them `on_error=schedule.CancelJob`: one error would end all later runs at that hour.
+- **The retry of a run that scanned nothing** is registered with `on_error=schedule.CancelJob`. It is meant to run once, and without this a retry that raises would never be removed.
+- **Keep the guard at the registration, not inside a helper.** There it covers every way out of a job, including errors nobody thought of.
+- **`_save_state()` must keep raising when it cannot write.** The slot is recorded before the run is started, so a failed write stops a run that would have no record.
+- **A stop request is not caught** (`KeyboardInterrupt`, `SystemExit`), so the daemon can still be stopped.
+- **A job function cannot have its own `on_error` argument:** the guard would take it.
+
+**The cost:** an error gives up that slot, and the next run is at the next run time. A restart runs the slot again only if it was never recorded. A retry that raises ends the retries for that slot. The log says `Scheduled job … raised — this attempt is abandoned; the daemon keeps polling.`
+
+`tests/test_scheduler.py::TestStartupOrder::test_the_run_jobs_are_registered_when_the_catch_up_runs` reads the real `main()`, so keep it. A test that calls `scheduler.main()` must replace what starts a run, because the real one can start a real-money run.
+
+## Run times and the computer's clock
+
+The run times are `config.SCHEDULER_RUN_TIMES`: every hour from 01:00 to 23:00, Pacific time. Midnight is left out because Kalshi's nightly maintenance falls at about 00:30. `config.SCHEDULED_RUN` (Monday 09:00) is something else: the backtest's weekly entry time and the zone of the bot's own clock.
+
+- **Jobs fire on the computer's own clock. Never pass a time zone to `.at()`.** The library reads zones through `pytz`, whose table for Los Angeles has no summer time after 2037.
+- **So the computer must be set to Pacific time, and two checks test it:**
+  - `_host_clock_realises_run` looks two years ahead when the scheduler starts, and only logs.
+  - `_host_clock_keeps_runs` looks at today and tomorrow, at every check and before every run. If the clock is wrong, or cannot be checked, it logs a CRITICAL, starts nothing and records nothing.
+- **A CRITICAL about 02:00 at every start is expected.** The clock skips that hour on one spring day, and the two-year check always finds it. On that day one run covers 02:00 and 03:00. On the autumn day, the repeated 01:00 runs once.
+- **The two sides of the check are updated separately.** One is the operating system's zone rules, the other the zone files Python reads. If only one has a new rule, a correctly set computer fails the check and skips every run. The log line says where each comes from (`_zone_sources`). Update the older one, with a system update or `conda update tzdata`. If the line says the computer is on another zone, set its zone instead. **Never turn the check off.**
+
+In tests, the `_host_clock_gate` fixture skips the check. Use `real_host_clock_gate` to test it, and `shipped_schedule` to test the real run times.
+
+## One run per time slot (BS-17)
+
+`scheduler_state.json` holds one record: the latest slot, when its run started and ended, its exit code and its retries.
+
+- **The slot is claimed before the run starts, and completed when the run ends, is killed at the time limit or cannot be started.** So a slot that started a run always has a record, even after a crash.
+- **A slot already on record is not run again** (`_slot_already_run`). When the computer sleeps through several run times, the overdue jobs lead to one run.
+- **The scheduler catches up only when it starts** (`_maybe_catch_up`). It runs the latest slot if that has no record. A slot whose run failed counts as done.
+- **Register the jobs before the catch-up run.** A run time that passes during the catch-up then still fires after it.
+- **A state file that cannot be read counts as no record,** so the catch-up starts a run. A bad retry count reads as 0, and a bad exit code as unknown (DR-24).
+- **A recorded slot with a time zone (a hand edit) counts as a recorded run,** with an ERROR, so no catch-up run starts from it.
+- **A recorded slot later than now stops ordinary runs until that time,** for example after the clock was set back.
+
+**A run that scanned nothing (exit 30) has a retry, switched off.** `SCHEDULER_BLIND_MAX_RETRIES` is 0, because the next hourly run is the retry. A retry chain would put a second run in the same hour. If you space the runs out and turn it on, the whole chain must end before the next run time. A chain begun by a catch-up can still cross one, because it starts at no fixed hour. `TestOneRunSchedule::test_the_blind_retries_end_before_the_next_run` checks this.
+
+## What the scheduler does with a run's exit code
+
+`run_job` turns the exit code into a log line. [The exit codes page](../key-patterns/code-rules.md#exit-codes) has the full table.
+
+- **Exit 20 does not stop the scheduler.** A person must check a trade, a sale or a transfer, but the scheduler only logs an ERROR and **trades again at the next run time**. To hold trading while you look, [stop the scheduler](../../guide/scheduler.md#stop-it).
+- **No exit code stops it, and every one uses up the slot,** errors (1) and refusals (2) included. Only exit 30 can run again for the same slot, and only with retries turned on (they are off).
+- **Exit 40** (the run could not tell what it holds) is an ERROR, since the same fault can stop all buying run after run.
+- **Only exit 0 can start a [data pull](#the-scheduler-can-start-a-data-pull).**
+- **Exit 50** (another real-money run or the V2 probe holds the lock) is a WARNING naming the holder. It is an ERROR when the holder has run for over 4 hours or its start is unknown. Several in a row mean a run this scheduler did not start may be stuck.
+- **At the start, `_check_live_defaults` logs an ERROR** when the saved live settings are missing or refused, or the model file they name cannot be used, because every run would then exit 2.
+
+## The time limit on a run
+
+**A run is killed after 4 hours of the computer's awake time** (`SCHEDULER_JOB_TIMEOUT_SECONDS`, counted with `time.monotonic`). A hung run would otherwise block the scheduler for good. The log says `Job killed after …`.
+
+- **The kill can land between a pair's two orders** and leave one leg unhedged. Keep the limit well above the slowest healthy run.
+- **No other run starts while one is going.** Run times that pass meanwhile lead to one run afterwards.
+
+## Stopping the scheduler
+
+**A stop request during a run waits for the run to end.** Ctrl-C, SIGTERM and SIGHUP are held by `_HeldStops` while `run_job` works. The run finishes and is recorded, and then the scheduler exits 0.
+
+- **Why:** a stop passed on at once could kill a run between a pair's two orders. For the same reason each run is started in its own session, so a Ctrl-C in the terminal does not reach it.
+- **Within a second, a WARNING names the process being waited for.** A stop that arrives before the slot is claimed starts nothing.
+- **An error while a stop is held is logged,** and the stop still goes through.
+- **SIGHUP is left alone when it was already ignored,** which is what `nohup` does.
+- **SIGKILL and SIGQUIT are not held.** The run carries on with nobody watching it, and its slot stays claimed with no exit code.
+- **`_HeldStops` works only in the main thread,** as Python's signal handling requires.
+
+## Locks
+
+| Lock | Held by | If it is taken |
+|---|---|---|
+| `~/.kalshi_betting/live_run.lock` | A real-money run, or the V2 probe | A run waits 2 seconds, then exits 50. The probe exits 2 |
+| `~/.kalshi_betting/scheduler.lock` | The scheduler, for as long as it lives | A second scheduler exits 1 |
+| `backtest_cache/.data_pull.lock` | A data pull | A second pull in this checkout does nothing and exits 0 |
+
+- **The first two must never move under the project folder.** Every checkout trades the same account, so all must share them. Otherwise two real-money runs, or two schedulers, could trade at once.
+- **A lock file that cannot be made or opened is exit 1, never 50.** 50 would wrongly say that another run is trading.
+- **The operating system frees a lock when its process ends,** crashes included (`run_lock.py`). Only a process still alive can hold one for long. What the file says about the holder is for messages only.
+
+## Log files
+
+- **The scheduler writes to `kalshi_scheduler.log`, never to `kalshi_arb.log`.** Each run it starts rotates `kalshi_arb.log`, and two processes rotating one file lose lines.
+- **A run started by cron needs a file of its own as well,** such as `kalshi_cron.log`.
+
+## The scheduler can start a data pull
+
+After a successful run, the scheduler can start `data_pull.py`, which saves newly settled markets so that a later backtest downloads less. It places no trades. It is off (`config.HOURLY_DATA_PULL_ENABLED = False`). [The guide](../../guide/scheduler.md#hourly-data-pull) says how to turn it on.
+
+### In the scheduler
+
+**A pull must never delay or stop a run.**
+
+- **`_start_data_pull` is the last step of `run_job`,** after the run is recorded, only after exit 0, and only when no stop is waiting.
+- **The scheduler never waits for the pull.** It looks at the last one only when it starts the next: a failure is a WARNING, and one still going is killed, with a wait of at most 5 seconds.
+- **What the pull prints as an error goes to a file, `kalshi_data_pull_errors.log`, never to a pipe.** A full pipe that nobody reads would hang the pull.
+- **Every error in starting it is caught** and logged as one WARNING.
+- **The scheduler imports neither `data_pull` nor `historical`.**
+
+### In the pull
+
+- **Every request goes through `data_pull._gate`.** It allows only GET, leaves at least 0.2 seconds between requests, and stops the pull when a live run holds the lock or the 10 minutes are up (`DATA_PULL_TIME_LIMIT_SECONDS`).
+- **The gate acts only between requests.** One request already sent can go on for its own time limit (5 seconds to connect, 10 for each wait), and the connection library may send it once more. So a pull can overlap the start of a live run for a short while.
+- **`_StopPull` is a `BaseException` on purpose,** so that no `except Exception` on the way can swallow it.
+- **Keep every request in the main thread, with no thread pool.** The time limit is an alarm signal, which reaches only that thread. If the alarm fails too, `faulthandler` ends the process 30 seconds later.
+- **Never let it load a module that trades, sizes, backtests or runs a server,** directly or through another import: `trader`, `seller`, `strategy`, `main`, `backtester`, `backtest`, `scheduler`, `defaults_server`, `live_dashboard` or `v2_probe`. `tests/test_data_pull.py::TestItCannotTradeOrGetInTheWay` checks this list.
+- **`historical.py` brings in `scanner.py`,** for its fee and series helpers, and `auth.py`, for the client. Both are allowed, since neither sends an order.
+- **It lowers its own priority** (`DATA_PULL_NICENESS`), so a live run goes first.
+- **A finished day is saved for good only 6 hours after it ends** (`DATA_PULL_DAY_SETTLE_SECONDS`), because it is never downloaded again. A market listed later than that is missing from every backtest.
+- **A download holding under 90% of an earlier copy's markets is refused** (`DATA_PULL_MIN_KEPT_SHARE`). It is a bad reply, not news.
+- **It looks back at most 3 finished days.** A longer gap is left to the next backtest.
+
+Exit 0 covers a finished pull and every planned stop: turned off, combo markets on, another pull going, a live run going, or out of time. `kalshi_data_pull.log` says which. Exit 1 is an error. `python3 -m kalshi_betting.data_pull --ignore-setting` runs one pull by hand.
+
+### Changing the setting
+
+- **The scheduler reads `config.py` only when it starts,** so restart it. Do that soon after a run, since a slot missed meanwhile is caught up at once. Restart the dashboard's servers too.
+- **Do not edit `config.py` while a backtest is running or waiting to be continued.** Building the results page checks that no package file changed. After a change it goes on more slowly (`parallel._changed_files`) or starts over (`resume.open_kept`).
+
+## KalshiClient monkey-patch pattern
+
+**Set the key on the `Configuration` object, never through a constructor argument.** The pinned SDK (`kalshi-python-sync` 3.2.0) looks for these two attributes and builds its request signer from them. Passed to a constructor, they raise a `TypeError`. Left off, or put in the SDK's own setting for API keys, they give a client that signs nothing, and nothing says so until Kalshi refuses a request.
+
 ```python
 cfg = Configuration(host=url)
-cfg.api_key_id = key_id        # detected by hasattr() inside SDK
+cfg.api_key_id = key_id
 cfg.private_key_pem = pem_text
 client = KalshiClient(configuration=cfg)
 ```
-Do not "fix" this by moving them to the constructor — it will break silently.
 
-**`secrets.json` may be missing outer braces.** `auth.py` wraps it if needed. New code must call `auth.build_client()` rather than reading `secrets.json` directly.
+**Always get a client from `auth.build_client(mode)`.** It also sets the rules that keep an order from being sent twice and give every request a time limit. A client built anywhere else has neither. See [connections, time limits and re-sends](orders-and-v2.md#connections-time-limits-and-re-sends).
 
-**Backtest uses prod credentials**, not sandbox. The Kalshi historical API endpoint doesn't exist on the sandbox. `historical.py` always calls `build_prod_live_client()`.
+## How the API keys are found
 
-**Dev mode reads no positions (`get_held_positions`)** because the sandbox account is separate and has no positions from production. Don't add held-ticker filtering to `_run_dev()`; for the same reason a dev run never adds to a held pair, whatever its `rebalance` says (`main.py --help` says the flag is for production runs only), and has no positions-value check (`main._checked_positions_value` runs in production only). For the same reason it never calls `scanner.resolve_held_ladders` and hands the finder and `select_portfolio` no held ladders (DR-76); `select_portfolio`'s within-run rule — at most one time-series trade per ladder among the specs it picks — applies in dev as in prod, since it lives inside `select_portfolio`. Holding nothing, dev spends its virtual `--sandbox-balance` as both the portfolio value and the cash (`_run_dev` hands enrichment, `_compute_trade_specs` and `select_portfolio` the same number). Dev also never sells or trims, whatever its `sell_at` and `rebalance` say: it holds nothing, so `seller.plan_sales` and `seller.plan_trims` are never called there (`main.py --help` says `--sell-at` and `--rebalance` are for production runs only).
+`auth.build_client` reads the key ID from `secrets.json` and the private key from a `.pem` file, both in the project's root folder. [The setup guide](../../guide/setup.md#credentials) says how to create them.
 
-**The scheduler runs hourly, 01:00 to 23:00 Pacific, with no blind-run retries (2026-12-01).** `config.SCHEDULER_RUN_TIMES` is 23 hourly times (it was 07:00 and 21:00). 00:00 is left out for Kalshi's nightly maintenance (around 00:30 Pacific, when a run scans nothing). **02:00 and the clock change.** Pacific clocks change at 02:00. On the spring day the clock jumps from 01:59 to 03:00; the `schedule` library (1.2.2) keeps each job's next start as a naive wall time, so at the first poll after the jump the 02:00 and 03:00 jobs are both due. The 02:00 job (due earlier) runs first and claims the 03:00 slot (`_most_recent_slot` reads the wall clock); the 03:00 job then finds that slot recorded and `_slot_already_run` skips it, logging that the clock change skipped the 02:00 run time (`_skipped_run_due_at` finds it; the other cause, a host that slept through two run times, keeps its own wording). So that day has one run, at 03:00, and no double trade. On the autumn day 01:00 happens twice and the daemon runs once, at the first: the job's next start is the following day by then. Both were checked on 2026-12-01 by driving the real poll loop with a fake clock across 2027-03-14 and 2027-11-07. **The startup CRITICAL line is expected.** `_host_clock_realises_run` looks 730 days ahead and always finds a spring day on which 02:00 does not exist, so every daemon start logs "names a wall time its zone skips at a clock change (…02:00…)". It only logs; the daemon starts and registers every run. It still reports no host-clock mismatch for any other run time, which is the part of the check that matters (while the host's clock places a run of today or tomorrow at another moment than the schedule names, or cannot be checked, `_host_clock_keeps_runs` makes every run skip with a CRITICAL line, so a host on another time zone starts no run). **No blind-run retries.** `SCHEDULER_BLIND_MAX_RETRIES` is 0: the next hourly run is the retry of a run that scanned nothing (exit 30), and a retry chain would put a second run in the same hour as the next slot. The rule that a retry chain ends before the next run (`SCHEDULER_BLIND_RETRY_SECONDS * SCHEDULER_BLIND_MAX_RETRIES` under the shortest gap between runs) still holds and is pinned by `tests/test_scheduler.py::TestOneRunSchedule::test_the_blind_retries_end_before_the_next_run`. The job timeout is 4 hours of the computer's awake time (`_wait_for_run` counts with `time.monotonic`, which stops while the Mac sleeps, so on the wall clock a run can last longer: one started 2026-12-14 at 04:23 ended at 08:56 and completed normally, not killed). A hung run the scheduler started blocks the daemon, which starts no other run while it waits; the hourly runs that came due meanwhile fire back to back at the next poll, the first claims the latest slot and starts a run, and `_slot_already_run` skips the rest while that slot is still the latest. Exit 50 for several slots in a row happens only when the hung run came from somewhere else (the dashboard's Run tab, a run started by hand, or a V2 probe left at one of its prompts), which holds the live-run lock while each scheduled run exits 50 and counts as done. `tests/test_scheduler.py` runs its mechanics tests against a twice-daily schedule with 4 retries (an autouse fixture) and the tests that need the shipped values ask for the `shipped_schedule` fixture. The change only takes effect when the scheduler daemon is restarted.
+| Mode | Key ID in `secrets.json` | Private key file |
+|---|---|---|
+| `prod` | `Kalshi-api-key` | `kalshi_private_key.pem` |
+| `dev` | `dev_api_key`, or `Kalshi-api-key` if there is none | `kalshi_demo_private_key.pem`, or `kalshi_private_key.pem` if there is none |
 
-**The host-clock check compares two copies of the time-zone rules (2026-12-15).** `scheduler._host_clock_keeps_runs` (every poll and at the start of every run, which it skips while the answer is False) and the startup check `_host_clock_realises_run` compare the moment the host's clock fires a run, by the operating system's zone rules (on macOS, `/var/db/timezone`), with the moment `config.ScheduledRun.instant` names, by Python's `zoneinfo`, which in the project's conda environment reads that environment's own zone files (`zoneinfo.TZPATH`: `<env>/share/zoneinfo`), not the system's. The two are updated separately: on 2026-12-15 macOS held tzdata 2026f and the conda environment 2025c, and they already disagreed on America/Vancouver, whose two sets of rules first differ at 2026-11-01 01:00 (its second occurrence), so `_host_clock_keeps_runs`, which checks a day's runs and the next day's, would first have failed there on 2026-10-31, the day before; they did not disagree on America/Los_Angeles on any day of 2026 to 2030. If a tzdata release ever changes the Pacific rules and only one side has it, a host correctly set to Pacific time skips every run, each with a CRITICAL line; the CRITICAL logged when the check first fails (and the one at startup) ends with `_zone_sources`' two sentences. The first names the zone the host's clock is on at that moment, as its abbreviation and UTC offset (read from `datetime.now().astimezone()`, so an empty `TZ`, which the C library reads as UTC, shows as UTC, and a zone changed since the daemon started shows as changed), where that zone is set (the `TZ` setting, quoted, whenever `TZ` is set at all, even empty; otherwise the zone `/etc/localtime` points to), and Python's zone folders. The second says to update the older copy of the rules only when the host's UTC offset then equals the schedule zone's (the host looks set to Pacific time); otherwise it says the host is on another zone. In the first case update the older side (`conda update tzdata` in the environment, or the operating system), never turn the check off. In the tests, `tests/test_scheduler.py`'s autouse `_host_clock_gate` fixture makes the check pass in every test (CI runs on a UTC host, where it would fail) unless the test asks for the `real_host_clock_gate` fixture.
+- **Never read `secrets.json` yourself.** The file may lack its outer braces, and `build_client` adds them before it parses. A plain `json.load` would fail on it.
+- **Keep the dev fallback an `if`, not `secrets.get("dev_api_key", secrets["Kalshi-api-key"])`.** Python works out that default every time, so it raises `KeyError` for someone who has only a dev key.
+- **A missing file, a missing key or bad JSON raises an error.** Nothing falls back to another mode.
+- **The sandbox is a separate Kalshi account.** It refuses a production key, so the dev fallback only avoids a `KeyError`; the requests themselves then fail.
+- **The backtest and the data pull use the production key,** through `historical.build_prod_live_client`, because the sandbox has no market history. They only read.
 
-**The scheduler can start a data pull after a successful run (2026-12-23, off).** With `config.HOURLY_DATA_PULL_ENABLED` on, `run_job`'s last step (`scheduler._start_data_pull`) starts `python3 -m kalshi_betting.data_pull` after a run that ended with exit code 0, once the run is recorded, and not when a stop request is held. Every other ending starts none. With the setting off that step returns at once. **It must never delay, stop or change a live run or its record.** The pull is a process in a session of its own; the scheduler does not wait for it and reads nothing from it, so its output goes to a file (`kalshi_data_pull_errors.log`, emptied at each start), never to a pipe that could fill. One `try` catches every `Exception` from looking at the last pull and starting the next, and logs one WARNING. The last pull is looked at only when the next is about to start: a nonzero exit code is a WARNING, and one still running is killed, with a wait of at most `config.DATA_PULL_KILL_WAIT_SECONDS` (5 s). `scheduler.py` never imports `data_pull` or `historical`. **Inside the pull**, one gate (`data_pull._gate`) wraps the client's own transport: it refuses anything but a GET, waits `config.DATA_PULL_REQUEST_PAUSE_SECONDS` (0.2 s) after each request, and before each one stops the pull if a live run holds the live-run lock or `config.DATA_PULL_TIME_LIMIT_SECONDS` (10 minutes) are up. So a live run stops the pull before its next request, not in the middle of one: a request already waiting for its reply can be sent once more by the connection library below the gate (`config.KALSHI_GET_RESENDS`), which can take about 20 seconds more. The stop is a `BaseException` (`_StopPull`), so no retry or fallback catches it. An alarm raises the same stop when a request hangs, which needs every request in the main thread: never give the pull a thread pool. A last-resort timer (`faulthandler`) ends the process 30 seconds after the limit. The pull loads no trading or backtest module (`tests/test_data_pull.py` checks what is loaded), lowers its own priority, and holds a lock of its own in this checkout's cache folder (`run_lock.acquire_data_pull`). Being turned off, combo markets on, another pull running, a live run going and running out of time are exit code 0, with the reason in `kalshi_data_pull.log`; an error is 1. **To turn it on,** in the checkout the scheduler runs from: set `HOURLY_DATA_PULL_ENABLED = True` in `kalshi_betting/config.py`, then restart the scheduler, which reads config.py only when it starts. Restart it soon after a live run has finished: a scheduler that starts and finds no record of a run for the latest run time starts that run at once, with real money (`scheduler._maybe_catch_up`). Change the setting, on or off, only when no backtest is running or waiting to be continued, because `config.py` is part of the code a results page's build checks. In a running backtest, a worker process that starts after the edit is refused (`parallel._changed_files`), and the main process then simulates what is left by itself, which is slower. A page build that stopped partway starts over, since the folder of its finished work is named for the code (`resume.open_kept`). Restart the dashboard's servers too: after any edit to the package `start_dashboard.sh` will not reopen a defaults server that is already running. To turn it off, set it back; each pull reads the setting itself, so the next one does nothing even before the scheduler is restarted. `python3 -m kalshi_betting.data_pull --ignore-setting` runs one pull by hand either way.
+## What dev mode leaves out
+
+**A dev run reads no positions,** because the sandbox account holds none of the production account's. So a clean dev run says nothing about these parts:
+
+- held markets are not left out, and held ladders are not looked up;
+- Kalshi's value of the open positions is not checked;
+- nothing is sold, trimmed or added to, whatever the settings say.
+
+`--sandbox-balance` stands for both the portfolio value and the cash. One trade per ladder within the same run still applies. Use `--mode prod --dry-run` to see the rest.
+
+**Do not add held-market filtering, a ladder lookup or a positions check to `main._run_dev`.** The sandbox account holds none of the real positions, so there is nothing for them to read.
