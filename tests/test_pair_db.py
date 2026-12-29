@@ -824,7 +824,7 @@ def _write(path: Path, pairs, candles_for, *, series=None, provenance=None,
         pair_db.PairDataSummary: What was written.
     """
     return pair_db.write_pair_data(
-        pairs, candles_for, trades_for=trades_for, later_links=(),
+        pairs, candles_for, trades_for=trades_for,
         series_categories=_FIXTURE_SERIES if series is None else series,
         data_through=data_through, out=path,
         provenance=_PROVENANCE if provenance is None else provenance)
@@ -1642,7 +1642,7 @@ class TestWriterSafeSwap:
         with pytest.raises(pair_db.TooFewPairsError,
                            match="would hold 4 pairs, fewer than the 5 it must keep"):
             pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
-                                    trades_for=_fixture_trades_for, later_links=(),
+                                    trades_for=_fixture_trades_for,
                                     series_categories=_FIXTURE_SERIES,
                                     data_through=_DATA_THROUGH, out=path,
                                     provenance=_PROVENANCE, min_pairs=5)
@@ -1657,7 +1657,7 @@ class TestWriterSafeSwap:
         # Exactly the floor, a floor of 0 and no floor all swap the new file in
         path, before = old
         summary = pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
-                                          trades_for=_fixture_trades_for, later_links=(),
+                                          trades_for=_fixture_trades_for,
                                           series_categories=_FIXTURE_SERIES,
                                           data_through=_DATA_THROUGH, out=path,
                                           provenance=_PROVENANCE, min_pairs=floor)
@@ -1859,7 +1859,7 @@ class TestWriterRefusesBadInput:
         path = tmp_path / "db.sqlite"
         with pytest.raises(ValueError):
             pair_db.write_pair_data(arguments.pop("pairs"), _fixture_candles_for(),
-                                    trades_for=_fixture_trades_for, later_links=(),
+                                    trades_for=_fixture_trades_for,
                                     out=path, **arguments)
         assert list(tmp_path.iterdir()) == []
 

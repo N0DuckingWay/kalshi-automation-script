@@ -656,7 +656,7 @@ class TestOneSeriesSharedEventTitle:
         # The rule's known cost, pinned so it is never a surprise: a family
         # whose deadlines do nest is two events of one series sharing an
         # event title once dates are stripped, so it is refused well inside
-        # the 30-day gap cap (a missed trade, never a wrong one)
+        # the 31-day gap cap (a missed trade, never a wrong one)
         early, late = self._nested_family()
         assert scanner._identical_wording(early, late) is False
         assert scanner._same_series(early, late) is True
@@ -1843,16 +1843,16 @@ class TestCrossEventDeadlineCheck:
             by, by_long, a_closes_first) == scanner.REFUSED_STATED_SAME_DAY
 
     @pytest.mark.parametrize("a_closes_first", [None, True])
-    def test_the_stated_gap_is_capped_at_30_days(self, a_closes_first):
-        assert config.MAX_DEADLINE_GAP_DAYS == 30
+    def test_the_stated_gap_is_capped_at_31_days(self, a_closes_first):
+        assert config.MAX_DEADLINE_GAP_DAYS == 31
         assert scanner.cross_event_deadline_check(
-            self._EARLY, self._EARLY + timedelta(days=30), a_closes_first) is None
+            self._EARLY, self._EARLY + timedelta(days=31), a_closes_first) is None
         assert scanner.cross_event_deadline_check(
-            self._EARLY, self._EARLY + timedelta(days=31),
+            self._EARLY, self._EARLY + timedelta(days=32),
             a_closes_first) == scanner.REFUSED_STATED_GAP
         # The gap is order-independent
         assert scanner.cross_event_deadline_check(
-            self._EARLY + timedelta(days=31), self._EARLY, None) == scanner.REFUSED_STATED_GAP
+            self._EARLY + timedelta(days=32), self._EARLY, None) == scanner.REFUSED_STATED_GAP
 
     def test_the_cap_is_scanners_own_binding(self, monkeypatch):
         monkeypatch.setattr(scanner, "MAX_DEADLINE_GAP_DAYS", 10)
@@ -2038,21 +2038,21 @@ class TestSameEventDeadlineLadders:
 
     # ── the gap cap, measured on the stated gap ─────────────────────────────
 
-    def test_a_31_day_stated_gap_is_refused_although_the_closes_are_30_apart(self, monkeypatch):
+    def test_a_32_day_stated_gap_is_refused_although_the_closes_are_31_apart(self, monkeypatch):
+        mA, mB = self._two_rungs(
+            early="by March 1, 2026", late="by April 2, 2026",
+            close_a=datetime(2026, 3, 1, tzinfo=UTC),
+            close_b=datetime(2026, 4, 1, tzinfo=UTC),
+        )
+        assert deadline_gap_days(mA, mB) == 31  # within the cap on close_time
+        assert self._scan([mA, mB], monkeypatch) == []
+
+    def test_a_31_day_stated_gap_is_admitted(self, monkeypatch):
+        # control for the row above: one day narrower and the same fixture pairs.
         mA, mB = self._two_rungs(
             early="by March 1, 2026", late="by April 1, 2026",
             close_a=datetime(2026, 3, 1, tzinfo=UTC),
-            close_b=datetime(2026, 3, 31, tzinfo=UTC),
-        )
-        assert deadline_gap_days(mA, mB) == 30  # within the cap on close_time
-        assert self._scan([mA, mB], monkeypatch) == []
-
-    def test_a_30_day_stated_gap_is_admitted(self, monkeypatch):
-        # control for the row above: one day narrower and the same fixture pairs.
-        mA, mB = self._two_rungs(
-            early="by March 1, 2026", late="by March 31, 2026",
-            close_a=datetime(2026, 3, 1, tzinfo=UTC),
-            close_b=datetime(2026, 3, 31, tzinfo=UTC),
+            close_b=datetime(2026, 4, 1, tzinfo=UTC),
         )
         pairs = self._scan([mA, mB], monkeypatch)
         assert len(pairs) == 1
@@ -2909,8 +2909,8 @@ def _ts_pair_markets(*, gap_days: int, pA: float, pB: float, nB: float | None = 
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestTimeSeriesTieredThreshold:
     """The minimum price gap (later YES ask minus earlier YES ask) is tiered
-    by deadline gap: 15% for gaps <= 15 days, 30% for 16-30 days, and gaps
-    > 30 days are never candidates. Every fixture has the LATER contract
+    by deadline gap: 15% for gaps <= 15 days, 30% for 16-31 days, and gaps
+    > 31 days are never candidates. Every fixture has the LATER contract
     pricier (pB > pA) except the direction test. The finder reads config.py's
     toggles, pinned by pre_toggle_defaults to tier floors on, no band."""
 
@@ -2939,10 +2939,14 @@ class TestTimeSeriesTieredThreshold:
         # 16 days falls into the 30% tier — the same 20% gap now fails
         assert self._scan(16, pA=0.30, pB=0.50) == []
 
-    def test_boundary_30_day_gap_still_allowed(self):
-        # 30 days is the maximum allowed deadline gap; 35% clears the 30% tier
-        pairs = self._scan(30, pA=0.30, pB=0.65)
+    def test_boundary_31_day_gap_still_allowed(self):
+        # 31 days, a long month, is the most allowed; 35% clears the 30% tier
+        pairs = self._scan(31, pA=0.30, pB=0.65)
         assert len(pairs) == 1
+
+    def test_a_32_day_gap_is_refused(self):
+        # One day more, and no price gap makes it a pair
+        assert self._scan(32, pA=0.30, pB=0.65) == []
 
     def test_direction_still_rules_out_pricier_earlier_contract(self):
         # 10-day gap, EARLIER contract pricier by 35%: magnitude alone never
@@ -3307,7 +3311,7 @@ class TestEnrichmentStoresOrientedDepthLevels:
 class TestOrderbookCeilingTieredByDeadlineGap:
     """enrich_with_orderbook_prices and validate_pair_price must apply the
     deadline-gap-tiered LEG-price-sum ceiling (0.85 for gaps <= 15 days, 0.70
-    for 16-30 days), not the old flat 1 - 15% = 0.85, with the tier floors on
+    for 16-31 days), not the old flat 1 - 15% = 0.85, with the tier floors on
     (pre_toggle_defaults; off, the ceiling is 1 - the band floor alone).
 
     The fixtures use a deliberately WIDE later book: with a tight nB = 1 - pB
@@ -3658,7 +3662,7 @@ class TestLiveSpreadRule:
             self._scan([], _live())
         [line] = self._lines(caplog, "Time-series entry rule:")
         assert line == ("Time-series entry rule: tier floors on (≥15% up to 15 days apart, "
-                        "≥30% for 16-30), no spread band")
+                        "≥30% for 16-31), no spread band")
 
     def test_no_settings_reads_config_once(self, monkeypatch):
         calls = []
@@ -8055,7 +8059,7 @@ def _cross(ticker, event, deadline_text, close, *, yes_ask=0.20, no_ask=None, ti
 _STATED_REFUSED = "Time-series candidates refused on the deadlines their wording states"
 _STATED_SAME_DAY_LINE = (_STATED_REFUSED + " (one calendar day spelled two ways; counted "
                          "before the gap and price filters): ")
-_STATED_GAP_LINE = (_STATED_REFUSED + " (more than 30 days apart, however near their "
+_STATED_GAP_LINE = (_STATED_REFUSED + " (more than 31 days apart, however near their "
                     "closes; counted before the gap and price filters): ")
 _STATED_ORDER_LINE = (_STATED_REFUSED + " (the market that closes first states the later "
                       "day, or both close at one moment; counted before the gap and price "
@@ -8215,7 +8219,7 @@ class TestHeldPairKind:
         assert scanner.held_pair_kind(late, early) is None
 
     def test_a_ladder_wider_than_the_gap_cap_still_reads(self, monkeypatch):
-        # The 30-day cap decides what may be bought; a pair already held is
+        # The 31-day cap decides what may be bought; a pair already held is
         # read by its wording alone
         early, late = self._rungs(late="by June 30, 2026",
                                   close_b=datetime(2026, 6, 30, tzinfo=UTC))
@@ -8631,7 +8635,7 @@ class TestCrossEventStatedDeadlines:
     """SW-09: find_time_series_pairs checks a cross-event pair against the
     deadlines its wording states (cross_event_deadline_check), after the
     one-series rule and before the close-gap cap. Where both stated days
-    read, one day spelled two ways, stated days more than 30 days apart and
+    read, one day spelled two ways, stated days more than 31 days apart and
     stated days that run against the closes are refused, each on its own
     line; where either cannot be read the pair goes on under its closes and
     is counted. Every fixture sits on two different series, so the
@@ -8714,11 +8718,11 @@ class TestCrossEventStatedDeadlines:
         assert (pair.market_a, pair.market_b) == (a, b)
         assert lines == [_STATED_UNREAD_LINE + "1"]
 
-    @pytest.mark.parametrize("days, kept", [(30, True), (31, False)])
-    def test_stated_days_30_apart_are_kept_and_31_apart_refused(
+    @pytest.mark.parametrize("days, kept", [(31, True), (32, False)])
+    def test_stated_days_31_apart_are_kept_and_32_apart_refused(
             self, days, kept, caplog, monkeypatch):
-        # The stated gap's cap is MAX_DEADLINE_GAP_DAYS (30 days): 30 days
-        # apart passes and 31 does not. The closes are 10 days apart, inside
+        # The stated gap's cap is MAX_DEADLINE_GAP_DAYS (31 days): 31 days
+        # apart passes and 32 does not. The closes are 10 days apart, inside
         # the close-time gap cap, so only the stated gap can refuse the pair
         first, second = date(2027, 1, 1), date(2027, 1, 1) + timedelta(days=days)
         a = _cross("X-A", "KXAA-1", f"by {first:%B} {first.day}, {first.year}",
@@ -8736,7 +8740,7 @@ class TestCrossEventStatedDeadlines:
 
     def test_a_stated_gap_past_the_cap_is_counted_there_not_on_the_close_gap_cap(
             self, caplog, monkeypatch):
-        # Both gaps past 30 days: the stated-deadline check runs first
+        # Both gaps past 31 days: the stated-deadline check runs first
         a = _cross("X-A", "KXAA-1", "by January 1, 2027", datetime(2027, 1, 1, tzinfo=UTC))
         b = _cross("X-B", "KXBB-1", "by March 1, 2027", datetime(2027, 3, 1, tzinfo=UTC),
                    yes_ask=0.60)

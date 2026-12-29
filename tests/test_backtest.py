@@ -1306,7 +1306,7 @@ class TestLiveRuleEcho:
 
 
 # Tier labels and messages derived from config, exactly as backtest.main
-# derives them — never a literal "16-30".
+# derives them — never a literal "16-31".
 _SHORT_TIER_DAYS = f"0-{SHORT_DEADLINE_GAP_DAYS}-day"
 _LONG_TIER_DAYS = f"{SHORT_DEADLINE_GAP_DAYS + 1}-{MAX_DEADLINE_GAP_DAYS}-day"
 _GRID_NOTE = "the band sweep's grid bands are unaffected"
@@ -2365,7 +2365,7 @@ def _empty_list(**provenance) -> backtester.PotentialPairList:
     Returns:
         backtester.PotentialPairList: The list.
     """
-    return backtester.PotentialPairList(pairs=(), later_links=(), candles_for=lambda ticker: None,
+    return backtester.PotentialPairList(pairs=(), candles_for=lambda ticker: None,
                                         trades_for=lambda ticker: None,
                                         provenance=provenance, data_through=date(2026, 3, 6))
 
@@ -2493,7 +2493,7 @@ class TestRefreshPairData:
                 ticker (str): A contract's ticker.
             """
 
-        listed = backtester.PotentialPairList(pairs=pairs, later_links=(), candles_for=candles_for,
+        listed = backtester.PotentialPairList(pairs=pairs, candles_for=candles_for,
                                               trades_for=trades_for,
                                               provenance=provenance,
                                               data_through=date(2025, 3, 10))
@@ -2513,15 +2513,14 @@ class TestRefreshPairData:
         [(args, kwargs)] = handed
         assert args[0] is listed.pairs and args[1] is listed.candles_for
         assert kwargs["trades_for"] is listed.trades_for
-        assert kwargs["later_links"] is listed.later_links
         assert kwargs["data_through"] is listed.data_through
         assert kwargs["provenance"] is listed.provenance
         assert kwargs["series_categories"] is _RAIN_SERIES
         assert kwargs["out"] == config.PAIR_DATA_FILE
         # With no old file there is no floor on the pairs the new one keeps
         assert kwargs["min_pairs"] is None
-        assert set(kwargs) == {"trades_for", "later_links", "series_categories",
-                               "data_through", "out", "provenance", "min_pairs"}
+        assert set(kwargs) == {"trades_for", "series_categories", "data_through", "out",
+                               "provenance", "min_pairs"}
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
                              ids=["interrupt", "exit"])
@@ -2601,7 +2600,7 @@ class TestRefreshPairData:
                       for i in range(markets // 2))
         provenance = dict.fromkeys(pair_db.PROVENANCE_KEYS, 0)
         provenance["candle_fill_failures"] = failures
-        return backtester.PotentialPairList(pairs=pairs, later_links=(), candles_for=lambda ticker: None,
+        return backtester.PotentialPairList(pairs=pairs, candles_for=lambda ticker: None,
                                             trades_for=lambda ticker: None,
                                             provenance=provenance,
                                             data_through=date(2026, 3, 6))
@@ -3293,6 +3292,7 @@ class TestDashboardOnly:
                                         "before the my-rules rows",
                                         "before the month scores",
                                         "before the input effects",
+                                        "before the 31-day limit",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
@@ -3379,6 +3379,10 @@ class TestDashboardOnly:
             # The format a run saved before ModelResults said what each input
             # column does to a model's forecast (input_effects and shap)
             _rewrite_header(path, format="backtest-sweep-v18")
+        elif damage == "before the 31-day limit":
+            # The format a run saved when a pair's deadlines could be at most
+            # 30 days apart, so its last K by days value covers 16-30 days
+            _rewrite_header(path, format="backtest-sweep-v19")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3394,7 +3398,8 @@ class TestDashboardOnly:
                       "before exact payout times", "before the saved model",
                       "before the pair ranking", "before the yardstick",
                       "before the F scores", "before the my-rules rows",
-                      "before the month scores", "before the input effects"):
+                      "before the month scores", "before the input effects",
+                      "before the 31-day limit"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3409,10 +3414,11 @@ class TestDashboardOnly:
                    "before the F scores": "v15",
                    "before the my-rules rows": "v16",
                    "before the month scores": "v17",
-                   "before the input effects": "v18"}[damage]
+                   "before the input effects": "v18",
+                   "before the 31-day limit": "v19"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v19"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v20"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

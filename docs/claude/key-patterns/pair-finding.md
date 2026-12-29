@@ -103,8 +103,8 @@ It holds back add-ons like any other purchase, and never touches sales or trims.
 
 - **The values in force** come from the saved `spread_band` and `tier_floors`. The seed has a band of 0 to 0.5 with tier floors off, so any spread above zero and up to 50 cents passes.
 - **`LiveSettings` refuses a band of `None`,** which the band helper would read as the backtest's default band.
-- **The tiers:** at least 15 cents when the deadlines are up to 15 days apart, 30 cents for 16 to 30 days.
-- **Over 30 days apart is never a pair,** tiers on or off (`config.MAX_DEADLINE_GAP_DAYS`). A longer gap leaves more room for the event to really happen in between, so more of the spread is fair price.
+- **The tiers:** at least 15 cents when the deadlines are up to 15 days apart, 30 cents for 16 to 31 days.
+- **Over 31 days apart is never a pair,** tiers on or off (`config.MAX_DEADLINE_GAP_DAYS`). A longer gap leaves more room for the event to really happen in between, so more of the spread is fair price. The limit is 31 and not 30 because a month can have 31 days: with a deadline at the end of each month, 30 refused every pair of neighbours whose later month is that long.
 - **Never bypass `config.min_price_diff_for_gap` with a flat threshold of your own.** The tiers-off rule is flat by design and still goes through it.
 - **The days come only from `scanner.pair_gap_days`,** after a pair is formed. It returns the stated gap for two deadlines of one event (DR-73) and the gap between closes otherwise. Reading `scanner.deadline_gap_days` instead would give a same-event ladder the wrong tier.
 - **The floor also sets the most the two legs may cost:** `pA + nB` at most `1 − floor` (`scanner._pair_max_sum`).

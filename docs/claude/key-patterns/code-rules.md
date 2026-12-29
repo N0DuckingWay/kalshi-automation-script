@@ -49,8 +49,7 @@ Each table gives the value in force, what it is, and the function to read it thr
 | `INTERVAL_DISCOUNT_SWEEP` | 0.40 to 1.00, 13 values | The k values the backtest compares, every 0.05 |
 | `MIN_PRICE_DIFF_SHORT_GAP`, `MIN_PRICE_DIFF_LONG_GAP` | 0.15, 0.30 | The tiered entry floors, in dollars. Read through `min_price_diff_for_gap`; live code reaches it only through `live_time_series_floor` |
 | `SHORT_DEADLINE_GAP_DAYS` | 15 | The longest gap between deadlines that takes the lower floor |
-| `MAX_DEADLINE_GAP_DAYS` | 30 | The longest gap between deadlines a pair may have |
-| `LATER_DEADLINE_MAX_GAP_DAYS` | 31 | `MAX_DEADLINE_GAP_DAYS` + 1: how long after contract B's deadline the one it is compared with may be. For one model input; it decides no pair |
+| `MAX_DEADLINE_GAP_DAYS` | 31 | The longest gap between deadlines a pair may have, since a month can have 31 days. A change needs a new `PAIR_DATA_FORMAT` and `BACKTEST_SWEEP_FORMAT` |
 | `TIME_SERIES_TIER_FLOORS` | `False` | config.py's own value of the tiered-floors toggle |
 | `TIME_SERIES_SPREAD_BAND` | (0.0, 0.5) | config.py's own value of the band on `pB − pA` |
 | `BACKTEST_DEFAULT_SPREAD_BAND` | (0.0, 1.0) | The backtest's band, which is no band. Read through `time_series_spread_band` |
@@ -103,7 +102,7 @@ Each table gives the value in force, what it is, and the function to read it thr
 | `SALE_KIND_TAKE_PROFIT`, `SALE_KIND_KELLY_TRIM` | "take_profit", "kelly_trim" | The two kinds of sale plan |
 | `SALE_PARTNER_MAX_LOOKUPS`, `SALE_PARTNER_MAX_WIDER_LOOKUPS` | 20, 20 | The most lookups a run makes for a lone leg's paid-out partner |
 | `SALE_PARTNER_REVENUE_TOLERANCE_DOLLARS` | 0.005 | How closely a partner's payout must match |
-| `SALE_PARTNER_MAX_AGE_DAYS` | 32 | `MAX_DEADLINE_GAP_DAYS` + 2: the oldest payout taken for a partner. Keep it below 35, as far back as Kalshi's market lookup is to reach |
+| `SALE_PARTNER_MAX_AGE_DAYS` | 33 | `MAX_DEADLINE_GAP_DAYS` + 2: the oldest payout taken for a partner. Keep it below 35, as far back as Kalshi's market lookup is to reach |
 
 ### The trade filter and k tables
 
@@ -217,7 +216,7 @@ These constants share a value and nothing else. Changing one must not change the
 | 7 | `REBALANCE_MIN_DAYS_SINCE_TRADE`; `REBALANCE_WAIT_DAYS_DEFAULT`; `BUY_MIN_DAYS_TO_CLOSE_DEFAULT`; `TAKE_PROFIT_HOLD_DAYS_MAX`; `PRICE_THEN_MAX_AGE_DAYS` |
 | 8 | `TRADER_MAX_WORKERS`; `ORDER_WRITES_PER_SECOND`; `ORDER_WRITE_BURST`; `SETTLED_FETCH_MAX_WORKERS`; `CANDLESTICK_FETCH_MAX_WORKERS`; `EVENT_TITLE_FALLBACK_MAX_WORKERS`; `WORKER_MAX` |
 | 20 | `EXIT_TRADES_NEED_ATTENTION`; `SCHEDULED_CLOSE_MIN_OBSERVATIONS`; `DEPTH_MODEL_MIN_LADDERS`; `SALE_PARTNER_MAX_LOOKUPS` |
-| 30 | `EXIT_NO_TRADEABLE_SHARDS`; `MAX_DEADLINE_GAP_DAYS`; `REBALANCE_MIN_DAYS_SINCE_TRADE_MAX`; `CATEGORY_K_MIN_COUNT_PERCENTILE`; `TRANSFER_SETTLE_TIMEOUT_SECONDS` |
+| 30 | `EXIT_NO_TRADEABLE_SHARDS`; `REBALANCE_MIN_DAYS_SINCE_TRADE_MAX`; `CATEGORY_K_MIN_COUNT_PERCENTILE`; `TRANSFER_SETTLE_TIMEOUT_SECONDS` |
 | 50 | `EXIT_RUN_IN_PROGRESS`; `ARCHIVE_MAX_BARREN_PAGES`; `EVENT_TITLE_LISTING_MAX_BARREN_PAGES` |
 | 100 | `CATEGORY_K_MIN_TABLE_CANDIDATES`; `OUTPUT_NAME_MAX_ATTEMPTS`; `EDA_PROGRESS_EVERY_SLICES`; `LIVE_MARKET_TICKERS_PER_REQUEST`; `LIVE_CANDLE_TICKERS_PER_REQUEST`; `MARKET_DETAILS_BATCH_SIZE` |
 | 365 | `CALENDAR_DAYS_PER_YEAR`; the one-year candle window in `backtester._find_entry`, which must stay a plain calendar lookback |

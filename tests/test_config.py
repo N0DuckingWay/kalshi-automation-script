@@ -2632,7 +2632,7 @@ class TestDescribeTimeSeriesRule:
     def test_the_tier_clause_follows_the_switch(self):
         on = config.describe_time_series_rule(True, (0.0, 1.0))
         off = config.describe_time_series_rule(False, (0.0, 1.0))
-        assert on.startswith("tier floors on (≥15% up to 15 days apart, ≥30% for 16-30)")
+        assert on.startswith("tier floors on (≥15% up to 15 days apart, ≥30% for 16-31)")
         assert off.startswith("tier floors off (pB - pA must still be positive)")
 
     def test_a_band_bound_renders_as_the_live_settings_line_renders_it(self):
@@ -2698,7 +2698,7 @@ class TestDescribeLiveSettings:
         "pair_choice": ("expected",
                         "pair choice Highest expected return (config: Widest gap)"),
         "k_by_days": (_DAYS, f"K by days on (values {_DAYS.digest}, 0-7 days 0.450, "
-                             "8-15 days 0.900, 16-30 days 0.600) (config: off)"),
+                             "8-15 days 0.900, 16-31 days 0.600) (config: off)"),
     }
 
     @classmethod
@@ -2947,18 +2947,18 @@ class TestLiveRuleWarnings:
 
     def test_a_ceiling_on_the_long_tier_keeps_only_that_spread(self):
         (text,) = config.live_rule_warnings(_settings(spread_band=(0.0, 0.30)))
-        assert "sits on the 0.3 entry floor" in text and "16-30 days apart" in text
+        assert "sits on the 0.3 entry floor" in text and "16-31 days apart" in text
 
     def test_a_ceiling_below_the_long_tier_empties_it(self):
         (text,) = config.live_rule_warnings(_settings(spread_band=(0.0, 0.29)))
-        assert "is below the 0.3 entry floor" in text and "16-30 days apart" in text
+        assert "is below the 0.3 entry floor" in text and "16-31 days apart" in text
         assert "none of them can trade" in text
 
     def test_a_ceiling_on_the_short_tier(self):
         out = config.live_rule_warnings(_settings(spread_band=(0.0, 0.15)))
         assert len(out) == 2
         assert "sits on the 0.15 entry floor" in out[0] and "0-15 days apart" in out[0]
-        assert "is below the 0.3 entry floor" in out[1] and "16-30 days apart" in out[1]
+        assert "is below the 0.3 entry floor" in out[1] and "16-31 days apart" in out[1]
 
     def test_the_ceiling_is_judged_with_the_live_rules_epsilon(self):
         # Within PRICE_EPSILON under a tier the ceiling still keeps a spread on it
@@ -6190,7 +6190,7 @@ class TestLiveSettingsChanges:
         on = _days_settings(rebalance=True, interval_discount=0.8)
         off = dataclasses.replace(on, k_by_days=None)
         named = (f"on (values {on.k_by_days.digest}, 0-7 days 0.450, 8-15 days 0.900, "
-                 "16-30 days 0.600)")
+                 "16-31 days 0.600)")
         rows = config.live_settings_changes(off, on)
         assert rows[2] == ("k", "0.8", "0.8 (unused: K by days on)", False)
         assert [row for row in rows if row[3]] == [("K by days", "off", named, True)]
@@ -6377,7 +6377,7 @@ class TestKByDays:
         return config.KByDays(**{**fields, **changes})
 
     def test_the_groups_cover_every_pair_the_bot_can_buy_once(self):
-        assert config.DEADLINE_GAP_GROUPS == ((0, 7), (8, 15), (16, 30))
+        assert config.DEADLINE_GAP_GROUPS == ((0, 7), (8, 15), (16, 31))
         days = [day for first, last in config.DEADLINE_GAP_GROUPS for day in range(first, last + 1)]
         assert days == list(range(config.MAX_DEADLINE_GAP_DAYS + 1))
         # No group straddles the two price tiers
@@ -6405,7 +6405,7 @@ class TestKByDays:
             None: None,
             0.45: "k 0.450 (0-7 days between deadlines: the group's own k)",
             0.9: "k 0.900 (8-15 days between deadlines: the group's own k)",
-            0.6: "k 0.600 (16-30 days between deadlines: the k of all pairs, as the group has "
+            0.6: "k 0.600 (16-31 days between deadlines: the k of all pairs, as the group has "
                  "too few or none that lost)"}[k]
 
     def test_the_set_k_and_the_mid_spread_play_no_part_while_it_is_on(self):
@@ -6497,7 +6497,7 @@ class TestKByDays:
         ({"min_pairs": 0}, "min_pairs must be a whole number, 1 or more"),
         ({"min_pairs": True}, "min_pairs must be a whole number, 1 or more"),
         ({"groups": (_OWN, _FEW, dataclasses.replace(_FEW, k=0.5))},
-         "16-30 days: its k must be the k of all pairs 0.6, got 0.5"),
+         "16-31 days: its k must be the k of all pairs 0.6, got 0.5"),
         ({"overall": dataclasses.replace(_ALL, pairs=81)},
          "the groups' pairs must add up to the 81 pairs of all"),
         ({"overall": dataclasses.replace(_ALL, events=29)},
@@ -6549,7 +6549,7 @@ class TestKByDays:
         assert re.fullmatch(r"[0-9a-f]{16}", make_k_by_days().digest)
         assert make_k_by_days((0.46, 0.9, None)).digest != make_k_by_days().digest
         assert repr(make_k_by_days()) == (f"KByDays({make_k_by_days().digest}, 0-7 days 0.450, "
-                                          "8-15 days 0.900, 16-30 days 0.600)")
+                                          "8-15 days 0.900, 16-31 days 0.600)")
 
     def test_a_table_too_long_to_read_back_is_refused(self):
         with pytest.raises(ValueError, match="over the 32768-byte limit"):
@@ -6642,7 +6642,7 @@ class TestKByDaysFile:
 
 
 def test_the_partner_window_fits_the_deadline_gap_and_kalshis_live_window():
-    # Until the held market's own deadline, its partner's passed under 31 days ago
-    # (30 whole days and a part); Kalshi's live lookups are to reach back 35 days
-    assert config.SALE_PARTNER_MAX_AGE_DAYS == 32
+    # Until the held market's own deadline, its partner's passed under 32 days ago
+    # (31 whole days and a part); Kalshi's live lookups are to reach back 35 days
+    assert config.SALE_PARTNER_MAX_AGE_DAYS == 33
     assert config.MAX_DEADLINE_GAP_DAYS + 1 < config.SALE_PARTNER_MAX_AGE_DAYS < 35

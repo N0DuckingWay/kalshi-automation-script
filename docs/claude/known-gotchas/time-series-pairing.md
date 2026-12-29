@@ -50,7 +50,7 @@ The live finder checks each candidate in this order. The first check that fails 
 4. **Same wording, one series:** refused (DR-02, DR-54).
 5. **Cumulative wording:** both markets state cumulative deadlines, and the two differ (DR-67).
 6. **Same event title, one series:** refused (SW-03).
-7. **Stated days:** they agree with the closes and are at most 30 days apart (SW-09). Then the closes too must be at most 30 days apart (`config.MAX_DEADLINE_GAP_DAYS`).
+7. **Stated days:** they agree with the closes and are at most 31 days apart (SW-09). Then the closes too must be at most 31 days apart (`config.MAX_DEADLINE_GAP_DAYS`).
 8. **Prices:** the gap `pB − pA` is above zero and at or above the entry floor, `pA + nB` is under $1, and the gap is at or below the band's ceiling. The floor and ceiling are in [pair-finding.md](../key-patterns/pair-finding.md).
 9. **Add-ons:** a pair that adds to a held one buys the side already held on each market. This runs last, because a ladder's legs may have been swapped.
 
@@ -100,7 +100,7 @@ The rule reads wording, so some gaps stay open. Each was accepted for the reason
 These can let a wrong pair through:
 
 - **A recurring window listed by two different series:** a weekly question under two series tickers passes every rule, though its windows do not nest. Kalshi does this, for example with `KXTRUMPMENTION` and `KXTRUMPMENTIONB`. On 2026-12-14 the settled-market cache held 29 pairs of two different series. Most were such windows, and none was ever open at the same time as its partner. Recurring windows of any series, measured before one-series pairs were refused, overlapped only in the earlier market's last 2 to 10 hours, when they overlapped at all. The scheduler runs every hour, so it can buy a pair in those hours unless "Skip if closing within" is on.
-- **A level at one instant:** "SOFR above X by end of \<period\>" is a value seen at one moment, but it reads as cumulative. The one family seen (`KXCREDITC`) is quarterly, so the 30-day limit refuses it. A monthly family would pass. This was checked only for pairs on two events.
+- **A level at one instant:** "SOFR above X by end of \<period\>" is a value seen at one moment, but it reads as cumulative. The one family seen (`KXCREDITC`) is quarterly, so the 31-day limit refuses it. A monthly family would pass. This was checked only for pairs on two events.
 - **Conditions that can stop being true:** "exactly N" and "remain until \<date\>" read as cumulative, though more time can make them less likely. Nothing checks for this. Inside one event only the readable dates, the 30-day limit and the price stand in the way, and how often it happens there is not measured.
 - **Words and numbers that look like dates (DR-68):** season ranges ("2018-19 through 2025-26"), amounts from 2020 to 2099, "by 1/2 point", names such as "by April Ryan", and "by the end of the weekend". None had a partner on another event when last checked, on 2026-09-22. Ladders inside one event were off then and were not checked.
 - **Edition words are ignored (SW-10):** the group key removes years and quarters, so "the 2026 budget before Jan 1, 2027" and "the 2027 budget before Jan 15, 2027" share a key though they are two questions. None was found in 670 live pairs or 2,338 backtest pairs. There is no rule on purpose: it would have to keep "by Dec 31, 2026" beside "by Jan 31, 2027", and there is no real case to test it on. Add one when a case turns up.
@@ -111,7 +111,7 @@ These only miss trades:
 - **A weekday before a numeric date (DR-68):** "by Friday, 9/19/2026" is cut to "by Friday", so two such markets read as one deadline and are refused. No market is known to be worded this way.
 - **Deadlines the tables do not read:** "before Week 4 of the season", "by Friday at 5 p.m. ET" and "by Sep30" are refused. So is a date followed by a clock time, which reads as a snapshot.
 - **"After \<date\> and before \<date\>":** refused as a snapshot, though two windows with one start do nest.
-- **Two events the backtest never compares:** its search reads recorded closes, so a pair whose recorded closes are more than 31 days apart is never tried, even if the scheduled ones are within 30. See [backtest-entries.md](backtest-entries.md).
+- **Two events the backtest never compares:** its search reads recorded closes, so a pair whose recorded closes are more than 32 days apart is never tried, even if the scheduled ones are within 31. See [backtest-entries.md](backtest-entries.md).
 - **Two events with no scheduled close:** the backtest orders them on the recorded close. If that disagrees with the stated days, it does not enter the pair.
 
 **Allowed on purpose:** Kalshi's wording "after issuance and before \<date\>" reads as cumulative. Two windows that both start at issuance do nest.
@@ -144,7 +144,7 @@ Every doubt refuses the pair. Each reason has its own log line, starting `Same-e
 - The two deadlines read as the same text, or name the same day.
 - A deadline names no day that can be placed. This covers a date with no year ("before Nov 4"), a season ("before the 2027-28 season"), a quarter ("by end of Q4 2026"), "before the end of 2027", "until" and "up to", a bare year after "through", an ISO date after "before", and a numeric date ("by 12/31/2026").
 - The rung's own fields name days that cannot agree. A less specific field can only refuse a rung here, never supply its day.
-- The stated days are more than 30 days apart.
+- The stated days are more than 31 days apart.
 
 A set of options such as "Trump" and "Harris" is refused too, because the options state no deadline.
 
@@ -165,7 +165,7 @@ Two markets on two events are ordered and measured by their closes. `scanner.cro
 | What the wording states | What happens |
 |---|---|
 | The same day, spelled two ways | Refused: it is one question listed twice |
-| Days more than 30 days apart | Refused, however near the closes are |
+| Days more than 31 days apart | Refused, however near the closes are |
 | Days that run against the closes, or closes that tie | Refused: the legs would be, or could be, the wrong way round |
 | No single day can be read on one market or both, or a market's own fields name different days | Not refused: the closes decide alone |
 
@@ -175,9 +175,9 @@ Two markets on two events are ordered and measured by their closes. `scanner.cro
 
 Open limits:
 
-- **An unread day leaves the pair on its closes alone:** it could be one question listed twice, have its legs the wrong way round, or state days more than 30 days apart. The run logs how many pairs went this way.
+- **An unread day leaves the pair on its closes alone:** it could be one question listed twice, have its legs the wrong way round, or state days more than 31 days apart. The run logs how many pairs went this way.
 - **The backtest can miss a genuine pair:** if the closes it reads tie or disagree with the stated days, it does not enter. That can make the measured `k̂` too high, which makes live bets smaller, so it errs on the safe side.
-- **The gap in days still comes from the closes:** with the entry floors on, a pair whose stated days are 16 to 30 days apart but whose closes are at most 15 days apart gets the lower floor. A pair whose closes are more than 30 days apart is refused even if its stated days are nearer.
+- **The gap in days still comes from the closes:** with the entry floors on, a pair whose stated days are 16 to 31 days apart but whose closes are at most 15 days apart gets the lower floor. A pair whose closes are more than 31 days apart is refused even if its stated days are nearer.
 
 ## The outcome label keeps strikes apart (DR-01)
 
@@ -227,7 +227,7 @@ What to know about it:
 
 - **Why one hour:** of the same-title candidate pairs in a 365-day backtest (measured while the bot still looked for them), 245 closed at the same instant, and 99.2% of those settled alike, so they were one question. All the others closed at least 1.17 hours apart.
 - **It errs towards not trimming.** A saved sell level can still sell such a pair whole.
-- **What it leaves out on purpose:** it does not test prices, the 30-day limit, the ladder switch or the SW-03 event titles. So a held pair that today's finder would refuse can still be trimmed. It is never added to, because add-ons go through the finder.
+- **What it leaves out on purpose:** it does not test prices, the 31-day limit, the ladder switch or the SW-03 event titles. So a held pair that today's finder would refuse can still be trimmed. It is never added to, because add-ons go through the finder.
 - **Open limit:** the finder has no such one-hour test. If one listing states no year, its day cannot be read, so the finder can pair two listings of one question.
 
 `tests/test_scanner.py::TestHeldPairKind` and `TestClosesApart` guard this. Trimming is in [selling-and-rebalancing.md](../key-patterns/selling-and-rebalancing.md).
@@ -286,7 +286,7 @@ Reading the refusal lines:
 - **Each refused pair is counted once, by the first rule that refused it.** Cross-event lines start `Time-series candidates`, and ladder lines `Same-event ladder candidates`.
 - **The wording rule has three lines (DR-72):** snapshot wording, no deadline or no date to compare, and the same deadline twice.
 - **One line is not a refusal:** `Time-series candidates with no single readable calendar day ...` counts pairs kept on their closes alone.
-- **Pairs the backtest never looks at:** `Time-series candidate pairs the sweep never visits because their close dates are more than 31 days apart` counts pairs that no rule was tried on, so it can be far larger than the other counts. With ladders on, the ladder lines count some of the same pairs, so do not add them up.
+- **Pairs the backtest never looks at:** `Time-series candidate pairs the sweep never visits because their close dates are more than 32 days apart` counts pairs that no rule was tried on, so it can be far larger than the other counts. With ladders on, the ladder lines count some of the same pairs, so do not add them up.
 - **With the ladder switch off,** a live run logs `Same-event candidates skipped because same-event deadline ladders are disabled`. It counts every pair the switch held back, not every pair that would have traded.
 - **Two live refusals have no line:** a price that cannot be read, and a gap `pB − pA` that is not above zero.
 - **The backtest accounts for every candidate (M10):** each pair in a group is returned or counted exactly once, which `test_every_candidate_is_returned_or_counted_exactly_once` checks.

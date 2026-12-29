@@ -992,11 +992,10 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
                             "unchanged", reason)
             return None
         # The whole database, written beside the old one and swapped in
-        # only once complete, from exactly the list's six fields, and only
+        # only once complete, from exactly the list's five fields, and only
         # when it keeps at least the floor worked out above
         summary = write_pair_data(listed.pairs, listed.candles_for,
                                   trades_for=listed.trades_for,
-                                  later_links=listed.later_links,
                                   series_categories=series_categories,
                                   data_through=listed.data_through, out=out,
                                   provenance=listed.provenance, min_pairs=min_pairs)

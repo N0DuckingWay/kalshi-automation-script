@@ -321,7 +321,7 @@ class TestOneSeriesSharedEventTitleBacktest:
     def test_a_genuine_one_series_family_is_refused_too(self, caplog, monkeypatch):
         # The rule's known cost, pinned: a family whose deadlines do nest is
         # two events of one series sharing an event title once dates are
-        # stripped, so it is refused well inside the 30-day gap cap (a missed
+        # stripped, so it is refused well inside the 31-day gap cap (a missed
         # trade, never a wrong one)
         groups = _group_by_normalized_title(self._nested_family())
         assert len(groups) == 1
@@ -661,7 +661,7 @@ class TestOneSeriesAndSameEventCounts:
             assert prefix not in counts
         [line] = [m for m in caplog.messages if m.startswith(_TS_BEYOND)]
         # Not the live finder's gap-cap line: no rule was evaluated here.
-        assert "more than 31 days apart" in line and "gap cap" not in line
+        assert "more than 32 days apart" in line and "gap cap" not in line
 
     @pytest.mark.parametrize("deadline_b, groups, pairs", [
         ("March 20", 1, 1),       # one question at two deadlines: one group
@@ -819,7 +819,7 @@ class TestCrossEventStatedDeadlinesBacktest:
     deadlines its wording states, through the live finder's
     scanner.cross_event_deadline_check, after the one-series rule. No close
     order is handed in (the sweep sorts on realized close dates), so it
-    refuses one day spelled two ways and stated days more than 30 days
+    refuses one day spelled two ways and stated days more than 31 days
     apart; a pair whose stated day cannot be read is returned and counted.
     Every fixture sits on two different series."""
 
@@ -848,10 +848,10 @@ class TestCrossEventStatedDeadlinesBacktest:
             "calendar day spelled two ways; within the deadline-gap window, before price "
             "filters): 1"]
 
-    @pytest.mark.parametrize("days, kept", [(30, True), (31, False)])
-    def test_stated_days_30_apart_are_kept_and_31_apart_refused(self, days, kept, caplog):
-        # The stated gap's cap is MAX_DEADLINE_GAP_DAYS (30 days): 30 days
-        # apart is returned and 31 is refused. The realized closes are 10
+    @pytest.mark.parametrize("days, kept", [(31, True), (32, False)])
+    def test_stated_days_31_apart_are_kept_and_32_apart_refused(self, days, kept, caplog):
+        # The stated gap's cap is MAX_DEADLINE_GAP_DAYS (31 days): 31 days
+        # apart is returned and 32 is refused. The realized closes are 10
         # days apart, inside the sweep's close-date window, so only the
         # stated gap can refuse the pair
         second = date(2027, 1, 1) + timedelta(days=days)
@@ -867,7 +867,7 @@ class TestCrossEventStatedDeadlinesBacktest:
             assert pairs == []
             assert lines == [
                 "Time-series candidates refused on the deadlines their wording states "
-                "(more than 30 days apart, however near their closes; within the "
+                "(more than 31 days apart, however near their closes; within the "
                 "deadline-gap window, before price filters): 1"]
 
     def test_stated_days_against_the_realized_closes_are_left_to_find_entry(self, caplog):
@@ -1454,7 +1454,7 @@ class TestLiveBacktestSpreadParity:
 
 class TestFindEntryTieredThreshold:
     """_find_entry mirrors the scanner's deadline-gap-tiered price threshold:
-    15% for deadline gaps <= 15 days, 30% for 16-30 days, nothing beyond 30."""
+    15% for deadline gaps <= 15 days, 30% for 16-31 days, nothing beyond 31."""
 
     def _markets(self, gap_days: int):
         close_a = datetime(2026, 2, 1, tzinfo=UTC)
@@ -1501,14 +1501,14 @@ class TestFindEntryTieredThreshold:
         assert entry["mA"]["ticker"] == "EARLY"
 
     def test_max_gap_cutoff_uses_datetime_arithmetic_like_live_scanner(self):
-        # Same disagreement at the MAX_DEADLINE_GAP_DAYS (30) cutoff. Feb 1
-        # 23:00Z -> Mar 4 01:00Z is 30 days 2 hours (Feb 2026 has 28 days), so
-        # the live gap is exactly 30 — allowed, long tier. Calendar-date
-        # subtraction counts 31 and rejects the pair outright.
+        # Same disagreement at the MAX_DEADLINE_GAP_DAYS (31) cutoff. Feb 1
+        # 23:00Z -> Mar 5 01:00Z is 31 days 2 hours (Feb 2026 has 28 days), so
+        # the live gap is exactly 31 — allowed, long tier. Calendar-date
+        # subtraction counts 32 and rejects the pair outright.
         mA = {"ticker": "EARLY", "event_ticker": "E1",
               "close_time": "2026-02-01T23:00:00+00:00"}
         mB = {"ticker": "LATE", "event_ticker": "E2",
-              "close_time": "2026-03-04T01:00:00+00:00"}
+              "close_time": "2026-03-05T01:00:00+00:00"}
         # 40% price gap (later 0.70 over earlier 0.30) clears the long tier
         # (>= 0.30); leg prices pA + nB = 0.60 <= 0.70.
         candles_early = [_candle(_MONDAY_TS, 0.30, 0.70)]
@@ -3186,18 +3186,18 @@ class TestExtractPairsWindowedEquivalence:
             members.append(_ts_member(f"B{i}", f"EB{i}", base + timedelta(days=offset)))
 
         # Boundary probes around the exact margin edge (MAX_DEADLINE_GAP_DAYS
-        # + 1 = 31 days): 30 (in), 31 (in, margin), 32 (out).
+        # + 1 = 32 days): 31 (in), 32 (in, margin), 33 (out).
         ref = base + timedelta(days=200)
         members.append(_ts_member("REF", "EREF", ref))
-        members.append(_ts_member("PLUS30", "EPLUS30", ref + timedelta(days=30)))
-        # PLUS31 closes in the window's 1-day margin, but states a day 29 days
-        # after REF's: stated days 31 apart would be refused by the
+        members.append(_ts_member("PLUS31", "EPLUS31", ref + timedelta(days=31)))
+        # PLUS32 closes in the window's 1-day margin, but states a day 29 days
+        # after REF's: stated days 32 apart would be refused by the
         # cross-event stated-deadline check (SW-09) before the window could
         # be seen to admit the pair
-        plus31 = _ts_member("PLUS31", "EPLUS31", ref + timedelta(days=31))
-        plus31["title"] = f"Q by {ref + timedelta(days=29):%B %d, %Y}"
-        members.append(plus31)
-        members.append(_ts_member("PLUS32", "EPLUS32", ref + timedelta(days=32)))
+        plus32 = _ts_member("PLUS32", "EPLUS32", ref + timedelta(days=32))
+        plus32["title"] = f"Q by {ref + timedelta(days=29):%B %d, %Y}"
+        members.append(plus32)
+        members.append(_ts_member("PLUS33", "EPLUS33", ref + timedelta(days=33)))
 
         # Same-event_ticker pair close in time — must be skipped regardless
         # of how close their close_time gap is.
@@ -3405,22 +3405,22 @@ class TestExtractPairsSameEventLadders:
 
     # ── the gap cap, measured on the stated gap ─────────────────────────────
 
-    def test_a_31_day_stated_gap_is_refused_although_the_closes_are_30_apart(self, caplog):
+    def test_a_32_day_stated_gap_is_refused_although_the_closes_are_31_apart(self, caplog):
         mA, mB = self._two_rungs(
-            early="by March 1, 2026", late="by April 1, 2026",
+            early="by March 1, 2026", late="by April 2, 2026",
             close_a=datetime(2026, 3, 1, tzinfo=UTC),
-            close_b=datetime(2026, 3, 31, tzinfo=UTC),
+            close_b=datetime(2026, 4, 1, tzinfo=UTC),
         )
         with caplog.at_level(logging.INFO):
             assert self._extract([mA, mB]) == []
-        assert "refused at the 30-day STATED gap cap" in caplog.text
+        assert "refused at the 31-day STATED gap cap" in caplog.text
 
-    def test_a_30_day_stated_gap_is_admitted(self):
+    def test_a_31_day_stated_gap_is_admitted(self):
         # control for the row above: one day narrower and the same fixture pairs.
         mA, mB = self._two_rungs(
-            early="by March 1, 2026", late="by March 31, 2026",
+            early="by March 1, 2026", late="by April 1, 2026",
             close_a=datetime(2026, 3, 1, tzinfo=UTC),
-            close_b=datetime(2026, 3, 31, tzinfo=UTC),
+            close_b=datetime(2026, 4, 1, tzinfo=UTC),
         )
         assert len(self._extract([mA, mB])) == 1
 
@@ -3707,8 +3707,13 @@ class TestFindEntrySameEventLadders:
                            late, early, "time_series", date(2026, 1, 1),
                            same_event_ladders=False) is None
 
-    def test_a_31_day_stated_gap_returns_none(self):
+    def test_a_31_day_stated_gap_enters(self):
+        # The longest a pair may have: a month of 31 days
         mA, mB = self._rungs(early="by March 1, 2026", late="by April 1, 2026")
+        assert self._entry(mA, mB) is not None
+
+    def test_a_32_day_stated_gap_returns_none(self):
+        mA, mB = self._rungs(early="by March 1, 2026", late="by April 2, 2026")
         assert self._entry(mA, mB) is None
         # control: the close gap is 0, so only the STATED cap can refuse it.
         assert self._entry(mA, mB, on=False) is not None
@@ -5975,7 +5980,7 @@ class TestIntervalCalibration:
         assert pooled.tier == 0.0
 
     def test_bands_are_split_at_the_config_tier_boundary(self):
-        # 0-7d and 8-15d share the short tier; 16-30d takes the long one. The
+        # 0-7d and 8-15d share the short tier; 16-31d takes the long one. The
         # tiers come from config.min_price_diff_for_gap, never a literal.
         calib = _interval_calibration([
             _cal_entry(7, 0.10, 0.30, "no", "no"),
@@ -5987,7 +5992,7 @@ class TestIntervalCalibration:
         assert [(b.label, b.n, b.tier) for b in calib.buckets] == [
             ("0-7d", 1, min_price_diff_for_gap(7)),
             ("8-15d", 2, min_price_diff_for_gap(15)),
-            ("16-30d", 2, min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS)),
+            ("16-31d", 2, min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS)),
         ]
         assert calib.buckets[0].tier == calib.buckets[1].tier   # same tier
         assert calib.buckets[2].tier > calib.buckets[1].tier    # long-gap tier
@@ -7482,7 +7487,7 @@ def _random_find_entry_cases(seed: int, count: int, *,
     legs' order and gap stay those of the plain case there, and where one
     carries a schedule and the other a dated wording, either may be the one
     scheduled. Two worded days that run against the recorded closes, or
-    name one day, or sit more than 30 days apart, make a pair _find_entry
+    name one day, or sit more than 31 days apart, make a pair _find_entry
     never enters (the stated-deadline check, SW-09). Each such case
     then has an eighth element: the close the rule should judge each of its
     two markets on, in the case's order (the schedule, or 00:00 UTC of the
@@ -11085,10 +11090,10 @@ class TestBandSweep:
         # At a 0.35 floor only the ladder (19-day stated gap, the 0.30 tier)
         # is measurable, and its row is labelled with the floor it cleared.
         raised = res.calibrations_by_band[(0.35, 1.0)]
-        assert [(b.label, b.tier) for b in raised.buckets] == [("16-30d", 0.35)]
+        assert [(b.label, b.tier) for b in raised.buckets] == [("16-31d", 0.35)]
         # ... while the default band labels the tiers alone
         assert {b.label: b.tier for b in res.calibration.buckets} == {
-            "8-15d": min_price_diff_for_gap(15), "16-30d": min_price_diff_for_gap(30)}
+            "8-15d": min_price_diff_for_gap(15), "16-31d": min_price_diff_for_gap(30)}
         # Only the primary band's table is logged
         headers = [m for m in golden_band_sweep.messages
                    if m.startswith("Interval-discount calibration")]
@@ -14144,10 +14149,10 @@ class TestTierFloorsOff:
                    _cal_entry(20, 0.10, 0.60, "yes", "yes")]
         on = _interval_calibration(entries, spread_min=0.2)
         assert [(b.label, b.tier) for b in on.buckets] == [
-            ("0-7d", 0.2), ("8-15d", 0.2), ("16-30d", 0.30)]
+            ("0-7d", 0.2), ("8-15d", 0.2), ("16-31d", 0.30)]
         off = _interval_calibration(entries, spread_min=0.2, tier_floors=False)
         assert [(b.label, b.tier) for b in off.buckets] == [
-            ("0-7d", 0.2), ("8-15d", 0.2), ("16-30d", 0.2)]
+            ("0-7d", 0.2), ("8-15d", 0.2), ("16-31d", 0.2)]
         zero = _interval_calibration(entries, spread_min=0.0, tier_floors=False)
         assert [b.tier for b in zero.buckets] == [0.0, 0.0, 0.0]
         # Labels only: the measurement itself does not move
@@ -14506,7 +14511,7 @@ class TestTierOffSweep:
         for (lo, _hi), cal in res.tier_off_calibrations_by_band.items():
             # EA/EB (13 days) and the ladder (19 days) at every bound band;
             # TA/TB and WA/WB are voided, so never measured
-            assert [(b.label, b.tier) for b in cal.buckets] == [("8-15d", lo), ("16-30d", lo)]
+            assert [(b.label, b.tier) for b in cal.buckets] == [("8-15d", lo), ("16-31d", lo)]
         # The ladder is measured at its Monday-1 spread with the tiers off
         off = res.tier_off_calibrations_by_band[(0.0, 1.0)]
         on = res.calibrations_by_band[(0.0, 1.0)]
@@ -22246,7 +22251,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v19"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v20"
 
     # ── In the sweep: the entries' three sources ──
 

@@ -221,7 +221,7 @@ SIZE_SOLVE_MAX_ITERATIONS     = 64
 # exactly that, so more of the market's in-between mass is genuine and a
 # bigger price gap is demanded before the strategy disputes it:
 #   gap <= SHORT_DEADLINE_GAP_DAYS (15 days)  -> MIN_PRICE_DIFF_SHORT_GAP (15%)
-#   gap 16..MAX_DEADLINE_GAP_DAYS  (30 days)  -> MIN_PRICE_DIFF_LONG_GAP  (30%)
+#   gap 16..MAX_DEADLINE_GAP_DAYS  (31 days)  -> MIN_PRICE_DIFF_LONG_GAP  (30%)
 # Use min_price_diff_for_gap() below to pick the tier — never hardcode these.
 MIN_PRICE_DIFF_SHORT_GAP      = 0.15
 MIN_PRICE_DIFF_LONG_GAP       = 0.30
@@ -333,23 +333,18 @@ PAID_OUT_CLOSE_MAX_DAYS = 1
 # Maximum number of calendar days allowed between the deadlines of the two legs
 # in a time-series pair. The wider the gap, the more of the market-implied
 # in-between probability (the later market's price minus the earlier one's) is
-# genuine rather than mispricing; past 30 days there is too much room for the event to
+# genuine rather than mispricing; past a month there is too much room for the event to
 # land between the deadlines for the trade to dispute the market's number.
-MAX_DEADLINE_GAP_DAYS         = 30
-
-# How many days after contract B's deadline contract C's may be, C being the
-# contract asking the same question at the next later deadline. One model
-# input, gap_over_neighbour_pace, compares a pair's price gap with the days
-# from B's deadline to C's. One day more than a pair may have, because a month
-# can have 31 days: in a ladder with a deadline at the end of each month, a
-# limit of 30 would leave that input empty for every B followed by such a
-# month. It decides no pair: what the bot may buy, and what the pair database
-# stores, stays within MAX_DEADLINE_GAP_DAYS. A live run applies it in
-# scanner.same_question_later and the pair database's list in
-# backtester._links_past_the_pair_limit, so both compare with the same
-# contract. A change to it changes that input's stored values, so it needs a
-# new PAIR_DATA_FORMAT and models trained again
-LATER_DEADLINE_MAX_GAP_DAYS   = MAX_DEADLINE_GAP_DAYS + 1
+# 31, not 30, because a month can have 31 days: in a ladder with a deadline at
+# the end of each month, a limit of 30 would refuse every pair of neighbours
+# whose later month is that long. The live finder and the backtest both read
+# it, and so does the search for the later deadline that one model input
+# compares a pair with (scanner.same_question_later). A change to it changes
+# which pairs the pair database holds, the days K by days' last group covers
+# and what a saved backtest measured, so it needs a new PAIR_DATA_FORMAT and
+# BACKTEST_SWEEP_FORMAT. SALE_PARTNER_MAX_AGE_DAYS moves with it and must stay
+# below 35
+MAX_DEADLINE_GAP_DAYS         = 31
 
 # The three groups of days between a pair's two deadlines, as inclusive
 # (first, last) day counts, that K by days measures one k for each of
@@ -389,7 +384,7 @@ DEADLINE_GAP_GROUPS: tuple[tuple[int, int], ...] = (
 #   cached day slices (257 archive, 27 live), 1,821 same-event cumulative
 #   pairs read to two different stated deadlines and the impossible
 #   A=YES/B=NO cell occurs 0
-#   times (0 of the 975 within MAX_DEADLINE_GAP_DAYS). The CROSS-EVENT
+#   times (0 of the 975 at most 30 days apart). The CROSS-EVENT
 #   baseline on the same corpus is 2,872 of 22,080 — 13.01%. The premise
 #   violations in the archive come from the CROSS-EVENT pairs this finder admits.
 #
@@ -1362,9 +1357,12 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v19 adds ModelResults.input_effects and ModelResults.shap, what each input
+# v20 changes no field: it marks pairs of up to 31 days between their deadlines
+# (MAX_DEADLINE_GAP_DAYS). A v19 file was measured on up to 30, and a page
+# rebuilt from it would show its last K by days value as one for 16-31 days.
+# (v19 added ModelResults.input_effects and ModelResults.shap, what each input
 # column does to each final model's forecast; a v18 file lacks them.
-# (v18 added ModelResults.month_scores, every column's and Kalshi's price's
+# v18 added ModelResults.month_scores, every column's and Kalshi's price's
 # forecast scores on each tested month's own hours. v17 added a third view to
 # each tested month of ModelResults.views, scored only on the hours the saved
 # rules allow (MODEL_ROW_SET_RULES), when there are such rules. v16 added the
@@ -1411,7 +1409,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v19"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v20"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -4361,7 +4359,7 @@ def time_series_spread_band(band: tuple[float, float] | None = None) -> tuple[fl
     not a non-empty EFFECTIVE band. The effective floor is max(tier, floor)
     (the floor alone in the backtest's tier-floors-off family, where no tier
     can empty a band), so a ceiling below MIN_PRICE_DIFF_LONG_GAP refuses
-    every 16-30-day pair,
+    every 16-31-day pair,
     and one below MIN_PRICE_DIFF_SHORT_GAP refuses every pair — e.g.
     (0.20, 0.25) empties the long tier and (0.0, 0.10) empties both; a
     ceiling exactly ON a tier keeps only spreads sitting on that tier. No
@@ -6222,7 +6220,7 @@ def k_by_days_values_text(table: KByDays) -> str:
         table (KByDays): The table.
 
     Returns:
-        str: E.g. "0-7 days 0.450, 8-15 days 0.900, 16-30 days 0.900": three
+        str: E.g. "0-7 days 0.450, 8-15 days 0.900, 16-31 days 0.900": three
             decimals, so a k that is nearly 1 does not read as 1.
     """
     return ", ".join(f"{gap_group_label(days)} {group.k:.3f}"
@@ -9701,7 +9699,7 @@ def _k_by_days_text(table: KByDays | None) -> str:
 
     Returns:
         str: "off" for None, else e.g. "on (values 3f9a1c2b5d6e7f80, 0-7 days
-            0.450, 8-15 days 0.900, 16-30 days 0.900)". The digits name the
+            0.450, 8-15 days 0.900, 16-31 days 0.900)". The digits name the
             whole table (KByDays.digest), so two measured on other pairs or
             under other rules print differently even at the same three values.
     """
