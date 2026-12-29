@@ -474,17 +474,18 @@ Training writes everything into `models/` (`config.MODELS_DIR`), which git ignor
 |---|---|---|
 | `<kind>-<UTC time>-<8 hex digits>.joblib` | A final model. The digits start its SHA-256 (a fingerprint of the file's bytes) | Yes, every byte |
 | `manifest.json` | The list of final models, for showing | Each entry's form |
-| `predictions.sqlite` | Every forecast of every tested month | Its format only |
+| `predictions.sqlite` | Every forecast of every tested month | By a training: every byte, against the checksum. By any other reader: its format only |
+| `predictions.sha256` | The checksum of `predictions.sqlite`: its SHA-256, on one line | |
 | `walk_forward/<kind>-<YYYY-MM>-<16 hex digits>.joblib` | A tested month's model. The digits start its key | Format, kind and key, not its bytes |
 | `.model_lab.lock` | Held while a training writes the folder | |
 
-- **Known limit: a wrong number in `predictions.sqlite` is carried on.** A training copies the forecasts of every model it does not train again from the old file, and nothing notices one wrong number there. That is why an update that asks for a full backtest first says to [delete that file](#files-to-delete-before-a-full-backtest).
+- **A training keeps the old forecasts only when they match their checksum.** See [the forecasts file's checksum](#the-forecasts-files-checksum).
 - **`config.MODEL_FILE_PATTERN` is the one definition of a final file's name.** The digits in the name are only the start of the SHA-256; the checks compare all of it.
 - **A model file is a pickle, and loading one runs code.** Never load one from elsewhere and never share the folder.
 - **The manifest never proves a file is good.** A final file is always checked against its own bytes as well.
 - **The manifest only gains entries, and nothing deletes an old model file.** A saved model therefore stays usable after later trainings. Unused files stay until you delete them by hand. Never delete the file your saved settings name: every live run would then exit 2.
 - **A manifest that cannot be read is moved aside** as `manifest.json.unreadable-<UTC time>-<process id>`, with one WARNING, and a new one is started. If it cannot be moved, the training fails and writes nothing over it.
-- **A failure leaves the old files as they were.** Each file is written whole under a temporary name and then renamed. The next run removes a stopped run's temporary files, and no others, since `--out` may name a folder that holds other files.
+- **A failure leaves the old files as they were.** Each file but the checksum is written whole under a temporary name and then renamed. The next run removes a stopped run's temporary files, and no others, since `--out` may name a folder that holds other files.
 - **One training at a time writes a folder.** A second one stops at once and changes nothing.
 
 ### What each month may learn from
@@ -596,11 +597,28 @@ With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored column
 - **It also keeps a fingerprint of each hour's input values** and the two settings that [change every model's results](#settings-that-need-a-full-backtest).
 - **It grows after the first run** by about the size of one of its tables, because later runs leave free space in it (774 MB against 631 MB on 17 December 2026).
 
+### The forecasts file's checksum
+
+**A training starts from a copy of `predictions.sqlite` and keeps its forecasts only when the copy matches `predictions.sha256`,** which the last training wrote (`model_lab._start_predictions`). Without this, one number that went bad on the disk would be carried into every later run and give wrong trades. SQLite's own check misses such a number.
+
+- **When they do not match,** one WARNING says so, and every forecast and every final model is made again from the month models it kept. All four models then count as trained again.
+- **The same happens** when there is no readable checksum (a folder from before this rule), when the old file cannot be copied, and when SQLite finds damage in it, since it may have been damaged before its checksum was taken.
+- **Any other program's edit counts as damage,** even a harmless one. A test that edits the file and still wants training to carry on from it calls `keep_checksum` in `tests/model_lab_fixture.py`.
+- **The checksum is written in place, right after the forecasts file is renamed.** A run stopped between the two leaves one that does not match, so the next run only does more work.
+- **A training refuses while a `-journal` or `-wal` file that is not empty sits beside the forecasts,** before it starts and again right before the swap (`model_lab.unfinished_change`). SQLite would read that file into the new forecasts, and no checksum shows it. In a full backtest this is a failed training: the run goes on without model results and says why.
+- **In a folder with no checksum yet, start with a full backtest or `--new-models-only`.** A training by hand replaces the forecasts and final models the saved backtest was made with, so `--new-models-only` can then only ask for a full backtest.
+- **Do not delete the forecasts without need.** It never gives a wrong figure, but `--new-models-only` compares with them and would then need a full backtest.
+
+**Known limit: the checksum covers the forecasts file alone.** A damaged month model that still loads gives wrong forecasts when they are made again, and nothing notices, because every model then counts as changed. Damage done after a training and before the same backtest reads the forecasts is not seen either.
+
+Guard tests: `tests/test_model_lab.py::test_a_changed_forecasts_file_is_made_again` and `tests/test_new_models_update.py::test_a_bad_forecast_changes_no_trade`.
+
 ### What is trained again
 
 **A model is kept and used again while its key is the same.** The key covers its kind and month, its settings, the seed, its columns, its training rows and outcomes, its calibration split, the row weighting, the switches that are on, the kind's number in `config.MODEL_TRAINING_VERSIONS` and the library versions. The guide has [the table of what each change trains again](../../guide/backtest.md#what-counts-as-a-change).
 
 - **The final models are trained again whenever the last day of data moves,** which most full backtests do. A final file is also made again when its kind's month-by-month scores change, or when its bytes no longer match its SHA-256.
+- **When the forecasts file does not match its checksum,** every forecast and every final model is made again, from [the month models it kept](#the-forecasts-files-checksum).
 - **For a kept month model, only new or changed hours are forecast.**
 - **The key does not cover the training code.** After changing that code, raise a version yourself, as below. If you do not, old models stay in use as if nothing had changed.
 
@@ -984,18 +1002,21 @@ Some settings change the results of models that learned nothing new. The saved f
 
 ### A wrong number in the pair database
 
-The database can go bad without a rebuild, and SQLite's own check misses a changed byte inside a stored number. A model that learned from it would pass for a changed model. So every training is followed by a comparison of the input values both forecasts files hold (`new_models.check_same_numbers`). A difference asks for a full backtest, after deleting the database and the forecasts.
+The database can go bad without a rebuild, and SQLite's own check misses a changed byte inside a stored number. A model that learned from it would pass for a changed model. So every training is followed by a comparison of the input values both forecasts files hold (`new_models.check_same_numbers`). A difference asks for a full backtest, after deleting the database. A wrong number in the forecasts needs no deletion, because that backtest's training makes them again.
 
 **Known limit: it does not see every wrong number.** It misses one in an hour no model forecasts (before the first tested month), in how a pair ended, or one already there when someone last trained by hand. With one random byte changed in each of 40 copies of the tests' small database, 2 were published as a new model nobody had asked for.
 
 ### Files to delete before a full backtest
 
-**Whenever an update asks for a full backtest, it first says to delete `models/predictions.sqlite`,** if that file is there. A full backtest copies forecasts from it, and nothing notices one wrong number in it. The new saved results would then hold the same wrong number, and no later update would see it. Deleting it adds only minutes, because each month's model is in a file of its own.
+**An update that asks for a full backtest names the pair database for deletion when it cannot be trusted, and never the forecasts** (`new_models._with_advice`).
 
-- **It also names `pair_data.sqlite`** when one of its numbers may be wrong or another program's file sits beside it. A full backtest that cannot rebuild the database goes on with the old one.
-- **It names every file beside them.** A killed program leaves a `-journal`, `-wal` or `-shm` file, and SQLite reads that into whatever new file takes the name. Wrong figures would be published, or every training would fail.
-- **Nothing is trained or published while such a file sits beside the forecasts.** The message says to close the other program and run the update again, and to delete the files only if they are still there. An empty log counts as nothing.
-- **A damaged `models/predictions.sqlite` must be deleted in any case.** Every training starts from a copy of it and would fail.
+- **It names `pair_data.sqlite`** when one of its numbers may be wrong, because a full backtest that cannot rebuild the database goes on with the old one. It also names it when another program's file sits beside it, because a full backtest cannot replace it then.
+- **The forecasts can stay whatever their state.** A full backtest's training keeps nothing from a file that does not match [its checksum](#the-forecasts-files-checksum).
+- **It names every file beside them.** A killed program leaves a `-journal`, `-wal` or `-shm` file, and SQLite reads that into whatever new file takes the name. Wrong figures could then be published.
+- **Nothing is trained or published while such a file sits beside the forecasts.** The message says to close the other program and run the update again, and, if the file is still there, to delete it and keep the forecasts. An empty log counts as nothing.
+- **When the forecasts are damaged but `.new-models/` holds the saved run's copy,** the update goes on: its training makes every forecast and final model again. Without that copy a full backtest is needed, with nothing to delete.
+
+Guard tests: `tests/test_new_models_refusals.py::test_no_full_backtest_asks_to_delete_the_forecasts` and `::test_a_pair_database_that_cannot_be_trusted_is_deleted_before_the_full_run`.
 
 ### Rules for changing the update
 
