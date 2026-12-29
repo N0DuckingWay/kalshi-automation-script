@@ -1121,6 +1121,7 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
 - **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, and places a definition beside the pointer.
 - **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone.
+- **Give a name in the input columns' tables its definition through `_TipBoxes.attribute`,** never a `title`: the dot charts, the table and the pop-up share one box a name. The script moves a box into the pop-up when it is shown there, because an open pop-up covers everything outside it.
 - **Change a column's definition in `input_definitions.py`.** A new wording there needs no new backtest.
 - **Import no module that places orders, serves the dashboard or trains a model.** Guard test: `tests/test_model_page.py::TestIsolation`.
 
