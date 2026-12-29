@@ -653,7 +653,7 @@ python3 -m tests.test_training_versions
 Two rules for `config.py` keep the last saved backtest usable:
 
 - **Spell out every kind in `MODEL_TRAINING_VERSIONS`; never build it with a loop.** The simulator's fingerprint counts a loop's variable as a setting it reads. A new top-level statement that loops with a name already counted, such as `kind` or `name`, makes `--dashboard-only` refuse every saved backtest.
-- **Do not reuse the loop variables of `MODEL_RESHAPED_COLUMNS`** (`leg`, `suffix`, `words`, `absolute`, `what`, `ends`, `measure`) in a statement the simulator reads. Any edit to that list would then need a full backtest. Guard test: `tests/test_new_models.py::test_a_training_setting_changed_in_config_leaves_the_simulators_check_alone`.
+- **Do not reuse the loop variables of `MODEL_RESHAPED_COLUMNS`** (`leg`, `suffix`, `words`, `absolute`, `what`, `ends`, `measure`) in a statement the simulator reads. Any edit to that list would then need a full backtest. Guard test: `tests/test_backtest_docs.py::test_a_training_setting_changed_in_config_leaves_the_simulators_check_alone`.
 
 ### Checking a model file
 

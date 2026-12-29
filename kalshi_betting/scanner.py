@@ -132,8 +132,10 @@ Notes:
     cumulative_deadline_pair) — compared as normalized strings, not parsed
     calendar dates, so one deadline spelled two ways reads as two there (the
     stated-deadline checks below refuse it wherever both days can be read)
-    and a truncated spelling can read two deadlines as one (see the DR-67
-    Known residuals in CLAUDE.md). Kalshi lists SNAPSHOT markets too — "Bitcoin
+    and a truncated spelling can read two deadlines as one (see "Known
+    residuals of the cumulative-deadline rule", DR-67, in
+    docs/claude/known-gotchas/time-series-pairing.md). Kalshi lists SNAPSHOT
+    markets too — "Bitcoin
     price ON Sep 15, 2026?" — whose probabilities do not nest, so the trade has
     no premise between two of them; and normalize_title erases a dated snapshot
     title just as readily as a dated deadline one, which is what put such a
@@ -424,7 +426,8 @@ _DEADLINE_DATE_TOKEN = (
     # With no year or a 2-digit one the two titles do not share a group; with
     # a 4-digit year ("by Friday, 9/19/2026") or an ISO date they do, both
     # span "by friday", and the pair is refused as one deadline stated twice —
-    # a missed trade, never a false one (CLAUDE.md DR-67 Known residuals).
+    # a missed trade, never a false one (DR-67, "Known residuals" in
+    # docs/claude/known-gotchas/time-series-pairing.md).
     rf"|{_DEADLINE_WEEKDAY}\b(?:,?\s+{_DEADLINE_MONTH_FULL})?"
     # A calendar m/d (month 1-12, day 1-31), not a fraction or vote share:
     # "by 2/3 vote" and "ratified by 3/4 of states" are quantities, and
@@ -437,8 +440,8 @@ _DEADLINE_DATE_TOKEN = (
     # deadline: rejecting them refused 63 genuine markets (retirements,
     # relocations, conference moves, a rule change) on the 2026-09-22 live
     # snapshot, as on the 2026-09-21 one. The cost of keeping them is one
-    # recorded false positive ("2018-19 through 2025-26"; CLAUDE.md DR-67
-    # Known residuals).
+    # recorded false positive ("2018-19 through 2025-26"; DR-67, "Known
+    # residuals" in docs/claude/known-gotchas/time-series-pairing.md).
     r"|20[2-9]\d\b"
     r"|Q[1-4](?:\s+20\d{2})?\b"
     r"|(?:the\s+)?end\s+of\s+(?:the\s+)?(?:year|month|week|day)"
@@ -2402,8 +2405,8 @@ def cumulative_deadline_pair(profile_a: tuple, profile_b: tuple) -> bool:
          two ways reads as two deadlines ("Oct 1, 2026" vs "October 1, 2026"),
          and two deadlines truncated to one span read as one — fixed for a
          weekday plus month-name date by DR-68 ("by Friday, Sep 19, 2026" no
-         longer truncates to "by friday"), other truncations remain (CLAUDE.md
-         DR-67 Known residuals).
+         longer truncates to "by friday"), other truncations remain (DR-67,
+         "Known residuals" in docs/claude/known-gotchas/time-series-pairing.md).
 
     Args:
         profile_a (tuple): First leg's (verdict, spans) from deadline_profile().
@@ -2442,8 +2445,9 @@ def cumulative_deadline_pair(profile_a: tuple, profile_b: tuple) -> bool:
 _STATED_INCLUSIVE = frozenset({"by", "no later than", "on or before"})
 # The named day is EXCLUDED ("before Sep 23, 2026" ends on Sep 22).
 _STATED_EXCLUSIVE = frozenset({"before", "prior to"})
-# Inclusive like "by", but a BARE YEAR behind it is refused: CLAUDE.md's DR-67
-# Known residuals record "2018-19 through 2025-26" reading as the span
+# Inclusive like "by", but a BARE YEAR behind it is refused: DR-67's "Known
+# residuals" (docs/claude/known-gotchas/time-series-pairing.md) record
+# "2018-19 through 2025-26" reading as the span
 # "through 2025", a season range rather than a deadline. Turning that span
 # into 2025-12-31 would promote a recorded false-cumulative residual into a
 # usable calendar date. Exactly two live markets carry the shape and neither
@@ -3041,7 +3045,8 @@ def time_series_group_key(combined_title: str, subtitle: Any) -> str:
     market_title() reaches `.subtitle` only when `.title` is empty, so a key
     built from the title alone merged every strike of a daily family into one
     group and the best-pair rule then selected the widest strike mismatch
-    (DR-01 — CLAUDE.md's cross-strike gotcha carries the measurement). A strike
+    (DR-01, which "The outcome label keeps strikes apart" in
+    docs/claude/known-gotchas/time-series-pairing.md explains). A strike
     spelled inside the TITLE is a separate case, not handled here.
 
     Single source of truth for BOTH paths — scanner.find_time_series_pairs and

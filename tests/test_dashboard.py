@@ -14670,9 +14670,9 @@ class TestMoveSelect:
         assert dashboard._MOVE_TITLE.endswith(
             " From a page that simulated rebalancing, the Trading tab follows the minimum "
             "shown (any, or Rebalance no, proposes none); from any other page it keeps the "
-            "saved one. A live run reads the price at the pair's last fill on Kalshi, so with a "
-            "minimum set it neither trims nor adds to a pair whose last fill is older than "
-            "Kalshi's list of the account's fills reaches.")
+            "saved one. A live run measures the move from the pair's last fill on Kalshi, and "
+            "looks in Kalshi's archive when the recent list no longer holds it. If it finds "
+            "no such fill, it neither trims nor adds to the pair.")
         # A page with the view has no note beside either select
         assert 'id="flt-move-note"' not in page and 'id="flt-rebalance-note"' not in page
 
@@ -17038,8 +17038,7 @@ class TestSellPage:
             " The Trading tab follows this level and minimum: saved there, a live run sells "
             "at them.")
         # A live run reads each market's scheduled close for the minimum of days
-        assert "a live run reads each market's scheduled close instead" in \
-            dashboard._SELL_DAYS_TITLE
+        assert "A live run reads each market's scheduled close." in dashboard._SELL_DAYS_TITLE
         # The page names the count its sell runs read
         monkeypatch.setattr(backtester, "TAKE_PROFIT_HOLD_DAYS", 2)
         page = _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())

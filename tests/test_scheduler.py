@@ -599,8 +599,9 @@ class TestRunJobExitCodeMapping:
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_time_series_skipped_logs_error(self, mock_popen, caplog):
         # The run could not tell which ladders the account holds (a held
-        # market could not be identified, or the list of its positions could
-        # not be trusted), so it bought no pair.
+        # market could not be identified, a market was held after the sales
+        # that was not held when the run started, or the list of its positions
+        # could not be trusted), so it bought no pair.
         # It is an ERROR of its own, never a clean run or the catch-all
         # failure, it says the slot counts as done, and it points at the line
         # saying which.
@@ -615,9 +616,10 @@ class TestRunJobExitCodeMapping:
         message = matches[0].getMessage()
         assert message.startswith(f"Job bought NO pair (exit {EXIT_TIME_SERIES_SKIPPED}): "
                                   "the run could not tell which ladders the account already "
-                                  "holds (a held market could not be identified, or the list "
-                                  "of the account's positions was cut short or could not "
-                                  "back Kalshi's value of the open positions)")
+                                  "holds (a held market could not be identified, a market was "
+                                  "held after the sales that was not held when the run "
+                                  "started, or the list of the account's positions was cut "
+                                  "short or could not back Kalshi's value of the open positions)")
         # It says once that no pair was bought
         assert "no pair is bought" not in message
         assert "The slot counts as done" in message

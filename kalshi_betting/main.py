@@ -2642,9 +2642,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
             collateral transfer between shards needs a person to check it
             (a transfer accepted with no ID, or not seen to arrive);
             otherwise EXIT_TIME_SERIES_SKIPPED if a held market
-            could not be identified, the positions listing was cut short, or
-            Kalshi's value of the open positions was more than the listed
-            contracts can be worth; else EXIT_OK.
+            could not be identified, a market was held after the sales that
+            was not held when the run started, the positions listing was cut
+            short, or Kalshi's value of the open positions was more than the
+            listed contracts can be worth; else EXIT_OK.
 
     Raises:
         ValueError: When settings is None and a config.py toggle is invalid,
@@ -2655,8 +2656,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # Resolved ONCE, before any request, and handed to every site below that reads a toggle
     settings = live_settings() if settings is None else settings
     reference = settings if reference is None else reference
-    # Before any request: the model, if any, is the one the settings name, and
-    # never in a run that sends orders
+    # Before any request: a loaded model, if there is one, is the one the
+    # settings name
     _check_run_model(settings, model)
     # The run's start, whose scoring hour every model score reads
     started = datetime.now(UTC)

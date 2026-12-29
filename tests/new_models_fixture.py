@@ -21,7 +21,7 @@ Dependencies:
     them), new_models (how it takes added names out of config.py, and the
     command itself) and tests/model_lab_fixture.py. tests/test_new_models.py,
     tests/test_new_models_update.py and tests/test_new_models_refusals.py
-    import it.
+    import it, and tests/test_backtest_docs.py uses its check of config.py.
 
 Notes:
     - It makes no request: the settled markets and their price history come
@@ -204,6 +204,29 @@ def names_read() -> frozenset[str]:
         for name in backtest._SIMULATOR_MODULES))
 
 
+def config_source() -> str:
+    """
+    Read config.py's text.
+
+    Returns:
+        str: The text.
+    """
+    return Path(config.__file__).read_text("utf-8")
+
+
+def config_check(source: str) -> str:
+    """
+    Work out config.py's part of the check of the simulator's code, for one text of config.py.
+
+    Args:
+        source (str): The text.
+
+    Returns:
+        str: The check.
+    """
+    return backtest._config_fingerprint(ast.parse(source), names_read())
+
+
 def check_before(kinds: tuple[str, ...] = (), changes: tuple[str, ...] = ()) -> dict[str, str]:
     """
     Work out the check of the simulator's code from before some names were added to config.py.
@@ -215,8 +238,7 @@ def check_before(kinds: tuple[str, ...] = (), changes: tuple[str, ...] = ()) -> 
     Returns:
         dict[str, str]: Each part of the check, as a run of that time saved it.
     """
-    source = Path(config.__file__).read_text("utf-8")
-    tree = new_models._without_names(ast.parse(source), kinds, changes)
+    tree = new_models._without_names(ast.parse(config_source()), kinds, changes)
     return {**dict(backtest._loaded_simulator_fingerprint()),
             "config": backtest._config_fingerprint(tree, names_read())}
 
