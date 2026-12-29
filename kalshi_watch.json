@@ -1,0 +1,33 @@
+{
+  "last_complete_check_utc": null,
+  "window_start_until_first_complete_check": "2026-12-14",
+  "last_run_utc": "2026-12-29T04:50:06Z",
+  "main_commit_checked": "92d5ee4dfef7fb022468f9dacc91477e96ca4c19",
+  "newest_sdk_version_seen": "3.42.0",
+  "sdk_3_42_0_wheel_sha256": "fa29d17d314a602cea762f27cf81dfa5251895729d348ffdea188a5735869d55",
+  "document_fingerprints": {},
+  "spec_endpoints_and_fields": null,
+  "why_no_fingerprints": "curl refused docs.kalshi.com, kalshi.com and assets.kalshi.com; WebFetch returns summaries, not the document text.",
+  "source_status": {
+    "pypi": "read fresh",
+    "kalshi.com/fee-schedule": "copy 2026-12-28T15:19Z (summary only)",
+    "developer agreement": "copy 2026-12-28T08:52Z, v1.1 (summary only)",
+    "changelog page": "read, age unknown (no retrieved_at); first 100000 of 213430 characters",
+    "api_environments": "read, age unknown (no retrieved_at)",
+    "member agreement": "read, age unknown",
+    "openapi.yaml": "not checked: copy 2026-12-28T01:40Z, older than 24h",
+    "historical_data, fixed_point_migration, rulebook": "not checked: October 2026 copies",
+    "changelog rss, llms.txt, fee schedule PDF, per-endpoint .md pages": "not read"
+  },
+  "assessed_no_code_change_needed": [
+    "read hosts: demo trading host GET cutoff 2026-12-28, production 2027-01-14; code uses the shared hosts",
+    "historical lookback 60 to 35 days (2026-12-17): handled by PR 223",
+    "2027-01-07 maintenance margin balance fields: not read by code",
+    "2026-12-31 corporate actions, funding, RFQ, post-only, spread orderbook WebSocket: unused",
+    "2026-12-24 cancel all, amendments, RFQ, error messages: unused or not parsed",
+    "2026-12-17 error bodies, limit clamping, strike_period and functional_strike: no change needed",
+    "2026-12-15 decimal order entry: margin markets only",
+    "SDK 3.40.0 to 3.42.0: no order, fill, market or balance field changes used by the code"
+  ],
+  "open_note": "GET /portfolio/deposits may return type points (2026-12-24); the Portfolio tab counts every applied deposit as money put in"
+}
