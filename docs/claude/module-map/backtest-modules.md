@@ -225,6 +225,7 @@ Makes, writes and opens `pair_data.sqlite`.
 
 - `write_pair_data`: builds the whole file from a list of potential pairs
 - `open_read_only`: the one way to open it
+- `files_beside`: the files another program left beside a database, also used for the models' forecasts
 - `stored_pair_count`: how many pairs a file holds, for the check that a rebuild lost none
 - `PotentialPair` and `PotentialLeg`: what the writer takes. `backtester.potential_pairs` makes them
 - `META_KEYS`: the facts kept about each build
@@ -257,6 +258,7 @@ Trains the forecasting models on the pair database and tests each month by month
 - `forecast_metrics` and `compare_forecasts`: score forecasts
 - `would_buy`: when a forecast is high enough to buy
 - `monthly_k`: the k a month's training pairs give
+- `unfinished_change` and `damaged`: whether another program's change to the forecasts is unfinished, and whether SQLite finds damage in them
 - `daily_forecasts`, `scored_rows`, `pair_facts`, `yardstick_hours`: the readers of `predictions.sqlite`
 
 **It must never:**
@@ -264,6 +266,7 @@ Trains the forecasting models on the pair database and tests each month by month
 - **Teach a month's model a pair whose outcome was not yet known.** See [What each month may learn from](../known-gotchas/pair-data-and-models.md#what-each-month-may-learn-from).
 - **Keep using a model whose training code changed.** The key that decides this does not see the code, so you raise a version by hand. See [What is trained again](../known-gotchas/pair-data-and-models.md#what-is-trained-again).
 - **Be imported by a live module,** or load scikit-learn, XGBoost or joblib when it is imported.
+- **Keep a forecast from a file that does not match its checksum.** See [the forecasts file's checksum](../known-gotchas/pair-data-and-models.md#the-forecasts-files-checksum).
 - **Write a models folder another training is writing.** The second one stops at once.
 
 Rules on other pages: [the models folder and which files are trusted](../known-gotchas/pair-data-and-models.md#the-models-folder-and-which-files-are-trusted), [how forecasts are scored](../known-gotchas/pair-data-and-models.md#how-forecasts-are-scored), [checking a model file](../known-gotchas/pair-data-and-models.md#checking-a-model-file).

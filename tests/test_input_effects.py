@@ -204,6 +204,8 @@ def test_the_figures_are_kept_and_worked_out_again_only_when_they_must_be(
     # A forecasts file from before there were any: worked out from the kept model files
     with sqlite3.connect(folder / "models" / config.MODEL_PREDICTIONS_FILENAME) as conn:
         conn.execute("DROP TABLE input_effects")
+    # Training carries on only with a file that matches its checksum
+    fixture.keep_checksum(folder / "models")
     again = _again(base_db, folder)
     assert len(asked) == 4 and again.input_effects == run.input_effects and again.shap == run.shap
     # Read back with nothing trained, as the update of changed models alone does

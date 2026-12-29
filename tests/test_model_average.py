@@ -303,6 +303,7 @@ def test_a_row_without_a_forecast_is_averaged_again(base_db, average_run, folder
         # As if it had been averaged from another forecast of these rows
         _change(path, "UPDATE forecasts SET p = 0.123 WHERE kind = ? AND (ticker_a, ticker_b, ts) "
                       "IN (SELECT ticker_a, ticker_b, ts FROM test_rows LIMIT 7)", (AVERAGE,))
+    fixture.keep_checksum(folder)
     again = _train(base_db, folder)
     assert again.rows_scored == {**dict.fromkeys(FOUR, 0), kind: 7, AVERAGE: 7}
     after, before = (_forecasts(run.predictions_file) for run in (again, average_run))
