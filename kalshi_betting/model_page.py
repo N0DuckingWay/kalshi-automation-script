@@ -37,10 +37,10 @@ Purpose:
     column changed alone (interventional) and columns that usually move
     together changed together (conditional); the columns each model leaned on
     most, with what moving one does to its forecast; and a pop-up with the same
-    figures for every column; the 20 is config.MODEL_IMPORTANCE_TOP), "By month" (one table with a row for
-    each tested month and a column for Kalshi's price, the saved settings and
-    each model, whose menu picks the figure shown, and the pairs left out of
-    training) and "How to read this page" (plain notes, the final model files
+    figures for every column; the 20 is config.MODEL_IMPORTANCE_TOP), "By
+    month" (one table with a row for each tested month and a column for
+    Kalshi's price, the saved settings and each model, whose menu picks the
+    figure shown, and the pairs left out of training) and "How to read this page" (plain notes, the final model files
     and the kinds of model with no results). A page with no results, results
     of the wrong shape or no tested month says so in words.
 
@@ -3232,9 +3232,10 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     Returns:
         str: HTML for the body: a row of dot charts, one for each model, under
             the menu that picks the kind of SHAP value; what the columns,
-            weights and effects are and one table of them; the link to the pop-up with every input column; then, for models that
-            reshaped their inputs, a table of what each column listed holds;
-            or one line saying there is none to show.
+            weights and effects are and one table of them; the link to the
+            pop-up with every input column; then, for models that reshaped
+            their inputs, a table of what each column listed holds; or one
+            line saying there is none to show.
     """
     results = ctx.results
     kinds = _kinds_with(results, results.importance)

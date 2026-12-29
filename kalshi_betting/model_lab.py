@@ -465,7 +465,8 @@ _MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
 # (_input_effects' lists, as JSON: effects holds the average effects, and shap a
 # list of two, the interventional SHAP values and the conditional ones), the key
 # of that model and how the figures were worked out (_effects_method). They are
-# worked out again when either has changed. Made only where the file has none, since an earlier version wrote none
+# worked out again when either has changed. Made only where the file has none,
+# since an earlier version wrote none
 _INPUT_EFFECTS_TABLE = """CREATE TABLE IF NOT EXISTS input_effects (
   kind TEXT PRIMARY KEY,
   key TEXT NOT NULL,

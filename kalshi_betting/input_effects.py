@@ -178,7 +178,8 @@ def look_alikes(rows: np.ndarray, others: np.ndarray, apart: np.ndarray, walks: 
     linear regression on the other hours). The hours whose guesses are closest
     to the explained hour's are its look-alikes, so a shown column counts only
     as far as it says something about the hidden ones. An empty value counts
-    as its column's average here.
+    as its column's average here. Which of several equally close hours are
+    taken is left to chance, anew for each order.
 
     Args:
         rows (np.ndarray): The hours to explain, one column per input; NaN is
@@ -191,7 +192,8 @@ def look_alikes(rows: np.ndarray, others: np.ndarray, apart: np.ndarray, walks: 
         alike (int): How many look-alikes to find at each step.
         ridge (float): Added to each column's link with itself, above 0, so
             that the guesses can be worked out when two columns say the same.
-        rng (np.random.Generator): Picks the orders.
+        rng (np.random.Generator): Picks the orders, and between equally close
+            hours.
 
     Returns:
         LookAlikes: The orders and the hours found, for 2 x walks walks.
@@ -222,14 +224,18 @@ def look_alikes(rows: np.ndarray, others: np.ndarray, apart: np.ndarray, walks: 
         orders[2 * walk] = rng.permutation(width)
         orders[2 * walk + 1] = orders[2 * walk][::-1]
     for walk, order in enumerate(orders):
+        # Many hours can be equally close, as when only a yes-or-no column is shown. The search
+        # takes those it meets first, so each order searches the hours in a new random order
+        mixed = rng.permutation(len(others))
+        searched, shut = theirs[mixed], barred[:, mixed]
         for step in range(1, width):
             shown, hidden = order[:step], order[step:]
             # What the shown columns say each hidden one should be, here and in every other hour
             says = np.linalg.solve(linked[np.ix_(shown, shown)], linked[np.ix_(shown, hidden)])
-            here, there = ours[:, shown] @ says, theirs[:, shown] @ says
+            here, there = ours[:, shown] @ says, searched[:, shown] @ says
             # Squared distance, less the part that is the same for every other hour
-            gaps = barred + (there ** 2).sum(axis=1) - 2.0 * here @ there.T
-            picks[walk, step - 1] = np.argpartition(gaps, alike - 1, axis=1)[:, :alike]
+            gaps = shut + (there ** 2).sum(axis=1) - 2.0 * here @ there.T
+            picks[walk, step - 1] = mixed[np.argpartition(gaps, alike - 1, axis=1)[:, :alike]]
     return LookAlikes(orders, picks)
 
 

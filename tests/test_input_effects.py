@@ -187,6 +187,18 @@ def test_a_column_that_never_changes_decides_no_look_alike():
     np.testing.assert_array_equal(np.sort(picks(), axis=-1), before)
 
 
+def test_hours_that_are_equally_alike_take_turns():
+    """Always taking the same few would push a yes-or-no column's whole row of dots one way."""
+    others = np.random.default_rng(4).normal(size=(400, 2))
+    others[:, 0] = np.arange(400) % 2
+    found = input_effects.look_alikes(others[:1], others, np.ones((1, 400), dtype=bool), 8, 5,
+                                      0.01, np.random.default_rng(0))
+    # The orders that show the yes-or-no column alone first: 200 hours are equally like the row
+    picks = found.picks[found.orders[:, 0] == 0]
+    assert set(others[picks, 0].ravel()) == {0.0}
+    assert len(picks) == 8 and len(np.unique(picks)) > 20
+
+
 def test_too_few_hours_of_other_events_is_an_error():
     """The caller then leaves the figures out, in place of figures from too few hours."""
     others = np.random.default_rng(2).normal(size=(20, 3))
