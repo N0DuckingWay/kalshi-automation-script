@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from kalshi_betting import backtest, config, dashboard, model_lab, model_page
+from kalshi_betting import backtest, backtester, config, dashboard, model_lab, model_page
 from kalshi_betting import new_models as nm
 from tests import new_models_fixture as fixture
 from tests.conftest import apply_pre_toggle_defaults
@@ -484,6 +484,44 @@ def test_a_number_that_changed_is_seen_when_no_model_changed_either(folder, monk
     fixture.give(monkeypatch, next_change)
     said = _refused(folder)
     assert "other numbers" in said and "A full backtest is needed: " in said
+
+
+def _bought(models: backtester.ModelResults) -> list[tuple]:
+    """What the random forest bought, and when, at the largest size cap with no rebalancing."""
+    return [(trade.ticker_a, trade.ticker_b, trade.entry_date)
+            for trade in models.cap_replays["random_forest", 0.2, "no"].trades]
+
+
+@pytest.mark.parametrize("command", ["full backtest", "new models only"])
+def test_a_bad_forecast_changes_no_trade(folder, full_run, monkeypatch, command):
+    """
+    One saved forecast that went bad on disk never reaches the results, whichever command runs next.
+
+    Nothing about the random forest changed, so training has no other reason to
+    make its forecasts again. The forecast is of an hour the model bought at, and
+    without that purchase it has one trade fewer: for some others it buys
+    another pair in its place, so the trades are compared as well as counted.
+    """
+    right = _bought(full_run.inputs["sweep"].models)
+    pair = ("KXFIXCRY-021-R1", "KXFIXCRY-021-R2")
+    assert pair in [trade[:2] for trade in right]
+    conn = sqlite3.connect(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME)
+    with conn:
+        assert conn.execute("UPDATE forecasts SET p = 0.25 WHERE kind = 'random_forest' AND "
+                            "ticker_a = ? AND ticker_b = ? AND ts = 1774886400", pair).rowcount == 1
+    conn.close()
+    fixture.give(monkeypatch, "neural_network")
+    if command == "full backtest":
+        # What a full backtest does after its pair database: train, then replay the models
+        trained = model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                                  log_file=config.MODEL_LAB_LOG_FILE)
+        found = _bought(fixture.simulate(full_run.live, trained, monkeypatch)[0]["sweep"].models)
+    else:
+        assert "Neural network" in nm.run(DAY)
+        found = _bought(_saved(folder).models)
+    assert len(found) == len(right) and found == right
+    if command == "new models only":
+        assert nm.run(DAY).startswith("No model changed")
 
 
 @pytest.mark.parametrize("name", nm._SWAPPED)

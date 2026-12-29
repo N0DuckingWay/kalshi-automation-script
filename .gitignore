@@ -88,8 +88,8 @@ eda_dashboard.html
 /.pair_data.sqlite.*.tmp
 /.pair_data.sqlite.*.tmp-journal
 # The models folder (config.MODELS_DIRNAME) model_lab writes: each kind's
-# final model files, their manifest, the kept forecasts and each tested
-# month's models. Large, made from one checkout's pair database, and pickles
+# final model files, their manifest, the kept forecasts with their checksum
+# and each tested month's models. Large, made from one checkout's pair database, and pickles
 # (loading one runs code), so never shared
 /models/
 # model_lab's log (config.MODEL_LAB_LOG_FILENAME), named here as well as by
