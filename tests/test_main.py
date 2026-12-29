@@ -1468,7 +1468,7 @@ class TestLogLiveSettings:
                         "pair choice Highest expected return (default: Widest gap)"),
         "k_by_days": (["--k-by-days", config.k_by_days_text(make_k_by_days())],
                       f"K by days on (values {make_k_by_days().digest}, 0-7 days 0.450, 8-15 "
-                      "days 0.900, 16-30 days 0.600) (default: off)"),
+                      "days 0.900, 16-31 days 0.600) (default: off)"),
     }
     # Extra saved defaults a flag needs: a minimum of days needs a sell level,
     # a minimum price move and days to maturity need rebalancing on, a

@@ -119,7 +119,7 @@ python3 -m kalshi_betting.backtest --no-same-event-ladders --no-scheduled-close
 | `--max-volume-share PCT`, `--no-volume-cap` | 10 | The largest share of a market's next-day volume one trade may take, in percent |
 
 - **k** is explained under [The chance of profit (k)](strategy.md#the-chance-of-profit-k).
-- **The price gap** is the later market's YES price less the earlier one's. `--spread-min` works on top of the tier floors, the least gap the backtest asks for by default: $0.15 when the deadlines are up to 15 days apart, and $0.30 for 16 to 30 days. The larger of the two floors applies, and it also limits what the pair may cost: at most $1 less the floor. The lowest gap must be below the highest. A highest gap at or below a tier floor gets a WARNING, since no pair at that tier can then qualify.
+- **The price gap** is the later market's YES price less the earlier one's. `--spread-min` works on top of the tier floors, the least gap the backtest asks for by default: $0.15 when the deadlines are up to 15 days apart, and $0.30 for 16 to 31 days. The larger of the two floors applies, and it also limits what the pair may cost: at most $1 less the floor. The lowest gap must be below the highest. A highest gap at or below a tier floor gets a WARNING, since no pair at that tier can then qualify.
 - **Same-event ladders** change which pairs exist, not how they are priced, so runs with the switch on and off cannot be compared trade by trade.
 - **"Skip if closing within"** asks that both markets close at least N days after the simulated purchase. It uses each market's scheduled close where that is known, otherwise the start (00:00 UTC) of the last day its wording names. It never uses the time the market really closed, which a live run could not have known.
 - **The volume cap** reads trading that happened after the purchase, which a live run cannot see. It can only make a trade smaller.
@@ -639,7 +639,7 @@ These are settings in `config.py`. Changing any of them but the average trains e
 Every model also reads 32 columns that no setting turns off. No accuracy test has been run on them.
 
 - **Net buying:** whether each contract's trades in the last 7 days were mostly bought on the YES or the NO side, and the difference between the two. Empty with fewer than 5 trades.
-- **The other deadlines:** how the pair's price gap compares with the pace that the neighbouring deadlines' prices suggest. Empty when Kalshi listed no later deadline.
+- **The other deadlines:** how the pair's price gap compares with the pace that the neighbouring deadlines' prices suggest. Empty when Kalshi listed no later deadline within 31 days.
 - **Volatility:** how much contract A's price, contract B's price and the gap between them jumped from one hour to the next, over the last day, 7 days and 30 days, in dollars. 0.02 means a usual hour's move was about 2 cents away from the average one. An offer that comes or goes can count as a jump, so a high figure does not prove that people were trading. Empty when fewer than half of the window's hourly moves are known.
 - **The kind of event:** sixteen kinds, such as an IPO or a bill becoming law, and who decides when it happens: one person or company, a group, or no one. Fixed rules read these from the titles, so a few are wrong and some questions get none. A kind found on fewer than 5 events is left out.
 

@@ -186,7 +186,7 @@ With `config.LEAVE_OUT_UNBUYABLE_MARKETS` on, a live run does not keep markets i
 - **What Kalshi announced (2026-12-17):** the live window for settled markets, trades, fills and settled positions shortens step by step from 60 to 35 days. It measured 40 days on 2026-12-27.
 - **Older records are only on the `/historical/` paths.** `GET /historical/cutoff` gives the split times: settled markets by when they settled, fills by when they filled. A live lookup of an older settled market answers HTTP 404.
 - **What it affects:** the search for a lone leg's paid-out partner (`seller._find_partner`) looks up settled markets. One candidate it cannot read stops the whole search, and the leg is neither sold nor trimmed.
-- **So the search looks back 32 days** (`config.SALE_PARTNER_MAX_AGE_DAYS`): a pair's deadlines are at most 30 whole days apart, so 32 covers every partner that ran to its deadline. Keep it below 35, and add no archive lookup to this search.
+- **So the search looks back 33 days** (`config.SALE_PARTNER_MAX_AGE_DAYS`): a pair's deadlines are at most 31 whole days apart, so 33 covers every partner that ran to its deadline. Keep it below 35, and add no archive lookup to this search.
 - **Known limit:** a market can trade on past its stated deadline. Its partner can then be too old in its last days, and the lone leg is neither sold nor trimmed (4 of 2,144 past pairs).
 - **Not affected:** hourly candles of a market that is still open. On 2026-12-27 the live path served them at more than 60 days old, and the archive path answered 404 for one such market.
 

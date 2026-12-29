@@ -237,14 +237,14 @@ Net buying says which side of a contract buyers were paying up for over the last
 
 Example: A costs 19¢ with 81 days left, B 34¢ with a deadline 12 days later, and C 39¢ with one 16 days after that. The two rates average 0.0038 a day, so the expected gap is 3.6¢. The real gap is 15¢, so the column is 11.4¢.
 
-- **Which contract is C:** the nearest later deadline whose market is still open and whose current YES ask is from $0.01 to $0.99.
+- **Which contract is C:** the nearest later deadline, at most 31 days after B's (`config.MAX_DEADLINE_GAP_DAYS`, the limit for any pair), whose market is still open and whose current YES ask is from $0.01 to $0.99.
 - **When it is empty:** there is no such contract, a price is missing, or less than 1 day is left to A's deadline (`config.PAIR_PACE_MIN_DAYS`).
 - **A price of C below B's** reads as no chance on the days between, because it cannot truly be so.
 - **Never let C count just because it is in the database.** The database holds only settled contracts. One whose deadline is still ahead is there only because its event already happened, so its mere presence would tell a model how the pair ended. C therefore counts only when its deadline was at least 14 days before the data was gathered (`config.MODEL_LABEL_SETTLE_DAYS`, `pair_db._later_deadlines`).
 - **A later contract with no candles is passed over for the next one.** The column must not go empty because of it. Such a contract often closed soon after it was listed, and that was not yet known at the earlier hours.
 - **How often it has a value:** in the database of 25 December 2026, 1,825 of 3,337 pairs had a usable later contract. Another 340 had only ones that were too recent.
 - **Live runs must find the same C.** `scanner.same_question_later` applies the finder's own wording, deadline and one-series tests (`tests/test_potential_pairs.py::TestLaterDeadlinesLiveAndStored`). It runs only when the model reads this column. Such a run also keeps every market it fetches (`main._needs_every_market`), because it needs contracts it would never buy.
-- **Open limit:** for contracts on two events, the database lists C only if it closed within 31 days of B, by recorded close. A live run cannot test that, so the two can differ.
+- **Open limit:** for contracts on two events, the database lists C only if it closed within 32 days of B, by recorded close. A live run cannot test that, so the two can differ.
 
 ### Volatility
 
@@ -465,7 +465,7 @@ A full backtest compares the trained models with your saved live settings and ke
 ### Rules for changing the layout
 
 - **Name no class of `config.py` in the results.** Use plain tuples, dicts, strings, numbers and dates, or a class of `backtester.py`, so a saved backtest loads without other classes. Guard test: `tests/test_model_results.py`.
-- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v20`). Older saved backtests are then refused.
+- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v21`). Older saved backtests are then refused.
 - **Changing these classes, their check or the `MODEL_*` constants the backtester reads makes `--dashboard-only` refuse the last saved backtest,** a model's name on the page included. They are part of the simulator's fingerprint. Run a full backtest, or add `--accept-changed-simulator` when the change cannot alter a result.
 - **In a test, patch the backtester's own name** (`backtester.MODEL_KINDS`, say), not config's. The backtester copies these constants when it is imported.
 

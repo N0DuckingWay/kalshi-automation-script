@@ -27483,7 +27483,7 @@ class TestKByDaysOnThePage:
             ["Days between deadlines", "k", "Settled pairs", "Events", "k comes from"],
             ["0-7", "0.450", "200", "90", "These pairs"],
             ["8-15", "0.900", "200", "90", "These pairs"],
-            ["16-30", "0.600", "10", "4", "All pairs"],
+            ["16-31", "0.600", "10", "4", "All pairs"],
             ["All pairs together", "0.600", "410", "136", "All pairs"]]
         assert self._rows(section, "kdays-scores") == [
             ["Forecast", "Brier score", "Log loss"],

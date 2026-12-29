@@ -316,7 +316,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 |---|---|
 | Days to maturity, the ranking, the order and gap of a pair on two events, the longest horizon | Scheduled, else recorded |
 | "Skip if closing within" (`_buy_rule_close`) | Scheduled, else the wording's day, never recorded |
-| Candle windows, the last day looked at, the early filter, the 31-day search, payouts | Recorded |
+| Candle windows, the last day looked at, the early filter, the 32-day search, payouts | Recorded |
 | The order and gap of a ladder inside one event | Neither: its stated deadlines |
 
 - **Do not read the scheduled close anywhere else.** `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_the_scheduled_close_has_one_reader_and_its_readers_are_listed` holds the list of readers. The K by days helpers are on it too.
