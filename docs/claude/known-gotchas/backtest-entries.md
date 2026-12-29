@@ -38,8 +38,8 @@ The backtest buys at one moment a week, the entry checkpoint: `config.SCHEDULED_
 
 `backtester._extract_pairs` compares the markets of one group. A group is the markets with [the same question and outcome label](time-series-pairing.md#the-outcome-label-keeps-strikes-apart-dr-01).
 
-- **It sorts a group by recorded close and compares only markets closing within 31 days of each other** (`MAX_DEADLINE_GAP_DAYS + 1`). Comparing each with each would take far too long. `_find_entry` refuses more than 30 days anyway, so the extra day only adds pairs that are refused later.
-- **Known limit:** two markets with scheduled closes within 30 days, but recorded closes more than 31 days apart, are never tried. That is a missed trade, never a wrong one.
+- **It sorts a group by recorded close and compares only markets closing within 32 days of each other** (`MAX_DEADLINE_GAP_DAYS + 1`). Comparing each with each would take far too long. `_find_entry` refuses more than 31 days anyway, so the extra day only adds pairs that are refused later.
+- **Known limit:** two markets with scheduled closes within 31 days, but recorded closes more than 32 days apart, are never tried. That is a missed trade, never a wrong one.
 - **Rungs of one event are compared without that window,** because a settled event closes them all at once or in the wrong order. See [ladders in the backtest](time-series-pairing.md#ladders-in-the-backtest-dr-73c).
 - **The pairing rules shared with live runs are applied here:** the [one-series rule](time-series-pairing.md#the-one-series-rule-dr-02-dr-54-dr-55-sw-03) and the [deadline wording rule](time-series-pairing.md#the-cumulative-deadline-rule-dr-67). Grouping itself drops nothing for them.
 - **Every reason for dropping a pair is counted in the log (M10),** including markets with no readable close and pairs outside the window. A line is silent at zero.
@@ -115,7 +115,7 @@ The backtest applies [the live rule](../key-patterns/pair-finding.md#skip-if-clo
 - **One test, shared with live runs:** `config.closes_far_enough`, in days of 24 hours. Exactly N days passes. Both markets must pass, so the earlier close decides.
 - **It is the last test of each checkpoint in `_find_entry`,** so it removes only Mondays that passed all others. It must `continue`, never return: an earlier Monday already found still counts.
 - **It covers every purchase:** new pairs, add-ons and buying again after a sale. It never holds back a sale or a trim.
-- **The prefilter, the scan's end and the 31-day window keep the recorded close.** The rule only removes Mondays, so no cache name changes with it.
+- **The prefilter, the scan's end and the 32-day window keep the recorded close.** The rule only removes Mondays, so no cache name changes with it.
 - **A value outside the choices is a `ValueError` before any download.** The test suite turns the rule off (`tests/conftest.py`), so a test of it must set a value.
 
 ### The close it reads

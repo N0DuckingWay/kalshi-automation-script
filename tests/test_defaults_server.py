@@ -6763,7 +6763,7 @@ class TestKByDaysOnTheTradingTab:
             ["Days between deadlines", "k", "Settled pairs", "Events", "k comes from"],
             ["0-7", "0.450", "200", "90", "these pairs"],
             ["8-15", "0.900", "200", "90", "these pairs"],
-            ["16-30", "0.600", f"{own.groups[2].pairs:,}", f"{own.groups[2].events:,}",
+            ["16-31", "0.600", f"{own.groups[2].pairs:,}", f"{own.groups[2].events:,}",
              "all pairs"],
             ["All pairs together", "0.600", f"{own.overall.pairs:,}", f"{own.overall.events:,}",
              "all pairs"],

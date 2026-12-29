@@ -51,8 +51,8 @@ The live finder (`scanner.find_time_series_pairs`) and the backtest (`backtester
 - **Not two events of one series:** two events of one series are refused when their wording is identical (DR-02, DR-54), because they are two instances of one recurring fixture and the deadline is not in the wording. They are also refused when their event titles match once dates are removed (SW-03): each week of "What will Trump say this week?" is its own window, not part of the next one.
 - **What the series rule costs:** it refuses every cross-event pair inside one series, genuine ones included. That is a missed trade, never a wrong one. One question listed by two different series still pairs.
 - **Rungs of one event (DR-73):** two markets of one event pair only as a deadline ladder: both cumulative, with two different stated dates. A set of options such as "Trump" and "Harris" never qualifies. `config.TIME_SERIES_SAME_EVENT_LADDERS` is `True`.
-- **Stated days on two events (SW-09):** where both deadlines can be read as calendar days, the pair is refused if they are the same day, are more than 30 days apart, or run against the order of the closes. Where either cannot be read, the pair goes by its close times alone.
-- **Prices and dates:** both YES asks must be from 1 to 99 cents, the two asks the bot pays must add up to less than $1, and the two deadlines must be at most 30 days apart (`config.MAX_DEADLINE_GAP_DAYS`).
+- **Stated days on two events (SW-09):** where both deadlines can be read as calendar days, the pair is refused if they are the same day, are more than 31 days apart, or run against the order of the closes. Where either cannot be read, the pair goes by its close times alone.
+- **Prices and dates:** both YES asks must be from 1 to 99 cents, the two asks the bot pays must add up to less than $1, and the two deadlines must be at most 31 days apart (`config.MAX_DEADLINE_GAP_DAYS`).
 
 The wording rule is a heuristic, so some gaps stay open:
 

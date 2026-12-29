@@ -10513,8 +10513,8 @@ def _maturity_close(m: dict, *, as_date: bool = False,
     "Skip if closing within" never judges a market on the close Kalshi
     recorded, which for an event that happened early is when it happened.
 
-    Known cost: a pair more than 31 days apart by realized close but within
-    30 by scheduled close is never visited, so it can only miss trades.
+    Known cost: a pair more than 32 days apart by realized close but within
+    31 by scheduled close is never visited, so it can only miss trades.
 
     Args:
         m (dict): A market record (the compact historical._market_to_dict form).
@@ -12384,7 +12384,7 @@ def _find_entry(
         realized (or scheduled) closes tie or invert its stated days is not
         entered: a missed trade, never a wrong one. An entry
         additionally requires pB − pA >= the deadline-gap-tiered threshold from
-        min_price_diff_for_gap (15% for gaps <= 15 days, 30% for 16-30 days) —
+        min_price_diff_for_gap (15% for gaps <= 15 days, 30% for 16-31 days) —
         the LATER contract priced higher by at least the tier is the anomaly
         the strategy disputes (the market implies an outsized probability that
         the event first happens between the two deadlines). A pricier earlier
@@ -12394,7 +12394,7 @@ def _find_entry(
         are not traded for this pair type (the Kelly gate in
         _simulate_at_discount reads all four quotes for the mid spread its
         forecast prices at). The deadline gap driving
-        the tier (and the 30-day cutoff) is the ABSOLUTE timedelta.days on the
+        the tier (and the 31-day cutoff) is the ABSOLUTE timedelta.days on the
         two close_time datetimes, exactly as scanner.deadline_gap_days computes
         it (order-independent) — not calendar-date subtraction, which counts a
         day boundary the live path does not. For a same-event ladder it is the
@@ -12427,7 +12427,7 @@ def _find_entry(
     itself off: the threshold is then the band floor alone, which drives the
     gap test and the leg-price-sum ceiling exactly as max(tier, floor) does,
     so the sum ceiling stays tied to the floor. Nothing else reads it — the
-    30-day gap cap, the ceiling, the live-quote and fee checks and the ladder
+    31-day gap cap, the ceiling, the live-quote and fee checks and the ladder
     rule are the same either way. At a floor of 0
     what is left of the gap test is that pB must EXCEED pA: a time-series
     Monday whose spread is not strictly positive (pB − pA <= PRICE_EPSILON)
@@ -12634,14 +12634,14 @@ def _find_entry(
         except TypeError:
             b_before_a = maturity_b < maturity_a
         # Deadline gap is loop-invariant: a wider gap carries more genuine
-        # in-between probability mass, so 16-30 day gaps demand the larger
+        # in-between probability mass, so 16-31 day gaps demand the larger
         # tier and gaps beyond MAX_DEADLINE_GAP_DAYS are never disputed.
         # Measure it on the close_time DATETIMES parsed above, not on the
         # dates: timedelta.days floors, while calendar-date subtraction
         # counts day boundaries, so the two disagree by up to a day
         # whenever the closes straddle midnight (2026-02-01T23:00Z vs
         # 2026-02-17T01:00Z is gap 15 live but 16 by date). That one day
-        # flips both the tier boundary and the 30-day cutoff, so a
+        # flips both the tier boundary and the 31-day cutoff, so a
         # backtest that is supposed to replay the live strategy must use
         # the live arithmetic. The gap is order-independent (abs), which
         # is why it is computed before the swap below rather than after —
@@ -25469,7 +25469,7 @@ def run_backtest_sweep(
     floor below 0.30 — is entered and simulated a second time with the tiers
     not applied: that band's floor alone gates pB − pA (which must still be
     strictly positive) and sets the leg-price-sum ceiling (1 − floor), and
-    nothing else moves (the 30-day gap cap, the band ceiling, the live-quote
+    nothing else moves (the 31-day gap cap, the band ceiling, the live-quote
     and fee checks, the Kelly gate, ladders and the primary scenario). The
     family comes back as BacktestSweep.tier_off_scenarios and
     tier_off_calibrations_by_band — backtest-only reporting data, like the

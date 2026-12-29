@@ -85,7 +85,7 @@ At "Highest expected return", both paths buy the same pairs in the same order wh
 
 ## K by days
 
-K by days (`config.KByDays`) gives a pair one of three k's, by the days between its two deadlines, in place of the one set k. The groups are 0–7, 8–15 and 16–30 days (`config.DEADLINE_GAP_GROUPS`).
+K by days (`config.KByDays`) gives a pair one of three k's, by the days between its two deadlines, in place of the one set k. The groups are 0–7, 8–15 and 16–31 days (`config.DEADLINE_GAP_GROUPS`).
 
 - **A group's own k** is the share of its settled pairs that lost, divided by their average mid spread, at most 1. It needs at least 50 pairs (`K_BY_DAYS_MIN_GROUP_PAIRS`) with at least one that lost.
 - **Any other group uses the k of all pairs together.** The page and the log say so.
@@ -123,7 +123,7 @@ K by days (`config.KByDays`) gives a pair one of three k's, by the days between 
 
 **Two limits remain:**
 
-- **Pairs that really closed more than 31 days apart are never seen.** The backtest pairs markets on their real closes (`backtester._extract_pairs`), so a pair across two events whose first market closed much earlier than planned is in no value and not in the count left out. Nearly every such pair won, so a k tends to read a little high, mostly in the 16–30 day group. A higher k bets less.
+- **Pairs that really closed more than 32 days apart are never seen.** The backtest pairs markets on their real closes (`backtester._extract_pairs`), so a pair across two events whose first market closed much earlier than planned is in no value and not in the count left out. Nearly every such pair won, so a k tends to read a little high, mostly in the 16–31 day group. A higher k bets less.
 - **The 14-day wait covers what is measured and scored, not what the two runs trade.** Near the end of the data, a pair whose later deadline has not passed is in the backtest only if its event happened early. The side-by-side rankings trade such pairs too.
 
 ## Counting the days between two deadlines
@@ -140,7 +140,7 @@ K by days (`config.KByDays`) gives a pair one of three k's, by the days between 
 
 `LiveSettings.k_by_days` holds the values (on) or `None` (off). With it on, a new pair, an add-on and a Kelly trim all read their k from it, and the lowest of its k's sets how deep order books are read.
 
-**A pair whose days cannot be read, or are over 30, gets no k.** It is not bought, added to or trimmed, and one log line says why (`config.no_days_group_text`). The set k is kept but used nowhere.
+**A pair whose days cannot be read, or are over 31, gets no k.** It is not bought, added to or trimmed, and one log line says why (`config.no_days_group_text`). The set k is kept but used nowhere.
 
 **What it needs.** `LiveSettings` refuses it otherwise:
 
@@ -188,7 +188,7 @@ K by days (`config.KByDays`) gives a pair one of three k's, by the days between 
 
 With Rebalance on and no model on either side, `config.rebalance_change_warnings` compares the k a held pair is trimmed at before and after, group by group, when K by days is switched on, switched off or given new values. It names the largest rises.
 
-- **Turning it off** also names the pairs it gave no k, which can then be trimmed at the set k: those whose days cannot be read or are over 30, and lone legs whose partner closed away from its deadline.
+- **Turning it off** also names the pairs it gave no k, which can then be trimmed at the set k: those whose days cannot be read or are over 31, and lone legs whose partner closed away from its deadline.
 - **A new Pair choice alone sells nothing,** so it has no warning.
 
 ## Changing a measured rule, and undoing either setting

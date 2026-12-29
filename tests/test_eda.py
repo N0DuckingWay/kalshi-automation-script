@@ -1276,7 +1276,7 @@ class TestKhatView:
         from kalshi_betting import backtester, dashboard
         view = eda.khat_view(_sweep(OBSERVATIONS), series_categories={
             "KXFED": ("Economics", ("Fed",))})
-        assert [b["label"] for b in view["gap_bands"]] == ["0-7d", "8-15d", "16-30d"]
+        assert [b["label"] for b in view["gap_bands"]] == ["0-7d", "8-15d", "16-31d"]
         zero_to_seven = view["gap_bands"][0]
         expect = backtester._calibration_bucket("0-7d", 0.0, OBSERVATIONS[:2])
         assert (zero_to_seven["n"], zero_to_seven["k"]) == (2, expect.empirical_k)

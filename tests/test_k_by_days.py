@@ -320,7 +320,7 @@ class TestTheValues:
         assert self._table((3, 400, 0, 0.40), (10, 400, 0, 0.40)) is None
         assert self._table() is None
 
-    @pytest.mark.parametrize("gap, group", [(0, 0), (7, 0), (8, 1), (15, 1), (16, 2), (30, 2)])
+    @pytest.mark.parametrize("gap, group", [(0, 0), (7, 0), (8, 1), (15, 1), (16, 2), (31, 2)])
     def test_the_groups_edges(self, gap, group):
         table = self._table((gap, 60, 12, 0.40))
         assert [found.pairs for found in table.groups] == [60 if place == group else 0

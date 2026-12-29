@@ -424,7 +424,7 @@ With rebalancing on, a run first trims each held pair that has grown past its Ke
 **While rebalancing is on, some changes of settings sell.** A lower size cap or a higher `k` makes Kelly sizes smaller, so the next run trims each held pair now above its new size, once its wait has passed, before it buys. This is so whether the change is a flag, a save or Confirm and trade.
 
 - A shorter wait after a trade can make those sales come sooner.
-- With per-category k or K by days, a higher `k` anywhere in the table does the same. Turning one of them off can also trim pairs it never trimmed. For per-category k, those are pairs whose series Kalshi's category listing lacks. For K by days, they are pairs whose days between deadlines cannot be read or are over 30, and lone legs whose partner closed away from its deadline.
+- With per-category k or K by days, a higher `k` anywhere in the table does the same. Turning one of them off can also trim pairs it never trimmed. For per-category k, those are pairs whose series Kalshi's category listing lacks. For K by days, they are pairs whose days between deadlines cannot be read or are over 31, and lone legs whose partner closed away from its deadline.
 - The trading page shows a red line, `with Rebalance yes, these settings can sell more of the held pairs: …`, before you save. That is the only warning for a saved change: later runs log none. A real-money run logs the same line as a WARNING only when its own flags make the change. Dry-run new settings first.
 
 Turn it on in this order:
@@ -552,7 +552,7 @@ What each one does:
 - **Per-category k:** gives each pair the `k` of its Kalshi category and price-gap band. It holds nine settings: tier floors off, spread band 0–1, no category and no tag excluded, no minimum price movement, no sell level, no minimum of days, "Skip if closing within" off and K by days off. With no category listing the run buys, trims and adds to nothing. More in [the per-category k notes](../claude/known-gotchas/per-category-k.md).
 - **Model based trading and Model rules:** see [Turn on model trading](#turn-on-model-trading). Model rules needs a model.
 - **Pair choice:** "Widest gap" looks only at the widest pair of each question and buys in order of what a win earns. "Highest expected return" looks at every tradeable pair and buys in order of expected return on the money at risk per 30 days. Either way it buys at most one pair per question and event, and no sale or trim changes.
-- **K by days:** gives each pair the `k` measured for the number of days between its two deadlines. A pair whose days cannot be read, or are over 30, is not bought, trimmed or added to. It needs "Highest expected return" and the settings it was measured with, and cannot be used with per-category k or a model. More in [the pair choice and K by days notes](../claude/known-gotchas/pair-choice-and-k-by-days.md).
+- **K by days:** gives each pair the `k` measured for the number of days between its two deadlines. A pair whose days cannot be read, or are over 31, is not bought, trimmed or added to. It needs "Highest expected return" and the settings it was measured with, and cannot be used with per-category k or a model. More in [the pair choice and K by days notes](../claude/known-gotchas/pair-choice-and-k-by-days.md).
 
 ### What a missing setting means in the saved file
 
