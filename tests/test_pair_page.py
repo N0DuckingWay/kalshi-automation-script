@@ -485,7 +485,7 @@ class TestOverview:
         table = _table_after(dom, "Recorded fact")
         assert table[0] == ["Recorded fact", "Value", "What it is"]
         keys = ["reordered_from_raw_list", *pair_db.PROVENANCE_KEYS]
-        assert len(keys) == 10
+        assert len(keys) == 11
         assert [row[0] for row in table[1:]] == [k.replace("_", " ") for k in keys]
         assert not left_out & {row[0] for row in table[1:]}
         shown = {"corpus_file": fx.META_VALUES["corpus_file"],
@@ -1170,7 +1170,7 @@ class TestSample:
                     "hourly rows could not be read (OperationalError: disk I/O error))") in text
         # The Columns table is drawn with what the whole table gives, and says so
         columns = _table_after(_Dom(text), "Column")
-        assert len(columns) == 1 + 92
+        assert len(columns) == 1 + 95
         assert columns[1][2] == "100.0%" and columns[1][4:] == ["—", "—", "—"]
         assert "The sample of hourly rows could not be read (OperationalError: disk I/O error)" \
             in _section_text(text, "sec-columns")
@@ -1187,7 +1187,7 @@ class TestSample:
 # What each volatility chart is about: its columns' start -> the words of its title
 VOLATILITIES = {"a": "contract A's price", "b": "contract B's price",
                 "spread": "the gap between the two prices"}
-VOLATILITY_WINDOWS = [("1d", "1 day"), ("1w", "7 days"), ("1m", "30 days")]
+VOLATILITY_WINDOWS = [("1h", "1 hour"), ("1d", "1 day"), ("1w", "7 days"), ("1m", "30 days")]
 
 
 class TestVolatility:
@@ -1196,7 +1196,7 @@ class TestVolatility:
     @pytest.mark.parametrize("start", VOLATILITIES)
     def test_a_box_for_paid_and_one_for_lost_in_each_window(self, tmp_path, monkeypatch, start):
         columns = [f"{start}_volatility_{suffix}" for suffix, _ in VOLATILITY_WINDOWS]
-        specs = [_Spec(1, rows=[dict.fromkeys(columns[:2], v / 100) for v in (1, 2, 3, 4, 5)]),
+        specs = [_Spec(1, rows=[dict.fromkeys(columns[:3], v / 100) for v in (1, 2, 3, 4, 5)]),
                  _Spec(0, rows=[dict.fromkeys(columns, v / 100) for v in (10, 20)]),
                  # An impossible pair's rows are left out
                  _Spec(None, rows=[dict.fromkeys(columns, 9.0)])]
@@ -1204,14 +1204,14 @@ class TestVolatility:
         (paid, lost), kwargs = charts[f"move-{start}-volatility"]
         # 5th, 25th, 50th, 75th, 95th percentile, linear between neighbours
         five = pytest.approx((0.012, 0.02, 0.03, 0.04, 0.048))
-        assert _drawn(paid) == {"1 day": five, "7 days": five}
+        assert _drawn(paid) == {"1 hour": five, "1 day": five, "7 days": five}
         two = pytest.approx((0.105, 0.125, 0.15, 0.175, 0.195))
-        assert _drawn(lost) == {"1 day": two, "7 days": two, "30 days": two}
+        assert _drawn(lost) == {"1 hour": two, "1 day": two, "7 days": two, "30 days": two}
         assert (paid.name, lost.name) == ("Paid", "Lost")
         assert (paid.marker.color, lost.marker.color) == (pair_page._PAID_COLOR,
                                                           pair_page._LOST_COLOR)
         assert kwargs["xaxis"]["categoryarray"] == [words for _, words in VOLATILITY_WINDOWS]
-        assert "1 day 5 / 2; 7 days 5 / 2; 30 days 0 / 2" in kwargs["note"]
+        assert "1 hour 5 / 2; 1 day 5 / 2; 7 days 5 / 2; 30 days 0 / 2" in kwargs["note"]
 
     def test_the_titles_say_whose_price_it_is(self, tmp_path, monkeypatch):
         row = dict.fromkeys(pair_features.VOLATILITY_COLUMNS, 0.01)
@@ -1437,7 +1437,7 @@ class TestColumns:
                             "95th percentile"]
         names = [row[0] for row in table[1:]]
         assert names == [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS]
-        assert len(names) == 92
+        assert len(names) == 95
         for row in table[1:]:
             assert row[1] == pair_features.COLUMN_MEANINGS[row[0]]
 
@@ -1511,7 +1511,7 @@ class TestColumns:
                                                                     monkeypatch):
         text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
         table = _table_after(_Dom(text), "Column")
-        assert len(table) == 1 + 92
+        assert len(table) == 1 + 95
         assert all(row[2:] == ["—"] * 5 for row in table[1:])
         assert 'class="warn"' not in text
 
@@ -1569,7 +1569,7 @@ class TestCorrelations:
         (heat,), kwargs = charts["corr-heatmap"]
         names = [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS, "paid"]
         assert tuple(heat.x) == tuple(heat.y) == tuple(names)
-        assert len(names) == 93
+        assert len(names) == 96
         assert (heat.zmin, heat.zmax) == (-1, 1)
         assert heat.colorscale[0][1] != heat.colorscale[-1][1]
         assert heat.colorscale[1][1] == "#ffffff"

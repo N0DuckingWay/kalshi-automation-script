@@ -29,8 +29,10 @@ Purpose:
          event's ladder (Science and Technology, tags Space and SpaceX). It
          reached orbit on Jun 5, between the deadlines: A settled NO and B
          YES, and the pair paid $0. Eight hourly rows. Its two contracts are
-         the only ones whose trades are known, so the only ones with a net
-         buying.
+         the only ones whose trades and one-minute prices are known, so the
+         only ones with a net buying or a one-hour volatility. B's one-minute
+         prices for the hour to 19:00 stop short of its hourly price, so its
+         one-hour volatility is empty there.
       4. Ethereum reaching $5,000 by May 9 / by May 23, 2025: two events of
          two series (Crypto, tag ETH). A settled YES and B NO, which nested
          deadlines rule out: impossible = 1, pair_paid empty (NULL), kept in
@@ -48,7 +50,8 @@ Purpose:
     each contract's fee multiplier) and break-even follow from the quotes;
     a net buying sums the contract's trades in its 7-day window (at least 5);
     a volatility is the standard deviation of the hour-to-hour moves in its
-    window, of which at least half must be known;
+    window, or of the minute-to-minute moves when the window is one hour, of
+    which at least half must be known;
     no contract asks a question at a third deadline, so
     gap_over_neighbour_pace is always empty;
     both mid spreads come from config.time_series_mid_spread; a movement is
@@ -156,6 +159,8 @@ class Contract:
         trades (tuple[tuple, ...] | None): Its trades as (time in Unix
             milliseconds, YES price, contracts, the side whose ask was paid),
             oldest first; None when they are not known in full.
+        minutes (tuple[Candle, ...] | None): Its one-minute candles, oldest
+            first; None when they are not known.
     """
     ticker: str
     event_ticker: str
@@ -173,6 +178,7 @@ class Contract:
     fee_multiplier: float
     candles: tuple[Candle, ...]
     trades: tuple[tuple, ...] | None = None
+    minutes: tuple[Candle, ...] | None = None
 
 
 def _hourly(start: str, asks: list[float], bids: list[float | None],
@@ -230,6 +236,21 @@ def _trade(at: str, yes_price: float, contracts: float, side: str) -> tuple:
         tuple: (Unix milliseconds, YES price, contracts, side).
     """
     return (_ts(at) * 1_000, yes_price, contracts, side)
+
+
+def _minutely(day: str, *quotes: tuple[str, float, float]) -> tuple[Candle, ...]:
+    """
+    Make one-minute candles on one day.
+
+    Args:
+        day (str): The day, "YYYY-MM-DD" UTC.
+        *quotes (tuple[str, float, float]): Each candle's end ("HH:MM"), YES
+            ask and YES bid.
+
+    Returns:
+        tuple[Candle, ...]: The candles, oldest first, with no trades in them.
+    """
+    return tuple(Candle(_ts(f"{day} {at}"), ask, bid, 0, 0) for at, ask, bid in quotes)
 
 
 _BTC_EVENT = "When will Bitcoin reach $120,000?"
@@ -310,7 +331,13 @@ CONTRACTS: tuple[Contract, ...] = (
         (_trade("2025-05-25 16:00", 0.21, 300, "yes"), _trade("2025-05-28 09:30", 0.15, 40, "no"),
          _trade("2025-05-31 13:20", 0.12, 25.5, "yes"), _trade("2025-06-01 12:45", 0.10, 60, "no"),
          _trade("2025-06-01 13:10", 0.09, 14.5, "yes"), _trade("2025-06-01 14:00", 0.09, 80, "no"),
-         _trade("2025-06-01 18:15", 0.05, 100, "no"))),
+         _trade("2025-06-01 18:15", 0.05, 100, "no")),
+        # Nothing happens in the hour to 15:00; in the hour to 17:00 the price
+        # drops and comes most of the way back
+        _minutely("2025-06-01", ("13:05", 0.11, 0.08), ("13:40", 0.09, 0.07),
+                  ("15:30", 0.08, 0.06), ("16:10", 0.05, 0.02), ("16:11", 0.07, 0.05),
+                  ("17:59", 0.06, 0.04), ("18:20", 0.05, 0.03), ("19:01", 0.04, 0.02),
+                  ("20:15", 0.04, 0.01), ("21:00", 0.03, 0.01))),
     Contract(
         "KXSTARSHIP-25-JUN15", "KXSTARSHIP-25", "KXSTARSHIP", _STARSHIP_EVENT,
         "Will Starship reach orbit by Jun 15, 2025?", "By Jun 15, 2025",
@@ -324,7 +351,14 @@ CONTRACTS: tuple[Contract, ...] = (
         # Its fifth trade, the fewest a net buying is read from, comes at 17:00
         (_trade("2025-06-01 13:40", 0.34, 20, "yes"), _trade("2025-06-01 14:20", 0.35, 35, "yes"),
          _trade("2025-06-01 15:05", 0.33, 12, "no"), _trade("2025-06-01 16:50", 0.37, 30, "yes"),
-         _trade("2025-06-01 17:00", 0.38, 50, "yes"), _trade("2025-06-01 20:30", 0.38, 90, "no"))),
+         _trade("2025-06-01 17:00", 0.38, 50, "yes"), _trade("2025-06-01 20:30", 0.38, 90, "no")),
+        # Its first price comes a quarter of an hour before its first row, too
+        # late for half that hour's moves to be known. The hour to 19:00 has no
+        # candle, though its hourly price moved, so some are missing there
+        _minutely("2025-06-01", ("13:45", 0.35, 0.31), ("14:00", 0.34, 0.31),
+                  ("14:30", 0.35, 0.32), ("15:20", 0.35, 0.33), ("16:05", 0.36, 0.33),
+                  ("16:06", 0.37, 0.34), ("17:45", 0.38, 0.35), ("19:30", 0.40, 0.37),
+                  ("20:50", 0.43, 0.39), ("20:51", 0.41, 0.38))),
     # Pair 4: two events of two series; A settled YES and B NO, which nested
     # deadlines rule out. B's one recent candle crosses the quote age limit
     # during the pair's rows
@@ -379,6 +413,7 @@ META_VALUES: dict[str, str] = {
     "groups": "6",
     "potential_pairs": "14",
     "candle_fill_failures": "1",
+    "minute_fill_failures": "6",
     "peak_memory_mib": "143",
 }
 
@@ -587,6 +622,48 @@ def _volatility(contracts: tuple[Contract, ...], hour: int, seconds: int) -> flo
     return math.sqrt(count * sum(m * m for m in moves) - sum(moves) ** 2) / count / 1_000_000
 
 
+def _minute_volatility(contracts: tuple[Contract, ...], hour: int) -> float | None:
+    """
+    How much a price, or the gap between two, jumped from minute to minute in the last hour.
+
+    Args:
+        contracts (tuple[Contract, ...]): One contract for its price; contract A
+            then contract B for the gap, B's price minus A's.
+        hour (int): The hour's end, Unix seconds.
+
+    Returns:
+        float | None: The standard deviation of its 60 moves, in dollars; None
+            when fewer than half are known, a contract's one-minute candles
+            are not known, or they end the hour at another price than its
+            hourly candle's.
+    """
+    runs = []
+    for contract in contracts:
+        if contract.minutes is None:
+            return None
+
+        def price(quote: _Quote | Candle | None) -> float | None:
+            """Halfway between the YES ask and the YES bid; no bid counts as 1 cent."""
+            return None if quote is None else (quote.yes_ask + (quote.yes_bid or 0.01)) / 2
+
+        now = price(_quote(contract, hour - _HOUR))
+        run = [now]
+        changes = {candle.ts: price(candle) for candle in contract.minutes}
+        for minute in range(hour - _HOUR + 60, hour + 1, 60):
+            now = changes.get(minute, now)
+            run.append(now)
+        if now != price(_quote(contract, hour)):
+            return None
+        runs.append(run)
+    readings = runs[0] if len(runs) == 1 else [_difference(b, a) for a, b in zip(*runs, strict=True)]
+    moves = [round((now - then) * 1_000_000) for then, now in pairwise(readings)
+             if now is not None and then is not None]
+    count = len(moves)
+    if count < 30:
+        return None
+    return math.sqrt(count * sum(m * m for m in moves) - sum(moves) ** 2) / count / 1_000_000
+
+
 def _deadline_ts(day: date) -> int:
     """
     The instant this file measures hours to a stated deadline to: 00:00 UTC
@@ -696,7 +773,8 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
         # No contract here asks a pair's question at a deadline after its B's
         row["gap_over_neighbour_pace"] = None
         for name, contracts in (("a", (a,)), ("b", (b,)), ("spread", (a, b))):
-            for suffix in config.PAIR_VOLATILITY_WINDOWS:
+            row[f"{name}_volatility_1h"] = _minute_volatility(contracts, hour)
+            for suffix in ("1d", "1w", "1m"):
                 row[f"{name}_volatility_{suffix}"] = _volatility(
                     contracts, hour, dict(config.PAIR_FEATURE_WINDOWS)[suffix])
         row["a_hours_to_deadline"] = (_deadline_ts(a.stated_deadline) - hour) / _HOUR

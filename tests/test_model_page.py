@@ -1394,13 +1394,31 @@ class TestLowerSections:
         results.changes = ("reshaped_inputs",)
         dots = ((1.0, 0.1), (None, -0.1))
         names = list(input_definitions.DEFINITIONS)
-        results.shap = {kind: tuple((name, dots) for name in names[place * 20:place * 20 + 20])
-                        for place, kind in enumerate(config.MODEL_KINDS)}
-        # A column with no definition, and one that two charts show
-        results.shap["logit"] = (("not_a_column", dots), *results.shap["logit"][1:])
-        results.shap["neural_network"] += (("gap_days", dots),)
-        assert not backtester.model_results_problems(results)
-        page = _build(tmp_path / "x.html", results)
+        # A chart shows 20 columns at most, so every definition takes two pages of four charts:
+        # one from the first column on, one up to the last
+        shown = set()
+        for first in (0, len(names) - 76):
+            results.shap = {kind: tuple((name, dots) for name in
+                                        names[first + place * 19:first + place * 19 + 19])
+                            for place, kind in enumerate(config.MODEL_KINDS)}
+            # A column with no definition, and one that two charts show
+            results.shap["logit"] = (("not_a_column", dots), *results.shap["logit"])
+            results.shap["neural_network"] += (("gap_days", dots),)
+            assert not backtester.model_results_problems(results)
+            self._check_definitions(tmp_path / "x.html", results)
+            shown |= {name for drawn in results.shap.values() for name, _ in drawn}
+        assert set(names) <= shown
+
+    @staticmethod
+    def _check_definitions(path, results):
+        """
+        Check that every row of every dot chart shows its own column's definition.
+
+        Args:
+            path (Path): Where the page goes.
+            results: The results it is built from.
+        """
+        page = _build(path, results)
         boxes = {box: [html.unescape(line) for line in re.findall(
                      r"<(?:strong|p)>(.*?)</(?:strong|p)>", inner)]
                  for box, inner in re.findall(

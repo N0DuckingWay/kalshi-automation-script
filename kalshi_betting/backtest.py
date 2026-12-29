@@ -832,12 +832,15 @@ def _unbuildable_reason(listed) -> str | None:
 
     Such a database would be empty or short of many pairs, and writing it
     would replace a good one, so _refresh_pair_data keeps the old file
-    instead. Three cases are known before anything is written: a list with
+    instead. Four cases are known before anything is written: a list with
     no pair at all, a candle fill that got candles for none of the list's
     markets (the writer would then leave every pair out for want of
-    candles), and a candle fill that got no candles for more than
+    candles), a candle fill that got no candles for more than
     config.PAIR_DATA_MAX_FAILED_SHARE of them (the pairs of those markets
-    would be left out). The count covers two kinds of miss: a request Kalshi
+    would be left out), and one-minute prices missing for more than that share
+    of the time the markets with candles were open (the models would learn
+    from one-hour volatilities that are empty for want of an answer). The
+    count of markets covers two kinds of miss: a request Kalshi
     failed or limited, which is not cached, so the next run asks again; and
     a market that misses on every run (one with no close time, which is
     never asked for, one neither endpoint serves, or one with no candle in
@@ -872,6 +875,12 @@ def _unbuildable_reason(listed) -> str | None:
                 "requests, which the next run asks again, or markets that miss on every "
                 "run (no close time, none served, or no candle in the window) may have "
                 "passed the share, which only raising it lets through")
+    missing = listed.minutes_missing_share
+    if missing > share:
+        return (f"the one-minute prices are missing for {missing:.1%} of the time the list's "
+                f"markets were open, more than the {share:.0%} that may be missing "
+                "(config.PAIR_DATA_MAX_FAILED_SHARE): what was downloaded is kept, and the "
+                "next run asks again only for the rest")
     return None
 
 
@@ -996,6 +1005,7 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
         # when it keeps at least the floor worked out above
         summary = write_pair_data(listed.pairs, listed.candles_for,
                                   trades_for=listed.trades_for,
+                                  minutes_for=listed.minutes_for,
                                   series_categories=series_categories,
                                   data_through=listed.data_through, out=out,
                                   provenance=listed.provenance, min_pairs=min_pairs)

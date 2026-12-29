@@ -191,7 +191,7 @@ def _period_columns() -> dict[str, tuple[str, str]]:
 
 def _volatility_columns() -> dict[str, tuple[str, str]]:
     """
-    Define the columns that say how much a price jumped from one hour to the next.
+    Define the columns that say how much a price jumped from one hour, or minute, to the next.
 
     Returns:
         dict[str, tuple[str, str]]: As DEFINITIONS.
@@ -202,12 +202,14 @@ def _volatility_columns() -> dict[str, tuple[str, str]]:
             ("b", f"the price of {_B}", "p is the price of B"),
             ("spread", "the price gap between the two contracts", "p = price of B − price of A")):
         for end in config.PAIR_VOLATILITY_WINDOWS:
+            # The one-hour figure steps by the minute
+            step = "minute" if end == "1h" else "hour"
             told[f"{start}_volatility_{end}"] = (
-                f"How much {what} jumped from one hour to the next over {_PERIODS[end][0]}, in "
+                f"How much {what} jumped from one {step} to the next over {_PERIODS[end][0]}, in "
                 "dollars. 0 means no jumps. An offer that comes or goes counts as a jump too, so it "
                 "can be high with no trades at all.",
-                f"√(the average of (m − the average m)²), where m is each hour's move in p, {price}, "
-                f"and a missing bid counts as {_CENT}")
+                f"√(the average of (m − the average m)²), where m is each {step}'s move in p, "
+                f"{price}, and a missing bid counts as {_CENT}")
     return told
 
 

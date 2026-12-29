@@ -1375,7 +1375,7 @@ def test_a_run_reshapes_every_models_inputs_and_says_so(reshaped_run):
     for path in files:
         held = joblib.load(path)
         assert held["changes"] == {"reshaped_inputs": {
-            "version": "reshaped-inputs-2", "columns": list(_MADE),
+            "version": "reshaped-inputs-3", "columns": list(_MADE),
             "limits": {"price_odds": 1, "gap_over_pace": -1}, "least_price": 0.005,
             "least_hours": 12, "score_pull": 20, "score_parts": 5}}
         # The file lists the pair database's columns, which a live run builds its rows from
@@ -1394,8 +1394,9 @@ def test_every_change_at_once_trains_every_kind(together_run):
         # What the four learned with; averaging them is the average's own
         assert set(held["changes"]) == set(config.MODEL_CHANGES) - {"equal_average"}
         assert set(_STORED_KEPT) <= set(held["columns"])
-        # So a live run that scores with it reads trades and later deadlines too
+        # So a live run that scores with it reads one-minute prices, trades and later deadlines too
         listed = SimpleNamespace(columns=tuple(held["columns"]))
+        assert model_live.reads_minutes(listed)
         assert model_live.reads_trades(listed) and model_live.reads_later_deadlines(listed)
         assert held["calibration_events"] == held["training_events"]
         inside = held["model"].models if kind == "equal_average" else {kind: held["model"]}

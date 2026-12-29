@@ -1621,7 +1621,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v4"
+PAIR_DATA_FORMAT = "pair-data-v5"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and
@@ -1678,14 +1678,17 @@ PAIR_NET_BUYING_WINDOW = "1w"
 # or two trades it would read as all one way, which says nothing
 PAIR_NET_BUYING_MIN_TRADES = 5
 # The windows the pair database measures volatility over, by suffix: the last
-# day, week and month. Volatility is how much something jumps from one hour to
-# the next: each contract's price (a_volatility_1d, ...) and the gap between the
-# two prices (spread_volatility_1m, ...). The month's is the pair's usual level,
-# to hold the day's against. Each must be a suffix of PAIR_FEATURE_WINDOWS, a
-# whole number of hours and at least two of them: a single hour holds one move,
-# and one number has no spread
-PAIR_VOLATILITY_WINDOWS: tuple[str, ...] = ("1d", "1w", "1m")
-# The share of a window's hourly moves that must be known for it to have a
+# hour, day, week and month. Volatility is how much something jumps: each
+# contract's price (a_volatility_1d, ...) and the gap between the two prices
+# (spread_volatility_1m, ...). The month's is the pair's usual level, to hold
+# the day's against. Each must be a suffix of PAIR_FEATURE_WINDOWS and a whole
+# number of hours. A window of several hours is measured from one hour to the
+# next; one hour holds a single such move, so it is measured from one minute to
+# the next, on one-minute prices (MINUTE_CANDLE_PERIOD_MINUTES). Minute moves
+# are smaller than hourly ones, so the hour's figure is not to be held against
+# the others
+PAIR_VOLATILITY_WINDOWS: tuple[str, ...] = ("1h", "1d", "1w", "1m")
+# The share of a window's moves that must be known for it to have a
 # volatility: half. With fewer, a contract listed two days ago would show a
 # 30-day figure
 PAIR_VOLATILITY_MIN_SHARE = 0.5
