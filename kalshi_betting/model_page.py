@@ -33,9 +33,11 @@ Purpose:
     those pairs pay), "Calibration" (each model's forecast against how often
     its pairs paid, as a chart), "Top 20 input columns" (a row of SHAP
     beeswarm charts, one for each model, showing what pushed its forecasts up
-    or down; the columns each model leaned on most, with what moving one does
-    to its forecast; and a pop-up with the same figures for every column; the
-    20 is config.MODEL_IMPORTANCE_TOP), "By month" (one table with a row for
+    or down, under a menu, "SHAP type", that switches all of them between each
+    column changed alone (interventional) and columns that usually move
+    together changed together (conditional); the columns each model leaned on
+    most, with what moving one does to its forecast; and a pop-up with the same
+    figures for every column; the 20 is config.MODEL_IMPORTANCE_TOP), "By month" (one table with a row for
     each tested month and a column for Kalshi's price, the saved settings and
     each model, whose menu picks the figure shown, and the pairs left out of
     training) and "How to read this page" (plain notes, the final model files
@@ -93,12 +95,17 @@ Notes:
       replay under the saved rules (ModelResults.rules_replays).
     - Every view and every From month's charts are written into the page, and
       all but the default are hidden. The page's one script switches them,
-      opens and sorts the pop-up, and shows the definition of the SHAP
-      chart's row under the pointer. It writes the hidden attribute, a
-      definition's place and a header's sort direction, never text, and asks
-      Plotly to resize the charts it reveals (a chart drawn while hidden has
-      no width). Without the script, or without Plotly, the default view
+      opens and sorts the pop-up, shows the definition of the SHAP chart's row
+      under the pointer and switches the SHAP charts' dots. It writes the
+      hidden attribute, a definition's place and a header's sort direction,
+      never text. It asks Plotly to resize the charts it reveals (a chart drawn
+      while hidden has no width), and to show one kind's dots and row names in
+      a SHAP chart. Without the script, or without Plotly, the default view
       still shows.
+    - A SHAP chart holds the dots of both kinds of SHAP value, one kind hidden,
+      rather than the page holding a chart for each: a chart of dots takes some
+      of the browser's few graphics slots, and too many leave charts blank. A
+      chart has a row for each column of the longer of its two lists.
     - A chart gets plain Python lists, never numpy arrays: plotly 6 would
       write an array as base64 text, which the older Plotly the page loads
       from the CDN (config.LIVE_DASHBOARD_PLOTLY_URL) cannot read.
@@ -115,8 +122,8 @@ Notes:
       shows a warning above the page when they are no longer the saved ones.
     - The ten sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
-      first and "By month" have menus; the rest are tables, notes and
-      charts. A
+      first, "Top 20 input columns" and "By month" have menus; the rest are
+      tables, notes and charts. A
       page with no tested month builds only the sections marked
       without_views: the first (which says no month was tested), "Accuracy
       tests" (whose reports come from a test of its own) and the last
@@ -501,6 +508,18 @@ INPUTS_YES_NO = ("For a yes-or-no column, one standard deviation is at most half
 INPUTS_MISSING = "input columns"
 EFFECTS_MISSING = "effects"
 # The dot charts (SHAP beeswarm summary plots)
+# The menu above them: the two ways a column's push is worked out, the first the
+# one the page opens on, and the line under the menu that says what each means
+SHAP_LABEL = "SHAP type"
+SHAP_KINDS = {"interventional": "Interventional (each column alone)",
+              "conditional": "Conditional (columns move together)"}
+SHAP_NOTES = {
+    "interventional": "Each column is changed on its own, so only columns the model really uses "
+                      "get a push. It can test mixes of values that never happen together.",
+    "conditional": "Each column is changed together with the columns that usually move with it. A "
+                   "column the model ignores can still get a push, because it moves with one the "
+                   "model uses. These are estimates from similar hours of other events, so single "
+                   "dots are less steady."}
 SHAP_HEADING = "What pushed each forecast up or down (SHAP)"
 SHAP_LEAD = ("One dot is one hour of one pair. Right of the line, the column pushed that hour's "
              "forecast up; left of it, down. The columns with the largest average push are at the "
@@ -728,13 +747,15 @@ ul.how { margin: 8px 0; padding-left: 22px; }
 ul.how li { font-size: 14px; line-height: 1.4; margin: 6px 0; }
 """
 
-# The page's one script. It switches views, opens and sorts the pop-up, and shows
-# what the row of a dot chart under the pointer means. It writes the hidden
-# attribute, a tip's place and a header's sort direction, never any text, and asks
-# Plotly to resize the charts of a view it reveals (a chart drawn while hidden has
-# no width). It still switches views if Plotly did not load; it only skips the
-# resize. It reads the menus once when it starts, so a browser that kept a menu at
-# its old choice still shows the matching view. __CONFIG__ is replaced by the panels the sections registered.
+# The page's one script. It switches views, switches the dot charts between their
+# two kinds of dots, opens and sorts the pop-up, and shows what the row of a dot
+# chart under the pointer means. It writes the hidden attribute, a tip's place and
+# a header's sort direction, never any text. It asks Plotly to resize the charts
+# of a view it reveals (a chart drawn while hidden has no width), and to show one
+# kind's dots and row names in a dot chart. It still switches views and
+# definitions if Plotly did not load; it only skips those two. It reads the menus
+# when it starts, so a browser that kept a menu at its old choice still shows what
+# matches. __CONFIG__ is replaced by what the sections registered.
 _SCRIPT = """(function () {
   var cfg = __CONFIG__;
   function byId(id) { return document.getElementById(id); }
@@ -808,12 +829,23 @@ _SCRIPT = """(function () {
     tip.style.left = Math.max(left, 8) + 'px';
     tip.style.top = Math.max(fits ? under : over - tip.offsetHeight, 8) + 'px';
   }
+  function draw(entry) {
+    var view = entry.views[byId(entry.select).value];
+    hideTip();
+    if (typeof Plotly === 'undefined' || !Plotly.update) { return; }
+    try {
+      Plotly.update(byId(entry.chart), {visible: view.visible}, {'yaxis.ticktext': view.names});
+    } catch (e) { /* a chart that is not drawn */ }
+  }
   cfg.tips.forEach(function (entry) {
-    var chart = byId(entry.chart);
+    var chart = byId(entry.chart), menu = byId(entry.select);
     chart.addEventListener('mousemove', function (event) {
-      showTip(chart, entry.tips, event.clientY);
+      showTip(chart, entry.views[menu.value].tips, event.clientY);
     });
     chart.addEventListener('mouseleave', hideTip);
+    menu.addEventListener('change', function () { draw(entry); });
+    // Each chart is drawn showing the first choice of its menu
+    if (menu.value !== Object.keys(entry.views)[0]) { draw(entry); }
   });
   if (cfg.tips.length) { window.addEventListener('scroll', hideTip, true); }
   cfg.panels.forEach(function (panel) {
@@ -1331,7 +1363,10 @@ class _Reg:
         """Start with no panels."""
         self.panels: list[dict] = []
         self.popups: list[str] = []
-        # A dot chart's id, and for each of its rows the id of the tip that explains it
+        # For each dot chart: its id ("chart"), the id of the menu that picks its
+        # dots ("select") and, for each of the menu's choices ("views"), each row's
+        # tip ("tips") and name ("names"), "" for a row with no column, and which
+        # of the chart's traces show ("visible")
         self.tips: list[dict] = []
 
     def panel(self, selects: list[str], views: list[dict]) -> None:
@@ -3011,19 +3046,21 @@ def _swarm_heights(pushes: list[float], slice_width: float) -> list[float]:
     return [round(step * scale, 3) for step in steps]
 
 
-def _swarm_chart(go: Any, kind: str, columns: tuple) -> str:
+def _swarm_traces(go: Any, columns: tuple, visible: bool) -> list:
     """
-    One model's SHAP beeswarm summary plot.
+    The dots of one model's chart for one kind of SHAP value.
 
     Args:
         go (Any): plotly.graph_objects.
-        kind (str): The kind of model.
-        columns (tuple): ModelResults.shap[kind]: ((column, ((value, push),
-            ...)), ...), the largest average push first.
+        columns (tuple): ((column, ((value, push), ...)), ...), the largest
+            average push first.
+        visible (bool): Whether the dots are drawn when the page opens.
 
     Returns:
-        str: HTML: a row of dots for each column, a dot for each explained
-            hour, across by its push in points and coloured by the column's value.
+        list: The traces (one set of dots each), a row for each column: the
+            hours where the column has a value, coloured by it, and the hours
+            where it has none, in grey. A column with no hour of one sort has
+            no trace for it.
     """
     reach = max((abs(push) for _, dots in columns for _, push in dots), default=0.0)
     width = 2 * reach * 100 / _SWARM_SLICES
@@ -3041,21 +3078,84 @@ def _swarm_chart(go: Any, kind: str, columns: tuple) -> str:
                 "colorscale": [list(stop) for stop in _SWARM_COLOURS]}
             traces.append(go.Scattergl(
                 x=[pushes[n] for n in picked], y=[round(heights[n] - place, 3) for n in picked],
-                mode="markers", name=_plot_text(name), showlegend=False,
+                mode="markers", name=_plot_text(name), showlegend=False, visible=visible,
                 marker={"size": 4, "opacity": 0.8, **colour},
                 customdata=[NOT_AVAILABLE if empty else f"{dots[n][0]:.4g}" for n in picked],
                 hovertemplate=SHAP_HOVER))
-    ticks = {"tickmode": "array", "tickvals": [-n for n in range(len(columns))],
-             "ticktext": [_plot_text(name) for name, _ in columns], "zeroline": False,
-             "range": [0.6 - len(columns), 0.6], "automargin": True, "fixedrange": True}
-    return _chart(go, config.MODEL_NAMES[kind], traces, f"chart-shap-{kind}", y_title="",
-                  y_ticks=ticks,
-                  x_axis={"title": {"text": SHAP_AXIS}, "zeroline": True, "zerolinewidth": 1,
-                          "zerolinecolor": "#7a7a7a"},
-                  height=_SWARM_ROW * len(columns) + _SWARM_REST,
-                  # The top margin keeps Plotly's buttons off the first row's dots
-                  layout={"margin": {"l": 8, "r": 8, "t": 28, "b": 44}, "hovermode": "closest",
-                          "font": {"color": _INK, "size": 11}})
+    return traces
+
+
+def _swarm_chart(go: Any, kind: str, columns: tuple, conditional: tuple) -> tuple[str, dict]:
+    """
+    One model's SHAP beeswarm summary plot, holding the dots of both kinds of SHAP value.
+
+    Both kinds are drawn in one chart, the conditional dots hidden, and the
+    page's script switches which show: each chart takes some of the browser's
+    few graphics slots, so a second chart for each model could leave charts
+    blank. The chart has a row for each column of the longer list.
+
+    Args:
+        go (Any): plotly.graph_objects.
+        kind (str): The kind of model.
+        columns (tuple): ModelResults.shap[kind]: ((column, ((value, push),
+            ...)), ...), the largest average push first.
+        conditional (tuple): ModelResults.conditional_shap[kind], the same shape.
+
+    Returns:
+        tuple[str, dict]: HTML for the chart (a row of dots for each column, a
+            dot for each explained hour, across by its push in points and
+            coloured by the column's value), and for each of SHAP_KINDS what
+            the script needs to show it: "names" (each row's name, "" past the
+            end of that kind's list) and "visible" (for each of the chart's
+            traces, whether it shows).
+    """
+    tables = {"interventional": columns, "conditional": conditional}
+    rows = max(len(table) for table in tables.values())
+    drawn = {name: _swarm_traces(go, table, name == "interventional")
+             for name, table in tables.items()}
+    views = {name: {
+        "names": [_plot_text(column) for column, _ in table] + [""] * (rows - len(table)),
+        "visible": [other == name for other, traces in drawn.items() for _ in traces],
+    } for name, table in tables.items()}
+    ticks = {"tickmode": "array", "tickvals": [-n for n in range(rows)],
+             "ticktext": views["interventional"]["names"], "zeroline": False,
+             "range": [0.6 - rows, 0.6], "automargin": True, "fixedrange": True}
+    chart = _chart(go, config.MODEL_NAMES[kind],
+                   [trace for traces in drawn.values() for trace in traces],
+                   f"chart-shap-{kind}", y_title="", y_ticks=ticks,
+                   x_axis={"title": {"text": SHAP_AXIS}, "zeroline": True, "zerolinewidth": 1,
+                           "zerolinecolor": "#7a7a7a"},
+                   height=_SWARM_ROW * rows + _SWARM_REST,
+                   # The top margin keeps Plotly's buttons off the first row's dots
+                   layout={"margin": {"l": 8, "r": 8, "t": 28, "b": 44}, "hovermode": "closest",
+                           "font": {"color": _INK, "size": 11}})
+    return chart, views
+
+
+def _shap_menu(reg: _Reg) -> str:
+    """
+    The menu that picks which kind of SHAP value the dot charts show, and a line on each kind.
+
+    Args:
+        reg (_Reg): Told of the two lines as views of the menu, so the page's
+            script shows the chosen kind's.
+
+    Returns:
+        str: HTML: the menu, opening on the first of SHAP_KINDS, and each
+            kind's line, all but the first hidden.
+    """
+    options, lines, views = "", "", []
+    for number, (name, label) in enumerate(SHAP_KINDS.items()):
+        div = f"shap-note-{name}"
+        options += (f'<option value="{name}"{" selected" if number == 0 else ""}>'
+                    f"{_esc(label)}</option>")
+        lines += (f'<div id="{div}"{"" if number == 0 else " hidden"}>'
+                  f"{_note(SHAP_NOTES[name])}</div>")
+        views.append({"div": div, "use": [0], "key": [name], "charts": []})
+    reg.panel(["sel-shap"], views)
+    return ('<div class="menus"><span>'
+            f'<label for="sel-shap">{_esc(SHAP_LABEL)}</label>'
+            f'<select id="sel-shap" autocomplete="off">{options}</select></span></div>' + lines)
 
 
 def _shap_row(ctx: _Build, reg: _Reg) -> str:
@@ -3064,44 +3164,55 @@ def _shap_row(ctx: _Build, reg: _Reg) -> str:
 
     Args:
         ctx (_Build): What the build gives every section.
-        reg (_Reg): Told which definition each chart's rows show, so the
-            page's script shows it when the pointer rests on one.
+        reg (_Reg): Told of the menu's lines, and of what each chart shows for
+            each of the menu's choices and which definition each of its rows
+            then has, so the page's script can switch the dots and show a
+            definition when the pointer rests on a row.
 
     Returns:
         str: HTML: a heading, how to read a chart, what the colours mean, the
-            charts and, hidden, each column's definition; one line in their
-            place when the chart library did not load, and "" when no model
-            has SHAP values.
+            menu that picks the kind of SHAP value, the charts and, hidden,
+            each column's definition; one line in their place when the chart
+            library did not load, and "" when no model has SHAP values.
     """
     kinds = _kinds_with(ctx.results, ctx.results.shap)
     if not kinds:
         return ""
     if ctx.go is None:
         return _note(CHARTS_UNAVAILABLE, "warn")
-    charts = "".join(_swarm_chart(ctx.go, kind, ctx.results.shap[kind]) for kind in kinds)
+    menu = _shap_menu(reg)
+    charts = ""
     # These charts sit in no menu's view, so the page must still load Plotly for them
     ctx.drew = True
-    # One hidden box for each column, which every chart with that column shows
+    # One hidden box for each column, which every chart and kind with that column shows
     reshaped = "reshaped_inputs" in ctx.results.changes
     boxes: dict[str, str] = {}
     tips = ""
     for kind in kinds:
-        for name, _ in ctx.results.shap[kind]:
-            if name in boxes:
-                continue
-            boxes[name] = f"tip-{len(boxes)}"
-            lines = "".join(f"<p>{_esc(line)}</p>" for line in _definition(name, reshaped) if line)
-            tips += (f'<div id="{boxes[name]}" class="tip" role="tooltip" hidden>'
-                     f"<strong>{_esc(name)}</strong>{lines}</div>")
-        reg.tips.append({"chart": f"chart-shap-{kind}",
-                         "tips": [boxes[name] for name, _ in ctx.results.shap[kind]]})
+        tables = {"interventional": ctx.results.shap[kind],
+                  "conditional": ctx.results.conditional_shap[kind]}
+        chart, views = _swarm_chart(ctx.go, kind, tables["interventional"], tables["conditional"])
+        charts += chart
+        for view, table in tables.items():
+            for name, _ in table:
+                if name in boxes:
+                    continue
+                boxes[name] = f"tip-{len(boxes)}"
+                lines = "".join(f"<p>{_esc(line)}</p>"
+                                for line in _definition(name, reshaped) if line)
+                tips += (f'<div id="{boxes[name]}" class="tip" role="tooltip" hidden>'
+                         f"<strong>{_esc(name)}</strong>{lines}</div>")
+            # One entry for each of the chart's rows, "" where the row has no column
+            views[view]["tips"] = ([boxes[name] for name, _ in table]
+                                   + [""] * (len(views[view]["names"]) - len(table)))
+        reg.tips.append({"chart": f"chart-shap-{kind}", "select": "sel-shap", "views": views})
     low, high, none = SHAP_COLOURS
     ramp = ", ".join(colour for _, colour in _SWARM_COLOURS)
     key = (f'<div class="key">{_esc(low)}'
            f'<span class="ramp" style="background: linear-gradient(90deg, {ramp})"></span>'
            f'{_esc(high)}<span class="dot" style="background: {_SWARM_EMPTY}"></span>'
            f"{_esc(none)}</div>")
-    return (f"<h3>{_esc(SHAP_HEADING)}</h3>{_note(SHAP_LEAD)}{_note(SHAP_ROWS)}{key}"
+    return (f"<h3>{_esc(SHAP_HEADING)}</h3>{_note(SHAP_LEAD)}{_note(SHAP_ROWS)}{key}{menu}"
             # The columns are counted out here: each chart takes its width when it is
             # drawn, before the ones after it exist
             f'<div class="wide swarms" style="grid-template-columns: '
@@ -3115,13 +3226,13 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
 
     Args:
         ctx (_Build): What the build gives every section.
-        reg (_Reg): Told of the charts' definitions and of the pop-up, for the
-            page's script.
+        reg (_Reg): Told of the charts' menu, their definitions and the pop-up,
+            for the page's script.
 
     Returns:
-        str: HTML for the body: a row of dot charts, one for each model; what
-            the columns, weights and effects are and one table of them; the
-            link to the pop-up with every input column; then, for models that
+        str: HTML for the body: a row of dot charts, one for each model, under
+            the menu that picks the kind of SHAP value; what the columns,
+            weights and effects are and one table of them; the link to the pop-up with every input column; then, for models that
             reshaped their inputs, a table of what each column listed holds;
             or one line saying there is none to show.
     """

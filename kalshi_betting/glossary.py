@@ -521,7 +521,9 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      _MODELS),
     ("SHAP value (push)",
      "How many points one input column added to, or took from, one forecast. For one "
-     "hour, every column's pushes add up to its forecast less the average forecast.",
+     "hour, every column's pushes add up to its forecast less the average forecast. "
+     "The Models page shows two types: interventional changes each column on its "
+     "own, conditional changes it together with the columns that usually move with it.",
      "Shows how each column acts across many hours, not only on average.",
      _MODELS),
 )

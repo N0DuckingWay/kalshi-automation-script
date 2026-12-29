@@ -892,10 +892,14 @@ class TestCharts:
             page = pages[name]
             cfg = _script_config(page)
             assert [panel["selects"] for panel in cfg["panels"]] == [
-                ["sel-from", "sel-rows"], ["sel-months"]]
-            # The By month menu shows one figure's table at a time
+                ["sel-from", "sel-rows"], ["sel-shap"], ["sel-months"]]
+            # The SHAP menu shows the note that says what its choice means
             assert [(v["div"], v["key"], v["use"], v["charts"])
                     for v in cfg["panels"][1]["views"]] == [
+                (f"shap-note-{name}", [name], [0], []) for name in model_page.SHAP_KINDS]
+            # The By month menu shows one figure's table at a time
+            assert [(v["div"], v["key"], v["use"], v["charts"])
+                    for v in cfg["panels"][2]["views"]] == [
                 (f"months-{key}", [key], [0], []) for key in _month_views(page)]
             panel = cfg["panels"][0]
             assert all(f'<select id="{sid}"' in page for sid in panel["selects"])
@@ -1370,11 +1374,19 @@ class TestLowerSections:
         places = [section.index(chart) for chart in charts]
         assert places == sorted(places) and places[-1] < section.index("<table>")
         assert "grid-template-columns: repeat(4, minmax(330px, 1fr))" in section
-        drawn = model_page._swarm_chart(_FakeGo, "logit", results.shap["logit"])
+        drawn, _ = model_page._swarm_chart(_FakeGo, "logit", results.shap["logit"],
+                                           results.conditional_shap["logit"])
         assert drawn.count("chart-shap-logit") == 1
         traces, layout = _FakeGo.last
-        # Two for each column: the hours with a value, coloured by it, and the grey ones without
-        assert len(traces) == 2 * config.MODEL_IMPORTANCE_TOP
+        # Two for each column: the hours with a value, coloured by it, and the grey ones without;
+        # the interventional dots first and shown, then the conditional ones, hidden
+        half = 2 * config.MODEL_IMPORTANCE_TOP
+        assert [trace["visible"] for trace in traces] == [True] * half + [False] * half
+        assert [trace["name"] for trace in traces[half::2]] == [
+            column for column, _ in results.conditional_shap["logit"]]
+        assert traces[half + 1]["x"] == [
+            round(push * 100, 2)
+            for value, push in results.conditional_shap["logit"][0][1] if value is not None]
         name, dots = results.shap["logit"][0]
         grey, coloured = traces[:2]
         assert grey["x"] == [round(dots[2][1] * 100, 2)] and grey["customdata"] == ["n/a"]
@@ -1389,6 +1401,46 @@ class TestLowerSections:
         assert model_page.SHAP_HEADING not in unescape(section) and "chart-shap" not in section
         assert len(_tables(section)) == 2
 
+    def test_the_shap_menu_offers_both_kinds_and_opens_on_interventional(self, pages):
+        section = html.unescape(_section(pages["band"], "inputs"))
+        assert re.findall(r'<option value="(\w+)"( selected)?>([^<]+)</option>', section) == [
+            ("interventional", " selected", "Interventional (each column alone)"),
+            ("conditional", "", "Conditional (columns move together)")]
+        assert '<label for="sel-shap">SHAP type</label>' in section
+        # One line under the menu says what the choice means, the other kind's is hidden
+        assert '<div id="shap-note-interventional"><p class="note">' in section
+        assert '<div id="shap-note-conditional" hidden><p class="note">' in section
+        assert section.index('id="sel-shap"') < section.index('id="chart-shap-')
+        # Still four charts: more would run a browser out of graphics slots
+        assert section.count('id="chart-shap-') == 4
+
+    def test_a_column_with_no_empty_hour_has_one_set_of_dots(self):
+        """The lists the menu switches the dots with count the sets each chart really has."""
+        full, gaps = ((1.0, 0.1), (2.0, -0.1)), ((1.0, 0.1), (None, -0.1))
+        _, views = model_page._swarm_chart(
+            _FakeGo, "logit", (("a", full), ("b", gaps)), (("c", full), ("d", full)))
+        assert views["interventional"]["visible"] == [True] * 3 + [False] * 2
+        assert views["conditional"]["visible"] == [False] * 3 + [True] * 2
+        assert len(_FakeGo.last[0]) == 5
+
+    @pytest.mark.parametrize(("alone", "together"), [(20, 5), (5, 20)])
+    def test_two_kinds_with_different_numbers_of_columns_share_one_charts_rows(self, alone,
+                                                                                together):
+        results = fx.model_results(saved="band")
+        _, views = model_page._swarm_chart(
+            _FakeGo, "logit", results.shap["logit"][:alone],
+            results.conditional_shap["logit"][:together])
+        _, layout = _FakeGo.last
+        # A row for each column of the longer list, in either view; the shorter one ends blank
+        assert layout["yaxis"]["range"] == [0.6 - 20, 0.6]
+        assert layout["yaxis"]["tickvals"] == [-row for row in range(20)]
+        assert layout["height"] == model_page._SWARM_ROW * 20 + model_page._SWARM_REST
+        assert layout["yaxis"]["ticktext"] == views["interventional"]["names"]
+        for name, table, count in (("interventional", results.shap["logit"], alone),
+                                   ("conditional", results.conditional_shap["logit"], together)):
+            assert views[name]["names"] == [
+                column for column, _ in table[:count]] + [""] * (20 - count)
+
     def test_every_row_of_every_dot_chart_has_its_columns_definition(self, tmp_path):
         results = fx.model_results(saved="band")
         results.changes = ("reshaped_inputs",)
@@ -1399,24 +1451,39 @@ class TestLowerSections:
         # A column with no definition, and one that two charts show
         results.shap["logit"] = (("not_a_column", dots), *results.shap["logit"][1:])
         results.shap["neural_network"] += (("gap_days", dots),)
+        # The conditional list has columns of its own, one of them in no other list
+        back = names[::-1]
+        results.conditional_shap = {
+            kind: tuple((name, dots) for name in back[place * 15:place * 15 + 15])
+            for place, kind in enumerate(config.MODEL_KINDS)}
+        results.conditional_shap["logit"] += (("only_together", dots),)
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
         boxes = {box: [html.unescape(line) for line in re.findall(
                      r"<(?:strong|p)>(.*?)</(?:strong|p)>", inner)]
                  for box, inner in re.findall(
                      r'<div id="(tip-\d+)" class="tip" role="tooltip" hidden>(.*?)</div>', page)}
-        told = {entry["chart"]: [boxes[box] for box in entry["tips"]]
-                for entry in _script_config(page)["tips"]}
+        told = {entry["chart"]: entry["views"] for entry in _script_config(page)["tips"]}
         for kind in config.MODEL_KINDS:
-            expected = []
-            for name, _ in results.shap[kind]:
-                what, formula = input_definitions.DEFINITIONS.get(name, ("", ""))
-                expected.append([name, *([what] if what else []),
-                                 *([f"Formula: {formula}"] if formula else [])])
-            assert told[f"chart-shap-{kind}"] == expected
-        assert told["chart-shap-logit"][0] == ["not_a_column"]
-        # One box a column, however many charts show it
-        assert len(boxes) == len({name for kind in results.shap for name, _ in results.shap[kind]})
+            tables = {"interventional": results.shap[kind],
+                      "conditional": results.conditional_shap[kind]}
+            rows = max(len(table) for table in tables.values())
+            for view, table in tables.items():
+                expected = []
+                for name, _ in table:
+                    what, formula = input_definitions.DEFINITIONS.get(name, ("", ""))
+                    expected.append([name, *([what] if what else []),
+                                     *([f"Formula: {formula}"] if formula else [])])
+                tips = told[f"chart-shap-{kind}"][view]["tips"]
+                # A row past the end of this list has no column, so no box
+                assert tips[len(table):] == [""] * (rows - len(table))
+                assert [boxes[box] for box in tips[:len(table)]] == expected
+        first = told["chart-shap-logit"]
+        assert boxes[first["interventional"]["tips"][0]] == ["not_a_column"]
+        assert ["only_together"] in boxes.values()
+        # One box a column, however many charts and lists show it
+        assert len(boxes) == len({name for table in (results.shap, results.conditional_shap)
+                                  for columns in table.values() for name, _ in columns})
 
     def test_dots_with_the_same_push_are_spread_and_shades_run_low_to_high(self):
         heights = model_page._swarm_heights([1.0] * 41 + [5.0], 0.5)
@@ -1841,6 +1908,7 @@ class TestLowerSections:
         results.importance["logit"] = ((_HOSTILE, 0.5), *results.importance["logit"][1:])
         results.input_effects["logit"] = ((_HOSTILE, 0.5, 0.1, 0.1),)
         results.shap["logit"] = ((_HOSTILE, ((1.0, 0.1),)),)
+        results.conditional_shap["logit"] = ((f"{_HOSTILE} together", ((1.0, 0.1),)),)
         results.not_trained = dict.fromkeys(results.not_trained, _HOSTILE)
         kind, _file, digest, trained_at, through = results.final_models[0]
         results.final_models = ((kind, _HOSTILE, digest, trained_at, through),
@@ -1853,6 +1921,10 @@ class TestLowerSections:
         assert page.count("<script") == page.count("</script>")
         shown = "&lt;script&gt;alert(1)&lt;/script&gt;"
         assert shown in _section(page, "inputs")
+        # The names the menu hands the chart library are escaped as well
+        views = next(entry["views"] for entry in _script_config(page)["tips"]
+                     if entry["chart"] == "chart-shap-logit")
+        assert views["conditional"]["names"][0] == model_page._plot_text(f"{_HOSTILE} together")
         notes = _section(page, "notes")
         assert notes.count(shown) == 1 + 2
         assert [row[1].text for row in _tables(notes)[0][1:2]] == [_HOSTILE]
@@ -1915,8 +1987,8 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
 
     Returns:
         dict: The snapshots the steps took, by name: {"hidden": {id: bool}, "resized": [id],
-            "open": [id], "sorted": {id: direction}, "rows": {id: rows},
-            "placed": {id: [left, top]}}.
+            "updates": [[id, visible, row names]], "open": [id], "sorted": {id: direction},
+            "rows": {id: rows}, "placed": {id: [left, top]}}.
     """
     runtime = _js_runtime()
     if runtime is None:
@@ -1961,6 +2033,43 @@ def _shown(snapshot: dict, kind: str) -> list[str]:
     """The ids of the shown (not hidden) view or charts blocks in a snapshot."""
     return sorted(i for i, hidden in snapshot["hidden"].items()
                   if i.startswith(f"{kind}-") and not hidden)
+
+
+def _tips_shown(snapshot: dict) -> list[str]:
+    """The ids of the column definitions showing in a snapshot."""
+    return [i for i, hidden in snapshot["hidden"].items() if i.startswith("tip-") and not hidden]
+
+
+def _switched(page: str, results, view: str) -> list:
+    """
+    What choosing one SHAP kind should ask the chart library to do to each chart.
+
+    Read from the figures and the results, not from what the script was given:
+    a chart's sets of dots come interventional first (drawn shown), then
+    conditional (drawn hidden).
+
+    Args:
+        page (str): The page's HTML.
+        results: The made-up results the page was built from.
+        view (str): "interventional" or "conditional".
+
+    Returns:
+        list: [chart id, which sets of dots show, the row names] for each chart.
+    """
+    table = results.shap if view == "interventional" else results.conditional_shap
+    found = []
+    for kind in config.MODEL_KINDS:
+        traces, _ = _figure(page, f"chart-shap-{kind}")
+        found.append([f"chart-shap-{kind}",
+                      [trace["visible"] is (view == "interventional") for trace in traces],
+                      [column for column, _ in table[kind]]])
+    return found
+
+
+def _definition_box(page: str, name: str) -> str:
+    """The id of the hidden box that explains one column."""
+    return re.search(rf'<div id="(tip-\d+)" class="tip" role="tooltip" hidden>'
+                     rf"<strong>{re.escape(name)}</strong>", page).group(1)
 
 
 class TestScript:
@@ -2037,7 +2146,8 @@ class TestScript:
 
     def test_a_chart_row_under_the_pointer_shows_its_definition(self, tmp_path, pages):
         """On the row's name, a dot or the empty space alike: only how high the pointer is counts."""
-        boxes = {chart["chart"]: chart["tips"] for chart in _script_config(pages["band"])["tips"]}
+        boxes = {chart["chart"]: chart["views"]["interventional"]["tips"]
+                 for chart in _script_config(pages["band"])["tips"]}
         chart = "chart-shap-xgboost"
         tips, high = boxes[chart], 400 / config.MODEL_IMPORTANCE_TOP
         assert len(tips) == config.MODEL_IMPORTANCE_TOP
@@ -2066,6 +2176,67 @@ class TestScript:
         # Under its row, or above it where the window (700 pixels high) ends too soon
         assert snaps["row0"]["placed"][tips[0]] == ["100px", f"{200 + 1.1 * high + 14:g}px"]
         assert snaps["row19"]["placed"][tips[19]] == ["100px", f"{200 + 19.1 * high - 14 - 120:g}px"]
+
+    def test_the_menu_switches_dots_names_and_definitions(self, tmp_path, pages):
+        page, results = pages["band"], fx.model_results(saved="band")
+        chart = "chart-shap-logit"
+        # The first row's middle: the harness's plot is 400 pixels high, from 200 down
+        first = 200 + 0.6 * 400 / config.MODEL_IMPORTANCE_TOP
+        snaps = _run_page_script(tmp_path, page, [
+            ["snap", "start"], ["move", chart, first], ["snap", "alone"],
+            ["choose", "sel-shap", "conditional"], ["snap", "switched"],
+            ["move", chart, first], ["snap", "together"],
+            ["choose", "sel-shap", "interventional"], ["snap", "back"],
+            ["move", chart, first], ["snap", "alone again"]])
+        # The page opens as it was drawn, with nothing to redo
+        assert snaps["start"]["updates"] == []
+        assert snaps["switched"]["updates"] == _switched(page, results, "conditional")
+        assert snaps["back"]["updates"] == _switched(page, results, "interventional")
+        # A definition up when the menu changes is put away
+        assert _tips_shown(snaps["switched"]) == [] and _tips_shown(snaps["back"]) == []
+        alone = _definition_box(page, results.shap["logit"][0][0])
+        together = _definition_box(page, results.conditional_shap["logit"][0][0])
+        assert alone != together
+        assert _tips_shown(snaps["alone"]) == [alone] == _tips_shown(snaps["alone again"])
+        assert _tips_shown(snaps["together"]) == [together]
+        assert [snaps["switched"]["hidden"][f"shap-note-{name}"]
+                for name in model_page.SHAP_KINDS] == [True, False]
+        assert [snaps["back"]["hidden"][f"shap-note-{name}"]
+                for name in model_page.SHAP_KINDS] == [False, True]
+
+    def test_a_kept_menu_choice_is_applied_when_the_page_opens(self, tmp_path, pages):
+        page, results = pages["band"], fx.model_results(saved="band")
+        first = 200 + 0.6 * 400 / config.MODEL_IMPORTANCE_TOP
+        snaps = _run_page_script(tmp_path, page, [
+            ["snap", "start"], ["move", "chart-shap-logit", first], ["snap", "pointed"]],
+            values={"sel-shap": "conditional"})
+        assert snaps["start"]["updates"] == _switched(page, results, "conditional")
+        assert [snaps["start"]["hidden"][f"shap-note-{name}"]
+                for name in model_page.SHAP_KINDS] == [True, False]
+        assert _tips_shown(snaps["pointed"]) == [
+            _definition_box(page, results.conditional_shap["logit"][0][0])]
+
+    def test_a_row_the_shorter_list_does_not_reach_has_no_definition(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.conditional_shap = {kind: columns[:5]
+                                    for kind, columns in results.conditional_shap.items()}
+        page = _build(tmp_path / "x.html", results)
+        high, chart = 400 / config.MODEL_IMPORTANCE_TOP, "chart-shap-logit"
+        fifth, sixth = (200 + (row + 0.6) * high for row in (4, 5))
+        snaps = _run_page_script(tmp_path, page, [
+            ["move", chart, sixth], ["snap", "alone"], ["choose", "sel-shap", "conditional"],
+            ["move", chart, fifth], ["snap", "last"], ["move", chart, sixth], ["snap", "past"]])
+        assert _tips_shown(snaps["alone"]) == [
+            _definition_box(page, results.shap["logit"][5][0])]
+        assert _tips_shown(snaps["last"]) == [
+            _definition_box(page, results.conditional_shap["logit"][4][0])]
+        assert _tips_shown(snaps["past"]) == []
+
+    def test_without_the_chart_library_the_menu_does_no_harm(self, tmp_path, pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [
+            ["choose", "sel-shap", "conditional"], ["snap", "after"]], plotly=False)
+        assert snaps["after"]["updates"] == []
+        assert not snaps["after"]["hidden"]["shap-note-conditional"]
 
     def test_with_no_chart_library_there_is_no_row_to_point_at(self, tmp_path, pages):
         snaps = _run_page_script(tmp_path, pages["band"], [
