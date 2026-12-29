@@ -291,6 +291,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 - `run_backtest`: one run at one setting
 - `_prepare_candidates`: downloads the data and finds the pairs, once for every setting
 - `_search_settled_pairs` and `_extract_pairs`: the pair search. `potential_pairs` shares it for the pair database
+- `_links_past_the_pair_limit`: the contracts a day too far apart to pair, which one model input compares prices with. For the pair database alone
 - `_entries_for_band` and `_find_entry`: the Mondays each pair may be bought on
 - `_simulate_at_discount`: one simulation, day by day, with its purchases, sales, trims and payouts
 - `_size_trade`: sizes one trade over a modeled book, through `scanner._enrich_pair` and `strategy.compute_trade`

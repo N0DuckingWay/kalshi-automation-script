@@ -61,6 +61,7 @@ Notes:
 """
 import ast
 import copy
+import dataclasses
 import gc
 import hashlib
 import io
@@ -76,7 +77,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from kalshi_betting import backtester, config, historical, market_details, pair_db, scanner
+from kalshi_betting import backtest, backtester, config, historical, market_details, pair_db, scanner
 
 # A Thursday: the first entry checkpoint after it is Monday 5 January 2026
 _START = date(2026, 1, 1)
@@ -899,7 +900,7 @@ def _rain_pair() -> list[dict]:
 
 def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataSummary:
     """
-    Build a pair database from a list through pair_db.write_pair_data, with the list's four fields.
+    Build a pair database from a list through pair_db.write_pair_data, with the list's six fields.
 
     Args:
         listed (backtester.PotentialPairList): The list.
@@ -910,6 +911,7 @@ def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataS
     """
     return pair_db.write_pair_data(
         listed.pairs, listed.candles_for, trades_for=listed.trades_for,
+        later_links=listed.later_links,
         series_categories={"KXRAINA": ("Climate and Weather", ("Rain",)),
                            "KXRAINB": ("Climate and Weather", ("Rain",))},
         data_through=listed.data_through, out=out, provenance=listed.provenance)
@@ -1387,9 +1389,9 @@ class TestLaterDeadlinesLiveAndStored:
         """
         listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
         left_out = dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0)
-        ordered = pair_db._ordered_pairs(list(listed.pairs), left_out)
+        ordered = pair_db._ordered_pairs([*listed.pairs, *listed.later_links], left_out)
         # Gathered long after every deadline, so none is left out as too recent
-        later = pair_db._later_deadlines(ordered, date(2027, 1, 1))
+        later = pair_db._later_deadlines(ordered, date(2027, 6, 1))
         return {ticker: [(leg.ticker, leg.stated_deadline) for leg in legs]
                 for ticker, legs in later.items()}
 
@@ -1431,7 +1433,43 @@ class TestLaterDeadlinesLiveAndStored:
         one_event = sum(events[a] == events[b] for a, b in pairs)
         assert len(pairs) - one_event > 20 and (one_event > 0) is ladders
 
-    def test_the_order_and_the_thirty_day_limit(self):
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize("ladders", [True, False])
+    def test_both_find_the_same_contracts_a_month_apart(self, monkeypatch, db_start, seed,
+                                                        ladders):
+        # Deadlines on the last day of each month and beside it, so many are
+        # 30, 31 or 32 days apart, on one event, on two events of one series
+        # and on two series
+        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        rng = random.Random(seed)
+        days = [date(2026, 1, 30), date(2026, 1, 31), date(2026, 3, 1), date(2026, 3, 2),
+                date(2026, 3, 31), date(2026, 4, 1), date(2026, 4, 30), date(2026, 5, 1),
+                date(2026, 5, 31), date(2026, 6, 1)]
+        records = []
+        for i in range(60):
+            day = rng.choice(days)
+            records.append(_record(
+                f"M{seed}-{i}", f"KX{rng.choice('AB')}SER-{rng.randint(1, 3)}",
+                f"Will X happen by {day:%B} {day.day}, 2026?",
+                event_title=rng.choice(["X", "X in 2026"]),
+                close_time=f"{day.isoformat()}T12:00:00Z"))
+        _Served(monkeypatch, records)
+        stored = self._stored(records)
+        live = self._live(records)
+        # The database compares with a later contract only for one that is
+        # contract B or A of some pair, the only ones it ever looks up
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        paired = {leg.ticker for pair in listed.pairs for leg in (pair.leg_1, pair.leg_2)}
+        assert {t: found for t, found in live.items() if t in paired} == stored
+        stated = {leg.ticker: leg.stated_deadline
+                  for pair in (*listed.pairs, *listed.later_links)
+                  for leg in (pair.leg_1, pair.leg_2)}
+        gaps = {(day - stated[ticker]).days for ticker, later in stored.items()
+                for _other, day in later}
+        assert {30, 31} <= gaps and max(gaps) == config.LATER_DEADLINE_MAX_GAP_DAYS == 31
+
+    def test_the_order_and_the_thirty_one_day_limit(self):
         def market(ticker, day, event=None):
             """A market of the Alice question at one deadline."""
             return SimpleNamespace(ticker=ticker, event_ticker=event or f"KX{ticker}-1",
@@ -1439,16 +1477,171 @@ class TestLaterDeadlinesLiveAndStored:
                                    _event_title="ALICE")
 
         first = market("A", "March 1")
-        others = [market("TOOFAR", "April 1"), market("Z", "March 20"), market("M", "March 31"),
+        others = [market("TOOFAR", "April 2"), market("N31", "April 1"),
+                  market("Z", "March 20"), market("M", "March 31"),
                   market("Y", "March 20"), market("SAME", "March 1"),
                   market("EARLIER", "February 20")]
         unread = SimpleNamespace(ticker="N", event_ticker="KXN-1", subtitle="",
                                  title="Will Alice resign soon?", _event_title="ALICE")
         groups = scanner.markets_by_question([*others, unread, first])
         assert [(m.ticker, day) for m, day in scanner.same_question_later(first, groups)] == [
-            ("Y", date(2026, 3, 20)), ("Z", date(2026, 3, 20)), ("M", date(2026, 3, 31))]
+            ("Y", date(2026, 3, 20)), ("Z", date(2026, 3, 20)), ("M", date(2026, 3, 31)),
+            ("N31", date(2026, 4, 1))]
         assert scanner.same_question_later(unread, groups) == []
         assert scanner.same_question_later(first, {}) == []
+
+
+class TestALaterDeadlineThirtyOneDaysOn:
+    """A contract 31 days after contract B is compared with, and is never a pair of its own."""
+
+    @staticmethod
+    def _records(third: str = "2026-05-01", closes: str | None = None) -> list[dict]:
+        """
+        Three rain markets on three series: 1 March, 31 March and a third day.
+
+        Args:
+            third (str): The third one's stated deadline, as YYYY-MM-DD.
+            closes (str | None): The day it closes on; its deadline by default.
+
+        Returns:
+            list[dict]: The records, all open from 1 February 2026.
+        """
+        def rain(ticker, series, day, closed):
+            """One rain market by its ticker, series, deadline and closing day."""
+            return _record(ticker, f"{series}-1", f"Will it rain by {day:%B} {day.day}, 2026?",
+                           open_time="2026-02-01T00:00:00Z",
+                           close_time=f"{closed}T12:00:00Z")
+
+        last = date.fromisoformat(third)
+        return [rain("RA", "KXRAINA", date(2026, 3, 1), "2026-03-01"),
+                rain("RB", "KXRAINB", date(2026, 3, 31), "2026-03-31"),
+                rain("RC", "KXRAINC", last, closes or third)]
+
+    def _listed(self, monkeypatch, records):
+        """
+        Build the pair database's list for some records, recording what is read.
+
+        Args:
+            monkeypatch: pytest's patcher.
+            records (list[dict]): The settled markets.
+
+        Returns:
+            tuple: The list, the stubbed reads, and the tickers whose trades
+                were asked for.
+        """
+        served = _Served(monkeypatch, records, candles={m["ticker"]: _candles(m)
+                                                        for m in records})
+        asked: list[str] = []
+        monkeypatch.setattr(backtester, "_fill_trades_cache",
+                            lambda client, settled: asked.extend(settled) or 0)
+        return (backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True),
+                served, sorted(asked))
+
+    def test_it_reaches_the_database_and_is_no_pair(self, monkeypatch, tmp_path, db_start):
+        listed, served, asked = self._listed(monkeypatch, self._records())
+        assert _pair_tickers(listed.pairs) == [frozenset({"RA", "RB"})]
+        assert [(link.leg_1.ticker, link.leg_2.ticker) for link in listed.later_links] == [
+            ("RB", "RC")]
+        # Its prices are read, and its trades are not: nothing reads those
+        assert {ticker for ticker, *_ in served.candle_calls} == {"RA", "RB", "RC"}
+        assert asked == ["RA", "RB"]
+        # Gathered 14 days or more after the third deadline, so it counts
+        path = tmp_path / "db.sqlite"
+        _write(dataclasses.replace(listed, data_through=date(2026, 5, 20)), path)
+        conn = pair_db.open_read_only(path)
+        try:
+            assert conn.execute("SELECT ticker_a, ticker_b, gap_days FROM pairs").fetchall() == [
+                ("RA", "RB", 30)]
+            assert conn.execute("SELECT ticker FROM contracts ORDER BY ticker").fetchall() == [
+                ("RA",), ("RB",)]
+            filled, = conn.execute("SELECT COUNT(gap_over_neighbour_pace) "
+                                   "FROM snapshots").fetchone()
+        finally:
+            conn.close()
+        assert filled > 0
+
+    def test_it_waits_for_its_own_deadline_like_any_other(self, monkeypatch, tmp_path, db_start):
+        # 13 days after the third deadline is a day too soon: a contract in the
+        # database that early may be there only because its event happened
+        listed, _served, _asked = self._listed(monkeypatch, self._records())
+        path = tmp_path / "db.sqlite"
+        _write(dataclasses.replace(listed, data_through=date(2026, 5, 14)), path)
+        conn = pair_db.open_read_only(path)
+        try:
+            filled, = conn.execute("SELECT COUNT(gap_over_neighbour_pace) "
+                                   "FROM snapshots").fetchone()
+        finally:
+            conn.close()
+        assert filled == 0
+
+    @pytest.mark.parametrize(("third", "closes", "links"), [
+        ("2026-04-30", None, 0),          # 30 days on: a pair of its own already
+        ("2026-05-01", None, 1),          # 31 days
+        ("2026-05-02", None, 0),          # 32 days: too far
+        ("2026-05-01", "2026-05-02", 1),  # closed 32 days after contract B
+        ("2026-05-01", "2026-05-03", 0),  # closed 33 days after it
+    ])
+    def test_the_limit(self, monkeypatch, db_start, third, closes, links):
+        listed, _served, _asked = self._listed(monkeypatch, self._records(third, closes))
+        assert len(listed.later_links) == links
+        assert len(listed.pairs) == (2 if third == "2026-04-30" else 1)
+
+    def test_a_contract_in_no_pair_is_given_none(self, monkeypatch, db_start):
+        # Without the 1 March market nothing is a pair, so nothing is compared
+        listed, served, _asked = self._listed(monkeypatch, self._records()[1:])
+        assert (listed.pairs, listed.later_links) == ((), ())
+        assert served.candle_calls == []
+
+    def test_a_contract_in_no_pair_is_given_none_beside_one_that_is(self, monkeypatch, db_start):
+        # RX shares the question and is 31 days before RY, but closed so much
+        # earlier than every other market that it is in no pair
+        def rain(ticker, day, closed):
+            """One rain market on a series of its own, by its deadline and closing day."""
+            return _record(ticker, f"KX{ticker}-1", f"Will it rain by {day:%B} {day.day}, 2026?",
+                           open_time="2026-01-02T00:00:00Z", close_time=f"{closed}T12:00:00Z")
+
+        records = [rain("RX", date(2026, 3, 31), "2026-03-30"),
+                   rain("RY", date(2026, 5, 1), "2026-05-01"),
+                   rain("RZ", date(2026, 5, 20), "2026-05-20")]
+        listed, _served, _asked = self._listed(monkeypatch, records)
+        assert _pair_tickers(listed.pairs) == [frozenset({"RY", "RZ"})]
+        assert listed.later_links == ()
+
+    def test_missing_candles_of_a_compared_contract_never_stop_a_rebuild(self, monkeypatch,
+                                                                         db_start):
+        # RC is in no pair, so a rebuild that got no candles for it loses no
+        # pair: only the pairs' own contracts count as failures
+        records = self._records()
+        _Served(monkeypatch, records, candles={m["ticker"]: _candles(m) for m in records[:2]})
+        monkeypatch.setattr(backtester, "_fill_trades_cache", lambda client, settled: 0)
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        assert [link.leg_2.ticker for link in listed.later_links] == ["RC"]
+        assert listed.candles_for("RC") is None
+        assert listed.provenance["candle_fill_failures"] == 0
+        assert backtest._unbuildable_reason(listed) is None
+
+    def test_a_compared_contract_is_checked_like_any_other(self, monkeypatch, tmp_path,
+                                                           db_start):
+        listed, _served, _asked = self._listed(monkeypatch, self._records())
+        [link] = listed.later_links
+        ready = dataclasses.replace(listed, data_through=date(2026, 5, 20))
+        # Settled after the data was gathered: a broken record, so no database
+        broken = dataclasses.replace(link, leg_2=dataclasses.replace(
+            link.leg_2, settlement_ts=_ts("2026-06-01T00:00:00Z")))
+        with pytest.raises(pair_db.PairDataError, match="RC's settlement_ts"):
+            _write(dataclasses.replace(ready, later_links=(broken,)), tmp_path / "a.sqlite")
+        # One the writer cannot use is passed over, and is no pair left out
+        unusable = dataclasses.replace(link, leg_2=dataclasses.replace(link.leg_2, result=""))
+        summary = _write(dataclasses.replace(ready, later_links=(unusable,)),
+                         tmp_path / "b.sqlite")
+        assert summary.pairs == 1 and set(summary.left_out.values()) == {0}
+
+    def test_the_pair_limit_is_still_thirty_days(self):
+        # The wider limit is for one model input; what may be bought is not wider
+        assert config.MAX_DEADLINE_GAP_DAYS == 30
+        assert config.LATER_DEADLINE_MAX_GAP_DAYS == config.MAX_DEADLINE_GAP_DAYS + 1
+        assert scanner.cross_event_deadline_check(
+            date(2026, 3, 31), date(2026, 5, 1), True) == scanner.REFUSED_STATED_GAP
 
 
 class TestTheLogLines:

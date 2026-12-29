@@ -50,6 +50,7 @@ Each table gives the value in force, what it is, and the function to read it thr
 | `MIN_PRICE_DIFF_SHORT_GAP`, `MIN_PRICE_DIFF_LONG_GAP` | 0.15, 0.30 | The tiered entry floors, in dollars. Read through `min_price_diff_for_gap`; live code reaches it only through `live_time_series_floor` |
 | `SHORT_DEADLINE_GAP_DAYS` | 15 | The longest gap between deadlines that takes the lower floor |
 | `MAX_DEADLINE_GAP_DAYS` | 30 | The longest gap between deadlines a pair may have |
+| `LATER_DEADLINE_MAX_GAP_DAYS` | 31 | `MAX_DEADLINE_GAP_DAYS` + 1: how long after contract B's deadline the one it is compared with may be. For one model input; it decides no pair |
 | `TIME_SERIES_TIER_FLOORS` | `False` | config.py's own value of the tiered-floors toggle |
 | `TIME_SERIES_SPREAD_BAND` | (0.0, 0.5) | config.py's own value of the band on `pB − pA` |
 | `BACKTEST_DEFAULT_SPREAD_BAND` | (0.0, 1.0) | The backtest's band, which is no band. Read through `time_series_spread_band` |

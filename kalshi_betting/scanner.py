@@ -229,6 +229,7 @@ from .config import (
     HELD_PAIR_CLOSE_GAP_SECONDS,
     HISTORICAL_FILLS_PATH,
     INCLUDE_MVE_MARKETS,
+    LATER_DEADLINE_MAX_GAP_DAYS,
     MARKET_PAGE_SIZE,
     MAX_ACTIVE_PRICE_DOLLARS,
     MAX_DEADLINE_GAP_DAYS,
@@ -4919,13 +4920,14 @@ def same_question_later(market: Any, by_question: Mapping[str, list]) -> list[tu
     Live model scoring asks it for a pair's contract B, to compare the pair's
     price gap with the days after B's deadline (model_live.build_row,
     pair_features' gap_over_neighbour_pace). The answer must be the contracts
-    the pair database holds for the same B (pair_db._later_deadlines): those B
-    makes a pair with as the earlier contract. So it applies the wording tests
-    backtester._extract_pairs applies to such a pair, and no price test: two
-    different "by <date>" deadlines, both stated days read, the other one
-    later by at most MAX_DEADLINE_GAP_DAYS days, never two events of one
-    series that share an event title, and two deadlines of one event only
-    while TIME_SERIES_SAME_EVENT_LADDERS is on.
+    the pair database compares the same B with (pair_db._later_deadlines). So
+    it applies the wording tests backtester._extract_pairs applies to a pair,
+    and no price test: two different "by <date>" deadlines, both stated days
+    read, never two events of one series that share an event title, and two
+    deadlines of one event only while TIME_SERIES_SAME_EVENT_LADDERS is on.
+    The other deadline may be up to LATER_DEADLINE_MAX_GAP_DAYS days later,
+    one more than a pair may have, so a contract it finds is not always one
+    the bot could buy together with B; it is only compared with.
 
     Args:
         market (Any): The market (contract B).
@@ -4950,7 +4952,8 @@ def same_question_later(market: Any, by_question: Mapping[str, list]) -> list[tu
         # (whether the other states the earlier day, the days between them);
         # SAME_DAY for one day; None when either day cannot be read
         order = same_event_ladder(deadline, other_deadline)
-        if order is None or order is SAME_DAY or order[0] or order[1] > MAX_DEADLINE_GAP_DAYS:
+        if (order is None or order is SAME_DAY or order[0]
+                or order[1] > LATER_DEADLINE_MAX_GAP_DAYS):
             continue
         if other.event_ticker == market.event_ticker:
             if not TIME_SERIES_SAME_EVENT_LADDERS or not market.event_ticker:

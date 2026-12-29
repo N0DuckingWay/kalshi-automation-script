@@ -217,7 +217,7 @@ META_KEYS: dict[str, str] = {
                "wording test and share one question and outcome label."),
     "potential_pairs": ("How many potential pairs the list the database was built from "
                         "held, before the writer left any out."),
-    "candle_fill_failures": ("How many of that list's contracts got no hourly candles "
+    "candle_fill_failures": ("How many of the contracts in that list's pairs got no hourly candles "
                              "when the candle cache was filled: none were served, or "
                              "the contract has no close time to end a request at."),
     "peak_memory_mib": (
@@ -1265,9 +1265,10 @@ def _later_deadlines(ordered: list[_OrderedPair], data_through: date
     """
     List, for each contract B, the contracts asking its question at later deadlines.
 
-    They are the contracts B itself makes a pair with as the earlier one, so
-    the pairing rules are the ones a live run applies when it looks for the
-    same contracts (scanner.same_question_later).
+    They are the contracts B itself makes a pair with as the earlier one, and
+    those it would but for being up to config.LATER_DEADLINE_MAX_GAP_DAYS days
+    later (the later links), so the rules are the ones a live run applies when
+    it looks for the same contracts (scanner.same_question_later).
 
     Only contracts whose stated deadline was at least
     config.MODEL_LABEL_SETTLE_DAYS days before the data was gathered are
@@ -1276,7 +1277,8 @@ def _later_deadlines(ordered: list[_OrderedPair], data_through: date
     happened, so whether it was listed would tell a model how the pair ended.
 
     Args:
-        ordered (list[_OrderedPair]): The pairs to be stored (_ordered_pairs).
+        ordered (list[_OrderedPair]): The pairs to be stored and the later
+            links, both through _ordered_pairs.
         data_through (date): The UTC day the market data was gathered.
 
     Returns:
@@ -1974,6 +1976,7 @@ def _checked_size(name: str) -> int:
 def write_pair_data(pairs: Iterable[PotentialPair],
                     candles_for: Callable[[str], list[dict] | None], *,
                     trades_for: Callable[[str], list[tuple] | None],
+                    later_links: Iterable[PotentialPair],
                     series_categories: Mapping[str, tuple[str, tuple[str, ...]]],
                     data_through: date, out: Path,
                     provenance: Mapping[str, str | int],
@@ -2035,6 +2038,11 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             Reads one contract's cached trades by ticker, the tuples
             market_details.load_market_trades gives; None when they are not
             known in full, which leaves that contract's net buying empty.
+        later_links (Iterable[PotentialPair]): Keyword-only. Two contracts
+            each, leg_2 stating a deadline too far after leg_1's for a pair
+            but near enough for gap_over_neighbour_pace to compare with
+            (backtester._links_past_the_pair_limit). None is stored or
+            counted as a pair; leg_2's candles are read through candles_for.
         series_categories (Mapping[str, tuple[str, tuple[str, ...]]]):
             historical.load_series_categories' mapping, series ticker to
             (category, tags), "" for no category.
@@ -2052,8 +2060,8 @@ def write_pair_data(pairs: Iterable[PotentialPair],
 
     Raises:
         ValueError: Before anything is written, if an argument is not of
-            its kind, a mistake in the call itself: a pair that is not a
-            PotentialPair, provenance with other keys or values, a
+            its kind, a mistake in the call itself: a pair or a later link
+            that is not a PotentialPair, provenance with other keys or values, a
             data_through that is not exactly a date, a series_categories
             that is not a mapping, a min_pairs that is not None or a whole
             number of 0 or more, or a size in config.py below 1.
@@ -2077,8 +2085,8 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     """
     started = time.monotonic()
     target = Path(out)
-    listed = list(pairs)
-    for pair in listed:
+    listed, links = list(pairs), list(later_links)
+    for pair in (*listed, *links):
         if not isinstance(pair, PotentialPair):
             raise ValueError(f"every pair must be a PotentialPair, not {type(pair).__name__}")
     if type(data_through) is not date:
@@ -2090,13 +2098,16 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         raise ValueError(f"min_pairs must be None or a whole number of 0 or more, not "
                          f"{min_pairs!r}")
     provenance_text = _checked_provenance(provenance)
-    _refuse_unsound_records(listed, data_through)
+    _refuse_unsound_records([*listed, *links], data_through)
     cache_size = _checked_size("PAIR_DATA_LEG_CACHE_SIZE")
     _checked_size("PAIR_DATA_INSERT_BATCH_ROWS")
     logging.info("Pair database: building %s from %d potential pairs", target, len(listed))
 
     left_out = dict.fromkeys(LEFT_OUT_KEYS, 0)
     ordered = _ordered_pairs(listed, left_out)
+    # The same checks on the later links, whose refusals are counted nowhere:
+    # the meta table's counts are of pairs
+    compared = _ordered_pairs(links, dict.fromkeys(LEFT_OUT_KEYS, 0))
     # Reported in the last line: no row of such a contract's pairs is from
     # after its settlement (_rows_end_ts)
     late_closes = _closes_after_settlement(listed)
@@ -2122,7 +2133,7 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             conn, ordered,
             _RecentlyRead(functools.partial(_read_candles, candles_for), cache_size),
             _RecentlyRead(functools.partial(_read_trades, trades_for), cache_size),
-            _later_deadlines(ordered, data_through), series_categories, left_out)
+            _later_deadlines([*ordered, *compared], data_through), series_categories, left_out)
         conn.commit()
         # Every pair is written, so the count is final: a build that lost
         # too many of the old file's pairs stops here, and the handler below

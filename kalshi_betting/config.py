@@ -337,6 +337,20 @@ PAID_OUT_CLOSE_MAX_DAYS = 1
 # land between the deadlines for the trade to dispute the market's number.
 MAX_DEADLINE_GAP_DAYS         = 30
 
+# How many days after contract B's deadline contract C's may be, C being the
+# contract asking the same question at the next later deadline. One model
+# input, gap_over_neighbour_pace, compares a pair's price gap with the days
+# from B's deadline to C's. One day more than a pair may have, because a month
+# can have 31 days: in a ladder with a deadline at the end of each month, a
+# limit of 30 would leave that input empty for every B followed by such a
+# month. It decides no pair: what the bot may buy, and what the pair database
+# stores, stays within MAX_DEADLINE_GAP_DAYS. A live run applies it in
+# scanner.same_question_later and the pair database's list in
+# backtester._links_past_the_pair_limit, so both compare with the same
+# contract. A change to it changes that input's stored values, so it needs a
+# new PAIR_DATA_FORMAT and models trained again
+LATER_DEADLINE_MAX_GAP_DAYS   = MAX_DEADLINE_GAP_DAYS + 1
+
 # The three groups of days between a pair's two deadlines, as inclusive
 # (first, last) day counts, that K by days measures one k for each of
 # (KByDays) and the backtest's k report counts its candidates in
@@ -1621,7 +1635,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v4"
+PAIR_DATA_FORMAT = "pair-data-v6"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and

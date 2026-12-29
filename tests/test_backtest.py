@@ -2365,7 +2365,7 @@ def _empty_list(**provenance) -> backtester.PotentialPairList:
     Returns:
         backtester.PotentialPairList: The list.
     """
-    return backtester.PotentialPairList(pairs=(), candles_for=lambda ticker: None,
+    return backtester.PotentialPairList(pairs=(), later_links=(), candles_for=lambda ticker: None,
                                         trades_for=lambda ticker: None,
                                         provenance=provenance, data_through=date(2026, 3, 6))
 
@@ -2493,7 +2493,7 @@ class TestRefreshPairData:
                 ticker (str): A contract's ticker.
             """
 
-        listed = backtester.PotentialPairList(pairs=pairs, candles_for=candles_for,
+        listed = backtester.PotentialPairList(pairs=pairs, later_links=(), candles_for=candles_for,
                                               trades_for=trades_for,
                                               provenance=provenance,
                                               data_through=date(2025, 3, 10))
@@ -2513,14 +2513,15 @@ class TestRefreshPairData:
         [(args, kwargs)] = handed
         assert args[0] is listed.pairs and args[1] is listed.candles_for
         assert kwargs["trades_for"] is listed.trades_for
+        assert kwargs["later_links"] is listed.later_links
         assert kwargs["data_through"] is listed.data_through
         assert kwargs["provenance"] is listed.provenance
         assert kwargs["series_categories"] is _RAIN_SERIES
         assert kwargs["out"] == config.PAIR_DATA_FILE
         # With no old file there is no floor on the pairs the new one keeps
         assert kwargs["min_pairs"] is None
-        assert set(kwargs) == {"trades_for", "series_categories", "data_through", "out",
-                               "provenance", "min_pairs"}
+        assert set(kwargs) == {"trades_for", "later_links", "series_categories",
+                               "data_through", "out", "provenance", "min_pairs"}
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
                              ids=["interrupt", "exit"])
@@ -2600,7 +2601,7 @@ class TestRefreshPairData:
                       for i in range(markets // 2))
         provenance = dict.fromkeys(pair_db.PROVENANCE_KEYS, 0)
         provenance["candle_fill_failures"] = failures
-        return backtester.PotentialPairList(pairs=pairs, candles_for=lambda ticker: None,
+        return backtester.PotentialPairList(pairs=pairs, later_links=(), candles_for=lambda ticker: None,
                                             trades_for=lambda ticker: None,
                                             provenance=provenance,
                                             data_through=date(2026, 3, 6))

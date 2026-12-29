@@ -638,7 +638,7 @@ These are settings in `config.py`. Changing any of them but the average trains e
 Every model also reads 32 columns that no setting turns off. No accuracy test has been run on them.
 
 - **Net buying:** whether each contract's trades in the last 7 days were mostly bought on the YES or the NO side, and the difference between the two. Empty with fewer than 5 trades.
-- **The other deadlines:** how the pair's price gap compares with the pace that the neighbouring deadlines' prices suggest. Empty when Kalshi listed no later deadline.
+- **The other deadlines:** how the pair's price gap compares with the pace that the neighbouring deadlines' prices suggest. Empty when Kalshi listed no later deadline within 31 days.
 - **Volatility:** how much contract A's price, contract B's price and the gap between them jumped from one hour to the next, over the last day, 7 days and 30 days, in dollars. 0.02 means a usual hour's move was about 2 cents away from the average one. An offer that comes or goes can count as a jump, so a high figure does not prove that people were trading. Empty when fewer than half of the window's hourly moves are known.
 - **The kind of event:** sixteen kinds, such as an IPO or a bill becoming law, and who decides when it happens: one person or company, a group, or no one. Fixed rules read these from the titles, so a few are wrong and some questions get none. A kind found on fewer than 5 events is left out.
 
