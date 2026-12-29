@@ -1614,7 +1614,7 @@ class TestTimeSeriesSpreadRefusal:
         for tiers in (True, False):
             for band in ((0.0, 1.0), (0.2, 0.6), (0.35, 0.9)):
                 s = _settings(tier_floors=tiers, spread_band=band)
-                for gap in (0, 15, 16, 30):
+                for gap in (0, 15, 16, 31):
                     floor = config.live_time_series_floor(gap, s)
                     assert floor == min_price_diff_for_gap(
                         gap, spread_min=band[0], tier_floors=tiers)

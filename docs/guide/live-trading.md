@@ -424,7 +424,7 @@ With rebalancing on, a run first trims each held pair that has grown past its Ke
 **While rebalancing is on, some changes of settings sell.** A lower size cap or a higher `k` makes Kelly sizes smaller, so the next run trims each held pair now above its new size, once its wait has passed, before it buys. This is so whether the change is a flag, a save or Confirm and trade.
 
 - A shorter wait after a trade can make those sales come sooner.
-- With per-category k or K by days, a higher `k` anywhere in the table does the same. Turning one of them off can also trim pairs it never trimmed. For per-category k, those are pairs whose series Kalshi's category listing lacks. For K by days, they are pairs whose days between deadlines cannot be read or are over 30, and lone legs whose partner closed away from its deadline.
+- With per-category k or K by days, a higher `k` anywhere in the table does the same. Turning one of them off can also trim pairs it never trimmed. For per-category k, those are pairs whose series Kalshi's category listing lacks. For K by days, they are pairs whose days between deadlines cannot be read or are over 31, and lone legs whose partner closed away from its deadline.
 - The trading page shows a red line, `with Rebalance yes, these settings can sell more of the held pairs: …`, before you save. That is the only warning for a saved change: later runs log none. A real-money run logs the same line as a WARNING only when its own flags make the change. Dry-run new settings first.
 
 Turn it on in this order:

@@ -1013,7 +1013,7 @@ Some settings change the results of models that learned nothing new. The saved f
 
 **A new setting of the first kind must be added** to `model_lab._PREDICTIONS_META_SETTINGS` and `new_models._SHARED_SETTINGS`. Otherwise an update sees the difference only after it has trained.
 
-**Known limit: it cannot see a change in how the pair database's numbers are worked out.** Those are `PAIR_NET_BUYING_MIN_TRADES`, `PAIR_VOLATILITY_MIN_SHARE`, `PAIR_PACE_MIN_DAYS`, `MAX_DEADLINE_GAP_DAYS`, `PAIR_FEATURE_MAX_CARRY_HOURS`, `PAIR_FEATURE_QUOTE_RANGE` and the code of `pair_features.py`, `event_types.py` and `pair_db.py`. An update never builds the database again. After such a change, raise `PAIR_DATA_FORMAT` or run a full backtest by hand.
+**Known limit: it cannot see a change in how the pair database's numbers are worked out.** Those are `PAIR_NET_BUYING_MIN_TRADES`, `PAIR_VOLATILITY_MIN_SHARE`, `PAIR_PACE_MIN_DAYS`, `PAIR_FEATURE_MAX_CARRY_HOURS`, `PAIR_FEATURE_QUOTE_RANGE` and the code of `pair_features.py`, `event_types.py` and `pair_db.py`. An update never builds the database again. After such a change, raise `PAIR_DATA_FORMAT` or run a full backtest by hand.
 
 ### A wrong number in the pair database
 

@@ -1440,7 +1440,7 @@ class TestLiveBacktestSpreadParity:
                 settings = config.LiveSettings(
                     tier_floors=tier_floors, spread_band=band,
                     interval_discount=0.75, size_cap=0.2)
-                for gap in (0, 15, 16, 30):
+                for gap in (0, 15, 16, 31):
                     for pA, pB in rows:
                         refusal = config.time_series_spread_refusal(pB - pA, gap, settings)
                         entered = self._entered(pA, pB, gap, band, tier_floors)
@@ -1734,7 +1734,7 @@ class TestFindEntrySkipClosing:
                                                    min_days_to_close=3)) == self._ALL
         # With no schedule carried, a "by February 20" market that closed
         # early (Jan 30) is ordered before the "by February 1" one, but its
-        # stated day runs the other way (19 days apart, inside the 30-day
+        # stated day runs the other way (19 days apart, inside the 31-day
         # cap): the stated-deadline check's order test (SW-09) never enters
         # that pair
         february_20 = _skip_market("FEB-20", "E1", date(2026, 2, 20),
