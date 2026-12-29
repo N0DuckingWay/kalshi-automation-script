@@ -38,7 +38,7 @@ The checks on each count, in `strategy._evaluate_size`, run in this order:
 | Reach of the buy orders (TS-08) | A count its own limit prices could not fill |
 | Reach of an unwind (DR-80) | A count an unwind could not buy back within 12¢ a contract |
 | Edge after the fee | A pair whose two prices and fee leave no profit |
-| Kelly fraction | A fraction of zero or less |
+| Kelly fraction | A fraction of zero or less. A share rule, when the sizer was handed one, then takes the fraction's place ([below](#handing-the-sizer-a-share-rule)) |
 | Size cap and held stake | It lowers the fraction to the cap (`config.pair_size_cap`) and, for an add-on, by what is already held (DR-77) |
 | Budget | A count above what that fraction and the cash can buy |
 
@@ -61,7 +61,7 @@ A Kelly fraction above 0 means a positive expected value at the smooth fee, not 
 
 ## Two other share rules: equal risk and maximum Sharpe
 
-**`config.weighted_share(weighting, p, cost)` gives a pair's share of the portfolio value under a rule other than Kelly's.** `p` is the pair's chance of paying, and `cost` is what one contract pair costs with its fee. No sizer reads it: the live bot and the backtest both size by Kelly. Live runs must keep doing so.
+**`config.weighted_share(weighting, p, cost)` gives a pair's share of the portfolio value under a rule other than Kelly's.** `p` is the pair's chance of paying, and `cost` is what one contract pair costs with its fee. The sizer can be handed such a rule ([below](#handing-the-sizer-a-share-rule)), but nothing hands it one: the live bot and the backtest both size by Kelly. Live runs must keep doing so.
 
 | Weighting | Share before the size cap | In words |
 |---|---|---|
@@ -75,6 +75,18 @@ A Kelly fraction above 0 means a positive expected value at the smooth fee, not 
 - **`kelly` has no rule here:** asking for its share of a pair that has an edge and a `p` below 1 raises `ValueError`, because the sizer works out Kelly's share itself.
 
 `tests/test_config.py::TestWeightedShares` pins the formulas and the bound.
+
+### Handing the sizer a share rule
+
+**`strategy.compute_trade(share_rule=...)` sizes a pair by another rule.** The rule is a function that takes the pair's chance of paying and the cost of one contract pair with its fee, and returns the share of the portfolio value. Left out, the pair is sized by Kelly.
+
+- **Only `backtester.py` may pass it.** A live module that did would size real orders by a rule no live run is meant to use.
+- **Kelly still decides whether to buy.** The rule is asked only after Kelly's fraction has come out above 0. So a rule that gives every pair a share still buys no pair that loses money on average at the approximate fee.
+- **Every limit on size still applies:** the size cap, the cash, the book's depth, the reach checks and the fees. `TradeSpec.kelly_fraction` then holds the rule's share after the cap.
+- **Each step of the sizer must hand it on,** from `compute_trade` through `_solve_marginal_size` and `_halving_search` to `_evaluate_size`, which asks it. A step that dropped it would size some counts by Kelly and raise no error. `_holds_kelly_share` does not take it, so an add-on's refusal line still reads the pair's Kelly share.
+- **Hand enrichment its `bound` with it** (`scanner._enrich_pair`, for the backtest alone too): the largest share the rule could give the pair, after the size cap. Without it the book is read only as deep as the largest Kelly share could buy, and a bigger share would be cut to that depth with nothing said.
+
+`tests/test_strategy.py::TestShareRule` pins this, and reads the code of every module to check that none but `backtester.py` passes either one.
 
 ## Size on the portfolio value, spend only cash
 
@@ -113,6 +125,7 @@ Without this check, a value in the wrong unit would make the budget of nearly ev
 
 - **The largest fraction is `config.max_kelly_fraction`:** the smaller of the size cap and 1 − k. Kelly's fraction is always below 1 − k on a pair enrichment keeps (at a k of 0 the cap alone limits it).
 - **Which k it uses:** the run's own k. With per-category k or K by days on, the table's smallest k (`smallest_k`). In model mode 0, so the cap alone limits it, because the pairs have no score yet.
+- **A `bound` handed in takes its place** ([only the backtest may](#handing-the-sizer-a-share-rule)).
 - **The rounding in `round(1 − k, 12)` matters.** In floats 1 − 0.8 is 0.19999999999999996, which would lower the count by one on round numbers.
 - **`portfolio_value_cents` has no default.** A default would bring back whole-book pricing without a word.
 

@@ -7327,6 +7327,274 @@ class TestUnwindReachSizing:
         assert spec.x == 6
 
 
+# The functions a share rule is handed to, from the sizer's entrance down to
+# the one that uses it, and how many calls each makes that must hand it on
+_SHARE_RULE_CALLS = {"compute_trade": 2, "_solve_marginal_size": 3, "_halving_search": 1}
+_TAKES_SHARE_RULE = (*_SHARE_RULE_CALLS, "_evaluate_size")
+
+
+def _share_problems(source: str, module: str) -> list[str]:
+    """
+    Check that a module never asks for a pair's share by a rule other than Kelly's.
+
+    strategy.compute_trade's share_rule and scanner._enrich_pair's bound are
+    for the backtest alone: a live module that passed either would size real
+    orders by it. Only backtester.py may pass them. strategy.py may hand its
+    own share_rule argument on, unchanged, from one step of the sizer to the
+    next, and must do so in every such call: a step that dropped it would
+    size by Kelly without a word. Neither name may appear as a string of its
+    own either, so a dict that holds one is found whatever name the function
+    it is unpacked into goes by.
+
+    Args:
+        source (str): The module's source text (its own, or a changed copy).
+        module (str): The module's name, without its package or ".py".
+
+    Returns:
+        list[str]: One short sentence per rule the module breaks; empty when
+            it keeps them all.
+    """
+    if module == "backtester":
+        return []
+    tree = ast.parse(source)
+    problems = []
+    # The calls inside the sizer's own steps that hand share_rule on unchanged
+    handed_on = []
+    if module == "strategy":
+        for name, count in _SHARE_RULE_CALLS.items():
+            calls = [call for callee in _TAKES_SHARE_RULE
+                     for call in _calls_to(_def_named(source, name), callee)]
+            passing = [call for call in calls
+                       if any(kw.arg == "share_rule" and ast.unparse(kw.value) == "share_rule"
+                              for kw in call.keywords)]
+            if not len(calls) == len(passing) == count:
+                problems.append(f"{name} hands share_rule on in {len(passing)} of its "
+                                f"{len(calls)} calls, not {count}")
+            handed_on += [(call.lineno, call.col_offset) for call in passing]
+        if any(isinstance(n, ast.Name) and n.id == "share_rule" and isinstance(n.ctx, ast.Store)
+               for n in ast.walk(tree)):
+            problems.append("share_rule is given another value")
+    for call in [n for n in ast.walk(tree) if isinstance(n, ast.Call)]:
+        text = ast.unparse(call)
+        for keyword in call.keywords:
+            if keyword.arg == "bound" or (
+                    keyword.arg == "share_rule"
+                    and (call.lineno, call.col_offset) not in handed_on):
+                problems.append(f"passes {keyword.arg}: {text}")
+        # Arguments unpacked from a dict could hold either name unseen
+        if any(keyword.arg is None for keyword in call.keywords) and any(
+                name in text for name in (*_TAKES_SHARE_RULE, "_enrich_pair")):
+            problems.append(f"unpacks a dict into the sizer or enrichment: {text}")
+    # ... and a function given another name hides whose arguments they are, so
+    # neither name may be written as a string, which is how a dict holds it
+    problems += [f"names {node.value} in a string, on line {node.lineno}"
+                 for node in ast.walk(tree)
+                 if isinstance(node, ast.Constant) and node.value in ("share_rule", "bound")]
+    return problems
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestShareRule:
+    """
+    compute_trade's share_rule and scanner._enrich_pair's bound: how the
+    backtest can have a pair sized by a rule other than Kelly's. The rule is handed
+    the pair's chance of paying and what one contract pair costs with its fee,
+    and gives the share of the portfolio value to spend. It sets only how much
+    a pair gets: which pairs are worth buying, and every limit on size, stay
+    as they are for a live run, which passes neither. The pair is make_pair's
+    reference: YES at $0.30 and NO at $0.40, a mid spread of 0.30, so a chance
+    of paying of 0.775 at the k of 0.75 these tests size at
+    (pre_toggle_defaults').
+    """
+
+    _VALUE_CENTS = 1_000_000
+
+    @staticmethod
+    def _pairs() -> dict:
+        """
+        Build the pair once for each way the sizer can go.
+
+        Returns:
+            dict: A name for each way to the pair that takes it: no order
+                book; a book; a book whose later market has many sellers for
+                an unwind to buy from; and one where it has only 500, a count
+                the sizer tests before any other. The books hold a million
+                contracts, more than any share here buys.
+        """
+        book = [(_TS_PA, _TS_NB, 1_000_000.0)]
+        return {
+            "no book": make_pair(),
+            "book": make_booked_pair(book, pB=_TS_PB),
+            "deep unwind": make_booked_pair(book, pB=_TS_PB,
+                                            unwind_levels=((_TS_PB, 1_000_000.0),)),
+            "thin unwind": make_booked_pair(book, pB=_TS_PB, unwind_levels=((_TS_PB, 500.0),)),
+        }
+
+    def _size(self, pair, *, cap: float = 0.20, k: float = 0.75, **kwargs) -> TradeSpec | None:
+        """
+        Size a pair on a $10,000 portfolio value, all of it cash.
+
+        Args:
+            pair: The pair to size.
+            cap (float): Keyword-only. The per-trade size cap.
+            k (float): Keyword-only. The k the pair is sized at.
+            **kwargs: share_rule, when the test passes one.
+
+        Returns:
+            TradeSpec | None: compute_trade's result.
+        """
+        return compute_trade(pair, self._VALUE_CENTS, settings=_live(k=k, cap=cap), **kwargs)
+
+    def test_none_sizes_as_before(self):
+        for name, pair in self._pairs().items():
+            spec = self._size(pair)
+            assert spec is not None, name
+            assert self._size(pair, share_rule=None) == spec, name
+            # Kelly's own share, under the cap
+            assert spec.kelly_fraction == pytest.approx(
+                _ts_kelly_fraction(_TS_PA, _TS_PB, _TS_NB)), name
+
+    def test_the_rule_replaces_kellys_share(self):
+        for name, pair in self._pairs().items():
+            asked = []
+
+            def one_percent(p: float, cost: float, asked: list = asked) -> float:
+                """Note what the sizer hands the rule, and give 1% of the portfolio value."""
+                asked.append((p, cost))
+                return 0.01
+
+            spec = self._size(pair, share_rule=one_percent)
+            # The money at risk, fees included, is just under $100 of $10,000
+            assert 90.0 < spec.total_cost_with_fees <= 100.0, name
+            assert spec.kelly_fraction == 0.01, name
+            assert spec.x < self._size(pair).x, name
+            # The cost it was handed includes the fee: a loser loses that too
+            cost = _TS_PA + _TS_NB + fee_per_pair_approx(_TS_PA, _TS_NB)
+            assert asked, name
+            for p, handed in asked:
+                assert p == pytest.approx(time_series_profit_prob(0.30, k=0.75)), name
+                assert handed == pytest.approx(cost), name
+
+    def test_the_rule_can_give_more_than_kelly(self):
+        for name, pair in self._pairs().items():
+            # Kelly gives this pair about 17%, and a cap of 50% limits neither
+            kelly = self._size(pair, cap=0.50)
+            assert kelly.kelly_fraction < 0.20, name
+            spec = self._size(pair, cap=0.50, share_rule=lambda p, cost: 0.30)
+            assert spec.kelly_fraction == 0.30, name
+            # ... and is what set the size, but where the unwind's sellers run
+            # out first (500 contract pairs, about $366)
+            if name == "thin unwind":
+                assert spec.x == kelly.x == 500
+            else:
+                assert spec.x > kelly.x, name
+                assert 2_990.0 < spec.total_cost_with_fees <= 3_000.0, name
+
+    def test_the_gate_comes_first(self):
+        def everything(p: float, cost: float) -> float:
+            """Give the whole portfolio value, whatever the pair."""
+            return 1.0
+
+        for name, pair in self._pairs().items():
+            # At a k of 1 the pair pays with a chance of 0.70 and costs about
+            # $0.73 with its fee, so it loses money on average
+            assert self._size(pair, k=1.0, share_rule=everything) is None, name
+            # Control: at 0.75 it has an edge, and the same rule buys it
+            assert self._size(pair, share_rule=everything) is not None, name
+
+    def test_the_size_cap_still_binds(self):
+        for name, pair in self._pairs().items():
+            spec = self._size(pair, cap=0.05, share_rule=lambda p, cost: 1.0)
+            assert spec.kelly_fraction == 0.05, name
+            assert spec.total_cost_with_fees <= 500.0, name
+            # ... and is what set the size, but where the unwind's sellers run
+            # out first (500 contract pairs, about $366)
+            if name == "thin unwind":
+                assert spec.x == 500
+            else:
+                assert spec.total_cost_with_fees > 495.0, name
+
+    def test_a_bound_sets_how_deep_the_book_is_read(self):
+        # Two books of one deep level a side: the YES leg costs $0.30, the NO
+        # leg $0.40 and the later market's YES ask is $0.60, so $0.70 a pair
+        pair = dataclasses.replace(self._pairs()["book"], depth_levels=(), max_contracts=0)
+        ob_a = {"yes": [["0.30", "1000000"]], "no": [["0.70", "1000000"]]}
+        ob_b = {"yes": [["0.60", "1000000"]], "no": [["0.40", "1000000"]]}
+
+        def read(**kwargs) -> CandidatePair:
+            """Price the pair off the two books on $10,000, at a 20% cap and a k of 0.75."""
+            priced, refusal = scanner._enrich_pair(pair, ob_a, ob_b, self._VALUE_CENTS,
+                                                   settings=_live(), cash_cents=None, **kwargs)
+            assert refusal is None
+            return priced
+
+        # With none, or None, the largest share Kelly could give under the cap
+        # bounds it: 20%, or $2,000
+        assert read().max_contracts == int(2_000 / 0.70)
+        assert read(bound=None) == read()
+        # A bound given is the one used, below Kelly's and above it
+        assert read(bound=0.05).max_contracts == int(500 / 0.70)
+        assert read(bound=0.50).max_contracts == int(5_000 / 0.70)
+
+    def test_ast_only_the_backtest_passes_a_share(self):
+        # Left out, each is None, and neither can be handed over by position
+        for func, name in ((compute_trade, "share_rule"), (scanner._enrich_pair, "bound"),
+                           *((getattr(strategy, step), "share_rule")
+                             for step in _TAKES_SHARE_RULE)):
+            param = inspect.signature(func).parameters[name]
+            assert param.default is None, func.__name__
+            assert param.kind is param.KEYWORD_ONLY, func.__name__
+        # Every other module of the package, and the scripts beside it
+        package = Path(config.__file__).parent
+        sources = {path.stem: path.read_text(encoding="utf-8")
+                   for folder in (package, package.parent / "scripts")
+                   for path in sorted(folder.glob("*.py"))}
+        assert {"main", "strategy", "scanner", "seller", "trader", "backtester"} <= set(sources)
+        assert {name: found for name, source in sources.items()
+                if (found := _share_problems(source, name))} == {}
+
+    @pytest.mark.parametrize(("module", "old", "new", "problem"), [
+        # The live run sizes by another rule
+        ("main", "spec = compute_trade(pair, portfolio_value_cents,",
+         "spec = compute_trade(pair, portfolio_value_cents, share_rule=rule,",
+         "passes share_rule"),
+        ("main", "spec = compute_trade(pair, portfolio_value_cents,",
+         "spec = compute_trade(pair, portfolio_value_cents, **options,", "unpacks a dict"),
+        # Live enrichment reads a book to another depth
+        ("scanner", "priced, _refusal = _enrich_pair(pair, ob_a, ob_b, portfolio_value_cents,",
+         "priced, _refusal = _enrich_pair(pair, ob_a, ob_b, portfolio_value_cents, bound=0.5,",
+         "passes bound"),
+        # A step of the sizer drops the rule, swaps it, or makes up its own
+        ("strategy", "k=k, cash_cents=cash_cents, share_rule=share_rule)",
+         "k=k, cash_cents=cash_cents)", "hands share_rule on in"),
+        ("strategy", "k=k, cash_cents=cash_cents, share_rule=share_rule)",
+         "k=k, cash_cents=cash_cents, share_rule=other)", "hands share_rule on in"),
+        ("strategy", "    unwind = _unwind_levels(pair)\n    if unwind is None:",
+         "    share_rule = other\n    unwind = _unwind_levels(pair)\n    if unwind is None:",
+         "share_rule is given another value"),
+        ("strategy", "k=k, cash_cents=cash_cents, refusal_out=refusal)",
+         "k=k, cash_cents=cash_cents, refusal_out=refusal, share_rule=other)",
+         "passes share_rule"),
+        # A live module reaches either function under another name
+        ("main", "from .strategy import compute_trade, select_portfolio",
+         "from .strategy import compute_trade, select_portfolio\n"
+         "sizer = compute_trade\n"
+         "options = {'share_rule': rule}\n"
+         "sizer(pair, 1, **options)", "names share_rule in a string"),
+        ("main", "from .strategy import compute_trade, select_portfolio",
+         "from .strategy import compute_trade, select_portfolio\n"
+         "from .scanner import _enrich_pair as price\n"
+         "options['bound'] = 0.5\n"
+         "price(pair, book_a, book_b, 1, **options)", "names bound in a string"),
+    ], ids=["live-sizer", "live-unpacks", "live-enrichment", "dropped", "swapped", "rebound",
+            "made-up", "renamed-sizer", "renamed-enrichment"])
+    def test_the_check_catches_each_break(self, module, old, new, problem):
+        source = Path(config.__file__).with_name(f"{module}.py").read_text(encoding="utf-8")
+        assert old in source
+        problems = _share_problems(source.replace(old, new, 1), module)
+        assert any(problem in found for found in problems), problems
+
+
 class TestPortfolioSummaryIsFeeInclusive:
     """
     select_portfolio's summary line sums the fee-inclusive cost at the fills
