@@ -68,10 +68,10 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
 
     @classmethod
     def _rebalance_steps(cls) -> str:
-        """CLAUDE.md's first-run order for rebalancing, the one line that holds it."""
-        [steps] = [line for line in cls._lines("CLAUDE.md")
-                   if line.startswith("**First-run order for rebalancing.**")]
-        return steps
+        """The notes' first-run order for rebalancing: the one section with that
+        heading, up to the next heading of its level or above."""
+        [_, steps] = cls._raw("CLAUDE.md").split("\n## First-run order for rebalancing\n")
+        return re.split(r"\n##? ", steps, maxsplit=1)[0]
 
     def test_the_step_texts_are_what_the_code_says(self):
         # The "Live settings:" words the steps tell a reader to look for, and the
