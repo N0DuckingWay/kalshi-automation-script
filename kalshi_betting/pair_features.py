@@ -42,7 +42,8 @@ Dependencies:
     the two volumes are compared over, PAIR_VOLUME_DIFF_WINDOWS; the volatility
     windows, the share of their moves that must be known and the minutes a
     one-minute candle covers, PAIR_VOLATILITY_WINDOWS,
-    PAIR_VOLATILITY_MIN_SHARE and MINUTE_CANDLE_PERIOD_MINUTES; the quote age
+    PAIR_VOLATILITY_MIN_SHARE and MINUTE_CANDLE_PERIOD_MINUTES; the windows
+    whose volatilities are compared, PAIR_VOLATILITY_RATIOS; the quote age
     limit, PAIR_FEATURE_MAX_CARRY_HOURS; the range of a buyable quote,
     PAIR_FEATURE_QUOTE_RANGE; the net buying window and its fewest trades,
     PAIR_NET_BUYING_WINDOW and PAIR_NET_BUYING_MIN_TRADES; the fewest days a
@@ -71,8 +72,9 @@ Dependencies:
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
     imported, from config.PAIR_FEATURE_WINDOWS,
-    config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW and
-    config.PAIR_VOLATILITY_WINDOWS: patching the windows in a
+    config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW,
+    config.PAIR_VOLATILITY_WINDOWS and config.PAIR_VOLATILITY_RATIOS: patching
+    the windows in a
     test afterwards changes neither, and snapshot_columns refuses to run on
     windows changed since import (a new name or a new length). A meaning
     says what the column holds, including how it is measured, which is part
@@ -125,10 +127,17 @@ NEIGHBOUR_COLUMN = "gap_over_neighbour_pace"
 VOLATILITY_COLUMNS = tuple(f"{name}_volatility_{suffix}" for name in ("a", "b", "spread")
                            for suffix in config.PAIR_VOLATILITY_WINDOWS)
 
+# The hourly columns that set two of those windows against each other: the
+# shorter one's volatility in percent of the longer one's, for every pair of
+# windows of config.PAIR_VOLATILITY_RATIOS
+VOLATILITY_RATIO_COLUMNS = tuple(f"{name}_volatility_pct_{shorter}_of_{longer}"
+                                 for name in ("a", "b", "spread")
+                                 for shorter, longer in config.PAIR_VOLATILITY_RATIOS)
+
 # The columns a model reads as they are stored even when its other inputs are
 # reshaped (config.MODEL_RESHAPED_INPUTS): each is one fact, and none is ever huge
 KEPT_AS_STORED_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS,
-                          *event_types.EVENT_TYPE_COLUMNS)
+                          *VOLATILITY_RATIO_COLUMNS, *event_types.EVENT_TYPE_COLUMNS)
 
 # The shape every one-hot column name takes: lower-case letters, digits and
 # underscores, starting with a letter. It keeps a name safe to put in SQL
@@ -173,7 +182,8 @@ def _snapshot_columns() -> tuple[str, ...]:
     (with its sign for each window, then without) and their open interests the
     same way, the two contracts' net buying and how far apart they are, the
     price gap against the neighbouring deadlines' pace, the volatilities
-    (contract A's windows, contract B's, then the gap's), the two times to
+    (contract A's windows, contract B's, then the gap's), each shorter window's
+    volatility in percent of a longer one's in the same order, the two times to
     deadline, and whether the pair could be bought.
     The movement and volume names end in the window suffixes of
     config.PAIR_FEATURE_WINDOWS, in that tuple's order, and the volume
@@ -200,20 +210,21 @@ def _snapshot_columns() -> tuple[str, ...]:
             "a_open_interest", "b_open_interest",
             *volume_differences,
             "open_interest_diff_pct", "open_interest_abs_diff_pct",
-            *TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS,
+            *TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS, *VOLATILITY_RATIO_COLUMNS,
             "a_hours_to_deadline", "b_hours_to_deadline",
             "buyable")
 
 
 # The movement and volume windows, and the windows the two volumes are compared,
-# net buying is added up and volatility is measured over, as config.py gives
-# them when this module is imported:
+# net buying is added up and volatility is measured and compared over, as config.py
+# gives them when this module is imported:
 # SNAPSHOT_COLUMNS' names and COLUMN_MEANINGS' window lengths are built from
 # them, so snapshot_columns refuses to run once config's windows differ
 _IMPORT_WINDOWS: tuple[tuple[str, int], ...] = tuple(config.PAIR_FEATURE_WINDOWS)
 _IMPORT_VOLUME_DIFF_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLUME_DIFF_WINDOWS)
 _IMPORT_NET_BUYING_WINDOW: str = config.PAIR_NET_BUYING_WINDOW
 _IMPORT_VOLATILITY_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLATILITY_WINDOWS)
+_IMPORT_VOLATILITY_RATIOS: tuple[tuple[str, str], ...] = tuple(config.PAIR_VOLATILITY_RATIOS)
 
 # The snapshots table's columns after its key (pair_id, the pair, and ts, the
 # hour), in table order. Every one is a REAL, a number that may be missing,
@@ -442,7 +453,8 @@ def _volatility_meanings() -> dict[str, str]:
     Give the meanings of the volatility columns.
 
     Returns:
-        dict[str, str]: Column name to meaning, for VOLATILITY_COLUMNS.
+        dict[str, str]: Column name to meaning, for VOLATILITY_COLUMNS, then
+            for VOLATILITY_RATIO_COLUMNS.
     """
     lengths = dict(config.PAIR_FEATURE_WINDOWS)
     cent = f"${config.PAIR_FEATURE_QUOTE_RANGE[0]:.2f}"
@@ -450,7 +462,7 @@ def _volatility_meanings() -> dict[str, str]:
         "a": "the price of contract A (the earlier stated deadline)",
         "b": "the price of contract B (the later stated deadline)",
         "spread": "the gap between the two contracts' prices (contract B's minus contract A's)"}
-    return {
+    meanings = {
         f"{name}_volatility_{suffix}": (
             f"How much {what} jumped from one minute to the next over the last "
             f"{_window_words(lengths[suffix])}, in dollars: the standard deviation of its "
@@ -469,6 +481,17 @@ def _volatility_meanings() -> dict[str, str]:
             "moves are known, as when the contract was listed only lately, and when a contract's "
             "one-minute records could not be read.")
         for name, what in measured.items() for suffix in config.PAIR_VOLATILITY_WINDOWS}
+    meanings.update({
+        f"{name}_volatility_pct_{shorter}_of_{longer}": (
+            f"How much {what} jumped lately next to how much it usually does, in percent: "
+            f"100 times {name}_volatility_{shorter} divided by {name}_volatility_{longer}. 100 "
+            f"means its usual one-minute move was as big in the last "
+            f"{_window_words(lengths[shorter])} as over the last {_window_words(lengths[longer])}; "
+            "above 100, bigger; 0, no jumps in the shorter time. Empty (NULL) when either figure "
+            f"is, and when {name}_volatility_{longer} is 0, as when the price stood still all "
+            "that time, because there is then nothing to compare with.")
+        for name, what in measured.items() for shorter, longer in config.PAIR_VOLATILITY_RATIOS})
+    return meanings
 
 
 def _column_meanings() -> dict[str, str]:
@@ -1648,7 +1671,9 @@ def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
     Returns:
         dict[str, np.ndarray]: The names of VOLATILITY_COLUMNS, each with one
             value for every moment, in dollars; NaN where too few of a window's
-            moves are known.
+            moves are known. Then those of VOLATILITY_RATIO_COLUMNS, in
+            percent; NaN where either window has no figure, or the longer one's
+            is 0.
     """
     columns = {name: np.full(moments.shape, np.nan) for name in VOLATILITY_COLUMNS}
     lengths = dict(config.PAIR_FEATURE_WINDOWS)
@@ -1668,6 +1693,13 @@ def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
         for name, prices in (("a", price_a), ("b", price_b), ("spread", price_b - price_a)):
             for suffix, hours in windows.items():
                 columns[f"{name}_volatility_{suffix}"][at] = _volatility(prices, places, hours)
+    for name in ("a", "b", "spread"):
+        for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
+            usual = columns[f"{name}_volatility_{longer}"]
+            # A price that stood still all through the longer window gives nothing to divide by
+            columns[f"{name}_volatility_pct_{shorter}_of_{longer}"] = (
+                100.0 * columns[f"{name}_volatility_{shorter}"]
+                / np.where(usual > 0, usual, np.nan))
     return columns
 
 
@@ -1717,7 +1749,10 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
       standard deviation of the minute-to-minute moves of a contract's price,
       or of the gap between the two, up to the hour (_volatilities), on the
       prices gate_mid_spread compares and the one-minute candles; NaN when
-      fewer than config.PAIR_VOLATILITY_MIN_SHARE of the moves are known.
+      fewer than config.PAIR_VOLATILITY_MIN_SHARE of the moves are known. A
+      volatility percent is the shorter window's figure of a pair of
+      config.PAIR_VOLATILITY_RATIOS in percent of the longer one's; NaN when
+      either is, or when the longer one's is 0.
     - Hours to deadline run to each contract's deadline_end_ts.
     - buyable is 1 exactly when both YES asks and both NO asks are there,
       both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
@@ -1769,15 +1804,17 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             LegHistory nor None, a later contract is not a
             LaterContract, has a deadline not after contract B's or is out of
             order, or config.PAIR_FEATURE_WINDOWS,
-            config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW or
-            config.PAIR_VOLATILITY_WINDOWS has changed since this module was
+            config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW,
+            config.PAIR_VOLATILITY_WINDOWS or
+            config.PAIR_VOLATILITY_RATIOS has changed since this module was
             imported (SNAPSHOT_COLUMNS and COLUMN_MEANINGS describe the windows
             they had then).
     """
     for name, imported in (("PAIR_FEATURE_WINDOWS", _IMPORT_WINDOWS),
                            ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS),
                            ("PAIR_NET_BUYING_WINDOW", _IMPORT_NET_BUYING_WINDOW),
-                           ("PAIR_VOLATILITY_WINDOWS", _IMPORT_VOLATILITY_WINDOWS)):
+                           ("PAIR_VOLATILITY_WINDOWS", _IMPORT_VOLATILITY_WINDOWS),
+                           ("PAIR_VOLATILITY_RATIOS", _IMPORT_VOLATILITY_RATIOS)):
         if tuple(getattr(config, name)) != tuple(imported):
             raise ValueError(f"config.{name} has changed since import, so "
                              "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")

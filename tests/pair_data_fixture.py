@@ -50,7 +50,8 @@ Purpose:
     each contract's fee multiplier) and break-even follow from the quotes;
     a net buying sums the contract's trades in its 7-day window (at least 5);
     a volatility is the standard deviation of the minute-to-minute moves in its
-    window, of which at least half must be known;
+    window, of which at least half must be known; a volatility percent is a
+    shorter window's in percent of a longer one's, when that one is above 0;
     no contract asks a question at a third deadline, so
     gap_over_neighbour_pace is always empty;
     both mid spreads come from config.time_series_mid_spread; a movement is
@@ -749,6 +750,10 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
             for suffix in ("1h", "1d", "1w", "1m"):
                 row[f"{name}_volatility_{suffix}"] = _volatility(
                     contracts, hour, dict(config.PAIR_FEATURE_WINDOWS)[suffix])
+            for shorter, longer in (("1h", "1d"), ("1h", "1w"), ("1d", "1w")):
+                recent, usual = (row[f"{name}_volatility_{suffix}"] for suffix in (shorter, longer))
+                row[f"{name}_volatility_pct_{shorter}_of_{longer}"] = (
+                    None if recent is None or not usual else 100 * recent / usual)
         row["a_hours_to_deadline"] = (_deadline_ts(a.stated_deadline) - hour) / _HOUR
         row["b_hours_to_deadline"] = (_deadline_ts(b.stated_deadline) - hour) / _HOUR
         row["buyable"] = int(

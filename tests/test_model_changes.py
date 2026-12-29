@@ -949,8 +949,8 @@ _MADE = tuple(config.MODEL_RESHAPED_COLUMNS)
 # The columns kept as stored that enough of the made-up database's events have: the
 # wide event alone is a meeting, and nothing in it is any other type
 _STORED_KEPT = (*pair_features.TRADE_COLUMNS, pair_features.NEIGHBOUR_COLUMN,
-                *pair_features.VOLATILITY_COLUMNS, "type_ipo", "type_vote", "type_price_level",
-                "decided_by_one", "decided_by_group", "decided_by_no_one")
+                *pair_features.VOLATILITY_COLUMNS, *pair_features.VOLATILITY_RATIO_COLUMNS,
+                "type_ipo", "type_vote", "type_price_level", "decided_by_one", "decided_by_group", "decided_by_no_one")
 # What a model of those events reads once its inputs are reshaped
 _READ = (*_MADE, *_STORED_KEPT)
 # The other changes a model can be trained with: none, each one alone, and all three

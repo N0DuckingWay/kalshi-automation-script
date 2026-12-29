@@ -1687,6 +1687,11 @@ PAIR_NET_BUYING_MIN_TRADES = 5
 # against one another. A live run whose model reads one asks for the longest
 # window's minutes for each contract it scores (model_live.CandleReads.minutes)
 PAIR_VOLATILITY_WINDOWS: tuple[str, ...] = ("1h", "1d", "1w", "1m")
+# The windows whose volatilities the pair database sets against each other, as
+# (shorter, longer): the shorter window's figure in percent of the longer one's
+# (a_volatility_pct_1h_of_1d, ...). Above 100 means the price has jumped more
+# lately than it usually does. Each must be a suffix of PAIR_VOLATILITY_WINDOWS
+PAIR_VOLATILITY_RATIOS: tuple[tuple[str, str], ...] = (("1h", "1d"), ("1h", "1w"), ("1d", "1w"))
 # The share of a window's moves that must be known for it to have a
 # volatility: half. With fewer, a contract listed two days ago would show a
 # 30-day figure

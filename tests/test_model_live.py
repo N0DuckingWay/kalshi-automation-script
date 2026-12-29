@@ -1712,6 +1712,11 @@ class TestLivePathsGiveTheDatabaseRow:
             for name in pair_features.VOLATILITY_COLUMNS:
                 # A number, and the same one to the last digit
                 assert want[name] is not None and row.values[name] == want[name], name
+            for name in pair_features.VOLATILITY_RATIO_COLUMNS:
+                assert _same(row.values[name], want[name]), name
+                # Empty only where the longer window saw no jump
+                price, longer = name.split("_volatility_pct_")[0], name.rsplit("_of_", 1)[1]
+                assert (want[name] is None) == (want[f"{price}_volatility_{longer}"] == 0), name
 
     def test_a_market_quiet_past_the_read_window_differs_only_in_unscored_columns(
             self, tmp_path, monkeypatch):
@@ -1822,9 +1827,11 @@ class TestOneMinutePrices:
     def test_a_model_that_does_not_read_them_sends_no_request(self, monkeypatch):
         row, minute_calls = self._build(monkeypatch, ("mid_spread_chg_1d", "a_yes_ask"), {})
         assert minute_calls == []
-        assert all(math.isnan(row.values[name]) for name in pair_features.VOLATILITY_COLUMNS)
+        assert all(math.isnan(row.values[name]) for name in (
+            *pair_features.VOLATILITY_COLUMNS, *pair_features.VOLATILITY_RATIO_COLUMNS))
 
-    @pytest.mark.parametrize("name", pair_features.VOLATILITY_COLUMNS)
+    @pytest.mark.parametrize("name", [*pair_features.VOLATILITY_COLUMNS,
+                                      *pair_features.VOLATILITY_RATIO_COLUMNS])
     def test_one_of_the_columns_is_enough_to_read_both(self, monkeypatch, name):
         a, b = _quiet_pair(20)
         row, minute_calls = self._build(monkeypatch, (name,), {})

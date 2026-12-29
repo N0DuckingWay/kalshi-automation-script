@@ -89,7 +89,7 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 | `meta` | Fact about the whole file | A key and a text value |
 | `contracts` | Contract | Titles, category, tags, stated deadline, times, result, fee multiplier |
 | `pairs` | Pair | Its two contracts, pair facts, outcome, first and last hour |
-| `snapshots` | Pair and whole UTC hour | The 74 hourly columns |
+| `snapshots` | Pair and whole UTC hour | The 83 hourly columns |
 | `onehot_columns` | One-hot column | Which category or tag it stands for, on which contract |
 | `pair_onehot` | Pair | 0 or 1 for each category and tag |
 
@@ -109,7 +109,7 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 
 ## What a model may read
 
-**Nothing a model reads may give the outcome away.** `pair_features.model_input_columns` is the list: the 74 hourly columns, the 21 pair facts, then the one-hot columns. The meta table stores that list and `modelling` shows its columns in the same order.
+**Nothing a model reads may give the outcome away.** `pair_features.model_input_columns` is the list: the 83 hourly columns, the 21 pair facts, then the one-hot columns. The meta table stores that list and `modelling` shows its columns in the same order.
 
 These are never on the list:
 
@@ -133,7 +133,7 @@ Three more rules keep the future out of a row:
 1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
 2. **Give its meaning,** with its unit and how it is measured, in `COLUMN_MEANINGS`.
 3. **Work it out** in `snapshot_columns` or `pair_columns`. The database's writer and live scoring (`model_live.build_row`) both call these, so there is no second copy of the sum. If it needs data they are not yet given, hand that data over in both callers.
-4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `VOLATILITY_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
+4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `VOLATILITY_COLUMNS` or `VOLATILITY_RATIO_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
 5. **Make the models read it.** With `config.MODEL_RESHAPED_INPUTS` on, as shipped, a stored column reaches a model in one of two ways only. Choose one:
    - **As it is stored:** add it to `pair_features.KEPT_AS_STORED_COLUMNS`. A pair fact there is still left out of a month's model when too few events have it ([the columns a model reads](#the-columns-a-model-reads)).
    - **Reshaped:** work it out in `model_wrappers.ReshapedInputs._reshape`, and add the name it makes, with its meaning, to `config.MODEL_RESHAPED_COLUMNS`. A name missing from that list is dropped without a word.
@@ -257,6 +257,7 @@ Volatility says how much something jumped on the way: contract A's price, contra
 - **An hour in which nobody offers YES has no price,** so a move into it, out of it or across it is not counted. A price that stands at 2¢, has no seller for an hour and comes back at 50¢ can read 0 (`tests/test_pair_features.py::TestVolatility`).
 - **Much of it is not trading.** A bid that comes or goes, or an ask that shifts, counts as a move. An order that leaves and comes back within a minute or two counts twice. In real pairs, 70% to 73% of the squared moves from hour to hour came from hours in which the contract did not trade; the share was not measured for one-minute moves. Never read a high figure as proof of trading, nor as a sign of a market nobody trades: the highest 1-day figures came with more trading than the rest.
 - **Sums are exact,** in whole units of $0.00005, so a live run, which reads only the last 30 days, gets the database's figure to the last digit however long the contract's history. Keep them whole numbers. The unit is half of Kalshi's smallest price step, $0.0001, because a price is halfway between two quotes; a finer one could overflow 64 bits over 30 days.
+- **Nine more columns set a shorter window against a longer one,** in percent: the hour of the day, the hour of the 7 days and the day of the 7 days (`config.PAIR_VOLATILITY_RATIOS`), for each price and the gap (`a_volatility_pct_1h_of_1d`, …). Above 100 means jumpier than usual. They are empty when either figure is, and when the longer one is 0: a price that never moved gives nothing to compare with, and a filled-in 0 or 100 would claim something. They cannot grow without limit: the most they can reach is about 690, 1,830 and 370, when all the longer window's jumps fell in the shorter one and half its moves are known.
 - **No accuracy test has been run on these columns.**
 
 ### Volatility from one-minute prices
@@ -560,7 +561,7 @@ Each month's model reads the database's model input columns, and its file holds 
 - **A category, tag, event type or decider column needs at least 5 event groups** (`config.MODEL_MIN_ONEHOT_EVENTS`) among the month's training pairs. A column found on one event alone would tell the model that event's result. Which columns pass can change from month to month.
 - **Empty values** are filled with the column's middle value for all kinds but XGBoost, which reads them as they are. Logit and the neural network also get a "was empty" column for each column with gaps.
 
-**Columns that are always on.** Every model also reads the 35 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the volatilities, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
+**Columns that are always on.** Every model also reads the 44 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the volatilities, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
 
 - **No accuracy test has compared models with and without them.** A test of models that read them counts as one more try, never as an earlier try run again. Judge them only on events settled since they were chosen, never on the data they were chosen beside.
 - **They make a live run read more:** each scored contract's trades of the last 7 days, its one-minute prices of the last 30 days, and the later deadlines' candles. See [what a score needs](#when-a-pair-gets-no-score).

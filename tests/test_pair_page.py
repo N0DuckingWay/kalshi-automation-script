@@ -1170,7 +1170,7 @@ class TestSample:
                     "hourly rows could not be read (OperationalError: disk I/O error))") in text
         # The Columns table is drawn with what the whole table gives, and says so
         columns = _table_after(_Dom(text), "Column")
-        assert len(columns) == 1 + 95
+        assert len(columns) == 1 + 104
         assert columns[1][2] == "100.0%" and columns[1][4:] == ["—", "—", "—"]
         assert "The sample of hourly rows could not be read (OperationalError: disk I/O error)" \
             in _section_text(text, "sec-columns")
@@ -1223,6 +1223,23 @@ class TestVolatility:
         # Each chart says that its windows are measured alike
         assert section.count("jumped from one minute to the next in the window (dollars)") == 3
         assert section.count("Every window is measured the same way") == 3
+
+    def test_the_shorter_windows_are_shown_in_percent_of_the_longer(self, tmp_path, monkeypatch):
+        windows = {"1h_of_1d": "1 hour of 1 day", "1h_of_1w": "1 hour of 7 days",
+                   "1d_of_1w": "1 day of 7 days"}
+        columns = [f"b_volatility_pct_{suffix}" for suffix in windows]
+        specs = [_Spec(1, rows=[dict.fromkeys(columns, v) for v in (100, 200, 300, 400, 500)]),
+                 _Spec(0, rows=[dict.fromkeys(columns[:2], v) for v in (0, 50)])]
+        text, charts = _build(tmp_path, monkeypatch, _small(tmp_path, specs))
+        assert [c for c in charts if c.startswith("move-")] == ["move-b-volatility-pct"]
+        (paid, lost), kwargs = charts["move-b-volatility-pct"]
+        assert _drawn(paid) == dict.fromkeys(
+            windows.values(), pytest.approx((120, 200, 300, 400, 480)))
+        assert list(_drawn(lost)) == list(windows.values())[:2]
+        assert kwargs["xaxis"]["categoryarray"] == list(windows.values())
+        assert "1 hour of 1 day 5 / 2; 1 hour of 7 days 5 / 2; 1 day of 7 days 5 / 0" in kwargs["note"]
+        assert ("Recent against usual volatility of contract B's price"
+                in _section_text(text, "sec-movement"))
 
     def test_one_with_no_figure_anywhere_has_no_chart_and_one_line(self, tmp_path, monkeypatch):
         specs = [_Spec(1, rows=[{"a_volatility_1d": 0.01}]), _Spec(0, rows=[{}])]
@@ -1440,7 +1457,7 @@ class TestColumns:
                             "95th percentile"]
         names = [row[0] for row in table[1:]]
         assert names == [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS]
-        assert len(names) == 95
+        assert len(names) == 104
         for row in table[1:]:
             assert row[1] == pair_features.COLUMN_MEANINGS[row[0]]
 
@@ -1514,7 +1531,7 @@ class TestColumns:
                                                                     monkeypatch):
         text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
         table = _table_after(_Dom(text), "Column")
-        assert len(table) == 1 + 95
+        assert len(table) == 1 + 104
         assert all(row[2:] == ["—"] * 5 for row in table[1:])
         assert 'class="warn"' not in text
 
@@ -1572,7 +1589,7 @@ class TestCorrelations:
         (heat,), kwargs = charts["corr-heatmap"]
         names = [*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS, "paid"]
         assert tuple(heat.x) == tuple(heat.y) == tuple(names)
-        assert len(names) == 96
+        assert len(names) == 105
         assert (heat.zmin, heat.zmax) == (-1, 1)
         assert heat.colorscale[0][1] != heat.colorscale[-1][1]
         assert heat.colorscale[1][1] == "#ffffff"
@@ -1678,7 +1695,8 @@ class TestWholePage:
         plan = ["who-category", "who-gap", "who-mid", "who-hours", "spreads-ask", "spreads-bid",
                 "spreads-mid", "spreads-width", "move-a-mid", "move-b-mid", "move-mid-spread",
                 "move-ask-spread", "move-bid-spread", "move-a-volatility", "move-b-volatility",
-                "move-spread-volatility", "vol-volume", "vol-oi", "cat-pairs", "cat-tags",
+                # Only one contract A there has a figure for the hour and for the day
+                "move-spread-volatility", "move-a-volatility-pct", "vol-volume", "vol-oi", "cat-pairs", "cat-tags",
                 "time-new", "time-rows", "time-paid", "corr-heatmap"]
         assert list(charts) == plan
         for chart_id in plan:

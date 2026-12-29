@@ -103,6 +103,10 @@ _SNAPSHOT_COLUMNS = (
     "b_volatility_1h", "b_volatility_1d", "b_volatility_1w", "b_volatility_1m",
     "spread_volatility_1h", "spread_volatility_1d", "spread_volatility_1w",
     "spread_volatility_1m",
+    "a_volatility_pct_1h_of_1d", "a_volatility_pct_1h_of_1w", "a_volatility_pct_1d_of_1w",
+    "b_volatility_pct_1h_of_1d", "b_volatility_pct_1h_of_1w", "b_volatility_pct_1d_of_1w",
+    "spread_volatility_pct_1h_of_1d", "spread_volatility_pct_1h_of_1w",
+    "spread_volatility_pct_1d_of_1w",
     "a_hours_to_deadline", "b_hours_to_deadline",
     "buyable",
 )
@@ -130,7 +134,7 @@ class TestSnapshotColumns:
 
     def test_the_columns_written_out(self):
         assert pair_features.SNAPSHOT_COLUMNS == _SNAPSHOT_COLUMNS
-        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 74
+        assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 83
 
     def test_the_window_names_follow_config_s_windows(self, monkeypatch):
         # The movement and volume names are built from config's window
@@ -145,7 +149,7 @@ class TestSnapshotColumns:
             "a_volume_2h", "a_volume_3d", "b_volume_2h", "b_volume_3d"]
         assert [name for name in rebuilt if name.startswith("volume_")] == [
             "volume_diff_pct_3d", "volume_abs_diff_pct_3d"]
-        assert len(rebuilt) == 74 - 7 * 2 - 2 * 2
+        assert len(rebuilt) == 83 - 7 * 2 - 2 * 2
 
     def test_volumes_are_compared_over_the_last_hour_day_and_week(self):
         assert config.PAIR_VOLUME_DIFF_WINDOWS == ("1h", "1d", "1w")
@@ -162,6 +166,13 @@ class TestSnapshotColumns:
         moves = max(lengths[suffix] for suffix in config.PAIR_VOLATILITY_WINDOWS) // 60
         assert (moves * 2 * pair_features._VOLATILITY_UNITS_PER_DOLLAR) ** 2 < 2 ** 63
 
+    def test_the_hour_is_compared_with_the_day_and_week_and_the_day_with_the_week(self):
+        assert config.PAIR_VOLATILITY_RATIOS == (("1h", "1d"), ("1h", "1w"), ("1d", "1w"))
+        lengths = dict(config.PAIR_FEATURE_WINDOWS)
+        for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
+            assert {shorter, longer} <= set(config.PAIR_VOLATILITY_WINDOWS)
+            assert lengths[shorter] < lengths[longer]
+
 
 class TestModelInputColumns:
     """The columns a model may read: never an outcome, a ticker, a time or a lifetime."""
@@ -175,7 +186,7 @@ class TestModelInputColumns:
         assert pair_features.model_input_columns(()) == _SNAPSHOT_COLUMNS + _PAIR_FACTS
 
     def test_the_columns_reshaping_hands_on_as_stored(self):
-        # The sixteen hourly ones, then the event types
+        # The twenty-five hourly ones, then the event types
         assert pair_features.KEPT_AS_STORED_COLUMNS == (
             "a_net_buying_1w", "b_net_buying_1w", "net_buying_diff_1w",
             "gap_over_neighbour_pace",
@@ -183,6 +194,10 @@ class TestModelInputColumns:
             "b_volatility_1h", "b_volatility_1d", "b_volatility_1w", "b_volatility_1m",
             "spread_volatility_1h", "spread_volatility_1d", "spread_volatility_1w",
             "spread_volatility_1m",
+            "a_volatility_pct_1h_of_1d", "a_volatility_pct_1h_of_1w", "a_volatility_pct_1d_of_1w",
+            "b_volatility_pct_1h_of_1d", "b_volatility_pct_1h_of_1w", "b_volatility_pct_1d_of_1w",
+            "spread_volatility_pct_1h_of_1d", "spread_volatility_pct_1h_of_1w",
+            "spread_volatility_pct_1d_of_1w",
             *event_types.EVENT_TYPE_COLUMNS)
         assert set(pair_features.KEPT_AS_STORED_COLUMNS) <= set(
             pair_features.model_input_columns(()))
@@ -498,6 +513,13 @@ class TestHandComputed:
             "spread_volatility_1m": _spread_of(
                 [-0.03] + [-0.02] * 4 + [0.03] * 4 + [0.025] + [-0.03, 0.03, -0.02], 404 * 60),
         }
+        # The shorter window's figure in percent of the longer one's
+        for name in ("a", "b", "spread"):
+            for shorter, longer in (("1h", "1d"), ("1h", "1w"), ("1d", "1w")):
+                quotes[f"{name}_volatility_pct_{shorter}_of_{longer}"] = (
+                    100 * quotes[f"{name}_volatility_{shorter}"]
+                    / quotes[f"{name}_volatility_{longer}"])
+        assert quotes["a_volatility_pct_1h_of_1d"] == pytest.approx(364.18, abs=0.01)
         assert quotes["a_volatility_1h"] == pytest.approx(0.0040689, abs=1e-7)
         assert quotes["a_volatility_1d"] == pytest.approx(0.0011173, abs=1e-7)
         assert quotes["gap_over_neighbour_pace"] == pytest.approx(-0.2270644, abs=1e-7)
@@ -1593,6 +1615,46 @@ class TestVolatility:
         # The comparison above compared numbers, not only empty values
         assert min(filled.values()) > 0 and empty > 0, (filled, empty)
 
+    def test_the_percents_say_how_the_last_hour_and_day_compare_with_before(self):
+        # A moves 1 cent and back in every hour for eight days, then stands still for a day
+        # and at last moves 2 cents and back in the last hour. B never moves
+        minutes = [_candle(_at(hour) + 60 * minute, 0.40 + up, 0.38 + up, 1, 1)
+                   for hour in range(8 * 24)
+                   for minute, up in ((0, 0.0), (20, 0.01), (40, 0.0))]
+        minutes += [_candle(_at(9 * 24) - 60 * left, 0.40 + up, 0.38 + up, 1, 1)
+                    for left, up in ((40, 0.02), (20, 0.0))]
+        still = [_candle(_at(0), 0.40, 0.38, 1, 1)]
+        # Each hour ends at the price it began with
+        hourly = [_candle(_at(hour), 0.40, 0.38, 1, 1) for hour in range(9 * 24 + 1)]
+        row = _row(_columns(hourly, hourly, [_at(9 * 24)], minutes=(minutes, still)))
+        hour = _spread_of([0.02, -0.02], 60)
+        day = _spread_of([0.02, -0.02], 1_440)
+        week = _spread_of([0.02, -0.02] + [0.01, -0.01] * 144, 10_080)
+        for name in ("a", "spread"):
+            assert row[f"{name}_volatility_pct_1h_of_1d"] == pytest.approx(100 * hour / day)
+            assert row[f"{name}_volatility_pct_1h_of_1w"] == pytest.approx(100 * hour / week)
+            assert row[f"{name}_volatility_pct_1d_of_1w"] == pytest.approx(100 * day / week)
+        # All of the day's jumps came in its last hour; the day was quieter than the week
+        assert row["a_volatility_pct_1h_of_1d"] == pytest.approx(100 * math.sqrt(24))
+        assert row["a_volatility_pct_1d_of_1w"] < 100 < row["a_volatility_pct_1h_of_1w"]
+        # Nothing to compare with when the price never moved
+        assert row["b_volatility_1h"] == row["b_volatility_1w"] == 0.0
+        for windows in ("1h_of_1d", "1h_of_1w", "1d_of_1w"):
+            assert row[f"b_volatility_pct_{windows}"] is None
+
+    def test_a_percent_is_empty_when_either_window_has_no_figure(self):
+        # Priced for three days: the hour and the day have a figure, the week has none
+        hourly, minutes = _HAND_A[-3:], _HAND_MINUTES_A
+        row = _row(_columns(hourly, hourly, [_H], minutes=(minutes, minutes)))
+        assert row["a_volatility_1d"] is not None and row["a_volatility_1w"] is None
+        assert row["a_volatility_pct_1h_of_1d"] is not None
+        assert row["a_volatility_pct_1h_of_1w"] is row["a_volatility_pct_1d_of_1w"] is None
+        # The hour has no figure, the day and the week do
+        row = _row(_columns(_HAND_A, _HAND_A, [_H], minutes=(minutes[:-3], minutes[:-3])))
+        assert row["a_volatility_1h"] is None and row["a_volatility_1d"] is not None
+        assert row["a_volatility_pct_1h_of_1d"] is row["a_volatility_pct_1h_of_1w"] is None
+        assert row["a_volatility_pct_1d_of_1w"] is not None
+
     def test_one_hour_alone_reads_the_same_as_among_many(self):
         # A live run asks for one hour and the database's writer for all of them
         hours = list(range(_at(10), _at(760), _HOUR))
@@ -1600,7 +1662,8 @@ class TestVolatility:
         many = _columns(_HAND_A, _HAND_B, hours, minutes=minutes)
         for i in range(0, len(hours), 37):
             alone = _columns(_HAND_A, _HAND_B, [hours[i]], minutes=minutes)
-            for name in pair_features.VOLATILITY_COLUMNS:
+            for name in (*pair_features.VOLATILITY_COLUMNS,
+                         *pair_features.VOLATILITY_RATIO_COLUMNS):
                 assert _same(alone[name], many[name][i:i + 1]), (i, name)
 
     def test_a_live_run_s_30_days_of_candles_give_the_stored_figures(self):
@@ -1616,7 +1679,8 @@ class TestVolatility:
                 live = _columns(*hourly, [hour], minutes=[
                     [c for c in candles if hour - 720 * _HOUR <= c["ts"] <= hour]
                     for candles in minutes])
-                for name in pair_features.VOLATILITY_COLUMNS:
+                for name in (*pair_features.VOLATILITY_COLUMNS,
+                             *pair_features.VOLATILITY_RATIO_COLUMNS):
                     assert _same(live[name], stored[name][i:i + 1]), (hour, name)
                     above_0 += bool(stored[name][i] > 0)
         assert above_0 > 100
@@ -1898,6 +1962,11 @@ class TestSnapshotColumnsShape:
     def test_changed_volatility_windows_are_refused(self, monkeypatch):
         monkeypatch.setattr(config, "PAIR_VOLATILITY_WINDOWS", ("1d", "1w"))
         with pytest.raises(ValueError, match="PAIR_VOLATILITY_WINDOWS"):
+            _columns(_HAND_A, _HAND_B, [_H])
+
+    def test_changed_volatility_comparisons_are_refused(self, monkeypatch):
+        monkeypatch.setattr(config, "PAIR_VOLATILITY_RATIOS", (("1h", "1d"),))
+        with pytest.raises(ValueError, match="PAIR_VOLATILITY_RATIOS"):
             _columns(_HAND_A, _HAND_B, [_H])
 
     @pytest.mark.parametrize("change", [

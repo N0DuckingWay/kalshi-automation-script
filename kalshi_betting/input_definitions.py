@@ -191,7 +191,8 @@ def _period_columns() -> dict[str, tuple[str, str]]:
 
 def _volatility_columns() -> dict[str, tuple[str, str]]:
     """
-    Define the columns that say how much a price jumped from one minute to the next.
+    Define the columns that say how much a price jumped from one minute to the next, and those
+    that set a shorter period's figure against a longer one's.
 
     Returns:
         dict[str, tuple[str, str]]: As DEFINITIONS.
@@ -208,6 +209,12 @@ def _volatility_columns() -> dict[str, tuple[str, str]]:
                 "can be high with no trades at all.",
                 f"√(the average of (m − the average m)²), where m is each minute's move in p, "
                 f"{price}, and a missing bid counts as {_CENT}")
+        for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
+            told[f"{start}_volatility_pct_{shorter}_of_{longer}"] = (
+                f"How much {what} jumped in {_PERIODS[shorter][0]}, as a percent of how much it "
+                f"jumped over {_PERIODS[longer][0]}. Above 100: jumpier than usual. Empty when it "
+                "never jumped in the longer time.",
+                f"100 × {start}_volatility_{shorter} ÷ {start}_volatility_{longer}")
     return told
 
 

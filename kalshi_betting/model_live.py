@@ -557,7 +557,9 @@ def reads_minutes(model: LoadedModel) -> bool:
     Returns:
         bool: True when it does, so a run must read them.
     """
-    return not set(pair_features.VOLATILITY_COLUMNS).isdisjoint(model.columns)
+    # A volatility percent is worked out from two volatilities, so it needs them too
+    return not {*pair_features.VOLATILITY_COLUMNS,
+                *pair_features.VOLATILITY_RATIO_COLUMNS}.isdisjoint(model.columns)
 
 
 def reads_later_deadlines(model: LoadedModel) -> bool:

@@ -346,6 +346,11 @@ def _snapshot_rows(a: _Contract, b: _Contract, rng: np.random.Generator) -> list
         if number % 11:
             for place, name in enumerate(pair_features.VOLATILITY_COLUMNS):
                 row[name] = round(0.015 + 0.01 * math.sin(number / (4 + place)), 4)
+            for name in ("a", "b", "spread"):
+                for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
+                    row[f"{name}_volatility_pct_{shorter}_of_{longer}"] = (
+                        100 * row[f"{name}_volatility_{shorter}"]
+                        / row[f"{name}_volatility_{longer}"])
         row["ts"] = hour
         rows.append(row)
     return rows
