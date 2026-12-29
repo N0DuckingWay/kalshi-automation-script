@@ -1720,9 +1720,10 @@ def run_job(retries: int = 0) -> None:
                 logging.error(
                     "Job bought NO pair (exit %d): the run could not tell which ladders "
                     "the account already holds (a held market could not be identified, "
-                    "or the list of the account's positions was cut short or could not "
-                    "back Kalshi's value of the open positions). The slot counts as done "
-                    "— see the ERROR in kalshi_arb.log that says which.",
+                    "a market was held after the sales that was not held when the run "
+                    "started, or the list of the account's positions was cut short or "
+                    "could not back Kalshi's value of the open positions). The slot "
+                    "counts as done — see the ERROR in kalshi_arb.log that says which.",
                     end.exit_code,
                 )
             elif end.exit_code == EXIT_RUN_IN_PROGRESS:

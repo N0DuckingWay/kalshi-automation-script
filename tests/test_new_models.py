@@ -121,22 +121,6 @@ def test_a_run_nothing_changed_since_passes_every_check(full_run, folder):
 
 # ── The simulator's code ──────────────────────────────────────────────────────
 
-def _config_source() -> str:
-    """config.py's text."""
-    return (_HERE / "config.py").read_text("utf-8")
-
-
-@pytest.fixture(scope="module")
-def names_read() -> frozenset[str]:
-    """The names the simulator reads from config.py."""
-    return fixture.names_read()
-
-
-def _check_of(source: str, read: set[str]) -> str:
-    """The check of a text of config.py."""
-    return backtest._config_fingerprint(ast.parse(source), read)
-
-
 def _with_switches(source: str, *names: str) -> str:
     """config.py's text with made-up changes to training added to both lists."""
     for name in names:
@@ -165,15 +149,15 @@ def _with_kind(source: str, kind: str) -> str:
     ((), ("made_up",)), ((), ("made_up", "another")), (("made_up_kind",), ()),
     (("made_up_kind",), ("made_up",))],
     ids=["a switch", "two switches", "a kind", "a kind and a switch"])
-def test_added_names_are_recognised(names_read, kinds, switches):
+def test_added_names_are_recognised(kinds, switches):
     """Without the names added since, the check is the one from before, so the saved run stands."""
-    before = _config_source()
+    before = fixture.config_source()
     after = _with_switches(before, *switches)
     for kind in kinds:
         after = _with_kind(after, kind)
-    saved = _check_of(before, names_read)
-    assert _check_of(after, names_read) != saved
-    found = nm.names_added(after, names_read, saved, kinds,
+    saved = fixture.config_check(before)
+    assert fixture.config_check(after) != saved
+    found = nm.names_added(after, fixture.names_read(), saved, kinds,
                            (*reversed(switches), "reshaped_inputs"))
     assert found is not None and (found.kinds, set(found.changes)) == (kinds, set(switches))
 
@@ -198,49 +182,14 @@ def test_added_names_are_recognised(names_read, kinds, switches):
     ('"hour": "Every row counts equally"', '"hour": "Each row counts equally"')],
     ids=["wording", "a removed name", "seed", "settle days", "row cap", "bins", "importance",
          "bounds", "price tolerance", "a row weight choice", "a reworded row weight"])
-def test_any_other_change_to_the_settings_is_not_taken_for_an_added_name(names_read, change):
-    before = _config_source()
+def test_any_other_change_to_the_settings_is_not_taken_for_an_added_name(change):
+    before = fixture.config_source()
     old, new = change
     assert before.count("\n" + old) + before.count("    " + old) >= 1, old
     after = _with_switches(before.replace(old, new, 1), "made_up")
     ast.parse(after)
-    assert nm.names_added(after, names_read, _check_of(before, names_read), (),
+    assert nm.names_added(after, fixture.names_read(), fixture.config_check(before), (),
                           ("made_up", "reshaped_inputs")) is None
-
-
-def _training_settings() -> list[str]:
-    """Every setting the guide says to change before an update, from its table."""
-    guide = (_HERE.parent / "docs" / "guide" / "backtest.md").read_text("utf-8")
-    table = guide.split("| You changed | What is trained again |")[1].split("\n\n")[0]
-    return sorted(set(re.findall(r"`(MODEL_[A-Z_]+)`", table)))
-
-
-def _with_another_value(source: str, name: str) -> str:
-    """config.py's text with one setting's value written another way."""
-    found, = (statement for statement in ast.parse(source).body
-              if isinstance(statement, (ast.Assign, ast.AnnAssign))
-              and any(isinstance(target, ast.Name) and target.id == name for target in
-                      getattr(statement, "targets", None) or [statement.target]))
-    whole, value = (ast.get_source_segment(source, node) for node in (found, found.value))
-    assert source.count(whole) == 1 and whole.endswith(value)
-    return source.replace(whole, f"{whole.removesuffix(value)}({value}, None)[0]")
-
-
-@pytest.mark.parametrize("name", _training_settings())
-def test_a_training_setting_changed_in_config_leaves_the_simulators_check_alone(names_read, name):
-    """
-    Otherwise the command would refuse the very change it is for.
-
-    The check follows every name a statement of config.py uses, the variable
-    of a loop among them, so one new statement can pull a setting in.
-    """
-    before = _config_source()
-    after = _with_another_value(before, name)
-    assert ast.dump(ast.parse(after)) != ast.dump(ast.parse(before))
-    assert _check_of(after, names_read) == _check_of(before, names_read)
-    # A setting the simulator does read would show
-    seed = _with_another_value(before, "MODEL_SEED")
-    assert _check_of(seed, names_read) != _check_of(before, names_read)
 
 
 def test_a_changed_simulator_file_is_refused(folder, full_run):

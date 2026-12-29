@@ -50,7 +50,7 @@ Purpose:
     categories and tags, so the backtest can compare the models with
     Kalshi's own price, and each month's model's scores on the hours it
     learned from, which show a model that memorized them. The run scores each tested month (its accuracy ratio
-    and Brier score) with no ranges; forecast_metrics works out all six
+    and Brier score) with no ranges; forecast_metrics works out all eight
     forecast scores with their 90% ranges for the backtest's views of the
     results (backtester._model_views, which backtester._model_results runs
     when a backtest is handed a training run), on the hours scored_rows
