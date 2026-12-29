@@ -500,6 +500,7 @@ A model that was not trained is listed with the reason.
 | Avg. effect | How far the forecast moves, on average, when the column goes up by one standard deviation (its usual distance from its average) and nothing else changes |
 | Combined avg. effect | The same step, with the other columns moved as they usually move with it |
 
+- **Rest the pointer on a column's name, or on a figure's header,** to see what it means, here and in the pop-up below.
 - **"see this data for all inputs"** opens the same figures for every column. Click a header to sort.
 - **A yes-or-no column always shows an Avg. effect of 0.0** for the random forest and XGBoost. The dots show what it really does.
 - **The effects say how a model answers,** not what the market would do.
