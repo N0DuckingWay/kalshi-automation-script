@@ -313,6 +313,7 @@ How a reply to an order becomes a full fill, a kill or an unknown outcome. The r
 - **After a kill, a first reading of exactly zero is judged at once.** An order that did fill behind a kill reply could still pass while the ledger lags.
 - **A ledger that lags more than 7 seconds** can FAIL a close that worked.
 - **`--dest-shard` may not be the source shard, 0 (DR-22):** `v2_probe._step_transfer` refuses it as NEUTRAL before any transfer is sent. A transfer from a shard to itself could never raise that shard's balance, so the step would report money in flight that never moved.
+- **When the `transfer` step's move back raises, the cent may be on either shard:** the transfer may have landed before the error. `v2_probe._step_transfer` prints not to move anything yet, what both shards held before the step, and to move the cent back by hand only if the far shard still holds it. It never sends the move back twice. Guard: `tests/test_v2_probe.py::TestTransferStep::test_a_return_that_raises_says_to_check_before_moving_anything`.
 
 ## The retired order path
 

@@ -2103,9 +2103,22 @@ def _step_transfer(client: Any, ticker: str, assume_yes: bool, dest_shard: int) 
     # (TS-30).
     back_id = _transfer_leg(client, dest_shard, _TRANSFER_SOURCE_SHARD, "return")
     if back_id is False:
+        # The POST raised, so whether the cent came back is unknown: say to look
+        # before moving anything, since a move by hand after a transfer that
+        # landed would move it twice. A shard missing from the first balance
+        # read is printed as unknown, never as 0c.
+        held = {
+            shard: f"{before[shard]}c" if shard in before else "an unknown amount"
+            for shard in (_TRANSFER_SOURCE_SHARD, dest_shard)
+        }
         print(
-            f"*** {_TRANSFER_PROBE_CENTS}c is stranded on shard {dest_shard} — move "
-            "it back manually in the Kalshi UI. ***"
+            f"*** DO NOT MOVE ANYTHING YET. The {_TRANSFER_PROBE_CENTS}c may still be on "
+            f"shard {dest_shard}, or already back on shard {_TRANSFER_SOURCE_SHARD}. Wait a "
+            "few minutes, then check each shard's balance in the Kalshi UI. Before this step, "
+            f"rounded down to whole cents, shard {_TRANSFER_SOURCE_SHARD} held "
+            f"{held[_TRANSFER_SOURCE_SHARD]} and shard {dest_shard} held {held[dest_shard]}. Move "
+            f"{_TRANSFER_PROBE_CENTS}c back by hand only if shard {dest_shard} still holds "
+            "it. ***"
         )
         return _FAIL
     target_back = {_TRANSFER_SOURCE_SHARD: before.get(_TRANSFER_SOURCE_SHARD, 0)}

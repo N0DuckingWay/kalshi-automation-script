@@ -281,7 +281,7 @@ The probe checks on the real account that Kalshi's order system ("V2") does what
 | `2` | NEUTRAL: nothing proven, a bad argument, or the lock was held | Read why and run it again. It is no reason to stop the bot |
 
 - **After a FAIL,** close a position in the Kalshi UI only when the printed warnings say to, and never one the bot holds. When a reply cannot be read or the mapping is disproven, the probe does not send the closing order, because that order relies on the mapping. It names what to close by hand.
-- **After a failed `transfer`,** check each shard's cash in the Kalshi UI before you move anything, even if the probe says the cent is stranded. The transfer may still land, and moving it by hand would then move it twice.
+- **After a failed `transfer`,** check each shard's cash in the Kalshi UI before you move anything. The transfer may still land, and moving it by hand would then move it twice. When it is the move back that failed, the probe prints what each shard held before the step, to compare with.
 - **After an interrupted probe,** check the account in the Kalshi UI: a position of 0.01 contracts may be open.
 - **Short waits are normal.** Kalshi's position record can lag an order, so the probe reads it again after 1, 2 and 4 seconds before judging.
 - **`yes-close` passes only** when the account reads exactly flat and the sale's reply reports the 0.01 sold with nothing left.
