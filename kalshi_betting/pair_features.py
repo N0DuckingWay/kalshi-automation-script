@@ -444,12 +444,14 @@ def _volatility_meanings() -> dict[str, str]:
             f"How much {what} jumped from one hour to the next over the last "
             f"{_window_words(lengths[suffix])}, in dollars: the standard deviation of its "
             "hourly moves, so 0.02 means a usual hour's move was about 2 cents away from the "
-            "average one. 0 when it never moved, or moved by the same amount every hour. A "
-            "price is halfway between the YES ask and 1 minus the NO ask the candle stores, as "
-            f"in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, and an "
-            "offer that appears, goes or shifts counts as a move even when nobody trades. In a "
-            "contract few people trade that can be most of it. An hour with no candle keeps "
-            f"the last price for up to {config.PAIR_FEATURE_MAX_CARRY_HOURS} hours. Empty "
+            "average one. 0 when every move counted was the same, as when the price stood "
+            "still. A price is halfway between the YES ask and 1 minus the NO ask the candle "
+            f"stores, as in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, "
+            "and an offer that appears, goes or shifts counts as a move even when nobody "
+            "trades. In a contract few people trade that can be most of it. An hour in which "
+            "nobody offers YES has no price, so a move into it, out of it or across it is not "
+            "counted. An hour with no candle keeps the last price for up to "
+            f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours. Empty "
             f"(NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
             "hourly moves are known, as when the contract was listed only lately.")
         for name, what in measured.items() for suffix in config.PAIR_VOLATILITY_WINDOWS}
@@ -1502,7 +1504,8 @@ def _volatility(prices: np.ndarray, places: np.ndarray, hours: int) -> np.ndarra
         for running in (np.concatenate(([0], np.cumsum(values, dtype=np.int64)))
                         for values in (known, whole, whole * whole)))
     # The number of moves squared times their variance: exact in whole numbers,
-    # and never below 0. Moves of up to $1 stay far inside 64 bits over 30 days
+    # and never below 0. A gap between two prices can move by almost $2 in an
+    # hour, and 30 days of such moves stay well inside 64 bits
     spread = np.sqrt((count * squares - total * total).astype(np.float64))
     return np.where(count >= config.PAIR_VOLATILITY_MIN_SHARE * hours,
                     spread / np.maximum(count, 1) / _VOLATILITY_UNITS_PER_DOLLAR, np.nan)

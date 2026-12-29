@@ -1626,7 +1626,8 @@ def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, wind
         what=(f"How much {words} jumped from one hour to the next in the window (dollars): 0.02 "
               "means a usual hour's move was about 2 cents away from the average one. An offer "
               "that appears, goes or shifts counts as a move, so in a contract few people trade "
-              "much of it is not trading."),
+              "much of it is not trading. An hour in which nobody offers YES has no price, so "
+              "moves into, out of or across it are not counted."),
         x_title="Window the volatility is measured over", y_title="Volatility (dollars)")
 
 

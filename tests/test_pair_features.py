@@ -1316,6 +1316,19 @@ class TestVolatility:
         # The price-change columns read real bids alone
         assert row["a_mid_chg_1h"] is None
 
+    def test_a_move_across_an_hour_nobody_offers_yes_is_not_counted(self):
+        # 40 cents, an hour with no seller (the candle's ask is $1.00), then 60 cents
+        prices = [0.40] * 30 + [0.60] * 19
+        steady = _hourly([0.7] * 49)
+        whole = _row(_columns(_hourly(prices), steady, [_at(48)]))
+        assert whole["a_volatility_1d"] > 0.03
+        gone = _hourly(prices)
+        gone[30] = _candle(_at(30), 1.0, 0.39, 1, 1)
+        row = _row(_columns(gone, steady, [_at(48)]))
+        assert row["a_volatility_1d"] == 0.0 and row["spread_volatility_1d"] == 0.0
+        # The hour itself has no price, as the bot's own gap has none
+        assert _row(_columns(gone, steady, [_at(30)]))["gate_mid_spread"] is None
+
     def test_it_agrees_with_a_slow_separate_calculation(self):
         rng = random.Random(20261228)
         filled = dict.fromkeys(pair_features.VOLATILITY_COLUMNS, 0)

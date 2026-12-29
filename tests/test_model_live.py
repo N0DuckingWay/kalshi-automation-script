@@ -1597,14 +1597,15 @@ class TestLivePathsGiveTheDatabaseRow:
 
     def test_a_long_history_s_volatilities_are_the_database_s(self, tmp_path, monkeypatch):
         # 60 days of prices with holes in them, so a run, which reads 37 days, starts its
-        # reads in the middle: the 30-day volatility needs nearly all it reads
+        # reads in the middle. One hole lies across the start of the last hour's 30 days:
+        # the price there is 161 hours old, near the oldest a run reads and may use
         rng = random.Random(1228)
         legs = []
         for leg, low in zip(_quiet_pair(20), (0.30, 0.50), strict=True):
             candles = []
             for hour in range(60 * 24 + 1):
                 # Eight hours in every fifty have no candle, and now and then nobody bids
-                if hour % 50 >= 8:
+                if hour % 50 >= 8 and not 560 <= hour < 760:
                     ask = round(low + rng.randint(0, 9) / 100, 2)
                     bid = rng.choice([None, round(ask - 0.03, 2)])
                     candles.append(fx.Candle(_QUIET_HOUR - (60 * 24 - hour) * _HOUR, ask, bid, 1, 100))
@@ -1615,8 +1616,8 @@ class TestLivePathsGiveTheDatabaseRow:
         columns = pair_features.model_input_columns(onehot)
         series = {leg.series: (leg.category, leg.tags) for leg in legs}
         # Twelve hours over the last 45 days that have prices
-        late = [row for row in stored if row["ts"] <= _QUIET_HOUR][::-97][:12]
-        assert len(late) == 12
+        late = [row for row in stored if row["ts"] <= _QUIET_HOUR][::-95][:12]
+        assert len(late) == 12 and late[0]["ts"] == _QUIET_HOUR
         for want in late:
             row = model_live.build_row(*(_market_of(leg) for leg in legs), _reads(want["ts"]),
                                        series_categories=series, model=_loaded(columns, onehot))
