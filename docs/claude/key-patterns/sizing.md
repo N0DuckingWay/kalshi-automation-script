@@ -6,6 +6,7 @@ How the bot decides the size of a time-series pair trade: YES on the earlier mar
 
 - [What the sizer does, in order](#what-the-sizer-does-in-order)
 - [Kelly's denominator includes the fee (DR-62)](#kellys-denominator-includes-the-fee-dr-62)
+- [Two other share rules: equal risk and maximum Sharpe](#two-other-share-rules-equal-risk-and-maximum-sharpe)
 - [Size on the portfolio value, spend only cash](#size-on-the-portfolio-value-spend-only-cash)
 - [How deep enrichment reads a book](#how-deep-enrichment-reads-a-book)
 - [Finding the size: a search over real fill prices](#finding-the-size-a-search-over-real-fill-prices)
@@ -57,6 +58,23 @@ A Kelly fraction above 0 means a positive expected value at the smooth fee, not 
 - **What still gets through:** near the break-even line, a trade of a few contracts. With YES at $0.30 on A and NO at $0.50 on B, one pair can win $0.16 or lose $0.84. At a chance of profit of 0.835 (k 0.75, mid spread $0.22) its expected value is −$0.005.
 - **What is checked:** `compute_trade` checks only that a win pays more than nothing (above `PRICE_EPSILON`). `select_portfolio`'s shrink is stricter and does check the expected value at the exact fees.
 - **A smaller count is not tried.** Because of the rounding, what a win pays does not rise steadily with the count: at $0.04 + $0.95, two and four pairs win nothing and three win a cent. A pair refused at four is not tried at three.
+
+## Two other share rules: equal risk and maximum Sharpe
+
+**`config.weighted_share(weighting, p, cost)` gives a pair's share of the portfolio value under a rule other than Kelly's.** `p` is the pair's chance of paying, and `cost` is what one contract pair costs with its fee. No sizer reads it: the live bot and the backtest both size by Kelly. Live runs must keep doing so.
+
+| Weighting | Share before the size cap | In words |
+|---|---|---|
+| `equal-risk` | `EQUAL_RISK_PER_PAIR × cost ÷ √(p × (1 − p))` | The same expected swing in every pair: one standard deviation of its result is 8% of the portfolio value |
+| `max-sharpe` | `cost × (p − cost) ÷ (p × (1 − p))` | The expected return divided by its variance |
+
+- **A weighting never decides whether to buy.** A pair whose cost is not below `p` gets a share of 0. Without that test, equal risk's formula would stake money on losing pairs.
+- **A certain win (`p` of 1) gets a share of 1,** since it has no risk to divide by. The size cap then decides. No share is above 1.
+- **`EQUAL_RISK_PER_PAIR` is 0.08** to keep the stakes near Kelly's at the k values used most. It was not picked for its returns.
+- **A share can grow as the pair gets dearer,** where Kelly's shrinks. Equal risk's grows for as long as the pair has an edge; maximum Sharpe's grows until the cost reaches half of `p`, then falls. So the share at the best price is not always the most a deeper, dearer trade can get. `config.largest_weighted_share` gives that most, at this cost or any higher one. Use it, never the share at the best price, to tell whether a size cap could bind.
+- **`kelly` has no rule here:** asking for its share of a pair that has an edge and a `p` below 1 raises `ValueError`, because the sizer works out Kelly's share itself.
+
+`tests/test_config.py::TestWeightedShares` pins the formulas and the bound.
 
 ## Size on the portfolio value, spend only cash
 

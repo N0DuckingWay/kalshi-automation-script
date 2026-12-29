@@ -1,5 +1,6 @@
 """Tests for config.py fee helpers, the score pairs are ranked by
 (expected_monthly_return), the time-series probability model, the
+share a pair gets under each weighting (weighted_share), the
 deadline-gap tier (with the backtest's spread band and
 tier-floors switch), the live toggles (LiveSettings and its helpers), the
 per-category k table (its cells and bands, its JSON and its one loader of
@@ -1658,6 +1659,72 @@ class TestMaxKellyFraction:
         s = _settings(interval_discount=0.75, size_cap=0.1)
         assert max_kelly_fraction("time_series", s) == 0.1
         assert max_kelly_fraction("same_title", s) == 0.0
+
+
+class TestWeightedShares:
+    """config.weighted_share and config.largest_weighted_share: the share of
+    the portfolio value a pair gets under the equal-risk and maximum-Sharpe
+    weightings, and the most it can get at a set cost or any higher one. A
+    largest share that came out too small would let a cap on a pair's size
+    pass for one that never binds, when at a dearer price it does."""
+
+    _RULES = (config.WEIGHTING_EQUAL_RISK, config.WEIGHTING_MAX_SHARPE)
+
+    def test_the_choices_and_what_the_pages_call_them(self):
+        assert config.WEIGHTING_CHOICES == ("kelly", "equal-risk", "max-sharpe")
+        assert config.WEIGHTING_DEFAULT == "kelly"
+        assert config.WEIGHTING_LABELS == {"kelly": "Kelly", "equal-risk": "Equal risk",
+                                           "max-sharpe": "Maximum Sharpe"}
+        assert config.EQUAL_RISK_PER_PAIR == 0.08
+
+    def test_known_values(self):
+        # A win chance of 0.8 has a standard deviation of 0.4 (a variance of 0.16)
+        assert (config.weighted_share("equal-risk", 0.8, 0.6)
+                == pytest.approx(config.EQUAL_RISK_PER_PAIR * 0.6 / 0.4))
+        assert config.weighted_share("max-sharpe", 0.8, 0.6) == pytest.approx(0.6 * 0.2 / 0.16)
+
+    def test_no_edge_gets_nothing(self):
+        # Costing exactly what it is expected to pay, or more
+        for w in self._RULES:
+            assert config.weighted_share(w, 0.6, 0.6) == 0.0
+            assert config.weighted_share(w, 0.6, 0.7) == 0.0
+
+    def test_a_certain_win_leaves_it_to_the_cap(self):
+        for w in self._RULES:
+            assert config.weighted_share(w, 1.0, 0.6) == 1.0
+
+    def test_no_share_is_above_the_whole_account(self):
+        # Both formulas pass 1 for a nearly certain win: about 1.5 and 240 here
+        assert config.EQUAL_RISK_PER_PAIR * 0.6 / math.sqrt(0.999 * 0.001) > 1.0
+        for w in self._RULES:
+            assert config.weighted_share(w, 0.999, 0.6) == 1.0
+
+    def test_no_higher_cost_gets_more_than_the_largest(self):
+        r = random.Random(1)
+        for _ in range(20_000):
+            p = r.uniform(0.02, 0.9999)
+            low = r.uniform(0.001, p)
+            cost = r.uniform(low, 1.2)
+            for w in self._RULES:
+                assert (config.weighted_share(w, p, cost)
+                        <= config.largest_weighted_share(w, p, low) + 1e-12), (w, p, low, cost)
+
+    def test_the_largest_is_a_share_some_cost_gets(self):
+        # The largest is no looser than it need be. Equal risk's share grows
+        # with the cost, up to the win chance; maximum Sharpe's peaks at half
+        # the win chance (0.4 here) and only falls from there
+        just_under = math.nextafter(0.8, 0.0)
+        assert (config.largest_weighted_share("equal-risk", 0.8, 0.3)
+                == pytest.approx(config.weighted_share("equal-risk", 0.8, just_under)))
+        assert (config.largest_weighted_share("max-sharpe", 0.8, 0.3)
+                == config.weighted_share("max-sharpe", 0.8, 0.4))
+        assert (config.largest_weighted_share("max-sharpe", 0.8, 0.6)
+                == config.weighted_share("max-sharpe", 0.8, 0.6))
+
+    def test_kelly_has_no_share_rule(self):
+        for share in (config.weighted_share, config.largest_weighted_share):
+            with pytest.raises(ValueError, match="no share rule for weighting 'kelly'"):
+                share("kelly", 0.8, 0.6)
 
 
 class TestPairSizeCap:

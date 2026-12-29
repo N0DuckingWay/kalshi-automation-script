@@ -54,6 +54,9 @@ Notes:
     production run both trims held pairs (and lone legs: the later market of
     a time-series pair, still held after the earlier one paid out $0) and may
     add to them.
+    The share of the account a pair gets under a weighting other than Kelly
+    (weighted_share, largest_weighted_share: equal risk and maximum Sharpe)
+    lives here too. Live runs size by Kelly alone and read neither.
     Per-category k (DR-81) lives here too: a table the backtest measures, one
     k per Kalshi category in each band of mid spread (KTable, which refuses a
     table too large to keep with its own KTableTooLarge), which a run
@@ -591,6 +594,34 @@ RANK_BY_DEFAULT    = RANK_BY_EXPECTED
 # What a log line and the pages call each one
 RANK_BY_LABELS     = {RANK_BY_EXPECTED: "highest expected return",
                       RANK_BY_WIN_PROFIT: "highest profit if it wins"}
+
+# The rules for how much of the account's portfolio value a pair that passes
+# every check gets, before the size cap (pair_size_cap):
+#   - WEIGHTING_KELLY: Kelly's fraction, a bigger bet for a bigger edge. The
+#     sizer works it out itself (strategy._evaluate_size), and live runs size
+#     by nothing else;
+#   - WEIGHTING_EQUAL_RISK: the same expected swing in every pair,
+#     EQUAL_RISK_PER_PAIR of the portfolio value;
+#   - WEIGHTING_MAX_SHARPE: the pair's expected return divided by the variance
+#     of that return, so a pair gets more for a bigger edge and less for a
+#     bigger risk.
+# weighted_share works out the last two. A weighting sets only how much a pair
+# gets, never whether it is worth buying: a pair with no edge after its fee
+# gets nothing under any of them.
+WEIGHTING_KELLY      = "kelly"
+WEIGHTING_EQUAL_RISK = "equal-risk"
+WEIGHTING_MAX_SHARPE = "max-sharpe"
+WEIGHTING_CHOICES    = (WEIGHTING_KELLY, WEIGHTING_EQUAL_RISK, WEIGHTING_MAX_SHARPE)
+WEIGHTING_DEFAULT    = WEIGHTING_KELLY
+# What a person reads for each one
+WEIGHTING_LABELS     = {WEIGHTING_KELLY: "Kelly", WEIGHTING_EQUAL_RISK: "Equal risk",
+                        WEIGHTING_MAX_SHARPE: "Maximum Sharpe"}
+# The expected swing equal risk gives every pair, as a share of the portfolio
+# value (0.08 is 8%): one standard deviation of what the pair's stake returns,
+# before the size cap. Chosen to keep the stakes near Kelly's at the k values
+# used most, not for the returns it gives. A higher value stakes more on every
+# pair in the same proportion, up to the size cap.
+EQUAL_RISK_PER_PAIR  = 0.08
 
 # The sell levels the backtest dashboard's Sell select offers, beside "no
 # selling": sell a whole position once its realized profit (what selling it at
@@ -8529,6 +8560,108 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         table = settings.k_by_days if settings.category_k is None else settings.category_k
         k = settings.interval_discount if table is None else table.smallest_k
     return min(pair_size_cap(pair_type, settings.size_cap), round(1.0 - k, 12))
+
+
+def _share_at(weighting: str, p: float, cost: float) -> float:
+    """
+    Return the share of the portfolio value a weighting's formula gives a pair.
+
+    A pair costs `cost` and pays CONTRACT_PAYOUT_DOLLARS ($1) with chance p,
+    else nothing. So for each dollar staked it earns (p - cost) / cost on
+    average, with a standard deviation (the usual size of the swing around
+    that average) of sqrt(p x (1 - p)) / cost. The two formulas follow:
+
+    equal risk: the share whose swing is EQUAL_RISK_PER_PAIR of the portfolio
+        value, which is EQUAL_RISK_PER_PAIR over that standard deviation.
+    maximum Sharpe: the average return over its variance (the standard
+        deviation squared), which is cost x (p - cost) / (p x (1 - p)).
+        Shares in this proportion give a set of unrelated bets the most
+        average return for its swing.
+
+    It does not test that the pair has an edge: weighted_share does that
+    first, and largest_weighted_share asks for equal risk at a cost of
+    exactly p, where there is none.
+
+    Args:
+        weighting (str): WEIGHTING_EQUAL_RISK or WEIGHTING_MAX_SHARPE.
+        p (float): The pair's chance of paying, in (0, 1].
+        cost (float): What one contract pair costs with its fee, in dollars,
+            above 0 and at most p.
+
+    Returns:
+        float: The share, at most 1.0. 1.0 for a certain win (p of 1), which
+            has no risk to divide by, so the size cap alone decides.
+
+    Raises:
+        ValueError: If p is below 1 and the weighting is neither of the two
+            (Kelly's share is worked out by the sizer, not here).
+    """
+    variance = p * (1.0 - p)
+    if variance <= 0.0:
+        # A certain win has no risk to divide by: the size cap decides
+        return 1.0
+    if weighting == WEIGHTING_EQUAL_RISK:
+        return min(1.0, EQUAL_RISK_PER_PAIR * cost / math.sqrt(variance))
+    if weighting == WEIGHTING_MAX_SHARPE:
+        return min(1.0, cost * (p - cost) / variance)
+    raise ValueError(f"no share rule for weighting {weighting!r}")
+
+
+def weighted_share(weighting: str, p: float, cost: float) -> float:
+    """
+    Return the share of the portfolio value a pair gets, before the size cap.
+
+    The rule for the two weightings besides Kelly (the WEIGHTING_ constants
+    say what each does, _share_at how each is worked out). A pair that costs
+    as much as it is expected to pay, or more, gets nothing under either:
+    equal risk's formula alone would stake money on it.
+
+    Args:
+        weighting (str): WEIGHTING_EQUAL_RISK or WEIGHTING_MAX_SHARPE.
+        p (float): The pair's chance of paying, in [0, 1].
+        cost (float): What one contract pair costs with its fee, in dollars,
+            above 0.
+
+    Returns:
+        float: The share, from 0.0 to 1.0: 0.0 when cost is not below p, and
+            1.0 for a certain win, which leaves the size to the cap.
+
+    Raises:
+        ValueError: If a pair with an edge and a risk (cost below p, p below
+            1) is asked for under any other weighting, Kelly included.
+    """
+    return _share_at(weighting, p, cost) if cost < p else 0.0
+
+
+def largest_weighted_share(weighting: str, p: float, cost: float) -> float:
+    """
+    Return the most weighted_share can give a pair at this cost or any higher one.
+
+    A larger trade buys deeper into the order books, so each of its contract
+    pairs costs more than one at the best price, and a pair's share can grow
+    as its cost does. This is the bound that holds at every size: a size cap
+    at or above it never lowers the pair's share.
+
+    Equal risk's share grows with the cost for as long as the pair has an
+    edge, so its largest is the one at a cost of p. Maximum Sharpe's grows up
+    to a cost of p / 2 and falls after it, so its largest is at p / 2, or at
+    the cost given when that is already past it.
+
+    Args:
+        weighting (str): WEIGHTING_EQUAL_RISK or WEIGHTING_MAX_SHARPE.
+        p (float): The pair's chance of paying, in (0, 1].
+        cost (float): The least one contract pair costs with its fee, in
+            dollars: above 0 and below p, a pair with an edge.
+
+    Returns:
+        float: The largest share, at most 1.0.
+
+    Raises:
+        ValueError: If p is below 1 and the weighting is any other, Kelly
+            included.
+    """
+    return _share_at(weighting, p,
+                     p if weighting == WEIGHTING_EQUAL_RISK else max(cost, p / 2.0))
 
 
 # ── Selling a held position early ─────────────────────────────────────────────
