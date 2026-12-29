@@ -154,7 +154,7 @@ class TestPages:
         assert pages["Hourly entry check"] == (glossary.PAGE_MODELS,)
         models = [t for t, _, _ in glossary.terms_for(glossary.PAGE_MODELS)]
         assert "Calibration curve (reliability chart)" in models
-        assert models[-1] == "Hourly entry check"
+        assert models[-1] == "SHAP value (push)"
         text = {t: m for t, m, _, _ in glossary.TERMS}["Hourly entry check"]
         assert "break-even" in text and "Monday 9am" in text
 
@@ -207,7 +207,9 @@ class TestPages:
         assert [t for t in pairs if t not in shared] == own
         pages = {entry[0]: entry[3] for entry in glossary.TERMS}
         for name in own:
-            assert pages[name] == (glossary.PAGE_PAIRS,), name
+            # The Models page's combined effects are worked out from correlations too
+            shown = (glossary.PAGE_PAIRS, *([glossary.PAGE_MODELS] if name == "Correlation" else []))
+            assert pages[name] == shown, name
         # The shared five are shown on the backtest, Data and Pairs pages, and
         # not on the Models page
         for name in shared:

@@ -799,6 +799,15 @@ def test_one_difference_anywhere_is_found(full_run, change):
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",))
 
 
+def test_what_each_input_column_does_is_not_compared(full_run):
+    # Training measures it again when only the way of measuring changed, and no
+    # other result depends on it, so a difference there must not refuse an update
+    changed = _models(full_run)
+    assert changed.input_effects["logit"] and changed.shap["logit"]
+    changed.input_effects["logit"] = changed.shap["logit"] = ()
+    assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)) is None
+
+
 @pytest.mark.parametrize("part, names", [
     (lambda models: models, "saved_name saved_model_kind saved_model_rules saved_read_on "
                             "kept_settings settle_dropped first_month data_through "

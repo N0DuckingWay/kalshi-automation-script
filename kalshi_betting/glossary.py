@@ -56,6 +56,7 @@ _BACKTEST = (PAGE_BACKTEST,)
 _DATA = (PAGE_DATA,)
 _PAIRS = (PAGE_PAIRS,)
 _MODELS = (PAGE_MODELS,)
+_PAIRS_MODELS = (PAGE_PAIRS, PAGE_MODELS)
 # The backtest figures the Models page's money rows and notes use as they are
 _BACKTEST_MODELS = (PAGE_BACKTEST, PAGE_MODELS)
 # The one term the backtest, Data and Models pages share: the calibration curve
@@ -212,7 +213,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "together, not why.",
      "Spots columns that carry the same information and columns that line up with "
      "a pair paying, never proof of a cause.",
-     _PAIRS),
+     _PAIRS_MODELS),
     ("Model based trading",
      "Yes: the backtest replays a trained model, buying, adding to and selling "
      "down each time-series pair at the model's forecast that it pays, in place of "
@@ -495,6 +496,33 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "The replays buy only at the weekly checkpoint, while a live run looks every "
      "hour, so this shows whether a model's forecasts would have paid if it could "
      "buy at any hour.",
+     _MODELS),
+    ("Weight (input column)",
+     "An input column's share of everything a model leaned on. How it is measured "
+     "depends on the kind of model, so compare weights within one model.",
+     "Shows which facts about a pair a model uses most.",
+     _MODELS),
+    ("Standard deviation",
+     "How far a column's values usually are from their average, over the hours a "
+     "model learned from.",
+     "Makes one step the same size, for its own column, in every row of the table.",
+     _MODELS),
+    ("Avg. effect (average marginal effect)",
+     "How far a model's forecast chance moves, on average, when one input column goes "
+     "up by one standard deviation and nothing else changes. +5.0 pts turns a 60% "
+     "forecast into 65%.",
+     "Shows which way a column moves a model's forecast, and how far.",
+     _MODELS),
+    ("Combined avg. effect (combined average marginal effect)",
+     "The same step, with every other column moved too, by its correlation with the "
+     "first column times its own standard deviation.",
+     "Columns seldom change alone, so this is closer to what a model says when that "
+     "column is high.",
+     _MODELS),
+    ("SHAP value (push)",
+     "How many points one input column added to, or took from, one forecast. For one "
+     "hour, every column's pushes add up to its forecast less the average forecast.",
+     "Shows how each column acts across many hours, not only on average.",
      _MODELS),
 )
 
