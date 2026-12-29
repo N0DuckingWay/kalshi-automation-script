@@ -1126,6 +1126,7 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 - **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of a SHAP chart.
 - **A new dot chart needs three of the browser's graphics slots,** and browsers commonly allow about 16 on a page, so too many leave the first ones blank. Switch the dots inside a chart, as the SHAP type menu does, and never add a second set of charts.
 - **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone. A chart has a row for each column of the longer of its two lists, so both menu choices need one definition entry a row, empty where the list has ended.
+- **Give a name in the input columns' tables its definition through `_TipBoxes.attribute`,** never a `title`: the dot charts, the table and the pop-up share one box a name. The script moves a box into the pop-up when it is shown there, because an open pop-up covers everything outside it.
 - **Change a column's definition in `input_definitions.py`.** A new wording there needs no new backtest.
 - **Import no module that places orders, serves the dashboard or trains a model.** Guard test: `tests/test_model_page.py::TestIsolation`.
 

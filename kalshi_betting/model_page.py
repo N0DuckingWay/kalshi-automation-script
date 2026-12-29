@@ -478,7 +478,8 @@ INPUTS_EMPTY = "No input columns were saved for any model, so there is nothing t
 # {top} is config.MODEL_IMPORTANCE_TOP (the most columns listed for a model)
 INPUTS_LEAD = ("The {top} input columns each model leaned on most, heaviest first. {names}, and a "
                "weight is the column's share of the model's total importance. What a model "
-               "leaned on is not proof that leaning on it paid.")
+               "leaned on is not proof that leaning on it paid. Rest the pointer on a name to "
+               "see what it means.")
 # What {names} says, by whether the models reshaped their inputs (config.MODEL_RESHAPED_INPUTS)
 INPUTS_NAMES = {False: "The names are the pair database's own column names",
                 True: "Each is made from the pair database's columns, as the second table says"}
@@ -697,7 +698,7 @@ caption { text-align: left; color: #52514e; font-size: 13px; padding: 4px 0; }
 th { padding: 6px 12px; text-align: left; background: #E3F2FD; }
 td { padding: 5px 12px; vertical-align: top; border-top: 1px solid #E0E0E0; }
 td.num, th.num { text-align: right; }
-th[title], td[title] { cursor: help; }
+th[title], td[title], th[aria-describedby], td[aria-describedby] { cursor: help; }
 tr.money-start th, tr.money-start td, tr.group-start td { border-top: 2px solid #9e9e9e; }
 th.group { text-align: center; border-left: 1px solid #ffffff; }
 .sub { display: block; font-size: 11px; font-weight: normal; color: #52514e; }
@@ -717,7 +718,7 @@ summary { cursor: pointer; font-size: 14px; line-height: 1.4; }
        color: #52514e; margin: 8px 0; }
 .key .ramp { width: 90px; height: 10px; border-radius: 5px; }
 .key .dot { width: 10px; height: 10px; border-radius: 5px; margin-left: 16px; }
-/* What a dot chart's row means, beside the pointer and never in its way */
+/* What a dot chart's row or a table's name means, beside the pointer and never in its way */
 .tip { position: fixed; z-index: 5; box-sizing: border-box; width: 330px; padding: 8px 12px;
        background: #ffffff; border: 1px solid #9e9e9e; border-radius: 4px;
        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); pointer-events: none; }
@@ -749,13 +750,14 @@ ul.how li { font-size: 14px; line-height: 1.4; margin: 6px 0; }
 
 # The page's one script. It switches views, switches the dot charts between their
 # two kinds of dots, opens and sorts the pop-up, and shows what the row of a dot
-# chart under the pointer means. It writes the hidden attribute, a tip's place and
-# a header's sort direction, never any text. It asks Plotly to resize the charts
-# of a view it reveals (a chart drawn while hidden has no width), and to show one
-# kind's dots and row names in a dot chart. It still switches views and
-# definitions if Plotly did not load; it only skips those two. It reads the menus
-# when it starts, so a browser that kept a menu at its old choice still shows what
-# matches. __CONFIG__ is replaced by what the sections registered.
+# chart, or the name in a table, under the pointer means. It writes the hidden
+# attribute, a tip's place and a header's sort direction, never any text, and
+# moves a tip into the pop-up when the name is in there. It asks Plotly to resize
+# the charts of a view it reveals (a chart drawn while hidden has no width), and
+# to show one kind's dots and row names in a dot chart. It still switches views
+# and definitions if Plotly did not load; it only skips those two. It reads the
+# menus when it starts, so a browser that kept a menu at its old choice still
+# shows what matches. __CONFIG__ is replaced by what the sections registered.
 _SCRIPT = """(function () {
   var cfg = __CONFIG__;
   function byId(id) { return document.getElementById(id); }
@@ -802,6 +804,7 @@ _SCRIPT = """(function () {
     var dialog = byId(id), body = byId(id + '-rows'), heads = [];
     byId(id + '-open').addEventListener('click', function () { dialog.showModal(); });
     byId(id + '-close').addEventListener('click', function () { dialog.close(); });
+    dialog.addEventListener('close', hideTip);
     for (var i = 0; byId(id + '-head-' + i); i += 1) { heads.push(byId(id + '-head-' + i)); }
     heads.forEach(function (head, index) {
       head.addEventListener('click', function () { sortRows(body, heads, index); });
@@ -810,6 +813,15 @@ _SCRIPT = """(function () {
   var shown = null;
   function hideTip() {
     if (shown) { shown.hidden = true; shown = null; }
+  }
+  // Shows a tip with its top at under, or its bottom at over where the window ends too soon
+  function placeTip(tip, host, left, over, under) {
+    if (tip.parentNode !== host) { host.appendChild(tip); }
+    tip.hidden = false;
+    shown = tip;
+    var fits = under + tip.offsetHeight <= window.innerHeight;
+    tip.style.left = Math.max(Math.min(left, window.innerWidth - tip.offsetWidth - 8), 8) + 'px';
+    tip.style.top = Math.max(fits ? under : over - tip.offsetHeight, 8) + 'px';
   }
   function showTip(chart, tips, y) {
     var area = chart.querySelector('.nsewdrag');
@@ -821,13 +833,8 @@ _SCRIPT = """(function () {
     if (tip === shown) { return; }
     hideTip();
     if (!tip) { return; }
-    tip.hidden = false;
-    shown = tip;
-    var left = Math.min(chart.getBoundingClientRect().left, window.innerWidth - tip.offsetWidth - 8);
-    var over = plot.top + (row + 0.1) * high - 14, under = over + high + 28;
-    var fits = under + tip.offsetHeight <= window.innerHeight;
-    tip.style.left = Math.max(left, 8) + 'px';
-    tip.style.top = Math.max(fits ? under : over - tip.offsetHeight, 8) + 'px';
+    var over = plot.top + (row + 0.1) * high - 14;
+    placeTip(tip, document.body, chart.getBoundingClientRect().left, over, over + high + 28);
   }
   function draw(entry) {
     var view = entry.views[byId(entry.select).value];
@@ -847,7 +854,17 @@ _SCRIPT = """(function () {
     // Each chart is drawn showing the first choice of its menu
     if (menu.value !== Object.keys(entry.views)[0]) { draw(entry); }
   });
-  if (cfg.tips.length) { window.addEventListener('scroll', hideTip, true); }
+  var named = document.querySelectorAll('[aria-describedby^="tip-"]');
+  Array.prototype.forEach.call(named, function (cell) {
+    cell.addEventListener('mouseenter', function () {
+      hideTip();
+      var tip = byId(cell.getAttribute('aria-describedby')), at = cell.getBoundingClientRect();
+      // An open pop-up covers everything outside it, so a tip shown in it must sit inside it
+      placeTip(tip, cell.closest('dialog') || document.body, at.left, at.top - 6, at.bottom + 6);
+    });
+    cell.addEventListener('mouseleave', hideTip);
+  });
+  if (cfg.tips.length || named.length) { window.addEventListener('scroll', hideTip, true); }
   cfg.panels.forEach(function (panel) {
     panel.selects.forEach(function (id) {
       var el = byId(id);
@@ -1368,6 +1385,8 @@ class _Reg:
         # tip ("tips") and name ("names"), "" for a row with no column, and which
         # of the chart's traces show ("visible")
         self.tips: list[dict] = []
+        # Whether a table's names have tips, which the script finds on the page by itself
+        self.named = False
 
     def panel(self, selects: list[str], views: list[dict]) -> None:
         """
@@ -1395,16 +1414,17 @@ class _Reg:
         self.panels.extend(other.panels)
         self.popups.extend(other.popups)
         self.tips.extend(other.tips)
+        self.named = self.named or other.named
 
     def script_html(self) -> str:
         """
-        The page's script, or nothing when no section registered a panel.
+        The page's script, or nothing when no section registered anything for it to do.
 
         Returns:
             str: A script element holding _SCRIPT with the panels as JSON
                 (with "</" written "<\\/", so no text can end the element), or "".
         """
-        if not (self.panels or self.popups or self.tips):
+        if not (self.panels or self.popups or self.tips or self.named):
             return ""
         config_json = json.dumps(
             {"panels": self.panels, "popups": self.popups, "tips": self.tips},
@@ -2864,6 +2884,80 @@ def _definition(name: str, reshaped: bool) -> tuple[str, str]:
     return what, f"{INPUT_FORMULA} {formula}" if formula else ""
 
 
+class _TipBoxes:
+    """
+    The hidden boxes that say what a name in the "Top input columns" section means.
+
+    A name has one box, which every dot chart and table that shows the name
+    points at by its id. The page's script shows it beside the pointer.
+    """
+
+    def __init__(self, reshaped: bool) -> None:
+        """
+        Start with no boxes.
+
+        Args:
+            reshaped (bool): Whether the models reshaped their inputs, which
+                decides what an input column's name means.
+        """
+        self._reshaped = reshaped
+        self._ids: dict[str, str] = {}
+        self._boxes: list[str] = []
+
+    def box(self, name: str) -> str:
+        """
+        The id of a name's box, which is made the first time it is asked for.
+
+        Args:
+            name (str): An input column, or a figure's header (INPUTS_TIPS).
+
+        Returns:
+            str: The box's id, such as "tip-3". The box of a column with no
+                definition holds its name alone.
+        """
+        if name not in self._ids:
+            self._ids[name] = f"tip-{len(self._ids)}"
+            lines = "".join(f"<p>{_esc(line)}</p>" for line in self._meaning(name))
+            self._boxes.append(f'<div id="{self._ids[name]}" class="tip" role="tooltip" hidden>'
+                               f"<strong>{_esc(name)}</strong>{lines}</div>")
+        return self._ids[name]
+
+    def attribute(self, name: str) -> str:
+        """
+        The attribute that gives a table cell holding a name its box.
+
+        Args:
+            name (str): An input column, or a figure's header (INPUTS_TIPS).
+
+        Returns:
+            str: ' aria-describedby="tip-3"', which a screen reader follows too,
+                or "" for a column with no definition.
+        """
+        return f' aria-describedby="{self.box(name)}"' if self._meaning(name) else ""
+
+    def html(self) -> str:
+        """
+        Every box asked for so far.
+
+        Returns:
+            str: HTML for the hidden boxes.
+        """
+        return "".join(self._boxes)
+
+    def _meaning(self, name: str) -> list[str]:
+        """
+        What a name means, as the lines under it in its box.
+
+        Args:
+            name (str): An input column, or a figure's header (INPUTS_TIPS).
+
+        Returns:
+            list[str]: Its lines; empty for a column with no definition.
+        """
+        told = (INPUTS_TIPS[name],) if name in INPUTS_TIPS else _definition(name, self._reshaped)
+        return [line for line in told if line]
+
+
 def _effect_cells(figures: tuple | None) -> str:
     """
     One input column's two effects on one model's forecast, as table cells.
@@ -2884,28 +2978,30 @@ def _effect_cells(figures: tuple | None) -> str:
     return cells
 
 
-def _figure_headers(tag: Callable[[str, str], str]) -> str:
+def _figure_headers(tag: Callable[[str, str], str], boxes: _TipBoxes) -> str:
     """
-    The headers of one model's three figures, each with what it means as hover text.
+    The headers of one model's three figures, each with a box that says what it means.
 
     Args:
         tag (Callable[[str, str], str]): Makes a header cell from its text and
-            its hover text's attribute.
+            the attribute that names its box.
+        boxes (_TipBoxes): The section's boxes.
 
     Returns:
         str: HTML for the cells.
     """
-    return "".join(tag(name, _tip(INPUTS_TIPS[name]))
+    return "".join(tag(name, boxes.attribute(name))
                    for name in (INPUTS_WEIGHT, INPUTS_ALONE, INPUTS_TOGETHER))
 
 
-def _inputs_table(results: Any, kinds: list[str]) -> str:
+def _inputs_table(results: Any, kinds: list[str], boxes: _TipBoxes) -> str:
     """
     The input columns each model leaned on most: rank down the side, four columns for each model.
 
     Args:
         results (Any): The backtester.ModelResults.
         kinds (list[str]): The kinds to list, in table order.
+        boxes (_TipBoxes): The section's boxes, which say what each name means.
 
     Returns:
         str: HTML for the table: a rank from 1 down, and for each kind the
@@ -2923,7 +3019,7 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
         for kind in kinds)
     second = "".join(
         f'<th scope="col">{_esc(INPUTS_COLUMN)}</th>' + _figure_headers(
-            lambda name, tip: f'<th scope="col" class="num"{tip}>{_esc(name)}</th>')
+            lambda name, tip: f'<th scope="col" class="num"{tip}>{_esc(name)}</th>', boxes)
         for _ in kinds)
     lines = []
     for place in range(depth):
@@ -2931,7 +3027,7 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
         for kind in kinds:
             if place < len(lists[kind]):
                 name, weight = lists[kind][place]
-                cells += (f"<td>{_esc(name)}</td>"
+                cells += (f"<td{boxes.attribute(name)}>{_esc(name)}</td>"
                           f'<td class="num">{_esc(_figure_text(weight, _share))}</td>'
                           + _effect_cells(effects[kind].get(name)))
             else:
@@ -2941,7 +3037,7 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
             f'{"".join(lines)}</table></div>')
 
 
-def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg) -> str:
+def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg, boxes: _TipBoxes) -> str:
     """
     The pop-up the link under the table opens: every input column of every model.
 
@@ -2950,6 +3046,7 @@ def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg) -> str:
         kinds (list[str]): The kinds with effects, in table order.
         reg (_Reg): Told of the pop-up, so the page's script opens, closes and
             sorts it.
+        boxes (_TipBoxes): The section's boxes, which say what each name means.
 
     Returns:
         str: HTML for the closed pop-up: one row for each input
@@ -2958,7 +3055,6 @@ def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg) -> str:
     """
     by_kind = {kind: {entry[0]: entry for entry in results.input_effects[kind]} for kind in kinds}
     names = list(dict.fromkeys(name for entries in by_kind.values() for name in entries))
-    reshaped = "reshaped_inputs" in results.changes
     count = 0
 
     def head(name: str, tip: str) -> str:
@@ -2970,7 +3066,7 @@ def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg) -> str:
         count += 1
         return cell
 
-    second = head(INPUTS_COLUMN, "") + "".join(_figure_headers(head) for _ in kinds)
+    second = head(INPUTS_COLUMN, "") + "".join(_figure_headers(head, boxes) for _ in kinds)
     top = "<td></td>" + "".join(
         f'<th scope="colgroup" colspan="3" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
         for kind in kinds)
@@ -2983,8 +3079,7 @@ def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg) -> str:
             held = "" if weight is None else f' data-v="{weight:.6g}"'
             cells += (f'<td class="num"{held}>{_esc(_figure_text(weight, _share))}</td>'
                       + _effect_cells(figures))
-        told = "\n".join(filter(None, _definition(name, reshaped)))
-        lines.append(f'<tr><th scope="row" data-v="{_esc(name)}"{_tip(told)}>'
+        lines.append(f'<tr><th scope="row" data-v="{_esc(name)}"{boxes.attribute(name)}>'
                      f"{_esc(name)}</th>{cells}</tr>")
     reg.popups.append(ALL_INPUTS_ID)
     return (f'<dialog id="{ALL_INPUTS_ID}" aria-labelledby="{ALL_INPUTS_ID}-title">'
@@ -3158,7 +3253,7 @@ def _shap_menu(reg: _Reg) -> str:
             f'<select id="sel-shap" autocomplete="off">{options}</select></span></div>' + lines)
 
 
-def _shap_row(ctx: _Build, reg: _Reg) -> str:
+def _shap_row(ctx: _Build, reg: _Reg, boxes: _TipBoxes) -> str:
     """
     The row of dot charts above the table, one for each model, side by side.
 
@@ -3168,12 +3263,13 @@ def _shap_row(ctx: _Build, reg: _Reg) -> str:
             each of the menu's choices and which definition each of its rows
             then has, so the page's script can switch the dots and show a
             definition when the pointer rests on a row.
+        boxes (_TipBoxes): The section's boxes, which hold the definitions.
 
     Returns:
         str: HTML: a heading, how to read a chart, what the colours mean, the
-            menu that picks the kind of SHAP value, the charts and, hidden,
-            each column's definition; one line in their place when the chart
-            library did not load, and "" when no model has SHAP values.
+            menu that picks the kind of SHAP value and the charts; one line in
+            their place when the chart library did not load, and "" when no
+            model has SHAP values.
     """
     kinds = _kinds_with(ctx.results, ctx.results.shap)
     if not kinds:
@@ -3184,26 +3280,14 @@ def _shap_row(ctx: _Build, reg: _Reg) -> str:
     charts = ""
     # These charts sit in no menu's view, so the page must still load Plotly for them
     ctx.drew = True
-    # One hidden box for each column, which every chart and kind with that column shows
-    reshaped = "reshaped_inputs" in ctx.results.changes
-    boxes: dict[str, str] = {}
-    tips = ""
     for kind in kinds:
         tables = {"interventional": ctx.results.shap[kind],
                   "conditional": ctx.results.conditional_shap[kind]}
         chart, views = _swarm_chart(ctx.go, kind, tables["interventional"], tables["conditional"])
         charts += chart
         for view, table in tables.items():
-            for name, _ in table:
-                if name in boxes:
-                    continue
-                boxes[name] = f"tip-{len(boxes)}"
-                lines = "".join(f"<p>{_esc(line)}</p>"
-                                for line in _definition(name, reshaped) if line)
-                tips += (f'<div id="{boxes[name]}" class="tip" role="tooltip" hidden>'
-                         f"<strong>{_esc(name)}</strong>{lines}</div>")
             # One entry for each of the chart's rows, "" where the row has no column
-            views[view]["tips"] = ([boxes[name] for name, _ in table]
+            views[view]["tips"] = ([boxes.box(name) for name, _ in table]
                                    + [""] * (len(views[view]["names"]) - len(table)))
         reg.tips.append({"chart": f"chart-shap-{kind}", "select": "sel-shap", "views": views})
     low, high, none = SHAP_COLOURS
@@ -3216,7 +3300,7 @@ def _shap_row(ctx: _Build, reg: _Reg) -> str:
             # The columns are counted out here: each chart takes its width when it is
             # drawn, before the ones after it exist
             f'<div class="wide swarms" style="grid-template-columns: '
-            f'repeat({len(kinds)}, minmax(330px, 1fr))">{charts}</div>{tips}'
+            f'repeat({len(kinds)}, minmax(330px, 1fr))">{charts}</div>'
             + _missing_note(ctx.results, kinds, SHAP_MISSING))
 
 
@@ -3234,8 +3318,9 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
             the menu that picks the kind of SHAP value; what the columns,
             weights and effects are and one table of them; the link to the
             pop-up with every input column; then, for models that reshaped
-            their inputs, a table of what each column listed holds; or one
-            line saying there is none to show.
+            their inputs, a table of what each column listed holds; and,
+            hidden, the boxes that say what each name means; or one line
+            saying there is none to show.
     """
     results = ctx.results
     kinds = _kinds_with(results, results.importance)
@@ -3249,16 +3334,20 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     measured = _kinds_with(results, results.input_effects)
     yes_no = any(name in ("a_no_bid", *event_types.EVENT_TYPE_COLUMNS)
                  for kind in measured for name, *_ in results.input_effects[kind])
-    return (_shap_row(ctx, reg)
+    boxes = _TipBoxes(reshaped)
+    reg.named = True
+    return (_shap_row(ctx, reg, boxes)
             + _note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=INPUTS_NAMES[reshaped]))
             + (_note(INPUTS_EFFECTS) if measured else "") + (_note(INPUTS_YES_NO) if yes_no else "")
-            + _inputs_table(results, kinds)
+            + _inputs_table(results, kinds, boxes)
             + (f'<p><button type="button" class="link" id="{ALL_INPUTS_ID}-open">'
                f"{_esc(ALL_INPUTS_LINK)}</button></p>" if measured else "")
             + (_table(INPUTS_MEANINGS, meanings) if meanings else "")
             + _missing_note(results, kinds, INPUTS_MISSING)
             + _missing_note(results, measured, EFFECTS_MISSING)
-            + (_all_inputs_popup(results, measured, reg) if measured else ""))
+            + (_all_inputs_popup(results, measured, reg, boxes) if measured else "")
+            # Last, once everything above has asked for its boxes
+            + boxes.html())
 
 
 # ── By month ──
