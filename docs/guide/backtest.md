@@ -551,6 +551,7 @@ Use this after you change how the models are trained, and nothing else. It keeps
 | A new kind of model | That kind, and the average when it is on |
 | The version of a training library, or a bug-fix release of Python (3.11.9 to 3.11.10, say) | Every kind |
 | A number in `MODEL_TRAINING_VERSIONS` | That kind, and the average when it is on |
+| Nothing, but the saved forecasts do not match their checksum or have none yet | Every kind's final model. Every forecast is made again too, from the months' models it kept |
 
 It cannot tell that you changed how the pair database is worked out: `PAIR_NET_BUYING_MIN_TRADES`, `PAIR_VOLATILITY_MIN_SHARE`, `PAIR_PACE_MIN_DAYS`, `PAIR_FEATURE_MAX_CARRY_HOURS`, `PAIR_FEATURE_QUOTE_RANGE`, or the code of `pair_features.py`, `event_types.py` or `pair_db.py`. **Run a full backtest after such a change.**
 
@@ -563,7 +564,7 @@ Before adding anything, it works out saved results again with today's code, and 
 - a model was removed, or the average was turned off;
 - you moved to a newer Python, such as 3.11 to 3.13;
 - a model that did not change comes out differently;
-- you trained by hand with changed settings, which replaced the forecasts of your last full run;
+- you trained by hand with changed settings, or while the saved forecasts did not match their checksum or had none yet, which replaced the forecasts of your last full run;
 - you changed `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_TEST_SAMPLE_ROWS`, `MODEL_SEED`, `MODEL_PAIR_ROW_CAP`, `MODEL_RANGE_LEVEL` or `MODEL_MIN_TRAIN_PAIRS`, or a setting like the last two, which decide the scores' ranges and when testing starts;
 - the last full run left out results the models' menus need, for example with `--no-rebalance-sweep`. When only a later rebuild of the page left them out, `--dashboard-only` without those flags is enough.
 
@@ -573,9 +574,10 @@ If only the page is out of date, it asks for `--dashboard-only` first. If a stop
 
 Do what the message says, in its order. The usual cases:
 
-- **`models/predictions.sqlite`**, before a full backtest. It holds the models' forecasts, and a full backtest copies from it, so a wrong number there would come back. The trained models are in other files and are kept, so this adds only minutes.
-- **`pair_data.sqlite`**, when a number in it may be wrong. A full backtest that cannot rebuild it would go on with the old one.
-- **A file ending in `-journal` or `-wal`** beside either of them is what a killed program leaves. Close any program that has the file open and run the update again. If it is still there, delete every file the message names: the main file may be half changed.
+- **`pair_data.sqlite`**, before a full backtest, when a number in it may be wrong or another program left a file beside it. A full backtest that cannot rebuild it would go on with the old one.
+- **A file ending in `-journal` or `-wal`** beside `pair_data.sqlite` or `models/predictions.sqlite` is what a killed program leaves. Close any program that has the file open and run the update again. If it is still there, delete what the message names. For the pair database that includes the database itself, which may be half changed. For the forecasts it is only the file beside them.
+
+The saved forecasts (`models/predictions.sqlite`) never have to go: every training compares them with their checksum (`models/predictions.sha256`, a fingerprint of the whole file) and makes them again when the two do not match. Do not delete them without need, because this command compares with them and would then need a full backtest.
 
 If the message says to run the update again first, delete files only if it then stops the same way.
 
@@ -589,7 +591,8 @@ Your saved backtest and its pages stay as they were, with two exceptions that th
 ### What the pages say afterwards
 
 - Both tabs name the newer models above the results, for example "Neural network retrained December 26. Everything else is from the full run of December 25." The line stays until the next full backtest.
-- If that line names a model you did not change, a stored number may have gone bad. Delete `pair_data.sqlite` and `models/predictions.sqlite`, then run a full backtest. (It is harmless if an update stopped after its training and you then put a setting back.)
+- That line names every model when the saved forecasts did not match their checksum, or had none yet, because the training then made every forecast and final model again. `kalshi_model_lab.log` says so.
+- If it names a model that neither this nor a change of yours explains, a number in the pair database may have gone bad. Delete `pair_data.sqlite`, then run a full backtest. (It is harmless if an update stopped after its training and you then put a setting back.)
 - If the two tabs ever show different results, `--dashboard-only` brings them back in step.
 - "Older version saved" means your live settings use an earlier file of a model that has been trained again. Live runs keep using that exact file until you choose another on the Trading tab.
 
@@ -607,7 +610,8 @@ Four kinds of model forecast the chance that a pair pays, from one hour's prices
 Every full backtest trains the models after it rebuilds the pair database, so the first command is only for training without a backtest. It asks Kalshi for nothing. `--db PATH` reads another database, and `--out DIR` writes to another folder than `models/`.
 
 - **Time and memory:** about 8 minutes and 1.3 GB for the first training, on about 3,200 pairs, and about 1 minute when nothing changed. Later runs train only what changed, and the final models whenever there are new days of data.
-- **What it writes:** each kind's final model file, `manifest.json` (the list of them), `predictions.sqlite` (the forecasts) and each month's models. Progress goes to `kalshi_model_lab.log`.
+- **What it writes:** each kind's final model file, `manifest.json` (the list of them), `predictions.sqlite` (the forecasts), `predictions.sha256` (their checksum) and each month's models. Progress goes to `kalshi_model_lab.log`.
+- **If the forecasts no longer match their checksum,** because the file was damaged or another program changed it, the next training says so and makes every forecast and every final model again, which adds only minutes. The same happens once in a folder that has no checksum yet. In such a folder run a full backtest or `--new-models-only` first, not this command: it replaces what `--new-models-only` compares with, which then needs a full backtest.
 - **Exit codes:** 0 when at least one kind has a final model, 1 when none has or the training failed.
 - **In a backtest,** a training that fails is one WARNING. The backtest goes on, and the Models page gives the reason. The same happens when another training is writing the folder. If the pair database could not be rebuilt, the models learn from the old one, and the log says so.
 

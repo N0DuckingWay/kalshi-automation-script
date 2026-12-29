@@ -124,7 +124,7 @@ The bot creates every file below, except the ones marked "you create it" and `st
 - **`backtest_sweep.pkl.gz`** is what `--dashboard-only` rebuilds the page from, and what `--new-models-only` updates. Every full backtest replaces it.
 - **`k_table.json` and `k_by_days.json`** change nothing until you save their values on the Trading tab: no live run reads the files. A full backtest that does not measure them removes them. `--dashboard-only` never does, so it can leave a file from an earlier run beside a page that does not show it.
 - **`pair_data.sqlite`** holds every potential time-series pair settled since 1 January 2024, one row per pair per hour. Every full backtest rebuilds it unless you pass `--no-pair-data`; `--pair-data-only` rebuilds it alone. A build that fails, or that would keep fewer than 90% of the old file's pairs, leaves the old file in place.
-- **`models/`** holds each kind's final model files, their list (`manifest.json`), the kept forecasts (`predictions.sqlite`) and each tested month's models (`walk_forward/`). **Never load a model file, or a `backtest_sweep.pkl.gz`, that came from anywhere else:** loading one runs code.
+- **`models/`** holds each kind's final model files, their list (`manifest.json`), the kept forecasts (`predictions.sqlite`) with their checksum (`predictions.sha256`), and each tested month's models (`walk_forward/`). **Never load a model file, or a `backtest_sweep.pkl.gz`, that came from anywhere else:** loading one runs code.
 - **The two test folders** hold your own settings and purchases, so do not share them. `model_weight_test/` may be deleted. In `model_accuracy_test/`, keep `tries.json`, which counts the tries used.
 
 Read the pair database without changing it, for example:

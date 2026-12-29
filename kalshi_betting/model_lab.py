@@ -40,9 +40,11 @@ Purpose:
     (config.MODELS_DIR, or the out_dir it is given): each month's model in
     config.MODEL_WALK_FORWARD_DIRNAME, each kind's final model file, named by
     config.MODEL_FILE_PATTERN, the manifest listing those files
-    (config.MODEL_MANIFEST_FILENAME), and the forecasts it kept
+    (config.MODEL_MANIFEST_FILENAME), the forecasts it kept
     (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts,
-    scored_rows, pair_facts and yardstick_hours read. That file also holds each month's
+    scored_rows, pair_facts and yardstick_hours read, and that file's
+    checksum (config.MODEL_PREDICTIONS_CHECKSUM_FILENAME), which the next run
+    compares it with before it keeps any forecast. The forecasts file also holds each month's
     single k (monthly_k: the share of the month's training pairs that lost
     divided by their average gap) and each test pair's deadlines,
     categories and tags, so the backtest can compare the models with
@@ -71,8 +73,9 @@ Dependencies:
     From the package it imports config (the training constants, the model
     kinds and names, the outcomes, the file-name pattern, the schedule's
     clock, the library versions and the manifest entry's form), pair_db (its
-    read-only reader, open_read_only, and the meta key of the input
-    columns), pair_features (the column names, the one-hot name check and
+    read-only reader, open_read_only, the meta key of the input columns, and
+    files_beside, for what SQLite left beside the forecasts),
+    pair_features (the column names, the one-hot name check and
     the moment a stated deadline ends, deadline_end_ts), model_live
     (forecast, the one rule for reading a model's forecast, shared with live
     model scoring) and memory_use (the run's peak memory);
@@ -97,6 +100,8 @@ Dependencies:
     config's read_model_manifest and check_model_pin. The rerun of changed
     models only (new_models.py) calls train_in_process too, reads the saved
     run back with forecasts_belong_to and run_from_file, asks
+    unfinished_change whether another program is changing a forecasts file,
+    damaged whether SQLite can read all of one, and
     settings_changed_since which settings its forecasts were made with, and
     compares the two files' hours with same_hours_differ.
 
@@ -183,14 +188,19 @@ Notes:
       hours again; otherwise it scores only the hours with no forecast yet,
       or whose values changed. A final model is reused the same way while
       its key, the last day of data and its kind's month-by-month scores
-      (which its file holds) are unchanged. Old model files are never
-      deleted.
+      (which its file holds) are unchanged. The forecasts file records
+      both, so when it does not match its checksum every hour is scored
+      again and every final model is trained again; the months' models are
+      still reused. Old model files are never deleted.
     - Files are written whole: the forecasts file is built in a temporary
       file beside it and renamed over it only when complete, model files
       are written to a temporary name first, and the manifest is replaced
-      in one step. A failure leaves the old files as they were, and the
-      next run removes the temporary files a stopped run left (only those:
-      a folder named by --out may hold other files). One run at a time
+      in one step. The checksum is written in place, right after the
+      forecasts file takes its name: half of one, or an older one, matches
+      nothing, so the next run makes the forecasts again. A failure before
+      that leaves the old files as they were, and the next run removes the
+      temporary files a stopped run left (only those: a folder named by
+      --out may hold other files). One run at a time
       writes a models folder: a run holds a lock on a file there (an
       flock) from its first write until it has written its manifest, and a
       second run refuses at once.
@@ -398,7 +408,7 @@ _TEST_ROWS_TABLE = """CREATE TABLE test_rows (
 ) WITHOUT ROWID"""
 # The tables the yardstick reads (backtester's comparison of every forecast
 # with Kalshi's price), filled afresh on every run. Each is made only where the
-# file has none, since a run starts from a copy of the last run's file
+# file has none, since a run can start from a copy of the last run's file
 _YARDSTICK_TABLES = (
     # One row per tested month (YYYY-MM), and one under _FINAL_LABEL for the
     # final models: the single k its training pairs give (monthly_k) and what
@@ -439,7 +449,8 @@ _YARDSTICK_TABLES = (
 # what calibration did to its ranking (_ranking, empty for a model with none).
 # learned and ranking are worked out once, when the model is trained or first
 # read; new_month and new_events are worked out again on every run, from the
-# forecasts. Made only where the file has none, since an earlier version wrote none
+# forecasts. Made only where the file has none, since a run can start from a
+# copy of the last run's file
 _MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
   kind TEXT NOT NULL,
   month TEXT NOT NULL,
@@ -3963,17 +3974,111 @@ def _predictions_format(path: Path) -> str | None:
         conn.close()
 
 
+def _saved_checksum(out_dir: Path) -> str | None:
+    """
+    Read the checksum the last training kept of its forecasts file.
+
+    Args:
+        out_dir (Path): The models folder.
+
+    Returns:
+        str | None: What the file says. Returns None if it is missing or
+            cannot be read.
+    """
+    try:
+        return (out_dir / config.MODEL_PREDICTIONS_CHECKSUM_FILENAME).read_text(
+            encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def unfinished_change(forecasts: Path) -> bool:
+    """
+    Whether something SQLite would read as part of a forecasts file sits beside it.
+
+    Another program leaves a journal or a log there while it changes the
+    file, and for good when it is killed in the middle. SQLite reads it into
+    any file of that name, so also into the new one a training puts there,
+    where the file's checksum shows nothing. Training asks this itself, and
+    new_models.py asks it of both files it may read the saved forecasts from.
+    An empty one holds nothing: only reading a file that is in SQLite's
+    write-ahead form leaves one.
+
+    Args:
+        forecasts (Path): The forecasts file; it need not exist.
+
+    Returns:
+        bool: True when there is one.
+    """
+    # Gone again since it was listed: the other program is done
+    with contextlib.suppress(FileNotFoundError):
+        # "-shm" is only an index to the log
+        return any(side.stat().st_size for side in pair_db.files_beside(forecasts)
+                   if not side.name.endswith("-shm"))
+    return False
+
+
+def damaged(path: Path) -> bool:
+    """
+    Whether some part of a SQLite file is damaged, though its first tables may still be read.
+
+    It reads the whole file, a few seconds for the largest. A wrong number is
+    no damage to SQLite: only the forecasts' checksum shows that.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        bool: True when it is; False for a file that is missing or locked.
+    """
+    try:
+        with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro",
+                                                uri=True)) as conn:
+            return conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
+    except sqlite3.OperationalError:
+        return False
+    except (sqlite3.DatabaseError, UnicodeDecodeError):
+        # The second is Python's, for damage in the name of a table or a column
+        return True
+
+
+def _refuse_unfinished_change(forecasts: Path) -> None:
+    """
+    Stop the training while another program's change sits beside the forecasts file.
+
+    Asked before the training starts and right before its new file takes the
+    old one's place.
+
+    Args:
+        forecasts (Path): The forecasts file; it need not exist.
+
+    Raises:
+        ModelLabError: If there is one, with what to do about it.
+    """
+    # Listed before the look: what is beside the file can be gone a moment later
+    names = " and ".join(side.name for side in pair_db.files_beside(forecasts))
+    if names and unfinished_change(forecasts):
+        raise ModelLabError(
+            f"Another program is changing {forecasts}, or was stopped in the middle of it, and "
+            "its change would be read into the new forecasts. Close that program and train "
+            f"again. If you still find {names} beside it, delete that first, and keep the "
+            "forecasts file: the training checks it")
+
+
 def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
     """
     Start building the forecasts file: a temporary copy of the old one, or a new file.
 
-    The old file is copied when it is a forecasts file of this format, so
-    its kept forecasts and month records carry over; its test_rows table is
+    The old file is carried over when it is exactly as the last training left
+    it (its checksum, kept beside it, still matches), whole and of this format:
+    a number that changed on the disk would otherwise be kept by every later
+    run, since nothing else checks a saved forecast against its model. Its kept
+    forecasts and month records then carry over; its test_rows table is
     renamed old_test_rows, for comparing each row's fingerprint, and a new,
     empty test_rows is made. Otherwise the build starts from empty tables.
-    Either way the yardstick's two tables are there and empty, and the month
-    models' checks are there with what the old file held: a file an earlier
-    version wrote may have none of the three.
+    Either way the yardstick's two tables are there and empty, and the table
+    of the month models' checks is there, with what a carried-over file held.
+    Each of the three is added to a file that lacks it.
     SQLite's journal is off: on any failure the whole temporary file is
     thrown away.
 
@@ -3983,19 +4088,44 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
     Returns:
         tuple[sqlite3.Connection, Path, bool]: The connection, the
             temporary file, and whether the old file was carried over.
+
+    Raises:
+        ModelLabError: If another program's change to the old file is unfinished.
     """
     target = out_dir / config.MODEL_PREDICTIONS_FILENAME
+    _refuse_unfinished_change(target)
     temporary = out_dir / f".{target.name}.{os.getpid()}.tmp"
     with contextlib.suppress(FileNotFoundError):
         temporary.unlink()
     carried = False
     if target.is_file():
-        if _predictions_format(target) == config.MODEL_PREDICTIONS_FORMAT:
+        try:
             shutil.copyfile(target, temporary)
-            carried = True
+        except OSError as exc:
+            # The disk no longer gives the file back, say. If it was the copy that could not
+            # be written, writing the new file fails too
+            logger.warning("Model training: %s could not be copied (%s); every forecast is made "
+                           "again from the months' models, and every final model is trained "
+                           "again", target, exc)
         else:
-            logger.info("Model training: %s is not a forecasts file of format %s; it is built "
-                        "again from nothing", target, config.MODEL_PREDICTIONS_FORMAT)
+            # The copy is what this run would use, so the copy is what is checked
+            if _sha256_of(temporary) != _saved_checksum(out_dir):
+                logger.warning("Model training: %s is not as the last training left it, or no "
+                               "checksum of it was kept; every forecast is made again from the "
+                               "months' models, and every final model is trained again", target)
+            elif damaged(temporary):
+                # The checksum of a file that was damaged before it was taken matches
+                logger.warning("Model training: %s is damaged; every forecast is made again from "
+                               "the months' models, and every final model is trained again",
+                               target)
+            elif _predictions_format(temporary) == config.MODEL_PREDICTIONS_FORMAT:
+                carried = True
+            else:
+                logger.info("Model training: %s is not a forecasts file of format %s; it is "
+                            "built again from nothing", target, config.MODEL_PREDICTIONS_FORMAT)
+        if not carried:
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
     conn = sqlite3.connect(temporary)
     conn.execute("PRAGMA journal_mode = OFF")
     conn.execute("PRAGMA synchronous = OFF")
@@ -4911,8 +5041,8 @@ def _kept_learned_scores(pconn: sqlite3.Connection, kind: str, month: str, key: 
 
     Returns:
         str | None: The scores as JSON (month_checks.learned). Returns None
-            if this month's model has none, as in a file an earlier version
-            wrote.
+            if this month's model has none, as when the run started from
+            empty tables.
     """
     found = pconn.execute("SELECT learned FROM month_checks WHERE kind = ? AND month = ? "
                           "AND key = ?", (kind, month, key)).fetchone()
@@ -5272,7 +5402,13 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
             pconn.close()
             _fsync(temporary)
             predictions = out_dir / config.MODEL_PREDICTIONS_FILENAME
+            checksum = _sha256_of(temporary)
+            _refuse_unfinished_change(predictions)
             os.replace(temporary, predictions)
+            # Second: a run stopped between the two leaves a checksum that does not
+            # match, so the next run starts again rather than trust the forecasts
+            (out_dir / config.MODEL_PREDICTIONS_CHECKSUM_FILENAME).write_text(
+                checksum + "\n", encoding="ascii")
         except BaseException:
             pconn.close()
             with contextlib.suppress(OSError):
@@ -5339,7 +5475,7 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
 
     Each month's model is also scored on the hours it learned from, once: a
     kept model whose scores this file does not hold yet is read for them,
-    without training it or forecasting any row again.
+    without being trained again.
 
     With config.MODEL_EQUAL_AVERAGE on, and as long as none of the four kinds
     has dropped out, each month also has their average, worked out from the
@@ -5578,8 +5714,9 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     It is built exactly as a month's model, with the cutoff the day after
     the last day of data, and its file also holds its kind's
     month-by-month scores. A kind's earlier final file is reused when its
-    key, the last day of data and those scores are unchanged and the file's
-    bytes still match its SHA-256; otherwise a new file is written. The
+    key, the last day of data and those scores are unchanged, the forecasts
+    file that says so was carried over (_start_predictions) and the model
+    file's bytes still match its SHA-256; otherwise a new file is written. The
     average's file holds the four models of the other files, and is only
     built when all four exist.
 
@@ -5769,7 +5906,7 @@ def train(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str) -> 
     or reuses each kind's final model and adds new final files to the
     manifest. It writes into out_dir (made when missing): the month models
     (config.MODEL_WALK_FORWARD_DIRNAME), the final model files, the
-    manifest and the forecasts file. When no month passes the gate it
+    manifest, and the forecasts file with its checksum. When no month passes the gate it
     writes nothing and every kind goes to not_trained. Before its first
     write it takes the folder's lock (an flock, so a second run writing
     the same folder refuses at once) and removes the temporary files a
@@ -5800,10 +5937,13 @@ def train(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str) -> 
             pair database of this format.
         ModelLabError: If its input columns are not laid out as
             pair_features lists them, another training run is writing
-            out_dir, or an unreadable manifest cannot be moved aside.
+            out_dir, another program's change to its forecasts file is
+            unfinished, or an unreadable manifest cannot be moved aside.
         ValueError: If a training constant in config is out of its range.
         OSError, sqlite3.Error: If a file cannot be read or written; the old
-            forecasts file and manifest are then left as they were.
+            forecasts file and manifest are then left as they were, unless
+            it was the checksum or the manifest, which are written after
+            the new forecasts file is in place.
     """
     return _train(Path(db_file), Path(out_dir), log_file=Path(log_file),
                   constants=_constants_now())

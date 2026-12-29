@@ -11,7 +11,9 @@ Purpose:
     contract A, whose wording states the earlier deadline, and NO on
     contract B, the later one; it pays $1 unless the event happens between
     the two deadlines. The database is big enough to train small models on
-    in a few seconds and holds a signal they can learn:
+    in a few seconds. keep_checksum writes the checksum of a forecasts file
+    a test changed, so that training carries on with it. The database holds
+    a signal the models can learn:
 
       - LADDER_EVENTS events, one starting every EVENT_SPACING_DAYS days
         from FIRST_DEADLINE, each a ladder of three rungs (contracts whose
@@ -69,6 +71,7 @@ Notes:
       gates (at least 20 pairs on 6 event groups), the first tested month
       is March 2026 and the last November 2026.
 """
+import hashlib
 import json
 import math
 import sqlite3
@@ -439,3 +442,19 @@ def write_model_lab_fixture(path: Path, *, extra: bool = False) -> Path:
     finally:
         conn.close()
     return path
+
+
+def keep_checksum(folder: Path) -> None:
+    """
+    Write the checksum of a forecasts file a test changed, as if training had left it that way.
+
+    Without it the next training makes every forecast again, whatever the test
+    changed. For the tests of what training does with a file it carries on
+    with: one with rows still to forecast, or one without a table added since.
+
+    Args:
+        folder (Path): The models folder the file is in.
+    """
+    whole = (folder / config.MODEL_PREDICTIONS_FILENAME).read_bytes()
+    (folder / config.MODEL_PREDICTIONS_CHECKSUM_FILENAME).write_text(
+        hashlib.sha256(whole).hexdigest() + "\n", encoding="ascii")

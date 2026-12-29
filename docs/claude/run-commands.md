@@ -300,8 +300,8 @@ python3 -m kalshi_betting.model_lab [--db pair_data.sqlite] [--out models]   # t
 python3 -m kalshi_betting.model_lab --show-pins                              # print each usable model as a --model argument
 ```
 
-- **Training** reads the pair database and sends Kalshi nothing. It writes each kind's final model file, `manifest.json`, `predictions.sqlite` and `walk_forward/` into `models/` (`config.MODELS_DIR`). It logs to the terminal and `kalshi_model_lab.log`.
-- **A later run trains less:** only the months whose data or settings changed, and the four final models when the database's last day of data moved. On the 3,209 pairs of 2026-12-17 an empty folder took about 8 minutes and 1.3 GB, and one with nothing new about a minute.
+- **Training** reads the pair database and sends Kalshi nothing. It writes each kind's final model file, `manifest.json`, `predictions.sqlite` with its checksum `predictions.sha256`, and `walk_forward/` into `models/` (`config.MODELS_DIR`). It logs to the terminal and `kalshi_model_lab.log`.
+- **A later run trains less:** only the months whose data or settings changed, and the four final models when the database's last day of data moved. When the saved forecasts do not match their checksum, it makes every forecast again from the month models it kept, and trains the final models again. On the 3,209 pairs of 2026-12-17 an empty folder took about 8 minutes and 1.3 GB, and one with nothing new about a minute.
 - **One run at a time writes a folder.** A second one stops at once. It exits 0 when at least one kind has a final model, else 1.
 - **`--show-pins`** prints, for each kind, the newest final model that passes `config.check_model_pin`, or why there is none. It trains nothing, and exits 2 with `--db` or `--out`, 0 when some kind has one, else 1. The printed argument trades real money in a production run without `--dry-run`.
 
