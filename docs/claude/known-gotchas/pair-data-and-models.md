@@ -146,7 +146,9 @@ Three more rules keep the future out of a row:
    - `test_model_wrappers.py::test_every_stored_column_is_read_or_left_out_on_purpose` fails for a column the reshaping step does not read. Adding the name to its `left_out` set passes the test but gives the column to no model.
 10. **Record the training code** with `python3 -m tests.test_training_versions`, then run all the tests.
 11. **Update the counts of columns** in these notes and in `docs/guide/`.
-12. **Run a full backtest.** It rebuilds the database and trains the models again. `--new-models-only` cannot do this, because it does not rebuild the database.
+12. **Run a full backtest.** It rebuilds the database, trains the models again and replays them. `--new-models-only` cannot do this, because it does not rebuild the database.
+    - **For newly trained models alone, two shorter commands are enough:** `python3 -m kalshi_betting.backtest --pair-data-only`, then `python3 -m kalshi_betting.model_lab`. A live run can use the files they make.
+    - **What that leaves out:** the Backtest and Models tabs keep their older results, and `--new-models-only` is refused until the next full backtest.
 13. **If live runs use model mode, save a newly trained model** on the Trading tab. Until then they exit 2.
 
 **Any change to a table, to what a column means, to how it is measured or to an event-type rule needs a new `PAIR_DATA_FORMAT`.** An old file is then refused, not misread. Two things follow:
