@@ -476,7 +476,8 @@ def _volatility_meanings() -> dict[str, str]:
             "changed, so a minute without one keeps the last price, for up to "
             f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours, and each hour starts at the price of "
             "the hourly record before it. The moves of an hour whose one-minute records do not "
-            "end at the price its hourly record gives are not known, because some are missing. "
+            "end at the price its hourly record gives, or that has an hourly record and no "
+            "one-minute one, are not known, because some are missing. "
             f"Empty (NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
             "moves are known, as when the contract was listed only lately, and when a contract's "
             "one-minute records could not be read.")
@@ -1571,16 +1572,18 @@ def _opening_price(hourly: LegHistory, starts: np.ndarray) -> np.ndarray:
 def minutes_complete(hourly: LegHistory, minutes: LegHistory, moments: np.ndarray
                      ) -> np.ndarray:
     """
-    Say for which hours a contract's one-minute candles end on its hourly price.
+    Say for which hours a contract's one-minute candles agree with its hourly ones.
 
     Kalshi makes a one-minute candle only for a minute in which something
     changed, so candles that went missing look the same as minutes in which
-    nothing happened. The hourly candle tells the two apart: the price after
-    the hour's last one-minute candle must be the price at the hour's end.
-    When it is not, some are missing, and the hour's moves are not known. The
-    database's writer counts such hours, and a live run gives the pair no
-    forecast. It sees only that the candles stop short of the hour's end:
-    ones missing before the last one received go unnoticed, so the readers in
+    nothing happened. The hourly candles tell the two apart, in two ways. The
+    price after the hour's last one-minute candle must be the price at the
+    hour's end. And an hour with an hourly candle must have a one-minute one:
+    without this, an empty answer from Kalshi would read as an hour of calm
+    whenever the price ended where it began. When either fails, some are
+    missing, and the hour's moves are not known. The database's writer counts
+    such hours, and a live run gives the pair no forecast. Candles missing
+    before the last one received still go unnoticed, so the readers in
     historical.py give no candles at all when a request fails or one of them
     cannot be read.
 
@@ -1591,17 +1594,22 @@ def minutes_complete(hourly: LegHistory, minutes: LegHistory, moments: np.ndarra
             whole numbers, each on the hour).
 
     Returns:
-        np.ndarray: For each hour, True when the two agree: the same price, or
-            no price in either (nobody offering YES, or no quote fresh enough
-            to use).
+        np.ndarray: For each hour, True when the two agree: a one-minute candle
+            if there is an hourly one, and the same price at the end, or no
+            price in either (nobody offering YES, or no quote fresh enough to
+            use).
     """
-    end = _quotes_at(hourly, moments).gate_mid
+    end = _quotes_at(hourly, moments)
     start = _opening_price(hourly, moments - _SECONDS_PER_HOUR)
     last = _quotes_at(minutes, moments)
     with np.errstate(invalid="ignore"):
-        price = np.where(last.age_h < 1.0, last.gate_mid, start)
-        same = np.abs(price - end) <= config.PRICE_EPSILON
-    return same | (np.isnan(price) & np.isnan(end))
+        # Whether a candle of each kind ended inside the hour; an age is NaN,
+        # which compares as False, before a contract's first candle
+        hourly_inside, minute_inside = end.age_h < 1.0, last.age_h < 1.0
+        price = np.where(minute_inside, last.gate_mid, start)
+        same = np.abs(price - end.gate_mid) <= config.PRICE_EPSILON
+    return ((minute_inside | ~hourly_inside)
+            & (same | (np.isnan(price) & np.isnan(end.gate_mid))))
 
 
 def _minute_prices(hourly: LegHistory, minutes: LegHistory | None, ends: np.ndarray

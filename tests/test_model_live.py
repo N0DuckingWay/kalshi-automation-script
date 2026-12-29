@@ -1857,6 +1857,27 @@ class TestOneMinutePrices:
                                   {contract.ticker: short})
         assert got == model_live.MINUTES_UNREAD
 
+    @pytest.mark.parametrize("leg", [0, 1])
+    @pytest.mark.parametrize("left", [0, 1], ids=["all missing", "only the oldest there"])
+    def test_an_answer_with_no_candles_gives_no_row_though_the_price_stood_still(
+            self, monkeypatch, leg, left):
+        # Every hourly price is the same, so the price at the end of the hour proves nothing
+        contract = _quiet_pair(20)[leg]
+        quote = _fixture_candles(contract)[-1]
+        still = [{**quote, "ts": _QUIET_HOUR - hours * _HOUR} for hours in (50, 30, 1)]
+        whole, short = [dict(c) for c in still], [dict(c) for c in still[:left]]
+        others = {c.ticker: _fixture_candles(c) for c in _quiet_pair(20)}
+        for minutes, want in ((whole, model_live.ModelRow), (short, str)):
+            _stub_reads(monkeypatch, {**others, contract.ticker: still},
+                        minutes={contract.ticker: minutes})
+            reads = _reads(_QUIET_HOUR)
+            got = model_live.build_row(
+                *(_market_of(c) for c in _quiet_pair(20)), reads,
+                series_categories={c.series: (c.category, c.tags) for c in _quiet_pair(20)},
+                model=_loaded(("spread_volatility_1w",), {}))
+            assert isinstance(got, want), got
+        assert got == model_live.MINUTES_UNREAD
+
     def test_score_pairs_reads_them_ahead_and_warns_when_it_could_not(self, monkeypatch, caplog):
         a, b = _quiet_pair(20)
         row, _calls = self._build(monkeypatch, ("a_yes_ask",), {})

@@ -1370,8 +1370,13 @@ class _SlowPrices:
 
         Returns:
             list[float | None]: The price at its start and after each minute;
-                all None when the last is not the hourly price.
+                all None when the last is not the hourly price, or when the hour
+                has an hourly candle and no one-minute one.
         """
+        hourly, minute = (self._latest(*candles, end - _HOUR, end)
+                          for candles in (self._hourly, self._minutes))
+        if hourly is not None and minute is None:
+            return [None] * 61
         # An hourly candle may be 168 hours old at the hour's end, and no older
         opening = self._price(self._latest(*self._hourly, end - 168 * _HOUR - 1, end - _HOUR))
         run = []
@@ -1570,7 +1575,10 @@ class TestVolatility:
             (_hourly([0.40, 0.45], start=9), before({30: 0.45}), True),
             (_hourly([0.40, 0.45], start=9), before({30: 0.44}), False),
             (_hourly([0.40, 0.45], start=9), [], False),
-            (_hourly([0.40, 0.40], start=9), [], True),
+            # The price ended where it began, so only the missing candle tells
+            (_hourly([0.40, 0.40], start=9), [], False),
+            (_hourly([0.40, 0.40], start=9), before({0: 0.40}), False),
+            (_hourly([0.40, 0.40], start=9), before({1: 0.40}), True),
             # No candle at all in the hour, of either kind: nothing changed
             (_hourly([0.40], start=9), [], True),
             # Nobody offers YES at the end: no price in either
@@ -1623,10 +1631,9 @@ class TestVolatility:
                    for minute, up in ((0, 0.0), (20, 0.01), (40, 0.0))]
         minutes += [_candle(_at(9 * 24) - 60 * left, 0.40 + up, 0.38 + up, 1, 1)
                     for left, up in ((40, 0.02), (20, 0.0))]
-        still = [_candle(_at(0), 0.40, 0.38, 1, 1)]
-        # Each hour ends at the price it began with
-        hourly = [_candle(_at(hour), 0.40, 0.38, 1, 1) for hour in range(9 * 24 + 1)]
-        row = _row(_columns(hourly, hourly, [_at(9 * 24)], minutes=(minutes, still)))
+        still = [_candle(_at(hour), 0.40, 0.38, 1, 1) for hour in range(0, 9 * 24, 24)]
+        row = _row(_columns(_hourly_from(minutes), _hourly_from(still), [_at(9 * 24)],
+                            minutes=(minutes, still)))
         hour = _spread_of([0.02, -0.02], 60)
         day = _spread_of([0.02, -0.02], 1_440)
         week = _spread_of([0.02, -0.02] + [0.01, -0.01] * 144, 10_080)
