@@ -994,7 +994,7 @@ def test_every_kind_learns_from_the_reshaped_columns(base_db, facts, kind, chang
         model, np.full_like(training.inputs[:2], np.nan))).all()
     assert f", reads {len(_READ)} reshaped columns" in model_lab._change_text(model)
     # What it leaned on is told by the columns it reads
-    named = {name for name, _ in model_lab._importance(kind, model, training, constants)}
+    named = {name for name, _ in model_lab._shares(kind, model, training, constants)}
     assert named and named <= set(_READ)
 
 
@@ -1084,7 +1084,7 @@ def test_every_kind_learns_from_the_columns_kept_as_stored(base_db, facts, kind,
     # that marks the same pairs here
     told = replace(training, paid=training.inputs[:, column].astype(np.int8))
     taught, _ = model_lab._fit(kind, told, constants)
-    ranked = [name for name, _ in model_lab._importance(kind, taught, told, constants)]
+    ranked = [name for name, _ in model_lab._shares(kind, taught, told, constants)]
     assert {"decided_by_one", "type_ipo"} & set(ranked[:3])
     # The columns a model reads are part of its key: here the same rows and the wide event's
     # own type, which one event is enough for

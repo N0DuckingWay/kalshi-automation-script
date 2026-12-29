@@ -5981,6 +5981,22 @@ class ModelResults:
             the views' From months, every one of them) -> every column's
             forecast scores, and Kalshi's price's, on that month's own hours;
             {} exactly when views is empty.
+        input_effects (dict[str, tuple]): By trained kind (the average has
+            none): what each input column does to the final model's forecast
+            that a pair pays, as (column, weight, effect, combined effect),
+            every column the model reads once, the heaviest first. weight is
+            its share of the model's importance, a float from 0. An effect is
+            how far the forecast moves on average, a share of 1, when the
+            column goes up by one standard deviation: with nothing else
+            changed, then with every other column moved by its correlation
+            with this one times its own standard deviation. None when it
+            could not be worked out. A kind whose figures failed is left out.
+        shap (dict[str, tuple]): By trained kind, as input_effects: the
+            columns with the largest average push on the forecast, largest
+            first, at most MODEL_IMPORTANCE_TOP of them, each (column, dots).
+            A dot is one sampled hour, the same hours in each column: (the
+            column's value or None when it had none, how far the column
+            pushed that hour's forecast up or down, a share of 1).
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -6006,6 +6022,8 @@ class ModelResults:
     saved_model_rules: str = MODEL_RULES_ALL
     rules_replays: ModelRulesReplays | str | None = None
     month_scores: dict[date, ModelMonthScores] = field(default_factory=dict)
+    input_effects: dict[str, tuple] = field(default_factory=dict)
+    shap: dict[str, tuple] = field(default_factory=dict)
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6181,7 +6199,8 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     starts = _model_views_problems(results, columns, problems)
     for name, check in (("entry_check", _entry_check_problems),
                         ("calibration", _calibration_problems),
-                        ("importance", _importance_problems)):
+                        ("importance", _importance_problems),
+                        ("input_effects", _input_effects_problems), ("shap", _shap_problems)):
         table = getattr(results, name)
         if not isinstance(table, dict):
             problems.append(f"{name} is a {type(table).__name__}, not a dict")
@@ -6891,6 +6910,76 @@ def _importance_problems(where: str, columns: Any, problems: list[str]) -> None:
             if previous is not None and weight > previous:
                 problems.append(f"{here}: its weight is above the one before it")
             previous = weight
+
+
+def _named_once(where: str, entries: Any, size: int, form: str, problems: list[str]) -> list[tuple]:
+    """
+    Check that a list of input columns is a tuple of entries, each naming a column once.
+
+    Args:
+        where (str): The kind's entry, in words.
+        entries (Any): The list.
+        size (int): How many parts an entry has, its column's name first.
+        form (str): An entry's parts, in words.
+        problems (list[str]): Where each problem is added.
+
+    Returns:
+        list[tuple]: The entries of the right form, for the caller to check further.
+    """
+    if not isinstance(entries, tuple) or not entries:
+        problems.append(f"{where} is not a tuple of at least one column")
+        return []
+    sound = [entry for entry in entries if isinstance(entry, tuple) and len(entry) == size
+             and isinstance(entry[0], str) and entry[0].strip()]
+    if len(sound) < len(entries):
+        problems.append(f"{where}: {len(entries) - len(sound)} entries are not {form}")
+    if len({entry[0] for entry in sound}) < len(sound):
+        problems.append(f"{where} names a column a second time")
+    return sound
+
+
+def _input_effects_problems(where: str, columns: Any, problems: list[str]) -> None:
+    """
+    Check one trained kind's input effects: every column once, heaviest first, each effect a share or None.
+
+    Args:
+        where (str): The kind's entry, in words.
+        columns (Any): ModelResults.input_effects[kind].
+        problems (list[str]): Where each problem is added.
+    """
+    previous = 1.0
+    for name, weight, *effects in _named_once(
+            where, columns, 4, "(column, weight, effect, combined effect)", problems):
+        if not _is_figure(weight, 0.0, previous):
+            problems.append(f"{where}: {name}'s weight {weight!r} is not a float from 0 to the "
+                            f"one before it")
+        else:
+            previous = weight
+        if not all(effect is None or _is_figure(effect, -1.0, 1.0) for effect in effects):
+            problems.append(f"{where}: {name}'s effects {effects!r} are not floats from -1 to 1")
+
+
+def _shap_problems(where: str, columns: Any, problems: list[str]) -> None:
+    """
+    Check one trained kind's SHAP values: at most MODEL_IMPORTANCE_TOP columns, each with the same number of dots.
+
+    Args:
+        where (str): The kind's entry, in words.
+        columns (Any): ModelResults.shap[kind].
+        problems (list[str]): Where each problem is added.
+    """
+    sound = _named_once(where, columns, 2, "(column, dots)", problems)
+    if len(sound) > MODEL_IMPORTANCE_TOP:
+        problems.append(f"{where} lists {len(sound)} columns, more than {MODEL_IMPORTANCE_TOP}")
+    for name, dots in sound:
+        if not (isinstance(dots, tuple) and dots and all(
+                isinstance(dot, tuple) and len(dot) == 2 and _is_figure(dot[1], -1.0, 1.0)
+                and (dot[0] is None or _is_figure(dot[0], -math.inf, math.inf))
+                for dot in dots)):
+            problems.append(f"{where}: {name}'s dots are not (value or None, push) pairs, each "
+                            f"push a float from -1 to 1")
+        elif len(dots) != len(sound[0][1]):
+            problems.append(f"{where}: {name} has {len(dots)} dots, not {len(sound[0][1])}")
 
 
 def _history_problems(history: Any, trained: tuple[str, ...], starts: list[date],
@@ -24020,6 +24109,7 @@ def _model_results(
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views=views,
             entry_check=dict(model_run.entry_check), calibration=dict(model_run.calibration),
             importance=dict(model_run.importance), history=dict(model_run.history),
+            input_effects=dict(model_run.input_effects), shap=dict(model_run.shap),
             settle_dropped=dict(model_run.settle_dropped), first_month=model_run.first_month,
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
