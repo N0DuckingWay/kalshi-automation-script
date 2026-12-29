@@ -350,6 +350,12 @@ Notes:
     definition live sizing caps through), None meaning this module's
     BUDGET_FRACTION.
 
+    So is the weighting, the rule for how much of the account a pair gets
+    before that cap: _simulate_at_discount(..., weighting=...), one of
+    config.WEIGHTING_CHOICES. Kelly is the default. At any other,
+    config.weighted_share gives the share and Kelly still decides which pairs
+    are bought. Live runs size by Kelly alone.
+
     With cap_sweep, run_backtest_sweep also returns a CapSweep over every other
     cap of SIZE_CAP_SWEEP (defined here, not in config.py), seeded from the
     eager points (caps at or above a point's peak share one simulation; with
@@ -648,6 +654,9 @@ from .config import (
     TAKE_PROFIT_MIN_DAYS,
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
+    WEIGHTING_CHOICES,
+    WEIGHTING_DEFAULT,
+    WEIGHTING_LABELS,
     KByDays,
     KByDaysTooLarge,
     KCell,
@@ -680,6 +689,7 @@ from .config import (
     held_pair_kelly_prob,
     k_by_days_values_text,
     kelly_trim_count,
+    largest_weighted_share,
     live_defaults,
     max_kelly_fraction,
     min_price_diff_for_gap,
@@ -700,6 +710,7 @@ from .config import (
     time_series_spread_too_wide,
     trade_filter_for,
     unconfirmed_fee_multipliers_text,
+    weighted_share,
 )
 from .config import _rebalance_wait_text as _wait_days_text
 from .depth_model import DepthModel, bid_ladder, can_start_at, volume_24h
@@ -1030,6 +1041,24 @@ def _checked_rank_by(rank_by: Any) -> str:
     return rank_by
 
 
+def _checked_weighting(weighting: Any) -> str:
+    """
+    Return a weighting, refusing anything but config's.
+
+    Args:
+        weighting (Any): What a caller asks a simulation to size pairs by.
+
+    Returns:
+        str: The same weighting.
+
+    Raises:
+        ValueError: If it is not one of config.WEIGHTING_CHOICES.
+    """
+    if weighting not in WEIGHTING_CHOICES:
+        raise ValueError(f"weighting must be one of {WEIGHTING_CHOICES}, got {weighting!r}")
+    return weighting
+
+
 def _rank_option(rank_by: str) -> dict:
     """
     Name the ranking keyword a caller hands _simulate_at_discount, if it needs one.
@@ -1057,7 +1086,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
                  min_move: float | None = None,
                  rebalance_min_days_to_maturity: int | None = None,
                  rebalance_wait_days: int | None = None,
-                 rank_by: str = RANK_BY_DEFAULT) -> dict:
+                 rank_by: str = RANK_BY_DEFAULT,
+                 weighting: str = WEIGHTING_DEFAULT) -> dict:
     """
     Build the keyword arguments a sweep helper forwards to _simulate_at_discount.
 
@@ -1104,7 +1134,9 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     near its maturity), and rebalance_wait_days only when it is set (a run
     that waits other than this module's REBALANCE_MIN_DAYS_SINCE_TRADE after
     a trade), and rank_by only when it is not config.RANK_BY_DEFAULT
-    (_rank_option), so a call that sets none of them carries none of them.
+    (_rank_option), and weighting only when it is not
+    config.WEIGHTING_DEFAULT (Kelly), so a call that sets none of them
+    carries none of them.
 
     Kalshi's /series listing never goes in here: each caller that forwards
     these keywords also names series_categories=None by hand beside them (a
@@ -1161,6 +1193,10 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
             candidates by, one of config.RANK_BY_CHOICES (see
             _simulate_at_discount); forwarded only when it is not
             config.RANK_BY_DEFAULT, the default.
+        weighting (str): Keyword-only. What the simulation sizes each pair
+            by, one of config.WEIGHTING_CHOICES (see _simulate_at_discount);
+            forwarded only when it is not config.WEIGHTING_DEFAULT, the
+            default.
 
     Returns:
         dict: {} on a default call; otherwise "size_cap", "quiet",
@@ -1168,7 +1204,7 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
             "add_to_held" (always True when present), "sell_at",
             "sell_min_days", "trim_to_kelly" (always True when present),
             "min_move", "rebalance_min_days_to_maturity",
-            "rebalance_wait_days" and/or "rank_by".
+            "rebalance_wait_days", "rank_by" and/or "weighting".
     """
     out: dict = {}
     if size_cap is not None and size_cap != BUDGET_FRACTION:
@@ -1195,6 +1231,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     if rebalance_wait_days is not None:
         out["rebalance_wait_days"] = rebalance_wait_days
     out.update(_rank_option(rank_by))
+    if weighting != WEIGHTING_DEFAULT:
+        out["weighting"] = weighting
     return out
 
 # ─── Data structures ──────────────────────────────────────────────────────────
@@ -2122,7 +2160,8 @@ class BacktestTrade:
             horizon ends at whichever leg actually closed last).
         kelly_fraction (float): Capped Kelly fraction used for sizing (on an
             add-on, the share of the portfolio value held_pair_fraction
-            allowed); <= the size cap it was simulated under —
+            allowed; on a run at another weighting, that weighting's share);
+            <= the size cap it was simulated under —
             config.BUDGET_FRACTION unless a size-cap sweep (CapSweep)
             simulated another.
         expected_payoff (float): NET profit in a win scenario after exact fees:
@@ -2540,9 +2579,12 @@ class SweepPoint:
             recorded".
             Appended with a default, like the fields below it, so no
             existing construction moves.
-        peak_kelly_fraction (float | None): The largest uncapped Kelly
-            fraction f* over every Monday a pair may be traded on (every
-            passing Monday of every pair); 0.0 when none passed, None only on
+        peak_kelly_fraction (float | None): The largest share of the
+            portfolio value, before the size cap, that the run's weighting
+            could give a pair on any Monday it may be traded on (every
+            passing Monday of every pair): the uncapped Kelly fraction f*,
+            or, at another weighting, the most config.largest_weighted_share
+            says any size of trade could get. 0.0 when none passed, None only on
             a hand-built point. It does not depend on the cap, and
             with no walked book every cap at or above it sizes the point the
             same way — an add-on's size included, since the cap reaches it
@@ -2566,7 +2608,9 @@ class SweepPoint:
             peak_kelly_fraction and, when a candidate could walk a synthetic
             book, the cap above which the live search range stops moving
             (round(1 - k, 12), config.max_kelly_fraction; with per-category
-            k tables, at the smallest k of any table the run read).
+            k tables, at the smallest k of any table the run read). At
+            another weighting than Kelly it is peak_kelly_fraction alone,
+            since the live search range is then set by the same share.
             On a run that trims to Kelly it is also at least the largest
             cap any of that run's trim decisions depended on
             (config.KellyTrim.cap_free_from), which is read off the run's own
@@ -2663,6 +2707,12 @@ class SweepPoint:
             by days values (_simulate_at_discount's k_by_days_tables): each
             trade records its own k, and `k` prices none of them. False (the
             default) for every other point.
+        weighting (str): What the simulation sized each pair by
+            (_simulate_at_discount's weighting, one of
+            config.WEIGHTING_CHOICES). _half_split and _ex_top_event size by
+            Kelly whatever this says, so nothing runs them on a point of
+            another weighting (CapSweep refuses to). Defaults to
+            config.WEIGHTING_DEFAULT, Kelly.
     """
     k: float
     trades: list[BacktestTrade]
@@ -2691,6 +2741,7 @@ class SweepPoint:
     category_k_digest: str | None = None
     rank_by: str = RANK_BY_DEFAULT
     k_by_days: bool = False
+    weighting: str = WEIGHTING_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -3373,7 +3424,8 @@ class CapSweep:
     they are simulated, exactly as before the cap sweep, so an eager phase
     that straddles UTC midnight can end two cells' (or two populations')
     curves on different days; every cap of ONE population ends on the same
-    day. On a sweep that neither adds, sells early nor trims, a population
+    day. On a sweep that sizes by Kelly and neither adds, sells early nor
+    trims, a population
     with neither an eager point nor a day in end_dates (a hand-built
     CapSweep, say) reads the clock at simulation time (end_dates says what
     the others do). The sell, Rebalance and close families build CapSweeps
@@ -3438,6 +3490,16 @@ class CapSweep:
     (_simulate_at_discount's sell_min_days), in every simulation and check
     it runs; the days rule reads only the positions' close dates and the
     checkpoint date, which no cap moves, so sharing stays exact with it too.
+
+    A CapSweep at another weighting than Kelly sizes every pair by it in
+    every simulation it runs (_simulate_at_discount's weighting). Every eager
+    run sizes by Kelly, so it takes no eager point and needs end_dates
+    exactly as an add-to-held sweep does. It runs no split-half or top-event
+    check (checks must be False), since both size by Kelly. Sharing stays
+    exact: each simulation's peak is the largest share the weighting could
+    give any pair at any size of trade (config.largest_weighted_share), never
+    the share at the best price alone, which can grow as a bigger trade pays
+    more.
 
     Retention of the tier-off one, declared the same way: it keeps the
     family's entries_by_band — one entry dict per binding band per tier-off
@@ -3533,14 +3595,20 @@ class CapSweep:
             simulated under, and a point of any other is refused. The
             ranking never reads the cap, so sharing a run across caps holds
             under either. Default config.RANK_BY_DEFAULT.
+        weighting (str): What every simulation it runs sizes each pair by
+            (_simulate_at_discount's weighting, one of
+            config.WEIGHTING_CHOICES). Forwarded only when it is not Kelly.
+            Default config.WEIGHTING_DEFAULT, Kelly.
         end_dates (dict): (band, k, population) -> the day that population's
             curves end on, for a cell with no eager point (the eager map is
             empty for a sweep whose setting no eager run shares: one that
-            adds to held pairs, sells early or trims to Kelly, or one of
+            adds to held pairs, sells early, trims to Kelly or sizes by
+            another weighting than Kelly, or one of
             CloseSweep's, over another "Skip if closing within" choice's
             entries); a cell with an eager point ends where that point's
             curve ended. A cell in neither map ends on today (UTC) on a sweep
-            that neither adds, sells early nor trims, and is refused
+            that sizes by Kelly and neither adds, sells early nor trims, and
+            is refused
             (ValueError) on one that does; CloseSweep's sweeps are of the
             first kind, so CloseSweep.sweep refuses a missing day itself,
             before it builds one. The keys
@@ -3588,38 +3656,47 @@ class CapSweep:
     rebalance_wait_days: int | None = None
     # What every simulation ranks each day's candidates by
     rank_by: str = RANK_BY_DEFAULT
+    # What every simulation sizes each pair by
+    weighting: str = WEIGHTING_DEFAULT
 
     def _own_setting(self) -> str | None:
         """
         What this sweep's simulations do that no eager run does, in words; None when nothing.
 
-        A sweep that adds to held pairs, sells early or trims to Kelly has no
-        eager point to start from, so it must be built without any and every
-        cell needs its end day (end_dates). The words name the first of the
-        three it does, for the error messages.
+        A sweep that adds to held pairs, sells early, trims to Kelly or sizes
+        by another weighting than Kelly has no eager point to start from, so
+        it must be built without any and every cell needs its end day
+        (end_dates). The words name the first of the four it does, for the
+        error messages.
 
         Returns:
-            str | None: "adds to held pairs", "sells early", "trims to Kelly", or None.
+            str | None: "adds to held pairs", "sells early", "trims to Kelly",
+                "weights by <the weighting>", or None.
         """
         if self.add_to_held:
             return "adds to held pairs"
         if self.sell_at is not None:
             return "sells early"
-        return "trims to Kelly" if self.trim_to_kelly else None
+        if self.trim_to_kelly:
+            return "trims to Kelly"
+        return None if self.weighting == WEIGHTING_DEFAULT else f"weights by {self.weighting}"
 
     def __post_init__(self) -> None:
         """
         Refuse a sweep with a setting of its own that was handed eager points, or a bad sell setting.
 
-        Every eager point was simulated without adding to held pairs,
-        selling or trimming, and _by_cap returns the eager point itself at
+        Every eager point was simulated by Kelly's weighting and without
+        adding to held pairs, selling or trimming, and _by_cap returns the
+        eager point itself at
         the primary cap (and copies of it above its peak), so a sweep that
         does one of those and holds an eager point would hand back points
         that never did it, stamped as if they had.
 
         Raises:
-            ValueError: If add_to_held, sell_at or trim_to_kelly is set and
-                eager is not empty, if
+            ValueError: If add_to_held, sell_at, trim_to_kelly or another
+                weighting than Kelly is set and
+                eager is not empty, if weighting is not one of
+                config.WEIGHTING_CHOICES or is not Kelly with checks, if
                 sell_at is not a share in (0, 1], if sell_min_days is set
                 without sell_at or is not a whole number of at least 1, if
                 trim_to_kelly is not True or False, if min_move is set
@@ -3665,10 +3742,17 @@ class CapSweep:
         if other:
             raise ValueError(f"a CapSweep ranking by {self.rank_by!r} was handed points "
                              f"ranked by {', '.join(map(repr, other))}")
+        # The weighting, checked the same way
+        _checked_weighting(self.weighting)
         if self._own_setting() is not None and self.eager:
             raise ValueError(
-                "a CapSweep that adds to held pairs, sells early or trims to Kelly "
+                "a CapSweep that sizes by another weighting than Kelly, adds to held pairs, "
+                "sells early or trims to Kelly "
                 "simulates every cap itself: it takes no eager points (eager must be {})")
+        if self.weighting != WEIGHTING_DEFAULT and self.checks:
+            raise ValueError(
+                "a CapSweep at another weighting than Kelly runs no split-half or top-event "
+                "check (checks must be False): both checks size by Kelly")
         if self.trim_to_kelly and self.checks:
             raise ValueError(
                 "a CapSweep that trims to Kelly runs no split-half or top-event check "
@@ -3695,7 +3779,7 @@ class CapSweep:
         no eager point, to end_dates' day for this cell) and run at this
         sweep's Tier floors, add-on, sell and Kelly-trim settings (tier_floors,
         add_to_held, sell_at, sell_min_days, trim_to_kelly, min_move,
-        rebalance_min_days_to_maturity, rebalance_wait_days),
+        rebalance_min_days_to_maturity, rebalance_wait_days) and its weighting,
         with the split-half and top-event checks — at those settings too —
         when the band sweep ran and the population carries them.
 
@@ -3715,8 +3799,8 @@ class CapSweep:
                 with this sweep's tier_floors and add_to_held).
 
         Raises:
-            ValueError: If this sweep adds to held pairs, sells early or
-                trims to Kelly and
+            ValueError: If this sweep adds to held pairs, sells early,
+                trims to Kelly or sizes by another weighting than Kelly and
                 end_dates has no day for (band, k, population): its curves
                 would otherwise end on whatever day (UTC) the cell happens to
                 be read.
@@ -3760,7 +3844,7 @@ class CapSweep:
                 # size_cap explicit (see _sim_options: a cap equal to
                 # BUDGET_FRACTION must still name itself); quiet, the pinned
                 # end date and this sweep's own settings (tier floors,
-                # adding, selling, trimming) through _sim_options, which
+                # adding, selling, trimming, weighting) through _sim_options, which
                 # forwards only the ones that differ from the defaults
                 point = _simulate_at_discount(
                     subset, self.start_date, self.initial_balance, k=k, spread_band=band,
@@ -3775,7 +3859,8 @@ class CapSweep:
                                    rebalance_min_days_to_maturity=(
                                        self.rebalance_min_days_to_maturity),
                                    rebalance_wait_days=self.rebalance_wait_days,
-                                   rank_by=self.rank_by))
+                                   rank_by=self.rank_by,
+                                   weighting=self.weighting))
                 self.simulated += 1
                 if self.checks and population in _CHECKED_POPULATIONS:
                     point.halves = _half_split(
@@ -3821,8 +3906,9 @@ class CapSweep:
 
         Raises:
             KeyError: If band is not one of self.bands.
-            ValueError: If this sweep adds to held pairs, sells early or
-                trims to Kelly and end_dates has no day for one of the cell's
+            ValueError: If this sweep adds to held pairs, sells early,
+                trims to Kelly or sizes by another weighting than Kelly and
+                end_dates has no day for one of the cell's
                 populations (see _by_cap).
         """
         entries = self.entries_by_band[band]
@@ -16865,6 +16951,12 @@ def _size_trade(c: dict, d: date, checkpoint_value: float, cash: float,
     (_books_for) or, with no book, over a one-level book at its quotes
     holding the limit (_capped_at); a limit of 0 makes no trade.
 
+    On a run at another weighting than Kelly the candidate carries the rule
+    that gives its share (its "share_rule") and the largest share that rule
+    could give it after the size cap (its "share_bound"). The live sizer is
+    handed the rule, and the live enrichment the largest share, which is how
+    deep it reads the book. A candidate with neither is sized by Kelly.
+
     Args:
         c (dict): A Pass 2 candidate.
         d (date): Its checkpoint date.
@@ -16899,6 +16991,9 @@ def _size_trade(c: dict, d: date, checkpoint_value: float, cash: float,
             return free, why
         if limit < 1:
             return None, _VOLUME_CAP
+    # Another weighting's share rule and the most it could give the pair; both
+    # None on a run that sizes by Kelly
+    share_rule, bound = c.get("share_rule"), c.get("share_bound")
     books = _books_for(c, d, volume_cap=limit is not None)
     if books is None and limit is not None:
         # No book to walk: the cap is a one-level book at the quotes
@@ -16906,20 +17001,23 @@ def _size_trade(c: dict, d: date, checkpoint_value: float, cash: float,
     if books is not None:
         # The live enrichment's own step, its lines at DEBUG
         pair, refusal = _enrich_pair(pair, *books, value_cents, settings=settings,
-                                     cash_cents=cash_cents, log=_debug_log)
+                                     cash_cents=cash_cents, bound=bound, log=_debug_log)
         if not pair.tradeable:
             if limit is not None:
                 # The book cut to the cap holds no trade the uncapped book had
                 return None, _VOLUME_CAP
             # The cash left, not the book, cannot buy one contract pair (the
-            # test behind enrichment's "cash binds" note): counted apart from
-            # the book's refusals
+            # test behind enrichment's "cash binds" note, asked of the share
+            # the book was read for): counted apart from the book's refusals
             if refusal == ENRICH_UNAFFORDABLE and _cash_binds(
-                    value_cents, max_kelly_fraction(pair.pair_type, settings), cash_cents):
+                    value_cents,
+                    max_kelly_fraction(pair.pair_type, settings) if bound is None else bound,
+                    cash_cents):
                 return None, _NO_CASH
             return None, refusal or ENRICH_UNPROFITABLE
     # The live sizer, quiet: its "Trade computed" lines at DEBUG
-    spec = compute_trade(pair, value_cents, settings=settings, cash_cents=cash_cents, quiet=True)
+    spec = compute_trade(pair, value_cents, settings=settings, cash_cents=cash_cents, quiet=True,
+                         share_rule=share_rule)
     if limit is not None:
         # The cap bound: a smaller trade, or none
         return (spec, _VOLUME_CUT) if spec is not None else (None, _VOLUME_CAP)
@@ -17075,6 +17173,7 @@ def _simulate_at_discount(
     model_rules: str = MODEL_RULES_ALL,
     rank_by: str = RANK_BY_DEFAULT,
     k_by_days_tables: Any = None,
+    weighting: str = WEIGHTING_DEFAULT,
 ) -> SweepPoint:
     """
     Choose, size and settle trades from prepared entries at one interval
@@ -17125,6 +17224,27 @@ def _simulate_at_discount(
     Kelly check or peak_kelly_fraction (CapSweep relies on this); with a
     walked book it also bounds the live search, which cap_free_from accounts
     for.
+
+    weighting is the rule for how much of the portfolio value a pair gets
+    before the size cap: Kelly's fraction (the default), or the share
+    config.weighted_share gives it at any other of config.WEIGHTING_CHOICES.
+      * It changes sizes, and so which trades find cash, and nothing else.
+        The Kelly check still decides which Mondays a pair may be bought on,
+        and rank_by still orders each day's candidates. A share too small
+        for one contract pair buys none, as a Kelly share would.
+      * Each candidate carries its rule and the largest share that rule could
+        give it after the cap, at any size of trade
+        (config.largest_weighted_share): a bigger trade pays more for each
+        contract pair, and a pair's share can grow as its cost does. The live
+        code is handed both (_size_trade).
+      * The largest of those shares, before the cap, is the run's
+        peak_kelly_fraction and its cap_free_from. The book is read as deep
+        as that share needs, so at any cap at or above it no size depends on
+        the cap.
+      * A run at another weighting holds each pair until it pays out and
+        prices every pair at the run's one k. It is refused beside
+        add_to_held and trim_to_kelly (both buy or sell toward Kelly's
+        size), sell_at, a model and either kind of k table.
 
     day_tables (None, the default: a single-k run) turns on per-category k
     (DR-81). It is any object with table_on(day), the config.KTable a day
@@ -17481,11 +17601,18 @@ def _simulate_at_discount(
             whose days are not known, nothing is. The entries must have been
             found under the values' own rules, and it goes with neither
             day_tables nor model.
+        weighting (str): Keyword-only. What each pair is sized by, one of
+            config.WEIGHTING_CHOICES (see above). Default
+            config.WEIGHTING_DEFAULT, Kelly. Any other adds ", weighted by
+            <its name>" to the completion line's label, after the size cap,
+            and goes with none of add_to_held, trim_to_kelly, sell_at, model,
+            day_tables and k_by_days_tables.
 
     Returns:
         SweepPoint: The trades and daily equity curve, stamped with the resolved
             k and size cap, the band, population, tier setting, the largest
-            Kelly fraction seen, whether it could add to held pairs, the
+            share any pair could get before the cap, whether it could add to
+            held pairs, the
             level it sold at and its minimum of days, whether it could trim
             to Kelly and its minimum price move, the cap it is the same at
             and above (cap_free_from), when it could sell early, a SaleCheck
@@ -17497,11 +17624,14 @@ def _simulate_at_discount(
             add-on and trim it made (rebalance_waits), whether it
             rebalanced every day (daily_rebalance), and,
             given per-category k tables, the digest of the all-time one
-            (category_k_digest), and what it ranked by (rank_by). Each trade
+            (category_k_digest), what it ranked by (rank_by) and what it
+            sized by (weighting). Each trade
             records the k it was sized at and its Kalshi category.
 
     Raises:
-        ValueError: For an unknown population, an unknown rank_by, a bad
+        ValueError: For an unknown population, an unknown rank_by, an unknown
+            weighting, another weighting than Kelly with add_to_held,
+            trim_to_kelly, sell_at, a model or either kind of k table, a bad
             spread band, a bad size cap, a bad sell_at, a sell_min_days without sell_at or not a
             whole number of at least 1, a min_move without
             add_to_held or trim_to_kelly or not a number in (0, 1], a
@@ -17528,6 +17658,16 @@ def _simulate_at_discount(
             f"population must be one of {_SIMULATION_LABELS}, got {population!r}"
         )
     _checked_rank_by(rank_by)
+    _checked_weighting(weighting)
+    if weighting != WEIGHTING_DEFAULT and (
+            add_to_held or trim_to_kelly or sell_at is not None or model is not None
+            or day_tables is not None or k_by_days_tables is not None):
+        raise ValueError("a run at another weighting than Kelly holds each pair to its end at "
+                         f"one k: weighting must be {WEIGHTING_DEFAULT!r}, got {weighting!r}")
+    # The rule the live sizer is handed for a pair's share of the portfolio
+    # value (config.weighted_share at this weighting); None leaves it Kelly's
+    share_rule = (None if weighting == WEIGHTING_DEFAULT
+                  else functools.partial(weighted_share, weighting))
     # The band the entries were found under; it goes into the live spread
     # rule (the settings below). config.time_series_spread_band owns the
     # default and the validation; resolving here (once, before the loop)
@@ -17744,8 +17884,8 @@ def _simulate_at_discount(
     # that limit; reported once after the walk
     stale_mondays = 0
     stale_limit: float | None = None
-    # SweepPoint.peak_kelly_fraction: the largest uncapped fraction over
-    # every Monday a pair may be traded on
+    # SweepPoint.peak_kelly_fraction: the largest share before the cap that
+    # any pair could get on any Monday it may be traded on
     peak_kelly = 0.0
     # The pair types with a candidate whose Monday can walk a synthetic book,
     # read off the candidates (never the trades the cap lets a walk reach)
@@ -17897,8 +18037,16 @@ def _simulate_at_discount(
             continue
         # Any passing Monday may be the one traded (and any other passing day
         # the one added on)
-        peak_kelly = max(peak_kelly,
-                         *(kelly_f for _m, kelly_f, _returns, _only, _p in passing))
+        if share_rule is None:
+            peak_kelly = max(peak_kelly,
+                             *(kelly_f for _m, kelly_f, _returns, _only, _p in passing))
+        else:
+            # The most another weighting could give the pair at any size of
+            # trade, not its share at the best price: that share can grow as a
+            # bigger trade pays more (config.largest_weighted_share)
+            peak_kelly = max(peak_kelly,
+                             *(largest_weighted_share(weighting, p, cost + fee)
+                               for _m, _f, (_ratio, p, cost, fee), _only, _p in passing))
         # config.pair_size_cap: the one definition live sizing caps through
         size_cap_for_pair = pair_size_cap(pair_type, cap)
 
@@ -18021,6 +18169,13 @@ def _simulate_at_discount(
                 "outcome_a": outcome_a,
                 "outcome_b": outcome_b,
                 "kelly_f_capped": min(size_cap_for_pair, kelly_f),
+                # Another weighting's rule for the pair's share, and the most
+                # it could give the pair after the cap, at any size of trade
+                # (_size_trade hands both to the live code); None at Kelly's
+                "share_rule": share_rule,
+                "share_bound": None if share_rule is None else min(
+                    size_cap_for_pair,
+                    largest_weighted_share(weighting, p, contracts_cost + fee_approx)),
                 "rank_score": rank_score,
                 "holding_days": holding_days,
                 "title_a": title_a,
@@ -19037,6 +19192,11 @@ def _simulate_at_discount(
         uncapped = None
     cap_free_from = max([peak_kelly, *(max_kelly_fraction(pair_type, uncapped)
                                        for pair_type in sorted(walk_types))])
+    if share_rule is not None:
+        # At another weighting each book is read as deep as the pair's own
+        # largest share needs (its "share_bound"), never to Kelly's, so
+        # nothing depends on a cap at or above the largest of those shares
+        cap_free_from = peak_kelly
 
     # Named with the RESOLVED discount, the resolved band and the population.
     # A default run emits this line once per swept k, and a band sweep once
@@ -19053,7 +19213,9 @@ def _simulate_at_discount(
     # the colon (", cap 35%" / ", no cap" — injective, so the prefix stays
     # unique across caps too); the default cap adds nothing, so every pre-cap
     # line is byte-identical and the population stays the last ", "-separated
-    # field of a default-cap prefix that does not add to held pairs. A run
+    # field of a default-cap prefix that does not add to held pairs. A
+    # weighting other than Kelly is named right after the cap (", weighted by
+    # Equal risk"). A run
     # that adds to and trims held pairs (the Rebalance family's) names it
     # ", rebalancing" after the cap; one that only adds ends on ", adding to
     # held pairs" there, and one that only trims names ", trimming to Kelly"
@@ -19087,12 +19249,13 @@ def _simulate_at_discount(
         k_label = K_BY_DAYS_LABEL
     else:
         k_label = "k=" + _exact_label(effective_k, ".3f")
-    run_label = "{}, band {}{}, {}{}{}{}{}".format(
+    run_label = "{}, band {}{}, {}{}{}{}{}{}".format(
         k_label,
         _band_label((band_lo, band_hi)),
         " with the tier floors off" if tier_floors is False else "",
         population,
         "" if cap == BUDGET_FRACTION else f", {_cap_label(cap)}",
+        "" if share_rule is None else f", weighted by {WEIGHTING_LABELS[weighting]}",
         held_label,
         "" if sell_level is None else f", {_sale_label(sell_level, min_days)}",
         trim_label,
@@ -19351,7 +19514,7 @@ def _simulate_at_discount(
         daily_rebalance=daily_walk,
         # The run given per-category k tables is named by its all-time table
         category_k_digest=None if day_tables is None else day_tables.all_time.digest,
-        rank_by=rank_by, k_by_days=k_by_days_tables is not None,
+        rank_by=rank_by, k_by_days=k_by_days_tables is not None, weighting=weighting,
     )
 
 

@@ -14,6 +14,7 @@ How one backtest measures `k`, simulates every setting the Backtest page offers,
 - [The split-half and top-event checks](#the-split-half-and-top-event-checks)
 - [The runs with the tier floors off](#the-runs-with-the-tier-floors-off)
 - [The size-cap sweep](#the-size-cap-sweep)
+- [A run at another weighting](#a-run-at-another-weighting)
 - [The other Skip if closing within choices](#the-other-skip-if-closing-within-choices)
 - [Per-category k's results in the sweep](#per-category-ks-results-in-the-sweep)
 - [The filter bar](#the-filter-bar)
@@ -217,6 +218,18 @@ At a cap above everything Kelly asks for, a higher cap changes nothing, so those
 
 **Log lines:** `Per-trade size cap (backtest): 100% (config.BUDGET_FRACTION); size-cap sweep on` (or `off`), then `Size-cap sweep: N caps (…) x B band(s) x K k, simulated on demand, …`, and the same line starting `Tier floors off: size-cap sweep:`.
 
+## A run at another weighting
+
+`_simulate_at_discount(weighting=...)` sizes each pair by equal risk or maximum Sharpe instead of Kelly. [The sizing notes](../key-patterns/sizing.md#two-other-share-rules-equal-risk-and-maximum-sharpe) give the formulas. `SweepPoint.weighting` and `CapSweep.weighting` record it, and the completion line adds `, weighted by Equal risk` after the size cap. No live run has this setting.
+
+- **It changes how much a pair gets, never which pairs may be bought.** Kelly still decides whether a pair passes on a Monday, and the ranking stays the same. Bigger stakes can still leave too little cash for a later pair.
+- **Size caps share a run only from the largest share any pair could get,** at any size of trade (`config.largest_weighted_share`). A bigger trade pays more for each contract pair, and an equal-risk share grows with that cost. Counting only the share at the best price would show a larger cap a smaller cap's trades, with no error.
+- **That largest share is both `peak_kelly_fraction` and `cap_free_from`.** Kelly's own limit of `1 − k` plays no part, because each book is read as deep as the pair's own largest share needs.
+- **The test for "no cash" must read the same share the book was read for** (`backtester._size_trade`). With Kelly's, a pair whose share is too small for one contract pair would be counted as a lack of cash.
+- **Such a run holds each pair until it pays out, at one k.** `_simulate_at_discount` refuses it beside adding, trimming, selling early, a model or a table of k values. Adding and trimming buy or sell toward Kelly's size, and a model or a table gives each pair a k of its own.
+- **A `CapSweep` at another weighting takes no ready-made points and runs no split-half or top-event check.** The run's own points, and both checks, size by Kelly. Its cells need `end_dates`.
+- **Guard tests:** `tests/test_backtester.py::TestWeighting`. `test_equal_risk_never_shares_a_cap_too_early` fails if the share at the best price is used.
+
 ## The other Skip if closing within choices
 
 The run applies one "Skip if closing within" choice to everything, 7 days unless `--buy-min-days-to-close` or `--no-buy-min-days-to-close` says otherwise. `backtester.CloseSweep` holds the entries of the menu's other choices (`config.BUY_MIN_DAYS_TO_CLOSE_CHOICES`: off, 3, 7 and 14 days), so the page can show each. `--no-close-sweep` drops it. [The rule itself](backtest-entries.md#skip-if-closing-within-in-the-backtest) is described with the entry rules.
@@ -388,7 +401,7 @@ Work through this list. Most misses give a wrong or empty view with no error.
 **In `backtester.py`:**
 
 1. **Pass the setting as an argument,** from `run_backtest_sweep` down to `_simulate_at_discount`. Never change a global for it: worker processes start from `config`'s own values.
-2. **Record it on `SweepPoint`,** and forward it in `_sim_options`, `_half_split`, `_ex_top_event` and `CapSweep`. Otherwise the checks simulate another setting than the point they judge.
+2. **Record it on `SweepPoint`,** and forward it in `_sim_options`, `_half_split`, `_ex_top_event` and `CapSweep`. Otherwise the checks simulate another setting than the point they judge. A setting the two checks do not take must refuse them instead, as [another weighting](#a-run-at-another-weighting) does.
 3. **Name it in the completion line** when it is not the default, so its lines can be told from the others.
 4. **Check that size caps may still share a run.** A setting whose effect depends on the cap must raise `cap_free_from`. Read [the rules for sharing](backtest-selling-and-rebalancing.md#when-one-run-stands-for-several-settings).
 5. **Check that the narrow bands may still scan only the wide band's pairs,** if the setting changes when a pair is bought.

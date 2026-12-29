@@ -245,6 +245,7 @@ The volume cap reads the day after the checkpoint, which a live run could not kn
 Nothing in them is simulated during the run. The page build simulates each cell it reads.
 
 - **Rebalancing is always both halves.** Every run of `RebalanceSweep` adds and trims together. The two switches are separate only so that a test can try each alone. `TestNoHalfRebalancing` in `tests/test_backtester.py` and `tests/test_dashboard.py` guards it.
+- **Neither family has a run at another weighting than Kelly.** `_simulate_at_discount` refuses adding, trimming or selling early [beside one](backtest-sweeps.md#a-run-at-another-weighting).
 - **A Sell run never rebalances,** and neither does the run's own result. Besides `RebalanceSweep`, only per-category k, the model replays and the comparisons under saved settings can rebalance.
 - **Only all pairs together are simulated,** with no split-half or top-event check. A subset's trims could depend on the cap where the whole run's do not.
 - **The curves end on their eager twin's last day** (`end_dates`, `off_end_dates`), never on the day the page is built. Otherwise neighbouring figures would cover different spans.
@@ -269,7 +270,7 @@ Many settings make the very same trades. The families then reuse one run instead
 - **A move recorded as 0.0 passes no minimum,** and an unknown number of days left stands for no stricter "Rebalance until".
 - **`_sale_reach` answers only for the levels it is given,** so hand it every level the menu has. `_sale_cover` needs both of its bounds on the days.
 - **`sold_grid` raises `RuntimeError`** when a run it simulated makes no sale, because `_sale_reach` said it would.
-- **Size caps share a run** above the largest Kelly share any purchase asked for and the largest cap that shaped a trim (`_sharing_floor`). `KellyTrim.cap_free_from` is therefore recorded for every position looked at, trimmed or not.
+- **Size caps share a run** above the largest Kelly share any purchase asked for and the largest cap that shaped a trim (`_sharing_floor`). `KellyTrim.cap_free_from` is therefore recorded for every position looked at, trimmed or not. A run at another weighting shares from [a limit of its own](backtest-sweeps.md#a-run-at-another-weighting).
 - **Not measured:** how many price-move minimums a real one-year page simulates, how long that takes and how much it adds to the page's files.
 
 ## The Sell and Rebalance menus

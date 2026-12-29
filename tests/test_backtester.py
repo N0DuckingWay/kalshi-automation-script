@@ -17923,6 +17923,261 @@ class TestCapSweepSharesFromCapFreeFrom:
             assert any(t.sold for t in top.trades)
 
 
+_WEIGHTED = tuple(w for w in config.WEIGHTING_CHOICES if w != config.WEIGHTING_DEFAULT)
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestWeighting:
+    """A run's weighting (config.WEIGHTING_CHOICES) sets how much of the
+    account each pair it buys gets, and nothing else: which pairs it buys, and
+    when, stay Kelly's. A CapSweep at another weighting than Kelly shares one
+    simulation between size caps only from the largest share any pair could
+    get. Two walked pairs (TestCapSweepSharesFromCapFreeFrom's), so a bigger
+    trade pays more for each contract pair."""
+
+    _BAND = (0.0, 1.0)
+    _START, _END = date(2026, 1, 1), date(2026, 4, 1)
+    _two_pairs = staticmethod(TestCapSweepSharesFromCapFreeFrom._two_pairs)
+    # (pA, pB, nB), the k, and market A's YES ask on Monday 2
+    _QUOTES = [((0.08, 0.80, 0.23), 0.77, 0.04), ((0.25, 0.65, 0.37), 0.55, 0.20),
+               ((0.20, 0.55, 0.48), 0.60, 0.15), ((0.45, 0.62, 0.40), 0.50, 0.40)]
+
+    def _sim(self, entries, k, balance=10_000.0, **kw):
+        """One quiet simulation of some entries, on the class's band and dates."""
+        return backtester._simulate_at_discount(entries, self._START, balance, k=k,
+                                                spread_band=self._BAND, population="all",
+                                                quiet=True, end_date=self._END, **kw)
+
+    def _cap_sweep(self, entries, k, weighting, caps=backtester.SIZE_CAP_SWEEP, **kw):
+        """A CapSweep of some entries at one weighting, which simulates every cap itself."""
+        options = {"checks": False, "eager": {},
+                   "end_dates": {(self._BAND, k, "all"): self._END}, **kw}
+        return backtester.CapSweep(caps=caps, primary_cap=0.2, bands=(self._BAND,), ks=(k,),
+                                   primary_k=k, start_date=self._START,
+                                   initial_balance=10_000.0, split_date=None,
+                                   entries_by_band={self._BAND: entries}, weighting=weighting,
+                                   **options)
+
+    def _fresh_at_every_cap(self, entries, k, weighting, caps) -> tuple[dict, "backtester.CapSweep"]:
+        """
+        Read one CapSweep cell and check each cap's point against a run of its own.
+
+        Args:
+            entries (list[dict]): The entries to simulate.
+            k (float): The run's k.
+            weighting (str): The weighting of both.
+            caps (tuple[float, ...]): The size caps, ascending.
+
+        Returns:
+            tuple[dict, backtester.CapSweep]: cap -> the run of its own, and the sweep read.
+        """
+        sweep = self._cap_sweep(entries, k, weighting, caps)
+        cell = sweep.cell(self._BAND, k)
+        assert tuple(cell) == caps
+        fresh = {cap: self._sim(entries, k, size_cap=cap, weighting=weighting) for cap in caps}
+        for cap in caps:
+            point = cell[cap]["all"]
+            assert [astuple(t) for t in point.trades] == [astuple(t) for t in fresh[cap].trades], \
+                (weighting, cap)
+            pd.testing.assert_frame_equal(point.equity_df, fresh[cap].equity_df, check_exact=True)
+            # A shared copy is stamped with its own cap and the sweep's weighting
+            assert (point.size_cap, point.weighting) == (cap, weighting)
+        return fresh, sweep
+
+    def test_equal_risk_never_shares_a_cap_too_early(self, monkeypatch):
+        # A pair's equal-risk share grows as the order book gets dearer. Counting only the
+        # share at the best price would give the 30% cap the 25% cap's trade: 3,419
+        # contract pairs where a fresh run buys 3,532.
+        monkeypatch.setattr(config, "EQUAL_RISK_PER_PAIR", 0.145)
+        entries = self._two_pairs((0.25, 0.65, 0.37), 0.20)
+        fresh, _sweep = self._fresh_at_every_cap(entries, 0.55, config.WEIGHTING_EQUAL_RISK,
+                                                 (0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 1.0))
+        assert [fresh[cap].trades[0].n for cap in (0.25, 0.3, 1.0)] == [3_419, 3_532, 3_532]
+
+    @pytest.mark.parametrize("weighting", _WEIGHTED)
+    @pytest.mark.parametrize("quotes, k, later_pA", _QUOTES)
+    def test_every_weighting_shares_only_from_cap_free_from(self, weighting, quotes, k, later_pA):
+        entries = self._two_pairs(quotes, later_pA)
+        fresh, sweep = self._fresh_at_every_cap(entries, k, weighting,
+                                                backtester.SIZE_CAP_SWEEP)
+        top = fresh[1.0]
+        assert top.trades
+        # The largest share a pair could get decides it alone, at every cap
+        assert {p.cap_free_from for p in fresh.values()} == {top.peak_kelly_fraction}
+        assert all(t.kelly_fraction <= top.peak_kelly_fraction for t in top.trades)
+        below = [cap for cap in backtester.SIZE_CAP_SWEEP if cap < top.cap_free_from]
+        assert (sweep.simulated, sweep.reused) == (
+            len(below) + 1, len(backtester.SIZE_CAP_SWEEP) - len(below) - 1)
+        if k == 0.55:
+            # Not vacuous: the smallest cap buys fewer than no cap does
+            assert [t.n for t in fresh[0.05].trades] != [t.n for t in top.trades]
+
+    @pytest.mark.parametrize("weighting", _WEIGHTED)
+    @pytest.mark.parametrize("quotes, k, later_pA", _QUOTES)
+    def test_the_book_is_read_deep_enough_for_the_share(self, monkeypatch, weighting, quotes, k,
+                                                        later_pA):
+        # The share a pair could get decides how many contracts its book is priced for. Reading
+        # every book for the whole account must change no trade
+        entries = self._two_pairs(quotes, later_pA)
+        own = self._sim(entries, k, size_cap=1.0, weighting=weighting)
+        monkeypatch.setattr(backtester, "largest_weighted_share", lambda *_args: 1.0)
+        deepest = self._sim(entries, k, size_cap=1.0, weighting=weighting)
+        assert own.trades and all(t.book_walked for t in own.trades)
+        assert [t.n for t in own.trades] == [t.n for t in deepest.trades]
+
+    def test_a_share_above_every_kelly_share_is_not_cut_to_kelly_s_depth(self, monkeypatch):
+        # At k 0.80 no Kelly share is above 20% of the account, $200 here. Equal risk at a 30%
+        # swing asks for more than that, and the book must be read deep enough to buy it
+        monkeypatch.setattr(config, "EQUAL_RISK_PER_PAIR", 0.3)
+        entries = self._two_pairs((0.05, 0.60, 0.41), 0.05)
+        trade = self._sim(entries, 0.80, balance=1_000.0, size_cap=1.0,
+                          weighting=config.WEIGHTING_EQUAL_RISK).trades[0]
+        spent = trade.total_cost + trade.fees
+        assert trade.kelly_fraction > 0.3
+        assert 300.0 < spent <= trade.kelly_fraction * 1_000.0
+
+    @pytest.mark.parametrize("weighting", _WEIGHTED)
+    def test_a_trade_gets_its_weighting_s_share(self, weighting):
+        # No book to walk: 0.20 + 0.40 for a contract pair at the quotes, at every size
+        record = _ladder_record(_ladder_market("OA", "EVOA-1", "2026-03-20"),
+                                _ladder_market("OB", "EVOB-1", "2026-03-20"), "o", [_LADDER_M1])
+        chance = config.time_series_profit_prob(0.40, k=0.75)
+        share = config.weighted_share(weighting, chance,
+                                      0.60 + config.fee_per_pair_approx(0.20, 0.40))
+        (kelly,), (trade,), (capped,) = (
+            self._sim([record], 0.75, **kw).trades
+            for kw in ({"size_cap": 1.0}, {"size_cap": 1.0, "weighting": weighting},
+                       {"size_cap": 0.05, "weighting": weighting}))
+        assert trade.kelly_fraction == pytest.approx(share) != pytest.approx(kelly.kelly_fraction)
+        # One more contract pair would not fit the share
+        spent = trade.total_cost + trade.fees
+        assert spent <= share * 10_000.0 < spent + spent / trade.n + 0.02
+        assert capped.kelly_fraction == 0.05
+
+    @pytest.mark.parametrize("weighting", _WEIGHTED)
+    def test_each_pair_carries_its_largest_share_and_the_run_the_largest_of_all(
+            self, monkeypatch, weighting):
+        # The second pair costs more with its fee than it is expected to pay, so it is never
+        # a candidate, and the large share either formula could give it does not count
+        records = [_ladder_record(_ladder_market(f"{name}A", f"EV{name}A-1", "2026-03-20"),
+                                  _ladder_market(f"{name}B", f"EV{name}B-1", "2026-03-20"),
+                                  name, [(_LADDER_M1, *quotes)])
+                   for name, quotes in (("O", (0.20, 0.60, 0.40)), ("L", (0.45, 0.50, 0.50)))]
+        cost = 0.60 + config.fee_per_pair_approx(0.20, 0.40)
+        largest = config.largest_weighted_share(
+            weighting, config.time_series_profit_prob(0.40, k=0.75), cost)
+        assert largest > 0.10
+        real, handed = backtester._size_trade, []
+
+        def spy(c, *args, **kw):
+            handed.append((c["mA"]["ticker"], c["share_bound"]))
+            return real(c, *args, **kw)
+
+        monkeypatch.setattr(backtester, "_size_trade", spy)
+        for cap in (0.10, 1.0):
+            point = self._sim(records, 0.75, size_cap=cap, weighting=weighting)
+            assert point.peak_kelly_fraction == pytest.approx(largest)
+        assert handed == [("OA", 0.10), ("OA", pytest.approx(largest))]
+        # A run that sizes by Kelly carries neither
+        self._sim(records, 0.75, size_cap=1.0)
+        assert handed[-1] == ("OA", None)
+
+    def test_kelly_is_the_run_without_the_argument(self):
+        for quotes, k, later_pA in self._QUOTES:
+            entries = self._two_pairs(quotes, later_pA)
+            plain = self._sim(entries, k)
+            named = self._sim(entries, k, weighting=config.WEIGHTING_KELLY)
+            assert [astuple(t) for t in named.trades] == [astuple(t) for t in plain.trades]
+            pd.testing.assert_frame_equal(named.equity_df, plain.equity_df, check_exact=True)
+            assert named.trades
+            assert (named.peak_kelly_fraction, named.cap_free_from) == (
+                plain.peak_kelly_fraction, plain.cap_free_from)
+            assert named.weighting == plain.weighting == "kelly"
+
+    def test_every_weighting_picks_the_same_pairs(self):
+        # The third pair costs more with its fee (about $0.985) than it is
+        # expected to pay ($0.9725 at k 0.55), which equal risk's formula alone would buy
+        losing = _ladder_record(_ladder_market("LA", "EVLA-1", "2026-03-20"),
+                                _ladder_market("LB", "EVLB-1", "2026-03-20"), "l",
+                                [(_LADDER_M1, 0.45, 0.50, 0.50)])
+        entries = [*self._two_pairs((0.25, 0.65, 0.37), 0.20), losing]
+        points = {w: self._sim(entries, 0.55, size_cap=1.0, weighting=w)
+                  for w in config.WEIGHTING_CHOICES}
+        for point in points.values():
+            assert [(t.ticker_a, t.ticker_b, t.entry_date) for t in point.trades] == [
+                ("OA", "OB", _LADDER_M1), ("QA", "QB", _LADDER_M2)]
+            # Cash never binds: most of the account is never spent
+            assert sum(t.total_cost + t.fees for t in point.trades) < 7_500.0
+        # ... and the weightings do buy different numbers of them
+        assert len({tuple(t.n for t in p.trades) for p in points.values()}) == 3
+
+    @pytest.mark.parametrize("beside", [
+        {"add_to_held": True}, {"trim_to_kelly": True}, {"sell_at": 0.5},
+        {"model": object()}, {"day_tables": object()}, {"k_by_days_tables": object()},
+    ], ids=lambda beside: next(iter(beside)))
+    @pytest.mark.parametrize("weighting", _WEIGHTED)
+    def test_refused_beside(self, weighting, beside):
+        with pytest.raises(ValueError, match="weighting must be 'kelly', got "
+                                             f"'{weighting}'"):
+            self._sim([], 0.75, weighting=weighting, **beside)
+
+    @pytest.mark.parametrize("bad", ["", "Kelly", "equal risk", None, 1])
+    def test_an_unknown_weighting_is_refused(self, bad):
+        with pytest.raises(ValueError, match="weighting must be one of"):
+            self._sim([], 0.75, weighting=bad)
+        with pytest.raises(ValueError, match="weighting must be one of"):
+            self._cap_sweep([], 0.75, bad)
+
+    def test_the_keyword_is_sent_only_when_it_is_not_kelly(self):
+        assert backtester._sim_options(None, False, weighting=config.WEIGHTING_KELLY) == {}
+        for weighting in _WEIGHTED:
+            assert backtester._sim_options(None, False, weighting=weighting) == {
+                "weighting": weighting}
+
+    @pytest.mark.parametrize("weighting", _WEIGHTED)
+    def test_a_size_cap_sweep_holds_no_kelly_run(self, weighting):
+        # Every run made ahead of it sized by Kelly, so it takes none; its two checks would
+        # size by Kelly too; and with no such run its curves need a last day
+        entries = self._two_pairs((0.25, 0.65, 0.37), 0.20)
+        eager = {(self._BAND, 0.55, "all"): self._sim(entries, 0.55, size_cap=0.2)}
+        with pytest.raises(ValueError, match="takes no eager points"):
+            self._cap_sweep(entries, 0.55, weighting, eager=eager)
+        with pytest.raises(ValueError, match="checks must be False"):
+            self._cap_sweep(entries, 0.55, weighting, checks=True)
+        with pytest.raises(ValueError, match=f"CapSweep weights by {weighting} but end_dates "
+                                             "has no day"):
+            self._cap_sweep(entries, 0.55, weighting, end_dates={}).cell(self._BAND, 0.55)
+        # At Kelly's weighting all three are allowed
+        self._cap_sweep(entries, 0.55, config.WEIGHTING_KELLY, eager=eager, checks=True,
+                        end_dates={})
+
+    def test_a_run_s_log_lines_name_its_weighting(self, caplog):
+        entries = self._two_pairs((0.25, 0.65, 0.37), 0.20)
+        for weighting, words in ((config.WEIGHTING_KELLY, ""),
+                                 (config.WEIGHTING_EQUAL_RISK, ", weighted by Equal risk"),
+                                 (config.WEIGHTING_MAX_SHARPE, ", weighted by Maximum Sharpe")):
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG):
+                self._sim(entries, 0.55, size_cap=0.35, weighting=weighting)
+            (line,) = [m for m in caplog.messages if m.startswith("Backtest complete at ")]
+            assert line.startswith(
+                f"Backtest complete at k=0.550, band 0-1, all, cap 35%{words}: 2 trades")
+
+    def test_too_little_cash_is_told_from_too_small_a_share(self):
+        # $100 of portfolio value and a pair that costs $0.60. A share of 0.5% is $0.50, too
+        # small for one. With $0.55 of cash the share is what stops it, though Kelly's 25%
+        # ($25) would have run out of cash; with $0.45 the cash is
+        rec, candles = TestWalkedTradeParity._ts()
+        _walked([rec], candles, _walk_model())
+        quotes = rec["leg_quotes"]
+        c = {**_pass2_candidate(rec, (quotes["OA"], quotes["OB"])),
+             "share_rule": lambda _p, _cost: 0.005, "share_bound": 0.005}
+        settings = TestWalkedTradeParity._settings(0.75, 1.0)
+        for cash, reason in ((0.55, scanner.ENRICH_UNAFFORDABLE), (0.45, backtester._NO_CASH)):
+            assert backtester._size_trade(c, _LADDER_M1, 100.0, cash, settings, None, {}) == (
+                None, reason)
+
+
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestCashIsReadInWholeCents:
     """A trade is sized on the cash left in whole cents, as live's cash is, so

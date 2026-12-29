@@ -61,7 +61,7 @@ A Kelly fraction above 0 means a positive expected value at the smooth fee, not 
 
 ## Two other share rules: equal risk and maximum Sharpe
 
-**`config.weighted_share(weighting, p, cost)` gives a pair's share of the portfolio value under a rule other than Kelly's.** `p` is the pair's chance of paying, and `cost` is what one contract pair costs with its fee. The sizer can be handed such a rule ([below](#handing-the-sizer-a-share-rule)), but nothing hands it one: the live bot and the backtest both size by Kelly. Live runs must keep doing so.
+**`config.weighted_share(weighting, p, cost)` gives a pair's share of the portfolio value under a rule other than Kelly's.** `p` is the pair's chance of paying, and `cost` is what one contract pair costs with its fee. Only a backtest run given another weighting than Kelly hands the sizer such a rule ([how](../known-gotchas/backtest-sweeps.md#a-run-at-another-weighting)). Every other backtest run, and every live run, sizes by Kelly. Live runs must keep doing so.
 
 | Weighting | Share before the size cap | In words |
 |---|---|---|

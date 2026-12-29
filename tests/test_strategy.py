@@ -2205,7 +2205,8 @@ def _backtest_sizing_problems(source: str) -> list[str]:
     lines at DEBUG, and the pair it returns is what strategy.compute_trade
     sizes, quietly, on the same value, cash and settings, so the trade's
     budget is the live sizer's: its share of the value, never more than the
-    cash.
+    cash. A run at another weighting than Kelly also hands both a share rule
+    and its largest share, each as the candidate carries it.
 
     Args:
         source (str): Source text holding def _size_trade and def _cents
@@ -2239,7 +2240,8 @@ def _backtest_sizing_problems(source: str) -> list[str]:
     [walk], [size] = walks, sizes
     if ([ast.unparse(a) for a in walk.args] != ["pair", "*books", "value_cents"]
             or {k.arg: ast.unparse(k.value) for k in walk.keywords}
-            != {"settings": "settings", "cash_cents": "cash_cents", "log": "_debug_log"}):
+            != {"settings": "settings", "cash_cents": "cash_cents", "bound": "bound",
+                "log": "_debug_log"}):
         problems.append(f"the book is walked as {ast.unparse(walk)}")
     if not any(isinstance(n, ast.Assign) and n.value is walk
                and ast.unparse(n.targets[0]) in ("pair, refusal", "(pair, refusal)")
@@ -2247,8 +2249,14 @@ def _backtest_sizing_problems(source: str) -> list[str]:
         problems.append("the walked pair is not the pair the sizer sizes")
     if ([ast.unparse(a) for a in size.args] != ["pair", "value_cents"]
             or {k.arg: ast.unparse(k.value) for k in size.keywords}
-            != {"settings": "settings", "cash_cents": "cash_cents", "quiet": "True"}):
+            != {"settings": "settings", "cash_cents": "cash_cents", "quiet": "True",
+                "share_rule": "share_rule"}):
         problems.append(f"the trade is sized as {ast.unparse(size)}")
+    # The run's share rule and the most it could give the pair, both off the
+    # candidate (None on a run that sizes by Kelly)
+    for name, key in (("share_rule", "share_rule"), ("bound", "share_bound")):
+        if bound.get(name) != [f"c.get('{key}')"]:
+            problems.append(f"{name} is {bound.get(name)}")
     if size.lineno <= walk.lineno:
         problems.append("the trade is sized before its book is walked")
     # The candidate's pair at its quotes; with the volume cap and no book to
