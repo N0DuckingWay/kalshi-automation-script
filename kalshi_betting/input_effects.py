@@ -5,13 +5,16 @@ Last edited by: Claude
 
 Purpose:
     Works out what each input column does to a trained model's forecast that a
-    pair pays, for the Models page. Three figures, all in the forecast's own
+    pair pays, for the Models page. Four figures, all in the forecast's own
     units (0.05 is 5 points of chance): how far the forecast moves on average
     when a column goes up by one standard deviation, how far it moves when the
     other columns move with it as they usually do, and, hour by hour, how much
-    each column pushed the forecast up or down (its SHAP values). Every figure
-    comes from asking the model for forecasts, so one method serves all four
-    kinds of model and their figures can be compared.
+    each column pushed the forecast up or down (its SHAP values), of two
+    types. An interventional value changes each column on its own. A
+    conditional one also counts what the column says about the columns that
+    usually move with it. Every figure comes from asking the model for
+    forecasts, so one method serves all four kinds of model and their figures
+    can be compared.
 
 Dependencies:
     numpy alone, and nothing from the project. model_lab.py calls it once for
@@ -20,8 +23,13 @@ Dependencies:
 
 Notes:
     - An empty value stays empty when its column moves.
+    - Conditional values are estimates: they fill the columns not shown yet
+      from the most similar hours of other events, since hours of the same
+      event would nearly give the answer away. They can credit a column the
+      model never reads, because it moves with one the model does read.
 """
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -140,3 +148,125 @@ def shap_values(forecast: Forecast, rows: np.ndarray, others: np.ndarray, walks:
             chances = forecast(path.reshape(-1, width))
             pushes[each[:, None], way] += np.diff(chances.reshape(count, width + 1), axis=1)
     return pushes / (2 * walks)
+
+
+@dataclass(frozen=True)
+class LookAlikes:
+    """
+    The orders columns are shown in, and the hours that fill the hidden ones at each step.
+
+    look_alikes finds them and conditional_shap_values reads them. They depend
+    on the rows alone, not on a model, so models that read the same rows can
+    share one search.
+
+    Attributes:
+        orders (np.ndarray): int32, one row per walk: the columns' places in
+            the order that walk shows them.
+        picks (np.ndarray): int32, walk x step x explained row x look-alike:
+            places in the other hours. Step 0 is the one with one column shown.
+    """
+    orders: np.ndarray
+    picks: np.ndarray
+
+
+def look_alikes(rows: np.ndarray, others: np.ndarray, apart: np.ndarray, walks: int, alike: int,
+                ridge: float, rng: np.random.Generator) -> LookAlikes:
+    """
+    Find, for each hour explained and each set of columns shown, the other hours most like it.
+
+    The columns shown give a straight-line guess at each hidden column (a
+    linear regression on the other hours). The hours whose guesses are closest
+    to the explained hour's are its look-alikes, so a shown column counts only
+    as far as it says something about the hidden ones. An empty value counts
+    as its column's average here.
+
+    Args:
+        rows (np.ndarray): The hours to explain, one column per input; NaN is
+            empty.
+        others (np.ndarray): The hours to search, in the same columns.
+        apart (np.ndarray): bool, explained hour x other hour: True where the
+            two are of different events. Only those can be look-alikes.
+        walks (int): How many random orders to show the columns in, each
+            walked both ways.
+        alike (int): How many look-alikes to find at each step.
+        ridge (float): Added to each column's link with itself, above 0, so
+            that the guesses can be worked out when two columns say the same.
+        rng (np.random.Generator): Picks the orders.
+
+    Returns:
+        LookAlikes: The orders and the hours found, for 2 x walks walks.
+
+    Raises:
+        ValueError: If an explained hour has fewer than alike hours of other
+            events to be compared with.
+    """
+    if apart.sum(axis=1).min() < alike:
+        raise ValueError(f"fewer than {alike} hours of other events to compare an hour with")
+    known = np.isfinite(others)
+    counts = np.maximum(known.sum(axis=0), 1)
+    # At full precision, so that a column that never changes has a spread of exactly 0
+    values = np.where(known, others, 0.0).astype(np.float64)
+    centre = values.sum(axis=0) / counts
+    spread = np.sqrt((np.where(known, values - centre, 0.0) ** 2).sum(axis=0) / counts)
+    spread[spread == 0.0] = 1.0
+    # An empty value counts as the column's average, for the comparison only
+    ours, theirs = (np.nan_to_num((part - centre) / spread).astype(np.float32)
+                    for part in (rows, others))
+    width = rows.shape[1]
+    # The ridge keeps the sums solvable when two columns say the same thing
+    linked = theirs.T @ theirs / len(theirs) + ridge * np.eye(width, dtype=np.float32)
+    barred = np.where(apart, 0.0, np.inf).astype(np.float32)
+    orders = np.empty((2 * walks, width), dtype=np.int32)
+    picks = np.empty((2 * walks, width - 1, len(rows), alike), dtype=np.int32)
+    for walk in range(walks):
+        orders[2 * walk] = rng.permutation(width)
+        orders[2 * walk + 1] = orders[2 * walk][::-1]
+    for walk, order in enumerate(orders):
+        for step in range(1, width):
+            shown, hidden = order[:step], order[step:]
+            # What the shown columns say each hidden one should be, here and in every other hour
+            says = np.linalg.solve(linked[np.ix_(shown, shown)], linked[np.ix_(shown, hidden)])
+            here, there = ours[:, shown] @ says, theirs[:, shown] @ says
+            # Squared distance, less the part that is the same for every other hour
+            gaps = barred + (there ** 2).sum(axis=1) - 2.0 * here @ there.T
+            picks[walk, step - 1] = np.argpartition(gaps, alike - 1, axis=1)[:, :alike]
+    return LookAlikes(orders, picks)
+
+
+def conditional_shap_values(forecast: Forecast, rows: np.ndarray, others: np.ndarray,
+                            apart: np.ndarray, found: LookAlikes) -> np.ndarray:
+    """
+    Split each row's forecast into its conditional SHAP values: each column with what it says of the rest.
+
+    Each walk shows the row's columns one at a time. The columns not shown yet
+    are filled from the row's look-alikes, and the forecasts of those are
+    averaged; a column is given the change in that average at its turn. The
+    look-alikes' values are copied whole, so an empty value stays empty and a
+    yes-or-no stays one. A row's values add up to its forecast less the
+    average forecast of the other hours of other events.
+
+    Args:
+        forecast (Forecast): The model.
+        rows (np.ndarray): The rows to explain.
+        others (np.ndarray): The hours that were searched.
+        apart (np.ndarray): bool, explained row x other hour: True where the
+            two are of different events, as look_alikes was given it.
+        found (LookAlikes): What look_alikes found for these rows.
+
+    Returns:
+        np.ndarray: float64, one row per explained row and one column per
+            input, as shares of 1.
+    """
+    count, width = rows.shape
+    # With nothing shown, any hour of another event could be the one
+    start = apart @ forecast(others) / apart.sum(axis=1)
+    end = forecast(rows)
+    pushes = np.zeros((count, width))
+    for order, picks in zip(found.orders, found.picks, strict=True):
+        # The look-alikes' own rows, with every column shown so far set to the explained hour's
+        mixed = others[picks]
+        for step in range(1, width):
+            mixed[step - 1][:, :, order[:step]] = rows[:, None, order[:step]]
+        middle = forecast(mixed.reshape(-1, width)).reshape(width - 1, count, -1).mean(axis=2)
+        pushes[:, order] += np.diff(np.vstack([start, middle, end]), axis=0).T
+    return pushes / len(found.orders)

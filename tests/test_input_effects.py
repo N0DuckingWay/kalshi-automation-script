@@ -120,6 +120,82 @@ def test_a_yes_or_no_column_has_no_average_effect_in_a_tree_but_does_push_foreca
     assert np.abs(pushes[:, 0]).mean() > 0.05
 
 
+def _conditional(forecast, rows, others, apart=None, walks=8, alike=5, seed=0):
+    """Conditional SHAP values, every other hour being from another event unless told."""
+    apart = np.ones((len(rows), len(others)), dtype=bool) if apart is None else apart
+    found = input_effects.look_alikes(rows, others, apart, walks, alike, 0.01,
+                                      np.random.default_rng(seed))
+    return input_effects.conditional_shap_values(forecast, rows, others, apart, found)
+
+
+def test_linked_columns_share_credit_only_when_they_are_kept_together():
+    """A column the model ignores gets a conditional push from the one it copies, and no other push."""
+    first = np.random.default_rng(1).normal(size=2_000)
+    others = np.column_stack([first, first])
+    rows = others[:40]
+
+    def reads_the_first(moved):
+        """A forecast that reads the first of two columns that say the same."""
+        return 0.1 * moved[:, 0]
+
+    alone = input_effects.shap_values(reads_the_first, rows, others, 8, np.random.default_rng(0))
+    assert np.abs(alone[:, 1]).max() == 0.0
+    together = np.abs(_conditional(reads_the_first, rows, others, walks=32)).mean(axis=0)
+    assert together[1] == pytest.approx(together[0], rel=0.15)
+
+
+def test_conditional_values_add_up_to_the_forecast_less_the_other_events_average():
+    """The pushes account for the whole forecast, with empty values and a constant column too."""
+    others = _made_rows(300)
+    rows, apart = others[:20], np.ones((20, 300), dtype=bool)
+    apart[:, :20] = False
+
+    def forecast(moved):
+        """A forecast that reads an empty value as 0."""
+        return 0.5 + 0.1 * np.tanh(np.nan_to_num(moved[:, 0]) - np.nan_to_num(moved[:, 2]))
+
+    pushes = _conditional(forecast, rows, others, apart)
+    assert np.isfinite(pushes).all()          # one column is constant, another a third blank
+    np.testing.assert_allclose(pushes.sum(axis=1), forecast(rows) - forecast(others[20:]).mean())
+
+
+def test_hours_of_the_same_event_are_never_used():
+    """They would nearly give the answer away, so no look-alike may be one."""
+    others = np.random.default_rng(2).normal(size=(60, 4))
+    apart = np.ones((10, 60), dtype=bool)
+    apart[:, :30] = False
+    found = input_effects.look_alikes(others[:10], others, apart, 2, 5, 0.01,
+                                      np.random.default_rng(0))
+    assert found.orders.shape == (4, 4) and found.picks.shape == (4, 3, 10, 5)
+    assert found.picks.min() >= 30
+
+
+def test_a_column_that_never_changes_decides_no_look_alike():
+    """Even one whose value the sums cannot hold exactly, in an hour that has another value."""
+    others = np.random.default_rng(3).normal(size=(5_000, 3)).astype(np.float32)
+    others[:, 2] = 0.1
+    rows = others[:6].copy()
+    apart = np.ones((6, 5_000), dtype=bool)
+
+    def picks():
+        """The look-alikes of the six hours."""
+        return input_effects.look_alikes(rows, others, apart, 2, 5, 0.01,
+                                         np.random.default_rng(0)).picks
+
+    before = np.sort(picks(), axis=-1)
+    rows[:, 2] = 0.9
+    np.testing.assert_array_equal(np.sort(picks(), axis=-1), before)
+
+
+def test_too_few_hours_of_other_events_is_an_error():
+    """The caller then leaves the figures out, in place of figures from too few hours."""
+    others = np.random.default_rng(2).normal(size=(20, 3))
+    apart = np.zeros((2, 20), dtype=bool)
+    apart[:, :4] = True
+    with pytest.raises(ValueError, match="other events"):
+        input_effects.look_alikes(others[:2], others, apart, 1, 5, 0.01, np.random.default_rng(0))
+
+
 # ── In a training run ─────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="module", autouse=True)
