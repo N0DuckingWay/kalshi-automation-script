@@ -319,10 +319,10 @@ def test_model_rules_keep_the_exclusions_and_drop_k_by_days():
 
 def test_each_hour_s_own_k_gives_its_chance():
     rows = _rows((0, 0, 0, 500, 1), (1, 1, 0, 500, 1), (2, 2, 0, 500, 1), mid=(0.2, 0.3, 0.4))
-    gaps = np.array([5, 5, 31])
+    gaps = np.array([5, 5, 32])
     names = ["Politics", None, "Politics"]
     assert script.k_chances(rows, gaps, names, _OPEN) == pytest.approx([0.9, 0.85, 0.8])
-    # K by days has no k for a pair 31 days apart, so that one is never bought
+    # K by days has no k for a pair 32 days apart, so that one is never bought
     table = make_k_by_days()
     saved = replace(_OPEN, k_by_days=table, tier_floors=True)
     told = script.k_chances(rows, gaps, names, saved)

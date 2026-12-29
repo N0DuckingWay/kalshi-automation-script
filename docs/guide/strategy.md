@@ -58,7 +58,7 @@ The two titles must match once dates are removed, and so must the outcome label,
 For two markets on two different events, the bot also reads the two deadlines as calendar days. It refuses the pair in three cases:
 
 - Both name the same day, for example "by Jan 31, 2027" and "by January 31, 2027". That is one question listed twice.
-- The days are more than 30 days apart, however close together the markets close.
+- The days are more than 31 days apart, however close together the markets close.
 - The order is wrong: the market that closes first states the later day, or both close at the same moment.
 
 If either day cannot be read (a date with no year, a date in numbers only, or two texts of one market that name different days), the pair goes by its close times alone, and the log counts it. One question listed twice can still get through this way.
@@ -89,8 +89,8 @@ The gap is the later market's YES price less the earlier one's, both at the aski
 | Setting | Seed value | What it does |
 |---|---|---|
 | Spread band | 0 to 0.5 | The gap must be above zero, and within the band |
-| Tier floors | Off | When on, the gap must be at least 15 cents for deadlines up to 15 days apart, and 30 cents for 16 to 30 days |
-| Longest time between deadlines | 30 days (fixed) | Pairs further apart are never considered |
+| Tier floors | Off | When on, the gap must be at least 15 cents for deadlines up to 15 days apart, and 30 cents for 16 to 31 days |
+| Longest time between deadlines | 31 days (fixed) | Pairs further apart are never considered |
 
 The seed is the set of values the Trading tab starts from. A live run reads the two settings from your saved live defaults; see [Live trading toggles](live-trading.md#live-trading-toggles).
 
@@ -111,7 +111,7 @@ For example, with a k of 0.80 and a mid spread of $0.31, the chance of profit is
 Three settings give each pair its own chance instead. All are off until you save them on, and they are described under [Live trading toggles](live-trading.md#live-trading-toggles):
 
 - **Per-category k (DR-81):** a k for each Kalshi category and range of mid spread. A pair whose category is unknown is not bought, added to or trimmed.
-- **K by days:** a k for each range of days between the two deadlines. A pair whose days cannot be read, or are more than 30, is not bought, added to or trimmed.
+- **K by days:** a k for each range of days between the two deadlines. A pair whose days cannot be read, or are more than 31, is not bought, added to or trimmed.
 - **Model mode:** a trained model's chance replaces the formula. A pair the model did not score is not bought, added to or trimmed. See [Turn on model trading](live-trading.md#turn-on-model-trading).
 
 ## Fees
@@ -175,7 +175,7 @@ Every addition is marked `adds to N held` in the log. To turn this on, follow [T
 
 With a sell level saved (`sell_at`, off by default), a production run first sells each position that has stayed at or above that share of its potential profit, and only then looks for pairs to buy.
 
-- **What it sells:** a whole exact held pair, or one held market whose partner has paid out in the last 32 days.
+- **What it sells:** a whole exact held pair, or one held market whose partner has paid out in the last 33 days.
 - **Never sold:** three or more held markets on one ladder, a pair with unequal counts, a single market with no partner or more than one possible partner, and anything whose cost or price cannot be read. The log says why.
 - **Nothing sold at all:** if any held market cannot be identified, or the list of positions is cut short, the run sells nothing.
 - **The two profits it compares:** realized profit is what selling now would bring in after fees, plus any partner's payout, less the cost. Potential profit is what the position pays if it wins, less the cost.
@@ -199,7 +199,7 @@ python3 -m kalshi_betting.v2_probe --ticker <TICKER> --step yes-close
 
 With `rebalance` on, a production run also sells the part of a held pair that has grown past the share Kelly lets it keep. This happens in the same step as the sales above, before anything is bought.
 
-- **What it trims:** an exact held time-series pair, or a lone leg: the later market of a pair whose earlier market paid out $0. It never trims a same-title pair, any other single market, or a position picked for sale in the same run. Model mode never trims a lone leg. The earlier market is looked for as for a sale: it must have paid out in the last 32 days and be the only match, or the leg is not trimmed.
+- **What it trims:** an exact held time-series pair, or a lone leg: the later market of a pair whose earlier market paid out $0. It never trims a same-title pair, any other single market, or a position picked for sale in the same run. Model mode never trims a lone leg. The earlier market is looked for as for a sale: it must have paid out in the last 33 days and be the only match, or the leg is not trimmed.
 - **How much:** Kelly's share is worked out as for a new pair, at the pair's own chance of profit, but at the price the pair would fetch now. Whatever is above that share is sold. The portfolio value here counts the larger of Kalshi's value of the open positions and what they would fetch now, so a doubt always means selling less. It sells only to buyers within 20 cents of the best bid, so it never sells into a gap in the order book.
 - **When it waits:** the same "Rebalance until", wait and minimum price movement as for [adding](#adding-to-a-held-pair). The log reads `Not trimming …` with the reason.
 - **Checked again before the order:** nothing is sent unless the account still holds exactly what the plan was made on.

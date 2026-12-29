@@ -913,11 +913,11 @@ class TestPartners:
         assert plan.legs[1].ticker == _SAME_EVENT
         assert world.calls["lookup"] == [_SAME_EVENT]
 
-    def test_a_partner_31_days_old_is_still_found(self, monkeypatch):
-        # A pair's deadlines may be just under 31 days apart, so a partner that
+    def test_a_partner_32_days_old_is_still_found(self, monkeypatch):
+        # A pair's deadlines may be just under 32 days apart, so a partner that
         # paid out at its deadline can be this old on the held market's own
         world = _lone_world(_settled(_SAME_EVENT, _EV_B,
-                                     at=datetime.fromtimestamp(_CK - 31 * _DAY, UTC)))
+                                     at=datetime.fromtimestamp(_CK - 32 * _DAY, UTC)))
         (plan,) = world.plan(monkeypatch, 0.01)
         assert plan.legs[1].ticker == _SAME_EVENT
 

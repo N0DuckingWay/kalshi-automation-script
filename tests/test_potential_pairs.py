@@ -1431,7 +1431,39 @@ class TestLaterDeadlinesLiveAndStored:
         one_event = sum(events[a] == events[b] for a, b in pairs)
         assert len(pairs) - one_event > 20 and (one_event > 0) is ladders
 
-    def test_the_order_and_the_thirty_day_limit(self):
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize("ladders", [True, False])
+    def test_both_find_the_same_contracts_a_month_apart(self, monkeypatch, db_start, seed,
+                                                        ladders):
+        # Deadlines on the last day of each month and beside it, so many are
+        # 30, 31 or 32 days apart, on one event, on two events of one series
+        # and on two series
+        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        rng = random.Random(seed)
+        days = [date(2026, 1, 30), date(2026, 1, 31), date(2026, 3, 1), date(2026, 3, 2),
+                date(2026, 3, 31), date(2026, 4, 1), date(2026, 4, 30), date(2026, 5, 1),
+                date(2026, 5, 31), date(2026, 6, 1)]
+        records = []
+        for i in range(60):
+            day = rng.choice(days)
+            records.append(_record(
+                f"M{seed}-{i}", f"KX{rng.choice('AB')}SER-{rng.randint(1, 3)}",
+                f"Will X happen by {day:%B} {day.day}, 2026?",
+                event_title=rng.choice(["X", "X in 2026"]),
+                close_time=f"{day.isoformat()}T12:00:00Z"))
+        _Served(monkeypatch, records)
+        stored = self._stored(records)
+        live = self._live(records)
+        assert live == stored
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        stated = {leg.ticker: leg.stated_deadline for pair in listed.pairs
+                  for leg in (pair.leg_1, pair.leg_2)}
+        gaps = {(day - stated[ticker]).days for ticker, later in stored.items()
+                for _other, day in later}
+        assert {30, 31} <= gaps and max(gaps) == config.MAX_DEADLINE_GAP_DAYS == 31
+
+    def test_the_order_and_the_thirty_one_day_limit(self):
         def market(ticker, day, event=None):
             """A market of the Alice question at one deadline."""
             return SimpleNamespace(ticker=ticker, event_ticker=event or f"KX{ticker}-1",
@@ -1439,14 +1471,16 @@ class TestLaterDeadlinesLiveAndStored:
                                    _event_title="ALICE")
 
         first = market("A", "March 1")
-        others = [market("TOOFAR", "April 1"), market("Z", "March 20"), market("M", "March 31"),
+        others = [market("TOOFAR", "April 2"), market("N31", "April 1"),
+                  market("Z", "March 20"), market("M", "March 31"),
                   market("Y", "March 20"), market("SAME", "March 1"),
                   market("EARLIER", "February 20")]
         unread = SimpleNamespace(ticker="N", event_ticker="KXN-1", subtitle="",
                                  title="Will Alice resign soon?", _event_title="ALICE")
         groups = scanner.markets_by_question([*others, unread, first])
         assert [(m.ticker, day) for m, day in scanner.same_question_later(first, groups)] == [
-            ("Y", date(2026, 3, 20)), ("Z", date(2026, 3, 20)), ("M", date(2026, 3, 31))]
+            ("Y", date(2026, 3, 20)), ("Z", date(2026, 3, 20)), ("M", date(2026, 3, 31)),
+            ("N31", date(2026, 4, 1))]
         assert scanner.same_question_later(unread, groups) == []
         assert scanner.same_question_later(first, {}) == []
 
