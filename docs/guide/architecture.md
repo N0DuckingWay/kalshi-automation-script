@@ -38,7 +38,7 @@ The live bot and the backtest share one definition of each trading rule: how two
 
 Each line shows a file and the project files it imports. A file imports only from lines above it, so there are no import cycles. The one exception is marked. `*` means the import happens inside a function, only when it is needed.
 
-Every file but `config.py`, `memory_use.py`, `event_types.py`, `glossary.py` and `__init__.py` also imports `config.py`, so it is not repeated. Those five import nothing from the project.
+Every file but `config.py`, `memory_use.py`, `event_types.py`, `glossary.py`, `input_effects.py` and `__init__.py` also imports `config.py`, so it is not repeated. Those six import nothing from the project.
 
 ### The live side
 
@@ -72,6 +72,8 @@ defaults_server.py   ← run_lock            starts main.py and scheduler.py as 
 
 ```text
 glossary.py          (nothing)
+input_effects.py     (nothing)
+input_definitions.py ← event_types
 step_log.py          ← memory_use
 parallel.py          ← memory_use
 resume.py            ← parallel
@@ -80,7 +82,8 @@ depth_model.py       ← _http, historical, scanner
 market_details.py    ← _http, historical
 pair_db.py           ← memory_use, pair_features
 model_wrappers.py    (config only)
-model_lab.py         ← memory_use, model_live, pair_db, pair_features, model_wrappers*
+model_lab.py         ← input_effects, memory_use, model_live, pair_db, pair_features,
+                       model_wrappers*
 
 backtester.py        ← depth_model, historical, market_details, memory_use, pair_db,
                        scanner, strategy, model_lab*, pair_features*
@@ -88,7 +91,8 @@ dashboard.py         ← backtester, glossary, historical, parallel, resume, sca
                        step_log, treasury                                  Backtest page
 eda.py               ← glossary, historical, scanner, backtester*, dashboard*    Data page
 pair_page.py         ← glossary, pair_db, pair_features                    Pairs page
-model_page.py        ← backtester, dashboard, glossary, pair_features, treasury  Models page
+model_page.py        ← backtester, dashboard, event_types, glossary, input_definitions,
+                       pair_features, treasury                             Models page
 
 backtest.py          ← _http, auth, backtester, dashboard, depth_model, eda, historical,
                        keep_awake, model_lab, model_page, pair_db, pair_page, parallel,
@@ -311,6 +315,7 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 | `pair_db.py` | Writes and reads the pair database, `pair_data.sqlite`. |
 | `model_wrappers.py` | The parts that change a model from its library's standard form, such as the price as a starting point. |
 | `model_lab.py` | Trains the four kinds of model (logistic regression, random forest, XGBoost, neural network) and tests them month by month. |
+| `input_effects.py` | Works out what each input column does to a trained model's forecast, for the Models page. |
 
 ### Backtest and its pages
 
@@ -323,6 +328,7 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 | `eda.py` | Builds the Data page, a look at the saved market history. `python3 -m kalshi_betting.eda` rebuilds it alone. |
 | `pair_page.py` | Builds the Pairs page from the pair database. |
 | `model_page.py` | Builds the Models page: the models against the saved live settings. |
+| `input_definitions.py` | A short definition of every input column the models read, for the Models page. |
 | `glossary.py` | The meanings of the scores and terms the pages show, so each reads the same everywhere. |
 | `parallel.py` | Splits work across several processes and keeps the results in order. |
 | `resume.py` | Keeps the finished work of a page build, so a stopped build can go on. |

@@ -137,16 +137,17 @@ Three more rules keep the future out of a row:
 5. **Make the models read it.** With `config.MODEL_RESHAPED_INPUTS` on, as shipped, a stored column reaches a model in one of two ways only. Choose one:
    - **As it is stored:** add it to `pair_features.KEPT_AS_STORED_COLUMNS`. A pair fact there is still left out of a month's model when too few events have it ([the columns a model reads](#the-columns-a-model-reads)).
    - **Reshaped:** work it out in `model_wrappers.ReshapedInputs._reshape`, and add the name it makes, with its meaning, to `config.MODEL_RESHAPED_COLUMNS`. A name missing from that list is dropped without a word.
-6. **Change `_RESHAPED_VERSION`** in `model_lab.py`, so no model trained without the column is used again. For a change to `ReshapedInputs`, see also [After you change the training code](#after-you-change-the-training-code).
-7. **Give `config.PAIR_DATA_FORMAT` a new value.** `tests/test_pair_db.py::TestRefusals::test_another_format_is_refused` lists the next number as a wrong format, so move that list on too.
-8. **Update the tests that hold their own copy:**
+6. **Write its short definition** in `input_definitions.py`, for every name the models read, with a formula where words alone do not say how it is worked out. A new event type or decider gets one by itself. `tests/test_input_definitions.py` fails for a name without one.
+7. **Change `_RESHAPED_VERSION`** in `model_lab.py`, so no model trained without the column is used again. For a change to `ReshapedInputs`, see also [After you change the training code](#after-you-change-the-training-code).
+8. **Give `config.PAIR_DATA_FORMAT` a new value.** `tests/test_pair_db.py::TestRefusals::test_another_format_is_refused` lists the next number as a wrong format, so move that list on too.
+9. **Update the tests that hold their own copy:**
    - The made-up databases: `tests/pair_data_fixture.py`, which works out every value apart from `pair_features`, and `tests/model_lab_fixture.py`.
    - The lists and counts of columns in `tests/test_pair_features.py`, `test_pair_db.py`, `test_pair_page.py`, `test_model_changes.py`, `test_model_wrappers.py` and `test_model_live.py`.
    - `test_model_wrappers.py::test_every_stored_column_is_read_or_left_out_on_purpose` fails for a column the reshaping step does not read. Adding the name to its `left_out` set passes the test but gives the column to no model.
-9. **Record the training code** with `python3 -m tests.test_training_versions`, then run all the tests.
-10. **Update the counts of columns** in these notes and in `docs/guide/`.
-11. **Run a full backtest.** It rebuilds the database and trains the models again. `--new-models-only` cannot do this, because it does not rebuild the database.
-12. **If live runs use model mode, save a newly trained model** on the Trading tab. Until then they exit 2.
+10. **Record the training code** with `python3 -m tests.test_training_versions`, then run all the tests.
+11. **Update the counts of columns** in these notes and in `docs/guide/`.
+12. **Run a full backtest.** It rebuilds the database and trains the models again. `--new-models-only` cannot do this, because it does not rebuild the database.
+13. **If live runs use model mode, save a newly trained model** on the Trading tab. Until then they exit 2.
 
 **Any change to a table, to what a column means, to how it is measured or to an event-type rule needs a new `PAIR_DATA_FORMAT`.** An old file is then refused, not misread. Two things follow:
 
@@ -449,7 +450,7 @@ A full backtest compares the trained models with your saved live settings and ke
 ### Rules for changing the layout
 
 - **Name no class of `config.py` in the results.** Use plain tuples, dicts, strings, numbers and dates, or a class of `backtester.py`, so a saved backtest loads without other classes. Guard test: `tests/test_model_results.py`.
-- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v18`). Older saved backtests are then refused.
+- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v19`). Older saved backtests are then refused.
 - **Changing these classes, their check or the `MODEL_*` constants the backtester reads makes `--dashboard-only` refuse the last saved backtest,** a model's name on the page included. They are part of the simulator's fingerprint. Run a full backtest, or add `--accept-changed-simulator` when the change cannot alter a result.
 - **In a test, patch the backtester's own name** (`backtester.MODEL_KINDS`, say), not config's. The backtester copies these constants when it is imported.
 
@@ -610,6 +611,7 @@ With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored column
 - **Code every model uses, or one kind's code:** raise the number in `config.MODEL_TRAINING_VERSIONS` of each kind the change alters. Every month and the final model of that kind are trained again, and the average with them. For code every model uses, the word of a switch that is on will do too.
 - **Code that runs only with a switch on:** change that switch's version word at the top of `model_lab.py` (`_PRICE_START_VERSION`, `_ALL_EVENTS_VERSION`, `_SIZED_VERSION`, `_RESHAPED_VERSION` or `_AVERAGE_VERSION`).
 - **A class in `model_wrappers.py`:** raise its `VERSION` when a saved one would forecast differently, and the word of every switch that uses it. A raised `VERSION` alone trains nothing, and live runs then refuse the old files (exit 2).
+- **How the input columns' effects are measured:** raise `_INPUT_EFFECTS_VERSION` in `model_lab.py`. It measures them again and trains nothing ([what is measured](#what-each-input-column-does-to-a-forecast)).
 - **The order or the names of `pair_features.KEPT_AS_STORED_COLUMNS`:** change `_RESHAPED_VERSION`. A reshaped model reads these columns by place, and its key does not see the change.
 - **Then record the code again** with the command below. It refuses while a version still has to be raised or when one was lowered. Add `--same-models` only for a change that cannot alter any model.
 
@@ -645,6 +647,23 @@ Two rules for `config.py` keep the last saved backtest usable:
 - **Every hour counts the same,** so an event that ran for long weighs more.
 - **A score that cannot be worked out is empty,** such as precision when nothing would be bought. With fewer than 2 event groups there is no range.
 - **`model_live.forecast` is the one reader of a model's output,** for training and for live runs. A result that is not a finite number is "no forecast", never 0 or 1.
+
+### What each input column does to a forecast
+
+After each final model is trained, `model_lab._keep_effects` measures what each input column does to its forecast. The Models page is the only user; no trade depends on it. The sums are in `input_effects.py`. The average of the four models has no figures.
+
+| Figure | What it is | Measured on |
+|---|---|---|
+| Average effect | How far the forecast moves when one column goes up by one standard deviation | `config.MODEL_EFFECT_ROWS` (20,000) training rows |
+| Combined average effect | The same step, with every other column moved by its correlation with that column times its own standard deviation | The same rows |
+| SHAP value | How much each column pushed one hour's forecast up or down | `config.MODEL_SHAP_ROWS` (400) of those rows |
+
+- **They say how the model answers, not what the market would do.**
+- **A yes-or-no column's average effect is always 0.0 in the random forest and XGBoost.** One standard deviation is at most 0.5, and both models read anything up to half-way as a no. Its SHAP values do show what it does.
+- **The columns are the ones the model reads after reshaping.** The reshaping step is done once, before anything is moved. A model that starts from Kalshi's price reads that price from the moved `price_odds` column too. Guard test: `tests/test_input_effects.py::test_the_effects_ask_the_same_model_the_file_holds`.
+- **One hour's SHAP values add up to its forecast less the average one,** over all the columns. The page keeps only the `config.MODEL_IMPORTANCE_TOP` columns with the largest average push, so the ones it shows need not add up.
+- **They are measured again only when the model, `_INPUT_EFFECTS_VERSION` or a setting they use changes.** A model kept from an earlier run gets its figures from its file, without being trained again.
+- **If measuring fails, the model is kept.** One WARNING says so and the page has no figures for that kind. An older model's figures can stay in the forecasts file; `run_from_file` leaves out any that are not the final model's.
 
 ### Training on its own, and in a backtest
 
@@ -942,7 +961,7 @@ Before it trains anything:
 
 After the training, and again right before the new pages go live:
 
-- **Every model whose final file did not change must give exactly the saved results.** This catches a change in code that the simulator check does not cover.
+- **Every model whose final file did not change must give exactly the saved results.** This catches a change in code that the simulator check does not cover. The input columns' effects are left out of the comparison, because training measures them again when only the way of measuring changed.
 - **The hours both forecasts files hold must have the same input values.** See [what this catches and misses](#a-wrong-number-in-the-pair-database).
 - **No other command may have trained the models meanwhile.**
 
@@ -1057,13 +1076,16 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 - **By month's returns always follow your saved rules.** With no saved settings there are none, and a line says so. With a model saved at "All pairs", each column's own replay is shown.
 - **The final model files' scores are their kind's,** from the month-by-month tests. They are not a score of that one file.
 - **"Training choices" compares six choices only:** what a forecast starts from, the calibration events, the models' settings (sized to events or not), the input columns, the row weights and the average. A change to `MODEL_PARAMS`, or to the days and counts training uses, is not seen. The warning can appear only on a `--dashboard-only` rebuild after a change.
+- **The SHAP charts and the table under them can list columns in a different order.** A chart goes by the largest average push, the table by weight.
 - **"Accuracy tests" reads only the `.md` reports** in `model_accuracy_test/`. Never show that folder's other files, which hold your settings and purchases.
 
 ### Rules for changing the page
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
-- **Escape every text that comes from the results or a report.**
+- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, and places a definition beside the pointer.
+- **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone.
+- **Change a column's definition in `input_definitions.py`.** A new wording there needs no new backtest.
 - **Import no module that places orders, serves the dashboard or trains a model.** Guard test: `tests/test_model_page.py::TestIsolation`.
 
 ### The Models tab

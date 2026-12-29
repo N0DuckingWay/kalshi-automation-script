@@ -12,16 +12,18 @@ Read this before you add an import, move a function to another file, or change a
 
 ## The import order
 
-Every file sits below everything it imports. `*` marks an import made inside a function. "all but five" means every other file in the package except `memory_use.py`, `event_types.py`, `glossary.py`, `__init__.py` and `config.py` itself. The two scripts are `scripts/model_weight_test.py` and `scripts/model_accuracy_test.py`.
+Every file sits below everything it imports. `*` marks an import made inside a function. "all but six" means every other file in the package except `memory_use.py`, `event_types.py`, `glossary.py`, `input_effects.py`, `__init__.py` and `config.py` itself. The two scripts are `scripts/model_weight_test.py` and `scripts/model_accuracy_test.py`.
 
 The same graph read the other way (what each file imports) is in [the architecture guide](../../guide/architecture.md#module-dependency-graph).
 
 ```text
 FILE                 IMPORTED BY
-config.py            all but five, and the two scripts
+config.py            all but six, and the two scripts
 memory_use.py        main, data_pull, backtester, pair_db, model_lab, step_log, parallel
-event_types.py       pair_features
+event_types.py       pair_features, input_definitions, model_page
 glossary.py          dashboard, eda, pair_page, model_page
+input_effects.py     model_lab
+input_definitions.py model_page
 
 _http.py             auth, scanner, trader, main, v2_probe, historical, treasury, depth_model,
                      market_details, backtest, live_portfolio, live_dashboard
@@ -108,9 +110,11 @@ The rest are below, each with the test that checks it, where there is one.
 - **`model_lab.py` never imports `backtester`,** which imports it. `tests/test_model_lab.py::test_its_package_imports` No live module imports it: `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_no_live_module_imports_model_lab`
 - **Importing `model_lab` must load no model library.** `tests/test_model_lab.py::test_importing_model_lab_loads_no_model_library`
 - **`model_wrappers.py` imports only `config` from the project, never `model_lab`.** A saved model built from its classes loads this file in any process that opens it, a live run included. It imports scikit-learn at its top, so import it only inside a function. `tests/test_model_lab.py::test_its_package_imports`
+- **`input_effects.py` imports numpy alone,** and only `model_lab` imports it. No test checks this.
 
 ### Pages and reports
 
+- **`input_definitions.py` imports only `config` and `event_types`,** and only `model_page` imports it. No test checks this.
 - **`glossary.py` imports only the standard library.** `tests/test_glossary.py::TestIsolation`. No module that trades may import it, but no test checks that half.
 - **`eda.py` never imports `trader`, `main`, `scheduler`, `seller`, `run_lock`, `defaults_server` or `v2_probe`, and only `backtest` imports it.** `tests/test_eda.py::TestIsolation`
 - **`pair_page.py` never imports `eda`, `backtester`, `dashboard` or a live module, and only `backtest` imports it.** `tests/test_pair_page.py::TestIsolation`

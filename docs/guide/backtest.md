@@ -478,11 +478,27 @@ The sections after it:
 - **Old events against new events**: whether a model memorized. A model that beats Kalshi's price on the hours it learned from, but not on events it had never seen, has memorized.
 - **Hourly entry check**: whether pairs a model would have bought at any hour paid, and how pairs open only between two Mondays did. The replays cannot buy those, but a live run can.
 - **Calibration**: whether pairs given, say, a 90% chance really paid 90% of the time.
-- **Top 20 input columns**: what each model leaned on most.
+- **Top 20 input columns**: what each model leaned on most, and what each column does to its forecast ([how to read it](#top-20-input-columns)).
 - **By month**: one row for each month. Its Show menu picks an accuracy, loss or return figure.
 - **How to read this page**, then **Terms**.
 
 A model that was not trained is listed with the reason.
+
+### Top 20 input columns
+
+**The dot charts (SHAP)** show what pushed each model's forecasts up or down. One dot is one hour of one pair. Right of the line, the column pushed that forecast up. Blue means the column was low, red high and grey empty. Rest the pointer on a row to see what its column means.
+
+**The table under them** has three figures for each column:
+
+| Figure | What it says |
+|---|---|
+| Weight | How much the model leaned on the column. Compare weights within one model only |
+| Avg. effect | How far the forecast moves, on average, when the column goes up by one standard deviation (its usual distance from its average) and nothing else changes |
+| Combined avg. effect | The same step, with the other columns moved as they usually move with it |
+
+- **"see this data for all inputs"** opens the same figures for every column. Click a header to sort.
+- **A yes-or-no column always shows an Avg. effect of 0.0** for the random forest and XGBoost. The dots show what it really does.
+- **The effects say how a model answers,** not what the market would do.
 
 ### Models against the Kalshi price
 

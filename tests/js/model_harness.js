@@ -5,28 +5,53 @@
 // page holds (__IDS), those its markup hides (__HIDDEN), the choice each menu
 // opens on (__VALUES), whether the chart library loaded (__NO_PLOTLY), the
 // script itself and a list of steps.
-// It checks the script's own logic, which view it shows for each choice and
-// which charts it asks Plotly to resize, not a browser's rendering or layout.
+// It checks the script's own logic, which view it shows for each choice,
+// which charts it asks Plotly to resize, how it opens and sorts a pop-up and
+// which definition it shows for the pointer's place, not a browser's rendering
+// or layout.
 //
 // getElementById returns null for an id the page does not hold, as a
 // browser's does, so a script that reaches a missing element fails the run.
-// A menu keeps the change listeners added to it; a ["choose", id, value] step
-// sets its value and calls them, as choosing an option does. Plotly's
+// An element keeps the listeners added to it; a ["choose", id, value] step
+// sets a menu's value and calls its change listeners, as choosing an option
+// does, and a ["click", id] step calls an element's click listeners. A pop-up's
+// rows (__TABLES) are made of cells that hold only the figure they are sorted
+// by, and a row added again moves to the end, as in a browser. Plotly's
 // Plots.resize is recorded, in order, and does nothing; with __NO_PLOTLY the
-// global Plotly is not defined at all, as when the chart library did not load.
+// global Plotly is not defined at all, as when the chart library did not load,
+// and no chart has a plot. Every other chart's plot sits at __PLOT in a window
+// of __WINDOW's size, and every box beside the pointer is __BOX's size, all in
+// pixels. A ["move", id, y] step moves the pointer over a chart to that height
+// in the window, ["leave", id] takes it off the chart and ["scroll"] scrolls.
 // A ["snap", name] step records, for every element the page holds, whether it
-// is hidden, and the charts asked to resize since the snapshot before.
+// is hidden, the charts asked to resize since the snapshot before, the pop-ups
+// that are open, each header's sort direction, each pop-up's rows in order and
+// where each box the script has placed sits, as [left, top].
 // ES5, which both runtimes have.
 
 var __emit = (typeof print === 'function') ? print : function(s) { console.log(s); };
 var __IDS = {};
 var __HIDDEN = {};
 var __VALUES = {};
+var __TABLES = {};
 var __NO_PLOTLY = false;
+var __PLOT = { left: 100, top: 200, bottom: 600, height: 400 };
+var __WINDOW = { innerWidth: 1200, innerHeight: 700, listeners: [] };
+var __BOX = { width: 330, height: 120 };
 var __elements = {};
 var __resized = [];
 var __snaps = {};
 var __global = (function() { return this; })();
+
+// One row of a pop-up's table, from the figure each of its cells holds
+function __row(figures) {
+  return {
+    figures: figures,
+    cells: figures.map(function(figure) {
+      return { getAttribute: function() { return figure; } };
+    })
+  };
+}
 
 // Makes the page's elements and the globals the script reads
 function __install() {
@@ -35,15 +60,37 @@ function __install() {
       id: id,
       hidden: !!__HIDDEN[id],
       value: (__VALUES[id] === undefined) ? '' : __VALUES[id],
-      listeners: [],
-      addEventListener: function(type, fn) {
-        if (type === 'change') { this.listeners.push(fn); }
+      open: false,
+      sorted: 'none',
+      rows: (__TABLES[id] || []).map(__row),
+      style: {},
+      offsetWidth: __BOX.width,
+      offsetHeight: __BOX.height,
+      listeners: { change: [], click: [], mousemove: [], mouseleave: [] },
+      getBoundingClientRect: function() { return __PLOT; },
+      querySelector: function(what) {
+        return (what === '.nsewdrag' && !__NO_PLOTLY) ? this : null;
+      },
+      addEventListener: function(type, fn) { this.listeners[type].push(fn); },
+      showModal: function() { this.open = true; },
+      close: function() { this.open = false; },
+      getAttribute: function() { return this.sorted; },
+      setAttribute: function(name, value) {
+        if (name === 'aria-sort') { this.sorted = value; }
+      },
+      appendChild: function(row) {
+        this.rows.splice(this.rows.indexOf(row), 1);
+        this.rows.push(row);
       }
     };
   });
   __global.document = {
     getElementById: function(id) { return __elements[id] || null; }
   };
+  __WINDOW.addEventListener = function(type, fn) {
+    if (type === 'scroll') { this.listeners.push(fn); }
+  };
+  __global.window = __WINDOW;
   if (!__NO_PLOTLY) {
     __global.Plotly = {
       Plots: { resize: function(el) { __resized.push(el.id); } }
@@ -57,11 +104,33 @@ function __step(steps) {
     if (step[0] === 'choose') {
       var el = __elements[step[1]];
       el.value = step[2];
-      el.listeners.slice().forEach(function(fn) { fn({ target: el }); });
+      el.listeners.change.slice().forEach(function(fn) { fn({ target: el }); });
+    } else if (step[0] === 'click') {
+      var clicked = __elements[step[1]];
+      clicked.listeners.click.slice().forEach(function(fn) { fn({ target: clicked }); });
+    } else if (step[0] === 'move' || step[0] === 'leave') {
+      var over = __elements[step[1]].listeners;
+      (step[0] === 'move' ? over.mousemove : over.mouseleave).slice().forEach(function(fn) {
+        fn({ clientY: step[2] });
+      });
+    } else if (step[0] === 'scroll') {
+      __WINDOW.listeners.slice().forEach(function(fn) { fn({}); });
     } else if (step[0] === 'snap') {
-      var hidden = {};
-      Object.keys(__elements).forEach(function(id) { hidden[id] = __elements[id].hidden; });
-      __snaps[step[1]] = { hidden: hidden, resized: __resized.slice() };
+      var hidden = {}, open = [], sorted = {}, rows = {}, placed = {};
+      Object.keys(__elements).forEach(function(id) {
+        var element = __elements[id];
+        hidden[id] = element.hidden;
+        sorted[id] = element.sorted;
+        if (element.open) { open.push(id); }
+        if (element.style.top) { placed[id] = [element.style.left, element.style.top]; }
+        if (__TABLES[id]) {
+          rows[id] = element.rows.map(function(row) { return row.figures; });
+        }
+      });
+      __snaps[step[1]] = {
+        hidden: hidden, resized: __resized.slice(), open: open, sorted: sorted, rows: rows,
+        placed: placed
+      };
       __resized = [];
     }
   });

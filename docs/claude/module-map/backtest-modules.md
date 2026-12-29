@@ -24,6 +24,7 @@ The files are in the order data flows through a full backtest.
   - [`pair_db.py`: the pair database](#pair_dbpy-the-pair-database)
   - [`model_wrappers.py`: parts of a saved model](#model_wrapperspy-parts-of-a-saved-model)
   - [`model_lab.py`: trains the models](#model_labpy-trains-the-models)
+  - [`input_effects.py`: what each column does to a forecast](#input_effectspy-what-each-column-does-to-a-forecast)
 - The replay:
   - [`backtester.py`: replays the strategy on settled markets](#backtesterpy-replays-the-strategy-on-settled-markets)
   - [`treasury.py`: Treasury bill yields](#treasurypy-treasury-bill-yields)
@@ -34,6 +35,7 @@ The files are in the order data flows through a full backtest.
   - [`eda.py`: builds the Data page](#edapy-builds-the-data-page)
   - [`pair_page.py`: builds the Pairs page](#pair_pagepy-builds-the-pairs-page)
   - [`model_page.py`: builds the Models page](#model_pagepy-builds-the-models-page)
+  - [`input_definitions.py`: what each input column means](#input_definitionspy-what-each-input-column-means)
   - [`glossary.py`: the pages' Terms sections](#glossarypy-the-pages-terms-sections)
 - [`new_models.py`: updates only the models](#new_modelspy-updates-only-the-models)
 
@@ -187,7 +189,7 @@ Rules on other pages: [the modeled order book](../known-gotchas/backtest-valuati
 
 ## `event_types.py`: what kind of event a market is about
 
-`event_type_columns` reads a market's titles by fixed rules and gives its event type and who decides when it happens, as columns of 0 and 1. `pair_features.py` is its only user.
+`event_type_columns` reads a market's titles by fixed rules and gives its event type and who decides when it happens, as columns of 0 and 1. `pair_features.py` works out the columns with it. `model_page.py` and `input_definitions.py` read only its lists of names and meanings.
 
 - **It reads titles only,** never a price, a date, a category or a result.
 - **It imports only the standard library,** because live runs load it.
@@ -265,6 +267,16 @@ Trains the forecasting models on the pair database and tests each month by month
 - **Write a models folder another training is writing.** The second one stops at once.
 
 Rules on other pages: [the models folder and which files are trusted](../known-gotchas/pair-data-and-models.md#the-models-folder-and-which-files-are-trusted), [how forecasts are scored](../known-gotchas/pair-data-and-models.md#how-forecasts-are-scored), [checking a model file](../known-gotchas/pair-data-and-models.md#checking-a-model-file).
+
+## `input_effects.py`: what each column does to a forecast
+
+Three calculations for the Models page: `spreads_and_correlations`, `average_effects` and `shap_values`. Each is handed rows of input columns, and the last two a function that forecasts. `model_lab.py` calls them for each final model.
+
+- **It knows nothing about the bot's own models,** so one method serves all four kinds. It imports numpy alone.
+- **An empty value stays empty** when its column is moved.
+- **Raise `model_lab._INPUT_EFFECTS_VERSION` with any change to the sums.** Otherwise the old figures stay on the page.
+
+Rules on other pages: [what each input column does to a forecast](../known-gotchas/pair-data-and-models.md#what-each-input-column-does-to-a-forecast).
 
 ## `backtester.py`: replays the strategy on settled markets
 
@@ -475,6 +487,13 @@ Draws `model_dashboard.html` from the models' results in a `BacktestSweep`. `bac
 - **A failed build costs only this page,** with one WARNING.
 
 Rules on other pages: [the Models page](../known-gotchas/pair-data-and-models.md#the-models-page), [the models' results layout](../known-gotchas/pair-data-and-models.md#the-models-results-layout).
+
+## `input_definitions.py`: what each input column means
+
+`DEFINITIONS` gives every column the models read a short meaning in everyday words, and a formula where one helps. The Models page shows it when the pointer rests on a column.
+
+- **Change a definition with the code that works its column out,** in the same commit. `tests/test_input_definitions.py` works each formula of the reshaping step out by hand.
+- **It is its own file on purpose:** no training or simulator code reads it, so a new wording never asks for a new backtest.
 
 ## `glossary.py`: the pages' Terms sections
 

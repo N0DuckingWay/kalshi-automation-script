@@ -31,11 +31,14 @@ Purpose:
     the new month, which shows a model that memorized its events), "Hourly
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
-    its pairs paid, as a chart), "Top 20 input columns" (what each model
-    leaned on most; the 20 is config.MODEL_IMPORTANCE_TOP), "By month" (one
-    table with a row for each tested month and a column for Kalshi's price,
-    the saved settings and each model, whose menu picks the figure shown, and
-    the pairs left out of training) and "How to read this page" (plain notes, the final model files
+    its pairs paid, as a chart), "Top 20 input columns" (a row of SHAP
+    beeswarm charts, one for each model, showing what pushed its forecasts up
+    or down; the columns each model leaned on most, with what moving one does
+    to its forecast; and a pop-up with the same figures for every column; the
+    20 is config.MODEL_IMPORTANCE_TOP), "By month" (one table with a row for
+    each tested month and a column for Kalshi's price, the saved settings and
+    each model, whose menu picks the figure shown, and the pairs left out of
+    training) and "How to read this page" (plain notes, the final model files
     and the kinds of model with no results). A page with no results, results
     of the wrong shape or no tested month says so in words.
 
@@ -60,13 +63,15 @@ Dependencies:
     input columns read, and the pinned chart library), dashboard
     (_point_kpis, the one definition of the money figures: trades, win rate,
     return, end value, max drawdown, Sharpe and Sortino ratios; and the
-    functions behind its last three, for single months), glossary
-    (the Terms link and section), pair_features (COLUMN_MEANINGS, what each
-    input column handed on as stored holds) and treasury (RiskFreeRates, the Treasury
-    bill yields the two ratios subtract). plotly.graph_objects is imported
-    inside one function (_plotly), not at the top of the module, so a failed
-    import is caught for one build and a test can stand in for it; dashboard
-    loads plotly anyway. It imports no module that places orders, serves the
+    functions behind its last three, for single months), event_types (which
+    input columns hold only a yes or a no), glossary (the Terms link and
+    section), input_definitions (the short definition of each input column
+    that a chart's row and the pop-up show), pair_features (COLUMN_MEANINGS,
+    what each input column handed on as stored holds) and treasury
+    (RiskFreeRates, the Treasury bill yields the two ratios subtract).
+    plotly.graph_objects is imported inside one function (_plotly), not at
+    the top of the module, so a failed import is caught for one build and a
+    test can stand in for it; dashboard loads plotly anyway. It imports no module that places orders, serves the
     dashboard or trains a model. Only backtest.py, to build the page, and
     new_models.py, to read what a page says it could not draw, may import it;
     live_dashboard.py serves the file and does not import it.
@@ -87,10 +92,13 @@ Notes:
       "My rules" also changes the money: _money_points gives it each model's
       replay under the saved rules (ModelResults.rules_replays).
     - Every view and every From month's charts are written into the page, and
-      all but the default are hidden. The page's one script only switches
-      them: it writes the hidden attribute, never text, and asks Plotly to
-      resize the charts it reveals (a chart drawn while hidden has no width).
-      Without the script, or without Plotly, the default view still shows.
+      all but the default are hidden. The page's one script switches them,
+      opens and sorts the pop-up, and shows the definition of the SHAP
+      chart's row under the pointer. It writes the hidden attribute, a
+      definition's place and a header's sort direction, never text, and asks
+      Plotly to resize the charts it reveals (a chart drawn while hidden has
+      no width). Without the script, or without Plotly, the default view
+      still shows.
     - A chart gets plain Python lists, never numpy arrays: plotly 6 would
       write an array as base64 text, which the older Plotly the page loads
       from the CDN (config.LIVE_DASHBOARD_PLOTLY_URL) cannot read.
@@ -107,8 +115,8 @@ Notes:
       shows a warning above the page when they are no longer the saved ones.
     - The ten sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
-      first and "By month" have menus; the rest are plain tables, notes and
-      one chart. A
+      first and "By month" have menus; the rest are tables, notes and
+      charts. A
       page with no tested month builds only the sections marked
       without_views: the first (which says no month was tested), "Accuracy
       tests" (whose reports come from a test of its own) and the last
@@ -131,7 +139,16 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from . import backtester, config, dashboard, glossary, pair_features, treasury
+from . import (
+    backtester,
+    config,
+    dashboard,
+    event_types,
+    glossary,
+    input_definitions,
+    pair_features,
+    treasury,
+)
 
 # ─── Page text ────────────────────────────────────────────────────────────────
 
@@ -462,7 +479,47 @@ INPUTS_MEANINGS = ("Column", "What it holds")
 INPUTS_RANK = "Rank"
 INPUTS_COLUMN = "Column"
 INPUTS_WEIGHT = "Weight"
+INPUTS_ALONE = "Avg. effect"
+INPUTS_TOGETHER = "Combined avg. effect"
+# What each figure's header says when the pointer rests on it
+INPUTS_TIPS = {
+    INPUTS_WEIGHT: "The column's share of the model's total importance.",
+    INPUTS_ALONE: ("Average marginal effect: how far the forecast chance moves, on average, when "
+                   "this column goes up by one standard deviation and nothing else changes."),
+    INPUTS_TOGETHER: ("Combined average marginal effect: this column goes up by one standard "
+                      "deviation, and every other column moves by its correlation with this one "
+                      "times its own standard deviation.")}
+INPUTS_EFFECTS = ("Avg. effect moves one column up by one standard deviation and leaves the others "
+                  "as they are. Combined avg. effect also moves every other column, by its "
+                  "correlation with that column times its own standard deviation. Both are in "
+                  "points of the forecast chance that a pair pays: +5.0 pts turns a 60% forecast "
+                  "into 65%. They say how the model answers, not what would happen in the market.")
+INPUTS_YES_NO = ("For a yes-or-no column, one standard deviation is at most half the step from no to "
+                 "yes. Random forest and XGBoost read anything up to half-way as a no, so their "
+                 "Avg. effect for it is always 0.0 pts. The dots show what such a column really "
+                 "does.")
 INPUTS_MISSING = "input columns"
+EFFECTS_MISSING = "effects"
+# The dot charts (SHAP beeswarm summary plots)
+SHAP_HEADING = "What pushed each forecast up or down (SHAP)"
+SHAP_LEAD = ("One dot is one hour of one pair. Right of the line, the column pushed that hour's "
+             "forecast up; left of it, down. The columns with the largest average push are at the "
+             "top. Each chart has its own scale.")
+SHAP_COLOURS = ("Low value of the column", "High value", "No value")
+SHAP_AXIS = "Push on the forecast (points)"
+SHAP_HOVER = "Value %{customdata}<br>Push %{x:.1f} pts<extra></extra>"
+SHAP_ROWS = ("Rest the pointer on a row to see what its column means. Contract A has the earlier "
+             "deadline, contract B the later. A price is halfway between the best offers to buy "
+             "and to sell. In a formula, ln is the natural logarithm.")
+INPUT_FORMULA = "Formula:"
+SHAP_MISSING = "SHAP values"
+# The pop-up with every input column
+ALL_INPUTS_LINK = "see this data for all inputs"
+ALL_INPUTS_TITLE = "All input columns"
+ALL_INPUTS_LEAD = ("Every column the models read. Click a column header to sort by it, and again to "
+                   "turn the order round. Rest the pointer on a name to see what it holds.")
+ALL_INPUTS_CLOSE = "Close"
+ALL_INPUTS_ID = "all-inputs"
 
 # By month
 MONTHS_EMPTY = ("No month-by-month figures were saved for any model, so there is nothing to "
@@ -578,6 +635,14 @@ _GRID = "#e1e0d9"
 _PLOT_CONFIG = {"displaylogo": False, "responsive": True}
 # The plot's height in pixels
 _CHART_HEIGHT = 380
+# A dot chart: the height of one input column's row and of everything else, in
+# pixels, how many slices of the width dots are stacked in, and how far from its
+# row's middle a dot may sit, as a share of the row
+_SWARM_ROW, _SWARM_REST, _SWARM_SLICES, _SWARM_REACH = 23, 88, 90, 0.42
+# A dot's colour, from the column's lowest values to its highest, as SHAP charts
+# are usually drawn, and grey where the row has no value
+_SWARM_COLOURS = ((0.0, "#257de0"), (0.5, "#9a5bb5"), (1.0, "#ec4647"))
+_SWARM_EMPTY = "#a8a8a8"
 _MONEY_FORMAT = "%{x|%b %-d, %Y}<br>%{y:$,.0f}<extra>%{fullData.name}</extra>"
 _PROFIT_FORMAT = "%{x|%b %-d, %Y}<br>%{y:.1f}%<extra>%{fullData.name}</extra>"
 # The longest reason shown for a failure
@@ -625,16 +690,51 @@ th.group { text-align: center; border-left: 1px solid #ffffff; }
            padding: 8px 12px; overflow-x: auto; user-select: all; }
 details { border: 1px solid #E0E0E0; border-radius: 4px; padding: 8px 12px; margin: 10px 0; }
 summary { cursor: pointer; font-size: 14px; line-height: 1.4; }
+/* Wider than the text above it, as far as the window allows */
+.wide { margin: 0 calc(50% - min(50vw - 24px, 900px)); }
+.swarms { display: grid; gap: 12px; overflow-x: auto; }
+.swarms > div { min-width: 0; }
+.key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px;
+       color: #52514e; margin: 8px 0; }
+.key .ramp { width: 90px; height: 10px; border-radius: 5px; }
+.key .dot { width: 10px; height: 10px; border-radius: 5px; margin-left: 16px; }
+/* What a dot chart's row means, beside the pointer and never in its way */
+.tip { position: fixed; z-index: 5; box-sizing: border-box; width: 330px; padding: 8px 12px;
+       background: #ffffff; border: 1px solid #9e9e9e; border-radius: 4px;
+       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); pointer-events: none; }
+.tip p { font-size: 13px; margin: 4px 0 0 0; }
+td.num { white-space: nowrap; }
+.tight th, .tight td { padding: 5px 7px; font-size: 13px; }
+/* A column's name stands clear of the figures of the model before it */
+.wide.tight td:not(.num), .wide.tight tr + tr th:not(.num) { padding-left: 18px; }
+button.link { background: none; border: 0; padding: 0; font: inherit; font-size: 14px;
+              color: #0b57d0; text-decoration: underline; cursor: pointer; }
+dialog { width: min(96vw, 1500px); max-height: 90vh; padding: 0; border: 1px solid #9e9e9e;
+         border-radius: 6px; }
+dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+dialog[open] { display: flex; flex-direction: column; }
+.dialog-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;
+              padding: 12px 16px; border-bottom: 1px solid #E0E0E0; }
+.dialog-top h3 { margin: 0; }
+.dialog-table { overflow: auto; }
+.dialog-table table { margin: 0; border-collapse: separate; border-spacing: 0; }
+.dialog-table thead { position: sticky; top: 0; z-index: 2; }
+.dialog-table tbody th { position: sticky; left: 0; background: #ffffff; font-weight: normal;
+                         border-top: 1px solid #E0E0E0; }
+th button { font: inherit; background: none; border: 0; padding: 0; cursor: pointer; color: inherit; }
+th[aria-sort="ascending"] button::after { content: " \\25B2"; font-size: 10px; }
+th[aria-sort="descending"] button::after { content: " \\25BC"; font-size: 10px; }
 ul.how { margin: 8px 0; padding-left: 22px; }
 ul.how li { font-size: 14px; line-height: 1.4; margin: 6px 0; }
 """
 
-# The page's one script. It only switches views: it writes the hidden attribute,
-# never any text, and asks Plotly to resize the charts of a view it reveals (a
-# chart drawn while hidden has no width). It still switches views if Plotly did
-# not load; it only skips the resize. It reads the menus once when it starts,
-# so a browser that kept a menu at its old choice still shows the matching
-# view. __CONFIG__ is replaced by the panels the sections registered.
+# The page's one script. It switches views, opens and sorts the pop-up, and shows
+# what the row of a dot chart under the pointer means. It writes the hidden
+# attribute, a tip's place and a header's sort direction, never any text, and asks
+# Plotly to resize the charts of a view it reveals (a chart drawn while hidden has
+# no width). It still switches views if Plotly did not load; it only skips the
+# resize. It reads the menus once when it starts, so a browser that kept a menu at
+# its old choice still shows the matching view. __CONFIG__ is replaced by the panels the sections registered.
 _SCRIPT = """(function () {
   var cfg = __CONFIG__;
   function byId(id) { return document.getElementById(id); }
@@ -660,6 +760,62 @@ _SCRIPT = """(function () {
       if (match) { resize(view.charts); }
     });
   }
+  function sortRows(body, heads, index) {
+    var words = index === 0;
+    var was = heads[index].getAttribute('aria-sort');
+    var down = was === 'none' ? !words : was === 'ascending';
+    var rows = Array.prototype.slice.call(body.rows);
+    rows.sort(function (a, b) {
+      var x = a.cells[index].getAttribute('data-v');
+      var y = b.cells[index].getAttribute('data-v');
+      if (x === null || y === null) { return (x === null ? 1 : 0) - (y === null ? 1 : 0); }
+      var order = words ? (x < y ? -1 : x > y ? 1 : 0) : x - y;
+      return down ? -order : order;
+    });
+    rows.forEach(function (row) { body.appendChild(row); });
+    heads.forEach(function (head, i) {
+      head.setAttribute('aria-sort', i !== index ? 'none' : down ? 'descending' : 'ascending');
+    });
+  }
+  cfg.popups.forEach(function (id) {
+    var dialog = byId(id), body = byId(id + '-rows'), heads = [];
+    byId(id + '-open').addEventListener('click', function () { dialog.showModal(); });
+    byId(id + '-close').addEventListener('click', function () { dialog.close(); });
+    for (var i = 0; byId(id + '-head-' + i); i += 1) { heads.push(byId(id + '-head-' + i)); }
+    heads.forEach(function (head, index) {
+      head.addEventListener('click', function () { sortRows(body, heads, index); });
+    });
+  });
+  var shown = null;
+  function hideTip() {
+    if (shown) { shown.hidden = true; shown = null; }
+  }
+  function showTip(chart, tips, y) {
+    var area = chart.querySelector('.nsewdrag');
+    if (!area) { return; }
+    var plot = area.getBoundingClientRect(), high = plot.height / tips.length;
+    // The rows start a tenth of a row below the plot's top (_swarm_chart's range)
+    var row = Math.max(Math.floor((y - plot.top) / high - 0.1), 0);
+    var tip = y > plot.bottom ? null : byId(tips[row]);
+    if (tip === shown) { return; }
+    hideTip();
+    if (!tip) { return; }
+    tip.hidden = false;
+    shown = tip;
+    var left = Math.min(chart.getBoundingClientRect().left, window.innerWidth - tip.offsetWidth - 8);
+    var over = plot.top + (row + 0.1) * high - 14, under = over + high + 28;
+    var fits = under + tip.offsetHeight <= window.innerHeight;
+    tip.style.left = Math.max(left, 8) + 'px';
+    tip.style.top = Math.max(fits ? under : over - tip.offsetHeight, 8) + 'px';
+  }
+  cfg.tips.forEach(function (entry) {
+    var chart = byId(entry.chart);
+    chart.addEventListener('mousemove', function (event) {
+      showTip(chart, entry.tips, event.clientY);
+    });
+    chart.addEventListener('mouseleave', hideTip);
+  });
+  if (cfg.tips.length) { window.addEventListener('scroll', hideTip, true); }
   cfg.panels.forEach(function (panel) {
     panel.selects.forEach(function (id) {
       var el = byId(id);
@@ -962,6 +1118,20 @@ def _share(value: float) -> str:
     return f"{_rounded(value * 100, 1):.1f}%"
 
 
+def _points(value: float) -> str:
+    """
+    Write a change in a chance as signed points with 1 decimal.
+
+    Args:
+        value (float): The change as a fraction (0.123 is 12.3 points).
+
+    Returns:
+        str: For example "+12.3 pts" or "-4.2 pts"; "0.0 pts" for no change.
+    """
+    points = _rounded(value * 100, 1)
+    return "0.0 pts" if points == 0 else f"{points:+.1f} pts"
+
+
 def _signed_share(value: float) -> str:
     """
     Write a change as a signed percent with 1 decimal.
@@ -1160,6 +1330,9 @@ class _Reg:
     def __init__(self) -> None:
         """Start with no panels."""
         self.panels: list[dict] = []
+        self.popups: list[str] = []
+        # A dot chart's id, and for each of its rows the id of the tip that explains it
+        self.tips: list[dict] = []
 
     def panel(self, selects: list[str], views: list[dict]) -> None:
         """
@@ -1185,6 +1358,8 @@ class _Reg:
             other (_Reg): A finished section's registry.
         """
         self.panels.extend(other.panels)
+        self.popups.extend(other.popups)
+        self.tips.extend(other.tips)
 
     def script_html(self) -> str:
         """
@@ -1194,10 +1369,11 @@ class _Reg:
             str: A script element holding _SCRIPT with the panels as JSON
                 (with "</" written "<\\/", so no text can end the element), or "".
         """
-        if not self.panels:
+        if not (self.panels or self.popups or self.tips):
             return ""
-        config_json = json.dumps({"panels": self.panels},
-                                 separators=(",", ":")).replace("</", "<\\/")
+        config_json = json.dumps(
+            {"panels": self.panels, "popups": self.popups, "tips": self.tips},
+            separators=(",", ":")).replace("</", "<\\/")
         return f'<script id="{_SCRIPT_ID}">{_SCRIPT.replace("__CONFIG__", config_json)}</script>'
 
 
@@ -1716,7 +1892,8 @@ def _equity_lines(points: dict[str, Any]) -> list[tuple[str, list[str], list[flo
 
 
 def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
-           y_ticks: dict, x_axis: dict | None = None) -> str:
+           y_ticks: dict, x_axis: dict | None = None, height: int = _CHART_HEIGHT,
+           layout: dict | None = None) -> str:
     """
     One chart: a heading and the figure.
 
@@ -1741,13 +1918,14 @@ def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
     bottom = {"gridcolor": _GRID, "automargin": True}
     fig = go.Figure(data=traces)
     fig.update_layout(
-        template="none", height=_CHART_HEIGHT, margin={"l": 64, "r": 16, "t": 12, "b": 80},
+        template="none", height=height, margin={"l": 64, "r": 16, "t": 12, "b": 80},
         paper_bgcolor="#ffffff", plot_bgcolor="#ffffff", font={"color": _INK, "size": 12},
         legend={"orientation": "h", "yanchor": "top", "y": -0.18, "x": 0},
         xaxis={"type": "date", **bottom} if x_axis is None else {**bottom, **x_axis},
         yaxis={"gridcolor": _GRID, "title": {"text": y_title}, **y_ticks})
+    fig.update_layout(layout or {})
     figure = fig.to_html(full_html=False, include_plotlyjs=False, div_id=chart_id,
-                         config=_PLOT_CONFIG, default_height=f"{_CHART_HEIGHT}px",
+                         config=_PLOT_CONFIG, default_height=f"{height}px",
                          default_width="100%")
     return f'<div class="chart"><h3>{_esc(title)}</h3>{figure}</div>'
 
@@ -2613,9 +2791,82 @@ def _calibration_section(ctx: _Build, reg: _Reg) -> str:
 
 # ── Top input columns ──
 
+def _input_meanings(reshaped: bool) -> dict[str, str]:
+    """
+    What each input column holds, in plain words, by its name.
+
+    Args:
+        reshaped (bool): Whether the models reshaped their inputs.
+
+    Returns:
+        dict[str, str]: For reshaped inputs, the columns made from the pair
+            database's, then those handed on beside them as stored, in the
+            order the models read them; else the database's own columns.
+    """
+    stored = pair_features.COLUMN_MEANINGS
+    if not reshaped:
+        return dict(stored)
+    return {**config.MODEL_RESHAPED_COLUMNS,
+            **{name: stored[name] for name in pair_features.KEPT_AS_STORED_COLUMNS}}
+
+
+def _definition(name: str, reshaped: bool) -> tuple[str, str]:
+    """
+    A short definition of one input column, and its formula.
+
+    Args:
+        name (str): The column.
+        reshaped (bool): Whether the models reshaped their inputs.
+
+    Returns:
+        tuple[str, str]: What the column is, in a sentence or three, and its
+            formula, "" when it needs none. A column with no short definition,
+            as the pair database's own columns have none, gets the longer one
+            of _input_meanings, or "".
+    """
+    what, formula = input_definitions.DEFINITIONS.get(name) or (
+        _input_meanings(reshaped).get(name, ""), "")
+    return what, f"{INPUT_FORMULA} {formula}" if formula else ""
+
+
+def _effect_cells(figures: tuple | None) -> str:
+    """
+    One input column's two effects on one model's forecast, as table cells.
+
+    Args:
+        figures (tuple | None): (column, weight, effect, combined effect), or
+            None when the model has none.
+
+    Returns:
+        str: Two cells, each holding its figure as well for the pop-up to sort
+            by; "n/a", with no figure, for one that is missing.
+    """
+    cells = ""
+    for value in (figures or (None,) * 4)[2:]:
+        number = _real(value)
+        held = "" if number is None else f' data-v="{number:.6g}"'
+        cells += f'<td class="num"{held}>{_esc(_figure_text(value, _points))}</td>'
+    return cells
+
+
+def _figure_headers(tag: Callable[[str, str], str]) -> str:
+    """
+    The headers of one model's three figures, each with what it means as hover text.
+
+    Args:
+        tag (Callable[[str, str], str]): Makes a header cell from its text and
+            its hover text's attribute.
+
+    Returns:
+        str: HTML for the cells.
+    """
+    return "".join(tag(name, _tip(INPUTS_TIPS[name]))
+                   for name in (INPUTS_WEIGHT, INPUTS_ALONE, INPUTS_TOGETHER))
+
+
 def _inputs_table(results: Any, kinds: list[str]) -> str:
     """
-    The input columns each model leaned on most: rank down the side, two columns for each model.
+    The input columns each model leaned on most: rank down the side, four columns for each model.
 
     Args:
         results (Any): The backtester.ModelResults.
@@ -2623,17 +2874,22 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
 
     Returns:
         str: HTML for the table: a rank from 1 down, and for each kind the
-            column's name and its weight as a percent; a cell is blank where a
-            kind lists fewer columns than the rows below.
+            column's name, its weight as a percent and its two effects in
+            points; a cell is blank where a kind lists fewer columns than the
+            rows below.
     """
     limit = config.MODEL_IMPORTANCE_TOP
     lists = {kind: list(results.importance[kind])[:limit] for kind in kinds}
+    effects = {kind: {entry[0]: entry for entry in results.input_effects.get(kind, ())}
+               for kind in kinds}
     depth = max(len(columns) for columns in lists.values())
     header_top = f'<th scope="col" rowspan="2">{_esc(INPUTS_RANK)}</th>' + "".join(
-        f'<th scope="colgroup" colspan="2" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
+        f'<th scope="colgroup" colspan="4" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
         for kind in kinds)
-    second = "".join(f'<th scope="col">{_esc(INPUTS_COLUMN)}</th>'
-                     f'<th scope="col" class="num">{_esc(INPUTS_WEIGHT)}</th>' for _ in kinds)
+    second = "".join(
+        f'<th scope="col">{_esc(INPUTS_COLUMN)}</th>' + _figure_headers(
+            lambda name, tip: f'<th scope="col" class="num"{tip}>{_esc(name)}</th>')
+        for _ in kinds)
     lines = []
     for place in range(depth):
         cells = ""
@@ -2641,12 +2897,216 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
             if place < len(lists[kind]):
                 name, weight = lists[kind][place]
                 cells += (f"<td>{_esc(name)}</td>"
-                          f'<td class="num">{_esc(_figure_text(weight, _share))}</td>')
+                          f'<td class="num">{_esc(_figure_text(weight, _share))}</td>'
+                          + _effect_cells(effects[kind].get(name)))
             else:
-                cells += "<td></td><td></td>"
+                cells += "<td></td>" * 4
         lines.append(f'<tr><td class="num">{place + 1}</td>{cells}</tr>')
-    return (f'<div class="scroll"><table><tr>{header_top}</tr><tr>{second}</tr>'
+    return (f'<div class="wide scroll tight"><table><tr>{header_top}</tr><tr>{second}</tr>'
             f'{"".join(lines)}</table></div>')
+
+
+def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg) -> str:
+    """
+    The pop-up the link under the table opens: every input column of every model.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        kinds (list[str]): The kinds with effects, in table order.
+        reg (_Reg): Told of the pop-up, so the page's script opens, closes and
+            sorts it.
+
+    Returns:
+        str: HTML for the closed pop-up: one row for each input
+            column, heaviest for the first model first, and for each model
+            its weight and two effects. Each cell holds its figure for sorting.
+    """
+    by_kind = {kind: {entry[0]: entry for entry in results.input_effects[kind]} for kind in kinds}
+    names = list(dict.fromkeys(name for entries in by_kind.values() for name in entries))
+    reshaped = "reshaped_inputs" in results.changes
+    count = 0
+
+    def head(name: str, tip: str) -> str:
+        """One clickable header, numbered from the left so the script knows its column."""
+        nonlocal count
+        cell = (f'<th scope="col" aria-sort="none" id="{ALL_INPUTS_ID}-head-{count}"'
+                f'{_num_class(count, tuple(range(1, 3 * len(kinds) + 1)))}{tip}>'
+                f'<button type="button">{_esc(name)}</button></th>')
+        count += 1
+        return cell
+
+    second = head(INPUTS_COLUMN, "") + "".join(_figure_headers(head) for _ in kinds)
+    top = "<td></td>" + "".join(
+        f'<th scope="colgroup" colspan="3" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
+        for kind in kinds)
+    lines = []
+    for name in names:
+        cells = ""
+        for kind in kinds:
+            figures = by_kind[kind].get(name)
+            weight = None if figures is None else _real(figures[1])
+            held = "" if weight is None else f' data-v="{weight:.6g}"'
+            cells += (f'<td class="num"{held}>{_esc(_figure_text(weight, _share))}</td>'
+                      + _effect_cells(figures))
+        told = "\n".join(filter(None, _definition(name, reshaped)))
+        lines.append(f'<tr><th scope="row" data-v="{_esc(name)}"{_tip(told)}>'
+                     f"{_esc(name)}</th>{cells}</tr>")
+    reg.popups.append(ALL_INPUTS_ID)
+    return (f'<dialog id="{ALL_INPUTS_ID}" aria-labelledby="{ALL_INPUTS_ID}-title">'
+            f'<div class="dialog-top"><div><h3 id="{ALL_INPUTS_ID}-title">'
+            f"{_esc(ALL_INPUTS_TITLE)}</h3>{_note(ALL_INPUTS_LEAD)}</div>"
+            f'<button type="button" id="{ALL_INPUTS_ID}-close">{_esc(ALL_INPUTS_CLOSE)}</button>'
+            f'</div><div class="dialog-table tight"><table><thead><tr>{top}</tr><tr>{second}</tr></thead>'
+            f'<tbody id="{ALL_INPUTS_ID}-rows">{"".join(lines)}</tbody></table></div></dialog>')
+
+
+def _shades(values: list[float | None]) -> list[float | None]:
+    """
+    Place each value between a column's low and high values, for its dot's colour.
+
+    The 5% lowest values all count as low and the 5% highest as high, so one
+    extreme value does not give every other dot one colour. A column that
+    hardly varies between those two uses its lowest and highest value.
+
+    Args:
+        values (list[float | None]): One column's values; None where a row has none.
+
+    Returns:
+        list[float | None]: 0 (low) to 1 (high) for each value, None for None.
+    """
+    known = sorted(value for value in values if value is not None)
+    if not known:
+        return [None] * len(values)
+    low, high = known[int(0.05 * (len(known) - 1))], known[int(0.95 * (len(known) - 1))]
+    if low == high:
+        low, high = known[0], known[-1]
+    span = (high - low) or 1.0
+    return [None if value is None else round(min(max((value - low) / span, 0.0), 1.0), 3)
+            for value in values]
+
+
+def _swarm_heights(pushes: list[float], slice_width: float) -> list[float]:
+    """
+    Spread one column's dots up and down so dots with about the same push do not hide each other.
+
+    Args:
+        pushes (list[float]): Where each dot sits from left to right.
+        slice_width (float): Dots in one slice this wide are stacked, one
+            above the row's middle, the next below it, and so on.
+
+    Returns:
+        list[float]: How far each dot sits from the row's middle, at most
+            _SWARM_REACH either way; the same dots always give the same places.
+    """
+    taken: dict[int, int] = {}
+    steps = []
+    for push in pushes:
+        place = math.floor(push / slice_width) if slice_width > 0 else 0
+        turn = taken.get(place, 0)
+        taken[place] = turn + 1
+        steps.append((turn + 1) // 2 * (1 if turn % 2 else -1))
+    furthest = max((abs(step) for step in steps), default=0)
+    # A thin row keeps its dots close together instead of filling its whole height
+    scale = _SWARM_REACH / max(furthest, 12)
+    return [round(step * scale, 3) for step in steps]
+
+
+def _swarm_chart(go: Any, kind: str, columns: tuple) -> str:
+    """
+    One model's SHAP beeswarm summary plot.
+
+    Args:
+        go (Any): plotly.graph_objects.
+        kind (str): The kind of model.
+        columns (tuple): ModelResults.shap[kind]: ((column, ((value, push),
+            ...)), ...), the largest average push first.
+
+    Returns:
+        str: HTML: a row of dots for each column, a dot for each explained
+            hour, across by its push in points and coloured by the column's value.
+    """
+    reach = max((abs(push) for _, dots in columns for _, push in dots), default=0.0)
+    width = 2 * reach * 100 / _SWARM_SLICES
+    traces = []
+    for place, (name, dots) in enumerate(columns):
+        pushes = [round(push * 100, 2) for _, push in dots]
+        shades = _shades([value for value, _ in dots])
+        heights = _swarm_heights(pushes, width)
+        for empty in (True, False):
+            picked = [n for n, shade in enumerate(shades) if (shade is None) is empty]
+            if not picked:
+                continue
+            colour = {"color": _SWARM_EMPTY} if empty else {
+                "color": [shades[n] for n in picked], "cmin": 0, "cmax": 1,
+                "colorscale": [list(stop) for stop in _SWARM_COLOURS]}
+            traces.append(go.Scattergl(
+                x=[pushes[n] for n in picked], y=[round(heights[n] - place, 3) for n in picked],
+                mode="markers", name=_plot_text(name), showlegend=False,
+                marker={"size": 4, "opacity": 0.8, **colour},
+                customdata=[NOT_AVAILABLE if empty else f"{dots[n][0]:.4g}" for n in picked],
+                hovertemplate=SHAP_HOVER))
+    ticks = {"tickmode": "array", "tickvals": [-n for n in range(len(columns))],
+             "ticktext": [_plot_text(name) for name, _ in columns], "zeroline": False,
+             "range": [0.6 - len(columns), 0.6], "automargin": True, "fixedrange": True}
+    return _chart(go, config.MODEL_NAMES[kind], traces, f"chart-shap-{kind}", y_title="",
+                  y_ticks=ticks,
+                  x_axis={"title": {"text": SHAP_AXIS}, "zeroline": True, "zerolinewidth": 1,
+                          "zerolinecolor": "#7a7a7a"},
+                  height=_SWARM_ROW * len(columns) + _SWARM_REST,
+                  # The top margin keeps Plotly's buttons off the first row's dots
+                  layout={"margin": {"l": 8, "r": 8, "t": 28, "b": 44}, "hovermode": "closest",
+                          "font": {"color": _INK, "size": 11}})
+
+
+def _shap_row(ctx: _Build, reg: _Reg) -> str:
+    """
+    The row of dot charts above the table, one for each model, side by side.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Told which definition each chart's rows show, so the
+            page's script shows it when the pointer rests on one.
+
+    Returns:
+        str: HTML: a heading, how to read a chart, what the colours mean, the
+            charts and, hidden, each column's definition; one line in their
+            place when the chart library did not load, and "" when no model
+            has SHAP values.
+    """
+    kinds = _kinds_with(ctx.results, ctx.results.shap)
+    if not kinds:
+        return ""
+    if ctx.go is None:
+        return _note(CHARTS_UNAVAILABLE, "warn")
+    charts = "".join(_swarm_chart(ctx.go, kind, ctx.results.shap[kind]) for kind in kinds)
+    # These charts sit in no menu's view, so the page must still load Plotly for them
+    ctx.drew = True
+    # One hidden box for each column, which every chart with that column shows
+    reshaped = "reshaped_inputs" in ctx.results.changes
+    boxes: dict[str, str] = {}
+    tips = ""
+    for kind in kinds:
+        for name, _ in ctx.results.shap[kind]:
+            if name in boxes:
+                continue
+            boxes[name] = f"tip-{len(boxes)}"
+            lines = "".join(f"<p>{_esc(line)}</p>" for line in _definition(name, reshaped) if line)
+            tips += (f'<div id="{boxes[name]}" class="tip" role="tooltip" hidden>'
+                     f"<strong>{_esc(name)}</strong>{lines}</div>")
+        reg.tips.append({"chart": f"chart-shap-{kind}",
+                         "tips": [boxes[name] for name, _ in ctx.results.shap[kind]]})
+    low, high, none = SHAP_COLOURS
+    ramp = ", ".join(colour for _, colour in _SWARM_COLOURS)
+    key = (f'<div class="key">{_esc(low)}'
+           f'<span class="ramp" style="background: linear-gradient(90deg, {ramp})"></span>'
+           f'{_esc(high)}<span class="dot" style="background: {_SWARM_EMPTY}"></span>'
+           f"{_esc(none)}</div>")
+    return (f"<h3>{_esc(SHAP_HEADING)}</h3>{_note(SHAP_LEAD)}{_note(SHAP_ROWS)}{key}"
+            # The columns are counted out here: each chart takes its width when it is
+            # drawn, before the ones after it exist
+            f'<div class="wide swarms" style="grid-template-columns: '
+            f'repeat({len(kinds)}, minmax(330px, 1fr))">{charts}</div>{tips}'
+            + _missing_note(ctx.results, kinds, SHAP_MISSING))
 
 
 def _inputs_section(ctx: _Build, reg: _Reg) -> str:
@@ -2655,13 +3115,15 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
 
     Args:
         ctx (_Build): What the build gives every section.
-        reg (_Reg): Unused: the section has no menu.
+        reg (_Reg): Told of the charts' definitions and of the pop-up, for the
+            page's script.
 
     Returns:
-        str: HTML for the body: what the columns and weights are and one table
-            of them, then, for models that reshaped their inputs, a table of
-            what each column listed holds; or one line saying there is none
-            to show.
+        str: HTML for the body: a row of dot charts, one for each model; what
+            the columns, weights and effects are and one table of them; the
+            link to the pop-up with every input column; then, for models that
+            reshaped their inputs, a table of what each column listed holds;
+            or one line saying there is none to show.
     """
     results = ctx.results
     kinds = _kinds_with(results, results.importance)
@@ -2670,16 +3132,21 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     reshaped = "reshaped_inputs" in results.changes
     listed = {name for kind in kinds
               for name, _ in results.importance[kind][:config.MODEL_IMPORTANCE_TOP]}
-    # The database's own columns are told on the Pairs page; the ones made from them only
-    # here, with those handed on beside them as stored, in pair_features' words
-    told = {**config.MODEL_RESHAPED_COLUMNS,
-            **{name: pair_features.COLUMN_MEANINGS[name]
-               for name in pair_features.KEPT_AS_STORED_COLUMNS}}
-    meanings = [[name, what] for name, what in told.items() if reshaped and name in listed]
-    return (_note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=INPUTS_NAMES[reshaped]))
+    meanings = [[name, what] for name, what in _input_meanings(reshaped).items()
+                if reshaped and name in listed]
+    measured = _kinds_with(results, results.input_effects)
+    yes_no = any(name in ("a_no_bid", *event_types.EVENT_TYPE_COLUMNS)
+                 for kind in measured for name, *_ in results.input_effects[kind])
+    return (_shap_row(ctx, reg)
+            + _note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=INPUTS_NAMES[reshaped]))
+            + (_note(INPUTS_EFFECTS) if measured else "") + (_note(INPUTS_YES_NO) if yes_no else "")
             + _inputs_table(results, kinds)
+            + (f'<p><button type="button" class="link" id="{ALL_INPUTS_ID}-open">'
+               f"{_esc(ALL_INPUTS_LINK)}</button></p>" if measured else "")
             + (_table(INPUTS_MEANINGS, meanings) if meanings else "")
-            + _missing_note(results, kinds, INPUTS_MISSING))
+            + _missing_note(results, kinds, INPUTS_MISSING)
+            + _missing_note(results, measured, EFFECTS_MISSING)
+            + (_all_inputs_popup(results, measured, reg) if measured else ""))
 
 
 # ── By month ──

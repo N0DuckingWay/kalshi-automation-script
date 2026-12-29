@@ -233,6 +233,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 | `test_pair_page.py` | The Pairs page |
 | `test_model_page.py` | The Models page |
 | `test_glossary.py` | The pages' Terms sections |
+| `test_input_definitions.py` | The short definition and formula of each input column on the Models page |
 
 ### Pair database and models
 
@@ -245,6 +246,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 | `test_model_lab.py` | Training month by month, with every training change off |
 | `test_model_changes.py` | Each training change switched on |
 | `test_model_wrappers.py` | The parts of a model that the libraries do not have |
+| `test_input_effects.py` | What each input column does to a model's forecast, on made-up rows and in a training run |
 | `test_model_average.py` | The average of the four models |
 | `test_model_yardstick.py` | Scoring every model against Kalshi's own price |
 | `test_model_results.py` | The layout of the results the Models page reads |
