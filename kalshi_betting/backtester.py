@@ -13668,6 +13668,11 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest], use
             # Without this the executor's exit would work through every
             # still-queued market before the error reached the caller
             pool.shutdown(wait=False, cancel_futures=True)
+            # Leaving the pool still waits for the markets being read, and one
+            # market's one-minute prices can take over a hundred requests
+            logging.info("  Pair database list: stopping once the markets being read are "
+                         "saved (%s cache), which can take some minutes; whatever is stopped "
+                         "sooner is downloaded again", kind)
             raise
     return frozenset(empty)
 
@@ -13687,7 +13692,7 @@ def _fill_minute_candles(hist_client: Any, requests: Sequence[_CandleRequest], u
         requests (Sequence[_CandleRequest]): The requests of the markets that
             have hourly candles.
         use_cache (bool): Whether a saved file that covers a window may be
-            read instead of asking Kalshi.
+            read instead of asking Kalshi. The second try always asks.
 
     Returns:
         tuple[frozenset[str], float]: The markets that got none; and how much
@@ -13702,7 +13707,9 @@ def _fill_minute_candles(hist_client: Any, requests: Sequence[_CandleRequest], u
                      "more for each", len(missing))
         missing = _fill_candle_cache(
             hist_client, [request for request in requests if request.ticker in missing],
-            use_cache, MINUTE_CANDLE_PERIOD_MINUTES)
+            # Never a saved file here: Kalshi answering with no price at all is
+            # saved as an empty one, which would be read back unasked
+            False, MINUTE_CANDLE_PERIOD_MINUTES)
     logging.info("Pair database list: one-minute prices saved for %d of %d markets, in %.0f s",
                  len(requests) - len(missing), len(requests), time.monotonic() - started)
     open_seconds = {request.ticker: request.close_ts - request.open_ts for request in requests}

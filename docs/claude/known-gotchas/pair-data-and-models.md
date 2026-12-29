@@ -267,7 +267,7 @@ Volatility says how much something jumped on the way: contract A's price, contra
 - **A minute with no record is a minute in which nothing changed,** so the last price stands. A quiet hour reads 0.
 - **The hour opens at the hourly price,** which stands until the hour's first one-minute record. A live run therefore needs only that hour's records.
 - **Missing records would look like calm, so they are tested for.** The price after the hour's last record must equal the hourly price at its end (`pair_features.minutes_complete`). When it does not, the database leaves the figure empty and a live run gives the pair no score. Never fill it in.
-- **What the test cannot see:** records missing from an hour whose price ended where it began. In 6,100 real contract-hours checked on 29 December 2026 the two prices never disagreed.
+- **What the test cannot see:** records missing before the last one received, or from an hour whose price ended where it began. So a reply with a record that cannot be read counts as a failed read, in the download and live. In a test build of 363 real pairs (66,234 hourly rows, 29 December 2026) every hour passed the test.
 - **It says something the movements do not.** In 16% of the hours in which a contract A's price moved, it ended where it began (37 real pairs, 29 December 2026).
 
 ## Event types and deciders
@@ -322,7 +322,7 @@ It never reads the hourly rows, so it cannot tell you that they are wrong.
 
 ## Writing the database
 
-`pair_db.write_pair_data` builds a whole database from a list of pairs and two readers, one for candles and one for trades. It judges the pairs, never the market data: it reads no market record and parses no date.
+`pair_db.write_pair_data` builds a whole database from a list of pairs and three readers: hourly candles, one-minute candles and trades. It judges the pairs, never the market data: it reads no market record and parses no date.
 
 ### Which pairs are left out
 
@@ -382,7 +382,7 @@ The same pairs, candles, trades, series listing and last day of data give the sa
 
 ## The list of potential pairs
 
-`backtester.potential_pairs` finds every pair the database could hold and downloads their candles and trades. It shares the backtest's search (`_search_settled_pairs`), so every pairing rule is the same. It differs in these ways:
+`backtester.potential_pairs` finds every pair the database could hold and downloads their hourly candles, one-minute candles and trades. It shares the backtest's search (`_search_settled_pairs`), so every pairing rule is the same. It differs in these ways:
 
 | | The database's list | The backtest's pairs |
 |---|---|---|
@@ -436,7 +436,7 @@ The markets are saved in `backtest_cache/settled_markets_2024-01-01_pair-data-v1
 
 - **The list has no pair,** or no market in it got candles.
 - **More than 5% of its markets got no candles** (`config.PAIR_DATA_MAX_FAILED_SHARE`). On 17 December 2026 it was 22 of 2,292, about 1%. **Open limit:** some markets miss on every run. If those alone ever pass 5%, every rebuild is refused until you raise the share.
-- **The one-minute prices are missing for more than 5% of the time its markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest.
+- **The one-minute prices are missing for more than 5% of the time its markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest. It counts markets that got no one-minute price at all. A market Kalshi answers only in part is not refused: its hours that do not end on the hourly price are left empty, and the build's last log line counts them.
 - **It would keep fewer than 90% of the old file's pairs** (`config.PAIR_DATA_MIN_KEPT_SHARE`). Settled markets only ever join the list, so a sound rebuild keeps about as many or more. If you changed the pairing rules on purpose, move the old file aside and run again.
 - **The old file's pairs cannot be counted** because of an unexpected error.
 - **The writer refuses it.** See [What stops the whole build](#what-stops-the-whole-build).
@@ -818,7 +818,7 @@ The file is read once, its SHA-256 is worked out again on those bytes, and those
 3. The list does not have the series of one of its contracts.
 4. A stated deadline cannot be read, both fall on the same day, or contract A's is not the earlier.
 5. The best prices of its order books were not read.
-6. A read failed that the model needs: either contract's candles, its one-minute prices of the hour (some missing counts as failed), its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
+6. A read failed that the model needs: either contract's candles, its one-minute prices of the hour (not ending on the hourly price counts as failed), its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
 7. Either contract has no current YES ask, one at most 168 hours old.
 8. The quotes moved too far: any of the four asks, or the mid spread, is more than 2 cents (`config.MODEL_MAX_QUOTE_DRIFT`) from the ones the model read, or is missing. The comparison uses the best prices of the books, never the average price the trade would pay.
 9. The forecast is not a finite number.

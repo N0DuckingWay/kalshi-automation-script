@@ -941,9 +941,10 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     when the pairing rules changed on purpose: with no old file there is no
     floor), a list
     that must not be built (_unbuildable_reason, checked before anything is
-    written: no pair, or a candle fill that missed more than
-    config.PAIR_DATA_MAX_FAILED_SHARE of the list's markets), or any other
-    error.
+    written: no pair, a candle fill that missed more than
+    config.PAIR_DATA_MAX_FAILED_SHARE of the list's markets, or one-minute
+    prices missing for more than that share of the time the markets were
+    open), or any other error.
 
     Args:
         hist_client: The signed historical client, for the candle requests
@@ -969,10 +970,11 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     # Read when called, so tests can point it at their own folder
     out = config.PAIR_DATA_FILE
     reads = ("the settled markets (from the cache when it holds them), their hourly "
-             "candles and trades (from their caches, filled first)" if use_cache else
+             "candles, one-minute prices and trades (from their caches, filled first)"
+             if use_cache else
              "the settled markets (put together again in full: --no-cache), their hourly "
-             "candles (fetched again into the candle cache) and their trades (from the "
-             "trades cache, filled first)")
+             "candles and one-minute prices (fetched again into their caches) and their "
+             "trades (from the trades cache, filled first)")
     started = time.monotonic()
     try:
         # The old file's pair count and the fewest the new one must keep
@@ -991,8 +993,9 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
                  "leaves the old file as it was; %s", out, PAIR_DATA_START_DATE, reads, floor)
     try:
         # The writer reads only what it is handed, so the list comes first:
-        # every potential pair, with its markets' candles and trades already
-        # in their caches, so the build itself never asks Kalshi
+        # every potential pair, with its markets' candles (hourly and
+        # one-minute) and trades already in their caches, so the build itself
+        # never asks Kalshi
         listed = potential_pairs(hist_client, live_client, use_cache=use_cache,
                                  latest_data=latest_data)
         reason = _unbuildable_reason(listed)
@@ -1001,7 +1004,7 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
                             "unchanged", reason)
             return None
         # The whole database, written beside the old one and swapped in
-        # only once complete, from exactly the list's five fields, and only
+        # only once complete, from exactly what the list holds, and only
         # when it keeps at least the floor worked out above
         summary = write_pair_data(listed.pairs, listed.candles_for,
                                   trades_for=listed.trades_for,
@@ -2734,8 +2737,9 @@ def _build_parser() -> argparse.ArgumentParser:
              f"{PAIR_DATA_START_DATE}, config.PAIR_DATA_START_DATE, hour by hour), which "
              "every full run otherwise does after reading Kalshi's series listing and "
              "before the sweep. The rebuild reads those settled markets (from the cache "
-             "when it holds them), fills the candle cache for them and writes the file; "
-             "the first one takes longest. A failed rebuild is one WARNING, leaves the old "
+             "when it holds them), downloads the hourly and one-minute prices "
+             "and the trades not saved yet, and writes the file; the first one takes "
+             "longest. A failed rebuild is one WARNING, leaves the old "
              "file as it was, and the backtest goes on",
     )
     pair_data.add_argument(

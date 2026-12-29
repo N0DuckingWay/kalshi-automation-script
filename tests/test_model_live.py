@@ -1827,9 +1827,13 @@ class TestOneMinutePrices:
         row, _calls = self._build(monkeypatch, ("a_yes_ask",), {})
         pair = _candidate(_market_of(a), _market_of(b), top_asks=row.row_quotes)
         candles = {leg.ticker: _fixture_candles(leg) for leg in (a, b)}
+        build_row = model_live.build_row
         for minutes, reason in (({}, None), ({b.ticker: None}, model_live.MINUTES_UNREAD)):
             minute_calls = []
             _stub_reads(monkeypatch, candles, minutes=minutes, minute_calls=minute_calls)
+            read_before_scoring = []
+            monkeypatch.setattr(model_live, "build_row", lambda *args, **kwargs: (
+                read_before_scoring.append(len(minute_calls)) or build_row(*args, **kwargs)))
             caplog.clear()
             # Two pairs of the same two markets: each market is asked for once
             got, report = model_live.score_pairs(
@@ -1837,6 +1841,8 @@ class TestOneMinutePrices:
                 now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC),
                 series_categories={leg.series: (leg.category, leg.tags) for leg in (a, b)})
             assert sorted(call[0] for call in minute_calls) == sorted(candles)
+            # Both were read before the first pair was scored, several at a time
+            assert read_before_scoring == [2, 2]
             if reason is None:
                 assert all(p.model_p is not None for p in got) and report.not_scored == ()
                 continue

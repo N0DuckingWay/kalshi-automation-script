@@ -1264,7 +1264,8 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
     - both contracts' candles were read (each market once per run, through
       reads, config.MODEL_SCORE_READ_WORKERS at a time, only for the pairs
       that passed the tests above), and so were their one-minute candles
-      (whole, with none missing), their trades and the candles of the
+      (which must end on the hourly price, pair_features.minutes_complete),
+      their trades and the candles of the
       contracts at later deadlines when the model reads columns made from them;
     - each contract has a current YES ask in its row (one no older than
       config.PAIR_FEATURE_MAX_CARRY_HOURS);

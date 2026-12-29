@@ -1713,7 +1713,7 @@ PAIR_FEATURE_MAX_CARRY_HOURS = 168
 # $0.01 floor and caps at CANDLE_NO_ASK_CEILING, the same value as the top
 # here. tests/test_pair_features.py checks that each matches this pair
 PAIR_FEATURE_QUOTE_RANGE: tuple[float, float] = (0.01, 0.99)
-# How many contracts' candles and trades the pair database's writer
+# How many contracts' candles (hourly and one-minute) and trades the pair database's writer
 # (pair_db.write_pair_data) holds at once: 64. The contract used longest ago is
 # dropped first, so the writer never holds every market's, and each contract's
 # are read once while it stays held. A contract at a later deadline than a pair's
@@ -1742,7 +1742,13 @@ PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 # either endpoint, or no candle in its window); should misses of that second
 # kind ever pass this share, every rebuild is refused until it is raised.
 # The real rebuild of 17 December 2026 got no candles for 22 of its list's
-# 2,292 markets (about 1%), well inside this share
+# 2,292 markets (about 1%), well inside this share.
+# The same share caps the one-minute prices that may be missing, there
+# counted by how long the markets without any were open and not by market
+# (backtester._fill_minute_candles), because a long-lived market fills more
+# hourly rows. It cannot see a market Kalshi answers only in part: such hours
+# are found one by one (pair_features.minutes_complete), left empty, and
+# counted in the writer's last log line
 PAIR_DATA_MAX_FAILED_SHARE = 0.05
 # The smallest share of the old pair database's pairs a rebuild must keep:
 # 0.90, 90%. backtest._refresh_pair_data counts the pairs the old file holds

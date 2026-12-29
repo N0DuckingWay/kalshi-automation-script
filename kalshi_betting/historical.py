@@ -7288,7 +7288,9 @@ def fetch_candlesticks(
 
     With period_minutes=MINUTE_CANDLE_PERIOD_MINUTES it fetches the market's
     one-minute candles instead, by the same requests and the same
-    all-or-nothing rule. They are the pair database's alone
+    all-or-nothing rule, and there a record that cannot be read counts as a
+    failure too: hourly, it is left out with one WARNING, but a lost minute
+    would read as one in which nothing changed. They are the pair database's alone
     (backtester.potential_pairs), so each keeps only the six fields
     pair_features.leg_history reads (_RECENT_CANDLE_KEYS), and they are cached
     in a folder and under a fields version of their own
@@ -7359,7 +7361,8 @@ def fetch_candlesticks(
             - "open_interest" (float | None): Open interest at the hour's end;
               None when not readable.
             Returns an empty list on API failure, including a failure of any
-            one request of a paged window.
+            one request of a paged window, and when a one-minute record cannot
+            be read.
     """
     minutes = period_minutes == MINUTE_CANDLE_PERIOD_MINUTES
     folder = _MINUTE_CANDLES_DIR if minutes else _CANDLES_DIR
@@ -7412,6 +7415,10 @@ def fetch_candlesticks(
             # otherwise cached as if it were complete with no visible signal.
             logging.warning("%s: dropped %d/%d malformed %s", ticker, dropped, raw_count,
                             "one-minute candles" if minutes else "candles")
+        if minutes and dropped:
+            # A lost minute would read as one in which nothing changed, so the
+            # market counts as not downloaded, as after a failed request
+            return []
         if minutes:
             # The pair database reads these six fields; a market can have
             # tens of thousands of minutes, and the rest would only fill the disk
@@ -7505,7 +7512,8 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
             pair_features.leg_history, which keeps only a bid above $0 and below $1;
             [] if no candles: a quiet market has hours, and minutes, with no candle). None, with one
             WARNING, when any request fails or an end time is not an integer: the earlier
-            days are then unknown.
+            days are then unknown. None too when a one-minute candle cannot be read; an
+            hourly one is left out, with one WARNING.
     """
     series = series_ticker(event_ticker if isinstance(event_ticker, str) else "")
     progress = {"request": 0}
@@ -7528,6 +7536,9 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
         return None
     if dropped:
         logging.warning("%s: dropped %d/%d malformed candles", ticker, dropped, raw_count)
+        if period_minutes == MINUTE_CANDLE_PERIOD_MINUTES:
+            # A lost minute would read as one in which nothing changed
+            return None
     # Keep the six keys the pair database reads (live selling reads three of
     # them: the end time and the two asks; live model scoring reads all six
     # through pair_features.leg_history); the rest of the hourly record

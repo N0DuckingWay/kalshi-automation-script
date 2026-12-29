@@ -1571,7 +1571,10 @@ def minutes_complete(hourly: LegHistory, minutes: LegHistory, moments: np.ndarra
     the hour's last one-minute candle must be the price at the hour's end.
     When it is not, some are missing, and the hour's moves are not known. The
     database's writer counts such hours, and a live run gives the pair no
-    forecast. It cannot tell when the missing minutes end where they began.
+    forecast. It sees only that the candles stop short of the hour's end:
+    ones missing before the last one received go unnoticed, so the readers in
+    historical.py give no candles at all when a request fails or one of them
+    cannot be read.
 
     Args:
         hourly (LegHistory): The contract's hourly candles.

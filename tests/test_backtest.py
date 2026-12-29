@@ -2466,8 +2466,8 @@ class TestRefreshPairData:
         # The first line says what a --no-cache rebuild reads
         [before] = [m for m in caplog.messages if m.startswith("Pair database: rebuilding")]
         assert ("the settled markets (put together again in full: --no-cache), their hourly "
-                "candles (fetched again into the candle cache) and their trades (from the "
-                "trades cache, filled first), then the file") in before
+                "candles and one-minute prices (fetched again into their caches) and their "
+                "trades (from the trades cache, filled first), then the file") in before
         assert "from the cache when it holds them" not in before
 
     def test_the_writer_is_handed_exactly_the_list_s_fields(self, monkeypatch):

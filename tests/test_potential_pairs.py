@@ -1310,6 +1310,9 @@ class TestTheOneMinuteReader:
         [_ten, twenty] = _rain_pair()
         served, listed = self._listed(monkeypatch, minutes={"RAIN20": _candles(twenty)})
         assert sorted(call[0] for call in served.minute_calls) == ["RAIN10", "RAIN10", "RAIN20"]
+        # The second try never reads a saved file: an answer with no price at
+        # all is saved as an empty one, which would be read back unasked
+        assert [call[3] for call in served.minute_calls if call[0] == "RAIN10"] == [True, False]
         assert listed.provenance["minute_fill_failures"] == 1
         # Both were open for the same time
         assert listed.minutes_missing_share == 0.5

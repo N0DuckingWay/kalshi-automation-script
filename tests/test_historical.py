@@ -3627,6 +3627,31 @@ class TestMinuteCandles:
         assert [r.getMessage() for r in caplog.records] == [
             "One-minute candlestick fetch failed for T1: HTTP 404 Injected (request 2 of 3)"]
 
+    def test_a_minute_that_cannot_be_read_is_a_failed_download_and_a_failed_read(
+            self, monkeypatch, caplog):
+        # Left out, it would read as a minute in which nothing changed
+        close = self.OPEN + _HOUR
+        endpoint = _CandleEndpoint(self.OPEN, close, every=self.MINUTE)
+
+        def with_a_bad_minute(client, path, **params):
+            """Answer as Kalshi does, with no bid at one of the minutes."""
+            payload = json.loads(endpoint(client, path, **params).data)
+            payload["candlesticks"][10]["yes_bid"] = None
+            return _raw_resp(payload)
+
+        with caplog.at_level(logging.WARNING):
+            assert self._fetch(monkeypatch, with_a_bad_minute, close) == []
+            assert historical.recent_candles(
+                MagicMock(), "T1", "KXSERIES-26OCT08", self.OPEN, close,
+                period_minutes=historical.MINUTE_CANDLE_PERIOD_MINUTES) is None
+        assert not self.minutes.exists() or not list(self.minutes.iterdir())
+        assert [r.getMessage() for r in caplog.records] == [
+            "T1: dropped 1/61 malformed one-minute candles", "T1: dropped 1/61 malformed candles"]
+        # An hourly read still keeps the rest
+        endpoint.series = list(range(self.OPEN, self.OPEN + 12 * _HOUR + 1, _HOUR))
+        assert len(self._fetch(monkeypatch, with_a_bad_minute, self.OPEN + 12 * _HOUR,
+                               period=60)) == 12
+
     def test_a_live_read_asks_for_minutes_and_saves_nothing(self, monkeypatch):
         end = self.OPEN + _HOUR
         endpoint = _CandleEndpoint(self.OPEN, end, every=self.MINUTE)
