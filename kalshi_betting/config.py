@@ -203,14 +203,10 @@ DEV_PEM_FILE = PROJECT_ROOT / "kalshi_demo_private_key.pem"
 # pair type gets a cap of 0 (pair_size_cap), so it is never sized.
 BUDGET_FRACTION               = 1.0
 
-# Defensive ceiling on strategy.compute_trade's marginal-price descent. That
-# loop re-prices a pair at each candidate contract count and takes the SMALLER
-# of the count it started with and the one Kelly then allows, so the sequence is
-# strictly decreasing and terminates on its own — this cap only exists so a
-# future edit that breaks the decrease invariant surfaces as one WARNING and a
-# skipped pair rather than a hung run. Convergence takes 1-3 passes in
-# practice; 64 strict decreases without settling means a pathological book, and
-# refusing to trade it is the safe answer.
+# The most passes strategy's search for a pair's contract count may take
+# (strategy._halving_search). The search halves the range of counts each pass,
+# so 64 is far more than any range needs. If it were ever reached, the search
+# logs a WARNING and uses the largest count it has checked.
 SIZE_SOLVE_MAX_ITERATIONS     = 64
 
 # Tiered minimum YES ask price difference for time-series pairs, keyed by the
@@ -328,7 +324,9 @@ HELD_PAIR_CLOSE_GAP_SECONDS = 60 * 60
 # day there). A held contract whose partner on another event has paid out
 # counts the days between their two deadlines from the closes only then: a
 # partner that closed earlier or later no longer says how far apart they were.
-# scanner.held_pair_gap_days is its one reader.
+# scanner.closed_on_its_deadline applies it, for a live trim
+# (scanner.held_pair_gap_days) and the backtest's (backtester._lone_gap_days)
+# alike; seller names it in a log line.
 PAID_OUT_CLOSE_MAX_DAYS = 1
 
 # Maximum number of calendar days allowed between the deadlines of the two legs
@@ -1923,7 +1921,7 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 # with no HTTP 429 and no retry. A read Kalshi turns away
 # for its rate limit (HTTP 429) is retried with a pause, as every read-only
 # request is, and a read that still fails leaves its pairs unscored. A run
-# reads them only in model mode (a dev run or a production dry run)
+# reads them only in model mode
 MODEL_SCORE_READ_WORKERS = 4
 
 # ── Model training (model_lab.py) ─────────────────────────────────────────────
@@ -2745,11 +2743,9 @@ MAX_ACTIVE_PRICE_DOLLARS      = 0.9999
 # Tolerance for comparing two contract prices for equality-or-better.
 #
 # Every price in the pipeline is a float parsed from a cent-quantized dollar
-# string, so exact arithmetic on them does not hold: 0.35 - 0.30 evaluates to
-# 0.04999999999999999, and a bare `< 0.05` therefore REJECTS a pair that sits
-# exactly on the documented 5% threshold. Measured over live books: the
-# same-title 5c test rejected 50 of 94 qualifying pairs, the time-series 15c
-# tier 21 of 84, and the 30c tier 15 of 69 (TS-09).
+# string, so exact arithmetic on them does not hold: 0.35 - 0.20 evaluates to
+# 0.14999999999999997, so a bare `< 0.15` would refuse a pair exactly on the
+# 15-cent floor (TS-09).
 #
 # 1e-6 is two orders of magnitude below the FINEST tick any regime uses
 # ($0.0001), so it can only absorb representation noise — never a real price
@@ -3409,11 +3405,12 @@ EXIT_TRADES_NEED_ATTENTION    = 20
 # leaves the retry to the next hourly run (SCHEDULER_RUN_TIMES).
 EXIT_NO_TRADEABLE_SHARDS      = 30
 # No pair bought: the run could not tell which ladders the account already
-# holds, because a held market's ladder could not be identified, or the list
-# of the account's positions was cut short or showed fewer contracts than
-# Kalshi's value of the open positions needs (it may then leave out a held
-# market). It did scan the markets, so the scheduler logs an ERROR but counts
-# the slot as done (a retry would most likely meet the same problem).
+# holds, because a held market's ladder could not be identified, a market was
+# held after the sales that was not held when the run started, or the list of
+# the account's positions was cut short or showed fewer contracts than Kalshi's
+# value of the open positions needs (it may then leave out a held market). It
+# did scan the markets, so the scheduler logs an ERROR but counts the slot as
+# done (a retry would most likely meet the same problem).
 EXIT_TIME_SERIES_SKIPPED      = 40
 # Another live trading run on this machine, or the V2 probe (the order check
 # the user runs by hand), held the run lock (run_lock.py), so this one stopped
@@ -3752,7 +3749,7 @@ WORKER_STILL_RUNNING_SECONDS = 10 * 60
 # phase right after it held the whole window as one list and built two group
 # maps and two candidate-pair lists over it (the two TS-07 measurements below
 # predate SS-1 and describe that shape). This comment is the ONLY place
-# (with the matching CLAUDE.md note) that records historical measurements: the
+# that records historical measurements: the
 # warning itself prints only the running process's own numbers, so it can never
 # quote a figure from some other run. Two runs on a 16 GB host, both over the
 # same 1,089,165-record FIVE-DAY window — the cheapest run the tool supports —
@@ -3811,7 +3808,7 @@ BACKTEST_RECORD_BYTES_ESTIMATE = 2_700
 #
 # The threshold sits in the middle of an enormous measured gap, so its exact
 # value is not load-bearing. Measured 2026-09-17 by streaming the assembled
-# caches on disk (this is the ONLY place, with the matching CLAUDE.md note, that
+# caches on disk (this is the ONLY place that
 # records these figures — the census itself prints only the running process's
 # own numbers, per TS-07):
 #   * settled_markets_2026-05-01_... , written 2026-08-03, i.e. PRE-fix:
@@ -6964,9 +6961,9 @@ def check_model_pin(pin) -> str | None:
     may not load, or may forecast differently. The checks run in that order
     and the first that fails is named. Standard library only. Its callers
     are model_lab's --show-pins, model_live.load_pinned_model, which
-    loads a model file only once this check passes (main.py loads one in a
-    dev run or a production dry run in model mode), and the defaults
-    server, which refuses to save, trade or dry-run settings with a model
+    loads a model file only once this check passes (main.py loads one in
+    every run in model mode, real-money and scheduled runs included), and the
+    defaults server, which refuses to save, trade or dry-run settings with a model
     whose file fails it, and also calls it for each file its Model menu
     would offer, for the proposal's own model on each trading page in model
     mode, and for the saved model on each Scheduler tab load.
@@ -7160,8 +7157,7 @@ def quotes_held(row, live) -> bool:
     pairs to buy or add to (model_live.score_pairs), which hands it the
     model row's four asks and the tops of the order books enrichment read
     (scanner.CandidatePair.top_asks) and gives a pair the model's chance
-    only when it passes (in a dev run or a production dry run in model
-    mode). It lives here, beside the k rule, so both share it
+    only when it passes. It lives here, beside the k rule, so both share it
     without new imports.
 
     Args:

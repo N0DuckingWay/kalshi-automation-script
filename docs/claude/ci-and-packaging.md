@@ -83,20 +83,10 @@ An edit to a document or a comment can fail the suite. `tests/claude_docs.py` re
 |---|---|
 | `tests/test_claude_docs.py` | Root `CLAUDE.md`: under 200 lines and at most 40,000 bytes, an index that names every notes file, and no notes file loaded with every request. README, `CLAUDE.md` and every page under `docs/`: `##` sections with no level skipped, no line over 1,500 characters outside code, and links that work |
 | `tests/test_rebalance_docs.py` | The first-run order for rebalancing, in the notes and in the guide's "Turn on live rebalancing": its log words and settings count |
-| `tests/test_backtest.py` | The list of flags `--dashboard-only` refuses, in three documents |
-| `tests/test_new_models.py` | The "You changed / What is trained again" table in the backtest guide |
+| `tests/test_backtest_docs.py` | The list of flags `--dashboard-only` refuses, in three documents, and the "You changed / What is trained again" table in the backtest guide |
 | `tests/test_v2_probe.py` | The probe's own header, help and closing line |
 
-**Two gaps.** CI's document job runs only files named `tests/test_*_docs.py`. `tests/test_new_models.py` and `tests/test_backtest.py` read documents under other names, so a pull request that edits only documents does not run them, and `main` fails right after the merge instead. `TestDocumentTestsAreNamedForIt` in `tests/test_ci_parts.py` is meant to catch such files, but it does not see these two.
-
-Run them by hand after you edit `docs/guide/backtest.md`, `docs/claude/run-commands.md` or `docs/claude/module-map/backtest-modules.md`:
-
-```bash
-python3 -m pytest tests/test_backtest.py -k every_list_of_the_run_flags
-python3 -m pytest tests/test_new_models.py
-```
-
-Put a new test that reads a Markdown file in a file named `test_*_docs.py`.
+**Name such a test for the documents.** CI's document job runs only files named `tests/test_*_docs.py`. A test that reads a Markdown file under another name would not run on a pull request that edits only documents, and `main` would fail right after the merge. Put it in a file with such a name. `TestDocumentTestsAreNamedForIt` in `tests/test_ci_parts.py` fails when another test file reads one through `tests/claude_docs.py`, or names a path into `docs/`, `README.md` or `CLAUDE.md` in its code.
 
 ## Claude on GitHub
 
@@ -210,7 +200,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 
 | File | Covers |
 |---|---|
-| `test_backtest.py` | The command line, the order of a run, rebuilding from the saved run, and the documents' flag lists |
+| `test_backtest.py` | The command line, the order of a run, and rebuilding from the saved run |
 | `test_backtester.py` | The simulation: pairs, entries, sizing, sales, trims and every menu's runs |
 | `test_historical.py` | Downloading and caching settled markets, candles and events |
 | `test_market_details.py` | Saved market details and trades, their checks, and scheduled closes |
@@ -264,6 +254,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 | `test_ci_parts.py` | The size gate, the four parts and the names of the document tests |
 | `test_claude_docs.py` | The size and index of `CLAUDE.md` |
 | `test_rebalance_docs.py` | The written steps for turning on rebalancing |
+| `test_backtest_docs.py` | The documents' lists of backtest flags and of training settings |
 | `test_packaging.py` | Package discovery and the model libraries |
 
 ### Shared test data

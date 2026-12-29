@@ -7356,7 +7356,8 @@ class _App:
         """
         Start one live trading run: main.py in production, as its own process in a new session.
 
-        The one place the server starts a process. It makes the run's folder
+        With _start_scheduler, one of the two places the server starts a
+        process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
         `python -m kalshi_betting.main --mode prod` with all eighteen toggles as

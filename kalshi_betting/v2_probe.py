@@ -151,11 +151,11 @@ Notes:
     re-read on the live schedule while it reads flat or unreadable, and
     lookup-failed, position-open and genuinely-flat are three distinct printed
     outcomes (DR-60). Four other branches in that state still read the account
-    once or not at all: two in _step_unfillable_ask, and the submission-error handlers
-    of both mapping steps for any error but the kill response below
-    (_step_yes_close's handlers do re-read). They are
-    recorded residuals, listed in CLAUDE.md's DR-60 bullet, so none of this is
-    a module-wide guarantee.
+    once or not at all: three in _step_unfillable_ask, and the NO buy's handler
+    for any error but the kill response below (_step_yes_close's handlers do
+    re-read). They are known limits, listed under DR-60 in
+    docs/claude/known-gotchas/orders-and-v2.md, so none of this is a
+    module-wide guarantee.
 
     THE KILL RESPONSE. The exchange answers a fill-or-kill that cannot fill in
     full with an HTTP 409 error whose body carries the code
@@ -852,8 +852,9 @@ def _recheck_and_report_position(
     already argues an unreadable 2xx body is not proof it was killed);
     `_step_unfillable_ask`'s `not killed` branch, the direct sibling of DR-20's
     new one, which names the counts and FAILs but decides its account report
-    from a single un-refreshed read and never says FLATTEN; and both mapping steps'
-    post-submission EXCEPTION handlers, which likewise decide from a single
+    from a single un-refreshed read and never says FLATTEN; and the
+    post-submission EXCEPTION handlers of `_step_unfillable_ask` and of the NO
+    buy (`_step_no_mapping`), which likewise decide from a single
     un-refreshed read for any error other than the exchange's kill response
     (that one goes through _position_after_kill). Widening to them is a
     separate change, and the word

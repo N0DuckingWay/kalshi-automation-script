@@ -35,6 +35,14 @@ from tests import ci_parts
 
 _ROOT = Path(__file__).resolve().parent.parent
 _WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
+# How a test file reads the project's Markdown files: through the helper that
+# reads the notes, by a path written as one string (from the root, or from
+# docs/), or by a path built from parts that start at "docs". Any other name
+# ending in .md is left alone, since tests also write reports of their own
+_READS_DOCUMENTS = re.compile(
+    r"import claude_docs"
+    r"|[\"'](?:(?:docs|guide|claude)/[\w/.-]+|README|CLAUDE)\.md[\"']"
+    r"|[\"']docs[\"']\s*[/,)]")
 
 
 def _report(part: int, finished: list[str], collected=("a", "b"), parts: int = 2) -> dict:
@@ -321,12 +329,23 @@ class TestDocumentTestsAreNamedForIt:
             encoding="utf-8")
         assert list((_ROOT / "tests").glob("test_*_docs.py"))
 
+    @pytest.mark.parametrize("line, reads", [
+        ("from . import claude_docs", True),
+        ('(_ROOT / "README.md").read_text()', True),
+        ('cls._lines("docs/guide/live-trading.md")', True),
+        ('"notes", ["guide/backtest.md", "claude/run-commands.md"]', True),
+        ('(_HERE.parent / "docs" / "guide" / "backtest.md").read_text()', True),
+        ('_HERE.parent.joinpath("docs", "guide", "backtest.md")', True),
+        # A report the test wrote itself, and a comment that names a document
+        ('(folder / "report.md").read_text()', False),
+        ("# docs/claude/known-gotchas/orders-and-v2.md explains it", False),
+    ])
+    def test_each_way_of_reading_a_document_is_seen(self, line, reads):
+        assert bool(_READS_DOCUMENTS.search(line)) is reads
+
     def test_no_other_test_file_reads_the_documents(self):
-        # The helper that reads the notes, or a path into the guide, the notes
-        # or the root's own Markdown files, written as a string by itself
-        reads = re.compile(r"import claude_docs|[\"'](?:docs/[\w/.-]+|README|CLAUDE)\.md[\"']")
         named = {p.name for p in (_ROOT / "tests").glob("test_*_docs.py")}
         others = [p for p in (_ROOT / "tests").glob("test_*.py")
                   if p.name not in named and p != Path(__file__).resolve()]
-        wrong = [p.name for p in others if reads.search(p.read_text(encoding="utf-8"))]
+        wrong = [p.name for p in others if _READS_DOCUMENTS.search(p.read_text(encoding="utf-8"))]
         assert not wrong, f"move the tests that read Markdown to a tests/test_*_docs.py: {wrong}"
