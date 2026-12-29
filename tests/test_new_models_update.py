@@ -498,17 +498,19 @@ def test_a_bad_forecast_changes_no_trade(folder, full_run, monkeypatch, command)
     One saved forecast that went bad on disk never reaches the results, whichever command runs next.
 
     Nothing about the random forest changed, so training has no other reason to
-    make its forecasts again. The forecast is of an hour the model bought at, and
-    without that purchase it has one trade fewer: for some others it buys
-    another pair in its place, so the trades are compared as well as counted.
+    make its forecasts again. The forecast is the one its first purchase was made
+    on, now so low that the model would not make it. The purchase is read from the
+    run, never named here: which pairs a model buys changes with its input columns.
     """
     right = _bought(full_run.inputs["sweep"].models)
-    pair = ("KXFIXCRY-021-R1", "KXFIXCRY-021-R2")
-    assert pair in [trade[:2] for trade in right]
+    ticker_a, ticker_b, day = right[0]
+    # The backtest buys on the forecast of the hour a scheduled run starts at
+    hour = int(config.SCHEDULED_RUN.instant(day).timestamp())
     conn = sqlite3.connect(folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME)
     with conn:
-        assert conn.execute("UPDATE forecasts SET p = 0.25 WHERE kind = 'random_forest' AND "
-                            "ticker_a = ? AND ticker_b = ? AND ts = 1774886400", pair).rowcount == 1
+        assert conn.execute("UPDATE forecasts SET p = 0.01 WHERE kind = 'random_forest' AND "
+                            "ticker_a = ? AND ticker_b = ? AND ts = ?",
+                            (ticker_a, ticker_b, hour)).rowcount == 1
     conn.close()
     fixture.give(monkeypatch, "neural_network")
     if command == "full backtest":
@@ -519,7 +521,7 @@ def test_a_bad_forecast_changes_no_trade(folder, full_run, monkeypatch, command)
     else:
         assert "Neural network" in nm.run(DAY)
         found = _bought(_saved(folder).models)
-    assert len(found) == len(right) and found == right
+    assert found == right
     if command == "new models only":
         assert nm.run(DAY).startswith("No model changed")
 

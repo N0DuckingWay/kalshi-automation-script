@@ -89,7 +89,7 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 | `meta` | Fact about the whole file | A key and a text value |
 | `contracts` | Contract | Titles, category, tags, stated deadline, times, result, fee multiplier |
 | `pairs` | Pair | Its two contracts, pair facts, outcome, first and last hour |
-| `snapshots` | Pair and whole UTC hour | The 62 hourly columns |
+| `snapshots` | Pair and whole UTC hour | The 71 hourly columns |
 | `onehot_columns` | One-hot column | Which category or tag it stands for, on which contract |
 | `pair_onehot` | Pair | 0 or 1 for each category and tag |
 
@@ -109,7 +109,7 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 
 ## What a model may read
 
-**Nothing a model reads may give the outcome away.** `pair_features.model_input_columns` is the list: the 62 hourly columns, the 21 pair facts, then the one-hot columns. The meta table stores that list and `modelling` shows its columns in the same order.
+**Nothing a model reads may give the outcome away.** `pair_features.model_input_columns` is the list: the 71 hourly columns, the 21 pair facts, then the one-hot columns. The meta table stores that list and `modelling` shows its columns in the same order.
 
 These are never on the list:
 
@@ -146,7 +146,9 @@ Three more rules keep the future out of a row:
    - `test_model_wrappers.py::test_every_stored_column_is_read_or_left_out_on_purpose` fails for a column the reshaping step does not read. Adding the name to its `left_out` set passes the test but gives the column to no model.
 10. **Record the training code** with `python3 -m tests.test_training_versions`, then run all the tests.
 11. **Update the counts of columns** in these notes and in `docs/guide/`.
-12. **Run a full backtest.** It rebuilds the database and trains the models again. `--new-models-only` cannot do this, because it does not rebuild the database.
+12. **Run a full backtest.** It rebuilds the database, trains the models again and replays them. `--new-models-only` cannot do this, because it does not rebuild the database.
+    - **For newly trained models alone, two shorter commands are enough:** `python3 -m kalshi_betting.backtest --pair-data-only`, then `python3 -m kalshi_betting.model_lab`. A live run can use the files they make.
+    - **What that leaves out:** the Backtest and Models tabs keep their older results, and `--new-models-only` is refused until the next full backtest.
 13. **If live runs use model mode, save a newly trained model** on the Trading tab. Until then they exit 2.
 
 **Any change to a table, to what a column means, to how it is measured or to an event-type rule needs a new `PAIR_DATA_FORMAT`.** An old file is then refused, not misread. Two things follow:
@@ -243,6 +245,19 @@ Example: A costs 19¢ with 81 days left, B 34¢ with a deadline 12 days later, a
 - **How often it has a value:** in the database of 25 December 2026, 1,825 of 3,337 pairs had a usable later contract. Another 340 had only ones that were too recent.
 - **Live runs must find the same C.** `scanner.same_question_later` applies the finder's own wording, deadline and one-series tests (`tests/test_potential_pairs.py::TestLaterDeadlinesLiveAndStored`). It runs only when the model reads this column. Such a run also keeps every market it fetches (`main._needs_every_market`), because it needs contracts it would never buy.
 - **Open limit:** for contracts on two events, the database lists C only if it closed within 31 days of B, by recorded close. A live run cannot test that, so the two can differ.
+
+### Volatility
+
+Volatility says how much something jumped from one hour to the next: contract A's price, contract B's price, or the gap between them (`a_volatility_1d`, …, `spread_volatility_1m`). A movement cannot say it: a price that goes 40¢, 48¢, 40¢ and one that stays at 40¢ both moved 0.
+
+- **The figure** is the standard deviation of the hour-to-hour moves in the window, in dollars. 0.02 means a usual hour's move was about 2¢ away from the average one. It is not scaled to a day or a year, so the windows compare as they stand.
+- **The windows** are the last day, 7 days and 30 days (`config.PAIR_VOLATILITY_WINDOWS`). The 30-day one is the pair's usual level. There is no 1-hour one: an hour holds a single move, and one number has no spread.
+- **The price is the one behind `gate_mid_spread`,** where a missing bid counts as 1¢. So there is a figure when nobody bids, and it can disagree with the movement columns, which read real bids. The gap is measured hour by hour, never worked out from the two contracts' own figures.
+- **It is empty** when fewer than half of the window's hourly moves are known (`config.PAIR_VOLATILITY_MIN_SHARE`). So a 30-day figure can rest on 15 days.
+- **An hour in which nobody offers YES has no price,** so a move into it, out of it or across it is not counted. A price that stands at 2¢, has no seller for an hour and comes back at 50¢ can read 0 (`tests/test_pair_features.py::TestVolatility`).
+- **Much of it is not trading.** A bid that comes or goes, or an ask that shifts, counts as a move. In real pairs, 70% to 73% of the squared hourly moves came from hours in which the contract did not trade. Never read a high figure as proof of trading, nor as a sign of a market nobody trades: the highest 1-day figures came with more trading than the rest.
+- **Sums are exact,** in whole millionths of a dollar, so a live run, which reads 37 days of candles, gets the database's figure to the last digit however long the contract's history. Keep them whole numbers.
+- **No accuracy test has been run on these columns.**
 
 ## Event types and deciders
 
@@ -534,10 +549,10 @@ Each month's model reads the database's model input columns, and its file holds 
 - **A category, tag, event type or decider column needs at least 5 event groups** (`config.MODEL_MIN_ONEHOT_EVENTS`) among the month's training pairs. A column found on one event alone would tell the model that event's result. Which columns pass can change from month to month.
 - **Empty values** are filled with the column's middle value for all kinds but XGBoost, which reads them as they are. Logit and the neural network also get a "was empty" column for each column with gaps.
 
-**Columns that are always on.** Every model also reads the 23 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
+**Columns that are always on.** Every model also reads the 32 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the volatilities, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
 
 - **No accuracy test has compared models with and without them.** A test of models that read them counts as one more try, never as an earlier try run again. Judge them only on events settled since they were chosen, never on the data they were chosen beside.
-- **They make a live run read more:** each scored contract's trades of the last 7 days, and the later deadlines' candles. See [what a score needs](#when-a-pair-gets-no-score).
+- **They make a live run read more:** each scored contract's trades of the last 7 days, and the later deadlines' candles. The volatilities need nothing more than the candles it reads anyway. See [what a score needs](#when-a-pair-gets-no-score).
 
 ### Calibration
 
@@ -567,7 +582,7 @@ What to know about each switch:
 
 ### Reshaped inputs
 
-With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored columns into the 46 of `config.MODEL_RESHAPED_COLUMNS` (`model_wrappers.ReshapedInputs`), and reads the 23 always-on columns as they are. The step is saved inside the model's file, so the tests, the replays and live runs all hand over the same stored columns.
+With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored columns into the 46 of `config.MODEL_RESHAPED_COLUMNS` (`model_wrappers.ReshapedInputs`), and reads the 32 always-on columns as they are. The step is saved inside the model's file, so the tests, the replays and live runs all hand over the same stored columns.
 
 - **No accuracy test has compared the two forms.** The user turned it on on 26 December 2026. `False` goes back to the stored columns.
 - **Why it exists:** nobody was bidding for contract A in 12.2% of the hours a final model learned from, and filling the gap with a middle value gives those hours an ordinary bid. The stored columns also repeat each other: 15 price columns hold 5 separate facts. (Database of 25 December 2026, 199,802 hours of 2,481 pairs.)
@@ -998,7 +1013,7 @@ Some settings change the results of models that learned nothing new. The saved f
 
 **A new setting of the first kind must be added** to `model_lab._PREDICTIONS_META_SETTINGS` and `new_models._SHARED_SETTINGS`. Otherwise an update sees the difference only after it has trained.
 
-**Known limit: it cannot see a change in how the pair database's numbers are worked out.** Those are `PAIR_NET_BUYING_MIN_TRADES`, `PAIR_PACE_MIN_DAYS`, `PAIR_FEATURE_MAX_CARRY_HOURS`, `PAIR_FEATURE_QUOTE_RANGE` and the code of `pair_features.py`, `event_types.py` and `pair_db.py`. An update never builds the database again. After such a change, raise `PAIR_DATA_FORMAT` or run a full backtest by hand.
+**Known limit: it cannot see a change in how the pair database's numbers are worked out.** Those are `PAIR_NET_BUYING_MIN_TRADES`, `PAIR_VOLATILITY_MIN_SHARE`, `PAIR_PACE_MIN_DAYS`, `PAIR_FEATURE_MAX_CARRY_HOURS`, `PAIR_FEATURE_QUOTE_RANGE` and the code of `pair_features.py`, `event_types.py` and `pair_db.py`. An update never builds the database again. After such a change, raise `PAIR_DATA_FORMAT` or run a full backtest by hand.
 
 ### A wrong number in the pair database
 

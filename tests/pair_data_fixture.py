@@ -47,6 +47,8 @@ Purpose:
     168-hour limit; the spreads, cost, fee (config.fee_per_pair_approx at
     each contract's fee multiplier) and break-even follow from the quotes;
     a net buying sums the contract's trades in its 7-day window (at least 5);
+    a volatility is the standard deviation of the hour-to-hour moves in its
+    window, of which at least half must be known;
     no contract asks a question at a third deadline, so
     gap_over_neighbour_pace is always empty;
     both mid spreads come from config.time_series_mid_spread; a movement is
@@ -83,10 +85,12 @@ Notes:
     float rounding (0.06999999999999999); compare them with pytest.approx.
 """
 import json
+import math
 import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 from kalshi_betting import config, event_types, pair_db, pair_features, scanner
@@ -553,6 +557,36 @@ def _net_buying(contract: Contract, hour: int) -> float | None:
     return (yes - no) / (yes + no)
 
 
+def _volatility(contracts: tuple[Contract, ...], hour: int, seconds: int) -> float | None:
+    """
+    How much a price, or the gap between two, jumped from hour to hour up to an hour.
+
+    Args:
+        contracts (tuple[Contract, ...]): One contract for its price; contract A
+            then contract B for the gap, B's price minus A's.
+        hour (int): The window's end, Unix seconds (included).
+        seconds (int): The window's length.
+
+    Returns:
+        float | None: The standard deviation of the moves from each whole hour to
+            the next, in dollars; None when fewer than half of them are known.
+    """
+    readings = []
+    for moment in range(hour - seconds, hour + 1, _HOUR):
+        quotes = [_quote(contract, moment) for contract in contracts]
+        # Halfway between the YES ask and 1 minus the stored NO ask, so a missing
+        # bid counts as 1 cent
+        prices = [None if q is None else (q.yes_ask + 1 - q.no_ask) / 2 for q in quotes]
+        readings.append(prices[0] if len(prices) == 1 else _difference(prices[1], prices[0]))
+    # In whole millionths of a dollar, so the sums below are exact
+    moves = [round((now - then) * 1_000_000) for then, now in pairwise(readings)
+             if now is not None and then is not None]
+    count = len(moves)
+    if count * 2 < seconds // _HOUR:
+        return None
+    return math.sqrt(count * sum(m * m for m in moves) - sum(moves) ** 2) / count / 1_000_000
+
+
 def _deadline_ts(day: date) -> int:
     """
     The instant this file measures hours to a stated deadline to: 00:00 UTC
@@ -661,6 +695,10 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
         row["net_buying_diff_1w"] = _difference(row["b_net_buying_1w"], row["a_net_buying_1w"])
         # No contract here asks a pair's question at a deadline after its B's
         row["gap_over_neighbour_pace"] = None
+        for name, contracts in (("a", (a,)), ("b", (b,)), ("spread", (a, b))):
+            for suffix in config.PAIR_VOLATILITY_WINDOWS:
+                row[f"{name}_volatility_{suffix}"] = _volatility(
+                    contracts, hour, dict(config.PAIR_FEATURE_WINDOWS)[suffix])
         row["a_hours_to_deadline"] = (_deadline_ts(a.stated_deadline) - hour) / _HOUR
         row["b_hours_to_deadline"] = (_deadline_ts(b.stated_deadline) - hour) / _HOUR
         row["buyable"] = int(

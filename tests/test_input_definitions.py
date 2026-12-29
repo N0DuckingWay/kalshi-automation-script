@@ -14,8 +14,8 @@ Dependencies:
     pair_features, and the made-up stored rows of tests/test_model_wrappers.py.
 
 Notes:
-    Offline. The formulas behind the columns handed on as stored (net buying
-    and the neighbours' pace) are worked out by hand in
+    Offline. The formulas behind the columns handed on as stored (net buying,
+    the neighbours' pace and the volatilities) are worked out by hand in
     tests/test_pair_features.py.
 """
 import numpy as np

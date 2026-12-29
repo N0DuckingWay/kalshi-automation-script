@@ -32,6 +32,8 @@ _PERIODS = {"1h": ("the last hour", "an hour ago"), "1d": ("the last day", "a da
             "longest": ("the longest time known, up to 30 days", "at its start")}
 _LOG = "Counted so that going from 10 to 100 is about as big a step as from 100 to 1,000."
 _YES_NO = "1 = yes, 0 = no."
+# Kalshi's price records store no offer to buy YES as this much (pair_features' gate_mid)
+_CENT = f"{round(100 * (1 - config.PAIR_FEATURE_QUOTE_RANGE[1]))} cent"
 
 
 def _single_columns() -> dict[str, tuple[str, str]]:
@@ -44,14 +46,12 @@ def _single_columns() -> dict[str, tuple[str, str]]:
     least = config.MODEL_RESHAPE_LEAST_PRICE
     kept = f"kept between {least:.1%} and {1 - least:.1%}"
     pull = config.MODEL_RESHAPE_SCORE_PULL
-    # Kalshi's price records store no offer to buy YES as this much (pair_features' gate_mid)
-    cent = f"{round(100 * (1 - config.PAIR_FEATURE_QUOTE_RANGE[1]))} cent"
     return {
         "price_odds": (
             "The chance that the pair pays, going by Kalshi's prices. 0 means 50%, above 0 more. "
             "Stretched near 0% and 100%, where a small move means more.",
             "ln(c ÷ (1 − c)), where c = 1 − (price of B − price of A), a missing bid counting as "
-            f"{cent}, {kept}"),
+            f"{_CENT}, {kept}"),
         "a_price_odds": (
             f"The price of {_A}: the market's chance that the event happens by the first deadline. "
             "0 means 50%, above 0 more. Stretched near 0% and 100%.",
@@ -62,7 +62,7 @@ def _single_columns() -> dict[str, tuple[str, str]]:
             "equally likely on every day left. Above 0: the days between the two deadlines are "
             "priced as unusually likely.",
             "(B − A) − [1 − (1 − A)^(1 + time between the deadlines ÷ time to A's) − A], where A "
-            f"and B are the prices, a missing bid counts as {cent} in B − A and as $0 in the rest, "
+            f"and B are the prices, a missing bid counts as {_CENT} in B − A and as $0 in the rest, "
             f"and A's time counts as at least {config.MODEL_RESHAPE_LEAST_HOURS} hours"),
         "gap_days": ("How many days apart the two deadlines are.", ""),
         "b_turnover": (
@@ -99,7 +99,7 @@ def _single_columns() -> dict[str, tuple[str, str]]:
             "between the two deadlines are priced as likelier than the days before and after.",
             "(B − A) − (1 − A) × (1 − e^(−pace × days between the deadlines)), where pace is the "
             "average of −ln(1 − A) ÷ (days to A's deadline) and ln((1 − B) ÷ (1 − C)) ÷ (days from "
-            f"B's deadline to C's), the second at least 0, and a missing bid counts as {cent}"),
+            f"B's deadline to C's), the second at least 0, and a missing bid counts as {_CENT}"),
         "open_interest_diff_pct": (
             "Which contract people hold more of. Above 0: the later one (B); below 0: the earlier "
             "one (A). 200 means only B is held, −200 only A.",
@@ -189,6 +189,28 @@ def _period_columns() -> dict[str, tuple[str, str]]:
     return told
 
 
+def _volatility_columns() -> dict[str, tuple[str, str]]:
+    """
+    Define the columns that say how much a price jumped from one hour to the next.
+
+    Returns:
+        dict[str, tuple[str, str]]: As DEFINITIONS.
+    """
+    told = {}
+    for start, what, price in (
+            ("a", f"the price of {_A}", "p is the price of A"),
+            ("b", f"the price of {_B}", "p is the price of B"),
+            ("spread", "the price gap between the two contracts", "p = price of B − price of A")):
+        for end in config.PAIR_VOLATILITY_WINDOWS:
+            told[f"{start}_volatility_{end}"] = (
+                f"How much {what} jumped from one hour to the next over {_PERIODS[end][0]}, in "
+                "dollars. 0 means no jumps. An offer that comes or goes counts as a jump too, so it "
+                "can be high with no trades at all.",
+                f"√(the average of (m − the average m)²), where m is each hour's move in p, {price}, "
+                f"and a missing bid counts as {_CENT}")
+    return told
+
+
 def _event_columns() -> dict[str, tuple[str, str]]:
     """
     Define the yes-or-no columns that say what the question is about and who decides it.
@@ -209,4 +231,4 @@ def _event_columns() -> dict[str, tuple[str, str]]:
 # Column name -> (what it is, its formula or "" where the words say it all)
 DEFINITIONS: dict[str, tuple[str, str]] = {
     **_single_columns(), **_contract_columns("a", _A), **_contract_columns("b", _B),
-    **_period_columns(), **_event_columns()}
+    **_period_columns(), **_volatility_columns(), **_event_columns()}
