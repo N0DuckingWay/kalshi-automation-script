@@ -1,58 +1,205 @@
-# Known Gotchas — pair choice, the shared ranking and K by days
+# Pair choice, the shared ranking and K by days
 
-Written for these notes on 2026-12-23, with the change that added them; it was not moved from the project's `CLAUDE.md`. Each paragraph is one line: find one with `grep -n`, then read that line by number.
+How the bot picks between several pairs on one question, how the backtest ranks pairs, and how K by days gives a pair a k measured for the days between its two deadlines. **Both live settings size or pick real trades, and both are off as shipped.** The steps for a person are in the guide: [the settings](../../guide/live-trading.md#the-eighteen-settings) and [the Trading tab's menus](../../guide/live-trading.md#the-trading-tabs-dropdown-bar).
 
-In this file:
+## In this file
 
-- Why it exists: live runs and the backtest picked different pairs from the same prices.
-- The one score both rank by, `config.expected_monthly_return`.
-- The backtest's ranking: `--rank-by`, and the two replays of the saved live settings side by side.
-- "Pair choice", the live setting: "Widest gap" or "Highest expected return".
-- What still differs between the two paths at "Highest expected return".
-- A settled market with no scheduled close can mislead the backtest's ranking.
-- K by days: a k for each group of days between a pair's two deadlines.
-- How the backtest measures it without hindsight, and what it compares.
-- The days between two deadlines are counted one way, and handed to every reader of a k.
-- "K by days", the live setting: what it needs, what it refuses, and what gives a pair no k.
-- Its flags, the Trading tab and the Backtest tab's filter bar.
-- The red warnings before a change that can sell held pairs.
-- Changing a rule its values were measured with, and undoing either setting.
-- Residuals.
+- [One score for live runs and the backtest](#one-score-for-live-runs-and-the-backtest)
+- [How the backtest ranks pairs](#how-the-backtest-ranks-pairs)
+- [Pair choice, the live setting](#pair-choice-the-live-setting)
+- [Where live runs and the backtest still pick differently](#where-live-runs-and-the-backtest-still-pick-differently)
+- [K by days](#k-by-days)
+- [How the backtest measures K by days](#how-the-backtest-measures-k-by-days)
+- [Counting the days between two deadlines](#counting-the-days-between-two-deadlines)
+- [K by days, the live setting](#k-by-days-the-live-setting)
+- [K by days on the pages](#k-by-days-on-the-pages)
+- [Warnings before a change that can sell held pairs](#warnings-before-a-change-that-can-sell-held-pairs)
+- [Changing a measured rule, and undoing either setting](#changing-a-measured-rule-and-undoing-either-setting)
+- [Known limits](#known-limits)
 
-**Why it exists.** One question can offer several pairs at once ("by March", "by June", "by July"), and a run opens at most one of them. Until this change a live run kept only the question's widest pair (the largest `pB − pA`, before any size was worked out) and bought its sized trades in order of what each earns if it wins; the backtest weighed every pair of a question and ranked each Monday's by a different figure. So the two could buy different pairs from the same prices, and a backtest did not measure the live rule. Now both can rank by one score. The backtest does so by default; a live run does once "Pair choice" is switched to "Highest expected return". Both live settings below start off, so nothing a live run buys, adds to, trims or sells changes until one is saved on (or given as a flag for one run).
+## One score for live runs and the backtest
 
-**The one score, `config.expected_monthly_return(profit_prob, price_sum, fee, days_to_close)`.** `(profit_prob ÷ (price_sum + fee) − 1) × 30 ÷ max(1, days_to_close)`: what a pair is expected to earn on the money it puts at risk, per 30 days. `profit_prob` is the chance the pair is sized with (1 − k × mid spread, at whichever k applies, or the model's own chance in model mode); `fee` is `fee_per_pair_approx` with each contract's own fee multiplier; `days_to_close` runs to the later contract's close. It is above zero exactly when Kelly's share before any cap is (`tests/test_config.py::TestExpectedMonthlyReturn`), so ranking by it never moves a pair in or out of the tradeable set. Two callers: `strategy.compute_trade`, which stores it as `TradeSpec.expected_monthly_return` from the final average prices at the sized count, and the backtest's `_simulate_at_discount`. A trade shrunk later to fit the cash keeps its score, and equal scores keep the order they came in. The reported `profit_ratio` and `monthly_profit_ratio` are unchanged: they say what a win earns, not what is expected.
+One question can offer several pairs at once ("by March", "by June", "by July"), and a run opens at most one of them. **`config.expected_monthly_return` is the only expected-return score, on both paths.** If each path had its own, a backtest would not measure the live rule.
 
-**The backtest's ranking (`backtest.py --rank-by expected|win-profit`).** `config.RANK_BY_DEFAULT` is `expected`. `win-profit` is the ranking every earlier backtest used (profit if it wins, on the contracts' cost, per 30 days), kept so an old result can be made again. The choice is handed to every simulation as an argument, never read from `config` by one, because the page's Rebalance, Sell and "Skip if closing within" menus are simulated in processes of their own. It is recorded as `rank_by` on `BacktestSweep`, `SweepPoint`, `ModelResults` and each menu's family, and named in the log ("Pair ranking (backtest): …"), on the backtest page and on the Models page. A page build that stopped partway is picked up only by a build with the same ranking. Figures recorded elsewhere in these notes before 2026-12-23 were made under `win-profit`.
+The score is what a pair is expected to earn on the money at risk, per 30 days:
 
-**The two rankings side by side (`BacktestSweep.ranking_replays`).** Every full backtest also replays the saved live settings twice on the same pairs and days, once under each ranking, and the page shows the two results in one table (`dashboard._section_ranking_replays`). The pairs the saved settings exclude by category or tag are dropped BEFORE the replays (`backtester._live_tradeable_entries`, the live rule `main._market_exclusion` applied to either leg), so no cash is spent on a pair a live run would refuse; the filter bar instead drops a finished run's trades. When the replays cannot be made, the field holds one line that says why. Building the page later reads no saved setting. This is one of the two functions `tests/test_strategy.py` lets file a pair by category in `backtester.py` (`_without_excluded` is the other).
+```text
+(profit_prob ÷ (price_sum + fee) − 1) × 30 ÷ max(1, days_to_close)
+```
 
-**"Pair choice" (`LiveSettings.pair_choice`, `config.PAIR_CHOICES`).** "Widest gap" (`widest`, what a missing setting reads as) is the rule live runs have always had: `scanner.find_time_series_pairs` keeps each question's single best pair (tradeable first, then widest), and `strategy.select_portfolio` ranks by `monthly_profit_ratio`. "Highest expected return" (`expected`) makes the finder hand on every tradeable pair of a question, each is priced from its order book and sized, and `select_portfolio` ranks by `expected_monthly_return`. The picker's other rules are the same at both: no contract twice, and at most one open trade per question and event (DR-76, through the ladder labels). `select_portfolio` takes `pair_choice` with no default, so a caller that forgets it fails. More pairs are priced at "Highest expected return", so a run makes more order-book requests: the log gives the count ("Pair choice: … | pairs priced from their order books: N"), and each pair's lines name both contracts, since pairs on one question share a title. `--pair-choice widest|expected` sets it for one run. "Widest gap" is never written to the saved file, so an older version can still read that file; an older version refuses a file that holds `expected`.
+- **`profit_prob`** is the chance the pair is sized with: `1 − k × mid spread` at whichever k applies, or the model's own chance in model mode.
+- **`fee`** is `fee_per_pair_approx`, with each contract's own fee multiplier.
+- **`days_to_close`** runs to the later contract's close.
+- **It is above zero exactly when Kelly's share before any cap is,** so ranking by it never makes a pair tradeable or not.
+- **Two callers:** `strategy.compute_trade`, at the average prices of the sized count, and the backtest's `_simulate_at_discount`.
+- **A trade later shrunk to fit the cash keeps its score.** Equal scores keep the order they came in.
+- **`profit_ratio` and `monthly_profit_ratio` are not this score.** They say what a win earns, not what is expected.
 
-**What still differs at "Highest expected return".** `tests/test_backtester.py::TestLivePicksWhatTheBacktestPicks` hands random markets to both paths at the same prices. At "Highest expected return" it checks that they buy the same pairs in the same order; at "Widest gap", where the two rank by different figures, it checks only that a live run buys at most one pair on an event and no contract twice. In a real run these differences remain. (1) The backtest decides once a week, live every hour. (2) The backtest reads quotes and a modeled order book, live the real one. (3) The backtest scores a pair at the top of its book, live at the average prices of the sized count. (4) The backtest counts calendar days (UTC) to the later close, live whole 24-hour days from the moment of the run, so live counts one day fewer when a contract closes earlier in the day than the run looks. That can change which pair is bought, mostly among pairs closing soon: with every contract closing at 04:59 UTC, 28 of 1,200 random markets gave a different pick (26 of 400 when every deadline was within 9 days). The random test closes every contract at 23:00 UTC, where both counts agree, so it does not show this. (5) Where a settled market has no scheduled close on record, the backtest counts to the day it really closed (the next paragraph). (6) As the cash runs out, the two can end on a different last pair, usually because the backtest buys one more than live: live sets aside the most a trade's two orders could take (`TradeSpec.cash_need_cents`), the backtest spends the expected price. This was so in 39 of 1,200 random markets, each time with over 93% of the cash spent.
+## How the backtest ranks pairs
 
-**A settled market with no scheduled close can mislead the backtest's ranking.** The days to the close come from `backtester._maturity_close`: the scheduled close when the record has one, otherwise the day the market really closed, which nobody could have known when the pair was bought. A market whose event happens early closes early, so a pair that lost that way looks like a quick payout and ranks higher. This was so before the shared ranking, happens under both rankings and was left as it is on purpose; a live run always reads the scheduled close. It can make a result look worse as well as better: on made-up pairs, none with a scheduled close, the share of trades that lost went from 40% to 63% (from 38% to 65% under `win-profit`), and to 41% under either when some events also happened before the first deadline, which pays and closes early too. K by days' values are safe from it (its paragraph below), but the two runs that compare them with the set k are not: pairs on ONE event stay in those runs without a scheduled close, so which of them are bought can depend on how they ended.
+`backtest.py --rank-by expected|win-profit` sets the ranking. The default is `expected` (`config.RANK_BY_DEFAULT`).
 
-**K by days (`config.KByDays`).** One k for each group of days between a pair's two deadlines (`config.DEADLINE_GAP_GROUPS`: 0 to 7, 8 to 15, 16 to 30), in place of the one set k. A group uses its own measured k (the share of its settled pairs that lost, divided by their average mid spread, at most 1) when it has at least `K_BY_DAYS_MIN_GROUP_PAIRS` (50) pairs and one of them lost; otherwise it uses the k of all pairs together. A k at or near 1 leaves nothing to gain, so with three values of 1 a run buys nothing and says so, once for the run and on each pair's own line. The table also records the pairs and events behind each value and the rules those pairs fit (`KDaysRules`). It is a frozen dataclass that checks itself when built, so a damaged file is refused when read. Splitting by days AND by mid spread was left out on purpose: too few pairs would remain in each cell.
+- **`win-profit`** ranks by the profit if the pair wins, on the contracts' cost, per 30 days. It is kept so an old result can be made again. **Backtest figures recorded in these notes before 2026-12-23 used it.**
+- **Pass the choice to every simulation as an argument.** No simulation may read it from `config`, because the page's Rebalance, Sell and "Skip if closing within" menus run in other processes.
+- **Where it shows:** the log (`Pair ranking (backtest): …`), the Backtest page and the Models page.
+- **A stopped page build** is picked up only by a build with the same ranking.
 
-**How the backtest measures it (`backtester._k_by_days_results`).** On the pairs the SAVED live rules would find (their tier floors, spread band, closing rule and exclusions), never on the run's own grid. Three rules keep hindsight out. A pair's result counts only 14 days after its later deadline (`K_BY_DAYS_SETTLE_DAYS`) and never before both contracts settled, because a loss can settle early while a win waits for its deadline. No day has values until 100 pairs count (`K_BY_DAYS_MIN_PAIRS`). A pair across two events is left out unless both closes were dates Kalshi set in advance (`backtester._close_set_ahead`), since an early ending would file it in the wrong group; the page says how many were left out. Two limits remain. Before any of this, the backtest looks only at pairs whose markets REALLY closed at most 31 days apart (`backtester._extract_pairs`), so a pair across two events whose first market closed much earlier than planned is never seen: it is in no value and not in the count left out. Nearly every such pair won (a market closes early when its event happens, here before the first deadline), so leaving them out tends to make a k read a little high, mostly in the 16 to 30 day group, and a higher k bets less. And the 14-day wait covers what is MEASURED and scored, not what the comparison's two runs TRADE: near the end of the data a pair whose later deadline has not passed is in the backtest only if its event happened early; one still waiting for its deadline is missing. The two rankings shown side by side trade such pairs too. Per-category k's own day-by-day tables are not reused: before 100 pairs settle they read later results.
+**The two rankings side by side.** Every full backtest also replays the saved live settings twice on the same pairs and days, once under each ranking, and the page shows both in one table (`backtester._ranking_replays`).
 
-**What it compares.** The page's K by days section (`dashboard._section_k_by_days`) shows the values with the pairs behind each, how far three forecasts missed on the same later pairs (the set k, one measured k for all pairs, K by days), and the saved settings run twice from the first day with values, at the set k and with each day's values. Both runs rank by expected return whatever the saved Pair choice, since K by days is allowed with nothing else. The FINAL values, measured on every pair that counted by the last day, are the only ones that can be saved for live trading, and no run or score on the page uses them. They are given only when the comparison could run; otherwise the page, like the log ("K by days: not measured: …"), says in one line why not. One such reason is the saved exclusions themselves: the values are kept with every excluded name, in at most `K_BY_DAYS_MAX_BYTES` (32,768 bytes), so about 400 excluded tags of 80 characters each no longer fit (`config.KByDaysTooLarge`). `dashboard._write_k_by_days` writes them to `k_by_days.json` (`config.K_BY_DAYS_FILE`, ignored by git) beside the page, and removes the file when a full run measured nothing. When the saved settings trade a model, the values are measured on model mode's own fixed rules.
+- **Excluded pairs are dropped before the replays** (`backtester._live_tradeable_entries`, the live rule on either contract), so no cash goes to a pair a live run would refuse. The filter bar instead drops a finished run's trades.
+- **K by days is set aside in both replays,** which use the set k. It has its own comparison, below. Saved per-category k uses its day-by-day tables.
+- **When the replays cannot be made,** the page and the log give one line of reason (`Side-by-side rankings: skipped: …`).
+- **A rebuild of the page reads no saved setting.** It shows the settings as they were when the backtest ran.
 
-**On the Models page** the saved settings' column with K by days on uses the backtest's own count of the days and its day-by-day values, never the final ones and never the pair database's `gap_days` (which reads every pair by its wording). A From month that begins before the first values shows "not measured" (`ModelView.not_measured`) rather than a zero return. If a day's values with every excluded name do not fit that same size limit, the run keeps no model results and logs why, as it does when no per-category k table can be built.
+## Pair choice, the live setting
 
-**The days between two deadlines are counted one way.** `config.pair_interval_discount`, `held_pair_kelly_prob` and `pair_k_text` take `gap_days` as a keyword with no default, so a caller that forgets it is an error, and `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_every_reader_of_a_k_names_the_pair_s_days` lists what each caller hands over. The count is `scanner.pair_gap_days` (through `known_gap_days`): two deadlines on ONE event use the days their wording states, two events use the closing times. A held pair is counted as when it was bought (`held_pair_kind` hands back the stated days as its fourth item). A lone leg whose partner paid out counts the partner's close only when it closed within `PAID_OUT_CLOSE_MAX_DAYS` (1) of the deadline its wording states (`scanner.closed_on_its_deadline`; the backtest's `_lone_gap_days` uses the same test); otherwise the days are not known. With K by days off the days are never looked at: the rule returns the run's k first, so days that cannot be read change nothing.
+`LiveSettings.pair_choice` has two values (`config.PAIR_CHOICES`):
 
-**"K by days", the live setting (`LiveSettings.k_by_days`, the seventeenth toggle; `None` is off).** With it on, a new pair, an add-on and a Kelly trim all read their k from the table, and `config.max_kelly_fraction` sizes order-book reads by its lowest value. A pair whose days cannot be read or are over 30 gets no k: it is not bought, added to or trimmed, and one log line says so (`config.no_days_group_text`). The set k (`interval_discount`) is kept but used nowhere. `LiveSettings` refuses K by days with Pair choice at "Widest gap", beside a per-category k table or a model, and under any value of the rules it was measured with that differs: tier floors, spread band, "Skip if closing within", excluded categories and tags. The size cap, rebalancing and the set k are not rules, since they move no pair in or out. The sixth rule, whether two deadlines on one event may pair, is a constant of `config.py`, checked only when a table is SAVED (`config._staged_live_defaults`), so changing the constant never stops a scheduled run. Off is never written to the saved file; an older version refuses a file that holds the values.
+- **"Widest gap" (`widest`),** the default, and what a missing setting means. The finder keeps each question's one best pair: tradeable first, then the widest `pB − pA`. `strategy.select_portfolio` then ranks by `monthly_profit_ratio`.
+- **"Highest expected return" (`expected`).** The finder hands on every tradeable pair of a question, each is priced from its order book and sized, and `select_portfolio` ranks them by `expected_monthly_return`. When no pair of the question is tradeable, the finder still keeps only the best one.
 
-**For one run** `--k-by-days '<JSON>'` takes the exact values as `config.k_by_days_text` writes them and `--no-k-by-days` turns it off. Text that is not such values, or flags that break a measured rule, exit 2 before any request to Kalshi. `--model` lays K by days off for that run. `config.live_settings_argv` always writes one of the two, so the Trading tab's Dry run and Confirm and trade run the values the page showed. The settings line and each pair's lines give k to three decimals with its group ("at k 0.600 (8-15 days between deadlines: the group's own k)"), so a k just under 1 never reads as 1.
+**Rules at both:**
 
-**On the Trading tab** the K by days menu offers No, the saved values, and the newest in `k_by_days.json` as "Yes (new values)": a new backtest never changes the values saved. Values other than the proposal's own are offered only when a save of them would be taken, and a grey note says why not. While it is on, Pair choice and the menus of the measured rules are held. The confirmation page shows the three values, the k of all pairs together and the set k. A link names values by their digest: a page made stale by another save gets the usual 409, one whose values a new backtest replaced is refused with nothing saved or run (`_DaysGone`), as for a per-category k table.
+- **No contract is bought twice, and at most one trade is open per question and event** ([DR-76](ladders-and-held-pairs.md#one-open-trade-per-ladder-dr-76)).
+- **`select_portfolio` takes `pair_choice` with no default,** so a caller that forgets it fails instead of ranking the wrong way.
+- **For one run:** `--pair-choice widest|expected`.
+- **In the saved file,** "Widest gap" is never written, so older code can still read the file. Older code refuses a file that holds `expected`.
+- **More order books are read at "Highest expected return".** The log counts them: `Pair choice: … | pairs priced from their order books: N`. Each pair's lines name both contracts, since pairs on one question share a title.
 
-**On the Backtest tab** neither setting has a menu, since the page's bar shows runs at one k. The bar passes both on with every choice a reader makes, so a value not yet saved survives. A choice that breaks a measured rule (Spread band, Tier floors, an Exclude menu, "Skip if closing within"), or that picks per-category k or a model, sends K by days as off, and the red note says so. The page's script compares with what the Trading tab last told it, and counts a field only one side names as changed, so in doubt it switches off.
+## Where live runs and the backtest still pick differently
 
-**The red warnings.** `config.rebalance_change_warnings` compares the k a held pair is trimmed at before and after, cell by cell (`_k_cell_rises`), for switching K by days on, switching it off and new values, and names the largest rise. Turning it off is also named for the pairs it gave no k, which can then be trimmed at the set k. A new "Widest gap" or "Highest expected return" alone sells nothing, so it has no warning.
+At "Highest expected return", both paths buy the same pairs in the same order when given the same prices. Guard test: `tests/test_backtester.py::TestLivePicksWhatTheBacktestPicks`. In a real run these differences remain:
 
-**Changing a measured rule, and undoing.** The Trading tab refuses to save another spread band, tier-floor, closing rule or exclusion with K by days still on. Switch it off, save, run a full backtest, then switch it on with the new values. To go back to "Widest gap" with K by days on, switch K by days off first, or change both in one save. Before running code older than this change, save "Widest gap" and K by days off: the older code refuses a file with either choice, and every live run then exits 2.
+- **How often:** the backtest looks for new pairs once a week, live every scheduled hour.
+- **Prices:** the backtest reads candle quotes and a [modeled order book](backtest-valuation.md#the-modeled-order-book), live the real one.
+- **Where a pair is scored:** the backtest at the top of its book, live at the average prices of the sized count.
+- **Counting days:** the backtest counts calendar days in UTC, live whole 24-hour days from the moment of the run. Live counts one day fewer when a contract closes earlier in the day than the run looks. This can change the pick, mostly among pairs that close soon. The guard test does not show it.
+- **The last trade the cash can buy:** live sets aside the most a trade's two orders could take (`TradeSpec.cash_need_cents`), the backtest the expected price. So the two can end on a different last pair, usually one more in the backtest.
+- **A settled market with no scheduled close on record,** described next.
 
-**Residuals.** (1) The values rest on few losing pairs, which come in groups (one event can lose several pairs at once), so read them with the pair and event counts beside them. (2) A pair with no day it can be counted on (no readable settlement or deadline) is in no table, and none is counted in the scores. (3) A group with fewer than 50 pairs borrows the k of all pairs together, and the page and the log say so. (4) A live run cannot know whether a contract will close early, so it buys a pair across two events at its group's k, while the pairs behind that k are only those whose closes were dates set in advance. (5) How many more order books "Highest expected return" reads, and how much longer a live run takes, has not been measured on a real run.
+**A settled market with no scheduled close can mislead the backtest's ranking.** `backtester._maturity_close` counts to the scheduled close when the record has one, else to the day the market really closed, which nobody could have known at the purchase.
+
+- **What goes wrong:** a market whose event happens early closes early, so a pair that lost that way looks like a quick payout and ranks higher. It can make a result look better or worse.
+- **It happens under both rankings** and is left as it is on purpose. A live run always reads the scheduled close.
+- **K by days' values are safe from it, but the two runs that compare them are not.** Pairs on one event stay in those runs without a scheduled close.
+
+## K by days
+
+K by days (`config.KByDays`) gives a pair one of three k's, by the days between its two deadlines, in place of the one set k. The groups are 0–7, 8–15 and 16–30 days (`config.DEADLINE_GAP_GROUPS`).
+
+- **A group's own k** is the share of its settled pairs that lost, divided by their average mid spread, at most 1. It needs at least 50 pairs (`K_BY_DAYS_MIN_GROUP_PAIRS`) with at least one that lost.
+- **Any other group uses the k of all pairs together.** The page and the log say so.
+- **A measured k of 0 is refused,** since it would price every pair as sure to pay.
+- **A k of 1 leaves nothing to gain.** With all three at 1, a run buys nothing and says so, once for the run and on each pair's line.
+- **The values carry the rules they were measured under** (`KDaysRules`), with the pairs and events behind each k. They check themselves when built, so a damaged file is refused.
+- **Do not split by days and by mid spread together.** Too few pairs would be left in each cell.
+
+## How the backtest measures K by days
+
+`backtester._k_by_days_results` measures on the pairs the saved live settings would find: their tier floors, spread band, closing rule and exclusions, not the run's own. One flag of the run still counts: values from a run with `--no-same-event-ladders` cannot be saved while live runs pair two deadlines on one event. When the saved settings trade a model, those are the rules model mode holds fixed (with Model rules at "My rules", your own band and closing rule).
+
+**What keeps later results out:**
+
+- **A pair counts 14 days after its later deadline** (`K_BY_DAYS_SETTLE_DAYS`), and never before the day after both contracts settled. A loss can settle early while a win waits for its deadline, so counting at once would count losses first.
+- **No day has values until 100 pairs count** (`K_BY_DAYS_MIN_PAIRS`) and at least one of them lost.
+- **A pair across two events is left out unless both closes were dates Kalshi set in advance** (`backtester._close_set_ahead`), since an early ending would put it in the wrong group. The page says how many were left out.
+- **Never reuse per-category k's day-by-day tables here.** Before 100 pairs settle, those read later results.
+
+**What it compares** (the page's section `K by Days Between Deadlines`):
+
+- **Three forecasts over the same later pairs:** the set k, one measured k for all pairs, and K by days.
+- **Two runs of the saved settings** from the first day with values: the set k, and each day's own values. Both rank by expected return whatever the saved Pair choice, because K by days is allowed with nothing else. Any saved per-category k or model is set aside.
+- **The final values** use every pair that counted by the last day. They are the only ones that can be saved for live trading, and no run or score on the page uses them.
+
+**When there are no values,** the page and the log give one reason (`K by days: not measured: …`):
+
+- no usable live settings were saved;
+- categories or tags are excluded, and Kalshi's category listing could not be read;
+- fewer than 100 pairs settled long enough ago, or none of them lost;
+- no pair first priced after the first values has settled long enough to compare on;
+- the excluded names are too long: the values keep every one, in at most 32,768 bytes (`K_BY_DAYS_MAX_BYTES`, `config.KByDaysTooLarge`), which is about 400 names of 80 characters.
+
+**The file `k_by_days.json`** sits beside the page and is ignored by git (`dashboard._write_k_by_days`). A full run that measured nothing removes it. `--dashboard-only` never removes it for that reason. No live run reads it.
+
+**Two limits remain:**
+
+- **Pairs that really closed more than 31 days apart are never seen.** The backtest pairs markets on their real closes (`backtester._extract_pairs`), so a pair across two events whose first market closed much earlier than planned is in no value and not in the count left out. Nearly every such pair won, so a k tends to read a little high, mostly in the 16–30 day group. A higher k bets less.
+- **The 14-day wait covers what is measured and scored, not what the two runs trade.** Near the end of the data, a pair whose later deadline has not passed is in the backtest only if its event happened early. The side-by-side rankings trade such pairs too.
+
+## Counting the days between two deadlines
+
+**`scanner.pair_gap_days` is the only count, and every reader of a k is handed it.** `config.pair_interval_discount`, `held_pair_kelly_prob` and `pair_k_text` take `gap_days` as a keyword with no default, so a caller that forgets it fails. Guard test: `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_every_reader_of_a_k_names_the_pair_s_days`.
+
+- **Two deadlines on one event:** the days their wording states.
+- **Two events:** the days between their closing times.
+- **A held pair** is counted as it was when it was bought (`scanner.held_pair_gap_days`).
+- **A lone leg** (its partner has paid out) keeps its stated days when both deadlines were on one event. Across two events, its days are known only when the partner closed within 1 day of the deadline its wording states (`PAID_OUT_CLOSE_MAX_DAYS`, `scanner.closed_on_its_deadline`; `_lone_gap_days` in the backtest).
+- **With K by days off** the days are never looked at, so days that cannot be read change nothing.
+
+## K by days, the live setting
+
+`LiveSettings.k_by_days` holds the values (on) or `None` (off). With it on, a new pair, an add-on and a Kelly trim all read their k from it, and the lowest of its k's sets how deep order books are read.
+
+**A pair whose days cannot be read, or are over 30, gets no k.** It is not bought, added to or trimmed, and one log line says why (`config.no_days_group_text`). The set k is kept but used nowhere.
+
+**What it needs.** `LiveSettings` refuses it otherwise:
+
+- **Pair choice at "Highest expected return".**
+- **No per-category k table and no model.**
+- **The settings it was measured with:** tier floors, spread band, "Skip if closing within", and excluded categories and tags (in any order and letter case). Any other value is refused (`K by days was measured under other rules: …`).
+
+**What stays free:** the size cap, rebalancing and the set k, since they move no pair in or out.
+
+**One measured rule is checked only when values are saved:** whether two deadlines on one event may pair (`config.TIME_SERIES_SAME_EVENT_LADDERS`). It is a constant, not a setting, so changing it never stops a scheduled run. It also means a run does not notice that its saved values were measured the other way.
+
+**In the saved file,** off is never written. Older code refuses a file that holds the values.
+
+**For one run:**
+
+- **`--k-by-days '<JSON>'`** takes the exact text of `k_by_days.json`. `--no-k-by-days` turns it off.
+- **Exit 2 before any request to Kalshi** when the text is not such values (`--k-by-days: …`), or when the run's flags break a measured rule.
+- **`--model` turns K by days off for that run.**
+- **Runs the defaults server starts** always get one of the two flags (`config.live_settings_argv`), so they trade the values the page showed.
+
+**In the log,** k has three decimals and its group: `at k 0.600 (8-15 days between deadlines: the group's own k)`. A k just under 1 never reads as 1.
+
+## K by days on the pages
+
+**Trading tab:**
+
+- **The menu** offers No, Yes (the saved values or, with none saved, the latest backtest's in `k_by_days.json`) and Yes (new values), the latest backtest's when they differ. A new backtest never changes the saved values.
+- **Values are offered only when a save of them would be taken.** A grey note says why not.
+- **While it is on,** Pair choice and the menus of the measured rules are held.
+- **The confirmation page** shows the three k's, the k of all pairs together and the set k.
+- **A link names the values by their digest.** When neither the saved defaults nor the file holds them any more, the page shows the saved defaults with a banner (409). A form posted from a page that is not out of date is refused (400), with nothing saved or run.
+- **A link that does not name K by days keeps it,** and is refused if it breaks what the values need.
+
+**Backtest tab:**
+
+- **Neither setting has a menu there,** since every figure the filter bar shows is at one k. The bar passes both on with each choice, so a value not yet saved survives.
+- **A choice that moves a measured rule, or picks per-category k or a model, turns K by days off on the Trading tab.** A red note says so. A field only one side names counts as moved, so in doubt it goes off.
+
+**Models page:** the saved settings' column uses the backtest's own count of the days and its day-by-day values, never the final ones and never the pair database's `gap_days`.
+
+- **A From month that begins before the first values** shows `not measured`, not a return of zero.
+- **If a day's values with every excluded name pass the size limit,** the run keeps no model results and logs why.
+
+## Warnings before a change that can sell held pairs
+
+With Rebalance on and no model on either side, `config.rebalance_change_warnings` compares the k a held pair is trimmed at before and after, group by group, when K by days is switched on, switched off or given new values. It names the largest rises.
+
+- **Turning it off** also names the pairs it gave no k, which can then be trimmed at the set k: those whose days cannot be read or are over 30, and lone legs whose partner closed away from its deadline.
+- **A new Pair choice alone sells nothing,** so it has no warning.
+
+## Changing a measured rule, and undoing either setting
+
+- **To change a measured rule** (spread band, tier floors, "Skip if closing within" or an exclusion): switch K by days off, save, run a full backtest, then switch it on with the new values. The Trading tab refuses to save such a change with K by days still on.
+- **To go back to "Widest gap"** with K by days on: switch K by days off first, or change both in one save.
+- **Before running code older than these settings:** save "Widest gap" and K by days off. Older code refuses a file with either, and every live run then exits 2.
+
+## Known limits
+
+- **The values rest on few losing pairs, which come in groups,** because one event can lose several pairs at once. Read them with the pair and event counts beside them.
+- **A pair with no day it can be counted on** (no readable settlement or deadline) is in no value and no score, and none is counted on the page.
+- **A live run cannot know whether a contract will close early.** It buys a pair across two events at its group's k, while the pairs behind that k are only those whose closes were set in advance.
+- **How many more order books "Highest expected return" reads, and how much longer a run takes,** has not been measured on a real run.
