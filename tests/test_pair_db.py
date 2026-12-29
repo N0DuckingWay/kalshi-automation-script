@@ -1792,14 +1792,14 @@ class TestWriterSafeSwap:
         assert pair_db._process_has_ended(finished.pid) is False
 
     def test_too_many_one_hot_columns_for_sqlite(self, old, monkeypatch):
-        # The limit is lowered to 80 columns: the hourly table's 73 fit, but the
-        # modelling view adds each pair's facts and 14 one-hot columns to them
+        # The limit is lowered to 105 columns: every table and view fits without the 14
+        # one-hot columns (the modelling view, the widest, has 100), and not with them
         path, before = old
         real_connect = sqlite3.connect
 
         def narrow_connect(*args, **kwargs):
             """
-            Open a connection as sqlite3.connect does, allowing at most 80 columns.
+            Open a connection as sqlite3.connect does, allowing at most 105 columns.
 
             Args:
                 *args: sqlite3.connect's arguments.
@@ -1809,7 +1809,7 @@ class TestWriterSafeSwap:
                 sqlite3.Connection: The connection.
             """
             conn = real_connect(*args, **kwargs)
-            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 80)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 105)
             return conn
 
         monkeypatch.setattr(pair_db.sqlite3, "connect", narrow_connect)

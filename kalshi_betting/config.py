@@ -1723,8 +1723,8 @@ PAIR_DATA_LEG_CACHE_SIZE = 64
 # How many rows the pair database's writer inserts at a time: 5,000. Enough
 # rows for a quick insert, few enough to keep memory small. In the snapshots
 # table (the hourly rows), fewer than twice this many rows wait at once, and
-# a row held as Python numbers takes about 1.7 KB, so they stay under about
-# 17 MB. The same size batches the pair_onehot rows (one per pair, one value
+# a row held as Python numbers takes about 2.4 KB, so they stay under about
+# 24 MB. The same size batches the pair_onehot rows (one per pair, one value
 # per one-hot column): with the roughly 870 one-hot columns Kalshi's
 # categories and tags can give, a batch is about 35 MB
 PAIR_DATA_INSERT_BATCH_ROWS = 5_000
