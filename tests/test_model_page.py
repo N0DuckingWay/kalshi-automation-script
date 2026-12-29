@@ -1270,7 +1270,6 @@ class TestLowerSections:
                                              "Neural network"]
         assert [c.text for c in rows[1]] == ["Column", "Weight", "Avg. effect",
                                              "Combined avg. effect"] * 4
-        assert [c.title for c in rows[1]] == ["", *model_page.INPUTS_TIPS.values()] * 4
         assert len(rows) == 2 + config.MODEL_IMPORTANCE_TOP
         for place, row in enumerate(rows[2:]):
             assert row[0].text == str(place + 1)
@@ -1401,10 +1400,7 @@ class TestLowerSections:
         results.shap["neural_network"] += (("gap_days", dots),)
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
-        boxes = {box: [html.unescape(line) for line in re.findall(
-                     r"<(?:strong|p)>(.*?)</(?:strong|p)>", inner)]
-                 for box, inner in re.findall(
-                     r'<div id="(tip-\d+)" class="tip" role="tooltip" hidden>(.*?)</div>', page)}
+        boxes = _boxes(page)
         told = {entry["chart"]: [boxes[box] for box in entry["tips"]]
                 for entry in _script_config(page)["tips"]}
         for kind in config.MODEL_KINDS:
@@ -1415,8 +1411,32 @@ class TestLowerSections:
                                  *([f"Formula: {formula}"] if formula else [])])
             assert told[f"chart-shap-{kind}"] == expected
         assert told["chart-shap-logit"][0] == ["not_a_column"]
-        # One box a column, however many charts show it
-        assert len(boxes) == len({name for kind in results.shap for name, _ in results.shap[kind]})
+        # One box a name, however many charts and tables show it
+        assert len(boxes) == len({lines[0] for lines in boxes.values()})
+
+    @pytest.mark.parametrize("charts", [True, False])
+    def test_every_name_in_both_tables_has_a_box_that_says_what_it_means(self, tmp_path, charts):
+        results = fx.model_results(saved="band")
+        results.importance["logit"] = (("not_a_column", 0.5), *results.importance["logit"][1:])
+        if not charts:
+            results.shap = {}
+        page = _build(tmp_path / "x.html", results)
+        boxes = _boxes(page)
+        for popup in (None, "all-inputs"):
+            cells = [(name, boxes[box]) for box, inside, name in _described(page) if inside == popup]
+            # Each says what its own name means, in the words the dot charts use
+            for name, lines in cells:
+                assert lines[0] == name and len(lines) > 1
+            told = {name: lines[1] for name, lines in cells}
+            names = {name for kind in config.MODEL_KINDS for name, *_ in (
+                results.input_effects[kind] if popup
+                else results.importance[kind][:config.MODEL_IMPORTANCE_TOP])}
+            # A column nothing is known about has no box; the fixture makes up three such names
+            unknown = {name for name in names if not any(model_page._definition(name, False))}
+            assert unknown <= {"not_a_column", "a_cat_crypto", "a_tag_btc"}
+            assert set(told) == (names - unknown) | set(model_page.INPUTS_TIPS)
+            assert told["gap_days"] == "How many days apart the two deadlines are."
+            assert model_page.INPUTS_TIPS.items() <= told.items()
 
     def test_dots_with_the_same_push_are_spread_and_shades_run_low_to_high(self):
         heights = model_page._swarm_heights([1.0] * 41 + [5.0], 0.5)
@@ -1450,8 +1470,6 @@ class TestLowerSections:
                 assert [c.text for c in by_name[name][1 + 3 * place:4 + 3 * place]] == [
                     f"{weight * 100:.1f}%", *("n/a" if effect is None else f"{effect * 100:+.1f} pts"
                                               for effect in (alone, together))]
-        # Rest the pointer on a name to see what the column holds, in the charts' own words
-        assert by_name["gap_days"][0].title == "How many days apart the two deadlines are."
         results.input_effects = {}
         section = _section(_build(tmp_path / "x.html", results), "inputs")
         assert "see this data for all inputs" not in section and "<dialog" not in section
@@ -1908,7 +1926,8 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
         page (str): The page's HTML; its ids, hidden elements, menu choices and
             script are read from it.
         steps (list): The harness's steps: ["choose", id, value], ["click", id],
-            ["move", id, y], ["leave", id], ["scroll"] and ["snap", name].
+            ["move", id, y], ["leave", id], ["point", n], ["unpoint", n] (the nth of
+            _described's cells), ["scroll"] and ["snap", name].
         values (dict | None): Menu choices to start from in place of the ones the
             markup selects (a browser that kept an old choice).
         plotly (bool): Whether the chart library loaded.
@@ -1916,7 +1935,7 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
     Returns:
         dict: The snapshots the steps took, by name: {"hidden": {id: bool}, "resized": [id],
             "open": [id], "sorted": {id: direction}, "rows": {id: rows},
-            "placed": {id: [left, top]}}.
+            "placed": {id: [left, top]}, "host": {id: the pop-up's id or "body"}}.
     """
     runtime = _js_runtime()
     if runtime is None:
@@ -1940,6 +1959,7 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
         *(f"__HIDDEN[{json.dumps(i)}] = true;" for i in hidden),
         *(f"__VALUES[{json.dumps(i)}] = {json.dumps(v)};" for i, v in chosen.items()),
         f"__TABLES = {json.dumps(tables)};",
+        f"__DESCRIBED = {json.dumps([cell[:2] for cell in _described(page)])};",
         f"__NO_PLOTLY = {json.dumps(not plotly)};",
         "__install();",
         script,
@@ -1950,6 +1970,23 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
     done = subprocess.run([runtime, str(path)], capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def _boxes(page: str) -> dict[str, list[str]]:
+    """Every hidden box that says what a name means: its id, and its heading and lines."""
+    return {box: [html.unescape(line) for line in re.findall(
+                r"<(?:strong|p)>(.*?)</(?:strong|p)>", inner)]
+            for box, inner in re.findall(
+                r'<div id="(tip-\d+)" class="tip" role="tooltip" hidden>(.*?)</div>', page)}
+
+
+def _described(page: str) -> list[tuple[str, str | None, str]]:
+    """Every table cell with such a box, in page order: (the box, its pop-up or None, its text)."""
+    popup = page.find('<dialog id="all-inputs"')
+    return [(cell.group(1), "all-inputs" if -1 < popup < cell.start() else None,
+             html.unescape(re.sub(r"<[^>]+>", "", cell.group(2))))
+            for cell in re.finditer(
+                r'<t[hd][^>]* aria-describedby="(tip-\d+)"[^>]*>(.*?)</t[hd]>', page)]
 
 
 def _script_config(page: str) -> dict:
@@ -2066,6 +2103,35 @@ class TestScript:
         # Under its row, or above it where the window (700 pixels high) ends too soon
         assert snaps["row0"]["placed"][tips[0]] == ["100px", f"{200 + 1.1 * high + 14:g}px"]
         assert snaps["row19"]["placed"][tips[19]] == ["100px", f"{200 + 19.1 * high - 14 - 120:g}px"]
+
+    @pytest.mark.parametrize("popup", [None, "all-inputs"])
+    def test_a_name_in_a_table_under_the_pointer_shows_its_definition(self, tmp_path, pages, popup):
+        cells = _described(pages["band"])
+        at, (box, _, _) = next((n, cell) for n, cell in enumerate(cells)
+                               if cell[1:] == (popup, "gap_days"))
+        opens = [["click", "all-inputs-open"]] if popup else []
+        snaps = _run_page_script(tmp_path, pages["band"], [
+            *opens, ["snap", "start"], ["point", at], ["snap", "on"], ["unpoint", at], ["snap", "off"],
+            ["point", at], ["scroll"], ["snap", "scrolled"],
+            ["point", at], ["click", "all-inputs-close"], ["snap", "closed"]])
+        shown = {name: [i for i, hidden in snap["hidden"].items()
+                        if i.startswith("tip-") and not hidden] for name, snap in snaps.items()}
+        assert shown == {"start": [], "on": [box], "off": [], "scrolled": [], "closed": []}
+        # Under its cell, and inside the pop-up when the cell is: an open pop-up covers the page
+        assert snaps["on"]["placed"][box] == ["40px", "336px"]
+        assert snaps["on"]["host"][box] == (popup or "body")
+
+    def test_a_box_the_pop_up_used_comes_back_out_for_a_dot_chart(self, tmp_path, pages):
+        page = pages["band"]
+        chart = _script_config(page)["tips"][0]
+        at = next(n for n, cell in enumerate(_described(page))
+                  if cell[:2] == (chart["tips"][0], "all-inputs"))
+        snaps = _run_page_script(tmp_path, page, [
+            ["click", "all-inputs-open"], ["point", at], ["snap", "table"],
+            ["click", "all-inputs-close"], ["move", chart["chart"], 205], ["snap", "chart"]])
+        box = chart["tips"][0]
+        assert [snaps[name]["host"][box] for name in snaps] == ["all-inputs", "body"]
+        assert [snaps[name]["hidden"][box] for name in snaps] == [False, False]
 
     def test_with_no_chart_library_there_is_no_row_to_point_at(self, tmp_path, pages):
         snaps = _run_page_script(tmp_path, pages["band"], [
