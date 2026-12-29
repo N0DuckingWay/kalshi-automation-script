@@ -688,6 +688,17 @@ _RULES = [
      "cost's dots are not (value or None, push) pairs"),
     ({}, lambda r: r.shap.update(logit=(("cost", ((1.0, 0.1),)), ("pace", ((None, 0.1),) * 2))),
      "shap['logit']: pace has 2 dots, not 1"),
+    ({}, lambda r: setattr(r, "conditional_shap", ()), "conditional_shap is a tuple, not a dict"),
+    ({}, lambda r: r.conditional_shap.update(
+        logit=tuple((f"c{n}", ((1.0, 0.1),)) for n in range(21))),
+     "conditional_shap['logit'] lists 21 columns, more than 20"),
+    ({}, lambda r: r.conditional_shap.update(logit=(("cost", ((1.0, 1.1),)),)),
+     "conditional_shap['logit']: cost's dots are not (value or None, push) pairs"),
+    ({}, lambda r: r.conditional_shap.update(
+        logit=(("cost", ((1.0, 0.1),)), ("pace", ((None, 0.1),) * 2))),
+     "conditional_shap['logit']: pace has 2 dots, not 1"),
+    ({}, lambda r: r.conditional_shap.pop("logit"),
+     "conditional_shap and shap name different kinds"),
     ({}, lambda r: setattr(r, "history", ()), "history is a tuple, not a dict"),
     ({"trained": ("random_forest",)}, lambda r: r.history.update(logit=()),
      "history names 'logit', which is not a trained kind"),

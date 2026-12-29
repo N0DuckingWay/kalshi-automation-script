@@ -462,9 +462,10 @@ _MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
   PRIMARY KEY (kind, month, key)
 ) WITHOUT ROWID"""
 # One row per kind: what each input column does to its final model's forecast
-# (_input_effects' two lists, as JSON), the key of that model and how the figures
-# were worked out (_effects_method). They are worked out again when either has
-# changed. Made only where the file has none, since an earlier version wrote none
+# (_input_effects' lists, as JSON: effects holds the average effects, and shap a
+# list of two, the interventional SHAP values and the conditional ones), the key
+# of that model and how the figures were worked out (_effects_method). They are
+# worked out again when either has changed. Made only where the file has none, since an earlier version wrote none
 _INPUT_EFFECTS_TABLE = """CREATE TABLE IF NOT EXISTS input_effects (
   kind TEXT PRIMARY KEY,
   key TEXT NOT NULL,
@@ -472,8 +473,8 @@ _INPUT_EFFECTS_TABLE = """CREATE TABLE IF NOT EXISTS input_effects (
   effects TEXT NOT NULL,
   shap TEXT NOT NULL
 ) WITHOUT ROWID"""
-# Change this with any change to how those figures are worked out
-_INPUT_EFFECTS_VERSION = "input-effects-1"
+# Change this with any change to how those figures are worked out or laid out
+_INPUT_EFFECTS_VERSION = "input-effects-2"
 
 
 # ── What a run returns ─────────────────────────────────────────────────────────
@@ -567,6 +568,9 @@ class TrainingRun:
             shaped as the backtester's ModelResults.input_effects.
         shap (dict[str, tuple]): By trained kind, what pushed each sampled
             hour's forecast, shaped as ModelResults.shap.
+        conditional_shap (dict[str, tuple]): As shap, for the same kinds and
+            hours, with each column changed together with those that move with
+            it (ModelResults.conditional_shap).
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -591,6 +595,7 @@ class TrainingRun:
     changes: tuple[str, ...] = ()
     input_effects: dict[str, tuple] = field(default_factory=dict)
     shap: dict[str, tuple] = field(default_factory=dict)
+    conditional_shap: dict[str, tuple] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -791,6 +796,11 @@ class _Constants:
         effect_rows (int): config.MODEL_EFFECT_ROWS.
         shap_rows (int): config.MODEL_SHAP_ROWS.
         shap_walks (int): config.MODEL_SHAP_WALKS.
+        conditional_hours (int): config.MODEL_CONDITIONAL_HOURS.
+        conditional_alike (int): config.MODEL_CONDITIONAL_ALIKE.
+        conditional_walks (int): config.MODEL_CONDITIONAL_WALKS.
+        conditional_group (int): config.MODEL_CONDITIONAL_GROUP.
+        conditional_ridge (float): config.MODEL_CONDITIONAL_RIDGE.
         range_level (float): config.MODEL_RANGE_LEVEL.
         resamples (int): config.MODEL_BOOTSTRAP_RESAMPLES.
         metric_bins (int): config.MODEL_METRIC_BINS.
@@ -826,6 +836,11 @@ class _Constants:
     effect_rows: int
     shap_rows: int
     shap_walks: int
+    conditional_hours: int
+    conditional_alike: int
+    conditional_walks: int
+    conditional_group: int
+    conditional_ridge: float
     range_level: float
     resamples: int
     metric_bins: int
@@ -888,8 +903,8 @@ def _constants_now() -> _Constants:
 
     Raises:
         ValueError: If a count is not a whole number of at least 1 (the
-            settle days and the event and pair gates may be 0), a share or
-            level is not between 0 and 1, MODEL_PARAMS or
+            settle days and the event and pair gates may be 0), a share,
+            level or ridge is not between 0 and 1, MODEL_PARAMS or
             MODEL_SIZED_PARAMS does not hold a dict for exactly the kinds of
             config.MODEL_KINDS, MODEL_TRAINING_VERSIONS does not hold a whole
             number of at least 1 for exactly those kinds,
@@ -930,6 +945,11 @@ def _constants_now() -> _Constants:
         permutation_repeats=config.MODEL_PERMUTATION_REPEATS,
         effect_rows=config.MODEL_EFFECT_ROWS, shap_rows=config.MODEL_SHAP_ROWS,
         shap_walks=config.MODEL_SHAP_WALKS,
+        conditional_hours=config.MODEL_CONDITIONAL_HOURS,
+        conditional_alike=config.MODEL_CONDITIONAL_ALIKE,
+        conditional_walks=config.MODEL_CONDITIONAL_WALKS,
+        conditional_group=config.MODEL_CONDITIONAL_GROUP,
+        conditional_ridge=config.MODEL_CONDITIONAL_RIDGE,
         range_level=config.MODEL_RANGE_LEVEL, resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
         metric_bins=config.MODEL_METRIC_BINS, row_weights=config.MODEL_ROW_WEIGHTS,
         weight_min_life_hours=config.MODEL_WEIGHT_MIN_LIFE_HOURS,
@@ -946,13 +966,14 @@ def _constants_now() -> _Constants:
                              f"0, got {value!r}")
     for name in ("max_rows", "test_sample_rows", "calibration_bins", "importance_top",
                  "permutation_rows", "permutation_repeats", "effect_rows", "shap_rows",
-                 "shap_walks", "resamples", "metric_bins",
+                 "shap_walks", "conditional_hours", "conditional_alike",
+                 "conditional_walks", "conditional_group", "resamples", "metric_bins",
                  "weight_min_life_hours", "pair_row_cap"):
         value = getattr(constants, name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"the training constant {name} must be a whole number of at least "
                              f"1, got {value!r}")
-    for name in ("calibration_share", "range_level"):
+    for name in ("calibration_share", "range_level", "conditional_ridge"):
         value = getattr(constants, name)
         if not (isinstance(value, int | float) and 0 < value < 1):
             raise ValueError(f"the training constant {name} must be between 0 and 1, "
@@ -3497,31 +3518,112 @@ def _effects_method(constants: _Constants) -> str:
         str: The version of the code and every setting it reads.
     """
     return " ".join(map(str, (_INPUT_EFFECTS_VERSION, constants.effect_rows, constants.shap_rows,
-                              constants.shap_walks, constants.importance_top, constants.seed)))
+                              constants.shap_walks, constants.conditional_hours,
+                              constants.conditional_alike, constants.conditional_walks,
+                              constants.conditional_group, constants.conditional_ridge,
+                              constants.importance_top, constants.seed)))
+
+
+def _dots(columns: tuple[str, ...], rows: np.ndarray, pushes: np.ndarray,
+          constants: _Constants) -> tuple:
+    """
+    Lay out SHAP values as the results hold them: the heaviest columns, each with a dot per hour.
+
+    Args:
+        columns (tuple[str, ...]): The columns' names.
+        rows (np.ndarray): The hours explained, in those columns; NaN is empty.
+        pushes (np.ndarray): How far each column pushed each hour's forecast.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple: (column, its (value or None, push) pairs), the largest average
+            push first, at most importance_top columns.
+    """
+    size = np.abs(pushes).mean(axis=0)
+    top = sorted(range(len(columns)), key=lambda place: (-size[place], place))
+    return tuple(
+        (columns[place], tuple(
+            (float(f"{value:.4g}") if np.isfinite(value) else None, round(float(push), 5))
+            for value, push in zip(rows[:, place], pushes[:, place], strict=True)))
+        for place in top[:constants.importance_top])
+
+
+def _conditional_pushes(forecast: input_effects.Forecast, rows: np.ndarray, told: np.ndarray,
+                        events: np.ndarray, constants: _Constants, found: dict) -> np.ndarray:
+    """
+    Work out the conditional SHAP values of the hours the interventional ones explain.
+
+    Args:
+        forecast (input_effects.Forecast): The model.
+        rows (np.ndarray): The rows the average effects are taken over.
+        told (np.ndarray): The places in rows of the hours explained.
+        events (np.ndarray): Each of rows' event group.
+        constants (_Constants): The run's constants.
+        found (dict): The look-alikes of the last hours searched, by a
+            fingerprint of those hours: for each group of explained hours,
+            their places in told and what was found for them. Filled here,
+            and shared by the kinds.
+
+    Returns:
+        np.ndarray: float64, one row per explained hour, one column per input.
+
+    Raises:
+        ValueError: If an explained hour has fewer than conditional_alike
+            hours of other events among those searched.
+    """
+    # Its own random numbers, so the figures drawn before it do not depend on it
+    rng = np.random.default_rng([constants.seed, 1])
+    some = np.sort(rng.choice(len(rows), min(constants.conditional_hours, len(rows)),
+                              replace=False))
+    others, explained = rows[some], rows[told]
+    # Hours of the same event would nearly give the answer away
+    apart = events[told][:, None] != events[some][None, :]
+    # The four kinds read the same rows, so the slow search is done for the first alone
+    key = hashlib.sha256(explained.tobytes() + others.tobytes() + apart.tobytes()).hexdigest()
+    if key not in found:
+        found.clear()
+        # Each group of hours gets random orders of its own: with one set for every hour, the
+        # luck of those few orders would move a column's whole row of dots
+        groups = np.array_split(rng.permutation(len(told)),
+                                math.ceil(len(told) / constants.conditional_group))
+        # The hours most like each one explained, for every set of columns shown
+        found[key] = [(group, input_effects.look_alikes(
+            explained[group], others, apart[group], constants.conditional_walks,
+            constants.conditional_alike, constants.conditional_ridge, rng)) for group in groups]
+    pushes = np.empty(explained.shape)
+    for group, alike in found[key]:
+        # What each column pushed the forecast by, with what it says about the columns not shown
+        pushes[group] = input_effects.conditional_shap_values(
+            forecast, explained[group], others, apart[group], alike)
+    return pushes
 
 
 def _input_effects(shares: tuple[tuple[str, float], ...], model: Any, training: _TrainingSet,
-                   constants: _Constants) -> tuple[tuple, tuple]:
+                   constants: _Constants, found: dict) -> tuple[tuple, tuple, tuple]:
     """
     Work out what each input column does to a final model's forecast that a pair pays.
 
     The standard deviations and correlations come from every training row; the
-    average effects from effect_rows of them, and the SHAP values from
-    shap_rows of those, all picked with the run's seed.
+    average effects from effect_rows of them, and both types of SHAP value
+    from shap_rows of those, all picked with the run's seed.
 
     Args:
         shares (tuple): Every column's weight, heaviest first (_shares).
         model (Any): The fitted model.
         training (_TrainingSet): Its training rows.
         constants (_Constants): The run's constants.
+        found (dict): The look-alike hours found for an earlier kind
+            (_conditional_pushes).
 
     Returns:
-        tuple[tuple, tuple]: The backtester's ModelResults.input_effects and
-            ModelResults.shap entries for this model.
+        tuple[tuple, tuple, tuple]: The backtester's ModelResults.input_effects,
+            ModelResults.shap and ModelResults.conditional_shap entries for
+            this model.
 
     Raises:
         ValueError: If the model gave a forecast that is not a number, which
-            the results have no place for.
+            the results have no place for, or an hour has too few hours of
+            other events to be compared with.
     """
     columns = (_reshaped_names(training.plan.columns) if constants.reshaped_inputs
                else training.plan.columns)
@@ -3538,19 +3640,16 @@ def _input_effects(shares: tuple[tuple[str, float], ...], model: Any, training: 
     told = np.sort(rng.choice(len(rows), min(constants.shap_rows, len(rows)), replace=False))
     # What each column pushed each of these rows' forecasts by
     pushes = input_effects.shap_values(forecast, rows[told], rows, constants.shap_walks, rng)
-    if not np.isfinite(pushes).all():
+    together = _conditional_pushes(forecast, rows, told, training.events[places], constants, found)
+    if not (np.isfinite(pushes).all() and np.isfinite(together).all()):
         raise ValueError("the model gave a forecast that is not a number")
-    size = np.abs(pushes).mean(axis=0)
-    top = sorted(range(len(columns)), key=lambda place: (-size[place], place))
-    shap = tuple(
-        (columns[place], tuple(
-            (float(f"{value:.4g}") if np.isfinite(value) else None, round(float(push), 5))
-            for value, push in zip(rows[told, place], pushes[:, place], strict=True)))
-        for place in top[:constants.importance_top])
-    return tuple((name, share, *moved[name]) for name, share in shares), shap
+    return (tuple((name, share, *moved[name]) for name, share in shares),
+            _dots(columns, rows[told], pushes, constants),
+            _dots(columns, rows[told], together, constants))
 
 
-def _read_effects(pconn: sqlite3.Connection, kind: str) -> tuple[str, str, tuple, tuple] | None:
+def _read_effects(pconn: sqlite3.Connection, kind: str
+                  ) -> tuple[str, str, tuple, tuple, tuple] | None:
     """
     Read one kind's kept input effects from the forecasts file.
 
@@ -3560,22 +3659,28 @@ def _read_effects(pconn: sqlite3.Connection, kind: str) -> tuple[str, str, tuple
 
     Returns:
         tuple | None: (the model's key, how they were worked out, the effects,
-            the SHAP values), in the shapes of _input_effects. Returns None if
-            the file holds none, as one an earlier version wrote.
+            the interventional SHAP values, the conditional ones), in the
+            shapes of _input_effects. Returns None if the file holds none, or
+            holds figures another _INPUT_EFFECTS_VERSION wrote, which may be
+            laid out differently.
     """
     if pconn.execute("SELECT 1 FROM sqlite_master WHERE name = 'input_effects'").fetchone() is None:
         return None
     found = pconn.execute("SELECT key, method, effects, shap FROM input_effects WHERE kind = ?",
                           (kind,)).fetchone()
-    if found is None:
+    # The method starts with the version (_effects_method), which says how the rest is laid out
+    if found is None or not found[1].startswith(f"{_INPUT_EFFECTS_VERSION} "):
         return None
-    key, method, effects, shap = found
-    return (key, method, tuple(tuple(entry) for entry in json.loads(effects)),
-            tuple((name, tuple(tuple(dot) for dot in dots)) for name, dots in json.loads(shap)))
+    key, method, effects, both = found
+    shap, conditional = (
+        tuple((name, tuple(tuple(dot) for dot in dots)) for name, dots in columns)
+        for columns in json.loads(both))
+    return (key, method, tuple(tuple(entry) for entry in json.loads(effects)), shap, conditional)
 
 
 def _keep_effects(pconn: sqlite3.Connection, kind: str, key: str, given: tuple | None,
-                  file: Path, training: _TrainingSet, constants: _Constants) -> tuple[tuple, tuple]:
+                  file: Path, training: _TrainingSet, constants: _Constants, found: dict
+                  ) -> tuple[tuple, tuple, tuple]:
     """
     Give one final model's input effects, worked out only when the forecasts file has none for it.
 
@@ -3591,10 +3696,12 @@ def _keep_effects(pconn: sqlite3.Connection, kind: str, key: str, given: tuple |
         file (Path): The final model's file.
         training (_TrainingSet): Its training rows.
         constants (_Constants): The run's constants.
+        found (dict): The look-alike hours found for an earlier kind
+            (_conditional_pushes).
 
     Returns:
-        tuple[tuple, tuple]: As _input_effects gives them; ((), ()) when they
-            could not be worked out.
+        tuple[tuple, tuple, tuple]: As _input_effects gives them; ((), (), ())
+            when they could not be worked out.
     """
     try:
         method = _effects_method(constants)
@@ -3606,16 +3713,17 @@ def _keep_effects(pconn: sqlite3.Connection, kind: str, key: str, given: tuple |
             import joblib
             model = joblib.load(file)["model"]
             given = model, _shares(kind, model, training, constants)
-        effects, shap = _input_effects(given[1], given[0], training, constants)
+        effects, shap, conditional = _input_effects(given[1], given[0], training, constants, found)
         pconn.execute("INSERT OR REPLACE INTO input_effects VALUES (?, ?, ?, ?, ?)",
-                      (kind, key, method, json.dumps(effects), json.dumps(shap)))
+                      (kind, key, method, json.dumps(effects),
+                       json.dumps([shap, conditional])))
         logger.info("Model training: %s input effects worked out: %d columns, %.1f s",
                     config.MODEL_NAMES[kind], len(effects), time.monotonic() - began)
-        return effects, shap
+        return effects, shap, conditional
     except Exception as exc:
         logger.warning("Model training: %s input effects failed, so the Models page has none "
                        "for it: %s", config.MODEL_NAMES[kind], _one_line(exc))
-        return (), ()
+        return (), (), ()
 
 
 # ── Files ──────────────────────────────────────────────────────────────────────
@@ -4612,7 +4720,7 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             "SELECT kind, file, digest, trained_at, data_through, importance, key FROM finals")}
         parts: dict[str, dict] = {name: {} for name in (
             "entry_check", "calibration", "importance", "history", "month_checks",
-            "input_effects", "shap")}
+            "input_effects", "shap", "conditional_shap")}
         final_models = []
         tested: tuple[date, ...] = ()
         for kind in asked:
@@ -4637,7 +4745,8 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             kept = _read_effects(conn, kind)
             # The file still holds an older model's when measuring this one failed
             if kept is not None and kept[0] == key:
-                parts["input_effects"][kind], parts["shap"][kind] = kept[2:]
+                (parts["input_effects"][kind], parts["shap"][kind],
+                 parts["conditional_shap"][kind]) = kept[2:]
             parts["entry_check"][kind] = _entry_check(conn, kind)
             parts["month_checks"][kind] = _month_checks(conn, kind)
             final_models.append((
@@ -5429,6 +5538,7 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         entry_check=parts["entry_check"], calibration=parts["calibration"],
         importance=parts["importance"], history=parts["history"],
         input_effects=parts["input_effects"], shap=parts["shap"],
+        conditional_shap=parts["conditional_shap"],
         settle_dropped=run["settle_dropped"] if any_trained else {},
         first_month=months[0] if any_trained else None,
         data_through=db.data_through, trained_at=trained_at,
@@ -5769,6 +5879,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     facts = (int(len(plan.pairs)), plan.events, calibration_events, training.calibrated)
     finals: dict = {}
     written: list[str] = []
+    # The look-alike hours behind the conditional SHAP values, which the kinds share
+    found: dict = {}
     for kind in kinds:
         average = kind == config.MODEL_AVERAGE_KIND
         if average and not finals.keys() >= set(config.MODEL_KINDS):
@@ -5791,7 +5903,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         held[1])
             if not average:
                 finals[kind]["effects"] = _keep_effects(pconn, kind, key, None,
-                                                        out_dir / held[1], training, constants)
+                                                        out_dir / held[1], training, constants,
+                                                        found)
             continue
         try:
             if average:
@@ -5829,7 +5942,7 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                         "importance": importance, "training": facts}
         if not average:
             finals[kind]["effects"] = _keep_effects(pconn, kind, key, (model, shares),
-                                                    out_dir / name, training, constants)
+                                                    out_dir / name, training, constants, found)
         written.append(kind)
         logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
                     "%d rows, %s, calibrated %s%s, %.1f s%s)", config.MODEL_NAMES[kind], name,
@@ -5857,14 +5970,15 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
 
     Returns:
         dict: "entry_check", "calibration", "importance", "history",
-            "month_checks", "final_models", "entries" (manifest entries) and
-            "trained" (the trained kinds, in config.MODEL_FILE_KINDS order).
+            "month_checks", "input_effects", "shap", "conditional_shap",
+            "final_models", "entries" (manifest entries) and "trained" (the
+            trained kinds, in config.MODEL_FILE_KINDS order).
     """
     finals = run["finals"]
     trained = [kind for kind in config.MODEL_FILE_KINDS if kind in finals]
     out = {"entry_check": {}, "calibration": {}, "importance": {}, "history": {},
-           "month_checks": {}, "input_effects": {}, "shap": {}, "final_models": (), "entries": [],
-           "trained": trained}
+           "month_checks": {}, "input_effects": {}, "shap": {}, "conditional_shap": {},
+           "final_models": (), "entries": [], "trained": trained}
     final_models = []
     for kind in trained:
         history, slices, pooled, hours = run["scores"][kind]
@@ -5873,9 +5987,10 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
             out["calibration"][kind] = slices
         if finals[kind]["importance"]:
             out["importance"][kind] = finals[kind]["importance"]
-        effects, shap = finals[kind].get("effects", ((), ()))
+        effects, shap, conditional = finals[kind].get("effects", ((), (), ()))
         if effects:
             out["input_effects"][kind], out["shap"][kind] = effects, shap
+            out["conditional_shap"][kind] = conditional
         out["entry_check"][kind] = _entry_check(pconn, kind)
         out["month_checks"][kind] = _month_checks(pconn, kind)
         final = finals[kind]

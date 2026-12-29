@@ -1384,7 +1384,7 @@ class TestLowerSections:
         # Plotly shows the raw figure for a format that asks for a plus sign
         assert "%{x:.1f} pts" in coloured["hovertemplate"]
         # No model with SHAP values: no row, and everything below it still there
-        results.shap = {}
+        results.shap = results.conditional_shap = {}
         section = _section(_build(tmp_path / "x.html", results), "inputs")
         assert model_page.SHAP_HEADING not in unescape(section) and "chart-shap" not in section
         assert len(_tables(section)) == 2

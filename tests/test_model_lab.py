@@ -100,6 +100,11 @@ _SMALL = {
     "MODEL_EFFECT_ROWS": 300,
     "MODEL_SHAP_ROWS": 20,
     "MODEL_SHAP_WALKS": 2,
+    "MODEL_CONDITIONAL_HOURS": 60,
+    "MODEL_CONDITIONAL_ALIKE": 2,
+    "MODEL_CONDITIONAL_WALKS": 1,
+    "MODEL_CONDITIONAL_GROUP": 10,
+    "MODEL_CONDITIONAL_RIDGE": 0.01,
     # Every row counts the same, whatever config.py ships, in each test here that
     # does not choose a weighting
     "MODEL_ROW_WEIGHTS": "hour",
