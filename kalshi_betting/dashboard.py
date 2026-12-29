@@ -7,8 +7,8 @@ Purpose:
     Generates an interactive HTML performance dashboard from the results of a
     backtest run: one page, plus the folder of chunk files beside it that the
     page's filter bar loads other scenarios from. Assembles nine sections,
-    and up to three more when the run measured them (per-category k, the pair
-    rankings, K by days) — portfolio
+    and up to three more, as the run was asked for them (per-category k, the
+    pair rankings, K by days) — portfolio
     performance (equity curve, Sharpe, drawdown, and the selection's
     empirical k-hat and k-hat − k), returns decomposition (by month,
     category, entry price), calibration analysis (the time-series entry mid spread —
@@ -9318,9 +9318,9 @@ _SELL_DAYS_TITLE = (
     "least this many days after the weekly checkpoint, counted in calendar days (UTC): "
     "the latest close date among its markets less the checkpoint's date. Nearer to "
     "maturity than that, it is held until it pays out. The backtest reads the "
-    "close each market was scheduled for where it can work that out, and otherwise when "
-    "the market actually stopped trading, so an event decided early can then count as "
-    "maturing early. A live run reads each market's scheduled close. Used only while "
+    "close each market was scheduled for where it can work that out (a run can turn this "
+    "off), and otherwise when the market actually stopped trading, so an event decided "
+    "early can then count as maturing early. A live run reads each market's scheduled close. Used only while "
     "Sell names a level.")
 
 
@@ -24235,7 +24235,7 @@ def generate_dashboard(
     models_note: str = "",
 ) -> Path:
     """
-    Assemble the dashboard's sections (nine to twelve, as the run measured) into an HTML file, with a folder of chunk files beside it.
+    Assemble the dashboard's sections (nine to twelve, as the run was asked for them) into an HTML file, with a folder of chunk files beside it.
 
     Calls each _section_*() builder in order and streams the resulting HTML
     fragments into a full page with an embedded Plotly CDN script tag — plus

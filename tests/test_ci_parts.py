@@ -36,13 +36,13 @@ from tests import ci_parts
 _ROOT = Path(__file__).resolve().parent.parent
 _WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
 # How a test file reads the project's Markdown files: through the helper that
-# reads the notes, by a path written as one string (from the root, or from
-# docs/), or by a path built from parts that start at "docs". Any other name
-# ending in .md is left alone, since tests also write reports of their own
+# reads the notes, or by a path, which names the docs folder, a page from that
+# folder down, or one of the root's own files. Any other name ending in .md is
+# left alone, since tests also write reports of their own
 _READS_DOCUMENTS = re.compile(
-    r"import claude_docs"
-    r"|[\"'](?:(?:docs|guide|claude)/[\w/.-]+|README|CLAUDE)\.md[\"']"
-    r"|[\"']docs[\"']\s*[/,)]")
+    r"\b(?:import|from)\b.*\bclaude_docs\b"
+    r"|[\"'](?:(?:guide|claude)/[\w/.-]+|README|CLAUDE)\.md[\"']"
+    r"|[\"']docs(?:/[\w/.-]*)?[\"']")
 
 
 def _report(part: int, finished: list[str], collected=("a", "b"), parts: int = 2) -> dict:
@@ -331,11 +331,14 @@ class TestDocumentTestsAreNamedForIt:
 
     @pytest.mark.parametrize("line, reads", [
         ("from . import claude_docs", True),
+        ("from tests import ci_parts, claude_docs", True),
+        ("from tests.claude_docs import notes_text", True),
         ('(_ROOT / "README.md").read_text()', True),
         ('cls._lines("docs/guide/live-trading.md")', True),
         ('"notes", ["guide/backtest.md", "claude/run-commands.md"]', True),
         ('(_HERE.parent / "docs" / "guide" / "backtest.md").read_text()', True),
-        ('_HERE.parent.joinpath("docs", "guide", "backtest.md")', True),
+        ('(_ROOT / "docs/guide" / "setup.md").read_text()', True),
+        ('_DOCS = _ROOT / "docs"', True),
         # A report the test wrote itself, and a comment that names a document
         ('(folder / "report.md").read_text()', False),
         ("# docs/claude/known-gotchas/orders-and-v2.md explains it", False),

@@ -5917,8 +5917,8 @@ class ModelResults:
         not_trained (dict[str, str]): Kind -> why it has no results, in
             plain words for a page to show (a non-empty string).
         cap_replays (dict | None): The model replays kept for the Backtest
-            tab's Model based trading and Model menus (dashboard.pack_models
-            packs them): every trained kind replayed at
+            tab's Model based trading and Model menus
+            (dashboard._ChunkVisitor.pack_models packs them): every trained kind replayed at
             every size cap the tab's Size cap menu offers and every
             rebalancing choice, over the whole run (_model_cap_replays).
             (kind, cap, choice) -> SweepPoint: kind a trained kind (one
@@ -10641,8 +10641,8 @@ def _stated_deadline_dict(m: dict, profile: tuple) -> date | None:
     So a ladder-enabled backtest's pair population is NOT a subset of the live
     one on a subtitle-blank corpus, and the k-hat of the rule the switch
     shipped behind (not met — see config.TIME_SERIES_SAME_EVENT_LADDERS) was
-    measured on exactly such a corpus (see "Known residuals of the
-    cumulative-deadline rule" in
+    measured on exactly such a corpus (see "Subtitle drift: outcome
+    labels missing from old caches" in
     docs/claude/known-gotchas/time-series-pairing.md).
 
     Args:
@@ -23037,7 +23037,7 @@ def _model_cap_replays(
 
     These replays are kept for the Backtest tab, to show what a trained
     model would have traded (ModelResults.cap_replays, which
-    dashboard.pack_models packs for the page's Model menus). Each replay is
+    dashboard._ChunkVisitor.pack_models packs for the page's Model menus). Each replay is
     one walk
     (_simulate_at_discount) in model mode: each pair is bought, added to
     and trimmed at that kind's forecast for it that day (its

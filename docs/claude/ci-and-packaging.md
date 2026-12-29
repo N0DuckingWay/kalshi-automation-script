@@ -86,7 +86,7 @@ An edit to a document or a comment can fail the suite. `tests/claude_docs.py` re
 | `tests/test_backtest_docs.py` | The list of flags `--dashboard-only` refuses, in three documents, and the "You changed / What is trained again" table in the backtest guide |
 | `tests/test_v2_probe.py` | The probe's own header, help and closing line |
 
-**Name such a test for the documents.** CI's document job runs only files named `tests/test_*_docs.py`. A test that reads a Markdown file under another name would not run on a pull request that edits only documents, and `main` would fail right after the merge. Put it in a file with such a name. `TestDocumentTestsAreNamedForIt` in `tests/test_ci_parts.py` fails when another test file reads one through `tests/claude_docs.py`, or names a path into `docs/`, `README.md` or `CLAUDE.md` in its code.
+**Name such a test for the documents.** CI's document job runs only files named `tests/test_*_docs.py`. A test that reads a Markdown file under another name would not run on a pull request that edits only documents, and `main` would fail right after the merge. Put it in a file with such a name. `TestDocumentTestsAreNamedForIt` in `tests/test_ci_parts.py` fails when another test file reads one through `tests/claude_docs.py`, or holds the name of the `docs` folder, a path into it, `README.md` or `CLAUDE.md` as a string.
 
 ## Claude on GitHub
 

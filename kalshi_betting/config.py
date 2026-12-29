@@ -206,7 +206,8 @@ BUDGET_FRACTION               = 1.0
 # The most passes strategy's search for a pair's contract count may take
 # (strategy._halving_search). The search halves the range of counts each pass,
 # so 64 is far more than any range needs. If it were ever reached, the search
-# logs a WARNING and uses the largest count it has checked.
+# logs a WARNING and uses the largest count that passed, or skips the pair if
+# none did.
 SIZE_SOLVE_MAX_ITERATIONS     = 64
 
 # Tiered minimum YES ask price difference for time-series pairs, keyed by the
@@ -3749,9 +3750,8 @@ WORKER_STILL_RUNNING_SECONDS = 10 * 60
 # phase right after it held the whole window as one list and built two group
 # maps and two candidate-pair lists over it (the two TS-07 measurements below
 # predate SS-1 and describe that shape). This comment is the ONLY place
-# that records historical measurements: the
-# warning itself prints only the running process's own numbers, so it can never
-# quote a figure from some other run. Two runs on a 16 GB host, both over the
+# that records the two runs below: the warning itself prints only the running
+# process's own numbers, so it can never quote a figure from some other run. Two runs on a 16 GB host, both over the
 # same 1,089,165-record FIVE-DAY window — the cheapest run the tool supports —
 # measured this phase from opposite sides, and neither figure explains the
 # other (TS-07):
@@ -3808,9 +3808,9 @@ BACKTEST_RECORD_BYTES_ESTIMATE = 2_700
 #
 # The threshold sits in the middle of an enormous measured gap, so its exact
 # value is not load-bearing. Measured 2026-09-17 by streaming the assembled
-# caches on disk (this is the ONLY place that
-# records these figures — the census itself prints only the running process's
-# own numbers, per TS-07):
+# caches on disk (docs/claude/known-gotchas/backtest-data.md
+# gives the same percentages; the census itself prints only the running
+# process's own numbers, per TS-07):
 #   * settled_markets_2026-05-01_... , written 2026-08-03, i.e. PRE-fix:
 #     2,344,886 records, 2,301,327 of them blank — 1.86% coverage.
 #   * settled_markets_2026-09-07_... and settled_markets_2026-09-14_... , both

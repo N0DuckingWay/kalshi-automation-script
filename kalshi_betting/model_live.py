@@ -67,7 +67,8 @@ Dependencies:
     Besides those, numpy and the standard library; joblib (which loads
     scikit-learn and XGBoost models as it unpickles them) is imported only
     inside load_pinned_model, so importing this module stays light.
-    main.py imports it (every run in model mode, real-money runs included)
+    main.py imports it (and uses it in every run in model mode, real-money
+    runs included)
     and model_lab imports it for forecast. It imports nothing of the backtest,
     the pair database's writer, the model training, the depth model, the
     dashboards or the order code (trader.py).
