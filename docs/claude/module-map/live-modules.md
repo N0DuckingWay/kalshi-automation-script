@@ -150,7 +150,7 @@ In model mode, loads the one model file a run is pinned to and gives each pair t
 - `score_pairs`: the chance for each pair to buy or add to
 - `HeldScorer`: the chance for a held pair, when a trim asks
 - `build_row`: one pair's inputs, built as the pair database builds them
-- `CandleReads`: each market's candles, read at most once a run
+- `CandleReads`: each market's hourly candles, one-minute candles and trades, each read at most once a run and only when the model needs them
 
 **It must never:**
 

@@ -226,7 +226,8 @@ SET UP
 
 PAIR DATABASE AND MODELS
   5  backtest._refresh_pair_data          rebuild pair_data.sqlite: every possible pair
-       backtester.potential_pairs           settled since 2024-01-01, hour by hour
+       backtester.potential_pairs           settled since 2024-01-01, hour by hour, with
+                                            hourly and one-minute prices and trades
        pair_db.write_pair_data              (--no-pair-data skips it)
   6  backtest._train_models               train the forecasting models in a process of their
        model_lab.train_in_process           own (--no-models skips it)
@@ -259,7 +260,7 @@ SAVE AND REPORT
 What to know about these steps:
 
 - **A failure in a side step does not stop the run.** A pair database that cannot be rebuilt, a training that fails, or a Data, Pairs or Models page that cannot be built is one warning in the log, and the exit code does not change. The old pair database stays in place.
-- **A bad pair database is refused.** A rebuild is thrown away if it found no pair, missed the prices of more than 5% of its markets, or would keep fewer than 90% of the pairs in the old file.
+- **A bad pair database is refused.** A rebuild is thrown away if it found no pair, missed the prices of more than 5% of its markets (or one-minute prices for more than 5% of the time they were open), or would keep fewer than 90% of the pairs in the old file.
 - **Trades are sized over a modeled order book,** because Kalshi keeps no history of real ones. With no saved snapshot, every trade fills at the best price in any size, and the log and page say so.
 - **Step 17 can take many hours.** It simulates most menu settings in several worker processes. Finished work is kept until the page is written, so a build that stops can go on with `--dashboard-only`.
 - **Keep `backtest_dashboard_files/` with `backtest_dashboard.html`.** The page loads its other scenarios from that folder.
@@ -305,7 +306,7 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 
 | File | What it does |
 |---|---|
-| `historical.py` | Reads settled markets, hourly prices and Kalshi's list of series, and keeps them on disk. Live runs use it for categories and fees. |
+| `historical.py` | Reads settled markets, hourly and one-minute prices and Kalshi's list of series, and keeps them on disk. Live runs use it for categories and fees. |
 | `data_pull.py` | Saves newly settled markets each hour, for the next backtest. Off by default. |
 | `market_details.py` | Reads each settled market's full record and trades, and checks that they agree. |
 | `treasury.py` | Reads Treasury bill yields from the US Treasury, for the risk ratios. |

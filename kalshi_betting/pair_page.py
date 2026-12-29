@@ -1605,7 +1605,7 @@ def _movement_chart(ctx: _Build, sample: _Sample, measure: str, windows: list[st
 def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, windows: list[str],
                       masks: tuple) -> str:
     """
-    How much one price jumped from hour to hour, as boxes for paid and for lost pairs.
+    How much one price jumped on the way, as boxes for paid and for lost pairs.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1624,17 +1624,19 @@ def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, wind
         chart_id=f"move-{start}-volatility", title=f"Volatility of {words}",
         figure=f"volatility of {words}",
         what=(f"How much {words} jumped from one hour to the next in the window (dollars): 0.02 "
-              "means a usual hour's move was about 2 cents away from the average one. An offer "
-              "that appears, goes or shifts counts as a move, so in a contract few people trade "
-              "much of it is not trading. An hour in which nobody offers YES has no price, so "
-              "moves into, out of or across it are not counted."),
+              "means a usual hour's move was about 2 cents away from the average one. The 1 hour "
+              "window goes from one minute to the next instead, and a minute's move is smaller, "
+              "so do not compare it with the others. An offer that appears, goes or shifts counts "
+              "as a move, so in a contract few people trade much of it is not trading. When nobody "
+              "offers YES there is no price, so moves into, out of or across that time are not "
+              "counted."),
         x_title="Window the volatility is measured over", y_title="Volatility (dollars)")
 
 
 def _movement_section(ctx: _Build) -> str:
     """
     Movement: how each contract's mid and each spread moved over each window, and how much
-    the prices jumped from hour to hour on the way, paid against lost.
+    the prices jumped on the way, paid against lost.
 
     Reads the sample. A sampled row of an impossible pair is in neither group.
 
@@ -1659,11 +1661,11 @@ def _movement_section(ctx: _Build) -> str:
     intro = _note(
         f"{_sample_words(sample)} Each chart takes one measure and shows, for each window, "
         "how it changed in the sampled rows of pairs that paid (green) and of pairs that lost "
-        "(orange), then how much each price, and the gap between the two, jumped from hour to "
-        f"hour on the way (volatility). {_BOX_READING} A row's change is empty, and not counted, "
-        "when either value it needs is missing, as in a pair's first hours, and its volatility "
-        f"when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's hourly moves are "
-        "known. Rows of an impossible pair are left out.")
+        "(orange), then how much each price, and the gap between the two, jumped on the way "
+        f"(volatility). {_BOX_READING} A row's change is empty, and not counted, when either "
+        "value it needs is missing, as in a pair's first hours, and its volatility when fewer "
+        f"than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's moves are known. Rows of an "
+        "impossible pair are left out.")
     jumps = _windows_of("_volatility_")
     return (intro
             + "".join(_movement_chart(ctx, sample, measure, windows, masks)

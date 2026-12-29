@@ -1191,7 +1191,7 @@ VOLATILITY_WINDOWS = [("1h", "1 hour"), ("1d", "1 day"), ("1w", "7 days"), ("1m"
 
 
 class TestVolatility:
-    """The Movement section's charts of how much each price jumped from hour to hour."""
+    """The Movement section's charts of how much each price jumped on the way."""
 
     @pytest.mark.parametrize("start", VOLATILITIES)
     def test_a_box_for_paid_and_one_for_lost_in_each_window(self, tmp_path, monkeypatch, start):
@@ -1220,6 +1220,8 @@ class TestVolatility:
         for start, words in VOLATILITIES.items():
             assert f"move-{start}-volatility" in charts
             assert f"Volatility of {words}" in section
+        # The hour's figure is measured differently, and each chart says so
+        assert section.count("The 1 hour window goes from one minute to the next") == 3
 
     def test_one_with_no_figure_anywhere_has_no_chart_and_one_line(self, tmp_path, monkeypatch):
         specs = [_Spec(1, rows=[{"a_volatility_1d": 0.01}]), _Spec(0, rows=[{}])]
