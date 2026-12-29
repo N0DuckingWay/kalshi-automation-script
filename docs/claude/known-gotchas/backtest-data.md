@@ -266,8 +266,9 @@ A candle is one hour of a market's prices. `historical.fetch_candlesticks` gets 
 ### Always hourly
 
 - **Never ask for daily candles.** Kalshi makes a daily candle only for a market that is open across a midnight UTC. Most markets are not, so they would have no prices at all, and the backtest no trades.
-- **Hourly is the finest there is.** `period_interval=1` (minutes) gives HTTP 400.
-- **One request covers at most 5,000 candles,** about 208 days (`config.CANDLESTICK_MAX_CANDLES_PER_REQUEST`). A longer one gives HTTP 400, so long windows are split. If one part fails, the whole market has no candles and nothing is saved.
+- **Kalshi also serves one price a minute** (`period_interval=1`), on both endpoints and back to the pair database's first contracts. Only the pair database reads them, for its one-hour volatility.
+- **A minute record exists only for a minute in which something happened,** about 9 for each hour that has an hourly record. A missing minute means nothing changed.
+- **One request covers at most 5,000 candles,** about 208 days of hours or 3.5 days of minutes (`config.CANDLESTICK_MAX_CANDLES_PER_REQUEST`). A longer one gives HTTP 400, so long windows are split. If one part fails, the whole market has no candles and nothing is saved.
 - **The dollar price is in `yes_ask.close`.** The reader prefers the older `close_dollars` when it is there.
 
 ### Two endpoints, so prices run through today

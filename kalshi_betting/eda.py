@@ -1690,6 +1690,9 @@ INVENTORY_DESCRIPTIONS = {
                                    "hourly volume, open interest) for the markets the backtest "
                                    "priced and every market of the pair database, one gzipped "
                                    "file per market."),
+    historical._MINUTE_CANDLES_DIR.name: ("One-minute prices for the pair database's contracts, "
+                                          "read for the one-hour volatility, one gzipped file "
+                                          "per market."),
     "candlesticks": ("The older plain-JSON candle cache, which an older checkout of the bot "
                      "reads and writes; no longer read here."),
     "market_details.jsonl.gz": ("Each pair market's full record (its timing fields, strikes and "

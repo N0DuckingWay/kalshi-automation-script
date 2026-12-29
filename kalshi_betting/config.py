@@ -4147,18 +4147,27 @@ SCANNER_PROGRESS_LOG_EVERY_PAGES = 25
 
 # ── Backtest candlestick granularity ────────────────────────────────────────
 
-# Minutes per candle requested from /historical/markets/{ticker}/candlesticks.
-# 60 (hourly) is the finest the endpoint serves (period_interval=1 returns
-# HTTP 400). Daily (1440) will not do: it emits a bar only for a market open
+# Minutes per candle requested from /historical/markets/{ticker}/candlesticks
+# for the prices the backtest trades on and the pair database's hourly rows.
+# Daily (1440) will not do: it emits a bar only for a market open
 # across a UTC midnight, and most Kalshi markets open and close within one
 # day, so daily candles would leave most markets with no prices at all.
+# Kalshi serves one-minute candles too (MINUTE_CANDLE_PERIOD_MINUTES), which
+# only the pair database's one-hour volatility reads.
 # The backtest's prefilter reads this period too (backtester._checkpoint_floor):
 # changing it requires a new SETTLED_PREFILTER_CACHE_TAG.
 CANDLESTICK_PERIOD_INTERVAL_MINUTES = 60
 
+# Minutes per candle in the minute prices the pair database measures one-hour
+# volatility from (PAIR_VOLATILITY_WINDOWS). Kalshi makes a record only for a
+# minute in which something happened: about 9 for each hour that has an hourly
+# record, checked on 48 contracts on 2026-12-29
+MINUTE_CANDLE_PERIOD_MINUTES = 1
+
 # The most candles /historical/markets/{ticker}/candlesticks serves in ONE
 # request. A request spanning more is rejected with HTTP 400 "max
-# candlesticks: 5000" — observed during the DR-73 calibration fetch and
+# candlesticks: 5000", whatever its candle length: about 208 days of hourly
+# candles, or 3.5 days of one-minute ones. Observed during the DR-73 calibration fetch and
 # recorded in .git/dr73-calib/fetch_ladder_candles.py. The boundary is
 # consistent with that number: across the 3,704 time-series legs of the
 # 2026-09-23 calibration corpus, the longest request with a cached series
@@ -4189,6 +4198,11 @@ CANDLESTICK_MAX_CANDLES_PER_REQUEST = 5000
 # own folder (historical._CANDLES_DIR, backtest_cache/candlesticks_v3/, gzipped),
 # so the older candlesticks/ folder is never read or written.
 CANDLESTICK_CACHE_FIELDS_VERSION = 3
+# The same for a cached minute candle, which holds only the six fields
+# pair_features.leg_history reads (historical._RECENT_CANDLE_KEYS). It has a
+# version of its own because fetching every minute file again takes about
+# 43,000 requests, which a change to the hourly fields alone must not cause
+MINUTE_CANDLE_CACHE_FIELDS_VERSION = 1
 
 # market_details.py's requests: tickers per request, rows per page, and the
 # pause after each request.

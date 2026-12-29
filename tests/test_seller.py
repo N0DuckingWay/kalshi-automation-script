@@ -4414,10 +4414,12 @@ class TestRawCandlesThatCannotBeReadAreNoPrice:
         """Serve each market's raw candle page to recent_candles, recording each request."""
         self.pages = {ticker: list(page) for ticker, page in _FLAT_PAGES.items()}
         self.asked: list[str] = []
+        self.sent: list[dict] = []
 
         def get(client, path, **params):
             ticker = path.split("/markets/")[1].split("/")[0]
             self.asked.append(ticker)
+            self.sent.append(params)
             return {"candlesticks": self.pages.get(ticker, [])}
 
         monkeypatch.setattr(historical, "_historical_get", get)
@@ -4456,6 +4458,23 @@ class TestRawCandlesThatCannotBeReadAreNoPrice:
                 in caplog.text)
         assert f"Not trimming {_PAIR_TEXT}: its total price has not moved" in caplog.text
         assert set(self.asked) == {_A, _B}
+
+    def test_selling_and_rebalancing_ask_only_for_hourly_prices(self, monkeypatch):
+        # recent_candles can serve one-minute prices too (the live model scoring
+        # reads them), so the real requests are held to the hourly ones: one per
+        # read, each over its whole number of days plus one hour
+        case = _add_on_case()
+        self._add_ons(case, monkeypatch)
+        self._trims(case, monkeypatch)
+        reads = seller._Reads(MagicMock(), {}, {}, now_ts=_NOW.timestamp(), hold_days=3)
+        reads.candles(_A, "KXA-26")
+        assert len(self.sent) == len(self.asked) >= 5
+        assert {tuple(sorted(params)) for params in self.sent} == {
+            ("end_ts", "period_interval", "start_ts")}
+        assert {params["period_interval"] for params in self.sent} == {60}
+        then = seller.PRICE_THEN_MAX_AGE_DAYS * 86_400 + 3_600
+        assert ([params["end_ts"] - params["start_ts"] for params in self.sent]
+                == [then] * (len(self.sent) - 1) + [3 * 86_400 + 3_600])
 
     @pytest.mark.parametrize("yes_bid", ["1.5", "inf", 47])
     def test_a_yes_bid_that_is_not_a_price_holds_an_add_on_back(self, monkeypatch, caplog,

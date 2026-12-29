@@ -20,7 +20,7 @@ import pytest
 
 from kalshi_betting import config, historical
 
-from .conftest import SHIPPED_CACHE_DIR, SHIPPED_CANDLES_DIR
+from .conftest import SHIPPED_CACHE_DIR, SHIPPED_CANDLES_DIR, SHIPPED_MINUTE_CANDLES_DIR
 
 
 def _read_slice_file(path) -> list[dict]:
@@ -2548,6 +2548,7 @@ class TestOldTemporaryFiles:
         self.cache = tmp_path / "cache"
         monkeypatch.setattr(historical, "CACHE_DIR", self.cache)
         monkeypatch.setattr(historical, "_CANDLES_DIR", self.cache / "candlesticks_v3")
+        monkeypatch.setattr(historical, "_MINUTE_CANDLES_DIR", self.cache / "candlesticks_1m_v1")
         self.ended = _ended_process()
 
     def _leave(self, name, *, hours_old=25.0):
@@ -2565,6 +2566,7 @@ class TestOldTemporaryFiles:
             f"live_days/.2026-06-10.json.gz.{self.ended}.tmp",
             f"archive_days/.2026-06-01.json.gz.{self.ended}.tmp",
             f"candlesticks_v3/.KXA-1.json.gz.{self.ended}.tmp",
+            f"candlesticks_1m_v1/.KXA-1.json.gz.{self.ended}.tmp",
             # As a version before the process number was in the name left them
             "settled_markets_2026-06-05_binary.jsonl.gz.tmp",
             "live_days/2026-06-09.json.gz.tmp",
@@ -2572,7 +2574,7 @@ class TestOldTemporaryFiles:
         with caplog.at_level(logging.INFO):
             assert historical.remove_old_temporary_files() == len(left)
         assert [p for p in left if p.exists()] == []
-        assert any("Removed 7 temporary file(s)" in r.getMessage() for r in caplog.records)
+        assert any("Removed 8 temporary file(s)" in r.getMessage() for r in caplog.records)
 
     def test_everything_else_stays(self, caplog):
         kept = [
@@ -2595,11 +2597,12 @@ class TestOldTemporaryFiles:
         assert [p for p in kept if not p.exists()] == []
         assert caplog.records == []
 
-    def test_the_candle_folder_can_be_left_out(self):
+    def test_the_candle_folders_can_be_left_out(self):
         candle = self._leave(f"candlesticks_v3/.KXA-1.json.gz.{self.ended}.tmp")
+        minute = self._leave(f"candlesticks_1m_v1/.KXA-1.json.gz.{self.ended}.tmp")
         day = self._leave(f"live_days/.2026-06-10.json.gz.{self.ended}.tmp")
         assert historical.remove_old_temporary_files(candles=False) == 1
-        assert candle.exists() and not day.exists()
+        assert candle.exists() and minute.exists() and not day.exists()
 
     def test_no_cache_folder_is_nothing_to_do(self):
         assert historical.remove_old_temporary_files() == 0
@@ -2843,12 +2846,16 @@ class TestCandleCacheV3:
         assert SHIPPED_CACHE_DIR == config.PROJECT_ROOT / "backtest_cache"
         assert SHIPPED_CANDLES_DIR == SHIPPED_CACHE_DIR / "candlesticks_v3"
         assert historical.CANDLESTICK_CACHE_FIELDS_VERSION == 3
+        assert SHIPPED_MINUTE_CANDLES_DIR == SHIPPED_CACHE_DIR / "candlesticks_1m_v1"
+        assert historical.MINUTE_CANDLE_CACHE_FIELDS_VERSION == 1
 
     def test_no_test_reads_the_shipped_folders(self, tmp_path):
         # conftest's per-test guard: both folders sit in this test's own
         # tmp_path, the candle folder inside the cache folder as it ships
         assert historical.CACHE_DIR == tmp_path / SHIPPED_CACHE_DIR.name
         assert historical._CANDLES_DIR == historical.CACHE_DIR / SHIPPED_CANDLES_DIR.name
+        assert (historical._MINUTE_CANDLES_DIR
+                == historical.CACHE_DIR / SHIPPED_MINUTE_CANDLES_DIR.name)
 
     def test_a_fetch_is_cached_gzipped_and_reread_with_no_request(self, tmp_path, monkeypatch):
         get = MagicMock(return_value=_candle_payload("candles_archive_6h.json"))
@@ -3097,8 +3104,9 @@ class _CandleEndpoint:
     """
 
     def __init__(self, first_ts, last_ts, *, start_inclusive=True, end_inclusive=True,
-                 fail_on_call=None, fail_status=404):
-        self.series = list(range(first_ts, last_ts + 1, _HOUR))
+                 fail_on_call=None, fail_status=404, every=_HOUR):
+        self.series = list(range(first_ts, last_ts + 1, every))
+        self.periods: list[int] = []
         self.start_inclusive = start_inclusive
         self.end_inclusive = end_inclusive
         self.fail_on_call = fail_on_call or {}
@@ -3114,6 +3122,7 @@ class _CandleEndpoint:
     def __call__(self, _client, _path, **params):
         start, end = params["start_ts"], params["end_ts"]
         self.calls.append((start, end))
+        self.periods.append(params["period_interval"])
         call_no = len(self.calls)
         if self.fail_on_call.get(call_no, 0) > 0:
             self.fail_on_call[call_no] -= 1
@@ -3529,6 +3538,105 @@ class TestFetchCandlesticksPaging:
         raw = sum(len(endpoint.served(s, e)) for s, e in endpoint.calls)
         warnings = [r.getMessage() for r in caplog.records if "malformed" in r.getMessage()]
         assert warnings == [f"T1: dropped 2/{raw} malformed candles"]
+
+
+class TestMinuteCandles:
+    """The pair database's one-minute candles come through the same downloader
+    as the hourly ones, under a folder and a version of their own: same
+    requests, same all-or-nothing rule, and the hourly files never touched."""
+
+    OPEN = 1_700_000_000 - 1_700_000_000 % _HOUR
+    MINUTE = 60
+
+    @pytest.fixture(autouse=True)
+    def _folders(self, tmp_path):
+        self.hourly = historical._CANDLES_DIR
+        self.minutes = historical._MINUTE_CANDLES_DIR
+        assert self.hourly != self.minutes and tmp_path in self.minutes.parents
+
+    def _fetch(self, monkeypatch, endpoint, close_ts, *, open_ts=None, use_cache=True,
+               period=historical.MINUTE_CANDLE_PERIOD_MINUTES):
+        monkeypatch.setattr(historical, "_signed_raw_get", endpoint)
+        return historical.fetch_candlesticks(
+            MagicMock(), "T1", open_ts=self.OPEN if open_ts is None else open_ts,
+            close_ts=close_ts, use_cache=use_cache, rate_limit_sleep=0.0,
+            period_minutes=period)
+
+    def test_a_long_life_is_read_in_requests_the_exchange_will_serve(self, monkeypatch):
+        # 10 days of minutes: 14,400 of them, in requests of at most 4,999 that
+        # overlap by one minute
+        close = self.OPEN + 10 * 86_400
+        endpoint = _CandleEndpoint(self.OPEN, close, every=self.MINUTE)
+        out = self._fetch(monkeypatch, endpoint, close)
+        assert set(endpoint.periods) == {1} and len(endpoint.calls) == 3
+        for (_s1, e1), (s2, _e2) in zip(endpoint.calls, endpoint.calls[1:], strict=False):
+            assert s2 == e1 - self.MINUTE
+        assert max(e - s for s, e in endpoint.calls) == (_CAP - 1) * self.MINUTE
+        # Every minute once, in order, and only the six fields the pair database reads
+        assert [c["ts"] for c in out] == endpoint.served(self.OPEN, close)
+        assert all(tuple(c) == historical._RECENT_CANDLE_KEYS for c in out)
+
+    def test_a_saved_file_is_read_again_with_no_request(self, monkeypatch):
+        close = self.OPEN + 6 * _HOUR
+        endpoint = _CandleEndpoint(self.OPEN, close, every=self.MINUTE)
+        first = self._fetch(monkeypatch, endpoint, close)
+        assert _read_candle_cache(self.minutes, "T1") == {
+            "open_ts": self.OPEN, "close_ts": close, "period_interval": 1, "fields": 1,
+            "candles": first}
+        assert self._fetch(monkeypatch, endpoint, close) == first
+        assert len(endpoint.calls) == 1
+        # --no-cache asks again, and a window the file does not cover does too
+        self._fetch(monkeypatch, endpoint, close, use_cache=False)
+        self._fetch(monkeypatch, endpoint, close, open_ts=self.OPEN - _HOUR)
+        assert len(endpoint.calls) == 3
+
+    def test_the_hourly_and_the_minute_files_are_kept_apart(self, monkeypatch):
+        close = self.OPEN + 6 * _HOUR
+        hourly = self._fetch(monkeypatch, _CandleEndpoint(self.OPEN, close), close, period=60)
+        before = (self.hourly / "T1.json.gz").read_bytes()
+        minutes = self._fetch(
+            monkeypatch, _CandleEndpoint(self.OPEN, close, every=self.MINUTE), close)
+        assert len(hourly) == 7 and len(minutes) == 361
+        assert (self.hourly / "T1.json.gz").read_bytes() == before
+
+        def refuse(*_args, **_params):
+            raise AssertionError("asked for candles already saved")
+
+        # Each period reads back its own file, and the hourly record is whole
+        assert self._fetch(monkeypatch, refuse, close, period=60) == hourly
+        assert self._fetch(monkeypatch, refuse, close) == minutes
+        assert set(hourly[0]) > set(minutes[0])
+
+    def test_a_file_of_another_version_or_period_is_fetched_again(self, monkeypatch):
+        close = self.OPEN + 2 * _HOUR
+        endpoint = _CandleEndpoint(self.OPEN, close, every=self.MINUTE)
+        kept = {"open_ts": self.OPEN, "close_ts": close, "period_interval": 1, "fields": 1,
+                "candles": [{"ts": self.OPEN}]}
+        for changed in ({"fields": 2}, {"period_interval": 60}):
+            self.minutes.mkdir(parents=True, exist_ok=True)
+            historical._save_gz_json_cache(self.minutes / "T1.json.gz", {**kept, **changed})
+            assert len(self._fetch(monkeypatch, endpoint, close)) == 121
+        assert len(endpoint.calls) == 2
+
+    def test_one_failed_request_saves_nothing_and_says_which_prices(self, monkeypatch, caplog):
+        close = self.OPEN + 10 * 86_400
+        endpoint = _CandleEndpoint(self.OPEN, close, every=self.MINUTE, fail_on_call={2: 1})
+        with caplog.at_level(logging.WARNING):
+            assert self._fetch(monkeypatch, endpoint, close) == []
+        assert not (self.minutes / "T1.json.gz").exists()
+        assert [r.getMessage() for r in caplog.records] == [
+            "One-minute candlestick fetch failed for T1: HTTP 404 Injected (request 2 of 3)"]
+
+    def test_a_live_read_asks_for_minutes_and_saves_nothing(self, monkeypatch):
+        end = self.OPEN + _HOUR
+        endpoint = _CandleEndpoint(self.OPEN, end, every=self.MINUTE)
+        monkeypatch.setattr(historical, "_signed_raw_get", endpoint)
+        out = historical.recent_candles(
+            MagicMock(), "T1", "KXSERIES-26OCT08", self.OPEN, end,
+            period_minutes=historical.MINUTE_CANDLE_PERIOD_MINUTES)
+        assert endpoint.periods == [1] and endpoint.calls == [(self.OPEN, end)]
+        assert [c["ts"] for c in out] == list(range(self.OPEN, end + 1, 60))
+        assert not self.hourly.exists() and not self.minutes.exists()
 
 
 class TestExceptionSummary:
