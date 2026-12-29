@@ -67,7 +67,8 @@ Dependencies:
     Besides those, numpy and the standard library; joblib (which loads
     scikit-learn and XGBoost models as it unpickles them) is imported only
     inside load_pinned_model, so importing this module stays light.
-    main.py imports it (a dev run or a production dry run in model mode)
+    main.py imports it (and uses it in every run in model mode, real-money
+    runs included)
     and model_lab imports it for forecast. It imports nothing of the backtest,
     the pair database's writer, the model training, the depth model, the
     dashboards or the order code (trader.py).
@@ -1216,8 +1217,7 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
 
     The row is the whole row (build_row), whatever columns the model reads,
     so these tests never depend on the model's own list of columns. main.py
-    calls it in model mode (a dev run or a production dry run) after
-    enrichment and before sizing.
+    calls it in every run in model mode, after enrichment and before sizing.
 
     Args:
         client (Any): An authenticated KalshiClient for the production API.
@@ -1315,7 +1315,7 @@ class HeldScorer:
     _trim_one orients it: the market whose YES is held is A. Its row is
     built by build_row, at the same hour and from the same candle reads as
     score_pairs (hand both the same CandleReads and each market is read
-    once per run). main.py's production dry run in model mode hands one to
+    once per run). main.py's production runs in model mode hand one to
     plan_trims.
 
     Attributes:

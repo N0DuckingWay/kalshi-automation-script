@@ -1406,7 +1406,8 @@ def _v2_fill_status(
                 return "executed"
             # A zero fill is a kill only when nothing in the reply doubts it:
             # when the reply was honest, the position check reaches the same
-            # result after two reads and a pause
+            # result after reading the position again for up to 7 seconds (pauses
+            # of 1, 2 and 4 s)
             if not unreadable and status_doubt is None:
                 return "canceled"
             doubt = "; ".join(reason for reason in (

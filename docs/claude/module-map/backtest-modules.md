@@ -73,7 +73,7 @@ Checks the flags, runs each step in order, saves the run and builds the pages. I
 
 **When you add a flag:**
 
-- **Decide whether it shapes the run or only the page.** With `--dashboard-only`, the flags that shape a run (`_RUN_ONLY_FLAGS`: `--start-date`, `--balance`, `--no-cache`, `--latest-data`, `--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`, `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing within" flags, `--no-pair-data`, `--pair-data-only`, `--no-models` and `--new-models-only`) are refused (exit 2). Add a new one to that tuple and to this list, which `tests/test_backtest.py` reads.
+- **Decide whether it shapes the run or only the page.** With `--dashboard-only`, the flags that shape a run (`_RUN_ONLY_FLAGS`: `--start-date`, `--balance`, `--no-cache`, `--latest-data`, `--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`, `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing within" flags, `--no-pair-data`, `--pair-data-only`, `--no-models` and `--new-models-only`) are refused (exit 2). Add a new one to that tuple and to this list, which `tests/test_backtest_docs.py` reads.
 - **A flag that leaves part of the page out** also works on a rebuild, through `_without_families`. The page must be the one a full run with that flag builds.
 - **Without the size-cap runs, the other families stay at the run's own cap.** Per-category k's four runs are never narrowed that way, because they were simulated during the run.
 - **`--new-models-only` takes no other flag,** not even one that repeats its own default (exit 2).

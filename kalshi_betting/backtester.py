@@ -150,8 +150,8 @@ Dependencies:
     laid out for the Models page that model_page.py draws and the dashboard's
     Models tab shows, and their one shape check; a backtest handed a training run builds a
     ModelResults from its model replays, including each trained model
-    replayed at every size cap and rebalancing choice for the Backtest tab
-    (no page reads those yet), and every full backtest run,
+    replayed at every size cap and rebalancing choice (the Backtest tab's
+    Model based trading and Model menus show them), and every full backtest run,
     unless --no-models, hands it one, or the training's failure reason)
     and BacktestSweep
     (BacktestTrade, BacktestSweep,
@@ -3456,8 +3456,8 @@ class CapSweep:
     corpus the new market dicts are only those of pairs that enter with the
     tiers off and at no tier-on band, so they are bounded by that corpus's
     own tier-off-only pairs at the no-band band — a bound to re-measure per
-    corpus. On the DR-73 calibration corpus (start 2020-01-01, ladders on;
-    see CLAUDE.md's tier-off paragraph) that is 278 pairs, i.e. at most 556
+    corpus. On the DR-73 calibration corpus (start 2020-01-01, ladders on)
+    that is 278 pairs, i.e. at most 556
     new dicts (derived, not measured) beside at most 660 for its 330 tier-on
     no-band entries, a few MB. The ~800 tier-on figure above is a different
     corpus's (the 365-day run's), whose tier-off-only count was not measured.
@@ -5917,7 +5917,8 @@ class ModelResults:
         not_trained (dict[str, str]): Kind -> why it has no results, in
             plain words for a page to show (a non-empty string).
         cap_replays (dict | None): The model replays kept for the Backtest
-            tab (no page reads them yet): every trained kind replayed at
+            tab's Model based trading and Model menus
+            (dashboard._ChunkVisitor.pack_models packs them): every trained kind replayed at
             every size cap the tab's Size cap menu offers and every
             rebalancing choice, over the whole run (_model_cap_replays).
             (kind, cap, choice) -> SweepPoint: kind a trained kind (one
@@ -10640,8 +10641,9 @@ def _stated_deadline_dict(m: dict, profile: tuple) -> date | None:
     So a ladder-enabled backtest's pair population is NOT a subset of the live
     one on a subtitle-blank corpus, and the k-hat of the rule the switch
     shipped behind (not met — see config.TIME_SERIES_SAME_EVENT_LADDERS) was
-    measured on exactly such a corpus (see CLAUDE.md's DR-67 residual
-    list and the plan's own "prove the corpus before spending on it" step).
+    measured on exactly such a corpus (see "Subtitle drift: outcome
+    labels missing from old caches" in
+    docs/claude/known-gotchas/time-series-pairing.md).
 
     Args:
         m (dict): A market dict in the compact historical._market_to_dict form.
@@ -12353,7 +12355,9 @@ def _find_entry(
         event that resolved early can sit before the original schedule — a
         later-deadline leg that resolved early is ordered first on the
         realized gap, a recorded pre-existing residual, not something this
-        function's datetime ordering fixes (CLAUDE.md TS-06). With the
+        function's datetime ordering fixes (TS-06, "The impossible
+        settlement and its warning" in
+        docs/claude/known-gotchas/time-series-pairing.md). With the
         scheduled close on (config.BACKTEST_SCHEDULED_CLOSE), the order, the
         gap and the max_horizon_days check read the close a live run would
         have read (_maturity_close: the scheduled close where the market's
@@ -23032,8 +23036,9 @@ def _model_cap_replays(
     Replay every trained model at every size cap and rebalancing choice for the Backtest tab.
 
     These replays are kept for the Backtest tab, to show what a trained
-    model would have traded (ModelResults.cap_replays; no page reads them
-    yet). Each replay is one walk
+    model would have traded (ModelResults.cap_replays, which
+    dashboard._ChunkVisitor.pack_models packs for the page's Model menus). Each replay is
+    one walk
     (_simulate_at_discount) in model mode: each pair is bought, added to
     and trimmed at that kind's forecast for it that day (its
     _ForecastLookup), under model mode's fixed rules (tier floors off, band

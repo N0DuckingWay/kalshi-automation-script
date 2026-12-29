@@ -181,4 +181,4 @@ CI (`.github/workflows/ci.yml`) runs both commands on every push to `main` and o
 - changes only Markdown and README files, `ci.yml` and `claude-code-review.yml`; or
 - has a clean merge of `main` as its newest commit.
 
-A pull request that edits a Markdown or README file always runs the tests in `tests/test_*_docs.py`, which read most of the documentation. Two more test files read parts of it, such as the training table in [Backtest](backtest.md), so after editing that page also run `python3 -m pytest tests/test_new_models.py tests/test_backtest.py` yourself.
+A pull request that edits a Markdown or README file always runs the tests in `tests/test_*_docs.py`, which are the tests that read the documentation.
