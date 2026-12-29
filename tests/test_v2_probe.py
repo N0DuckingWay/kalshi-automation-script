@@ -1383,6 +1383,50 @@ class TestTransferStep:
         # The return leg must NOT be attempted while the cent is in flight.
         assert executed == [(0, 1, 1)]
 
+    def test_a_return_that_raises_says_to_check_before_moving_anything(
+        self, monkeypatch, capsys,
+    ):
+        # The return POST may have landed before it raised, so a move by hand
+        # could move the cent twice: the balances come first
+        self._arm(monkeypatch, shard_statuses(), [{0: 100, 1: 7}, {0: 99, 1: 8}])
+        sent = []
+
+        def transfer(client, source, dest, cents):
+            sent.append((source, dest, cents))
+            if len(sent) == 2:
+                raise ConnectionError("Connection broken")
+            return "t1"
+
+        monkeypatch.setattr(trader, "_execute_transfer", transfer)
+        assert v2_probe._step_transfer(MagicMock(), None, True, 1) == v2_probe._FAIL
+        # One attempt each way: the return is never sent again
+        assert sent == [(0, 1, 1), (1, 0, 1)]
+        printed = capsys.readouterr().out
+        assert "stranded" not in printed
+        assert "shard 0 held 100c and shard 1 held 7c" in printed
+        assert (printed.index("DO NOT MOVE ANYTHING YET")
+                < printed.index("check each shard's balance")
+                < printed.index("back by hand only if shard 1 still holds it"))
+
+    def test_a_shard_balance_that_was_not_read_is_never_printed_as_zero(
+        self, monkeypatch, capsys,
+    ):
+        # Shard 1 is missing from the first balance read: "held 0c" would make
+        # a cent that did go back look as if it were still there
+        self._arm(monkeypatch, shard_statuses(), [{0: 100}, {0: 99, 1: 501}])
+        replies = iter(["t1", ConnectionError("Connection broken")])
+
+        def transfer(client, source, dest, cents):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        monkeypatch.setattr(trader, "_execute_transfer", transfer)
+        assert v2_probe._step_transfer(MagicMock(), None, True, 1) == v2_probe._FAIL
+        printed = capsys.readouterr().out
+        assert "shard 0 held 100c and shard 1 held an unknown amount" in printed
+
     def test_self_transfer_is_refused_before_any_post(self, monkeypatch, capsys):
         # DR-22: --dest-shard 0 IS the source shard. Both existing guards (is
         # the shard advertised, are its transfers active) are satisfied by the

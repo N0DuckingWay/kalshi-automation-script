@@ -1960,12 +1960,18 @@ def _reread_position(
     the human-run order-path probe, whose buy re-reads use
     _position_unsettled too and whose close, kill and report re-reads stop
     on tests of their own.
-    The caller chooses the reader: a single-shot one (_position_count_once)
-    while a NO leg may be open and unhedged, the retried one
-    (_position_count) elsewhere. Each read takes as long as the reader
-    does, on top of the pauses: a single-shot read is bounded by the
-    client's request time limit, and a retried one can spend about 62 s
-    in backoff.
+    The caller chooses the reader. The mapping check and the unclear NO
+    leg's check use the single-shot one (_position_count_once), so that a NO
+    leg that may be open and unhedged waits less. The unclear YES leg's
+    check uses the retried one (_position_count) although the NO leg is
+    unhedged there too if the YES leg did not fill: a failed re-read could
+    leave that NO leg open until a person acts, or leave an earlier reading,
+    taken while the ledger may still have been behind, to decide whether to
+    sell it (see the comment in _execute_legs). The probe's re-reads are
+    retried too. Each read takes as long as the reader does, on top of the
+    pauses: a single-shot read about 2 minutes when Kalshi's reply stalls,
+    and a retried one about 62 s of pauses when every try fails at once, or
+    about 13 minutes when every try stalls.
 
     Args:
         read (Callable[[], float | None]): Reads the position once, as
@@ -3722,9 +3728,10 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     (_unclear_leg_reading, which logs it); the first reading never stands in
     for one. The NO leg's re-reads are
     single-shot (_position_count_once), so its unhedged wait is at most 7 s
-    of pauses plus the reads; the YES leg's are retried like the read beside
-    it, since a failed re-read would leave the NO leg unhedged, so each of
-    them can also spend about 62 s in backoff.
+    of pauses plus the reads. The YES leg's are retried, since a failed
+    re-read could leave the NO leg open until a person acts, or make the bot
+    sell it while it hedges a YES leg that did fill; each can spend about
+    62 s in pauses, or about 13 minutes when Kalshi's replies stall.
 
     Both starting positions must be read: when either read fails or does not
     give a finite number (_position_unread), nothing is sent and the pair is
@@ -4093,20 +4100,24 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
             # "rolled_back", which means this pair's NO contracts were sold
             # back and nothing of it is open.
             #
-            # Retried (_position_count), unlike the NO-leg re-reads above:
-            # this read's immediate neighbour is already retried, and the
-            # decision being protected — do not sell a live hedge — is exactly
-            # the ambiguity CLAUDE.md says the retry exists to preserve. The
-            # deciding argument is what a FAILED single-shot re-read would
-            # cost: an unknown delta, hence manual_review, which leaves the NO
-            # leg unhedged INDEFINITELY — strictly worse than a bounded wait
-            # and a correct unwind. The residual is the mirror of that: in the
-            # branch where the YES leg truly did not fill, the NO leg IS
-            # unhedged and these reads hold its unwind for up to 7 s of pauses
-            # plus the reads, each of which can spend ~62s in backoff, long
-            # enough for the later market's sellers to leave and the unwind to
-            # end rollback_failed. The first read above already carried that
-            # same exposure.
+            # These re-reads are retried (_position_count), unlike the NO
+            # leg's above, because of what a failed one would cost. If the
+            # first re-read fails, the change is unknown: the pair ends in
+            # manual_review and the NO leg stays open, perhaps unhedged, until
+            # a person acts. If a later one fails, an unchanged re-read taken
+            # as little as 1 s after the first reading decides; if the
+            # positions list was still behind a YES leg that did fill, the bot
+            # would sell the NO leg that hedges it.
+            #
+            # The cost is time. If the YES leg did not fill, the NO leg is
+            # unhedged while these reads hold its unwind back: 7 s of pauses
+            # plus the reads, each about 62 s of pauses when every try but the
+            # last fails at once, or about 13 minutes when they stall. With
+            # the first read above that is about 4 minutes, or 52 when replies
+            # stall, long enough for the later market's sellers to leave and
+            # the unwind to end rollback_failed. Single-shot re-reads would
+            # not help in one long outage: they start only once the first
+            # read, retried as well, has worked.
             leg = f"YES leg ({yes_leg.label}) raised for '{spec.pair.canonical_title}'"
             rereads = _reread_position(
                 lambda: _position_count(client, yes_leg.market.ticker), after_yes,
