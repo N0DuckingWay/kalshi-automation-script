@@ -19506,8 +19506,9 @@ class TestWeightMenu:
             "shut": "Weighting is shut at this closing choice, whose results are all sized by "
                     "Kelly.",
             "unshown": "The bar could not show the Trading tab's proposal, so it still shows "
-                       "the scenario before it. Live runs always size by Kelly, so the Trading "
-                       "tab keeps the settings it had.",
+                       "the scenario before it. Nothing is sent at this weighting. Once "
+                       "Weighting is on Kelly, the next choice on the bar, made here or there, "
+                       "proposes the settings the bar shows.",
             "phrases": [", weighted by Equal risk", ", weighted by Maximum Sharpe"]}
 
     def test_a_weighting_the_page_has_no_results_for_is_shut(self, monkeypatch, tmp_path):
@@ -19559,7 +19560,9 @@ class TestWeightScript:
     sets it back to Kelly. Shown in the dashboard, nothing is told to the
     Trading tab at another weighting, what was picked there is told back at
     Kelly, by the Weighting menu or by either "Yes", and a proposal puts the
-    menu on Kelly. Going back to Kelly with nothing picked tells nothing."""
+    menu on Kelly. Going back to Kelly with nothing picked tells nothing.
+    After a proposal that could not be drawn, the next choice told sends the
+    settings the bar shows, "Yes" too, and the red note says so before."""
 
     # The menus shut at another weighting besides "Skip if closing within"
     _GREYED = ("flt-rebalance", "flt-move", "flt-until", "flt-wait", "flt-sell", "flt-days")
@@ -19800,25 +19803,41 @@ class TestWeightScript:
         assert _note(snaps["kelly"]) == _note(snaps["applied"])
 
     @staticmethod
-    def _undrawable(page: str, data: dict) -> tuple[str, str]:
+    def _undrawable(page: str, data: dict, band: int | None = None, k: int | None = None,
+                    cap: int | None = None, own_rules: bool = False) -> tuple[str, str]:
         """
-        A Trading tab proposal at another spread band, and the file it needs.
+        A Trading tab proposal the bar does not show, and the file it needs.
 
         Args:
             page (str): The page's HTML.
             data (dict): Its base block.
+            band (int | None): The spread band it proposes, by its place on
+                the page; None for the first the page does not open on.
+            k (int | None): The k it proposes, likewise; None for the k the
+                page opens on.
+            cap (int | None): The size cap it proposes, as k.
+            own_rules (bool): Whether it trades a model this page does not
+                know, whose Model rules keep the reader's own spread band.
 
         Returns:
             tuple[str, str]: The proposal's query and its scenario's chunk
                 file, which a test takes away so it cannot be drawn.
         """
         pb, pk, pc = data["primary"]
-        band = next(i for i in range(len(data["bands"])) if i != pb)
+        pk, pc = pk if k is None else k, pc if cap is None else cap
+        if band is None:
+            band = next(i for i in range(len(data["bands"])) if i != pb)
+        assert data["grid"][band][pk][pc] is not None
         proposal = _proposed(
             tier_floors=True, spread_band=tuple(data["bands"][band]["value"]),
             interval_discount=data["ks"][pk]["value"], size_cap=data["caps"][pc]["value"],
             rebalance=False, min_price_move=None, rebalance_min_days_to_maturity=None,
             sell_at=None, sell_min_days=None)
+        if own_rules:
+            proposal = dataclasses.replace(
+                proposal, **{**config.model_fixed_toggles("my_rules"),
+                             "spread_band": proposal.spread_band},
+                model=make_model_pin("logit", "abcdef01"), model_rules="my_rules")
         return (defaults_server._settings_query(proposal),
                 _chunk_src(page, data["grid"][band][pk][pc]))
 
@@ -19842,7 +19861,8 @@ class TestWeightScript:
             *choose("flt-cap", cap), ["snap", "picked"]], framed=True, files_missing=(gone,))
         note = data["text"]["sync_unshown"] if proposed else ""
         assert _note(snaps["before"]) == note
-        assert _note(snaps["sized"]) == dashboard._WEIGHT_SYNC
+        assert _note(snaps["sized"]) == (
+            dashboard._WEIGHT_UNSHOWN if proposed else dashboard._WEIGHT_SYNC)
         assert snaps["kelly"]["selects"]["flt-weight"]["value"] == "kelly"
         assert _told(snaps["sized"]) == [] and _told(snaps["kelly"]) == []
         assert _note(snaps["kelly"]) == note
@@ -19852,19 +19872,84 @@ class TestWeightScript:
         assert [float(sent[f"spread_{end}"]) for end in ("min", "max")] == \
             data["bands"][pb]["value"]
 
-    def test_a_proposal_that_cannot_be_drawn_at_another_weighting_says_the_tab_keeps_its_own(
-            self, monkeypatch, tmp_path):
-        # The bar goes back to the other weighting, where no choice proposes
-        # anything, so the note never says that the next one will
+    @pytest.mark.parametrize("failed_at", [_WG[0], "kelly"])
+    def test_after_a_proposal_that_cannot_be_drawn_the_note_says_what_will_be_sent(
+            self, monkeypatch, tmp_path, failed_at):
+        # Whether the proposal fails at the other weighting or before the
+        # reader goes there, one choice made there proposes the whole bar once
+        # Weighting is back on Kelly, and the note says so all the while
         page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
-        query, gone = self._undrawable(page, TestFilterPage._data(page))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        cap = next(i for i in range(len(data["caps"])) if i != pc)
+        query, gone = self._undrawable(page, data)
+        choose = TestUntilScript._choose
         snaps = self._run(tmp_path, page, [
-            ["wait"], *TestUntilScript._choose("flt-weight", _WG[0]),
-            *_apply(query), ["wait"], ["settle"], ["snap", "failed"]],
+            ["wait"], *choose("flt-weight", failed_at), *_apply(query), ["wait"], ["settle"],
+            *choose("flt-weight", _WG[0]), ["snap", "failed"],
+            *choose("flt-cap", cap), ["snap", "picked"],
+            *choose("flt-weight", "kelly"), ["snap", "kelly"]],
             framed=True, files_missing=(gone,))
-        assert snaps["failed"]["selects"]["flt-weight"]["value"] == _WG[0]
-        assert _note(snaps["failed"]) == dashboard._WEIGHT_UNSHOWN
-        assert _told(snaps["failed"]) == []
+        for name in ("failed", "picked"):
+            assert snaps[name]["selects"]["flt-weight"]["value"] == _WG[0], name
+            assert _note(snaps[name]) == dashboard._WEIGHT_UNSHOWN, name
+            assert _told(snaps[name]) == [], name
+        [raw] = _told(snaps["kelly"])
+        sent = TestTradingSync._query(raw)
+        assert float(sent["size_cap"]) == data["caps"][cap]["value"]
+        assert [float(sent[f"spread_{end}"]) for end in ("min", "max")] == \
+            data["bands"][pb]["value"]
+        assert _note(snaps["kelly"]) == ""
+
+    @pytest.mark.parametrize("picks", ["none", "before", "after"])
+    @pytest.mark.parametrize("failed_at", [_WG[0], "kelly"])
+    @pytest.mark.parametrize("menu, no, own_rules", [
+        ("flt-catk", "off", False), ("flt-modelon", "no", False), ("flt-modelon", "no", True)])
+    def test_after_a_proposal_that_cannot_be_drawn_yes_sends_what_the_bar_shows(
+            self, monkeypatch, tmp_path, menu, no, own_rules, failed_at, picks):
+        # "Yes" at another weighting is such a next choice: as the red note
+        # said before it, it sends the k and size cap the bar shows, whether
+        # the reader picked them before the proposal failed, after it or never,
+        # and the bar's band where the Trading tab's model keeps the reader's
+        # own (own_rules). After "No" the bar still shows what was sent
+        make = _ck_offering if menu == "flt-catk" else _md_offering
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(make()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        others = [i for i in range(len(data["caps"])) if i != pc]
+        # The proposal differs from the bar in the size cap, and in k, or in
+        # the band where "Yes" can send one (own_rules)
+        band = next(i for i in range(len(data["bands"])) if i != pb) if own_rules else pb
+        k = pk if own_rules else next(i for i in range(len(data["ks"])) if i != pk)
+        query, gone = self._undrawable(page, data, band, k, others[0], own_rules)
+        choose = TestUntilScript._choose
+        cap = pc if picks == "none" else others[1]
+        pick = choose("flt-cap", cap)
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *choose("flt-weight", failed_at),
+            *(pick if picks == "before" else []), *_apply(query), ["wait"], ["settle"],
+            *choose("flt-weight", _WG[0]), *(pick if picks == "after" else []), ["snap", "there"],
+            *choose(menu, "yes"), ["wait"], ["settle"], ["snap", "yes"],
+            *choose(menu, no), ["wait"], ["settle"], ["snap", "no"]],
+            framed=True, files_missing=(gone,))
+        there = snaps["there"]["selects"]
+        assert [there[name]["value"] for name in
+                ("flt-weight", "flt-band", "flt-k", "flt-cap")] == [
+            _WG[0], str(pb), str(pk), str(cap)]
+        assert _note(snaps["there"]) == dashboard._WEIGHT_UNSHOWN
+        # At Kelly a pick made before the proposal is told at once
+        assert len(_told(snaps["there"])) == (picks == "before" and failed_at == "kelly")
+        for name in ("yes", "no"):
+            sent = TestTradingSync._query(_told(snaps[name])[-1])
+            assert float(sent["k"]) == data["ks"][pk]["value"], name
+            assert float(sent["size_cap"]) == data["caps"][cap]["value"], name
+            if own_rules:
+                assert [float(sent[f"spread_{end}"]) for end in ("min", "max")] == \
+                    data["bands"][pb]["value"], name
+        shown = snaps["no"]["selects"]
+        assert [shown[name]["value"] for name in ("flt-weight", "flt-k", "flt-cap")] == [
+            "kelly", str(pk), str(cap)]
+        assert data["text"]["sync_unshown"] not in _note(snaps["no"])
 
     @pytest.mark.parametrize("menu, yes, no, own_rules", [
         ("flt-catk", "yes", "off", False), ("flt-modelon", "yes", "no", False),

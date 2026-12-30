@@ -9620,7 +9620,7 @@ def _close_own_option(value) -> tuple[str, str]:
 # Kelly, and the one it shows at another "Skip if closing within" choice,
 # which shuts the select; the red note that says why the Trading tab does
 # not follow a weighting other than Kelly, and the one there after a proposal
-# of that tab's that could not be drawn
+# of that tab's that could not be drawn, which says what a choice will send
 _WEIGHT_OPTION_UNAVAILABLE = " (no results)"
 _WEIGHT_NOTES = {
     "not simulated": "(the other weightings were not simulated in this backtest)",
@@ -9635,7 +9635,9 @@ _WEIGHT_SHUT_NOTE = ("Weighting is shut at this closing choice, whose results ar
                      "Kelly.")
 _WEIGHT_SYNC = "Live runs always size by Kelly, so the Trading tab keeps the settings it had."
 _WEIGHT_UNSHOWN = ("The bar could not show the Trading tab's proposal, so it still shows the "
-                   f"scenario before it. {_WEIGHT_SYNC}")
+                   "scenario before it. Nothing is sent at this weighting. Once Weighting is on "
+                   "Kelly, the next choice on the bar, made here or there, proposes the settings "
+                   "the bar shows.")
 
 
 def _weight_text(weightings: list[str]) -> dict:
@@ -9653,8 +9655,9 @@ def _weight_text(weightings: list[str]) -> dict:
         dict: "note" (_WEIGHT_OTHER_NOTE, the grey note at a weighting other
             than Kelly), "sync" (_WEIGHT_SYNC, the red note there), "shut"
             (_WEIGHT_SHUT_NOTE, the grey note at another "Skip if closing
-            within" choice), "unshown" (_WEIGHT_UNSHOWN, the red note after
-            a proposal that could not be drawn) and "phrases" (what a
+            within" choice), "unshown" (_WEIGHT_UNSHOWN, the red note in
+            place of "sync" after a proposal that could not be drawn, until
+            another one or a choice told) and "phrases" (what a
             scenario's summary phrase gains at each weighting, e.g.
             ", weighted by Equal risk", in "weight" order).
     """
@@ -10037,8 +10040,8 @@ _SYNC_BLOCKED_TEXT = {
 # it keeps these. "sync_unshown" goes first when the proposal could not be
 # drawn (a chunk file that cannot be loaded): the bar still shows the
 # scenario before it, and the reader's next choice proposes the settings
-# the bar shows (at a weighting other than Kelly no choice proposes any, so
-# _WEIGHT_UNSHOWN is shown in its place)
+# the bar shows (at a weighting other than Kelly only once Weighting is on
+# Kelly, so _WEIGHT_UNSHOWN, which says that, is shown in its place)
 _SYNC_APPLY_TEXT = {
     "sync_not_here": ("The bar cannot show all of the Trading tab's proposal: {items}. A "
                       "choice on the bar changes only the settings chosen, so the Trading "
@@ -20834,7 +20837,8 @@ def _pack_text(raw: str) -> str:
 # its own, D.weight_text.shut) and on Kelly at
 # Per-category k "Yes" and Model based trading "Yes". Live runs size by
 # Kelly alone, so at another weighting the Trading tab is told nothing, the
-# red note says why (D.weight_text.sync, syncBlocked), a setting picked
+# red note says why (D.weight_text.sync, or D.weight_text.unshown after a
+# proposal that could not be drawn: syncBlocked), a setting picked
 # there is told once Kelly is back, by this select or by either "Yes"
 # (keepPicks), and a proposal puts the select on Kelly
 # (wanted, applyQuery). Like Rebalance it reaches neither the k-hat figures,
@@ -21755,7 +21759,9 @@ _FILTER_JS = r"""
       || folded(names) !== folded(theirs);
   }
   // Per-category k or Model based trading "Yes" picked at a weighting other
-  // than Kelly: the k and size cap the reader picked there (PICKED), which the
+  // than Kelly: the k and size cap the reader picked there (PICKED, which
+  // names every setting after a proposal that could not be drawn, as the red
+  // note there says: applyFailed), which the
   // Trading tab was never told, become what the bar keeps as the Trading
   // tab's (TRADING). "Yes" puts Weighting on Kelly and moves the selects to
   // the values its runs held, so what it tells, and where "No" puts the
@@ -21941,10 +21947,12 @@ _FILTER_JS = r"""
   }
   // Why the Trading tab cannot follow the scenario on screen, or null when
   // it can: a weighting other than Kelly, which no live run trades
-  // (D.weight_text.sync), a scenario that cannot become live settings
+  // (D.weight_text.sync, or D.weight_text.unshown while the bar could not
+  // draw the Trading tab's last proposal: UNSHOWN), a scenario that cannot
+  // become live settings
   // (D.text.sync_unrecorded), or ticks that stop it (syncBlockedByTicks)
   function syncBlocked() {
-    if (weightOther()) { return D.weight_text.sync; }
+    if (weightOther()) { return UNSHOWN ? D.weight_text.unshown : D.weight_text.sync; }
     return syncPairs() === null ? D.text.sync_unrecorded : syncBlockedByTicks();
   }
   // A message for the dashboard's tab page, sent to each of its two
@@ -22061,14 +22069,15 @@ _FILTER_JS = r"""
   // still shows the scenario before it, which the red note says, so the
   // reader's next choice tells every setting as the bar shows it (each
   // counts as picked), but those of a view the page lacks. At a weighting
-  // other than Kelly, where no choice is told, the note says that instead
-  // (D.weight_text.unshown)
+  // other than Kelly that choice is told only once Weighting is on Kelly, by
+  // its own select or by "Yes" on Per-category k or Model based trading
+  // (keepPicks), and the note says so (syncBlocked)
   function applyFailed() {
     UNSHOWN = true;
     PICKED = {};
     SETTINGS.forEach(function(s) { PICKED[s] = true; });
     if (FRAMED && TRADING !== null) {
-      setText('flt-sync-note', weightOther() ? D.weight_text.unshown
+      setText('flt-sync-note', weightOther() ? syncBlocked()
         : proposalNote(wanted(TRADING).missing));
     }
   }
