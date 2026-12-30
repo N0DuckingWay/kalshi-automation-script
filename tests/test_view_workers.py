@@ -407,11 +407,13 @@ class TestSamePage:
     def test_a_run_without_the_family_builds_the_same_page(self, tmp_path, monkeypatch, plain,
                                                            workers):
         # The page of a run saved without the other weightings is the page of
-        # a program that never looks for them, byte for byte
+        # a program that never looks for them, byte for byte. (A run that
+        # carries some the page cannot read is another page: its menu is there,
+        # shut, with a note.)
         bare = dataclasses.replace(_sweep(), weight_sweep=None)
         built = _page(tmp_path / "bare", bare, workers)
         monkeypatch.setattr(dashboard, "_with_weight", lambda source, _sweep, **_kwargs: source)
-        assert _page(tmp_path / "never", _sweep(), 1) == built
+        assert _page(tmp_path / "never", bare, 1) == built
         # Not vacuous: with them, more lists are written beside the page
         assert len(plain["files"]) > len(built["files"])
 
