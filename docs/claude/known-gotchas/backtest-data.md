@@ -98,8 +98,8 @@ This is the `min_settled_ts` gotcha. The live endpoint is asked for settlements 
 - **The log warns when under half of the eligible markets have an outcome label** (`config.BACKTEST_OUTCOME_LABEL_WARN_FRACTION`). A list made before the August 2026 fix had labels on 1.86% of its markets. Two made after it had them on 100% (measured 2026-09-17).
 - **Changing `INCLUDE_MVE_MARKETS` downloads every day again and overwrites it.** The setting is stamped inside each file but not in its path. Changing it back costs the same again.
 - **A damaged day file found at the start is downloaded again.**
-- **Two formats must stay readable:** the older single JSON document and the newer one-record-per-line form (`jsonl-v1`). Refetching the old ones costs hours. Both writers stay (`_day_store_save`, `_DayStreamWriter`).
-- **Tell the formats apart by the first line's content, never by whether the whole file parses.** A day with no markets is one line in the new format, and that line parses as a document.
+- **A day file holds one record per line (`jsonl-v1`), after a first line of facts about the file.** A day with no markets is that first line alone. `historical._DayStreamWriter` writes the files and `_day_store_iter` reads them.
+- **A first line that also holds the markets is refused, and the day is downloaded again.** Read as an ordinary first line, it would pass for a day with no markets.
 
 ## Memory: never hold the markets in a list
 
@@ -162,7 +162,7 @@ Every run ends at today. `historical._up_to_date_corpus` is the one place that d
 | The same, with `--latest-data` | Extended up to the minute |
 | From an earlier day | Extended: one cutoff read, then the live days from its frontier day |
 | The cutoff has passed its frontier day, or moved back | Rebuilt in full |
-| Dated after today, or with no assembly time or cutoff | Rebuilt in full |
+| Dated after today, or with no assembly time, cutoff or frontier day | Rebuilt in full |
 | Damaged, or its first line does not match its name | WARNING, then rebuilt in full |
 | The cutoff read or the extension fails | WARNING, then served as it was |
 

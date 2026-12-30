@@ -89,8 +89,8 @@ NOT_SUMMARISED_IN_TIME = "not summarised in time"
 _START_LINE = ("Data page: summarising day slices: %d to read, %d reused from earlier "
                "builds%s")
 # Read at most this many bytes of a slice's first line when looking for its
-# meta block during the reuse check: a streamed slice's meta line is a few
-# hundred bytes, and a legacy slice's first line is the whole file.
+# meta block during the reuse check: that line is a few hundred bytes, and a
+# damaged file's first line could be the whole file.
 _META_LINE_MAX_BYTES = 65_536
 _SECONDS_PER_HOUR = 3600.0
 _SECONDS_PER_DAY = 86_400
@@ -330,9 +330,8 @@ def _head_cutoff(path: Path) -> tuple[bool, int | None]:
 
     Returns:
         tuple[bool, int | None]: (known, cutoff_ts). known is False when the
-            first line is not a self-contained meta line (a legacy
-            single-document slice, or a file that cannot be read for any
-            reason): the caller then compares size and time alone.
+            first line is not a self-contained meta line (a damaged file, or
+            one that cannot be read for any reason): the caller then compares size and time alone.
     """
     try:
         with gzip.open(path, "rb") as fh:

@@ -36,7 +36,7 @@ Code comments and tests cite recorded findings by a short tag, such as DR-74 or 
 - **BS-22:** both event listings ask for `config.MARKET_PAGE_SIZE` records a page.
 - **BS-23:** a price candle that cannot be read is dropped with a warning that counts them.
 - **BS-32:** saved days that the archive now serves are removed from `live_days/`. In dev mode `--dry-run` changes nothing, since dev never sends an order; the run says so.
-- **TS-26:** day files in the older one-document format are still read. New ones are written one record per line.
+- **TS-26:** the form a day file is saved in: one record per line. A file that is one whole document is not read, and its day is downloaded again.
 
 ## Backtest rules
 

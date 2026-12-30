@@ -122,14 +122,14 @@ Notes:
     to the original sequential walks if the API drifts. See
     fetch_all_settled_markets for the full contract.
 
-    Day-slice files come in two interchangeable formats: the legacy single
-    gzipped JSON document written by _day_store_save, and the streamed
-    "jsonl-v1" line format written by _DayStreamWriter (which is what the
-    fetch workers use, so no worker ever holds a whole UTC day — millions of
-    records at 2026-08 volumes — in memory). _day_store_iter reads both (and
-    _day_store_load is its all-or-nothing list form); see the day-store
-    section for the routing rule. The live frontier (current, partial) day is
-    never saved as a finished day; it streams through a sink that keeps only the
+    Day-slice files hold one JSON value per line, gzipped (the "jsonl-v1"
+    format): the first line is the meta block and every later line one market.
+    _DayStreamWriter writes them as the records arrive, so no worker ever
+    holds a whole UTC day (millions of records at 2026-08 volumes) in memory,
+    and _day_store_iter reads them back (_day_store_load is its all-or-nothing
+    list form); see the day-store section. The live frontier (current,
+    partial) day is never saved as a finished day; it streams through a sink
+    that keeps only the
     caller's prefilter-passing records as each batch arrives and spools them
     to an anonymous temporary file (_fetch_live_phase, _FrontierSpool), so
     neither the partial day nor its prefilter-passing subset — which on the
@@ -249,7 +249,7 @@ from .scanner import EVENT_FEE_OVERRIDE_UNKNOWN, event_fee_override, event_serie
 # tens of millions of compact market dicts per full-history fetch. orjson is an
 # optional extra (`pip install -e ".[perf]"`) and emits plain JSON, so slices
 # written with it are readable by the stdlib fallback and vice versa — existing
-# caches never need refetching over this. See _day_store_save/_day_store_load.
+# caches never need refetching over this. See _DayStreamWriter/_day_store_iter.
 try:
     import orjson
 
@@ -2193,30 +2193,6 @@ def _pb_varint(value: int) -> bytes:
             return bytes(out)
 
 
-def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
-    """
-    Decode a protobuf varint from buf starting at pos.
-
-    Args:
-        buf (bytes): Buffer containing the varint.
-        pos (int): Offset of the varint's first byte.
-
-    Returns:
-        tuple[int, int]: (decoded value, offset just past the varint).
-
-    Raises:
-        IndexError: If the varint runs past the end of buf.
-    """
-    value = shift = 0
-    while True:
-        byte = buf[pos]
-        value |= (byte & 0x7F) << shift
-        pos += 1
-        if not (byte & 0x80):
-            return value, pos
-        shift += 7
-
-
 def _encode_archive_cursor(seconds: int, nanos: int, ticker: str) -> str:
     """
     Build an archive pagination cursor for a (created_time, ticker) position.
@@ -2241,49 +2217,6 @@ def _encode_archive_cursor(seconds: int, nanos: int, ticker: str) -> str:
     msg = (b"\x0a" + _pb_varint(len(ts_msg)) + ts_msg
            + b"\x12" + _pb_varint(len(tkr)) + tkr)
     return base64.urlsafe_b64encode(msg).decode().rstrip("=")
-
-
-def _decode_archive_cursor(cursor: str) -> tuple[int, int, str] | None:
-    """
-    Decode an archive pagination cursor into its keyset position.
-
-    Args:
-        cursor (str): Cursor string returned by /historical/markets.
-
-    Returns:
-        tuple[int, int, str] | None: (created_time seconds, nanos, ticker),
-            or None if the cursor doesn't parse as the expected protobuf.
-    """
-    try:
-        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
-        pos = 0
-        seconds = nanos = 0
-        ticker = ""
-        while pos < len(raw):
-            tag, pos = _pb_read_varint(raw, pos)
-            field, wire_type = tag >> 3, tag & 7
-            if wire_type == 2:  # length-delimited
-                length, pos = _pb_read_varint(raw, pos)
-                payload = raw[pos:pos + length]
-                pos += length
-                if field == 1:  # nested Timestamp
-                    sub = 0
-                    while sub < len(payload):
-                        sub_tag, sub = _pb_read_varint(payload, sub)
-                        sub_val, sub = _pb_read_varint(payload, sub)
-                        if sub_tag >> 3 == 1:
-                            seconds = sub_val
-                        elif sub_tag >> 3 == 2:
-                            nanos = sub_val
-                elif field == 2:
-                    ticker = payload.decode()
-            elif wire_type == 0:
-                _, pos = _pb_read_varint(raw, pos)
-            else:
-                return None
-        return seconds, nanos, ticker
-    except (ValueError, IndexError, UnicodeDecodeError):
-        return None
 
 
 class _FetchProgress:
@@ -2383,23 +2316,18 @@ def _format_duration(seconds: float) -> str:
 
 # ─── Day-slice disk store ─────────────────────────────────────────────────────
 
-# Day slices exist in TWO on-disk formats, both first-class and both readable:
-#
-#   legacy dict  — one gzipped JSON document {"meta": {...}, "markets": [...]}.
-#                  Written by _day_store_save. Hundreds of MB of these already
-#                  sit in backtest_cache/, so they must keep loading forever.
-#   "jsonl-v1"   — gzipped JSON Lines: line 1 is {"meta": {..., "format":
-#                  "jsonl-v1"}}, every later line is ONE compact market dict.
-#                  Written incrementally by _DayStreamWriter so a fetch worker
-#                  never holds a whole UTC day (millions of records) in RAM.
+# A day slice is a gzipped JSON Lines file, in the format named "jsonl-v1":
+# line 1 is {"meta": {..., "format": "jsonl-v1"}}, every later line is ONE
+# compact market dict. _DayStreamWriter writes it record by record, so a fetch
+# worker never holds a whole UTC day (millions of records) in RAM. A day with
+# no markets is the meta line alone.
 #
 # The tag lives inside the meta block, which is otherwise pass-through, so an
 # expect_meta identity check is unaffected by its presence.
 #
-# Since SS-1 the assembled settled-market cache (settled_markets_*.jsonl.gz,
-# see fetch_all_settled_markets) is written in the same "jsonl-v1" framing by
-# the same writer and read by the same reader, _day_store_iter; only its meta
-# block differs.
+# The assembled settled-market cache (settled_markets_*.jsonl.gz, see
+# fetch_all_settled_markets) is written in the same format by the same writer
+# and read by the same reader, _day_store_iter; only its meta block differs.
 _SLICE_FORMAT_JSONL = "jsonl-v1"
 
 # What reading a gzipped slice can raise when the FILE is at fault, as opposed
@@ -2483,7 +2411,7 @@ def _slice_dumps(obj) -> bytes:
 
 def _slice_loads(raw: bytes):
     """
-    Parse one day-slice JSON document (a whole legacy payload, or one JSONL line).
+    Parse one line of a day slice: its meta line, or one market.
 
     Args:
         raw (bytes): UTF-8 JSON bytes.
@@ -2624,19 +2552,16 @@ def _day_store_iter(
     The single reader of the on-disk slice format, shared by _day_store_load
     (which gathers it into a list, all or nothing), by _DaySliceStream (the
     lazy per-phase view fetch_all_settled_markets assembles from) and by
-    SettledCorpus (the assembled cache). Reads BOTH formats (see the format
-    note above): the legacy single JSON document and the streamed "jsonl-v1"
-    line format. Routing is done on file CONTENT, never on whether a
-    whole-file parse succeeds — an empty "jsonl-v1" day is a lone meta line,
-    which parses perfectly well as a JSON document, so a "did json.loads
-    work?" test would misclassify it as legacy and silently report every
-    empty day as having no meta match.
+    SettledCorpus (the assembled cache).
 
-    The JSONL path parses and yields one line at a time, so neither a
+    The first line must be the meta line: a JSON object with no "markets" key.
+    A first line that also holds the records under "markets" is not a file
+    these writers make, and is refused like any other unreadable file, so the
+    day is downloaded again.
+
+    It parses and yields one line at a time, so neither a
     multi-million-record day nor the assembled corpus is ever materialized by
-    this function; `keep` is applied per record before it is yielded. The
-    legacy path necessarily parses its whole document first (it is one JSON
-    value) and then yields from it.
+    this function; `keep` is applied per record before it is yielded.
 
     The meta block is checked before the first record is yielded. A problem
     found further in — a malformed line, a truncated or damaged stream —
@@ -2673,9 +2598,9 @@ def _day_store_iter(
 
     Raises:
         _SliceUnreadable: When the file is absent, not gzip, truncated,
-            damaged, not valid JSON, not of the expected shape (a non-object
-            record, meta block or document, or a non-list "markets"), or its
-            meta does not match `expect_meta`.
+            damaged, not valid JSON, not of the expected shape (a first line
+            that is not a meta line, or a non-object meta block or record), or
+            its meta does not match `expect_meta`.
     """
     if not path.exists():
         raise _SliceUnreadable(f"{path}: file does not exist")
@@ -2692,61 +2617,36 @@ def _day_store_iter(
             raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
         try:
             head = _slice_loads(first_line)
-        except ValueError:
-            # Not a self-contained first line. The only way our own writers
-            # produce this is a corrupt file, but a legacy slice written by
-            # some other tool could be pretty-printed across lines, so fall
-            # through to the whole-document parse below rather than
-            # declaring the file dead.
-            head = None
-        if isinstance(head, dict) and "markets" not in head:
-            # JSONL: a dict first line WITHOUT a "markets" key is the meta
-            # line (the absence of "markets" is the discriminator, and it
-            # holds for the meta-only empty-day file too).
-            _check_slice_meta(path, head.get("meta"), expect_meta)
-            _copy_meta(head.get("meta"), meta_out)
-            lines = iter(fh)
-            while True:
-                # Streaming, one record at a time: this is what keeps a
-                # multi-million-record file bounded on the read side. The
-                # read and the parse are guarded separately from `keep`, so a
-                # predicate failure is never mistaken for a damaged file.
-                try:
-                    line = next(lines)
-                except StopIteration:
-                    return
-                except _SLICE_READ_ERRORS as exc:
-                    raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
-                if not line.strip():
-                    continue
-                try:
-                    record = _slice_loads(line)
-                except ValueError as exc:
-                    raise _SliceUnreadable(f"{path}: malformed record line ({exc})") from exc
-                if not isinstance(record, dict):
-                    raise _SliceUnreadable(f"{path}: a record line is not a JSON object")
-                if keep is None or keep(record):
-                    yield record
-        try:
-            rest = fh.read()
-        except _SLICE_READ_ERRORS as exc:
-            raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
-    try:
-        payload = head if (head is not None and not rest.strip()) else _slice_loads(
-            first_line + rest
-        )
-    except ValueError as exc:
-        raise _SliceUnreadable(f"{path}: not valid JSON ({exc})") from exc
-    if not isinstance(payload, dict):
-        raise _SliceUnreadable(f"{path}: document is not a JSON object")
-    _check_slice_meta(path, payload.get("meta"), expect_meta)
-    _copy_meta(payload.get("meta"), meta_out)
-    markets = payload.get("markets") or []
-    if not isinstance(markets, list) or not all(isinstance(m, dict) for m in markets):
-        raise _SliceUnreadable(f"{path}: \"markets\" is not a list of JSON objects")
-    for m in markets:
-        if keep is None or keep(m):
-            yield m
+        except ValueError as exc:
+            raise _SliceUnreadable(f"{path}: first line is not valid JSON ({exc})") from exc
+        # The first line holds the meta block alone; one that also holds the
+        # records is no file these writers make, and reads as unreadable
+        if not isinstance(head, dict) or "markets" in head:
+            raise _SliceUnreadable(f"{path}: first line is not a header")
+        _check_slice_meta(path, head.get("meta"), expect_meta)
+        _copy_meta(head.get("meta"), meta_out)
+        lines = iter(fh)
+        while True:
+            # Streaming, one record at a time: this is what keeps a
+            # multi-million-record file bounded on the read side. The
+            # read and the parse are guarded separately from `keep`, so a
+            # predicate failure is never mistaken for a damaged file.
+            try:
+                line = next(lines)
+            except StopIteration:
+                return
+            except _SLICE_READ_ERRORS as exc:
+                raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
+            if not line.strip():
+                continue
+            try:
+                record = _slice_loads(line)
+            except ValueError as exc:
+                raise _SliceUnreadable(f"{path}: malformed record line ({exc})") from exc
+            if not isinstance(record, dict):
+                raise _SliceUnreadable(f"{path}: a record line is not a JSON object")
+            if keep is None or keep(record):
+                yield record
 
 
 def _day_store_load(
@@ -2757,15 +2657,13 @@ def _day_store_load(
     """
     Load a day-slice file if it exists and its metadata matches expectations.
 
-    The all-or-nothing form of _day_store_iter (see there for both formats,
-    the content-based routing rule and the per-record `keep`): the records are
-    gathered into a list only once the whole file has been read cleanly. Any
-    malformed line, unreadable file, or meta mismatch fails the WHOLE slice
-    (returns None → the caller refetches the day); a partially decodable slice
-    is never returned, which is the same contract the single-document format
-    always had. Used by the phases' reuse prescans (with _discard_all, so
-    nothing is retained) and by direct callers; assembly streams through
-    _DaySliceStream instead.
+    The all-or-nothing form of _day_store_iter (see there for the format and
+    the per-record `keep`): the records are gathered into a list only once the
+    whole file has been read cleanly. Any malformed line, unreadable file, or
+    meta mismatch fails the WHOLE slice (returns None → the caller refetches
+    the day); a partially decodable slice is never returned. Used by the
+    phases' reuse prescans (with _discard_all, so nothing is retained) and by
+    direct callers; assembly streams through _DaySliceStream instead.
 
     Args:
         path (Path): File path from _day_store_path().
@@ -2790,42 +2688,6 @@ def _day_store_load(
         return None
 
 
-def _day_store_save(path: Path, meta: dict, markets: list[dict]) -> None:
-    """
-    Atomically persist one completed day slice in the LEGACY single-document format.
-
-    Written gzip-compressed (the settled-market history is tens of millions of
-    records; plain JSON would be ~10x larger) via a temp file + rename so an
-    interrupted run can never leave a truncated file that a later run would
-    trust.
-
-    Serialized with orjson when available, otherwise the stdlib json module.
-    Both produce plain JSON, so a slice written by one is readable by the other
-    — existing caches stay valid regardless of which is installed.
-
-    Deliberately still writes the legacy format rather than "jsonl-v1": it is
-    handed a fully-materialized list anyway, so it gains nothing from
-    streaming. It is NOT on any production path — both persisting fetch
-    workers use _DayStreamWriter, because they are exactly the callers that
-    must not hold a whole day in memory — so this is the legacy format's
-    writer of record, exercised by the tests and kept so the format both
-    writers must stay compatible with cannot rot. The legacy READ path is
-    live: hundreds of MB of legacy slices are already on disk and
-    _day_store_load still routes to them (TS-26).
-
-    Args:
-        path (Path): Destination path from _day_store_path().
-        meta (dict): Metadata block checked by _day_store_load on reuse.
-        markets (list[dict]): Compact market dicts (see _market_to_dict).
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _temporary_path(path)
-    payload = {"meta": meta, "markets": markets}
-    with gzip.open(tmp, "wb", compresslevel=1) as fh:
-        fh.write(_slice_dumps(payload))
-    tmp.replace(path)
-
-
 class _DayStreamWriter:
     """
     Incremental writer for one "jsonl-v1" file: a day slice, or the assembled cache.
@@ -2843,7 +2705,7 @@ class _DayStreamWriter:
     assembled corpus is never held in memory either; only the meta block it is
     given differs from a day slice's.
 
-    Atomicity contract is identical to _day_store_save: everything is written
+    An interrupted write leaves no file behind: everything is written
     to a temporary file of this process's own (_temporary_path) and only put
     in place by commit() or commit_unless_saved(), so the visible file is
     either absent or complete — a later run can never trust a slice that was
@@ -6156,40 +6018,6 @@ def _served_stale(corpus: SettledCorpus) -> SettledCorpus:
     return corpus.with_provenance(dc_replace(provenance, stale=True))
 
 
-def _first_live_settle(corpus: SettledCorpus, cutoff_ts: int) -> int | None:
-    """
-    When the newest record of an assembled cache's live part settled: the first record at or after its cutoff.
-
-    A full assembly writes its archive records first (each settled before the
-    cutoff it read), then its live records, its frontier window first (that
-    day's records, as the endpoint serves them), then whole days newest
-    first; so the first record settled at or after the cutoff belongs to
-    the frontier day — or, when that window held nothing, to an earlier day,
-    which only makes an extension read one more stored day. Walks the
-    archive part once and stops there.
-
-    Args:
-        corpus (SettledCorpus): The validated cache.
-        cutoff_ts (int): The archive cutoff it was assembled under.
-
-    Returns:
-        int | None: That record's settlement, epoch seconds (whole); None
-            when no record settled at or after the cutoff.
-    """
-    walk = iter(corpus)
-    try:
-        for m in walk:
-            settle = _iso_epoch(m.get("settlement_ts"))
-            if settle is not None and settle >= cutoff_ts:
-                return int(settle)
-        return None
-    finally:
-        # An abandoned walk: close its file now, not when it is collected
-        close = getattr(walk, "close", None)
-        if close is not None:
-            close()
-
-
 def _up_to_date_corpus(
     corpus: SettledCorpus,
     hist_client: Any,
@@ -6217,22 +6045,15 @@ def _up_to_date_corpus(
         "extended");
       * the cutoff has moved past its frontier day (markets it would need
         have migrated into the archive, which the live endpoint no longer
-        serves), moved backward, or the cache records no cutoff or assembly
-        time: None, and the caller re-assembles in full — each with an INFO
-        line giving the reason;
+        serves), moved backward, or the cache records no cutoff, frontier day
+        or assembly time: None, and the caller re-assembles in full — each
+        with an INFO line giving the reason;
       * the cutoff read, or the extension itself, fails: a WARNING naming the
         failure, and the cache is served as it was ("stale"), its provenance
         marked stale so the closing log line and the dashboard header do not
         call it today's (_served_stale).
-    A cache written before live_frontier_ts existed counts as today's when it
-    was assembled today, and otherwise is extended from the day BEFORE the
-    one it was assembled on, or from the day its newest live record settled
-    on when that is earlier (_first_live_settle, one walk of its archive
-    part): an assembly that ran across one or more UTC midnights captured
-    its frontier day only partly, and a day slice already on disk costs a
-    read, not a fetch. A meta value no datetime can hold reads as
-    unrecorded (_meta_epoch), so a damaged block costs a re-assembly, never
-    an exception.
+    A meta value no datetime can hold reads as unrecorded (_meta_epoch), so a
+    damaged block costs a re-assembly, never an exception.
 
     Args:
         corpus (SettledCorpus): The validated cache.
@@ -6263,43 +6084,21 @@ def _up_to_date_corpus(
     # Range-checked: a value no datetime can hold reads as unrecorded, so a
     # damaged meta block costs a re-assembly, never an exception
     frontier = _meta_epoch(meta.get("live_frontier_ts"))
-    assembled_lo: int | None = None
-    if frontier is not None:
-        if frontier == today_lo and not latest:
-            return corpus, "today"
-        if frontier > today_lo:
-            logging.info("Assembled cache %s says its frontier day is after today "
-                         "by this host's clock — re-assembling the window in full", name)
-            return None
-    else:
-        assembled_ts = int(assembled.timestamp())
-        assembled_lo = assembled_ts - (assembled_ts % _DAY_SECONDS)
-        if assembled_lo == today_lo and not latest:
-            return corpus, "today"
-        if assembled_lo > today_lo:
-            logging.info("Assembled cache %s says it was assembled after today by "
-                         "this host's clock — re-assembling the window in full", name)
-            return None
+    if frontier is None:
+        logging.info("Assembled cache %s records no frontier day, so it cannot be "
+                     "brought up to date — re-assembling the window in full", name)
+        return None
+    if frontier == today_lo and not latest:
+        return corpus, "today"
+    if frontier > today_lo:
+        logging.info("Assembled cache %s says its frontier day is after today "
+                     "by this host's clock — re-assembling the window in full", name)
+        return None
     old_cutoff = _meta_epoch(meta.get("archive_cutoff_ts"))
     if old_cutoff is None:
         logging.info("Assembled cache %s records no archive cutoff, so it cannot be "
                      "brought up to date — re-assembling the window in full", name)
         return None
-    if frontier is None:
-        # No frontier recorded (a cache written before the stamp existed):
-        # extend from the day before it was assembled, or from the day its
-        # newest live record settled on if that is earlier — an assembly can
-        # run across more than one UTC midnight between its live fetch and
-        # its stamp, and extending from too late a day would drop the rest
-        # of its frontier day for good
-        frontier = assembled_lo - _DAY_SECONDS
-        newest = _first_live_settle(corpus, old_cutoff)
-        if newest is not None:
-            frontier = min(frontier, newest - newest % _DAY_SECONDS)
-        if _meta_epoch(frontier) is None:
-            logging.info("Assembled cache %s records no frontier day, and none can be "
-                         "worked out from it — re-assembling the window in full", name)
-            return None
     try:
         # The one network read a decision needs
         raw = _historical_get(hist_client, f"{_API_PREFIX}/historical/cutoff")
@@ -7015,9 +6814,8 @@ def _merge_candle_pages(candles: list[dict]) -> list[dict]:
     so a candle in an overlap can come back from both; the first copy in
     timestamp order is kept (the sort is stable, so that is the earlier
     request's). Sorting is what makes the result safe for
-    backtester._candles_at_or_before (and its reference,
-    _candle_at_or_before), which stop at the first candle past each moment
-    and so need an ascending series.
+    backtester._candles_at_or_before, which stops at the first candle past
+    each moment and so needs an ascending series.
 
     Only called when a window took more than one request: a single response
     is returned exactly as the endpoint ordered it, as it always was.

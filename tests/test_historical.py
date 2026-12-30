@@ -1,4 +1,5 @@
 """Tests for historical.py — event-title cache and dict serialization."""
+import base64
 import copy
 import gzip
 import json
@@ -26,15 +27,11 @@ from .conftest import SHIPPED_CACHE_DIR, SHIPPED_CANDLES_DIR, SHIPPED_MINUTE_CAN
 def _read_slice_file(path) -> list[dict]:
     """Read a day-slice file's records with no help from historical.py.
 
-    Understands both on-disk formats so slice-content assertions stay
-    independent of which writer produced the file (legacy single JSON document
-    vs. streamed "jsonl-v1" lines).
+    The first line is the meta block and every later line one market, so
+    slice-content assertions do not lean on the reader they check.
     """
     with gzip.open(path, "rt", encoding="utf-8") as fh:
         lines = fh.read().splitlines()
-    head = json.loads(lines[0])
-    if "markets" in head:
-        return json.loads("\n".join(lines))["markets"]
     return [json.loads(line) for line in lines[1:] if line.strip()]
 
 
@@ -641,6 +638,73 @@ def _created_key(m):
     return (parts[0] + parts[1] / 1e9, m["ticker"])
 
 
+def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    """
+    Decode a protobuf varint from buf starting at pos.
+
+    Args:
+        buf (bytes): Buffer containing the varint.
+        pos (int): Offset of the varint's first byte.
+
+    Returns:
+        tuple[int, int]: (decoded value, offset just past the varint).
+
+    Raises:
+        IndexError: If the varint runs past the end of buf.
+    """
+    value = shift = 0
+    while True:
+        byte = buf[pos]
+        value |= (byte & 0x7F) << shift
+        pos += 1
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+
+
+def _decode_archive_cursor(cursor: str) -> tuple[int, int, str] | None:
+    """
+    Decode an archive pagination cursor into its keyset position.
+
+    Args:
+        cursor (str): Cursor string returned by /historical/markets.
+
+    Returns:
+        tuple[int, int, str] | None: (created_time seconds, nanos, ticker),
+            or None if the cursor doesn't parse as the expected protobuf.
+    """
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        pos = 0
+        seconds = nanos = 0
+        ticker = ""
+        while pos < len(raw):
+            tag, pos = _pb_read_varint(raw, pos)
+            field, wire_type = tag >> 3, tag & 7
+            if wire_type == 2:  # length-delimited
+                length, pos = _pb_read_varint(raw, pos)
+                payload = raw[pos:pos + length]
+                pos += length
+                if field == 1:  # nested Timestamp
+                    sub = 0
+                    while sub < len(payload):
+                        sub_tag, sub = _pb_read_varint(payload, sub)
+                        sub_val, sub = _pb_read_varint(payload, sub)
+                        if sub_tag >> 3 == 1:
+                            seconds = sub_val
+                        elif sub_tag >> 3 == 2:
+                            nanos = sub_val
+                elif field == 2:
+                    ticker = payload.decode()
+            elif wire_type == 0:
+                _, pos = _pb_read_varint(raw, pos)
+            else:
+                return None
+        return seconds, nanos, ticker
+    except (ValueError, IndexError, UnicodeDecodeError):
+        return None
+
+
 class _FakeArchive:
     """In-memory /historical/markets: (created DESC, ticker DESC) keyset pages."""
 
@@ -660,7 +724,7 @@ class _FakeArchive:
             if self.opaque:
                 idx = int(cursor[1:])
             else:
-                seconds, nanos, ticker = historical._decode_archive_cursor(cursor)
+                seconds, nanos, ticker = _decode_archive_cursor(cursor)
                 cursor_key = (seconds + nanos / 1e9, ticker)
                 # Keyset: first record strictly AFTER the cursor position in
                 # descending order, i.e. with a smaller (created, ticker) key.
@@ -1213,7 +1277,7 @@ class TestShardedFetch:
         cache_dir = tmp_path / "cache"
         assert (cache_dir / "settled_markets_2026-06-05_testpred_nomve.jsonl.gz").exists()
         assert not (cache_dir / "settled_markets_2026-06-05_nomve.jsonl.gz").exists()
-        # SS-1: new runs never write the legacy single-document format.
+        # Only the gzipped line format is written, never a plain .json file
         assert not list(cache_dir.glob("settled_markets_*.json"))
 
         # Second prefiltered run hits the tagged cache: zero API calls.
@@ -1397,7 +1461,7 @@ class TestArchiveCursorCodec:
         cursor = historical._encode_archive_cursor(
             1778713796, 165186000, "KXMVECROSSCATEGORY-S2026AED5FC84CB7-70D7C8ECAC6",
         )
-        assert historical._decode_archive_cursor(cursor) == (
+        assert _decode_archive_cursor(cursor) == (
             1778713796, 165186000, "KXMVECROSSCATEGORY-S2026AED5FC84CB7-70D7C8ECAC6",
         )
 
@@ -1471,8 +1535,7 @@ class TestPruneStaleLiveDays:
         path = historical._day_store_path("live_days", day_lo)
         meta = {"kind": "live_settled_day", "cutoff_ts": 0,
                 "include_mve": True, "complete": True}
-        historical._day_store_save(path, meta, [{"ticker": "T1"}])
-        return path
+        return _write_jsonl(path, meta, [{"ticker": "T1"}])
 
     def test_prunes_only_fully_pre_cutoff_days(self, tmp_path, monkeypatch, caplog):
         monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
@@ -1529,10 +1592,6 @@ class TestPruneStaleLiveDays:
 class TestDayStreamWriter:
     """BS-15: day slices are streamed out in chunks so no fetch worker ever
     holds a whole UTC day (millions of records at 2026-08 volumes) in memory.
-
-    The streamed "jsonl-v1" format and the legacy single-document format must
-    both stay readable — hundreds of MB of legacy slices already sit in
-    backtest_cache/ and refetching them costs hours.
     """
 
     META = {"kind": "archive_created_day", "cutoff_ts": 100,
@@ -1557,9 +1616,8 @@ class TestDayStreamWriter:
         assert _read_slice_file(path) == markets
 
     def test_empty_day_is_meta_only_and_loads_as_zero_records(self, tmp_path):
-        # Routing edge: a meta-only file whole-parses as a perfectly good JSON
-        # dict, so routing on "did json.loads succeed" would call this legacy
-        # and report no markets key. It must route on CONTENT and load as [].
+        # A day with no markets is the meta line alone. It must load as an
+        # empty day, not as a file with no records to read.
         path = tmp_path / "2026-06-07.json.gz"
         with historical._DayStreamWriter(path, self.META) as writer:
             writer.commit()
@@ -1567,20 +1625,20 @@ class TestDayStreamWriter:
         # ...and specifically not None, which would mean "refetch this day"
         assert historical._day_store_load(path, self.META) is not None
 
-    def test_meta_mismatch_rejects_both_formats(self, tmp_path):
-        drifted = {**self.META, "cutoff_ts": 200}
-        jsonl = tmp_path / "jsonl.json.gz"
-        with historical._DayStreamWriter(jsonl, self.META) as writer:
+    def test_a_file_with_other_meta_or_no_meta_line_is_refused(self, tmp_path):
+        path = tmp_path / "2026-06-09.json.gz"
+        with historical._DayStreamWriter(path, self.META) as writer:
             writer.write_records(self._markets(2))
             writer.commit()
-        legacy = tmp_path / "legacy.json.gz"
-        historical._day_store_save(legacy, self.META, self._markets(2))
-
-        assert historical._day_store_load(jsonl, drifted) is None
-        assert historical._day_store_load(legacy, drifted) is None
-        # Sanity: both load fine under the matching expectation
-        assert historical._day_store_load(jsonl, self.META)
-        assert historical._day_store_load(legacy, self.META)
+        assert historical._day_store_load(path, {**self.META, "cutoff_ts": 200}) is None
+        # Sanity: it loads under the matching expectation
+        assert historical._day_store_load(path, self.META) == self._markets(2)
+        # One document holding the meta block and the records together has no
+        # meta line. Read as one, it would pass for a day with no markets.
+        whole = tmp_path / "2026-06-10.json.gz"
+        whole.write_bytes(gzip.compress(json.dumps(
+            {"meta": self.META, "markets": self._markets(2)}).encode()))
+        assert historical._day_store_load(whole, self.META) is None
 
     def test_abort_leaves_no_visible_file(self, tmp_path):
         # The atomicity contract: an interrupted worker must not publish a
@@ -3792,20 +3850,17 @@ class TestDayStoreIter:
     def _records(n):
         return [{"ticker": f"T{i}", "result": "yes", "n": i} for i in range(n)]
 
-    def test_load_is_the_iterator_gathered_on_both_formats(self, tmp_path):
+    def test_load_is_the_iterator_gathered(self, tmp_path):
         records = self._records(6)
-        jsonl = _write_jsonl(tmp_path / "a.json.gz", self.META, records)
-        legacy = tmp_path / "b.json.gz"
-        historical._day_store_save(legacy, self.META, records)
+        path = _write_jsonl(tmp_path / "a.json.gz", self.META, records)
 
         def even(m):
             return m["n"] % 2 == 0
 
-        for path in (jsonl, legacy):
-            for keep in (None, even):
-                expected = [m for m in records if keep is None or keep(m)]
-                assert historical._day_store_load(path, self.META, keep) == expected
-                assert list(historical._day_store_iter(path, self.META, keep)) == expected
+        for keep in (None, even):
+            expected = [m for m in records if keep is None or keep(m)]
+            assert historical._day_store_load(path, self.META, keep) == expected
+            assert list(historical._day_store_iter(path, self.META, keep)) == expected
 
     def test_the_meta_is_checked_before_any_record_is_yielded(self, tmp_path):
         path = _write_jsonl(tmp_path / "a.json.gz", self.META, self._records(3))
@@ -5403,12 +5458,12 @@ class TestCacheExtension:
         fresh["clock"]["now"] = self.T2
         assert got == list(self._fetch(fresh, use_cache=False))
 
-    @pytest.mark.parametrize("key, value, extends", [
-        ("live_frontier_ts", -10**12, True),     # read as unrecorded: the day-before rule
-        ("archive_cutoff_ts", 10**15, False),    # read as unrecorded: re-assembled in full
+    @pytest.mark.parametrize("key, value, reason", [
+        ("live_frontier_ts", -10**12, "records no frontier day"),
+        ("archive_cutoff_ts", 10**15, "records no archive cutoff"),
     ])
-    def test_a_meta_value_no_datetime_holds_never_raises(
-            self, tmp_path, monkeypatch, caplog, key, value, extends):
+    def test_a_meta_value_no_datetime_holds_is_re_assembled_in_full(
+            self, tmp_path, monkeypatch, caplog, key, value, reason):
         calls = self._install(monkeypatch, tmp_path)
         first = self._fetch(calls, use_cache=False)
         records = list(first)
@@ -5419,8 +5474,8 @@ class TestCacheExtension:
         with caplog.at_level(logging.INFO):
             got = list(self._fetch(calls, use_cache=True))
         assert got == self._fresh_at(monkeypatch, tmp_path, self.T2)
-        assert ("Extended assembled cache" in caplog.text) is extends
-        assert ("records no archive cutoff" in caplog.text) is (not extends)
+        assert "Extended assembled cache" not in caplog.text
+        assert reason in caplog.text
 
     def test_an_assembly_stamp_with_no_utc_instant_reads_as_unrecorded(self):
         assert historical._parse_assembled_at("0001-01-01T00:30:00+01:00") is None
