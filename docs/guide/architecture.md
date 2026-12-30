@@ -325,7 +325,7 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 | `backtest.py` | The backtest command: the steps in [Backtest Data Flow](#backtest-data-flow). |
 | `backtester.py` | The simulation: finds the pairs that could have been bought, then buys, sells and settles them day by day. |
 | `new_models.py` | Updates only the changed models on the last backtest's pages (`--new-models-only`). |
-| `dashboard.py` | Builds the Backtest page. |
+| `dashboard.py` | Builds the Backtest page. The page's own script draws each scenario you choose, and counts the bars of the graph that compares the contract weightings. |
 | `eda.py` | Builds the Data page, a look at the saved market history. `python3 -m kalshi_betting.eda` rebuilds it alone. |
 | `pair_page.py` | Builds the Pairs page from the pair database. |
 | `model_page.py` | Builds the Models page: the models against the saved live settings. |

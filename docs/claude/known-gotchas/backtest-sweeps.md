@@ -247,7 +247,11 @@ At a cap above everything Kelly asks for, a higher cap changes nothing, so those
 - **At another weighting** Rebalance, Sell, the menus that go with them and "Skip if closing within" are shut but keep their values. The two kinds of choice shut each other, because no run combines them. Per-category k "Yes" and Model based trading "Yes" hold Weighting at Kelly.
 - **The Trading tab is told nothing there** (`syncBlocked`), and a red note says why. What was picked meanwhile is told once the menu is back on Kelly, also when Per-category k or Model based trading "Yes" puts it there (`keepPicks`, which must run before "Yes" moves any menu). Any proposal from the Trading tab puts the menu on Kelly (`wanted`). Never add Weighting to `SYNC_FIELDS`, `config.LiveSettings` or `defaults_server.py`.
 - **A lost weighting costs itself alone,** as a closing choice does, and its option reads "(no results)". With none, the menu is shut on Kelly with a note: "the other weightings were not simulated in this backtest" or "this page has no results for the other weightings; see the log".
-- **Guard tests:** `tests/test_dashboard.py::TestWeightMenu` and `TestWeightScript`.
+- **"Returns by contract weighting" shows every weighting at once** (`_section_weight_returns`, and `renderWeights` in the page's script), whatever the menu says. It follows the band, tier floors, `k`, size cap and ticks, and reads the plain runs only: no rebalancing, no selling, the run's own "Skip if closing within", no per-category k and no model.
+- **The graph counts contract pairs, never trades.** A pair's percentage return is the same at any size, so a count of trades would draw nearly the same three bars.
+- **A chunk holds no count of pairs.** The script works it out as profit plus stake less slippage, rounded, because a pair that pays is worth one dollar. The three are whole-position dollars and are shipped unrounded, so the count is exact at any size a run can reach. Never work it out from a rounded price or fee per contract, which would move a large position's count. The rule holds for a pair the run neither trimmed, sold nor added to, so never use it on a rebalanced or sold run.
+- **The bars, the caption and the line beneath change together, for the latest choice only** (`WEIGH`). A weighting with no result, or nothing to count, draws no bar and is never divided by.
+- **Guard tests:** `tests/test_dashboard.py::TestWeightMenu`, `TestWeightScript` and `TestWeightGraph`.
 
 ## The other Skip if closing within choices
 
@@ -286,7 +290,8 @@ The filter bar sits at the top of the Backtest page: fifteen menus and two lists
 ### What the bar changes, and what it does not
 
 - **It changes** the trade sections, the trade count at the top, and the `k̂` cards and chart.
-- **Weighting changes only the trade sections and that count.** Every other section stays on Kelly.
+- **Weighting changes only the trade sections and that count.** Every other section stays on Kelly, but the "Returns by contract weighting" graph, which always shows every weighting.
+- **That graph** follows the band, tier floors, `k`, size cap and the ticks, and no other menu.
 - **The Interval Discount section** follows only `k` and the size cap. It always shows the primary band with tier floors on.
 - **The Scenario Explorer** follows the band, tier floors, `k` and size cap, never a category or tag.
 - **Nothing moves** the per-category k table, "Your Live Settings Under Each Pair Ranking" or "K by Days Between Deadlines".
@@ -299,7 +304,7 @@ The filter bar sits at the top of the Backtest page: fifteen menus and two lists
 - **A tag here is the first tag Kalshi gives the series.** The page files a trade as a live run does (`historical.series_labels`, `config.trade_filter_for`).
 - **Names that differ only in letter case are ticked together,** because a live filter reads them as one.
 - **A tag excluded under every category has no box of its own.** The page's live-rule line names the boxes that show it.
-- **Python works out every figure.** The page's script adds up only a mix of several categories and tags, and must give Python's result. Guard test: `tests/test_dashboard.py::TestMixedSelection`. The words are Python's too.
+- **Python works out every figure but two kinds.** The page's script adds up a mix of several categories and tags, and must give Python's result (`tests/test_dashboard.py::TestMixedSelection`). It also counts the bars of "Returns by contract weighting", and must match the simulator's own counts (`TestWeightGraph`). The words are Python's too.
 
 ### Rules for the bar's data
 

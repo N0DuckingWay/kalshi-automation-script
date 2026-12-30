@@ -7,10 +7,13 @@ Purpose:
     Generates an interactive HTML performance dashboard from the results of a
     backtest run: one page, plus the folder of chunk files beside it that the
     page's filter bar loads other scenarios from. Assembles nine sections,
-    and up to three more, as the run was asked for them (per-category k, the
-    pair rankings, K by days) — portfolio
+    and up to four more, as the run was asked for them (the returns by
+    contract weighting, per-category k, the pair rankings, K by days) —
+    portfolio
     performance (equity curve, Sharpe, drawdown, and the selection's
-    empirical k-hat and k-hat − k), returns decomposition (by month,
+    empirical k-hat and k-hat − k), how contracts turned out under each
+    weighting, side by side (when the run worked out the weightings besides
+    Kelly: _section_weight_returns), returns decomposition (by month,
     category, entry price), calibration analysis (the time-series entry mid spread —
     the later market's midpoint minus the earlier one's, a midpoint being
     halfway between a market's YES ask and its YES bid — against the rate
@@ -238,7 +241,12 @@ Purpose:
     and the Interval Discount section always show Kelly's. Live runs size by
     Kelly alone, so the bar tells the Trading tab nothing there. A page
     whose run worked out no other weighting (or none the page could read)
-    offers Kelly alone, shut, with a grey note saying why.
+    offers Kelly alone, shut, with a grey note saying why. A page that shows
+    one also has the "Returns by contract weighting" graph
+    (_section_weight_returns), right after the performance section: every
+    weighting at the scenario on screen, whichever the select names. The
+    script counts its bars itself, from the profit, stake and slippage each
+    weighting's chunk carries per trade, so no second count is shipped.
 
     Per-category k (BacktestSweep.category_k, a backtester.CategoryKResults)
     sizes, adds to and trims each time-series pair at the k measured on its
@@ -964,7 +972,10 @@ from .config import (
     TRADING_DAYS_PER_YEAR,
     TRADING_QUERY_MAX_BYTES,
     WEIGHTING_DEFAULT,
+    WEIGHTING_EQUAL_RISK,
+    WEIGHTING_KELLY,
     WEIGHTING_LABELS,
+    WEIGHTING_MAX_SHARPE,
     KByDays,
     KCell,
     KTable,
@@ -2178,6 +2189,91 @@ def _section_performance(
         + kpis
         + _fig_html(fig, div_id="perf-cum")
         + _fig_html(fig2, height=280, div_id="perf-dd")
+    )
+
+
+# ─── How contracts turned out under each weighting ──────────────────────────
+
+# The "Returns by contract weighting" graph. A trade's return is its profit
+# over what it paid (its contracts and their fees), in percent. _WEIGHT_EDGES
+# are the returns where one range ends and the next begins, a return on an
+# edge being in the higher range (the base block's "weight_edges", which the
+# page's script counts by), and _WEIGHT_BARS names the ranges in order.
+# "Loss" needs one bar: with no selling or rebalancing, a losing pair loses
+# its whole stake.
+_WEIGHT_EDGES = (0, 50, 100, 200)
+_WEIGHT_BARS = ("Loss", "0–50%", "50–100%", "100–200%", "Over 200%")
+# One colour per weighting, told apart by colour-blind readers too, and
+# neither green nor red, which mean profit and loss on this page
+_WEIGHT_COLORS = {WEIGHTING_KELLY: _COLORS["strategy"],
+                  WEIGHTING_EQUAL_RISK: "#EF6C00", WEIGHTING_MAX_SHARPE: "#8E24AA"}
+_WEIGHT_GRAPH_TITLE = "Returns by contract weighting"
+_WEIGHT_GRAPH_LINE = (
+    "Each bar is the share of that weighting's contracts. Rebalancing, selling and the other "
+    "closing choices are not in this graph. A losing pair loses everything paid for it.")
+_WEIGHT_GRAPH_HOVER = ("%{fullData.name}, %{x}<br>%{y:.1f}% of its contracts"
+                       "<br>%{customdata[0]:.1f}% of its money"
+                       "<br>Trades: %{customdata[1]:,}"
+                       "<br>Contract pairs: %{customdata[2]:,}<extra></extra>")
+# The graph's caption (with "where_kept" in its place while the Exclude menus
+# leave something out) and the line beneath it: the weightings with no result
+# at the scenario shown, those with no contract to count there, and why the
+# graph could not be drawn. In the base block's "weight_graph", with the
+# weightings' names, for the page's script to fill
+_WEIGHT_GRAPH_TEXT = {
+    "where": "Shown: {scenario}.",
+    "where_kept": "Shown: {scenario}, with {selection}.",
+    "missing": "Not simulated at this setting: {names}.",
+    "none": "No trades to count at {names}.",
+    "failed": "This graph could not be drawn: {reason}",
+}
+
+
+def _section_weight_returns(filter_data: dict | None) -> str:
+    """
+    Build the "Returns by contract weighting" section: how contracts turned out under each weighting.
+
+    Grouped bars: for each range of returns (_WEIGHT_BARS), one bar per
+    weighting, Kelly's first, as tall as the share of that weighting's
+    contract pairs whose return fell in the range. Shares of contracts, not
+    of trades: a pair's percentage return is the same at any size, so
+    counting trades would draw nearly the same bars three times.
+
+    The section is written empty. The page's script (_FILTER_JS's
+    renderWeights) counts the bars from the chunk of each weighting at the
+    scenario on screen, once the page is ready and again after every choice
+    on the filter bar, and writes the caption (id "weight-where") and the
+    line beneath the bars (id "weight-note") with them.
+
+    Args:
+        filter_data (dict | None): The filter bar's base block
+            (_filter_payload), or None for a page without the bar.
+
+    Returns:
+        str: The section's HTML, or "" on a page that shows no weighting
+            besides Kelly's (no "weight_shown" in the base block, or no bar).
+    """
+    if filter_data is None or not filter_data.get("weight_shown"):
+        return ""
+    blank = [None] * len(_WEIGHT_BARS)
+    fig = go.Figure([
+        go.Bar(x=list(_WEIGHT_BARS), y=blank, name=WEIGHTING_LABELS[name],
+               marker={"color": _WEIGHT_COLORS[name]}, textposition="outside",
+               # Labels at their full size, never shrunk to a narrow bar's
+               # width: the script turns them upright on a phone instead
+               constraintext="none", cliponaxis=False, hovertemplate=_WEIGHT_GRAPH_HOVER)
+        for name in (WEIGHTING_KELLY, *filter_data["weight"])])
+    fig.update_layout(barmode="group", bargap=0.2, bargroupgap=0.06,
+                      xaxis_title="Return on what the pair cost",
+                      yaxis={"title": "Share of contracts", "ticksuffix": "%",
+                             "rangemode": "tozero"})
+    line = '<p{id} style="font-family:sans-serif;font-size:13px;color:#616161;">{text}</p>'
+    return (
+        _SECTION_STYLE.format(title=_WEIGHT_GRAPH_TITLE)
+        + line.format(id="", text=html.escape(_WEIGHT_GRAPH_LINE, quote=False))
+        + line.format(id=' id="weight-where"', text="")
+        + _fig_html(fig, height=380, div_id="weight-fig")
+        + line.format(id=' id="weight-note"', text="")
     )
 
 
@@ -19405,8 +19501,12 @@ def _filter_payload(
             the page's grid or cannot be read), "grid_weight" and
             "grid_weight_off" (as "grid_close" and "grid_close_off", one entry
             per weighting — chunks.weight_grids(), weight_off_grids()),
-            "weight_shown" (whether some weighting has a view) and
-            "weight_text" (_weight_text); only when category_k is not
+            "weight_shown" (whether some weighting has a view),
+            "weight_text" (_weight_text), and what the script needs for the
+            "Returns by contract weighting" graph: "weight_edges"
+            (_WEIGHT_EDGES) and "weight_graph" (_WEIGHT_GRAPH_TEXT, and
+            "names", every weighting's name, Kelly's first); only when
+            category_k is not
             None, per-category k's four runs (each pair sized, added to and
             trimmed at the k of its own Kalshi category and mid-spread band;
             their chunks price each trade's Kelly point at its own k and
@@ -19707,13 +19807,17 @@ def _filter_payload(
         # The weightings besides Kelly, only when the run carried them (no
         # key at all otherwise): their words, each one's grid and its
         # tier-floors-off twin (null without that view), whether any has a
-        # view, and the words the page's script needs for them
+        # view, the words the page's script needs for them, and the ranges
+        # and words of the graph that shows them side by side
         **({} if not weighted else {
             "weight": list(source.weight_names),
             "grid_weight": grid_weight,
             "grid_weight_off": chunks.weight_off_grids() if off_view else None,
             "weight_shown": any(grid is not None for grid in grid_weight),
             "weight_text": _weight_text(list(source.weight_names)),
+            "weight_edges": list(_WEIGHT_EDGES),
+            "weight_graph": {**_WEIGHT_GRAPH_TEXT, "names": [
+                WEIGHTING_LABELS[name] for name in (WEIGHTING_KELLY, *source.weight_names)]},
         }),
         # Per-category k's four runs, only when the visitor packed them: each
         # run's chunk, the runs' cap among the bar's and their wait after a
@@ -20720,8 +20824,9 @@ def _pack_text(raw: str) -> str:
 # base block (id="dash-data", built by _filter_payload) and, on demand, one
 # chunk per scenario (id="dash-chunk-N", built by _ChunkVisitor), all packed by
 # _packed_json_script, and draws nothing of its own: every figure it shows was
-# computed in Python — with ONE exception, a mix of several categories and
-# tags (below) — every sentence about the data is a Python template it
+# computed in Python — with TWO exceptions, a mix of several categories and
+# tags and the bars of the "Returns by contract weighting" graph (both
+# below) — every sentence about the data is a Python template it
 # fills (D.text) — its only words of its own are the line it shows when the
 # base block cannot be loaded — every trace it draws copies the styling of a
 # trace Python drew (traceOf; the trade-type lines, which another scenario can
@@ -20918,6 +21023,18 @@ def _pack_text(raw: str) -> str:
 # remembers its last MIXES mixes, and a band its last MIXES pooled k-hat
 # figures (remember); an older one is worked out again when asked for. A
 # mix's category table is kept with the mix, never added to its chunk.
+# On a page that shows a weighting besides Kelly's, the script fills the
+# "Returns by contract weighting" graph (weight-fig), its caption
+# (weight-where) and the line beneath it (weight-note): once the page is
+# ready, and after every redraw (renderWeights). It reads the chunk of every
+# weighting at the band, Tier floors choice, k and size cap on screen — with
+# no rebalancing and no selling, at the run's own closing choice, whatever
+# the other menus say — and counts each one's contract pairs, money and
+# trades by range of returns (D.weight_edges) over the tags the ticks keep
+# (weightRows, weightSums). Bars, caption and line change together, and only
+# for the latest choice (WEIGH). A weighting with no result there, or with no
+# contract to count, draws no bar, and the line says which of the two it is
+# (D.weight_graph).
 # The script also rewrites the performance section's two k-hat cards
 # (renderKhatCards, from the k-hat breakdown's group for the selection) and the
 # interval-discount section at the bar's k and size cap (renderKd, from
@@ -20980,7 +21097,8 @@ def _pack_text(raw: str) -> str:
 # so the tab page answers with the proposal. Opened on its own, the page
 # tells and listens to nothing. On load it inflates the base block and the
 # primary scenario's chunk, sets the bar back to the view Python rendered and
-# enables it — it redraws nothing until a <select> changes. A chunk is
+# enables it — it redraws nothing until a <select> changes, but the
+# "Returns by contract weighting" graph, which Python leaves empty. A chunk is
 # inflated when a scenario needs it and kept while among the last KEEP drawn
 # (the primary's always); a choice made while a chunk is still inflating
 # supersedes it (SEQ), and a chunk that cannot be loaded puts every select
@@ -22817,7 +22935,7 @@ _FILTER_JS = r"""
   // would clip the next selection's data.
   var CHARTS = ['perf-cum', 'perf-dd', 'dec-monthly', 'dec-cat', 'dec-sub', 'dec-price',
                 'dec-hold', 'cal-curve', 'diag-ret', 'diag-slip', 'risk-kelly', 'risk-dep',
-                'bench-fig', 'khat-fig', 'kd-equity'];
+                'bench-fig', 'khat-fig', 'kd-equity', 'weight-fig'];
   var drawn = {};
   CHARTS.forEach(function(id) {
     var gd = byId(id);
@@ -22929,6 +23047,127 @@ _FILTER_JS = r"""
     var gd = byId('bench-fig'), traces = [traceOf('bench-fig', 0, {x: D.dates, y: curveOf(v)})];
     for (var i = 1; gd && gd.data && i < gd.data.length; i++) { traces.push(traceOf('bench-fig', i, {})); }
     redraw('bench-fig', traces);
+  }
+
+  // The "Returns by contract weighting" graph. WEIGH numbers each fill, so
+  // chunks that arrive after a later choice draw nothing. WEIGHT_ROWS keeps
+  // what the graph needs of the last 24 chunks it used, by chunk id
+  // (WEIGHT_KEPT: those ids, the latest used last), since load() drops a
+  // chunk that is not the one drawn.
+  var WEIGH = 0, WEIGHT_ROWS = {}, WEIGHT_KEPT = [];
+  // One chunk's trades as the graph counts them: each one's contract pairs
+  // (n), stake with fees (st) and return in percent (ret), and the trades of
+  // each category · tag (tags), which between them hold every trade once. A
+  // pair that pays is worth one dollar, so a trade that pays earns its pairs
+  // less its stake, and slippage is what it earned less that: pairs = profit
+  // plus stake less slippage. Rounded to a millionth, a return on an edge of
+  // a range is never read as a hair below it.
+  function weightRows(id) {
+    var at = WEIGHT_KEPT.indexOf(id);
+    if (at >= 0) {
+      WEIGHT_KEPT.splice(at, 1);
+      WEIGHT_KEPT.push(id);
+      return Promise.resolve(WEIGHT_ROWS[id]);
+    }
+    return load(id).then(function(chunk) {
+      var L = chunk.list, rows = {st: L.st, tags: {}};
+      rows.n = L.pf.map(function(pf, i) { return Math.round(pf + L.st[i] - L.slip[i]); });
+      rows.ret = L.ret.map(function(ret) { return Math.round(ret * 1e6) / 1e6; });
+      tagKeysOf(L).forEach(function(key) { rows.tags[key] = L.views[key].idx; });
+      if (WEIGHT_KEPT.indexOf(id) < 0) { WEIGHT_KEPT.push(id); }
+      WEIGHT_ROWS[id] = rows;
+      while (WEIGHT_KEPT.length > 24) { delete WEIGHT_ROWS[WEIGHT_KEPT.shift()]; }
+      return rows;
+    });
+  }
+  // The contract pairs, money and trades in each range of returns (bins, a
+  // return on an edge in the higher range) and in all of them (all), over the
+  // tags kept (atomsOf's indexes, or null for every trade)
+  function weightSums(rows, atoms) {
+    var edges = D.weight_edges, all = {n: 0, st: 0, trades: 0};
+    var bins = edges.concat([null]).map(function() { return {n: 0, st: 0, trades: 0}; });
+    (atoms === null ? Object.keys(rows.tags) : atoms.map(function(i) { return 's' + i; }))
+      .forEach(function(key) {
+        (rows.tags[key] || []).forEach(function(i) {
+          var at = 0;
+          while (at < edges.length && rows.ret[i] >= edges[at]) { at += 1; }
+          [bins[at], all].forEach(function(sum) {
+            sum.n += rows.n[i];
+            sum.st += rows.st[i];
+            sum.trades += 1;
+          });
+        });
+      });
+    return {bins: bins, all: all};
+  }
+  // The graph, its caption and the line beneath, at once. found: per
+  // weighting, Kelly first, its weightRows, or null for one with no result;
+  // failed: why the chunks could not be loaded, when they could not (found is
+  // then all null). A weighting with nothing to count draws no bar and no
+  // label, and nothing is divided by its total. The names come from the base
+  // block, so the caption and the line are written even where the chart
+  // library could not be loaded and there is no chart to read. Below 600
+  // pixels a bar is narrower than its label, so the labels stand upright
+  // there, and the axis ends far enough over the tallest bar (tallest) that
+  // its label stays clear of the legend: 19% over it, so that a bar of 100%
+  // does not bring a 120% mark onto the axis
+  function drawWeights(found, atoms, where, failed) {
+    var W = D.weight_graph, missing = [], none = [], tallest = 0, patch = null;
+    var gd = byId('weight-fig'), upright = gd.clientWidth > 0 && gd.clientWidth < 600;
+    var traces = found.map(function(rows, i) {
+      var sums = rows ? weightSums(rows, atoms) : null, name = W.names[i];
+      if (!sums) { missing.push(name); } else if (!sums.all.n) { none.push(name); }
+      var bins = sums && sums.all.n ? sums.bins : null;
+      function each(make, blank) {
+        return (bins || D.weight_edges.concat([null])).map(function(bin) {
+          return bins ? make(bin) : blank;
+        });
+      }
+      function share(bin) { return 100 * bin.n / sums.all.n; }
+      if (bins) { tallest = Math.max.apply(null, [tallest].concat(bins.map(share))); }
+      return traceOf('weight-fig', i, {
+        y: each(share, null),
+        text: each(function(bin) { return Math.round(share(bin)) + '%'; }, ''),
+        textangle: upright ? -90 : 0,
+        customdata: each(function(bin) {
+          return [100 * bin.st / sums.all.st, bin.trades, bin.n];
+        }, null)});
+    });
+    if (upright && tallest > 0 && drawn['weight-fig']) {
+      patch = {yaxis: Object.assign({}, JSON.parse(drawn['weight-fig']).yaxis,
+                                    {autorange: false, range: [0, 1.19 * tallest]})};
+    }
+    redraw('weight-fig', traces, patch);
+    setText('weight-where', where);
+    setText('weight-note', failed ? fill(W.failed, {reason: failed})
+      : [[W.missing, missing], [W.none, none]].filter(function(part) {
+        return part[1].length > 0;
+      }).map(function(part) {
+        return fill(part[0], {names: part[1].join(D.text.names_join)});
+      }).join(' '));
+  }
+  // The scenario on screen (SHOWN: its band, k, size cap, Tier floors choice
+  // and ticks), under every weighting. Every other menu is left out: those
+  // runs hold the run's own closing choice and neither rebalance nor sell
+  // (chunkAt, scenarioAt at their plain choices)
+  function renderWeights() {
+    if (!weightShown() || !byId('weight-fig')) { return; }
+    var seq = ++WEIGH, b = SHOWN[0], k = SHOWN[1], c = SHOWN[2], t = SHOWN[5];
+    var atoms = atomsOf(SHOWN[3], SHOWN[4]);
+    var where = fill(atoms === null ? D.weight_graph.where : D.weight_graph.where_kept, {
+      scenario: scenarioAt(b, k, c, t, 'none', '0', 'no', '0', '0', '', '0', 'off', 'no', ''),
+      selection: atoms === null ? '' : selectionName(SHOWN[3], SHOWN[4])});
+    var names = ['kelly'].concat(D.weight);
+    Promise.all(names.map(function(w) {
+      var id = chunkAt(b, k, c, t, 'none', '0', 'no', '0', '0', '', '0', 'off', 'no', '', w);
+      return id === null ? null : weightRows(id);
+    })).then(function(found) {
+      if (seq === WEIGH) { drawWeights(found, atoms, where); }
+    }, function(err) {
+      if (seq === WEIGH) {
+        drawWeights(names.map(function() { return null; }), atoms, where, String(err));
+      }
+    });
   }
 
   // The k-hat chart describes what is ON SCREEN (SHOWN), never the selects:
@@ -23306,6 +23545,8 @@ _FILTER_JS = r"""
     renderKd();
     renderCatk();
     renderModel();
+    // Every weighting side by side, also where the scenario shown has no trade
+    renderWeights();
     // The Scenario Explorer's selects follow the scenario ON SCREEN (SHOWN),
     // named by its option labels (Python's _band_option, _k_option and
     // _cap_option name both grids — the band always by its tier-on label,
@@ -23917,6 +24158,8 @@ _FILTER_JS = r"""
     // answers with the Trading tab's proposal (applyQuery)
     READY = true;
     tell({type: 'kalshi-ready'});
+    // The one graph Python leaves empty for the page as opened
+    renderWeights();
   }, function(err) { unavailable(String(err)); });
 
   // A reader's choice: the settings it picks (PENDING, see TRADING), then
@@ -24770,7 +25013,7 @@ def generate_dashboard(
     models_note: str = "",
 ) -> Path:
     """
-    Assemble the dashboard's sections (nine to twelve, as the run was asked for them) into an HTML file, with a folder of chunk files beside it.
+    Assemble the dashboard's sections (nine to thirteen, as the run was asked for them) into an HTML file, with a folder of chunk files beside it.
 
     Calls each _section_*() builder in order and streams the resulting HTML
     fragments into a full page with an embedded Plotly CDN script tag — plus
@@ -25452,6 +25695,10 @@ def generate_dashboard(
                                      extra_kpis=khat_cards, kpi_notes=khat_notes,
                                      risk_free=risk_free, live_read=live_read,
                                      catk=filter_data is not None),
+        # How contracts turned out under each weighting, side by side; nothing
+        # at all when the page shows no weighting besides Kelly's. Written
+        # empty: the page script counts the bars for the scenario shown
+        lambda: _section_weight_returns(filter_data),
         lambda: _section_decomposition(trades, series_categories),
         lambda: _section_calibration(trades),
         # Takes the sweep whole (calibration + every point + the primary k),

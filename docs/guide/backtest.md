@@ -294,18 +294,19 @@ The new file replaces the old one only when it is complete. A rebuild that fails
 ### The sections
 
 1. **Portfolio Performance**: the headline figures and the value of the account over time, with open trades valued at market.
-2. **Returns Decomposition**: where the profit and loss came from.
-3. **Calibration Analysis**: how often the event fell between the two deadlines, against the price gap that said how likely that was.
-4. **Interval Discount (k) Calibration**: how the run did at each k, and the measured k. It follows only the filter bar's k and size cap.
-5. **Empirical k̂ by Category, Tag and Spread Band**: the measured k for each group (see [The measured k](strategy.md#the-measured-k)).
-6. **Per-category k Table**: the table of k for each category and band of price gap (DR-81), when the run built one.
-7. **Your Live Settings Under Each Pair Ranking**: your saved live settings, replayed with each of the two ways to rank pairs.
-8. **K by Days Between Deadlines**: the k measured for pairs whose deadlines are about as far apart, and how your saved settings would have done with it.
-9. **Scenario Explorer**: every spread band and k in one heatmap.
-10. **Trade-Level Diagnostics**, **Risk Metrics** and **Benchmark Comparison** (against the S&P 500). The last shows the strategy alone when the S&P 500's prices cannot be downloaded.
-11. **Terms**: what the page's words mean.
+2. **Returns by contract weighting**: how contracts turned out under Kelly, Equal risk and Maximum Sharpe, side by side (see [Three ways to size a pair](#three-ways-to-size-a-pair)). It is there when the run worked out the other weightings.
+3. **Returns Decomposition**: where the profit and loss came from.
+4. **Calibration Analysis**: how often the event fell between the two deadlines, against the price gap that said how likely that was.
+5. **Interval Discount (k) Calibration**: how the run did at each k, and the measured k. It follows only the filter bar's k and size cap.
+6. **Empirical k̂ by Category, Tag and Spread Band**: the measured k for each group (see [The measured k](strategy.md#the-measured-k)).
+7. **Per-category k Table**: the table of k for each category and band of price gap (DR-81), when the run built one.
+8. **Your Live Settings Under Each Pair Ranking**: your saved live settings, replayed with each of the two ways to rank pairs.
+9. **K by Days Between Deadlines**: the k measured for pairs whose deadlines are about as far apart, and how your saved settings would have done with it.
+10. **Scenario Explorer**: every spread band and k in one heatmap.
+11. **Trade-Level Diagnostics**, **Risk Metrics** and **Benchmark Comparison** (against the S&P 500). The last shows the strategy alone when the S&P 500's prices cannot be downloaded.
+12. **Terms**: what the page's words mean.
 
-Sections 7 and 8 use the live settings that were saved when the backtest ran. The filter bar does not change them.
+Sections 8 and 9 use the live settings that were saved when the backtest ran. The filter bar does not change them.
 
 ### The filter bar
 
@@ -350,6 +351,14 @@ The Weighting menu keeps the same pairs and the same rules for buying, and chang
 - **Some sections stay on Kelly:** the Scenario Explorer, the measured k and the Interval Discount (k) section. In the Kelly chart the dots leave the line, because Kelly did not size those trades.
 - **It is for the backtest only.** The Trading tab keeps the settings it had, and a red note says so. What you pick on the other menus meanwhile is sent once you go back to Kelly, also by "Yes" on Per-category k or Model based trading. Opening the Trading tab puts the menu back on Kelly.
 - **Per-category k and Model based trading** size by Kelly too. "Yes" on either puts the menu on Kelly and shuts it.
+
+**The graph "Returns by contract weighting"** shows all three at once, whatever the Weighting menu says. Contracts are grouped by the return on what the pair cost: Loss, 0–50%, 50–100%, 100–200% and Over 200%. A return on an edge, such as exactly 50%, counts in the higher group.
+
+- **Each bar is a share of that weighting's contracts,** so the bars of one weighting add up to 100%. Point at a bar to see its share of the money, its number of trades and its number of contract pairs.
+- **It counts contracts, not trades,** because the size of a pair does not change its percentage return. Counting trades would give nearly the same three bars.
+- **It follows** the spread band, tier floors, k, size cap and the two Exclude menus. A line above the bars says what is shown.
+- **It leaves out** rebalancing, selling, the other "Skip if closing within" choices, Per-category k and Model based trading. While one of them is on, the graph still shows the plain runs at the bar's band, k and size cap.
+- **A weighting with no bars** has no result at that setting, or no trades to count. The line below the bars says which.
 
 ### The Scenario Explorer
 
