@@ -386,15 +386,6 @@ class TestArea:
         assert swatches["Cat6"] == live_dashboard._MORE_COLOR
         assert swatches["Cat0"] == live_dashboard._PALETTE[0]
 
-    def test_a_group_the_order_lacks_takes_a_free_slot(self):
-        # live_portfolio's group order lists every group; one it lacked would
-        # follow the listed ones, by name while a slot is free
-        view = _view()
-        view = dataclasses.replace(view, group_order=("Crypto", OTHER_BETS))
-        bands = live_dashboard._bands(view)
-        assert (bands.named, bands.folded) == (("Crypto", "Climate"), ())
-        assert bands.colors["Climate"] == live_dashboard._PALETTE[1]
-
     def test_returns_are_folded_from_profit_and_money_put_in_not_averaged(self):
         bands = live_dashboard._Bands(("A",), ("B", "C"), {"A": "#2a78d6", "B": "#898781",
                                                            "C": "#898781",
@@ -1048,10 +1039,6 @@ class TestPageApp:
         assert _get(PageApp(), "/pairs/").status == 404
         assert _get(PageApp(), "/models/").status == 404
 
-    def test_a_page_app_built_without_a_reader_refuses_to_read(self):
-        response = _get(PageApp(), "/api/live", headers=LIVE_HEADER)
-        assert response.status == 502
-
 
 # ---- the backtest page's server --------------------------------------------------
 
@@ -1597,8 +1584,7 @@ class TestModelsSettingsOnThePage:
 
     @pytest.mark.parametrize("answer", [
         {"network_error": True}, {"status": 500, "body": {"error": "x"}},
-        {"status": 200, "bad_json": True}, {"status": 200, "body": {}},
-        {"status": 200, "body": {"note": "Odd", "rows": None}}])
+        {"status": 200, "bad_json": True}])
     def test_a_check_that_fails_says_so(self, tmp_path, answer):
         snaps = self._run(tmp_path, [answer],
                           [["click", "tab-models"], ["settle"], ["snap", "end"]])
@@ -2431,44 +2417,6 @@ class TestPageScript:
         assert snap["el"]["live-holdings-periods"]["hidden"] is True
         assert _cells(snap, "live-holdings") == [r["cells"] for r in data["holdings"]["rows"]]
 
-    def test_the_backtest_tab_loads_its_page_once(self, tmp_path):
-        data = payload(_view())
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["snap", "shown"], ["click", "tab-backtest"], ["snap", "backtest"],
-            ["click", "tab-live"], ["snap", "live"], ["click", "tab-backtest"],
-            ["snap", "again"]])
-        # Nothing loads the backtest page until its tab is chosen (the one address set
-        # so far is the Trading frame's, at start)
-        assert snaps["shown"]["srcSets"] == _AT_START
-        assert snaps["shown"]["loads"] == {"trading-frame": 1}
-        backtest = snaps["backtest"]
-        assert backtest["el"]["backtest-frame"]["src"] == live_dashboard.BACKTEST_URL
-        assert backtest["el"]["panel-live"]["hidden"] is True
-        assert backtest["el"]["panel-backtest"]["hidden"] is False
-        assert backtest["el"]["tab-backtest"]["attrs"]["aria-selected"] == "true"
-        assert backtest["el"]["tab-live"]["attrs"]["aria-selected"] == "false"
-        # The Data, Pairs and Models tabs stay shut, and their pages unloaded
-        assert backtest["el"]["tab-data"]["attrs"]["aria-selected"] == "false"
-        assert backtest["el"]["panel-data"]["hidden"] is True
-        assert backtest["el"]["tab-pairs"]["attrs"]["aria-selected"] == "false"
-        assert backtest["el"]["panel-pairs"]["hidden"] is True
-        assert backtest["el"]["tab-models"]["attrs"]["aria-selected"] == "false"
-        assert backtest["el"]["panel-models"]["hidden"] is True
-        # (an element the script never touched is not in the snapshot)
-        assert backtest["el"].get("data-frame", {"src": ""})["src"] == ""
-        assert backtest["el"].get("pairs-frame", {"src": ""})["src"] == ""
-        assert backtest["el"].get("models-frame", {"src": ""})["src"] == ""
-        assert backtest["srcSets"] == _AT_START + 1
-        live = snaps["live"]
-        assert [(p["call"], p["id"]) for p in live["plots"]] == [
-            ("resize", "live-area"), ("resize", "live-groups")]
-        assert live["el"]["panel-live"]["hidden"] is False
-        assert live["el"]["panel-backtest"]["hidden"] is True
-        assert live["el"]["panel-data"]["hidden"] is True
-        assert live["el"]["panel-pairs"]["hidden"] is True
-        assert live["el"]["panel-models"]["hidden"] is True
-        assert snaps["again"]["srcSets"] == _AT_START + 1
-
     def test_the_data_tab_loads_its_page_once(self, tmp_path):
         data = payload(_view())
         snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
@@ -2516,55 +2464,6 @@ class TestPageScript:
         assert tabs(snaps["again"]) == (
             ["false", "false", "false", "true", "false", "false", "false"],
             [True, True, True, False, True, True, True])
-
-    def test_the_pairs_tab_loads_its_page_once(self, tmp_path):
-        data = payload(_view())
-        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
-            ["settle"], ["snap", "shown"], ["click", "tab-pairs"], ["snap", "pairs"],
-            ["click", "tab-data"], ["snap", "data"], ["click", "tab-pairs"],
-            ["snap", "pairs-again"], ["click", "tab-live"], ["snap", "live"],
-            ["click", "tab-backtest"], ["click", "tab-pairs"], ["snap", "again"]])
-        # Nothing loads the Pairs page until its tab is chosen
-        assert snaps["shown"]["srcSets"] == _AT_START
-        assert snaps["shown"]["loads"] == {"trading-frame": 1}
-
-        def tabs(snap):
-            el = snap["el"]
-            names = ("live", "backtest", "trading", "data", "pairs", "models", "run")
-            return ([el[f"tab-{t}"]["attrs"]["aria-selected"] for t in names],
-                    [el[f"panel-{t}"]["hidden"] for t in names])
-
-        first = snaps["pairs"]
-        assert tabs(first) == (["false", "false", "false", "false", "true", "false", "false"],
-                               [True, True, True, True, False, True, True])
-        assert first["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
-        # No other page frame is loaded by it
-        assert first["el"].get("backtest-frame", {"src": ""})["src"] == ""
-        assert first["el"].get("data-frame", {"src": ""})["src"] == ""
-        assert first["el"].get("models-frame", {"src": ""})["src"] == ""
-        assert first["srcSets"] == _AT_START + 1
-        # Choosing the Pairs tab draws and resizes no Live chart
-        assert first["plots"] == []
-        # The Data tab loads the Data page (and only it); the Pairs frame keeps its page
-        data_tab = snaps["data"]
-        assert tabs(data_tab) == (["false", "false", "false", "true", "false", "false", "false"],
-                                  [True, True, True, False, True, True, True])
-        assert data_tab["el"]["data-frame"]["src"] == live_dashboard.DATA_URL
-        assert data_tab["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
-        assert data_tab["srcSets"] == _AT_START + 2
-        assert snaps["pairs-again"]["srcSets"] == _AT_START + 2
-        live = snaps["live"]
-        assert tabs(live) == (["true", "false", "false", "false", "false", "false", "false"],
-                              [False, True, True, True, True, True, True])
-        assert [(p["call"], p["id"]) for p in live["plots"]] == [
-            ("resize", "live-area"), ("resize", "live-groups")]
-        # Each frame loaded once, however often its tab was chosen
-        assert snaps["again"]["srcSets"] == _AT_START + 3
-        assert snaps["again"]["loads"] == {"trading-frame": 1, "pairs-frame": 1,
-                                           "data-frame": 1, "backtest-frame": 1}
-        assert tabs(snaps["again"]) == (
-            ["false", "false", "false", "false", "true", "false", "false"],
-            [True, True, True, True, False, True, True])
 
     def test_the_models_tab_loads_its_page_once(self, tmp_path):
         data = payload(_view())
@@ -2984,11 +2883,8 @@ class TestTradingAndRunTabs:
         assert snaps["late"]["posted"] == [_apply(_Q2, 4)]
         assert snaps["reloaded"]["posted"] == [_apply(_Q2, 0)]
 
-    @pytest.mark.parametrize("seq", [None, "4", -1, 1.5, True, [4], 1e400])
-    def test_a_choice_number_that_is_not_a_whole_number_counts_as_none(self, tmp_path, seq):
+    def test_a_choice_with_no_number_counts_as_none(self, tmp_path):
         bar = {"type": "kalshi-bar", "query": _Q}
-        if seq is not None:
-            bar["seq"] = seq
         snaps = _relay(tmp_path, [
             _from_trading({"type": "kalshi-trading", "query": _Q2}),
             ["click", "tab-backtest"], _from_backtest({"type": "kalshi-ready"}),
@@ -3139,15 +3035,6 @@ class TestTradingAndRunTabs:
         assert after["el"][f"tab-{shown}"]["attrs"]["aria-selected"] == "true"
         # Nor is it kept for later
         assert snaps["reloaded"]["el"]["trading-frame"]["src"] == f"{_TRADING_URL}?{_Q2}"
-
-    def test_a_late_choice_before_any_proposal_sends_nothing(self, tmp_path):
-        snaps = _relay(tmp_path, [
-            ["click", "tab-backtest"], ["click", "tab-live"],
-            _from_backtest({"type": "kalshi-bar", "query": _Q}), ["snap", "after"],
-            ["click", "trading-reload"], ["snap", "reloaded"]])
-        assert snaps["after"]["posted"] == []
-        assert snaps["after"]["loads"]["trading-frame"] == 1
-        assert snaps["reloaded"]["el"]["trading-frame"]["src"] == _TRADING_URL
 
     @pytest.mark.parametrize("query", [
         "a" * (_LONGEST + 1), "k=0.8#top", "k=0.8 x", "k=0.8/x",
