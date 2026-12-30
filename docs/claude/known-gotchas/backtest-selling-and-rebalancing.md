@@ -131,7 +131,7 @@ Adding is the other half of rebalancing. Its rules are in [Add-ons in the backte
 - **It has no quotes,** or a market still open lacks a fresh bid on either side.
 - **A quote is stale** (24 hours, as for a sale).
 - **A quote is crossed,** or the mid spread (the later market's midpoint price less the earlier one's) is zero or less.
-- **It has no `k`:** per-category k gives none, that day has no table, or K by days is on and the days are unknown or over 30.
+- **It has no `k`:** per-category k gives none, that day has no table, or K by days is on and the days are unknown or over 31.
 - **A market has paid out and it is not a lone leg:** the later market paid first, or the earlier one paid $1.
 - **The volume cap** cuts the count to its limit, and can cut it to nothing.
 

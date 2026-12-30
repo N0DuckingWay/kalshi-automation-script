@@ -55,7 +55,7 @@ Kalshi's settlements do not say which markets were bought together, so `seller._
 
 - the account no longer holds, and held on the other side when it paid out, with nothing on the held side;
 - asks the held market's question (the same label, `scanner.market_for_labels`);
-- settled yes or no, at most `config.SALE_PARTNER_MAX_AGE_DAYS` (32) days ago and not after the run's moment;
+- settled yes or no, at most `config.SALE_PARTNER_MAX_AGE_DAYS` (33) days ago and not after the run's moment;
 - settled with the same count or, when none did, with at least the held count.
 
 **How it is read:**
@@ -192,7 +192,7 @@ Each is one line with its reason (`seller._trim_one`; its docstring has the orde
 - **Minimum price movement:** its total price has not moved that far, up or down, since that fill. A price then that cannot be read also holds it back.
 - **Its kind cannot be shown** (`scanner.held_pair_kind`): `its two markets cannot be shown to be a time-series pair held this way round, so its chance of paying cannot be read`. A held same-title pair always stops here, before its books are read. Guard test: `tests/test_seller.py::TestPlanTrims::test_an_exact_held_same_title_pair_is_never_trimmed`.
 - **A book is unreadable,** or its best bid is one a candle could not show (a YES bid of 1 cent or less).
-- **It has no k:** its series is not in Kalshi's category listing (per-category k), or its days between deadlines cannot be read or are over 30 (K by days).
+- **It has no k:** its series is not in Kalshi's category listing (per-category k), or its days between deadlines cannot be read or are over 31 (K by days).
 - **Its data cannot be used:** a count that is not whole, a market missing from this run's list, a side with no bid, too few bids within reach, or quotes that give no chance of paying (a crossed book, say).
 - **Model mode:** the model gave it no usable score, or a quote moved more than 2 cents since scoring (`config.MODEL_MAX_QUOTE_DRIFT`). Lone legs are never trimmed in model mode.
 - **A lone leg:** no partner fits, two fit, the partner's side won (this leg cannot win), or the earlier market is the one still held.

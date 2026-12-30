@@ -2308,7 +2308,7 @@ def _candle_window_problems(source: str) -> list[str]:
     end of its hour). The backtest's candle worker (_fetch_projected_candles)
     applies it to what fetch_candlesticks returned, with the request's own
     window, before it checks or projects any candle; the pair database's
-    candle reader (potential_pairs' candles_for) applies it to its read
+    candle reader (potential_pairs' read_back) applies it to its read
     before it returns a candle; and the pair database's candle fill
     (_cache_one_candle_series), the only other function in backtester.py
     that calls fetch_candlesticks, keeps no candle: it returns only whether
@@ -2379,7 +2379,7 @@ def _candle_window_problems(source: str) -> list[str]:
     fetches = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
                and callee(n) == "fetch_candlesticks"]
     readers = sorted({owner.get(id(call), "<module>") for call in fetches})
-    if readers != ["_cache_one_candle_series", "_fetch_projected_candles", "candles_for"]:
+    if readers != ["_cache_one_candle_series", "_fetch_projected_candles", "read_back"]:
         problems.append(f"fetch_candlesticks is called by {readers}")
     for node in ast.walk(tree):
         named = (node.id if isinstance(node, ast.Name)
@@ -2441,7 +2441,7 @@ def _candle_window_problems(source: str) -> list[str]:
 
     # The pair database's reader: the rule over its read, and only the
     # trimmed candles returned
-    reader = "candles_for"
+    reader = "read_back"
     reads = own_calls(reader, "fetch_candlesticks")
     trims = own_calls(reader, "_candles_in_window")
     if len(reads) != 1 or len(trims) != 1:

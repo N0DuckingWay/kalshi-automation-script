@@ -913,6 +913,21 @@ def _shap(slot: int) -> tuple:
                  for name, weight in _importance(slot))
 
 
+def _conditional_shap(slot: int) -> tuple:
+    """
+    Make up one kind's conditional SHAP values: _shap's hours and columns, ranked the other way round.
+
+    Args:
+        slot (int): The kind's place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.conditional_shap[kind]. Its pushes are half _shap's.
+    """
+    shap = _shap(slot)
+    return tuple((name, tuple((value, round(push / 2, 5)) for value, push in dots))
+                 for (name, _), (_, dots) in zip(reversed(shap), shap, strict=True))
+
+
 def _history(kind: str, slot: int) -> tuple:
     """
     Make up one kind's month-by-month record: one entry per tested month.
@@ -1123,6 +1138,8 @@ def model_results(*, saved: str | None = "band",
         input_effects={kind: _input_effects(slot[kind]) for kind in kinds
                        if kind != config.MODEL_AVERAGE_KIND},
         shap={kind: _shap(slot[kind]) for kind in kinds if kind != config.MODEL_AVERAGE_KIND},
+        conditional_shap={kind: _conditional_shap(slot[kind]) for kind in kinds
+                          if kind != config.MODEL_AVERAGE_KIND},
         history={kind: _history(kind, slot[kind]) for kind in kinds},
         settle_dropped=({start: {"yes/yes": 3 + month, "no/no": 11 + 2 * month,
                                  "no/yes": 2 + month % 2}

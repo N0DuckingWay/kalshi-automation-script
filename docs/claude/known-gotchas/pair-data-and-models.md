@@ -89,14 +89,14 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 | `meta` | Fact about the whole file | A key and a text value |
 | `contracts` | Contract | Titles, category, tags, stated deadline, times, result, fee multiplier |
 | `pairs` | Pair | Its two contracts, pair facts, outcome, first and last hour |
-| `snapshots` | Pair and whole UTC hour | The 71 hourly columns |
+| `snapshots` | Pair and whole UTC hour | The 83 hourly columns |
 | `onehot_columns` | One-hot column | Which category or tag it stands for, on which contract |
 | `pair_onehot` | Pair | 0 or 1 for each category and tag |
 
 - **`pair_hours` is the view for reading.** It has every hourly row, impossible pairs included, with titles, categories, tags and outcomes.
 - **`modelling` is the view for models.** It leaves out impossible pairs. It holds four columns to find a row by, then the columns a model may read, then the outcomes.
 - **Times in `contracts` are for reference.** They are whole Unix seconds, with any fraction dropped, not rounded.
-- **The meta keys are `pair_db.META_KEYS`,** each with its meaning. Every value is text. The reader checks only `format`. The nine facts about the market data (`pair_db.PROVENANCE_KEYS`) come from the writer's caller, because the writer never sees that data.
+- **The meta keys are `pair_db.META_KEYS`,** each with its meaning. Every value is text. The reader checks only `format`. The ten facts about the market data (`pair_db.PROVENANCE_KEYS`) come from the writer's caller, because the writer never sees that data.
 
 ### What the tables refuse
 
@@ -109,7 +109,7 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 
 ## What a model may read
 
-**Nothing a model reads may give the outcome away.** `pair_features.model_input_columns` is the list: the 71 hourly columns, the 21 pair facts, then the one-hot columns. The meta table stores that list and `modelling` shows its columns in the same order.
+**Nothing a model reads may give the outcome away.** `pair_features.model_input_columns` is the list: the 83 hourly columns, the 21 pair facts, then the one-hot columns. The meta table stores that list and `modelling` shows its columns in the same order.
 
 These are never on the list:
 
@@ -133,7 +133,7 @@ Three more rules keep the future out of a row:
 1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
 2. **Give its meaning,** with its unit and how it is measured, in `COLUMN_MEANINGS`.
 3. **Work it out** in `snapshot_columns` or `pair_columns`. The database's writer and live scoring (`model_live.build_row`) both call these, so there is no second copy of the sum. If it needs data they are not yet given, hand that data over in both callers.
-4. **Make live runs read what it needs.** A live run reads trades only for a model that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses either. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
+4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `VOLATILITY_COLUMNS` or `VOLATILITY_RATIO_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
 5. **Make the models read it.** With `config.MODEL_RESHAPED_INPUTS` on, as shipped, a stored column reaches a model in one of two ways only. Choose one:
    - **As it is stored:** add it to `pair_features.KEPT_AS_STORED_COLUMNS`. A pair fact there is still left out of a month's model when too few events have it ([the columns a model reads](#the-columns-a-model-reads)).
    - **Reshaped:** work it out in `model_wrappers.ReshapedInputs._reshape`, and add the name it makes, with its meaning, to `config.MODEL_RESHAPED_COLUMNS`. A name missing from that list is dropped without a word.
@@ -237,27 +237,38 @@ Net buying says which side of a contract buyers were paying up for over the last
 
 Example: A costs 19¢ with 81 days left, B 34¢ with a deadline 12 days later, and C 39¢ with one 16 days after that. The two rates average 0.0038 a day, so the expected gap is 3.6¢. The real gap is 15¢, so the column is 11.4¢.
 
-- **Which contract is C:** the nearest later deadline whose market is still open and whose current YES ask is from $0.01 to $0.99.
+- **Which contract is C:** the nearest later deadline, at most 31 days after B's (`config.MAX_DEADLINE_GAP_DAYS`, the limit for any pair), whose market is still open and whose current YES ask is from $0.01 to $0.99.
 - **When it is empty:** there is no such contract, a price is missing, or less than 1 day is left to A's deadline (`config.PAIR_PACE_MIN_DAYS`).
 - **A price of C below B's** reads as no chance on the days between, because it cannot truly be so.
 - **Never let C count just because it is in the database.** The database holds only settled contracts. One whose deadline is still ahead is there only because its event already happened, so its mere presence would tell a model how the pair ended. C therefore counts only when its deadline was at least 14 days before the data was gathered (`config.MODEL_LABEL_SETTLE_DAYS`, `pair_db._later_deadlines`).
 - **A later contract with no candles is passed over for the next one.** The column must not go empty because of it. Such a contract often closed soon after it was listed, and that was not yet known at the earlier hours.
 - **How often it has a value:** in the database of 25 December 2026, 1,825 of 3,337 pairs had a usable later contract. Another 340 had only ones that were too recent.
 - **Live runs must find the same C.** `scanner.same_question_later` applies the finder's own wording, deadline and one-series tests (`tests/test_potential_pairs.py::TestLaterDeadlinesLiveAndStored`). It runs only when the model reads this column. Such a run also keeps every market it fetches (`main._needs_every_market`), because it needs contracts it would never buy.
-- **Open limit:** for contracts on two events, the database lists C only if it closed within 31 days of B, by recorded close. A live run cannot test that, so the two can differ.
+- **Open limit:** for contracts on two events, the database lists C only if it closed within 32 days of B, by recorded close. A live run cannot test that, so the two can differ.
 
 ### Volatility
 
-Volatility says how much something jumped from one hour to the next: contract A's price, contract B's price, or the gap between them (`a_volatility_1d`, …, `spread_volatility_1m`). A movement cannot say it: a price that goes 40¢, 48¢, 40¢ and one that stays at 40¢ both moved 0.
+Volatility says how much something jumped on the way: contract A's price, contract B's price, or the gap between them (`a_volatility_1h`, …, `spread_volatility_1m`). A movement cannot say it: a price that goes 40¢, 48¢, 40¢ and one that stays at 40¢ both moved 0.
 
-- **The figure** is the standard deviation of the hour-to-hour moves in the window, in dollars. 0.02 means a usual hour's move was about 2¢ away from the average one. It is not scaled to a day or a year, so the windows compare as they stand.
-- **The windows** are the last day, 7 days and 30 days (`config.PAIR_VOLATILITY_WINDOWS`). The 30-day one is the pair's usual level. There is no 1-hour one: an hour holds a single move, and one number has no spread.
-- **The price is the one behind `gate_mid_spread`,** where a missing bid counts as 1¢. So there is a figure when nobody bids, and it can disagree with the movement columns, which read real bids. The gap is measured hour by hour, never worked out from the two contracts' own figures.
-- **It is empty** when fewer than half of the window's hourly moves are known (`config.PAIR_VOLATILITY_MIN_SHARE`). So a 30-day figure can rest on 15 days.
-- **An hour in which nobody offers YES has no price,** so a move into it, out of it or across it is not counted. A price that stands at 2¢, has no seller for an hour and comes back at 50¢ can read 0 (`tests/test_pair_features.py::TestVolatility`).
-- **Much of it is not trading.** A bid that comes or goes, or an ask that shifts, counts as a move. In real pairs, 70% to 73% of the squared hourly moves came from hours in which the contract did not trade. Never read a high figure as proof of trading, nor as a sign of a market nobody trades: the highest 1-day figures came with more trading than the rest.
-- **Sums are exact,** in whole millionths of a dollar, so a live run, which reads 37 days of candles, gets the database's figure to the last digit however long the contract's history. Keep them whole numbers.
+- **The figure** is the standard deviation of the one-minute moves in the window, in dollars. 0.002 means a usual minute's move was about 0.2¢ away from the average one. It is not scaled to an hour, a day or a year.
+- **The windows** are the last hour, day, 7 days and 30 days (`config.PAIR_VOLATILITY_WINDOWS`). All are measured from minute to minute, so they compare as they stand, and the 30-day one is the pair's usual level. See [how the minutes are read](#volatility-from-one-minute-prices).
+- **The price is the one behind `gate_mid_spread`,** where a missing bid counts as 1¢. So there is a figure when nobody bids, and it can disagree with the movement columns, which read real bids. The gap is measured move by move, never worked out from the two contracts' own figures.
+- **It is empty** when fewer than half of the window's moves are known (`config.PAIR_VOLATILITY_MIN_SHARE`). So a 30-day figure can rest on 15 days.
+- **A minute in which nobody offers YES has no price,** so a move into it, out of it or across it is not counted. A price that stands at 2¢, has no seller for an hour and comes back at 50¢ can read 0 (`tests/test_pair_features.py::TestVolatility`).
+- **Much of it is not trading.** A bid that comes or goes, or an ask that shifts, counts as a move. An order that leaves and comes back within a minute or two counts twice. In real pairs, 70% to 73% of the squared moves from hour to hour came from hours in which the contract did not trade; the share was not measured for one-minute moves. Never read a high figure as proof of trading, nor as a sign of a market nobody trades: the highest 1-day figures came with more trading than the rest.
+- **Sums are exact,** in whole units of $0.00005, so a live run, which reads only the last 30 days, gets the database's figure to the last digit however long the contract's history. Keep them whole numbers. The unit is half of Kalshi's smallest price step, $0.0001, because a price is halfway between two quotes; a finer one could overflow 64 bits over 30 days.
+- **Nine more columns set a shorter window against a longer one,** in percent: the hour of the day, the hour of the 7 days and the day of the 7 days (`config.PAIR_VOLATILITY_RATIOS`), for each price and the gap (`a_volatility_pct_1h_of_1d`, …). Above 100 means jumpier than usual. They are empty when either figure is, and when the longer one is 0: a price that never moved gives nothing to compare with, and a filled-in 0 or 100 would claim something. They cannot grow without limit: the most they can reach is about 690, 1,830 and 360, when all the longer window's jumps fell in the shorter one and half its moves are known.
 - **No accuracy test has been run on these columns.**
+
+### Volatility from one-minute prices
+
+Each hour gives 60 one-minute moves, on Kalshi's [one-minute prices](backtest-data.md#one-minute-prices). A window adds up the hours it holds.
+
+- **A minute with no record is a minute in which nothing changed,** so the last price stands. A quiet hour reads 0.
+- **Every hour opens at the hourly price,** which stands until the hour's first one-minute record. So each hour stands alone, and a fault in one never reaches the next. A live run needs the records of its 30 days and none before.
+- **Missing records would look like calm, so they are tested for.** The price after the hour's last record must equal the hourly price at its end, and an hour with an hourly record must have a one-minute one (`pair_features.minutes_complete`). All 76,506 hourly records checked on 29 December 2026 had one. The second test catches an empty reply for an hour whose price ended where it began. When either fails, the database counts none of that hour's 60 moves. A live run gives the pair no score when any hour of its 30 days fails. Never fill the hour in.
+- **What the tests cannot see:** records missing from an hour that still has one, when its last price is right. So a reply with a record that cannot be read counts as a failed read, in the download and live. In a test build of 363 real pairs (66,234 hourly rows, 29 December 2026) every hour passed the test, as did the last 30 days of 30 contracts open that day.
+- **It says something the movements do not.** In 16% of the hours in which a contract A's price moved, it ended where it began (37 real pairs, 29 December 2026).
 
 ## Event types and deciders
 
@@ -311,7 +322,7 @@ It never reads the hourly rows, so it cannot tell you that they are wrong.
 
 ## Writing the database
 
-`pair_db.write_pair_data` builds a whole database from a list of pairs and two readers, one for candles and one for trades. It judges the pairs, never the market data: it reads no market record and parses no date.
+`pair_db.write_pair_data` builds a whole database from a list of pairs and three readers: hourly candles, one-minute candles and trades. It judges the pairs, never the market data: it reads no market record and parses no date.
 
 ### Which pairs are left out
 
@@ -371,7 +382,7 @@ The same pairs, candles, trades, series listing and last day of data give the sa
 
 ## The list of potential pairs
 
-`backtester.potential_pairs` finds every pair the database could hold and downloads their candles and trades. It shares the backtest's search (`_search_settled_pairs`), so every pairing rule is the same. It differs in these ways:
+`backtester.potential_pairs` finds every pair the database could hold and downloads their hourly candles, one-minute candles and trades. It shares the backtest's search (`_search_settled_pairs`), so every pairing rule is the same. It differs in these ways:
 
 | | The database's list | The backtest's pairs |
 |---|---|---|
@@ -425,6 +436,7 @@ The markets are saved in `backtest_cache/settled_markets_2024-01-01_pair-data-v1
 
 - **The list has no pair,** or no market in it got candles.
 - **More than 5% of its markets got no candles** (`config.PAIR_DATA_MAX_FAILED_SHARE`). On 17 December 2026 it was 22 of 2,292, about 1%. **Open limit:** some markets miss on every run. If those alone ever pass 5%, every rebuild is refused until you raise the share.
+- **The one-minute prices are missing for more than 5% of the time its markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest. It counts markets that got no one-minute price at all. A market Kalshi answers only in part is not refused: the moves of its hours that do not end on the hourly price count as not known, and the build's last log line counts those hours.
 - **It would keep fewer than 90% of the old file's pairs** (`config.PAIR_DATA_MIN_KEPT_SHARE`). Settled markets only ever join the list, so a sound rebuild keeps about as many or more. If you changed the pairing rules on purpose, move the old file aside and run again.
 - **The old file's pairs cannot be counted** because of an unexpected error.
 - **The writer refuses it.** See [What stops the whole build](#what-stops-the-whole-build).
@@ -437,7 +449,7 @@ With no old file, or one that is damaged or of another format, there is no small
 |---|---|
 | `--no-pair-data` | Leaves the file as it is |
 | `--pair-data-only` | Rebuilds it and the Pairs page, then stops. Exits 1 if the database was not written |
-| `--no-cache` | Puts its market list together again and downloads its candles again |
+| `--no-cache` | Puts its market list together again and downloads its hourly and one-minute prices again |
 | `--latest-data` | Brings its market list up to this minute first |
 
 - **`--pair-data-only` uses only `--no-cache`, `--latest-data` and `--no-pair-page`.** Other flags are checked and then ignored. A Pairs page that fails does not change its exit code.
@@ -465,7 +477,7 @@ A full backtest compares the trained models with your saved live settings and ke
 ### Rules for changing the layout
 
 - **Name no class of `config.py` in the results.** Use plain tuples, dicts, strings, numbers and dates, or a class of `backtester.py`, so a saved backtest loads without other classes. Guard test: `tests/test_model_results.py`.
-- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v20`). Older saved backtests are then refused.
+- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v22`). Older saved backtests are then refused.
 - **Changing these classes, their check or the `MODEL_*` constants the backtester reads makes `--dashboard-only` refuse the last saved backtest,** a model's name on the page included. They are part of the simulator's fingerprint. Run a full backtest, or add `--accept-changed-simulator` when the change cannot alter a result.
 - **In a test, patch the backtester's own name** (`backtester.MODEL_KINDS`, say), not config's. The backtester copies these constants when it is imported.
 
@@ -549,10 +561,10 @@ Each month's model reads the database's model input columns, and its file holds 
 - **A category, tag, event type or decider column needs at least 5 event groups** (`config.MODEL_MIN_ONEHOT_EVENTS`) among the month's training pairs. A column found on one event alone would tell the model that event's result. Which columns pass can change from month to month.
 - **Empty values** are filled with the column's middle value for all kinds but XGBoost, which reads them as they are. Logit and the neural network also get a "was empty" column for each column with gaps.
 
-**Columns that are always on.** Every model also reads the 32 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the volatilities, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
+**Columns that are always on.** Every model also reads the 44 columns of `pair_features.KEPT_AS_STORED_COLUMNS`: net buying, the pace of the neighbouring deadlines, the volatilities, the event types and the deciders. No setting turns them off (the user's choice, 26 December 2026).
 
 - **No accuracy test has compared models with and without them.** A test of models that read them counts as one more try, never as an earlier try run again. Judge them only on events settled since they were chosen, never on the data they were chosen beside.
-- **They make a live run read more:** each scored contract's trades of the last 7 days, and the later deadlines' candles. The volatilities need nothing more than the candles it reads anyway. See [what a score needs](#when-a-pair-gets-no-score).
+- **They make a live run read more:** each scored contract's trades of the last 7 days, its one-minute prices of the last 30 days, and the later deadlines' candles. See [what a score needs](#when-a-pair-gets-no-score).
 
 ### Calibration
 
@@ -689,12 +701,16 @@ After each final model is trained, `model_lab._keep_effects` measures what each 
 |---|---|---|
 | Average effect | How far the forecast moves when one column goes up by one standard deviation | `config.MODEL_EFFECT_ROWS` (20,000) training rows |
 | Combined average effect | The same step, with every other column moved by its correlation with that column times its own standard deviation | The same rows |
-| SHAP value | How much each column pushed one hour's forecast up or down | `config.MODEL_SHAP_ROWS` (400) of those rows |
+| SHAP value (interventional) | How much each column pushed one hour's forecast up or down, each column changed on its own | `config.MODEL_SHAP_ROWS` (400) of those rows |
+| Conditional SHAP value | The same push, with each column changed together with the columns that usually move with it. Columns not shown yet are filled from the `config.MODEL_CONDITIONAL_ALIKE` (10) most similar hours | The same 400 rows, compared with `config.MODEL_CONDITIONAL_HOURS` (5,000) of the average effects' rows |
 
 - **They say how the model answers, not what the market would do.**
 - **A yes-or-no column's average effect is always 0.0 in the random forest and XGBoost.** One standard deviation is at most 0.5, and both models read anything up to half-way as a no. Its SHAP values do show what it does.
 - **The columns are the ones the model reads after reshaping.** The reshaping step is done once, before anything is moved. A model that starts from Kalshi's price reads that price from the moved `price_odds` column too. Guard test: `tests/test_input_effects.py::test_the_effects_ask_the_same_model_the_file_holds`.
-- **One hour's SHAP values add up to its forecast less the average one,** over all the columns. The page keeps only the `config.MODEL_IMPORTANCE_TOP` columns with the largest average push, so the ones it shows need not add up.
+- **One hour's SHAP values add up to its forecast less the average one,** over all the columns. For conditional values, that is the average over the hours of other events that were searched. The page keeps only the `config.MODEL_IMPORTANCE_TOP` columns with the largest average push, so the ones it shows need not add up.
+- **Conditional values never use an hour of the same event.** Two hours of one event are so alike that they would nearly give the answer away. With fewer hours of other events than look-alikes, measuring fails for that kind. Guard test: `tests/test_input_effects.py::test_hours_of_the_same_event_are_never_used`.
+- **A conditional value can credit a column the model ignores,** because it moves with one the model uses. It says what the column's value tells you, not what the model reads.
+- **The look-alike hours are found once for all four kinds** (`model_lab._conditional_pushes`). The kinds read the same rows, and the search is the slow part. Each group of `config.MODEL_CONDITIONAL_GROUP` (50) explained hours gets random orders of its own, or the luck of a few orders would move a column's whole row of dots. Each order also searches the hours in a new random order (`input_effects.look_alikes`): many hours can be equally alike, as when only a yes-or-no column is shown, and always taking the same few would shift that column's dots one way. Guard test: `tests/test_input_effects.py::test_hours_that_are_equally_alike_take_turns`.
 - **They are measured again only when the model, `_INPUT_EFFECTS_VERSION` or a setting they use changes.** A model kept from an earlier run gets its figures from its file, without being trained again.
 - **If measuring fails, the model is kept.** One WARNING says so and the page has no figures for that kind. An older model's figures can stay in the forecasts file; `run_from_file` leaves out any that are not the final model's.
 
@@ -806,7 +822,7 @@ The file is read once, its SHA-256 is worked out again on those bytes, and those
 3. The list does not have the series of one of its contracts.
 4. A stated deadline cannot be read, both fall on the same day, or contract A's is not the earlier.
 5. The best prices of its order books were not read.
-6. A read failed that the model needs: either contract's candles, its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if there were few trades or no later deadline.
+6. A read failed that the model needs: either contract's candles, its one-minute prices (an hour of the last 30 days that does not end on the hourly price counts as failed), its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
 7. Either contract has no current YES ask, one at most 168 hours old.
 8. The quotes moved too far: any of the four asks, or the mid spread, is more than 2 cents (`config.MODEL_MAX_QUOTE_DRIFT`) from the ones the model read, or is missing. The comparison uses the best prices of the books, never the average price the trade would pay.
 9. The forecast is not a finite number.
@@ -832,7 +848,8 @@ If model mode is on and no scorer was handed in, one WARNING says so and nothing
 - **The columns are the ones the pair database would store** for that hour, worked out by the same code. Guard tests: `tests/test_model_live.py::TestTheRowIsTheDatabaseRow` and `::TestLivePathsGiveTheDatabaseRow`.
 - **Each market's candles are read once a run,** over 37 days and 1 hour. A failed read is remembered and not sent again.
 - **Four markets are read at a time** (`config.MODEL_SCORE_READ_WORKERS`). In a production dry run on 18 December 2026 that read 126 markets in about 5 seconds, with no HTTP 429 (too many requests).
-- **Some models need more reads.** One that reads net buying also reads each scored contract's trades of the last 7 days. One that reads the later deadlines' pace also reads those contracts' candles, and the run then keeps every market in its list (`Keeping every market this run: …`).
+- **Some models need more reads.** One that reads net buying also reads each scored contract's trades of the last 7 days. One that reads a volatility also reads each scored contract's one-minute prices of the last 30 days, or since it was listed. One that reads the later deadlines' pace also reads those contracts' candles, and the run then keeps every market in its list (`Keeping every market this run: …`).
+- **One-minute prices are the longest read:** up to 9 requests a contract, 7 on average for 30 contracts open on 29 December 2026 (under 3 MB each). At the 25 requests a second above, 120 contracts would add about 35 seconds to a run; that rate was not measured for so long a read. A trim reads its pair's two contracts one after the other, so a held pair can take a few seconds.
 
 ### What the log says
 
@@ -1119,8 +1136,10 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
-- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, and places a definition beside the pointer.
-- **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone.
+- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of a SHAP chart.
+- **A new dot chart needs three of the browser's graphics slots,** and browsers commonly allow about 16 on a page, so too many leave the first ones blank. Switch the dots inside a chart, as the SHAP type menu does, and never add a second set of charts.
+- **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone. A chart has a row for each column of the longer of its two lists, so both menu choices need one definition entry a row, empty where the list has ended.
+- **Give a name in the input columns' tables its definition through `_TipBoxes.attribute`,** never a `title`: the dot charts, the table and the pop-up share one box a name. The script moves a box into the pop-up when it is shown there, because an open pop-up covers everything outside it.
 - **Change a column's definition in `input_definitions.py`.** A new wording there needs no new backtest.
 - **Import no module that places orders, serves the dashboard or trains a model.** Guard test: `tests/test_model_page.py::TestIsolation`.
 

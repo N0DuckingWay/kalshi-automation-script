@@ -1454,8 +1454,12 @@ def _window_label(suffix: str) -> str:
     Returns:
         str: For example "1 hour", "1 day", "7 days" or "30 days": whole days
             when the window is a whole number of days, else whole hours, else
-            seconds. The suffix itself when the configuration has no such window.
+            seconds. Two windows set against each other ("1h_of_1d") read
+            "1 hour of 1 day". The suffix itself when the configuration has no
+            such window.
     """
+    if "_of_" in suffix:
+        return " of ".join(_window_label(part) for part in suffix.split("_of_"))
     # Read now, so the words follow the configured windows
     seconds = dict(config.PAIR_FEATURE_WINDOWS).get(suffix)
     if seconds is None:
@@ -1474,8 +1478,8 @@ def _windows_of(marker: str, legs: tuple[str, ...] | None = None) -> list[str]:
 
     Args:
         marker (str): What sits between a column's start and its window suffix,
-            "_chg_" for movements, "_volume_" for volumes and "_volatility_"
-            for volatilities.
+            "_chg_" for movements, "_volume_" for volumes and
+            "_volatility_pct_" for the volatilities set against each other.
         legs (tuple[str, ...] | None): The only column starts to read ("a",
             "b"); None reads every column that has the marker.
 
@@ -1605,7 +1609,7 @@ def _movement_chart(ctx: _Build, sample: _Sample, measure: str, windows: list[st
 def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, windows: list[str],
                       masks: tuple) -> str:
     """
-    How much one price jumped from hour to hour, as boxes for paid and for lost pairs.
+    How much one price jumped on the way, as boxes for paid and for lost pairs.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1623,18 +1627,47 @@ def _volatility_chart(ctx: _Build, sample: _Sample, start: str, words: str, wind
         ctx, sample, f"{start}_volatility_", windows, masks,
         chart_id=f"move-{start}-volatility", title=f"Volatility of {words}",
         figure=f"volatility of {words}",
-        what=(f"How much {words} jumped from one hour to the next in the window (dollars): 0.02 "
-              "means a usual hour's move was about 2 cents away from the average one. An offer "
-              "that appears, goes or shifts counts as a move, so in a contract few people trade "
-              "much of it is not trading. An hour in which nobody offers YES has no price, so "
-              "moves into, out of or across it are not counted."),
+        what=(f"How much {words} jumped from one minute to the next in the window (dollars): "
+              "0.002 means a usual minute's move was about 0.2 cents away from the average one. "
+              "Every window is measured the same way, so they can be compared. An offer that "
+              "appears, goes or shifts counts as a move, so in a contract few people trade much of "
+              "it is not trading. When nobody offers YES there is no price, so moves into, out of "
+              "or across that time are not counted."),
         x_title="Window the volatility is measured over", y_title="Volatility (dollars)")
+
+
+def _volatility_ratio_chart(ctx: _Build, sample: _Sample, start: str, words: str,
+                            windows: list[str], masks: tuple) -> str:
+    """
+    One price's volatility over a shorter window in percent of a longer one's, paid against lost.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        sample (_Sample): The sample.
+        start (str): What the columns' names start with: "a", "b" or "spread".
+        words (str): Whose price it is, such as "contract A's price".
+        windows (list[str]): The pairs of windows, such as "1h_of_1d", in column order.
+        masks (tuple): As _paid_and_lost_chart takes them.
+
+    Returns:
+        str: HTML for the chart, or one line saying there is nothing to draw
+            when no sampled row has a figure.
+    """
+    return _paid_and_lost_chart(
+        ctx, sample, f"{start}_volatility_pct_", windows, masks,
+        chart_id=f"move-{start}-volatility-pct",
+        title=f"Recent against usual volatility of {words}",
+        figure=f"recent against usual volatility of {words}",
+        what=(f"How much {words} jumped in the shorter window, as a percent of how much it jumped "
+              "in the longer one. Above 100 it was jumpier than usual, and 0 means no jumps in the "
+              "shorter window. A row has no figure when the price never moved in the longer one."),
+        x_title="Shorter window of longer window", y_title="Volatility (percent of the longer)")
 
 
 def _movement_section(ctx: _Build) -> str:
     """
     Movement: how each contract's mid and each spread moved over each window, and how much
-    the prices jumped from hour to hour on the way, paid against lost.
+    the prices jumped on the way, paid against lost.
 
     Reads the sample. A sampled row of an impossible pair is in neither group.
 
@@ -1659,18 +1692,22 @@ def _movement_section(ctx: _Build) -> str:
     intro = _note(
         f"{_sample_words(sample)} Each chart takes one measure and shows, for each window, "
         "how it changed in the sampled rows of pairs that paid (green) and of pairs that lost "
-        "(orange), then how much each price, and the gap between the two, jumped from hour to "
-        f"hour on the way (volatility). {_BOX_READING} A row's change is empty, and not counted, "
-        "when either value it needs is missing, as in a pair's first hours, and its volatility "
-        f"when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's hourly moves are "
-        "known. Rows of an impossible pair are left out.")
-    jumps = _windows_of("_volatility_")
+        "(orange), then how much each price, and the gap between the two, jumped on the way "
+        f"(volatility). {_BOX_READING} A row's change is empty, and not counted, when either "
+        "value it needs is missing, as in a pair's first hours, and its volatility when fewer "
+        f"than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's moves are known. Rows of an "
+        "impossible pair are left out.")
+    # The volatilities' own windows, and the pairs of them set against each other
+    jumps, ratios = list(config.PAIR_VOLATILITY_WINDOWS), _windows_of("_volatility_pct_")
+    prices = (("a", "contract A's price"), ("b", "contract B's price"),
+              ("spread", "the gap between the two prices"))
     return (intro
             + "".join(_movement_chart(ctx, sample, measure, windows, masks)
                       for measure in _movement_measures())
             + "".join(_volatility_chart(ctx, sample, start, words, jumps, masks)
-                      for start, words in (("a", "contract A's price"), ("b", "contract B's price"),
-                                           ("spread", "the gap between the two prices"))))
+                      for start, words in prices)
+            + "".join(_volatility_ratio_chart(ctx, sample, start, words, ratios, masks)
+                      for start, words in prices))
 
 
 # ─── Volume and open interest ─────────────────────────────────────────────────

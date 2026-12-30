@@ -2760,7 +2760,7 @@ def stated_deadline(
     DR-69 made deadline_profile read its spans from the DECIDING field alone,
     because a less specific field must not lend a spanless leg a date. That
     precedence was designed to pick a VERDICT. DR-73 reuses it for a DATE that
-    sets leg order, the price tier and the 30-day cap, where being wrong is a
+    sets leg order, the price tier and the 31-day cap, where being wrong is a
     mis-ordered or mis-tiered real-money trade rather than a missed pair — so
     this function additionally reads every OTHER wording field and refuses
     when one of them cannot be pointing at the deciding field's deadline at
@@ -2917,7 +2917,7 @@ REFUSED_STATED_SAME_DAY = "stated_same_day"
 two listings settle differently, not one question at two deadlines."""
 
 REFUSED_STATED_GAP = "stated_gap"
-"""The two stated days are more than MAX_DEADLINE_GAP_DAYS (30) apart, however
+"""The two stated days are more than MAX_DEADLINE_GAP_DAYS (31) apart, however
 near the two markets close."""
 
 REFUSED_STATED_ORDER = "stated_order"
@@ -5917,7 +5917,7 @@ def find_time_series_pairs(
          the pair goes on under its close times alone and is counted on a
          line of its own. The pair is still tiered and capped on its close
          gap (item 7) and carries no stated_gap_days.
-      7. Deadline gap <= MAX_DEADLINE_GAP_DAYS (30 days), measured
+      7. Deadline gap <= MAX_DEADLINE_GAP_DAYS (31 days), measured
          order-independently by deadline_gap_days() for a cross-event pair and
          by the two STATED deadlines for a same-event ladder — one number
          either way afterwards, through pair_gap_days()
@@ -6404,7 +6404,7 @@ def find_time_series_pairs(
                     # the pair is ordered and gapped on its closes, so one
                     # day spelled two ways ("by Jan 31, 2027" beside "by
                     # January 31, 2027": one question listed twice), stated
-                    # days more than 30 days apart however near the closes,
+                    # days more than 31 days apart however near the closes,
                     # and a market closing first that states the later day
                     # would all pass. Each leg's day is read once per market
                     # (DR-70's rule), the first time a candidate needs it.
@@ -6430,7 +6430,7 @@ def find_time_series_pairs(
                             stated_order_skips += 1
                         continue
 
-                    # Deadline gap check: past 30 days too much of the market-implied
+                    # Deadline gap check: past 31 days too much of the market-implied
                     # in-between probability is genuine for the trade to dispute it.
                     # Order-independent (same helper _pair_max_sum and the backtester use).
                     # Measured on the closes, for every cross-event pair: the

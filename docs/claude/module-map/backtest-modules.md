@@ -102,7 +102,7 @@ Reads settled markets, hourly candles, event titles and the series listing from 
 
 - `fetch_all_settled_markets`: the market list, from the cache where it can. It returns a `SettledCorpus`, which streams the markets
 - `CorpusProvenance`: where the list came from and how old it is, for the log and the page
-- `fetch_candlesticks`: one settled market's saved hourly prices
+- `fetch_candlesticks`: one settled market's saved hourly prices, or its one-minute ones for the pair database
 - `recent_candles` and `recent_trades`: the same kind of data for a live run, never saved. They give `None` when a request fails
 - `load_series_categories`: Kalshi's series listing
 - `series_labels` and `listed_category`: how a pair is filed under a category
@@ -204,6 +204,7 @@ The one definition of every column of the pair database. The database's writer, 
 - `SNAPSHOT_COLUMNS` and `COLUMN_MEANINGS`: the hourly columns, in table order, and what each means
 - `snapshot_columns`: works out the hourly columns for all of a pair's hours at once
 - `leg_history`, `trade_history`, `LaterContract`: what that function reads
+- `minutes_complete`: whether an hour's one-minute prices are all there. The database's writer and live scoring both ask it
 - `pair_hours`, `pair_columns`, `pair_paid`: which hours a pair has, the facts about it, and whether it paid
 - `model_input_columns`: the columns a model may read
 
@@ -273,7 +274,7 @@ Rules on other pages: [the models folder and which files are trusted](../known-g
 
 ## `input_effects.py`: what each column does to a forecast
 
-Three calculations for the Models page: `spreads_and_correlations`, `average_effects` and `shap_values`. Each is handed rows of input columns, and the last two a function that forecasts. `model_lab.py` calls them for each final model.
+Five calculations for the Models page: `spreads_and_correlations`, `average_effects`, `shap_values`, `look_alikes` and `conditional_shap_values`. Each is handed rows of input columns, and all but the first and `look_alikes` a function that forecasts. `look_alikes` finds the similar hours that `conditional_shap_values` fills hidden columns from. `model_lab.py` calls them for each final model.
 
 - **It knows nothing about the bot's own models,** so one method serves all four kinds. It imports numpy alone.
 - **An empty value stays empty** when its column is moved.
@@ -289,6 +290,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 
 - `run_backtest_sweep`: the whole replay, as `backtest.py` calls it. It gives a `BacktestSweep`
 - `run_backtest`: one run at one setting
+- `potential_pairs`: the pair database's list of pairs, and its downloads (hourly prices, one-minute prices, trades)
 - `_prepare_candidates`: downloads the data and finds the pairs, once for every setting
 - `_search_settled_pairs` and `_extract_pairs`: the pair search. `potential_pairs` shares it for the pair database
 - `_entries_for_band` and `_find_entry`: the Mondays each pair may be bought on
@@ -316,7 +318,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 |---|---|
 | Days to maturity, the ranking, the order and gap of a pair on two events, the longest horizon | Scheduled, else recorded |
 | "Skip if closing within" (`_buy_rule_close`) | Scheduled, else the wording's day, never recorded |
-| Candle windows, the last day looked at, the early filter, the 31-day search, payouts | Recorded |
+| Candle windows, the last day looked at, the early filter, the 32-day search, payouts | Recorded |
 | The order and gap of a ladder inside one event | Neither: its stated deadlines |
 
 - **Do not read the scheduled close anywhere else.** `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_the_scheduled_close_has_one_reader_and_its_readers_are_listed` holds the list of readers. The K by days helpers are on it too.

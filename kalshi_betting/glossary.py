@@ -251,7 +251,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      _BACKTEST),
     ("Tier floors",
      "On, a pair whose deadlines are 15 days apart or fewer needs a Yes-ask gap of "
-     "at least 15 cents and one 16 to 30 days apart at least 30 cents; off, only "
+     "at least 15 cents and one 16 to 31 days apart at least 30 cents; off, only "
      "the spread band's own floor applies.",
      "A wider deadline gap leaves more room for the event to really happen in "
      "between, so a bigger gap is demanded before disputing it.",
@@ -521,7 +521,9 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      _MODELS),
     ("SHAP value (push)",
      "How many points one input column added to, or took from, one forecast. For one "
-     "hour, every column's pushes add up to its forecast less the average forecast.",
+     "hour, every column's pushes add up to its forecast less the average forecast. "
+     "The Models page shows two types: interventional changes each column on its "
+     "own, conditional changes it together with the columns that usually move with it.",
      "Shows how each column acts across many hours, not only on average.",
      _MODELS),
 )

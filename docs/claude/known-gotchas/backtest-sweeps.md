@@ -51,7 +51,7 @@ How one backtest measures `k`, simulates every setting the Backtest page offers,
 
 ## How k-hat is measured
 
-`k̂` is the share of pairs that settled between their two deadlines, divided by their mean mid spread. `backtester._interval_calibration` measures it, and `_calibration_bucket` is the one place that does the division. It comes pooled, and for deadlines 0 to 7, 8 to 15 and 16 to 30 days apart. No group crosses a tier.
+`k̂` is the share of pairs that settled between their two deadlines, divided by their mean mid spread. `backtester._interval_calibration` measures it, and `_calibration_bucket` is the one place that does the division. It comes pooled, and for deadlines 0 to 7, 8 to 15 and 16 to 31 days apart. No group crosses a tier.
 
 **It is a recommendation only.** No backtest code writes `config.py` or the saved live defaults, and no module on the live trading path may import `backtester` or `dashboard`. (The Portfolio tab's `live_portfolio.py` imports `dashboard` for its ratio functions. It only reads, and no trading module imports it.) A live run's `k` comes from its saved settings.
 
@@ -176,9 +176,9 @@ Both run for the "all" and "time-series" points of the band sweep, at the run's 
 
 The page's "Tier floors: off" view shows each band with its own floor as the only one. `run_backtest_sweep(tier_off_sweep=True)` makes these runs. The command line turns them on with the band sweep, and only `--no-band-sweep` drops them. Asking for them without the band sweep is a `ValueError` before any download.
 
-- **What changes:** the gap must reach the band's floor only (`pB − pA ≥ floor`), and the price sum must stay at or under `1 − floor`. The gap must still be above 0, and the 30-day limit, the band's ceiling, the fee check and Kelly stay as they are.
+- **What changes:** the gap must reach the band's floor only (`pB − pA ≥ floor`), and the price sum must stay at or under `1 − floor`. The gap must still be above 0, and the 31-day limit, the band's ceiling, the fee check and Kelly stay as they are.
 - **What it means at a floor of 0:** the run buys gaps smaller than any the tiers allow, where the `k` in use was not tuned. Read those results with care.
-- **Only 18 of the 36 bands are simulated again,** those with a floor of 0, 0.20 or 0.25 (`backtester._tier_floors_bind`). At 0.20 and 0.25 only pairs 16 to 30 days apart can differ. In the other 18 the tiers never raise the floor, so their tier-on run is also their tier-off run.
+- **Only 18 of the 36 bands are simulated again,** those with a floor of 0, 0.20 or 0.25 (`backtester._tier_floors_bind`). At 0.20 and 0.25 only pairs 16 to 31 days apart can differ. In the other 18 the tiers never raise the floor, so their tier-on run is also their tier-off run.
 - **They have an entry pass of their own.** Never start from the tier-on list: a pair that the tiers refuse at every band can still enter with them off.
 - **Never mix the two settings.** Each point carries `tier_floors`, each setting has its own size-cap sweep (`cap_sweep`, `tier_off_cap_sweep`), and neither may start from the other's points. The two share the same keys, so a mixed pair would not raise an error.
 - **It fails closed.** With no such runs, a band that is not recorded, or one missing band that the tiers bind at, the page has no off view at all (`dashboard._tier_off_binds`). The menu is shut and reads "(not simulated for this run)". A tier-on run is never shown under the off label. Guard test: `tests/test_dashboard.py::TestTierOffGrid`.

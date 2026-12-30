@@ -120,6 +120,94 @@ def test_a_yes_or_no_column_has_no_average_effect_in_a_tree_but_does_push_foreca
     assert np.abs(pushes[:, 0]).mean() > 0.05
 
 
+def _conditional(forecast, rows, others, apart=None, walks=8, alike=5, seed=0):
+    """Conditional SHAP values, every other hour being from another event unless told."""
+    apart = np.ones((len(rows), len(others)), dtype=bool) if apart is None else apart
+    found = input_effects.look_alikes(rows, others, apart, walks, alike, 0.01,
+                                      np.random.default_rng(seed))
+    return input_effects.conditional_shap_values(forecast, rows, others, apart, found)
+
+
+def test_linked_columns_share_credit_only_when_they_are_kept_together():
+    """A column the model ignores gets a conditional push from the one it copies, and no other push."""
+    first = np.random.default_rng(1).normal(size=2_000)
+    others = np.column_stack([first, first])
+    rows = others[:40]
+
+    def reads_the_first(moved):
+        """A forecast that reads the first of two columns that say the same."""
+        return 0.1 * moved[:, 0]
+
+    alone = input_effects.shap_values(reads_the_first, rows, others, 8, np.random.default_rng(0))
+    assert np.abs(alone[:, 1]).max() == 0.0
+    together = np.abs(_conditional(reads_the_first, rows, others, walks=32)).mean(axis=0)
+    assert together[1] == pytest.approx(together[0], rel=0.15)
+
+
+def test_conditional_values_add_up_to_the_forecast_less_the_other_events_average():
+    """The pushes account for the whole forecast, with empty values and a constant column too."""
+    others = _made_rows(300)
+    rows, apart = others[:20], np.ones((20, 300), dtype=bool)
+    apart[:, :20] = False
+
+    def forecast(moved):
+        """A forecast that reads an empty value as 0."""
+        return 0.5 + 0.1 * np.tanh(np.nan_to_num(moved[:, 0]) - np.nan_to_num(moved[:, 2]))
+
+    pushes = _conditional(forecast, rows, others, apart)
+    assert np.isfinite(pushes).all()          # one column is constant, another a third blank
+    np.testing.assert_allclose(pushes.sum(axis=1), forecast(rows) - forecast(others[20:]).mean())
+
+
+def test_hours_of_the_same_event_are_never_used():
+    """They would nearly give the answer away, so no look-alike may be one."""
+    others = np.random.default_rng(2).normal(size=(60, 4))
+    apart = np.ones((10, 60), dtype=bool)
+    apart[:, :30] = False
+    found = input_effects.look_alikes(others[:10], others, apart, 2, 5, 0.01,
+                                      np.random.default_rng(0))
+    assert found.orders.shape == (4, 4) and found.picks.shape == (4, 3, 10, 5)
+    assert found.picks.min() >= 30
+
+
+def test_a_column_that_never_changes_decides_no_look_alike():
+    """Even one whose value the sums cannot hold exactly, in an hour that has another value."""
+    others = np.random.default_rng(3).normal(size=(5_000, 3)).astype(np.float32)
+    others[:, 2] = 0.1
+    rows = others[:6].copy()
+    apart = np.ones((6, 5_000), dtype=bool)
+
+    def picks():
+        """The look-alikes of the six hours."""
+        return input_effects.look_alikes(rows, others, apart, 2, 5, 0.01,
+                                         np.random.default_rng(0)).picks
+
+    before = np.sort(picks(), axis=-1)
+    rows[:, 2] = 0.9
+    np.testing.assert_array_equal(np.sort(picks(), axis=-1), before)
+
+
+def test_hours_that_are_equally_alike_take_turns():
+    """Always taking the same few would push a yes-or-no column's whole row of dots one way."""
+    others = np.random.default_rng(4).normal(size=(400, 2))
+    others[:, 0] = np.arange(400) % 2
+    found = input_effects.look_alikes(others[:1], others, np.ones((1, 400), dtype=bool), 8, 5,
+                                      0.01, np.random.default_rng(0))
+    # The orders that show the yes-or-no column alone first: 200 hours are equally like the row
+    picks = found.picks[found.orders[:, 0] == 0]
+    assert set(others[picks, 0].ravel()) == {0.0}
+    assert len(picks) == 8 and len(np.unique(picks)) > 20
+
+
+def test_too_few_hours_of_other_events_is_an_error():
+    """The caller then leaves the figures out, in place of figures from too few hours."""
+    others = np.random.default_rng(2).normal(size=(20, 3))
+    apart = np.zeros((2, 20), dtype=bool)
+    apart[:, :4] = True
+    with pytest.raises(ValueError, match="other events"):
+        input_effects.look_alikes(others[:2], others, apart, 1, 5, 0.01, np.random.default_rng(0))
+
+
 # ── In a training run ─────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="module", autouse=True)
@@ -180,6 +268,7 @@ def _again(base_db, folder):
 def test_a_run_measures_every_column_its_models_read(run_and_folder):
     run, _ = run_and_folder
     assert set(run.input_effects) == set(run.shap) == set(config.MODEL_KINDS)
+    assert set(run.conditional_shap) == set(config.MODEL_KINDS)
     for kind in config.MODEL_KINDS:
         columns = [entry[0] for entry in run.input_effects[kind]]
         assert set(config.MODEL_RESHAPED_COLUMNS) <= set(columns)
@@ -187,9 +276,11 @@ def test_a_run_measures_every_column_its_models_read(run_and_folder):
         assert tuple(entry[:2] for entry in run.input_effects[kind]
                      if entry[1] > 0)[:config.MODEL_IMPORTANCE_TOP] == run.importance[kind]
         assert sum(entry[1] for entry in run.input_effects[kind]) == pytest.approx(1.0)
-        sizes = [np.mean([abs(push) for _, push in dots]) for _, dots in run.shap[kind]]
-        assert len(sizes) == config.MODEL_IMPORTANCE_TOP
-        assert all(low <= high + 1e-5 for high, low in zip(sizes, sizes[1:]))
+        for found in (run.shap[kind], run.conditional_shap[kind]):
+            sizes = [np.mean([abs(push) for _, push in dots]) for _, dots in found]
+            assert len(sizes) == config.MODEL_IMPORTANCE_TOP
+            assert all(low <= high + 1e-5 for high, low in zip(sizes, sizes[1:], strict=False))
+            assert {len(dots) for _, dots in found} == {config.MODEL_SHAP_ROWS}
 
 
 def test_the_figures_are_kept_and_worked_out_again_only_when_they_must_be(
@@ -201,6 +292,7 @@ def test_the_figures_are_kept_and_worked_out_again_only_when_they_must_be(
                         lambda *given: asked.append(1) or real(*given))
     again = _again(base_db, folder)
     assert not asked and again.input_effects == run.input_effects and again.shap == run.shap
+    assert again.conditional_shap == run.conditional_shap
     # A forecasts file from before there were any: worked out from the kept model files
     with sqlite3.connect(folder / "models" / config.MODEL_PREDICTIONS_FILENAME) as conn:
         conn.execute("DROP TABLE input_effects")
@@ -208,12 +300,44 @@ def test_the_figures_are_kept_and_worked_out_again_only_when_they_must_be(
     fixture.keep_checksum(folder / "models")
     again = _again(base_db, folder)
     assert len(asked) == 4 and again.input_effects == run.input_effects and again.shap == run.shap
+    assert again.conditional_shap == run.conditional_shap
     # Read back with nothing trained, as the update of changed models alone does
     back = model_lab.run_from_file(folder / "models" / config.MODEL_PREDICTIONS_FILENAME,
                                    ["xgboost"], settle_dropped={}, changes=run.changes)
     assert back.input_effects == {"xgboost": run.input_effects["xgboost"]}
+    assert back.conditional_shap == {"xgboost": run.conditional_shap["xgboost"]}
     monkeypatch.setattr(config, "MODEL_EFFECT_ROWS", 200)
     assert _again(base_db, folder).input_effects != run.input_effects and len(asked) == 8
+
+
+def test_figures_from_before_conditional_values_are_measured_again(base_db, run_and_folder):
+    """A file whose SHAP values are of one type only is neither misread nor handed on."""
+    _, folder = run_and_folder
+    # The folder's figures as the settings here give them, whatever an earlier test measured
+    run = _again(base_db, folder)
+    path = folder / "models" / config.MODEL_PREDICTIONS_FILENAME
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE input_effects SET method = 'input-effects-1 300 20 2 20 0', "
+                     "shap = '[[\"cost\", [[1.0, 0.1]]]]'")
+    fixture.keep_checksum(folder / "models")
+    back = model_lab.run_from_file(path, ["logit"], settle_dropped={}, changes=run.changes)
+    assert back.shap == back.conditional_shap == {}
+    again = _again(base_db, folder)
+    assert again.shap and (again.shap, again.conditional_shap) == (run.shap, run.conditional_shap)
+
+
+def test_the_look_alikes_are_found_once_for_all_four_models(base_db, run_and_folder, monkeypatch):
+    """The search is the slow part, and the four models read the same rows."""
+    run, folder = run_and_folder
+    asked, real = [], input_effects.look_alikes
+    monkeypatch.setattr(input_effects, "look_alikes",
+                        lambda *given: asked.append(1) or real(*given))
+    monkeypatch.setattr(config, "MODEL_CONDITIONAL_ALIKE", 3)
+    again = _again(base_db, folder)
+    # 20 explained hours in groups of 10: two searches, not two for each model
+    assert len(asked) == 2 and set(again.conditional_shap) == set(config.MODEL_KINDS)
+    # The conditional values have random picks of their own, so the other type's stay as they were
+    assert again.shap == run.shap and again.conditional_shap != run.conditional_shap
 
 
 def _raises(*_):
@@ -238,14 +362,17 @@ def test_figures_kept_for_another_model_are_not_handed_on(run_and_folder, tmp_pa
     back = model_lab.run_from_file(path, ["logit", "xgboost"], settle_dropped={},
                                    changes=run.changes)
     assert list(back.input_effects) == list(back.shap) == ["xgboost"]
+    assert list(back.conditional_shap) == ["xgboost"]
 
 
-@pytest.mark.parametrize("broken, rows", [(_raises, 150), (_no_number, 160)])
-def test_a_failure_leaves_the_figures_out_and_keeps_the_models(base_db, run_and_folder,
-                                                                monkeypatch, broken, rows):
-    monkeypatch.setattr(input_effects, "shap_values", broken)
+@pytest.mark.parametrize("measure, broken, rows", [
+    ("shap_values", _raises, 150), ("shap_values", _no_number, 160),
+    ("conditional_shap_values", _raises, 170), ("conditional_shap_values", _no_number, 180)])
+def test_a_failure_leaves_the_figures_out_and_keeps_the_models(
+        base_db, run_and_folder, monkeypatch, measure, broken, rows):
+    monkeypatch.setattr(input_effects, measure, broken)
     monkeypatch.setattr(config, "MODEL_EFFECT_ROWS", rows)
     run, folder = run_and_folder
     again = _again(base_db, folder)
-    assert again.input_effects == again.shap == {}
+    assert again.input_effects == again.shap == again.conditional_shap == {}
     assert again.final_models == run.final_models and again.importance == run.importance

@@ -43,7 +43,7 @@ from .test_strategy import make_booked_pair
 pytestmark = pytest.mark.usefixtures("pre_toggle_defaults")
 
 # Each group's first and last day, and the k _TABLE gives it
-_EDGES = [(0, 0.3), (7, 0.3), (8, 0.5), (15, 0.5), (16, 0.7), (30, 0.7)]
+_EDGES = [(0, 0.3), (7, 0.3), (8, 0.5), (15, 0.5), (16, 0.7), (31, 0.7)]
 _KS = (0.3, 0.5, 0.7)
 # The same edges for trims, at higher k's: a held pair is past its Kelly share
 # only at a k that leaves it little chance of paying
@@ -199,7 +199,7 @@ class TestNewTrades:
         assert " at k " not in sized[1]
 
     @pytest.mark.parametrize("days, why", [
-        (31, "31 days between its deadlines, more than K by days covers"),
+        (32, "32 days between its deadlines, more than K by days covers"),
         (None, "the days between its deadlines cannot be read")])
     def test_a_pair_with_no_group_is_not_sized_and_says_why(self, caplog, monkeypatch, days, why):
         caplog.set_level(logging.INFO)
@@ -353,12 +353,12 @@ class TestTrims:
         assert sold == [case.backtest(5_000, settings=on)[0].sell]
 
     @pytest.mark.parametrize("across", [False, True])
-    def test_over_30_days_is_left_alone_with_a_reason(self, monkeypatch, caplog, across):
+    def test_over_31_days_is_left_alone_with_a_reason(self, monkeypatch, caplog, across):
         caplog.set_level(logging.INFO)
-        case = _reworded(self._case(), 31, across=across)
+        case = _reworded(self._case(), 32, across=across)
         on = self._settings(make_k_by_days(_TRIM_KS))
         assert self._live(monkeypatch, case, on) == []
-        assert "31 days between its deadlines, more than K by days covers" in caplog.text
+        assert "32 days between its deadlines, more than K by days covers" in caplog.text
         assert case.backtest(5_000, settings=on)[0].sell == 0
         # With it off, the pair is sold down at the set k as before
         assert self._live(monkeypatch, case, self._settings(None)) != []
@@ -439,11 +439,11 @@ class TestSaleWarnings:
             settings(before), dataclasses.replace(settings(after), rebalance=False)) == []
 
     def test_switching_off_warns_that_pairs_with_no_k_get_one(self):
-        # Every group's k is above the set k, so none rises; pairs over 30
+        # Every group's k is above the set k, so none rises; pairs over 31
         # days or unreadable, never trimmed until now, can be
         on = _with(make_k_by_days((0.9, 0.9, 0.9), overall=0.9), **self._OFF)
         [text] = config.rebalance_change_warnings(on, _with(None, **self._OFF))
-        assert "over 30" in text and "rises" not in text
+        assert "over 31" in text and "rises" not in text
 
     def test_no_k_that_rises_is_not_warned_about(self):
         on = _with(make_k_by_days(), **self._OFF)
@@ -553,4 +553,4 @@ def test_every_edge_day_is_in_the_group_it_names():
     assert [(day, table.lookup(day).k) for day, _ in _EDGES] == _EDGES
     assert [days for pair in config.DEADLINE_GAP_GROUPS for days in pair] == [
         day for day, _ in _EDGES]
-    assert table.lookup(31) is None and table.lookup(None) is None
+    assert table.lookup(32) is None and table.lookup(None) is None
