@@ -504,6 +504,13 @@ class TestModelTuning:
             "n_estimators", "max_depth", "min_child_weight"]
         assert config.MODEL_TUNING_EVENT_STOP == "event_stop"
 
+    def test_the_network_s_stop_numbers_are_copied_not_tuned(self):
+        # It stops by the numbers it has with models sized to events. Of its settings
+        # only the penalty on large weights differs between the two
+        sized = config.MODEL_SIZED_PARAMS["neural_network"]
+        assert config.MODEL_PARAMS["neural_network"] == {
+            **{name: value for name, value in sized.items() if name != "penalty"}, "alpha": 1e-3}
+
     def test_the_held_back_events_and_the_rule_that_picks(self):
         assert config.MODEL_VALIDATION_SHARE == 0.20
         assert config.MODEL_MIN_VALIDATION_EVENTS == 30

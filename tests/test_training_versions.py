@@ -97,12 +97,14 @@ _NOT_RECORDED = {
                     "worked out from the forecasts each time, never kept with a model"),
     "model_lab._reshape_numbers": "its numbers are in the key",
     "model_lab._FROZEN_WEIGHTS_WARNING": "only hides a warning"}
-# What each switch uses of model_wrappers.py. Whatever these use in turn counts too, and a
-# change there must raise the word of every switch that reaches it
-_WRAPPERS = {"PriceStart": "_PRICE_START_VERSION", "OffsetLogit": "_PRICE_START_VERSION",
-             "EveryEvent": "_ALL_EVENTS_VERSION", "EventStopNetwork": "_SIZED_VERSION",
-             "ReshapedInputs": "_RESHAPED_VERSION", "EqualAverage": "_AVERAGE_VERSION",
-             "plain_average": "_AVERAGE_VERSION"}
+# What of model_wrappers.py each switch uses, by its word, and the neural network whatever the
+# switches say. Whatever these use in turn counts too, and a change there must raise every
+# version named beside each one that reaches it
+_WRAPPERS = {"PriceStart": ("_PRICE_START_VERSION",), "OffsetLogit": ("_PRICE_START_VERSION",),
+             "EveryEvent": ("_ALL_EVENTS_VERSION",),
+             "EventStopNetwork": ("MODEL_TRAINING_VERSIONS[neural_network]", "_SIZED_VERSION"),
+             "ReshapedInputs": ("_RESHAPED_VERSION",), "EqualAverage": ("_AVERAGE_VERSION",),
+             "plain_average": ("_AVERAGE_VERSION",)}
 
 
 # ── Reading the code ──────────────────────────────────────────────────────────
@@ -150,19 +152,19 @@ def _helpers(trees: dict[str, ast.Module]) -> set[str]:
 
 
 def _wrapper_versions(tree: ast.Module) -> dict[str, tuple[str, ...]]:
-    """Each part of model_wrappers.py -> the words of every switch that uses it."""
+    """Each part of model_wrappers.py -> every version to raise when it changes."""
     parts = _statements(tree)
     uses = {name: {inner.id for inner in ast.walk(node) if isinstance(inner, ast.Name)} & set(parts)
             for name, node in parts.items()}
     words: dict[str, set[str]] = {name: set() for name in parts}
-    for start, word in _WRAPPERS.items():
+    for start, asked in _WRAPPERS.items():
         reached, waiting = set(), {start}
         while waiting:
             name = waiting.pop()
             reached.add(name)
             waiting |= uses[name] - reached
         for name in reached:
-            words[name].add(word)
+            words[name].update(asked)
     return {f"model_wrappers.{name}": tuple(sorted(found)) for name, found in words.items()}
 
 
@@ -409,7 +411,9 @@ def test_a_change_to_training_gives_every_kind_another_key(base_db, monkeypatch,
     assert not set(before) & set(_keys_now(base_db))
 
 
-# What only one change to training reads: the change, on; then the setting, with another value
+# What only one change to training reads: the change, on; then the setting, with another value.
+# The neural network's key always reads MODEL_WEIGHT_MIN_LIFE_HOURS, through its rows' votes: the
+# case below leaves it alone only because no made-up pair is planned for under 48 hours
 _READ_BY_ONE_CHANGE = [
     ("MODEL_PRICE_START", True, "MODEL_LAST_STEP_PULL", 9.0),
     ("MODEL_CALIBRATION", "all_events", "MODEL_CALIBRATION_FOLDS", 4),
@@ -439,16 +443,25 @@ def test_what_only_a_switch_reads_counts_only_while_it_is_on(base_db, monkeypatc
 
 
 def test_a_starting_version_leaves_every_key_as_it_was(base_db):
-    """A number of 1 is left out of the key, so adding these numbers trained nothing again."""
+    """A number of 1 is left out of the key, so adding these numbers trained nothing again. The
+    neural network's is 2, and its key also holds what decides where it stops."""
     constants = model_lab._constants_now()
-    assert constants.training_versions == dict.fromkeys(config.MODEL_KINDS, 1)
+    numbers = {**dict.fromkeys(config.MODEL_KINDS, 1), "neural_network": 2}
+    assert constants.training_versions == numbers
     training = _rows(base_db, constants)
-    for kind in config.MODEL_KINDS:
+    # Each row's event, by the order the rows meet the events in
+    _, first, place = np.unique(training.events, return_index=True, return_inverse=True)
+    order = np.argsort(np.argsort(first))[place].astype(np.int64)
+    for kind, number in numbers.items():
         plain = hashlib.sha256()
         for part in (kind, "2026-08", json.dumps(constants.params[kind], sort_keys=True),
                      str(constants.seed), training.digest, json.dumps({"python": "3"}),
                      config.MODEL_FILE_FORMAT):
             plain.update(part.encode() + b"\x00")
+        if number > 1:
+            plain.update(json.dumps({"training_version": number}).encode() + b"\x00")
+        if kind == "neural_network":
+            plain.update(b"{}\x00" + training.votes.tobytes() + order.tobytes())
         assert _key(kind, training, constants) == plain.hexdigest()
 
 
@@ -459,9 +472,9 @@ def test_a_raised_version_changes_its_own_kinds_key_alone(base_db):
     before = {kind: _key(kind, training, constants) for kind in config.MODEL_KINDS}
     for raised in config.MODEL_KINDS:
         seen = {before[raised]}
-        for number in (2, 3):
-            told = replace(constants, training_versions={**constants.training_versions,
-                                                         raised: number})
+        for more in (1, 2):
+            told = replace(constants, training_versions={
+                **constants.training_versions, raised: constants.training_versions[raised] + more})
             after = {kind: _key(kind, training, told) for kind in config.MODEL_KINDS}
             assert [kind for kind in after if after[kind] != before[kind]] == [raised]
             seen.add(after[raised])
@@ -552,6 +565,14 @@ def test_the_key_covers_everything_the_code_reads_of_its_rows(base_db):
     for name, (rows, constants, value) in beside.items():
         assert _key("logit", replace(rows, **{name: value}), constants) != _key(
             "logit", rows, constants), name
+    # The neural network stops on whole events by their votes, so its key takes both with every
+    # change off too, when no other kind reads either
+    for name, value in {"votes": another(plain.votes),
+                        "events": np.zeros_like(plain.events)}.items():
+        moved = replace(plain, **{name: value})
+        assert [kind for kind in config.MODEL_KINDS
+                if _key(kind, moved, shipped) != _key(kind, plain, shipped)] == [
+                    "neural_network"], name
     # Whether a model is calibrated follows from the rows kept back, or the parts
     for rows in (plain, voted, priced, parted):
         assert rows.calibrated == (bool(rows.held.any()) or rows.folds is not None)

@@ -23,8 +23,11 @@ dependencies = [
     "tzdata>=2024.1",
     # model_lab.py's logistic regression, random forest and neural network,
     # their median fill, scaling and calibration (joblib, which writes the
-    # model files, comes with it).
-    "scikit-learn>=1.6",
+    # model files, comes with it). 1.7 is the first version whose neural network
+    # can count one row more than another at each step of its learning
+    # (partial_fit's sample_weight), which model_wrappers.EventStopNetwork asks
+    # for in every training.
+    "scikit-learn>=1.7",
     # model_lab.py's gradient-boosted trees. On Linux (CI) the CPU-only
     # package, which installs the same xgboost module without the GPU
     # libraries; config.installed_model_libraries reads either one's version.

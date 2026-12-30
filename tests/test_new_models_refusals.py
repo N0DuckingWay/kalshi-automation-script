@@ -991,12 +991,13 @@ def test_a_message_that_says_itself_what_to_delete_is_not_told_twice(folder, bes
 
 # ── Settings that change more of the results than the models ──────────────────
 
-@pytest.fixture(params=[True, False], ids=["the models use it", "no model uses it"])
+@pytest.fixture(params=[True, False], ids=["the models use it", "no switch uses it"])
 def least_life(request, tmp_path, monkeypatch) -> Path:
     """
     A full backtest's folder, with or without a switch on that uses the least planned hours.
 
-    The shipped settings have one on. The monthly k uses them whatever the switches say.
+    The shipped settings have one on. Whatever the switches say, the monthly k uses them, and so
+    does the neural network when it decides where to stop.
     """
     if not request.param:
         return request.getfixturevalue("folder")
@@ -1015,7 +1016,7 @@ def _without_its_settings(folder: Path) -> None:
     conn.close()
 
 
-@pytest.mark.parametrize("least_life", [False], indirect=True, ids=["no model uses it"])
+@pytest.mark.parametrize("least_life", [False], indirect=True, ids=["no switch uses it"])
 def test_another_least_life_is_refused_before_anything_is_trained(least_life, monkeypatch):
     before = fixture.files_of(least_life)
     with monkeypatch.context() as patcher:
@@ -1048,21 +1049,6 @@ def test_another_least_life_is_named_when_the_forecasts_do_not_say_theirs(least_
         "Logit, Random forest, XGBoost and Neural network retrained December 26.")
     fixture.give(monkeypatch, "logit")
     assert "Logit retrained December 28." in nm.run(date(2026, 12, 28))
-
-
-@pytest.mark.parametrize("now, says", [
-    (100, "The monthly k that every model is compared with came out differently"),
-    (24, "MODEL_WEIGHT_MIN_LIFE_HOURS was 100 when the saved models' forecasts were written, "
-         "and is 24 now")], ids=["still changed", "put back"])
-def test_a_training_by_hand_with_another_least_life_is_named(folder, monkeypatch, now, says):
-    """No model learned anything else, so the forecasts file still names the saved run's models."""
-    with monkeypatch.context() as patcher:
-        patcher.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", 100)
-        model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR, log_file=config.MODEL_LAB_LOG_FILE)
-    monkeypatch.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", now)
-    monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
-    said = _refused(folder)
-    assert said.startswith(says) and said.endswith(FULL_RUN)
 
 
 def test_another_number_of_scored_hours_is_refused_before_anything_is_trained(folder, monkeypatch):

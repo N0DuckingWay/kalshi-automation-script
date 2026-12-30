@@ -672,7 +672,6 @@ These are settings in `config.py`. Changing any of them but the average trains e
 | `MODEL_EQUAL_AVERAGE` | `False` | Adds a fifth forecast, "Equal average", the plain average of the four. It is missing when any of the four is |
 | `MODEL_RESHAPED_INPUTS` | `True` | `False` goes back to the columns as the database stores them |
 
-- `MODEL_SIZED_TO_EVENTS`, and every `MODEL_ROW_WEIGHTS` but `"hour"`, need scikit-learn 1.7 or later.
 - **Reshaped inputs** are easier to learn from: a missing bid counts as $0, very large counts are drawn in, columns that say the same thing are merged, and a pair's categories and tags become two scores of how similar pairs did against their price. The Models page explains each column. No accuracy test has compared the two forms yet.
 
 ### Columns that are always on

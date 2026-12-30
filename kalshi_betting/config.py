@@ -2111,9 +2111,7 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 #     calibrate the model stay as pair_planned has them
 #   pair_leaf: pair_planned, with a larger smallest leaf for the random forest
 #     (model_lab._leaf_size), so one leaf is not filled by one pair's hours
-# Any value but "hour" gives every model a new key, so each is trained again,
-# and needs scikit-learn 1.7 or later: before that its neural network takes no
-# weights. pyproject.toml allows 1.6, since "hour" passes none.
+# Any value but "hour" gives every model a new key, so each is trained again.
 # scripts/model_weight_test.py compares them on past purchases. The Models page
 # says which one its models were trained with, in MODEL_ROW_WEIGHT_NOTES' words
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
@@ -2123,7 +2121,10 @@ MODEL_ROW_WEIGHTS = "hour"
 # listed on contract A's deadline day does not count for many times its share.
 # The monthly k every model is compared with counts pairs this way whatever
 # MODEL_ROW_WEIGHTS says, so a change here needs a full backtest
-# (new_models.check_shared_settings)
+# (new_models.check_shared_settings). The neural network counts them this way
+# too when it decides where to stop (MODEL_PARAMS), so a change gives its models
+# a new key whatever else is set. As shipped it gives every kind's models one,
+# since the switches that are on (MODEL_CHANGES) count this way too
 MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # About how many rows "pair_capped" keeps of a pair that could be bought in
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
@@ -2163,8 +2164,8 @@ MODEL_LAST_STEP_PULL = 8.0
 # With True, every kind takes MODEL_SIZED_PARAMS in place of MODEL_PARAMS, rows
 # are chosen and weighted as "pair_planned" does whatever MODEL_ROW_WEIGHTS
 # says, and the weights XGBoost and the logistic regression learn with add up to
-# the number of events. It gives every model a new key, and its neural network
-# needs scikit-learn 1.7 or later. False, as shipped, changes nothing
+# the number of events. It gives every model a new key. False, as shipped, changes
+# nothing
 MODEL_SIZED_TO_EVENTS = False
 # Whether each model reads its inputs in a form that is easier to learn from. With
 # True, every model starts with one more step (model_wrappers.ReshapedInputs) that
@@ -2383,9 +2384,10 @@ MODEL_LEAST_SLOPE = 0.1
 # The seed every model and every random choice of training starts from (any
 # fixed number: changing it gives every month's model a new key)
 MODEL_SEED = 20_261_216
-# Each kind's settings, handed to its scikit-learn or XGBoost estimator as
-# keywords (the seed is MODEL_SEED's). A change to one gives every month's
-# model of that kind a new key, so each is trained and scored again:
+# Each kind's settings, handed as keywords to its scikit-learn or XGBoost
+# estimator, or to model_wrappers.EventStopNetwork for the neural network (the
+# seed is MODEL_SEED's). A change to one gives every month's model of that kind
+# a new key, so each is trained and scored again:
 #   logit: a logistic regression (C is the inverse of its penalty on large
 #     weights; max_iter the most steps its solver takes), after empty values
 #     are filled with each column's median, with a "was empty" column for
@@ -2396,15 +2398,23 @@ MODEL_SEED = 20_261_216
 #     round's step 0.05, each tree seeing 80% of the rows and 80% of the
 #     columns, on 4 threads (it reads empty values itself)
 #   neural_network: two hidden layers of 64 and 32 units with a penalty of
-#     0.001 on large weights, stopping when a tenth of its rows kept back stop
-#     improving, after the same fill and scaling as logit
+#     0.001 on large weights (alpha), stopping when its forecasts for whole
+#     events kept back (held_share, 15% of them) stop improving, or after 20
+#     passes through its rows (most_passes), after the same fill and scaling as
+#     logit. It learns from 200 rows a step (batch_rows), looks at the events
+#     kept back every 50 steps (look_every), and stops after 10 looks in a row
+#     (patience) that did not lower their log loss by 0.0001 (least_gain)
 MODEL_PARAMS: dict[str, dict] = {
     "logit": {"C": 1.0, "max_iter": 2_000},
     "random_forest": {"n_estimators": 200, "max_depth": 10, "min_samples_leaf": 50,
                       "n_jobs": 4},
     "xgboost": {"n_estimators": 300, "max_depth": 5, "learning_rate": 0.05, "subsample": 0.8,
                 "colsample_bytree": 0.8, "tree_method": "hist", "n_jobs": 4},
-    "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "early_stopping": True},
+    # The network that stops on whole events. The stop rule's numbers are
+    # MODEL_SIZED_PARAMS' own, copied, never tuned; only "passes" is tuned
+    "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "held_share": 0.15,
+                       "batch_rows": 200, "look_every": 50, "patience": 10,
+                       "least_gain": 0.0001, "most_passes": 20},
 }
 # Each kind's settings with MODEL_SIZED_TO_EVENTS on. Chosen once and not tuned:
 # picking the best of several would use up the past months a test can still learn
@@ -2416,13 +2426,8 @@ MODEL_PARAMS: dict[str, dict] = {
 #     no opinion, and a limit on every price column: -1 for one whose rise means a
 #     wider gap (the forecast may only fall as it rises), 1 for one whose fall
 #     does. Kalshi's fee can move either way as a gap widens, so it has no limit
-#   neural_network: the same layers, trained by model_wrappers.EventStopNetwork,
-#     which reads the rest: penalty (its penalty on large weights is this / the
-#     events it learns from), held_share (the share of events kept back to say when
-#     to stop), batch_rows (rows a step), look_every (steps between two looks at
-#     the events kept back), patience (looks with no gain before it stops),
-#     least_gain (the smallest gain in log loss that counts as one) and
-#     most_passes (times through its rows)
+#   neural_network: only its penalty on large weights differs. In place of alpha
+#     it is penalty / the number of events it learns from
 MODEL_SIZED_PARAMS: dict[str, dict] = {
     "logit": MODEL_PARAMS["logit"] | {"C": 0.01},
     "random_forest": MODEL_PARAMS["random_forest"] | {
@@ -2483,7 +2488,7 @@ MODEL_TUNING_GRIDS: dict[str, dict[str, tuple]] = {
 # MODEL_KINDS here would make every saved backtest look like another version's
 # (backtest._config_closure counts a loop's variable as a setting)
 MODEL_TRAINING_VERSIONS: dict[str, int] = {
-    "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 1}
+    "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 2}
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
 # hours than this, the scores read only those whose row_draw is below
@@ -2517,7 +2522,7 @@ MODEL_IMPORTANCE_TOP = 20
 # worsens (scikit-learn's permutation importance), on at most this many of the
 # rows kept back to calibrate it, each column shuffled this many times. With no
 # row kept back (every event calibrates it, as shipped, or it is not
-# calibrated), those are rows it learned from
+# calibrated), those are rows it was trained on
 MODEL_PERMUTATION_ROWS = 10_000
 MODEL_PERMUTATION_REPEATS = 5
 # What each input column does to a final model's forecast (input_effects.py),

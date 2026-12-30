@@ -238,7 +238,9 @@ _TINY_PARAMS = {
     "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
     "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
                 "tree_method": "hist"},
-    "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},
+    "neural_network": {"hidden_layer_sizes": [32], "alpha": 1e-3, "held_share": 0.15,
+                       "batch_rows": 100, "look_every": 10, "patience": 10,
+                       "least_gain": 0.0001, "most_passes": 10},
 }
 
 
@@ -376,22 +378,23 @@ class TestLoad:
 
     @pytest.mark.parametrize("calibrated", [False, True], ids=["plain", "calibrated"])
     @pytest.mark.parametrize("kind", config.MODEL_KINDS)
-    # The tiny neural network stops before it settles, as model_lab's tests' does
-    @pytest.mark.filterwarnings("ignore:Stochastic Optimizer")
     def test_each_kind_model_lab_trains_loads_at_its_width_only(self, kind, calibrated):
-        # Each kind as model_lab builds it (model_lab._estimator, and its
+        # Each kind as model_lab builds it (model_lab._own_kind, and its
         # calibration of the frozen fit), with model_lab's tests' tiny settings
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.frozen import FrozenEstimator
         from sklearn.model_selection import PredefinedSplit
         columns = ("gap_days", "ladder", "a_mid_chg_1d", "b_volume_1w", "mid_spread")
-        constants = SimpleNamespace(params=_TINY_PARAMS, seed=1)
+        constants = SimpleNamespace(params=_TINY_PARAMS, seed=1, sized_to_events=False)
+        # The neural network alone is told each row's event: it stops on whole ones
+        told = {"events": np.arange(200) // 10} if kind == "neural_network" else {}
         rng = np.random.default_rng(3)
         for width in (len(columns), len(columns) + 2):
             rows = rng.normal(size=(300, width)).astype(np.float32)
             rows[rng.random(rows.shape) < 0.1] = np.nan
             paid = (np.nan_to_num(rows[:, 0]) > 0).astype(np.int64)
-            model = model_lab._estimator(kind, constants).fit(rows[100:], paid[100:])
+            names = (*columns, "one_more", "another")[:width]
+            model = model_lab._own_kind(kind, names, constants).fit(rows[100:], paid[100:], **told)
             if calibrated:
                 model = CalibratedClassifierCV(
                     FrozenEstimator(model), method="sigmoid",

@@ -80,6 +80,7 @@ from kalshi_betting import (
     event_types,
     model_lab,
     model_page,
+    model_wrappers,
     pair_db,
     pair_features,
 )
@@ -125,7 +126,9 @@ _SMALL = {
                           "max_features": 0.75},
         "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
                     "tree_method": "hist"},
-        "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},
+        "neural_network": {"hidden_layer_sizes": [32], "alpha": 1e-3, "held_share": 0.15,
+                           "batch_rows": 100, "look_every": 10, "patience": 10,
+                           "least_gain": 0.0001, "most_passes": 10},
     },
 }
 # The k the backtest's builder is given: the run's k and the saved settings' k
@@ -325,6 +328,15 @@ def _key_of_even_rows(kind, label, training, constants, versions) -> str:
                  str(constants.seed), rows.hexdigest(), json.dumps(versions, sort_keys=True),
                  "model-file-v1"):
         digest.update(part.encode() + b"\x00")
+    if constants.training_versions[kind] != 1:
+        digest.update(json.dumps(
+            {"training_version": constants.training_versions[kind]}).encode() + b"\x00")
+    if kind == "neural_network":
+        # Its stop reads every row's vote and event, the events numbered as the rows meet them
+        numbers = {}
+        met = [numbers.setdefault(event, len(numbers)) for event in training.events.tolist()]
+        digest.update(b"{}\x00" + training.votes.tobytes()
+                      + np.array(met, dtype=np.int64).tobytes())
     return digest.hexdigest()
 
 
@@ -339,7 +351,8 @@ def test_every_row_counts_the_same_unless_the_setting_says_otherwise():
 
 
 def test_hour_adds_nothing_to_a_month_s_key(base_db, base_run, facts):
-    """With "hour" each month's key covers its rows and settings alone, and no weighting."""
+    """With "hour" each month's key covers its rows and settings alone, and no weighting. The
+    neural network's also covers what decides where it stops, whatever the choice."""
     constants = model_lab._constants_now()
     assert constants.row_weights == "hour"
     versions = config.installed_model_libraries()
@@ -374,6 +387,9 @@ def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypa
     monkeypatch.setattr(CalibratedClassifierCV, "fit", calibrate)
     seen = _recorded_fits(month_sets["hour"], monkeypatch)
     assert seen == [{}] and calibrations == [((), {})]
+    # The neural network is told only what it stops on
+    seen, = _recorded_fits(month_sets["hour"], monkeypatch, "neural_network")
+    assert list(seen) == ["events", "votes"] and calibrations == [((), {})] * 2
     for path in base_run.out_dir.rglob("*.joblib"):
         assert "row_weights" not in joblib.load(path)
 
@@ -381,7 +397,12 @@ def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypa
 def _recorded_fits(training, monkeypatch, kind="logit") -> list[dict]:
     """The extra keywords _fit hands the model it fits, one dict per fit."""
     from sklearn.linear_model import LogisticRegression
-    seen = []
+    seen, network_fit = [], model_wrappers.EventStopNetwork.fit
+
+    def fit_network(self, inputs, outcomes, **keywords):
+        """Note the keywords, then fit the neural network as usual."""
+        seen.append(keywords)
+        return network_fit(self, inputs, outcomes, **keywords)
 
     class Recorder(LogisticRegression):
         """A small model that notes the keywords it is fitted with."""
@@ -395,8 +416,13 @@ def _recorded_fits(training, monkeypatch, kind="logit") -> list[dict]:
             """Score rows with their empty values read as 0."""
             return super().decision_function(np.nan_to_num(inputs))
 
-    monkeypatch.setattr(model_lab, "_estimator", lambda kind, constants: Recorder())
-    model_lab._fit(kind, training, model_lab._constants_now())
+    with monkeypatch.context() as patcher:
+        # The neural network is a class of the package's own; the others come from _estimator
+        if kind == "neural_network":
+            patcher.setattr(model_wrappers.EventStopNetwork, "fit", fit_network)
+        else:
+            patcher.setattr(model_lab, "_estimator", lambda kind, constants: Recorder())
+        model_lab._fit(kind, training, model_lab._constants_now())
     return seen
 
 
@@ -623,18 +649,20 @@ def test_only_the_random_forest_gets_the_larger_leaf(month_sets):
                                       other.predict_proba(leaf.inputs[:200]))
 
 
-@pytest.mark.parametrize("kind, keyword", [
-    ("logit", "model__sample_weight"), ("random_forest", "model__sample_weight"),
-    ("neural_network", "model__sample_weight"), ("xgboost", "sample_weight")])
-def test_the_model_learns_with_its_rows_weights(month_sets, monkeypatch, kind, keyword):
-    """Each kind is handed the weights of exactly the rows it learns from, calibrated or not."""
+@pytest.mark.parametrize("kind, keywords", [
+    ("logit", ["model__sample_weight"]), ("random_forest", ["model__sample_weight"]),
+    ("neural_network", ["events", "votes", "sample_weight"]), ("xgboost", ["sample_weight"])])
+def test_the_model_learns_with_its_rows_weights(month_sets, monkeypatch, kind, keywords):
+    """Each kind is handed the weights of exactly the rows it learns from, calibrated or not, and
+    the neural network those rows' events and votes too, which it stops on."""
     training = month_sets["pair_planned"]
     everything = replace(training, calibrated=False, held=np.zeros(len(training.held), dtype=bool))
-    for rows, weights in ((training, training.weights[~training.held]),
-                          (everything, training.weights)):
-        seen = _recorded_fits(rows, monkeypatch, kind)
-        assert [list(keywords) for keywords in seen] == [[keyword]]
-        np.testing.assert_array_equal(seen[0][keyword], weights)
+    for rows in (training, everything):
+        seen, = _recorded_fits(rows, monkeypatch, kind)
+        assert list(seen) == keywords
+        for name, values in seen.items():
+            told = {"events": rows.events, "votes": rows.votes}.get(name, rows.weights)
+            np.testing.assert_array_equal(values, told[~rows.held])
 
 
 def test_every_kind_is_changed_by_the_weights_and_warns_of_nothing_new(month_sets):
@@ -649,8 +677,7 @@ def test_every_kind_is_changed_by_the_weights_and_warns_of_nothing_new(month_set
         rows = training.inputs[:300]
         assert not np.allclose(weighted.estimator.estimator.predict_proba(rows),
                                unweighted.estimator.estimator.predict_proba(rows)), kind
-        assert (warned, warned_even) == ((0, 0) if kind != "neural_network" else
-                                         (warned_even, warned_even)), kind
+        assert (warned, warned_even) == (0, 0), kind
 
 
 def test_the_calibration_uses_the_weights_of_the_rows_kept_back(month_sets):

@@ -486,6 +486,7 @@ A full backtest compares the trained models with your saved live settings and ke
 `kalshi_betting/model_lab.py` trains four kinds of model on [the pair database](#the-pair-database). Each forecasts, from one hour's columns, the chance that a pair pays $1. The commands, options and switches are in [the guide](../../guide/backtest.md#models).
 
 - **The four kinds** (`config.MODEL_KINDS`): a logistic regression ("Logit"), a random forest, XGBoost (trees built one after another, each correcting the last) and a small neural network. Their settings are in `config.MODEL_PARAMS`.
+- **The neural network decides when to stop by whole event groups it does not learn from** (`model_wrappers.EventStopNetwork`). It keeps back 15% of the groups it is given, looks at its forecasts for them as it learns, and ends as it was when it forecast them best. The hours of one group share their result, so single hours kept back would mostly be ones it has as good as seen. Each pair kept back has about one vote on where it stops, by its planned hours.
 - **Each is tested month by month.** Every tested month has its own model of each kind. It learned only from pairs whose outcome was known before that month began, and it is scored on that month's hours.
 - **Then one final model of each kind** learns from every pair known by the last day of data. That is the file a live run can trade.
 - **A kind that fails does not stop the others.** If its library cannot be loaded or its training fails, it is listed as not trained, with the reason. The exception is a month whose training hours cannot be fitted at all, such as when every one is of a pair that paid. Every kind is then listed as not trained.
@@ -550,7 +551,6 @@ Count groups, never pairs or hours, for anything that says how much evidence the
 `config.MODEL_ROW_WEIGHTS` decides this. As shipped (`"hour"`) every hour counts the same, so a pair open for months has far more say than one open for days. The comments in `config.py` describe the other choices, which give each pair about one vote.
 
 - **Never weight by the hours a pair really lasted; use its planned hours** (from its first hour to the end of contract A's deadline, at least 24). A market closes early when its event happens, and before A's deadline that means the pair paid. The real length therefore gives the result away and makes forecasts too high.
-- **Every choice but `"hour"` needs scikit-learn 1.7 or later,** and so does `MODEL_SIZED_TO_EVENTS`. The package itself allows 1.6.
 - **Why `"hour"` is still the default:** `scripts/model_weight_test.py` found no choice clearly better. It used purchases from January to November 2026 on the database of 19 December 2026. All three choices that could win gave the random forest larger errors, `"pair_planned"` clearly so.
 - **Read that result as "no gain found", not as "always worse".** The test sees only large differences, and most of the gap came from one month.
 
@@ -588,7 +588,7 @@ What to know about each switch:
 - **Starting from Kalshi's price (`MODEL_PRICE_START`):** the price here is 1 − [the monthly k](#the-monthly-k) × the pair's gap. A last step, fitted on events the model did not learn from (every group when every event calibrates, as shipped; otherwise the groups kept back), decides how much of the model's difference from it to keep, from none to all. It cannot reverse a ranking. With nothing to fit it on, the forecast is the price. A month whose pairs have no price gap at all stops the training: every kind is then listed as not trained. It starts from this one k even when K by days is saved.
 - **XGBoost needs that starting price at every forecast too.** Without it, it silently starts from its own value.
 - **Calibrating on every event (`MODEL_CALIBRATION = "all_events"`, as shipped):** the event groups are dealt into 5 parts, and each part is forecast by a model that learned from the other four. That is six trainings a month in place of one. A month that cannot be split that way (too few groups, or a part whose other four hold one outcome or no price gap) falls back to `"newest_events"`, and the log says so. With the price start off, its slope is held at 0.1 or more, so it cannot reverse a ranking either.
-- **Models sized to events (`MODEL_SIZED_TO_EVENTS`):** simpler models, each trained as if `MODEL_ROW_WEIGHTS` were `"pair_planned"`, whatever that setting says. An event's hours all share its result, so a model that counts hours takes a few hundred events for tens of thousands of facts.
+- **Models sized to events (`MODEL_SIZED_TO_EVENTS`):** simpler models, each trained as if `MODEL_ROW_WEIGHTS` were `"pair_planned"`, whatever that setting says. An event's hours all share its result, so a model that counts hours takes a few hundred events for tens of thousands of facts. Of the neural network's settings only its penalty on large weights changes: it gets smaller the more events there are to learn from.
 - **Its limit on XGBoost** says that a wider gap never raises the forecast, everything else the same. The fee has no limit, so where the fee moves with the gap a forecast can still rise a little.
 - **The average of the four (`MODEL_EQUAL_AVERAGE`):** a fifth forecast that learns nothing itself. It is missing for a month, or as a final file, whenever one of the four is. Switching it on trains nothing. A saved choice of it keeps trading with the switch off, as long as its file is there: refusing it would stop every live run.
 
@@ -600,7 +600,7 @@ With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored column
 - **Why it exists:** nobody was bidding for contract A in 12.2% of the hours a final model learned from, and filling the gap with a middle value gives those hours an ordinary bid. The stored columns also repeat each other: 15 price columns hold 5 separate facts. (Database of 25 December 2026, 199,802 hours of 2,481 pairs.)
 - **No bid counts as a bid of $0** when there is a YES ask, and the column `a_no_bid` says so. The one exception is `price_odds`, which reads a missing bid as 1 cent, because every model is compared with that price.
 - **A price move with no bid at one end is worked out from contract B's prices.** For a day or longer that was closer to the real move than "no move". For one hour it was worse, so when nobody bids now, a window shorter than a day stays empty. (Measured on 700 real pairs.)
-- **Categories and tags become two scores** of how much more often such events paid than their price said. A category with no record scores 0. Only the hours a model learns from teach it these scores, never those kept back.
+- **Categories and tags become two scores** of how much more often such events paid than their price said. A category with no record scores 0. Only the hours a model is given to learn from teach it these scores, never those kept back to calibrate it. The events the neural network keeps back to decide when to stop do teach them.
 - **Do not score a training hour from a table that leaves out only its own event.** The difference would give its result away. Whole parts of events are left out instead.
 - **A new stored column must be placed on purpose.** `tests/test_model_wrappers.py::test_every_stored_column_is_read_or_left_out_on_purpose` fails until it is read or named as left out.
 - **With "sized to events" on too,** a wider gap can still raise XGBoost's forecast a little, because the move columns have no limit.
@@ -642,7 +642,7 @@ Guard tests: `tests/test_model_lab.py::test_a_changed_forecasts_file_is_made_aga
 
 ### What is trained again
 
-**A model is kept and used again while its key is the same.** The key covers its kind and month, its settings, the seed, its columns, its training rows and outcomes, its calibration split, the row weighting, the switches that are on, the kind's number in `config.MODEL_TRAINING_VERSIONS` and the library versions. The guide has [the table of what each change trains again](../../guide/backtest.md#what-counts-as-a-change).
+**A model is kept and used again while its key is the same.** The key covers its kind and month, its settings, the seed, its columns, its training rows and outcomes, its calibration split, the row weighting, the switches that are on, the kind's number in `config.MODEL_TRAINING_VERSIONS` and the library versions. The neural network's key also always covers each hour's event group and vote, because they decide [where it stops](#the-models). The guide has [the table of what each change trains again](../../guide/backtest.md#what-counts-as-a-change).
 
 - **The final models are trained again whenever the last day of data moves,** which most full backtests do. A final file is also made again when its kind's month-by-month scores change, or when its bytes no longer match its SHA-256.
 - **When the forecasts file does not match its checksum,** every forecast and every final model is made again, from [the month models it kept](#the-forecasts-files-checksum).
@@ -655,7 +655,7 @@ Guard tests: `tests/test_model_lab.py::test_a_changed_forecasts_file_is_made_aga
 
 - **Code every model uses, or one kind's code:** raise the number in `config.MODEL_TRAINING_VERSIONS` of each kind the change alters. Every month and the final model of that kind are trained again, and the average with them. For code every model uses, the word of a switch that is on will do too.
 - **Code that runs only with a switch on:** change that switch's version word at the top of `model_lab.py` (`_PRICE_START_VERSION`, `_ALL_EVENTS_VERSION`, `_SIZED_VERSION`, `_RESHAPED_VERSION` or `_AVERAGE_VERSION`).
-- **A class in `model_wrappers.py`:** raise its `VERSION` when a saved one would forecast differently, and the word of every switch that uses it. A raised `VERSION` alone trains nothing, and live runs then refuse the old files (exit 2).
+- **A class in `model_wrappers.py`:** raise its `VERSION` when a saved one would forecast differently, and the word of every switch that uses it. `EventStopNetwork` is the neural network whatever the switches say, so a change to it also raises that kind's number in `config.MODEL_TRAINING_VERSIONS`. A raised `VERSION` alone trains nothing, and live runs then refuse the old files (exit 2).
 - **How the input columns' effects are measured:** raise `_INPUT_EFFECTS_VERSION` in `model_lab.py`. It measures them again and trains nothing ([what is measured](#what-each-input-column-does-to-a-forecast)).
 - **The order or the names of `pair_features.KEPT_AS_STORED_COLUMNS`:** change `_RESHAPED_VERSION`. A reshaped model reads these columns by place, and its key does not see the change.
 - **Then record the code again** with the command below. It refuses while a version still has to be raised or when one was lowered. Add `--same-models` only for a change that cannot alter any model.
@@ -862,7 +862,7 @@ If model mode is on and no scorer was handed in, one WARNING says so and nothing
 ### Before going back to older code
 
 - **Save "All pairs" first.** Older code refuses a file saved at "My rules", and every live run then exits 2. At "All pairs" the setting is left out of the file, so older code can read it.
-- **Save a model the older code knows:** one of the four kinds, trained with every switch off. Older code does not know the average, nor the classes some switches put in a file. Or save with the model off.
+- **Save a model the older code knows:** a logit, random forest or XGBoost, trained with every switch off. Older code does not know the average, nor the classes some switches put in a file, and it refuses the neural network, whose class has a later version here. Or save with the model off.
 - **Then expect one full backtest** before `--dashboard-only` works, because older code refuses the newer saved backtest.
 
 ### Known limit
@@ -935,7 +935,7 @@ A replay is a backtest that starts with nothing held and buys at a model's chanc
 
 ### The checks for a model that memorized
 
-`ModelResults.month_checks` scores each month's model on the hours it learned from, on the new month, and on the new month without any event it had seen. Kalshi's price is scored on the same hours. A model that beats the price only on the first has memorized its events.
+`ModelResults.month_checks` scores each month's model on the hours it learned from, on the new month, and on the new month without any event it had seen. Kalshi's price is scored on the same hours. A model that beats the price only on the first has memorized its events. The neural network's first score also counts the events it keeps back to decide when to stop, though it does not learn from them.
 
 The third score is there because one event can have an early pair in training and a later one in the month, which makes the second look too good.
 
@@ -1022,7 +1022,7 @@ After the training, and again right before the new pages go live:
 
 Some settings change the results of models that learned nothing new. The saved forecasts file remembers the first two, so a change is seen before anything is trained:
 
-- `MODEL_WEIGHT_MIN_LIFE_HOURS` moves the monthly k shown beside every model.
+- `MODEL_WEIGHT_MIN_LIFE_HOURS` moves the monthly k shown beside every model. It also moves where the neural network stops, so that model is trained again whatever the switches say. As shipped every model is, because the switches that are on use it too.
 - `MODEL_TEST_SAMPLE_ROWS` moves which hours are scored, once a month has more hours than the limit.
 - `MODEL_RANGE_LEVEL`, `MODEL_BOOTSTRAP_RESAMPLES` and `MODEL_METRIC_BINS` move the scores' ranges. They are caught when the saved results are worked out again.
 - `MODEL_MIN_TRAIN_PAIRS` and `MODEL_MIN_TRAIN_EVENTS` are refused after the training, when they move the tested months.

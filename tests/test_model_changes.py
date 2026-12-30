@@ -7,8 +7,8 @@ Purpose:
     Tests the switched changes to model training (config.MODEL_CHANGES),
     each turned on over settings with every change off, whatever config.py
     ships: what the model learns from, what it can never do, what its files
-    hold, and that a live run can load them. test_model_lab.py checks that
-    with every change off training is as it always was.
+    hold, and that a live run can load them. test_model_lab.py tests training
+    with every change off.
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live, model_wrappers and
@@ -248,7 +248,8 @@ def test_the_price_is_given_when_learning_and_at_every_forecast(price_rows, pric
             return real(self, inputs, *args, **keywords)
         return call
 
-    owner = XGBClassifier if kind == "xgboost" else Pipeline
+    owner = {"xgboost": XGBClassifier,
+             "neural_network": model_wrappers.EventStopNetwork}.get(kind, Pipeline)
     for what in ("fit", "predict_proba"):
         monkeypatch.setattr(owner, what, spying(getattr(owner, what), what))
     model, _ = model_lab._fit(kind, price_rows, price_constants)
@@ -873,17 +874,20 @@ def test_the_log_names_the_biggest_events_share_of_the_votes(sized_rows, sized_c
 
 
 @pytest.mark.parametrize("price_start", [False, True])
-def test_the_network_never_stops_on_events_kept_for_another_step(base_db, facts, sized_constants,
+@pytest.mark.parametrize("sized", [False, True])
+def test_the_network_never_stops_on_events_kept_for_another_step(base_db, facts, sized,
                                                                  price_start):
     """The events it stops on are of its own learning events: never a calibration event or the part left out."""
     for calibration in config.MODEL_CALIBRATION_CHOICES:
-        constants = replace(sized_constants, price_start=price_start, calibration=calibration)
+        constants = replace(model_lab._constants_now(), sized_to_events=sized,
+                            price_start=price_start, calibration=calibration)
         training = _rows_with(base_db, facts, constants)
         for place, (network, given, named) in enumerate(
                 _handed("neural_network", training, constants)):
             rows = (~training.held if training.folds is None or place == 5
                     else training.folds != place)
             np.testing.assert_array_equal(named["events"], training.events[rows])
+            np.testing.assert_array_equal(named["votes"], training.votes[rows])
             np.testing.assert_array_equal(given[0], training.inputs[rows])
             count = len(np.unique(training.events[rows]))
             assert network.held_events_ == int(np.ceil(round(0.15 * count, 9)))
@@ -1370,7 +1374,7 @@ def test_a_run_sizes_every_model_and_says_so(sized_run):
     for path in files:
         held = joblib.load(path)
         assert held["changes"] == {"sized_to_events": {
-            "version": "sized-to-events-1", "bounds": [0.001, 0.999]}}
+            "version": "sized-to-events-2", "bounds": [0.001, 0.999]}}
         assert held["row_weights"]["choice"] == "pair_planned"
     # Each trained model says so, and a forest how much of the votes one event has
     assert log.count(", sized to events") == len(files)

@@ -102,7 +102,7 @@ An edit to a document or a comment can fail the suite. `tests/claude_docs.py` re
 - **Python:** 3.11 or later. CI runs 3.11.
 - **Kalshi SDK:** pinned at `kalshi-python-sync==3.2.0`. Do NOT bump it to 3.13.0. That version needs Python 3.13, so the install fails on 3.11 and breaks CI.
 - **Package discovery is explicit:** `[tool.setuptools.packages.find]` includes only `kalshi_betting*`. Never remove the table or widen its pattern. Without it, setuptools also takes `backtest_cache/` for a package, and the install fails on every machine that has run a backtest, while CI's fresh checkout never shows it. `tests/test_packaging.py` pins it.
-- **Model libraries:** `scikit-learn>=1.6`, and XGBoost 2.1 or later: `xgboost` everywhere but Linux, and the smaller `xgboost-cpu` on Linux, where CI runs. Both give the same `xgboost` module.
+- **Model libraries:** `scikit-learn>=1.7`, because the neural network hands it each hour's weight and an older one cannot take that, and XGBoost 2.1 or later: `xgboost` everywhere but Linux, and the smaller `xgboost-cpu` on Linux, where CI runs. Both give the same `xgboost` module.
 - **Optional `perf` extra:** `pip install -e ".[dev,perf]"` adds `orjson`, which reads settled markets faster. It is never required, and the cache files are the same with or without it.
 
 ## How the tests stay away from real money and real files

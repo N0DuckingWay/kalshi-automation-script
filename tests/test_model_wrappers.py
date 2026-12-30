@@ -266,15 +266,49 @@ def test_the_same_rows_give_the_same_network_whatever_the_events_are_called():
     assert other.predict_proba(inputs).tolist() != told[0].tolist()
 
 
-@pytest.mark.parametrize("events, hours, look_every", [(1, 300, 5), (40, 30, 1_000)])
-def test_with_no_look_to_stop_on_it_learns_for_every_pass(events, hours, look_every):
-    """One event cannot be kept back from itself, and a few steps can end before the first look."""
+@pytest.mark.parametrize("events, hours, changes, kept", [
+    (1, 300, {}, 0), (40, 30, {"look_every": 1_000}, 6), (40, 30, {"held_share": 0}, 0)])
+def test_with_no_look_to_stop_on_it_learns_for_every_pass(events, hours, changes, kept):
+    """One event cannot be kept back from itself, a few steps can end before the first look, and
+    a share of 0 keeps no event back."""
     rows = _hours(events=events, hours=hours)
-    network = _network(look_every=look_every, most_passes=3).fit(*rows)
-    per_pass = -(-(len(rows[1]) - (0 if events == 1 else 180)) // 200)
-    assert network.held_events_ == (0 if events == 1 else 6)
+    network = _network(most_passes=3, **changes).fit(*rows)
+    per_pass = -(-(events - kept) * hours // 200)
+    assert network.held_events_ == kept
     assert network.steps_ == network.best_step_ == 3 * per_pass
     assert np.isfinite(network.predict_proba(rows[0])).all()
+
+
+def test_a_fixed_penalty_is_used_as_it_is():
+    """Not divided by the events learned from, as the one that counts them is."""
+    network = _network(alpha=0.001, most_passes=1).fit(*_hours())
+    assert network.network_.alpha == 0.001 and network.learned_events_ == 34
+
+
+def test_two_events_kept_back_have_the_same_say_whatever_their_hours():
+    """With 2,000 hours and 20, one vote each, they stop it where they do with 20 hours each."""
+    def stopped(hours_of_one: int, votes: bool) -> model_wrappers.EventStopNetwork:
+        """Fit it on ten events of 20 hours, one of the two kept back having hours_of_one."""
+        network = _network(held_share=0.2, patience=5, most_passes=2_000)
+        one, other = np.flatnonzero(network._kept_back(np.arange(10), np.random.default_rng(7)))
+        hours = np.full(10, 20)
+        hours[one] = hours_of_one
+        # A high first column pays. Of the two kept back, one goes a little against that
+        # and the other far with it, so what the network learns helps only the other
+        value, paid = np.linspace(-2.0, 2.0, 10), np.arange(10) >= 5
+        value[one], paid[one], value[other], paid[other] = 0.2, False, 2.5, True
+        inputs = np.zeros((10, 3), dtype=np.float32)
+        inputs[:, 0] = value
+        event = np.repeat(np.arange(10), hours)
+        return network.fit(inputs[event], paid[event].astype(np.int8), events=event,
+                           votes=1 / hours[event] if votes else None)
+
+    alike, apart, by_hours = stopped(20, True), stopped(2_000, True), stopped(2_000, False)
+    assert (apart.steps_, apart.best_step_) == (alike.steps_, alike.best_step_)
+    for one, other in zip(apart.network_.coefs_, alike.network_.coefs_, strict=True):
+        np.testing.assert_array_equal(one, other)
+    # Counted by its hours, the long one would have stopped it at once
+    assert by_hours.best_step_ == 5 < alike.best_step_
 
 
 def test_a_saved_network_knows_its_columns_and_its_version(monkeypatch):
@@ -287,8 +321,8 @@ def test_a_saved_network_knows_its_columns_and_its_version(monkeypatch):
     again = pickle.loads(saved)
     assert again.columns == _COLUMNS and again.n_features_in_ == 3
     assert again.predict_proba(inputs).tolist() == network.predict_proba(inputs).tolist()
-    monkeypatch.setattr(model_wrappers.EventStopNetwork, "VERSION", 2)
-    with pytest.raises(model_wrappers.OtherVersionError, match="version 1 of EventStopNetwork"):
+    monkeypatch.setattr(model_wrappers.EventStopNetwork, "VERSION", 3)
+    with pytest.raises(model_wrappers.OtherVersionError, match="version 2 of EventStopNetwork"):
         pickle.loads(saved)
 
 

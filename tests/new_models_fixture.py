@@ -72,7 +72,9 @@ SMALL = {
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
         "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
                     "tree_method": "hist"},
-        "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30}},
+        "neural_network": {"hidden_layer_sizes": [32], "alpha": 1e-3, "held_share": 0.15,
+                           "batch_rows": 100, "look_every": 10, "patience": 10,
+                           "least_gain": 0.0001, "most_passes": 10}},
 }
 # Kalshi's /series listing of the made-up markets: each series' category and tags
 LISTING = {"KXFIXCRY": ("Crypto", ("BTC",)), "KXFIXECO": ("Economics", ("CPI",)),
@@ -408,7 +410,9 @@ OTHER_PARAMS = {
     "random_forest": {"n_estimators": 3, "max_depth": 1, "min_samples_leaf": 200, "n_jobs": 1},
     "xgboost": {"n_estimators": 2, "max_depth": 1, "learning_rate": 0.05, "n_jobs": 1,
                 "tree_method": "hist"},
-    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "max_iter": 5},
+    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "held_share": 0.15,
+                       "batch_rows": 100, "look_every": 10, "patience": 10,
+                       "least_gain": 0.0001, "most_passes": 5},
 }
 
 

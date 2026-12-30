@@ -119,16 +119,21 @@ Notes:
       A's stated deadline has passed, while A's market is still open, are
       kept: a live run sees the same rows for a pair the finder still lists.
     - Row weights. config.MODEL_ROW_WEIGHTS says how much each training row
-      counts. "hour" (the default) counts every row the same and passes the
-      libraries no weights at all, since even weights of 1 can change a
+      counts. "hour" (the default) counts every row the same and hands the
+      models no weights at all, since even weights of 1 can change a
       model's forecasts. Every other choice starts from 1 / the pair's
       planned hours (_row_weights), keeps the rows that count more with a
       higher chance (_choose_rows, by the same draw), and passes the weights
       to the model, to its calibration and to the neural network's column
       importance. A last step in calibration's place (below) gives each pair
-      about one vote instead, whatever the choice. Filling empty values and
-      scaling columns stay unweighted.
-      The neural network takes weights only from scikit-learn 1.7 on.
+      about one vote instead, whatever the choice, and so does the check that
+      stops the neural network. Filling empty values and scaling columns stay
+      unweighted.
+    - The neural network. Every one is a model_wrappers.EventStopNetwork: it
+      keeps back whole event groups of the rows it is given to learn from, and
+      stops when its forecasts for them no longer improve. An hour's result is
+      its event's, so hours of an event it learned from would tell it to go on
+      for too long.
     - Columns. Each month's model reads the database's model input columns
       (its meta table's list, every value from candles at or before the
       hour), less each one-hot column (one Kalshi category or tag on one
@@ -170,9 +175,10 @@ Notes:
       above into config.MODEL_RESHAPED_COLUMNS and hands on those
       pair_features.KEPT_AS_STORED_COLUMNS lists (net buying, the pace of the
       question's other deadlines, how much the prices jump, the kind of event
-      and who decides it) as they are stored. It learns its category and tag scores from the rows
-      its model learns from, never from those kept back to calibrate it. The training rows, the columns a model file lists
-      and the outcome are the same as without it.
+      and who decides it) as they are stored. It learns its category and tag
+      scores from the rows its model is given to learn from, never from those
+      kept back to calibrate it. The training rows, the columns a model file
+      lists and the outcome are the same as without it.
     - The average (config.MODEL_EQUAL_AVERAGE, off as shipped). It learns
       nothing itself: each month its forecast of a row is the average of the
       four just kept, its key a hash of the four models' keys, and its final
@@ -189,15 +195,16 @@ Notes:
     - Reuse. A month model's key is a SHA-256 of its kind, month, settings,
       seed, columns, training rows and outcomes, calibration split, library
       versions and file format, and, unless every row counts the same, of
-      how its rows were weighted. A later run trains a month again only when
-      its key changed (or its file is missing), and then scores all its
-      hours again; otherwise it scores only the hours with no forecast yet,
-      or whose values changed. A final model is reused the same way while
-      its key, the last day of data and its kind's month-by-month scores
-      (which its file holds) are unchanged. The forecasts file records
-      both, so when it does not match its checksum every hour is scored
-      again and every final model is trained again; the months' models are
-      still reused. Old model files are never deleted.
+      how its rows were weighted. The neural network's also holds each row's
+      event and vote, which decide where it stops. A later run trains a
+      month again only when its key changed (or its file is missing), and
+      then scores all its hours again; otherwise it scores only the hours
+      with no forecast yet, or whose values changed. A final model is reused
+      the same way while its key, the last day of data and its kind's
+      month-by-month scores (which its file holds) are unchanged. The
+      forecasts file records both, so when it does not match its checksum
+      every hour is scored again and every final model is trained again; the
+      months' models are still reused. Old model files are never deleted.
     - Files are written whole: the forecasts file is built in a temporary
       file beside it and renamed over it only when complete, model files
       are written to a temporary name first, and the manifest is replaced
@@ -279,7 +286,7 @@ _EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
 # changed as above; and the kinds whose limits count the total weight, so theirs
 # must add up to the number of events
 _ONE_VOTE_EACH = "pair_planned"
-_SIZED_VERSION = "sized-to-events-1"
+_SIZED_VERSION = "sized-to-events-2"
 # Its part of a model's key when config.MODEL_RESHAPED_INPUTS is on: change it
 # whenever model_wrappers.ReshapedInputs would make other values from the same rows
 _RESHAPED_VERSION = "reshaped-inputs-3"
@@ -563,9 +570,10 @@ class TrainingRun:
             new events, ranking). The middle three are each (hours, event
             groups, the model's scores, Kalshi's price's scores), the scores
             in YARDSTICK_SCORES' order, a score None where it cannot be
-            worked out. "learned" is over the hours the month's model learned from,
-            "new month" over its sampled test hours, and "new events" over
-            those of them on an event group with no pair in its training.
+            worked out. "learned" is over the hours the month's model learned
+            from (_learned_scores says which), "new month" over its sampled
+            test hours, and "new events" over those of them on an event group
+            with no pair in its training.
             ranking is what calibration did to the model's ranking, one of
             config.MODEL_RANKINGS, or None for a model with no calibration.
             Shaped like the backtester's ModelResults.month_checks.
@@ -2110,9 +2118,12 @@ class _TrainingSet:
             may be on both sides of a split.
         votes (np.ndarray | None): float64: how much each row counts when
             each pair has about one vote: 1 / its pair's planned hours / the
-            chance the row had of being kept. The last step and the
-            scores of reshaped inputs read these whatever the rows' own
-            weights are. Neither they nor the events are in the digest.
+            chance the row had of being kept. The last step, the scores of
+            reshaped inputs and the check that stops the neural network read
+            these whatever the rows' own weights are. Neither they nor the
+            events are in the digest, so the keys that need them add them
+            (_model_key): the neural network's always, the others' when a
+            change to training is on.
         month_k (MonthlyK | None): The k of all the plan's pairs; None unless
             the model starts from the price.
         folds (np.ndarray | None): int64: the part each row's event is dealt
@@ -2741,13 +2752,15 @@ def _change_facts(training: _TrainingSet, constants: _Constants) -> dict:
 
     Each name comes with a version word, changed whenever the same settings
     would give another model, and the numbers its rows' digest does not hold.
-    The first three learn from log-odds (model_wrappers.log_odds): the last
-    step of the first two, and the check that stops the third's neural
-    network. So each names the bounds a chance is held within before it
-    becomes one. The last, reshaped inputs, names the numbers its first step
-    uses, the columns it makes and XGBoost's limits on them. The columns a
-    model reads from the pair database need no entry: every key and file lists
-    them.
+    The first three name the bounds a chance is held within before it becomes
+    log-odds (model_wrappers.log_odds): the last step of the first two learns
+    from log-odds, and the check that stops the neural network scores them.
+    That check runs whatever the switches say, but with every one of the three
+    off no key holds the bounds: changing them alone would then train no
+    network again. As shipped a model starts from the price, whose entry holds
+    them. The last, reshaped inputs, names the numbers its first step uses,
+    the columns it makes and XGBoost's limits on them. The columns a model
+    reads from the pair database need no entry: every key and file lists them.
 
     Args:
         training (_TrainingSet): Its training rows.
@@ -2893,8 +2906,10 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
     its two numbers, the month's leaf size and every row's weight. With a
     change to training switched on it covers the change's name, version and
     numbers (for reshaped inputs also the columns made and XGBoost's limits),
-    and every row's vote and event (_change_facts). With "hour" and every
-    change off nothing is added.
+    and every row's vote and event (_change_facts). The neural network's
+    covers its rows' votes and events with every change off too: it stops on
+    whole events, each pair of them counting about once. With "hour" and every
+    change off nothing is added to the other three kinds' keys.
 
     Args:
         kind (str): The model's kind.
@@ -2922,7 +2937,7 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
         digest.update(b"\x00")
         digest.update(training.weights.tobytes())
     changes = _change_facts(training, constants)
-    if changes:
+    if changes or kind == "neural_network":
         # The events numbered in the order the rows meet them: a new pair
         # elsewhere in the database can renumber the groups themselves
         _, first, place = np.unique(training.events, return_index=True, return_inverse=True)
@@ -2978,21 +2993,25 @@ def _libraries_missing(kinds: Iterable[str]) -> dict[str, str]:
 
 def _estimator(kind: str, constants: _Constants) -> Any:
     """
-    Build one kind's untrained model with its settings (config.MODEL_PARAMS) and the seed.
+    Build an untrained logit, random forest or XGBoost with its settings and the seed.
 
-    Logit and the neural network fill each empty value with its column's
-    median, add a "was empty" column for each column that had any, and
-    scale every column; the random forest fills with the median only;
-    XGBoost reads empty values itself. Every fill keeps a column that is
-    empty throughout (as zeros), so the model always reads every column it is
-    given.
+    The neural network is a class of the package's own, which _own_kind
+    builds. Logit fills each empty value with its column's median, adds a
+    "was empty" column for each column that had any, and scales every column;
+    the random forest fills with the median only; XGBoost reads empty values
+    itself. Every fill keeps a column that is empty throughout (as zeros), so
+    the model always reads every column it is given.
 
     Args:
-        kind (str): One of config.MODEL_KINDS.
-        constants (_Constants): The run's constants.
+        kind (str): "logit", "random_forest" or "xgboost".
+        constants (_Constants): The run's constants (its params hold each
+            kind's settings, config.MODEL_PARAMS or MODEL_SIZED_PARAMS).
 
     Returns:
         Any: An unfitted scikit-learn pipeline, or an XGBoost classifier.
+
+    Raises:
+        ValueError: If kind is none of those three.
     """
     from sklearn.impute import SimpleImputer
     from sklearn.pipeline import Pipeline
@@ -3014,15 +3033,6 @@ def _estimator(kind: str, constants: _Constants) -> Any:
     if kind == "xgboost":
         from xgboost import XGBClassifier
         return XGBClassifier(random_state=seed, **params)
-    if kind == "neural_network":
-        from sklearn.neural_network import MLPClassifier
-        if "hidden_layer_sizes" in params:
-            params["hidden_layer_sizes"] = tuple(params["hidden_layer_sizes"])
-        return Pipeline([
-            ("fill", SimpleImputer(strategy="median", add_indicator=True,
-                                   keep_empty_features=True)),
-            ("scale", StandardScaler()),
-            ("model", MLPClassifier(random_state=seed, **params))])
     raise ValueError(f"not a model kind: {kind!r}")
 
 
@@ -3049,7 +3059,7 @@ def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> An
     pipeline whose first step, "reshape", is model_wrappers.ReshapedInputs:
     it reads the plan's columns and hands on those of _reshaped_names. Being
     part of the model, it learns its category scores from the same rows the
-    model learns from, and is saved with it.
+    model is given to learn from, and is saved with it.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -3074,12 +3084,14 @@ def _untrained(kind: str, columns: tuple[str, ...], constants: _Constants) -> An
 
 def _own_kind(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any:
     """
-    Build one kind's untrained model (_estimator), or the one it has when sized to events.
+    Build one kind's untrained model, for the columns it will read.
 
-    Sized to events, XGBoost is told which way each price column may move its
-    forecast, by the column's place, and the neural network is
-    model_wrappers.EventStopNetwork, which fills and scales for itself. The
-    other two differ only in their settings.
+    The neural network is always model_wrappers.EventStopNetwork, which fills
+    and scales for itself and picks when to stop by whole events it does not
+    learn from. The other three are _estimator's. Sized to events, XGBoost is
+    also told which way each price column may move its forecast, by the
+    column's place. Nothing else about an untrained model differs then but its
+    settings, which the constants already hold.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -3089,14 +3101,14 @@ def _own_kind(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any
     Returns:
         Any: The unfitted model.
     """
-    if not constants.sized_to_events:
-        return _estimator(kind, constants)
     params = dict(constants.params[kind])
     if kind == "neural_network":
         from . import model_wrappers
         params["hidden_layer_sizes"] = tuple(params["hidden_layer_sizes"])
         # Stops on whole events it did not learn from, not on some of its own rows
         return model_wrappers.EventStopNetwork(columns, seed=constants.seed, **params)
+    if not constants.sized_to_events:
+        return _estimator(kind, constants)
     estimator = _estimator(kind, constants)
     if kind == "xgboost":
         limits = (config.MODEL_RESHAPED_LIMITS if constants.reshaped_inputs
@@ -3111,11 +3123,12 @@ def _learn(kind: str, estimator: Any, training: _TrainingSet, rows: np.ndarray |
     """
     Fit one kind's own model on some rows, handing it each thing the way that kind takes it.
 
+    The neural network is told each row's event and vote: it stops on whole
+    events it does not learn from, each pair of them counting about once.
     Sized to events, the weights of logit and XGBoost are scaled to add up to
     the number of events among the rows, so their penalties are set against
-    events, not hours, and the neural network is told each row's event. With
-    reshaped inputs, the step that scores categories by event is told each
-    row's event and vote.
+    events, not hours. With reshaped inputs, the step that scores categories
+    by event is told each row's event and vote.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -3131,14 +3144,18 @@ def _learn(kind: str, estimator: Any, training: _TrainingSet, rows: np.ndarray |
     Returns:
         Any: The estimator, fitted.
     """
-    # XGBoost is fitted directly; every other kind is the last step of a pipeline
+    # Logit and the random forest are the last step of a pipeline; the other two are
+    # fitted directly
     step = "" if kind == "xgboost" else "model__"
+    if kind == "neural_network":
+        # Told each row's event, so it can stop on whole events it did not learn from,
+        # and each row's vote, so every kept-back pair has the same say in the stop
+        step, given = "", {**given, "events": training.events[rows],
+                           "votes": training.votes[rows]}
     if constants.sized_to_events:
         events = training.events[rows]
         if kind in _LIMITS_COUNT_WEIGHT:
             weights = weights * (len(np.unique(events)) / weights.sum())
-        if kind == "neural_network":
-            step, given = "", {**given, "events": events}
     if weights is not None:
         given = {**given, "sample_weight": weights}
     if constants.reshaped_inputs:
@@ -3203,10 +3220,11 @@ def _fit_on_every_event(kind: str, training: _TrainingSet, constants: _Constants
     Fit one kind's model on every row, its last step on forecasts of events not learned from.
 
     Each part of the events is forecast by a model of its own that learned
-    from the other parts alone: its fill values, its scaling, the rows that
-    stop it early and, when models start from the price, its k all come from
-    them. The last step is fitted on all those forecasts at once, with about
-    one vote for each pair, and the model handed back learns from every row.
+    from the other parts alone: its fill values, its scaling, the events that
+    stop the neural network and, when models start from the price, its k all
+    come from them. The last step is fitted on all those forecasts at once,
+    with about one vote for each pair, and the model handed back learns from
+    every row.
 
     Args:
         kind (str): One of config.MODEL_KINDS.
@@ -3331,7 +3349,7 @@ def _base_model(model: Any) -> Any:
         model (Any): A fitted model of _fit.
 
     Returns:
-        Any: The fitted pipeline or XGBoost classifier inside.
+        Any: The fitted pipeline, XGBoost classifier or neural network inside.
     """
     from sklearn.calibration import CalibratedClassifierCV
     if isinstance(model, CalibratedClassifierCV):
@@ -5096,8 +5114,10 @@ def _learned_scores(p: np.ndarray, training: _TrainingSet, db: _Database) -> tup
     Score a month's model on the hours it learned from, beside Kalshi's price.
 
     The hours of the event groups kept back to calibrate it are left out:
-    the model did not learn from them. A model that does much better here
-    than on new events has memorized its events rather than found a rule.
+    the model did not learn from them. The hours of the events the neural
+    network keeps back to decide when to stop are counted in, though it did
+    not learn from those either. A model that does much better here than on
+    new events has memorized its events rather than found a rule.
 
     Args:
         p (np.ndarray): Its forecast of each training row not kept back.

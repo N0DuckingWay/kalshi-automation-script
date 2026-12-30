@@ -41,8 +41,10 @@ Notes:
       its key is the same, and the key does not hold this number. So change
       the version word of every switch that uses the class with it
       (_PRICE_START_VERSION and the others at the top of model_lab.py), as
-      any other change to this module's code needs too.
-      tests/test_training_versions.py names the words to change.
+      any other change to this module's code needs too. EventStopNetwork is
+      the neural network whatever the switches say, so a change to it also
+      raises that kind's number in config.MODEL_TRAINING_VERSIONS.
+      tests/test_training_versions.py names what to change.
 """
 import math
 import re
@@ -872,7 +874,9 @@ class EventStopNetwork(_SavedPart):
     hours all share its result, so rows kept back that way are mostly ones the
     network has as good as seen, and it stops too late. This one keeps back
     whole events, looks at its forecasts for them every few steps, and ends
-    with the weights that forecast them best.
+    with the weights that forecast them best. Given each row's vote, it counts
+    the rows kept back by their votes at every look, so a pair followed for
+    thousands of hours has no more say in the stop than one followed for a day.
 
     The network and each step of its learning are scikit-learn's. Empty
     values are filled with the column's median, a "was empty" column is added
@@ -882,10 +886,12 @@ class EventStopNetwork(_SavedPart):
     Args:
         columns (Sequence[str]): The columns of a row, in order.
         hidden_layer_sizes (tuple[int, ...]): The size of each hidden layer.
-        penalty (float): Its penalty on large weights is this / the number of
-            events it learns from.
+        penalty (float): With no alpha, its penalty on large weights is this
+            / the number of events it learns from.
+        alpha (float | None): A penalty of its own that no number of events
+            changes; None for the one penalty gives.
         held_share (float): The share of the events kept back, rounded up to
-            whole events.
+            whole events; 0 keeps none back.
         batch_rows (int): The rows of one step.
         look_every (int): The steps between two looks at the events kept back.
         patience (int): The looks in a row with no gain after which it stops.
@@ -899,22 +905,24 @@ class EventStopNetwork(_SavedPart):
         network_ (MLPClassifier): The fitted network.
         learned_events_ (int): The events it learned from.
         held_events_ (int): The events kept back; 0 when there is only one
-            event, and it then learns for most_passes.
+            event or held_share is 0, and it then learns for most_passes.
         steps_ (int): The steps it took.
         best_step_ (int): The step whose weights it kept.
     """
+    VERSION = 2
 
     def __init__(self, columns: Sequence[str] = (), hidden_layer_sizes: tuple[int, ...] = (64, 32),
-                 penalty: float = 2_000, held_share: float = 0.15, batch_rows: int = 200,
-                 look_every: int = 50, patience: int = 10, least_gain: float = 1e-4,
-                 most_passes: int = 20, seed: int = 0) -> None:
+                 penalty: float = 2_000, alpha: float | None = None, held_share: float = 0.15,
+                 batch_rows: int = 200, look_every: int = 50, patience: int = 10,
+                 least_gain: float = 1e-4, most_passes: int = 20, seed: int = 0) -> None:
         """
         Keep the settings, each said in full above; fit learns the rest.
 
         Args:
             columns (Sequence[str]): The columns of a row, in order.
             hidden_layer_sizes (tuple[int, ...]): The hidden layers' sizes.
-            penalty (float): The penalty on large weights.
+            penalty (float): The penalty on large weights, sized to the events.
+            alpha (float | None): A fixed penalty in its place, if any.
             held_share (float): The share of the events kept back.
             batch_rows (int): The rows in one step.
             look_every (int): The steps between looks at the events kept back.
@@ -927,6 +935,7 @@ class EventStopNetwork(_SavedPart):
         self.columns = columns
         self.hidden_layer_sizes = hidden_layer_sizes
         self.penalty = penalty
+        self.alpha = alpha
         self.held_share = held_share
         self.batch_rows = batch_rows
         self.look_every = look_every
@@ -954,7 +963,8 @@ class EventStopNetwork(_SavedPart):
         return kept[place]
 
     def fit(self, inputs: np.ndarray, paid: np.ndarray, sample_weight: np.ndarray | None = None,
-            events: np.ndarray | None = None) -> "EventStopNetwork":
+            events: np.ndarray | None = None, votes: np.ndarray | None = None
+            ) -> "EventStopNetwork":
         """
         Learn from most of the events, and stop on the rest.
 
@@ -965,6 +975,8 @@ class EventStopNetwork(_SavedPart):
             sample_weight (np.ndarray | None): How much each row counts; None
                 counts every row alike.
             events (np.ndarray): Each row's event.
+            votes (np.ndarray | None): How much each row kept back counts when
+                it decides where to stop; None counts it by sample_weight.
 
         Returns:
             EventStopNetwork: Itself.
@@ -977,6 +989,7 @@ class EventStopNetwork(_SavedPart):
         paid, events = np.asarray(paid), np.asarray(events)
         weight = (np.ones(len(paid)) if sample_weight is None
                   else np.asarray(sample_weight, dtype=np.float64))
+        looked = weight if votes is None else np.asarray(votes, dtype=np.float64)
         rng = np.random.default_rng(self.seed)
         held = self._kept_back(events, rng)
         learned = np.flatnonzero(~held)
@@ -988,8 +1001,10 @@ class EventStopNetwork(_SavedPart):
         rows = self.prepare_.fit_transform(inputs[learned])
         results, counts = paid[learned], weight[learned] / weight[learned].mean()
         looked_at = self.prepare_.transform(inputs[held]) if held.any() else None
-        network = MLPClassifier(self.hidden_layer_sizes, alpha=self.penalty / self.learned_events_,
-                                random_state=self.seed)
+        network = MLPClassifier(
+            self.hidden_layer_sizes, random_state=self.seed,
+            # A fixed penalty when one is given; else one sized to the events learned from
+            alpha=self.penalty / self.learned_events_ if self.alpha is None else self.alpha)
         best, kept, misses, step = math.inf, None, 0, 0
         for _ in range(self.most_passes):
             order = rng.permutation(len(rows))
@@ -1005,7 +1020,7 @@ class EventStopNetwork(_SavedPart):
                     continue
                 odds = log_odds(network.predict_proba(looked_at)[:, 1])
                 loss = float(np.average(np.logaddexp(0.0, odds) - paid[held] * odds,
-                                        weights=weight[held]))
+                                        weights=looked[held]))
                 misses = 0 if loss <= best - self.least_gain else misses + 1
                 if loss < best:
                     best, self.best_step_ = loss, step
