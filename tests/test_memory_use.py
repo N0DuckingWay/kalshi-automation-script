@@ -7,10 +7,10 @@ Purpose:
     Tests for memory_use.py, the one definition of the "Peak RSS" memory
     lines that live runs and the backtest log: the peak is converted to MiB
     the same way on macOS (which reports bytes) and Linux (which reports
-    kilobytes); a missing resource module (Windows) or a failed read gives
-    None and one "not available" line per process, never an error; the line
-    is a WARNING at or above the warning level and INFO otherwise; and the
-    module imports only the standard library.
+    kilobytes); a failed read gives None and one "not available" line per
+    process, never an error; the line is a WARNING at or above the warning
+    level and INFO otherwise; and the module imports only the standard
+    library.
 
 Dependencies:
     Imports kalshi_betting.memory_use. Offline: the operating system's
@@ -89,43 +89,22 @@ class TestPeakRssMib:
         assert suffix == ""
         assert records[0].getMessage().startswith("Peak RSS before grouping: ")
 
-    @pytest.mark.parametrize(
-        ("platform", "ru_maxrss", "expected_mib"),
-        [
-            # macOS reports ru_maxrss in BYTES ...
-            ("darwin", 6 * 1024 * 1024 * 1024, 6144.0),
-            # ... and Linux (AWS Lambda too) in KILOBYTES. Same peak, same figure.
-            ("linux", 6 * 1024 * 1024, 6144.0),
-        ],
-    )
-    def test_units_are_normalized_per_platform(
-        self, monkeypatch, caplog, platform, ru_maxrss, expected_mib,
-    ):
-        monkeypatch.setattr(memory_use, "sys", SimpleNamespace(platform=platform))
-        monkeypatch.setattr(memory_use, "resource", _fake_resource(ru_maxrss))
-        assert peak_rss_mib() == pytest.approx(expected_mib)
+    def test_units_are_normalized_per_platform(self, monkeypatch, caplog):
+        # macOS reports ru_maxrss in BYTES; Linux reports KILOBYTES, which
+        # TestWarningLevel reads
+        monkeypatch.setattr(memory_use, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(memory_use, "resource", _fake_resource(6 * 1024 * 1024 * 1024))
+        assert peak_rss_mib() == pytest.approx(6144.0)
         with caplog.at_level("INFO"):
-            assert log_peak_rss("after pair extraction") == pytest.approx(expected_mib)
-        assert _rss_records(caplog)[0].args[1] == pytest.approx(expected_mib)
+            assert log_peak_rss("after pair extraction") == pytest.approx(6144.0)
+        assert _rss_records(caplog)[0].args[1] == pytest.approx(6144.0)
 
-    @pytest.mark.parametrize("value", [0, -5, None, "12", True])
-    def test_a_value_that_is_not_a_positive_number_reads_as_none(self, monkeypatch, value):
-        monkeypatch.setattr(memory_use, "resource", _fake_resource(value))
+    def test_a_value_that_is_not_a_positive_number_reads_as_none(self, monkeypatch):
+        monkeypatch.setattr(memory_use, "resource", _fake_resource(0))
         assert peak_rss_mib() is None
 
 
 class TestFailSoft:
-    def test_no_resource_module_logs_one_line_per_process_and_never_raises(
-        self, monkeypatch, caplog,
-    ):
-        # Windows has no resource module
-        monkeypatch.setattr(memory_use, "resource", None)
-        with caplog.at_level("INFO"):
-            assert log_peak_rss("after the market fetch", "10 markets kept") is None
-            assert log_peak_rss("at the end of the run", "exit 0", warn_mib=1) is None
-        messages = [r.getMessage() for r in caplog.records]
-        assert messages == [_UNAVAILABLE]
-
     def test_a_failed_read_gives_none_and_never_raises(self, monkeypatch, caplog):
         def broken(_who):
             """

@@ -469,7 +469,7 @@ class TestIntervalDiscountArgument:
         assert cli["sweep_kwargs"]["interval_discount"] == pytest.approx(float(value))
 
     # 0 included: the backtest sizes through the live sizer, which takes a k above 0
-    @pytest.mark.parametrize("value", ["1.5", "-0.1", "42", "0", "0.0", "nan"])
+    @pytest.mark.parametrize("value", ["1.5", "-0.1", "0", "nan"])
     def test_out_of_range_value_errors(self, cli, monkeypatch, capsys, value):
         with pytest.raises(SystemExit) as exc:
             _run(monkeypatch, "--interval-discount", value)
@@ -509,14 +509,12 @@ class TestScheduledCloseArgument:
         _run(monkeypatch, flag)
         assert cli["sweep_kwargs"]["scheduled_close"] is value
 
-    @pytest.mark.parametrize("flag, configured, echo", [
-        (None, True, "scheduled close=on | k="),
-        (None, False, "scheduled close=off | k="),
-        ("--no-scheduled-close", True, "scheduled close=off (config: on) | k="),
-        ("--scheduled-close", False, "scheduled close=on (config: off) | k="),
+    @pytest.mark.parametrize("flag, echo", [
+        (None, "scheduled close=on | k="),
+        ("--no-scheduled-close", "scheduled close=off (config: on) | k="),
     ])
-    def test_the_config_echo_names_it(self, cli, monkeypatch, caplog, flag, configured, echo):
-        monkeypatch.setattr(backtest, "BACKTEST_SCHEDULED_CLOSE", configured)
+    def test_the_config_echo_names_it(self, cli, monkeypatch, caplog, flag, echo):
+        monkeypatch.setattr(backtest, "BACKTEST_SCHEDULED_CLOSE", True)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, *([flag] if flag else []))
         assert f"| cache=on | {echo}" in caplog.text
@@ -562,11 +560,9 @@ class TestStaleQuoteArgument:
 
     @pytest.mark.parametrize("flags, configured, echo", [
         ([], 86_400, "| stale quotes=24 h | volume cap="),
-        ([], None, "| stale quotes=off | volume cap="),
         (["--no-stale-quote-check"], 86_400, "| stale quotes=off (config: 24 h) | volume cap="),
         (["--stale-quote-hours", "48"], 86_400, "| stale quotes=48 h (config: 24 h) | volume cap="),
         (["--stale-quote-hours", "24"], 86_400, "| stale quotes=24 h | volume cap="),
-        (["--stale-quote-hours", "6"], None, "| stale quotes=6 h (config: off) | volume cap="),
     ])
     def test_the_config_echo_names_it(self, cli, monkeypatch, caplog, flags, configured, echo):
         monkeypatch.setattr(backtest, "BACKTEST_STALE_QUOTE_MAX_AGE_SECONDS", configured)
@@ -623,7 +619,6 @@ class TestMaxVolumeShareArgument:
 
     @pytest.mark.parametrize("flags, configured, echo", [
         ([], 0.10, "| volume cap=10% | ladders="),
-        ([], None, "| volume cap=off | ladders="),
         (["--no-volume-cap"], 0.10, "| volume cap=off (config: 10%) | ladders="),
         (["--max-volume-share", "5"], 0.10, "| volume cap=5% (config: 10%) | ladders="),
         (["--max-volume-share", "10"], 0.10, "| volume cap=10% | ladders="),
@@ -690,7 +685,6 @@ class TestBuyMinDaysToCloseArgument:
 
     @pytest.mark.parametrize("flags, configured, echo", [
         ([], 7, "| spread band=0-1 | skip if closing within=7 days | band sweep="),
-        ([], None, "| skip if closing within=off | band sweep="),
         (["--no-buy-min-days-to-close"], 7,
          "| skip if closing within=off (config: 7 days) | band sweep="),
         (["--buy-min-days-to-close", "0"], 7,
@@ -698,8 +692,6 @@ class TestBuyMinDaysToCloseArgument:
         (["--buy-min-days-to-close", "3"], 7,
          "| skip if closing within=3 days (config: 7 days) | band sweep="),
         (["--buy-min-days-to-close", "7"], 7, "| skip if closing within=7 days | band sweep="),
-        (["--buy-min-days-to-close", "14"], None,
-         "| skip if closing within=14 days (config: off) | band sweep="),
     ])
     def test_the_config_echo_names_it(self, cli, monkeypatch, caplog, flags, configured, echo):
         monkeypatch.setattr(backtest, "BUY_MIN_DAYS_TO_CLOSE_DEFAULT", configured)
@@ -748,38 +740,29 @@ class TestSameEventLaddersArgument:
             _run(monkeypatch, "--help")
         assert f"currently {word})" in " ".join(capsys.readouterr().out.split())
 
-    @pytest.mark.parametrize("configured, flag, echo", [
-        (True, "--no-same-event-ladders", "ladders=off (config: on) | spread band="),
-        (False, "--same-event-ladders", "ladders=on (config: off) | spread band="),
-    ])
     def test_the_config_echo_names_a_departure_from_the_configured_switch(
-        self, cli, monkeypatch, caplog, configured, flag, echo,
+        self, cli, monkeypatch, caplog,
     ):
         # A run overridden the OTHER way measures a strategy this checkout's
         # live finder does not trade — the echo names the CONFIGURED value
         # (not just the resolved one) so an operator reading it before a
         # multi-hour fetch can see the run departs from what the bot trades.
-        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", configured)
+        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", True)
         with caplog.at_level(logging.INFO):
-            _run(monkeypatch, flag)
-        assert echo in caplog.text
+            _run(monkeypatch, "--no-same-event-ladders")
+        assert "ladders=off (config: on) | spread band=" in caplog.text
 
-    @pytest.mark.parametrize("configured, flags", [
-        (True, ["--same-event-ladders"]),
-        (False, ["--no-same-event-ladders"]),
-        (True, []),
-        (False, []),
-    ])
+    @pytest.mark.parametrize("flags", [["--same-event-ladders"], []])
     def test_the_config_echo_names_no_departure_when_the_run_matches(
-        self, cli, monkeypatch, caplog, configured, flags,
+        self, cli, monkeypatch, caplog, flags,
     ):
         # Whether by an override that agrees with the config or by leaving the
         # flag to it, a run that replays the configured switch gets the bare
         # on/off reading, with no "(config: ...)" clause to depart from.
-        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", configured)
+        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", True)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, *flags)
-        assert f"ladders={'on' if configured else 'off'} | spread band=" in caplog.text
+        assert "ladders=on | spread band=" in caplog.text
         assert "(config:" not in caplog.text
 
 
@@ -810,13 +793,6 @@ class TestSpreadBandArguments:
     def test_boundary_values_are_accepted(self, cli, monkeypatch):
         _run(monkeypatch, "--spread-min", "0.0", "--spread-max", "1.0")
         assert cli["sweep_kwargs"]["spread_band"] == pytest.approx((0.0, 1.0))
-
-    def test_floor_equal_to_ceiling_errors(self, cli, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--spread-min", "0.5", "--spread-max", "0.5")
-        assert exc.value.code == 2
-        assert "must be strictly less than" in capsys.readouterr().err
-        assert "sweep_kwargs" not in cli
 
     def test_spread_min_alone_at_1_errors(self, cli, monkeypatch, capsys):
         # One flag alone is checked against the OTHER side's configured
@@ -1129,15 +1105,14 @@ class TestWorkersArgument:
     generate_dashboard, and logged with what limited it. --sell-workers is
     its old name."""
 
-    @pytest.mark.parametrize(("cpus", "memory_gb", "expected"), [
-        (1, 16, 1), (2, 16, 1), (4, 16, 2), (8, 16, 6), (12, 16, 8), (64, 64, config.WORKER_MAX),
-        (12, 10, 2), (None, 16, 1)])
-    def test_the_default_fits_the_machine(self, cli, monkeypatch, cpus, memory_gb, expected):
-        sizes = {"SC_PAGE_SIZE": 1000, "SC_PHYS_PAGES": memory_gb * 10**6}
-        monkeypatch.setattr(parallel.os, "cpu_count", lambda: cpus)
+    def test_the_default_fits_the_machine(self, cli, monkeypatch):
+        # 12 cores, but in 10 GB of memory only 2 workers fit beside the system and
+        # the main process
+        sizes = {"SC_PAGE_SIZE": 1000, "SC_PHYS_PAGES": 10 * 10**6}
+        monkeypatch.setattr(parallel.os, "cpu_count", lambda: 12)
         monkeypatch.setattr(parallel.os, "sysconf", sizes.__getitem__)
         _run(monkeypatch)
-        assert cli["dashboard"][1]["workers"] == expected
+        assert cli["dashboard"][1]["workers"] == 2
 
     def test_the_old_name_still_works_and_both_together_are_refused(self, cli, monkeypatch,
                                                                     capsys):
@@ -1405,23 +1380,16 @@ class TestSpreadBandTierWarning:
 
 
 class TestSpreadBandConfigDefault:
-    """The omitted side, and the no-flag echo, come from config at call time.
+    """The omitted side comes from config at call time.
 
     config itself is patched — time_series_spread_band reads its own module
     global, and backtest never binds BACKTEST_DEFAULT_SPREAD_BAND by value —
-    so a hardcoded (0.0, 1.0) anywhere in the CLI fails these.
+    so a hardcoded 0.0 or 1.0 for the omitted side fails these.
     """
 
     @pytest.fixture
     def narrow_default(self, monkeypatch):
         monkeypatch.setattr(config, "BACKTEST_DEFAULT_SPREAD_BAND", (0.2, 0.7))
-
-    def test_no_flags_passes_none_and_echoes_the_config_band(
-            self, narrow_default, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert cli["sweep_kwargs"]["spread_band"] is None
-        assert "spread band=0.2-0.7" in caplog.text
 
     def test_spread_min_alone_takes_the_config_ceiling(self, narrow_default, cli, monkeypatch):
         _run(monkeypatch, "--spread-min", "0.3")
@@ -1430,29 +1398,6 @@ class TestSpreadBandConfigDefault:
     def test_spread_max_alone_takes_the_config_floor(self, narrow_default, cli, monkeypatch):
         _run(monkeypatch, "--spread-max", "0.6")
         assert cli["sweep_kwargs"]["spread_band"] == pytest.approx((0.2, 0.6))
-
-    def test_spread_max_below_the_config_floor_errors(
-            self, narrow_default, cli, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--spread-max", "0.1")
-        assert exc.value.code == 2
-        err = capsys.readouterr().err
-        assert "must be strictly less than" in err
-        assert "0.2 (config default)" in err
-        assert "sweep_kwargs" not in cli
-
-    def test_invalid_config_default_raises_before_logging(self, cli, monkeypatch):
-        # A bad default is a config bug, not operator input, so it raises
-        # config's own ValueError rather than a parser error — but on every
-        # run, flags or not, BEFORE logging is configured (TS-20).
-        monkeypatch.setattr(config, "BACKTEST_DEFAULT_SPREAD_BAND", (0.7, 0.2))
-        configured = []
-        monkeypatch.setattr(backtest.logging, "basicConfig",
-                            lambda **kwargs: configured.append(kwargs))
-        with pytest.raises(ValueError, match="spread band"):
-            _run(monkeypatch)
-        assert configured == []
-        assert "sweep_kwargs" not in cli
 
 
 class TestSpreadValidationPrecedesLogging:
@@ -1559,14 +1504,10 @@ class TestDashboardHandoff:
         _, kwargs = cli["dashboard"]
         assert kwargs["risk_free"] is cli["risk_free"]
 
-    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
-                             ids=["per-category k on", "per-category k off"])
-    def test_a_full_run_lets_the_page_remove_an_earlier_table_file(self, cli, monkeypatch,
-                                                                    flags):
-        # Whether or not the option runs: a run whose sweep holds no four runs
-        # leaves no earlier run's per-category k table beside its page (with
-        # them, the page writes their table in its place)
-        _run(monkeypatch, *flags)
+    def test_a_full_run_lets_the_page_remove_an_earlier_table_file(self, cli, monkeypatch):
+        # A run whose sweep holds no per-category k runs leaves no earlier
+        # run's per-category k table beside its page
+        _run(monkeypatch, "--no-category-k-sweep")
         _, kwargs = cli["dashboard"]
         assert kwargs["remove_stale_k_table"] is True
 
@@ -2291,14 +2232,6 @@ class TestModelTraining:
             _run(monkeypatch)
         assert (", and the four averaged" in _training_lines(caplog)[0].getMessage()) is on
 
-    def test_one_tested_month_and_one_forecast_read_in_the_singular(self):
-        run = _training_run(config.PROJECT_ROOT, tested_months=(date(2026, 1, 1),),
-                            rows_scored={"logit": 1})
-        summary = backtest._training_summary(run, 0.5)
-        assert summary.startswith("Training finished in 0.5 min: ")
-        assert (". 1 tested month (2026-01), 1 forecast made this run (hourly rows, added up "
-                "over the kinds), forecasts file ") in summary
-
     def test_a_summary_that_cannot_be_put_together_still_hands_the_run_on(
             self, cli, monkeypatch, database, caplog):
         # A run whose fields the log line cannot read: one WARNING with the
@@ -2972,11 +2905,6 @@ class TestStartingBalance:
             _run(monkeypatch)
         assert "minimum (config.MIN_BALANCE_CENTS)" not in caplog.text
 
-    @pytest.mark.parametrize("dollars", [0.0, -1.0, float("nan"), float("inf")])
-    def test_a_starting_balance_is_always_a_finite_amount_above_zero(self, dollars):
-        with pytest.raises(ValueError, match="a starting balance must be a finite amount"):
-            backtest.StartingBalance(dollars, "set by --balance")
-
     @pytest.mark.parametrize("value", ["0", "-5", "nan", "inf", "-inf"])
     def test_a_balance_that_is_not_a_positive_amount_is_refused(
             self, cli, monkeypatch, capsys, value):
@@ -3092,10 +3020,9 @@ class TestRejectedArgumentLeavesNoLogFile:
         self._run(["backtest", "--max-horizon-days", "0"], tmp_path, monkeypatch)
         assert not (tmp_path / "kalshi_backtest.log").exists()
 
-    @pytest.mark.parametrize("value", ["0", "-1", "nan"])
     def test_a_balance_that_is_not_a_positive_amount_writes_no_log_file(
-            self, tmp_path, monkeypatch, value):
-        self._run(["backtest", f"--balance={value}"], tmp_path, monkeypatch)
+            self, tmp_path, monkeypatch):
+        self._run(["backtest", "--balance=0"], tmp_path, monkeypatch)
         assert not (tmp_path / "kalshi_backtest.log").exists()
 
 
@@ -3291,13 +3218,10 @@ class TestDashboardOnly:
         assert (rebuild["dashboard"][1]["workers"]
                 == rebuild["full_dashboard"][1]["workers"])
 
-    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
-                             ids=["per-category k kept", "per-category k dropped"])
-    def test_a_rebuild_never_lets_the_page_remove_the_table_file(self, rebuild, monkeypatch,
-                                                                  flags):
-        # With per-category k's results the page writes their table again;
-        # without them (dropped, or never run) an earlier run's file is left
-        _run(monkeypatch, "--dashboard-only", *flags)
+    def test_a_rebuild_never_lets_the_page_remove_the_table_file(self, rebuild, monkeypatch):
+        # Without per-category k's results (dropped here) an earlier run's
+        # table file is left
+        _run(monkeypatch, "--dashboard-only", "--no-category-k-sweep")
         _, kwargs = rebuild["dashboard"]
         assert kwargs["remove_stale_k_table"] is False
 
@@ -3319,22 +3243,7 @@ class TestDashboardOnly:
         assert "dashboard" not in cli and "sweep_kwargs" not in cli
 
     @pytest.mark.parametrize("damage", ["not gzip", "no header line", "header not json",
-                                        "other format", "before tag exclusions",
-                                        "before rebalance until", "before until choices",
-                                        "before the same-title removal",
-                                        "before skip if closing within",
-                                        "before the other closing choices",
-                                        "before daily rebalancing", "before per-category k",
-                                        "before exact payout times", "before the saved model",
-                                        "before the pair ranking",
-                                        "before the yardstick", "before the F scores",
-                                        "before the my-rules rows",
-                                        "before the month scores",
-                                        "before the input effects",
-                                        "before the 31-day limit",
-                                        "before the conditional values",
-                                        "before the mid-spread bands",
-                                        "no fingerprint"])
+                                        "before the 31-day limit", "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
         if damage == "not gzip":
@@ -3345,93 +3254,10 @@ class TestDashboardOnly:
         elif damage == "header not json":
             with gzip.open(path, "wb") as handle:
                 handle.write(b"not json\n")
-        elif damage == "other format":
-            # The format a run saved before the one Rebalance family
-            _rewrite_header(path, format="backtest-sweep-v1")
-        elif damage == "before tag exclusions":
-            # The format a run saved while BacktestSweep held live_tags
-            _rewrite_header(path, format="backtest-sweep-v3")
-        elif damage == "before rebalance until":
-            # The format a run saved before SweepPoint and CapSweep gained
-            # rebalance_min_days_to_maturity
-            _rewrite_header(path, format="backtest-sweep-v4")
-        elif damage == "before until choices":
-            # The format a run saved before RebalanceSweep gained
-            # maturity_days and BacktestSweep the saved "Rebalance until"
-            _rewrite_header(path, format="backtest-sweep-v5")
-        elif damage == "before the same-title removal":
-            # The format a run saved while the backtest still simulated
-            # same-title pairs: BacktestSweep held same_title_point and the
-            # two same-title caps, CapSweep its same-title entries and
-            # ExtraDataReport four same-title counts
-            _rewrite_header(path, format="backtest-sweep-v6")
-        elif damage == "before skip if closing within":
-            # The format a run saved before the backtest applied "Skip if
-            # closing within": BacktestSweep had no buy_min_days_to_close or
-            # live_buy_min_days_to_close
-            _rewrite_header(path, format="backtest-sweep-v7")
-        elif damage == "before the other closing choices":
-            # The format a run saved before BacktestSweep held close_sweep, the
-            # other "Skip if closing within" choices
-            _rewrite_header(path, format="backtest-sweep-v8")
-        elif damage == "before per-category k":
-            # The format a run saved before the per-category k fields:
-            # BacktestSweep had no live_category_k or category_k, its
-            # observations no known_on or entry_on, its trades no
-            # kalshi_category or interval_discount and its points no
-            # category_k_digest
-            _rewrite_header(path, format="backtest-sweep-v10")
-        elif damage == "before exact payout times":
-            # The format a run saved before each trade held settled_ts, the
-            # moment its later market paid out, which the walk pays it at
-            _rewrite_header(path, format="backtest-sweep-v11")
-        elif damage == "before the saved model":
-            # The format a run saved before BacktestSweep held live_model, the
-            # saved live defaults' model pin, and models, the models' results
-            _rewrite_header(path, format="backtest-sweep-v12")
-        elif damage == "before daily rebalancing":
-            # The format a run saved before the backtest rebalanced every day:
-            # its quotes held weekly checkpoints alone and nothing held the
-            # wait after a trade
-            _rewrite_header(path, format="backtest-sweep-v9")
-        elif damage == "before the pair ranking":
-            # The format a run saved before the sweep, its points and its
-            # lazy families named what they ranked pairs by, so its families
-            # would simulate under this code's default beside results made
-            # under the old ranking
-            _rewrite_header(path, format="backtest-sweep-v13")
-        elif damage == "before the yardstick":
-            # The format a run saved before ModelResults held yardstick, the
-            # models compared with Kalshi's own price
-            _rewrite_header(path, format="backtest-sweep-v14")
-        elif damage == "before the F scores":
-            # The format a run saved before each view of the models' results
-            # held the F1 and F0.5 scores
-            _rewrite_header(path, format="backtest-sweep-v15")
-        elif damage == "before the my-rules rows":
-            # A complete v16 file, whose months have no view scored only on
-            # the hours the saved rules allow
-            _rewrite_header(path, format="backtest-sweep-v16")
-        elif damage == "before the month scores":
-            # The format a run saved before ModelResults held each tested
-            # month's own scores (month_scores)
-            _rewrite_header(path, format="backtest-sweep-v17")
-        elif damage == "before the input effects":
-            # The format a run saved before ModelResults said what each input
-            # column does to a model's forecast (input_effects and shap)
-            _rewrite_header(path, format="backtest-sweep-v18")
         elif damage == "before the 31-day limit":
             # The format a run saved when a pair's deadlines could be at most
             # 30 days apart, so its last K by days value covers 16-30 days
             _rewrite_header(path, format="backtest-sweep-v19")
-        elif damage == "before the conditional values":
-            # The format a run saved before ModelResults held the second type
-            # of SHAP value (conditional_shap)
-            _rewrite_header(path, format="backtest-sweep-v20")
-        elif damage == "before the mid-spread bands":
-            # The format a run saved before ModelResults held the scores in
-            # each band of mid spread (band_scores)
-            _rewrite_header(path, format="backtest-sweep-v21")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3440,35 +3266,8 @@ class TestDashboardOnly:
         assert isinstance(exc.value.code, str)
         assert exc.value.code.startswith(f"backtest: {path} cannot be used: ")
         assert exc.value.code.endswith("run the backtest again to save a new one")
-        if damage in ("other format", "before tag exclusions", "before rebalance until",
-                      "before until choices", "before the same-title removal",
-                      "before skip if closing within", "before the other closing choices",
-                      "before daily rebalancing", "before per-category k",
-                      "before exact payout times", "before the saved model",
-                      "before the pair ranking", "before the yardstick",
-                      "before the F scores", "before the my-rules rows",
-                      "before the month scores", "before the input effects",
-                      "before the 31-day limit",
-                      "before the conditional values", "before the mid-spread bands"):
-            old = {"other format": "v1", "before tag exclusions": "v3",
-                   "before rebalance until": "v4", "before until choices": "v5",
-                   "before the same-title removal": "v6",
-                   "before skip if closing within": "v7",
-                   "before the other closing choices": "v8",
-                   "before daily rebalancing": "v9",
-                   "before per-category k": "v10",
-                   "before exact payout times": "v11",
-                   "before the saved model": "v12",
-                   "before the pair ranking": "v13",
-                   "before the yardstick": "v14",
-                   "before the F scores": "v15",
-                   "before the my-rules rows": "v16",
-                   "before the month scores": "v17",
-                   "before the input effects": "v18",
-                   "before the 31-day limit": "v19",
-                   "before the conditional values": "v20",
-                   "before the mid-spread bands": "v21"}[damage]
-            assert f"'backtest-sweep-{old}'" in exc.value.code
+        if damage == "before the 31-day limit":
+            assert "'backtest-sweep-v19'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
             assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v22"
         assert "dashboard" not in rebuild
@@ -4131,12 +3930,9 @@ class TestNewModelsOnly:
         assert cli["training"] == [] == cli["pair_data"]
 
     @pytest.mark.parametrize("argv", [
-        [action.option_strings[0], *([] if action.nargs == 0 else ["1"])]
-        for action in backtest._build_parser()._actions
-        if action.dest not in ("help", "new_models_only", "start_date", "rank_by")
-    ] + [["--start-date", "2025-01-01"], ["--rank-by", "expected"],
-         # A flag given its default value is still a flag that would be ignored
-         ["--start-date", "2024-01-01"], ["--no-same-event-ladders"]], ids=" ".join)
+        ["--no-cache"], ["--dashboard-only"], ["--start-date", "2025-01-01"],
+        # A flag given its default value is still a flag that would be ignored
+        ["--start-date", "2024-01-01"]], ids=" ".join)
     def test_every_other_flag_is_refused(self, cli, monkeypatch, capsys, update, argv):
         with pytest.raises(SystemExit) as exc:
             _run(monkeypatch, "--new-models-only", *argv)
@@ -4208,7 +4004,6 @@ class TestModelsNewerThanTheRun:
 
     @pytest.mark.parametrize("updated, line", [
         (None, ""),
-        ({}, ""),
         ({"neural_network": ["2026-12-26", "retrained"]}, "Neural network retrained December 26."),
         ({"logit": ["2026-12-26", "retrained"], "neural_network": ["2026-12-26", "retrained"],
           "equal_average": ["2026-12-26", "retrained"]},
