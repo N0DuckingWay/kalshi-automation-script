@@ -180,7 +180,7 @@ Dependencies:
     was reduced from, so a report can regroup that population through
     _calibration_bucket, the one definition of the k-hat arithmetic, as
     dashboard.py's k-hat breakdown does by category, tag and spread band)
-    plus run_backtest() and run_backtest_sweep() (called by backtest.py).
+    plus run_backtest_sweep() (called by backtest.py).
     Imports log_peak_rss from memory_use.py, the one definition of the
     "Peak RSS" memory lines, which live runs log too, and PotentialLeg and
     PotentialPair from pair_db.py (the records potential_pairs builds its
@@ -300,13 +300,9 @@ Notes:
     _simulate_at_discount() is everything that reads k — the Kelly gate,
     Pass 2 and the equity curve — and returns a SweepPoint stamped
     with the resolved discount, band, population and tier-floor setting.
-    run_backtest() is a thin
-    wrapper over _prepare_entries() (_prepare_candidates() plus one
-    _entries_for_band() pass at the default band, which is no band at all)
-    and one _simulate_at_discount() call with k=None, which the simulation
-    resolves once, to this module's copy of
+    Given k=None it resolves k once, to this module's copy of
     config.TIME_SERIES_INTERVAL_PROB_DISCOUNT (bound by value at import), and
-    hands to its Kelly gate, sizing and trims through its LiveSettings
+    hands it to its Kelly gate, sizing and trims through its LiveSettings
     (config.pair_interval_discount). A test that changes k for a k=None
     run patches backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT, not config's.
 
@@ -331,7 +327,6 @@ Notes:
     that k grid and adds standalone time-series (ladders + cross-event),
     ladder and cross-event populations, a split-half check and an
     excluding-top-event check — the backtest-only scenario explorer.
-    run_backtest() keeps its own signature and two-tuple return.
 
     With tier_off_sweep as well (backtest.py turns it on with the band
     sweep), every band where a deadline-gap tier floor binds
@@ -590,7 +585,6 @@ from .config import (
     BUDGET_FRACTION,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
-    CANDLE_NO_ASK_CEILING,
     CANDLESTICK_FETCH_MAX_WORKERS,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
     CATEGORY_K_BAND_COUNT,
@@ -771,10 +765,6 @@ _DAY_SECONDS = 86_400
 # (ScheduledRun.date_problems): ten years, since a market's close_time, and so
 # the checkpoints the prefilter compares it with, can lie years ahead.
 _SCHEDULE_CHECK_DAYS_AHEAD = 3_653
-
-# The top of the range historical.fetch_candlesticks clamps a candle's NO ask
-# into (config.CANDLE_NO_ASK_CEILING); a NO ask there is no usable quote (_usable_ask).
-_CANDLE_NO_ASK_CEILING = CANDLE_NO_ASK_CEILING
 
 # How old, in days, the candle behind a leg's day-end value may be before
 # _attach_leg_quotes counts the leg on its DEBUG line of legs valued on old
@@ -2507,8 +2497,9 @@ class SweepPoint:
             spread band (floor, ceiling) this point's entries were detected
             under — the same tuple that was handed to _entries_for_band, so a
             reader never has to re-derive it. None when the simulation was
-            given no band (run_backtest()); a band sweep stamps every scenario
-            with its tuple, the default band's (0.0, 1.0) included.
+            given no band (a direct call that names none); a band sweep
+            stamps every scenario with its tuple, the default band's
+            (0.0, 1.0) included.
         population (str): Which entries were simulated: "all" (every entry at
             this band — the run's actual result), "time_series" (every
             time-series entry at this band — ladders and cross-event
@@ -2862,10 +2853,9 @@ class IntervalCalibration:
     The empirical interval-discount report for one backtest window.
 
     Produced by _interval_calibration() from one spread band's prepared
-    entries (_prepare_entries()' output, or one band's _entries_for_band()
-    output inside a sweep), so it is INDEPENDENT of the interval discount k:
-    it is computed once per band and is valid for every k at that band,
-    which is why it hangs off BacktestSweep (the primary band's as
+    entries (one _entries_for_band() output), so it is INDEPENDENT of the
+    interval discount k: it is computed once per band and is valid for every
+    k at that band, which is why it hangs off BacktestSweep (the primary band's as
     `calibration`, every band's in `calibrations_by_band`, and each binding
     band's tier-floors-off entries' in `tier_off_calibrations_by_band`)
     rather than off any single SweepPoint. It is NOT band-independent: a
@@ -2911,20 +2901,18 @@ class OutcomeLabelCoverage:
     """
     The outcome-label census over one backtest window's eligible markets.
 
-    Produced by _report_outcome_label_coverage() as it emits its log line —
-    reached through _log_outcome_label_coverage() for a whole iterable, or
-    directly by _prepare_candidates, which counts during its first walk over
-    the corpus (SS-1) — so the page and the log can never report two
+    Produced by _report_outcome_label_coverage() as it emits its log line,
+    from the counts _search_settled_pairs made during its first walk over
+    the corpus (SS-1), so the page and the log can never report two
     different numbers or disagree about where the warning floor sits: there is
     exactly ONE measurement, one pass and one threshold comparison per run.
 
     Holds scalars only (counts, fractions and one verdict) and no reference to
-    any market record: _prepare_candidates (the first half of
-    _prepare_entries) releases the corpus right after its second pass and
-    the groupable subset immediately after pair extraction, to lower
-    residency across grouping and the candlestick fetch (TS-07, SS-1), and a
-    carrier that kept examples (sample tickers, a per-category breakdown)
-    would pin those dicts alive past both statements.
+    any market record: _search_settled_pairs releases the corpus right after
+    its second pass and the groupable subset immediately after pair
+    extraction, to lower residency across grouping and the candlestick fetch
+    (TS-07, SS-1), and a carrier that kept examples (sample tickers, a
+    per-category breakdown) would pin those dicts alive past both statements.
 
     The population is the ELIGIBLE-MARKET CORPUS — every record of
     _prepare_candidates' corpus that passes the _can_ever_enter prefilter,
@@ -3049,12 +3037,11 @@ class _Candidates:
     The band- and k-independent half of a backtest: fetch -> pairs -> candles.
 
     Returned by _prepare_candidates() and consumed by _entries_for_band(),
-    which runs the _find_entry sweep over it at one spread band —
-    once, inside _prepare_entries(), or once per band, inside
-    _sweep_from_candidates(). Everything up
-    to and including the candlestick fetch is independent of the band (the
-    band acts only inside _find_entry's per-Monday price tests) and of the
-    interval discount k, so one of these can feed an entry pass per band.
+    which runs the _find_entry sweep over it at one spread band, once per
+    band, inside _sweep_from_candidates(). Everything up to and including the
+    candlestick fetch is independent of the band (the band acts only inside
+    _find_entry's per-Monday price tests) and of the interval discount k, so
+    one of these can feed an entry pass per band.
 
     It also carries the three inputs the entry pass must share with pair
     extraction — start_date, max_horizon_days and the ladder flag — so no
@@ -3070,10 +3057,9 @@ class _Candidates:
     when it is None, _extract_pairs and every later _find_entry call each
     resolve this module's TIME_SERIES_SAME_EVENT_LADDERS at their OWN call
     time, so they agree only if that name is not rebound between
-    _prepare_candidates and the last entry pass. Before the split both
-    resolutions sat inside one _prepare_entries call; a _Candidates object
-    now stretches that window for as long as it is kept. Production never
-    rebinds the name; a test or harness that patches it between the halves
+    _prepare_candidates and the last entry pass, a window that stays open
+    for as long as the _Candidates object is kept. Production never rebinds
+    the name; a test or harness that patches it between the two steps
     re-opens the DR-73c inversion (a ladder admitted on stated deadlines,
     then entered on close_time), and a caller that needs the guarantee
     unconditionally passes an explicit bool instead of None.
@@ -3997,9 +3983,9 @@ class SellSweep:
     Every simulation here sells; none adds to held pairs or trims. Nothing
     is simulated while the backtest runs: sweep() builds, for one level,
     minimum and Tier floors setting, a CapSweep over the same entries the
-    size-cap family holds, and cell() reads one (band, k) cell of it, every
-    cap, the "all" population only (what the filter bar shows). It has no
-    eager point to start from, so each cell's curves end on the day its
+    size-cap family holds, and CapSweep.cell reads one (band, k) cell of it,
+    every cap, the "all" population only (what the filter bar shows). It has
+    no eager point to start from, so each cell's curves end on the day its
     eager twin's did (end_dates / off_end_dates), and each cap is simulated
     until one reaches the peak Kelly fraction, which every larger cap
     shares.
@@ -4110,29 +4096,6 @@ class SellSweep:
             eager={}, tier_floors=tier_floors,
             end_dates=self.end_dates if tier_floors else self.off_end_dates,
             sell_at=level, sell_min_days=min_days, rank_by=self.rank_by)
-
-    def cell(self, level: float, band: tuple[float, float], k: float, *,
-             min_days: int | None = None,
-             tier_floors: bool = True) -> dict[float, dict[str, SweepPoint]]:
-        """
-        One (band, k) cell, every size cap, selling at `level` with an optional minimum of days.
-
-        Args:
-            level (float): One of self.levels.
-            band (tuple[float, float]): One of the setting's bands.
-            k (float): One of self.ks.
-            min_days (int | None): Keyword-only. One of self.min_days, or None
-                (default) for no minimum.
-            tier_floors (bool): Keyword-only. The Tier floors setting.
-
-        Returns:
-            dict[float, dict[str, SweepPoint]]: cap -> {"all": point}.
-
-        Raises:
-            ValueError: As sweep(); and from CapSweep, for a cell with no end day.
-            KeyError: For a band the setting does not hold.
-        """
-        return self.sweep(level, min_days=min_days, tier_floors=tier_floors).cell(band, k)
 
     def entry_events(self) -> set[tuple[str, str]]:
         """
@@ -5168,10 +5131,10 @@ class CloseSweep:
     floors off, so a report can show each choice's results at every spread
     band, Tier floors setting, k and size cap. Nothing is simulated while
     the backtest runs: sweep() builds, for one choice and Tier floors
-    setting, a plain CapSweep over that choice's entries, and cell() reads
-    one (band, k) cell of it, every cap, the "all" population only. Every
-    simulation here neither adds to held pairs, trims nor sells, and none
-    runs the split-half or top-event check, which are reported for the
+    setting, a plain CapSweep over that choice's entries, and CapSweep.cell
+    reads one (band, k) cell of it, every cap, the "all" population only.
+    Every simulation here neither adds to held pairs, trims nor sells, and
+    none runs the split-half or top-event check, which are reported for the
     run's own choice only.
 
     No eager run applies another choice, so such a CapSweep has no eager
@@ -5180,9 +5143,11 @@ class CloseSweep:
     (UTC) the cell is read. So each cell ends on the day the run's own
     eager "all" point of the same (band, k) ended (end_dates /
     off_end_dates), and sweep() itself refuses (ValueError) a setting whose
-    map lacks a day for any of its (band, k) cells, so no cell can be read
-    around that check. Each cap is simulated until one reaches the cap the
-    walk stops depending on, which every larger cap shares (CapSweep).
+    map lacks a day for any of its (band, k) cells, so no cell of the grid
+    can be read around that check. A k outside `ks` is not checked: its cell
+    would end on the day it is read. Each cap is simulated until one reaches
+    the cap the walk stops depending on, which every larger cap shares
+    (CapSweep).
 
     Retention: each choice's own entry dicts (a rescan makes new ones),
     one per band per entry. Their market dicts are corpus records the run's
@@ -5314,29 +5279,6 @@ class CloseSweep:
             entries_by_band=(self.entries_by_days if tier_floors
                              else self.off_entries_by_days)[days],
             eager={}, tier_floors=tier_floors, end_dates=end_dates, rank_by=self.rank_by)
-
-    def cell(self, days: int, band: tuple[float, float], k: float, *,
-             tier_floors: bool = True) -> dict[float, dict[str, SweepPoint]]:
-        """
-        One (band, k) cell, every size cap, at one "Skip if closing within" choice.
-
-        Args:
-            days (int): One of self.days (0 for off).
-            band (tuple[float, float]): One of the setting's bands.
-            k (float): One of self.ks.
-            tier_floors (bool): Keyword-only. The Tier floors setting.
-
-        Returns:
-            dict[float, dict[str, SweepPoint]]: cap -> {"all": point}.
-
-        Raises:
-            ValueError: As sweep(), and for a k not in self.ks, whose cell
-                has no end day either.
-            KeyError: For a band the setting does not hold.
-        """
-        if k not in self.ks:
-            raise ValueError(f"k {k!r} is not one of {self.ks}")
-        return self.sweep(days, tier_floors=tier_floors).cell(band, k)
 
 
 @dataclass
@@ -7904,10 +7846,10 @@ def _settlement_receipt(n: int, outcome_a: str, outcome_b: str, pair_type: str) 
 
     A=YES with B=NO is impossible for a cumulative-deadline pair (YES by the
     earlier deadline implies YES by the later one), so that combination is not
-    a payout cell at all: it raises. run_backtest excludes such candidates in
-    Pass 1 before ever sizing them, so the guard here is defensive and
-    unreachable from the pipeline — it exists so no caller can ever price the
-    fourth cell by accident.
+    a payout cell at all: it raises. _simulate_at_discount excludes such
+    candidates in Pass 1 before ever sizing them, so the guard here is
+    defensive and unreachable from the pipeline — it exists so no caller can
+    ever price the fourth cell by accident.
 
     Any other pair_type raises ValueError: scanner.leg_sides gives sides to
     time-series pairs only. The backtest simulates time-series pairs only
@@ -11778,45 +11720,11 @@ def _checkpoint_utc_times(start_date: date, end_date: date) -> list[str]:
                    for ts in _monday_timestamps(start_date, end_date)})
 
 
-def _candle_at_or_before(candles: list[dict], ts: int) -> dict | None:
-    """
-    Find the most recent candlestick at or before a given Unix timestamp.
-
-    Candles are assumed to be sorted ascending by their "ts" field. Returns the
-    last candle whose "ts" is <= ts, or None if no such candle exists. ("ts" is
-    derived from the API's end_period_ts when the candle is fetched — see
-    historical.fetch_candlesticks — so this is equivalently "at or before the
-    candle's period end", just read off the dict's own key rather than the
-    wire field name.) Nothing in the pipeline calls it: _find_entry looks up
-    all of a pair's Mondays at once through _candles_at_or_before, which
-    gives the same answers in one pass. It is kept as the plain version the
-    tests check that function against (TestCandlesAtOrBefore).
-
-    Args:
-        candles (list[dict]): List of candle dicts with a "ts" key (unix timestamp).
-            Must be sorted ascending by "ts".
-        ts (int): The target Unix timestamp to search at or before.
-
-    Returns:
-        Optional[dict]: The last candle dict with ts <= the target, or None if all
-            candles are after the target timestamp or the list is empty.
-    """
-    result = None
-    for c in candles:
-        if c["ts"] <= ts:
-            result = c
-        else:
-            # Candles are sorted ascending, so once we exceed ts we can stop
-            break
-    return result
-
-
 def _candles_at_or_before(candles: list[dict], timestamps: list[int]) -> list[dict | None]:
     """
     For each of several moments, find a market's latest candle at or before it.
 
-    A faster way to do what _candle_at_or_before does, for many moments at
-    once; _find_entry and _leg_quotes call it. _find_entry checks a pair at the
+    _find_entry and _leg_quotes call it. _find_entry checks a pair at the
     entry checkpoint of every Monday of the pair's window and records each
     Monday on which the pair passes its entry checks. To check a Monday it
     needs each market's prices as of that checkpoint: the market's latest
@@ -11825,13 +11733,14 @@ def _candles_at_or_before(candles: list[dict], timestamps: list[int]) -> list[di
     ask prices at the end of that hour (the NO ask estimated as 1 − the YES
     bid).
 
-    Calling _candle_at_or_before once per Monday would re-read the candle
-    list from the start every time. The Mondays come in date order, so here
-    each lookup carries on from where the previous one stopped, and one walk
-    through the list answers them all. The answers are exactly
-    _candle_at_or_before's, even for candles out of order, and a moment
-    earlier than the previous one restarts from the first candle
-    (TestCandlesAtOrBefore checks both).
+    Looking each Monday up on its own would re-read the candle list from the
+    start every time. The Mondays come in date order, so here each lookup
+    carries on from where the previous one stopped, and one walk through the
+    list answers them all. Each answer is exactly what a walk from the first
+    candle, stopping at the first one after the moment, would give, even for
+    candles out of order, and a moment earlier than the previous one restarts
+    from the first candle (TestCandlesAtOrBefore checks both against that
+    plain walk).
 
     Args:
         candles (list[dict]): One market's candles, each a dict with a "ts"
@@ -11841,10 +11750,10 @@ def _candles_at_or_before(candles: list[dict], timestamps: list[int]) -> list[di
             Monday on the shipped schedule), in date order.
 
     Returns:
-        list[dict | None]: For each moment, in order, _candle_at_or_before's
-            answer — for time-ordered candles, the latest candle at or before
-            that moment (the dict itself, not a copy) — or None when there is
-            none.
+        list[dict | None]: For each moment, in order, the last candle before
+            the first one that ends after it — for time-ordered candles, the
+            latest candle at or before that moment (the dict itself, not a
+            copy) — or None when there is none.
     """
     found: list[dict | None] = []
     i = 0
@@ -11870,10 +11779,10 @@ def _usable_ask(raw: Any, side: str) -> float:
     the rule live applies to a held pair's ask (scanner._held_leg_worth) —
     so a sub-cent ask on a fine grid counts, while a YES ask of 1.00 (no one
     offering YES) does not. A NO ask must also be below
-    _CANDLE_NO_ASK_CEILING: the candle stores the NO ask as 1 - the YES bid,
-    clamped to 0.99 at most, so 0.99 is also what a YES-bid book with no bids
-    reads as. Each bound is held PRICE_EPSILON inside, so float noise on a
-    price sitting on a bound reads as that bound.
+    config.CANDLE_NO_ASK_CEILING: the candle stores the NO ask as 1 - the YES
+    bid, clamped to 0.99 at most, so 0.99 is also what a YES-bid book with no
+    bids reads as. Each bound is held PRICE_EPSILON inside, so float noise on
+    a price sitting on a bound reads as that bound.
 
     Args:
         raw: A candle's "yes_ask_close" or "no_ask_close" (normally a float).
@@ -12197,8 +12106,7 @@ def _attach_leg_quotes(records: Iterable[dict], candles_by_ticker: dict,
     filled at the top of the book. The quotes also carry the depth model,
     from which Pass 2 builds each trade's synthetic book.
     _simulate_at_discount's Pass 1b is the key's one reader. Called by
-    _prepare_entries after its entry pass and by _sweep_from_candidates just
-    before it releases the candles.
+    _sweep_from_candidates just before it releases the candles.
 
     Args:
         records (Iterable[dict]): Entry records (_entries_for_band output); a
@@ -12302,11 +12210,11 @@ def _log_close_rule_tally(tally: _CloseRuleTally, min_days: int,
     """
     Log what "Skip if closing within" removed in the run's own entry pass, as one line.
 
-    Called once per run: by _prepare_entries after its pass, and by
-    _sweep_from_candidates after the tier-on bands' passes, with the tally of
-    the primary band's pass (or, when that pass only rescans the pairs the
-    no-band pre-pass let through, of the pre-pass, the one that scanned every
-    pair; the line names the band). Only with the rule on.
+    Called once per run, by _sweep_from_candidates after the tier-on bands'
+    passes, with the tally of the primary band's pass (or, when that pass
+    only rescans the pairs the no-band pre-pass let through, of the pre-pass,
+    the one that scanned every pair; the line names the band). Only with the
+    rule on.
 
     Args:
         tally (_CloseRuleTally): The counts _find_entry added up.
@@ -12967,10 +12875,10 @@ def _log_qualifying_mondays(entries: list[dict], band: tuple[float, float] | Non
     """
     Log how many qualifying Mondays one entry pass recorded (DR-75).
 
-    Called by _prepare_entries after its entry pass, and by
-    _sweep_from_candidates once per band (tier floors on and off), right
-    after that band's prepared-entries line. It logs even at zero, so the log
-    always shows whether any pair qualified on more than one Monday (DR-66).
+    Called by _sweep_from_candidates once per band (tier floors on and off),
+    right after that band's prepared-entries line. It logs even at zero, so
+    the log always shows whether any pair qualified on more than one Monday
+    (DR-66).
     The line starts differently from the log lines tests count ("Prepared ",
     "Spread band ", "Tier floors off", "Split-half check").
 
@@ -13831,9 +13739,8 @@ class _OutcomeLabelTally:
     """
     The running counters of one outcome-label census, fed one record at a time.
 
-    The COUNTING half of the census. _report_outcome_label_coverage is the
-    logging half, and _log_outcome_label_coverage composes the two over any
-    iterable. They are separable because _search_settled_pairs (the pair
+    The COUNTING half of the census; _report_outcome_label_coverage is the
+    logging half. They are separable because _search_settled_pairs (the pair
     search of the backtest's _prepare_candidates and of the pair database's
     potential_pairs) must count inside its first pass over the corpus — the
     census may not cost a pass of its own, and since SS-1 the search walks
@@ -13894,13 +13801,49 @@ class _OutcomeLabelTally:
 
 def _report_outcome_label_coverage(tally: _OutcomeLabelTally) -> OutcomeLabelCoverage:
     """
-    Log a finished outcome-label census and return exactly what it logged.
+    Log a finished outcome-label census, warn when few markets carry a label, and return the figures.
 
-    The LOGGING half of the census: see _log_outcome_label_coverage for what
-    the census measures and why it exists, and _OutcomeLabelTally for why the
-    counting and the logging are separable. Every line this emits, in order,
-    and the dataclass it returns are byte-for-byte what the census emitted and
-    returned before SS-1 split it in two.
+    The census says how many eligible markets carry an outcome label and how
+    their deadline wording classifies. This is its LOGGING half;
+    _OutcomeLabelTally is the counting half, and says why the two are
+    separable. _search_settled_pairs (the backtest's and the pair database's
+    pair search) is the one caller.
+
+    Why a list without outcome labels is warned about: the backtest's
+    grouping key is built from fields a stale cache may simply not have.
+    `subtitle` is the outcome discriminator in the time-series key
+    (scanner.time_series_group_key), and `event_title` the first part of the
+    combined title it is built from (_pair_key). A record whose subtitle is
+    blank keys by title alone, so markets at different strikes share one
+    group (DR-01), and a blank event_title drops the event from the key, so
+    two unrelated events' markets that share a title can land in one group
+    (TS-11). A run over such a cache reports potential-pair counts, trade
+    counts, a return figure and an empirical k-hat recommendation for the
+    real-money constant TIME_SERIES_INTERVAL_PROB_DISCOUNT that all describe
+    a strategy the shipped code does not implement, and nothing else in its
+    output would tell it from a run on a good cache (DR-66). The live
+    scanner's own "Distinct normalized title+outcome keys" counter cannot
+    cover this: it lives in find_time_series_pairs, which the backtester
+    never calls, and it moves the OTHER way here — it detects the
+    one-leg-labelled case, where keys SPLIT, whereas a wholesale-blank cache
+    makes keys MERGE.
+
+    Only subtitle coverage escalates to WARNING. event_title coverage shares
+    the INFO line but is never warned on, because it is legitimately near zero
+    on a healthy cache; the reasoning and the measured coverages behind both
+    decisions live in config.py beside BACKTEST_OUTCOME_LABEL_WARN_FRACTION, so
+    that no figure from another run is baked into a string emitted on every run
+    (TS-07).
+
+    Advisory only: this reads the counts and logs. No market, group, pair or
+    entry is dropped, filtered or altered, and no count the run reports moves.
+
+    It also RETURNS what it logged, so the same figure reaches the dashboard,
+    which shows the caveat beside the k-hat card (DR-66b). Logging and
+    returning in one call is a deliberate departure from the
+    check_shard_coverage / _log_shard_coverage pure-plus-loud split: the
+    threshold must be evaluated exactly once, so the log line and the page
+    cannot disagree about where the floor sits.
 
     Args:
         tally (_OutcomeLabelTally): The completed counts.
@@ -14001,83 +13944,6 @@ def _report_outcome_label_coverage(tally: _OutcomeLabelTally) -> OutcomeLabelCov
         snapshot_markets=phrasing[DEADLINE_SNAPSHOT],
         unknown_deadline_markets=phrasing[DEADLINE_UNKNOWN],
     )
-
-
-def _log_outcome_label_coverage(markets: Iterable[dict]) -> OutcomeLabelCoverage:
-    """
-    Census how many eligible markets carry an outcome label and how their
-    deadline wording classifies, and warn when few carry a label.
-
-    The backtest's grouping key is built from fields a stale cache may simply
-    not have. `subtitle` is the outcome discriminator in the time-series key
-    (scanner.time_series_group_key), and `event_title` the first part of the
-    combined title it is built from (_pair_key). A record whose subtitle is
-    blank keys by title alone — the pre-DR-01 strike-blind grouping the live
-    scanner was fixed to stop using — and a blank event_title drops the
-    event from the key, so two unrelated events' markets that share a title
-    can land in one group (TS-11).
-
-    The defect this closes is the SILENCE, not the grouping (DR-66). A backtest
-    over a cache written before the 2026-08-14 yes_sub_title ingest fix reports
-    potential-pair counts, trade counts, a return figure and an empirical k-hat
-    recommendation for the real-money constant
-    TIME_SERIES_INTERVAL_PROB_DISCOUNT, all describing a strategy the shipped
-    code does not implement — and neither the backtest log nor the dashboard
-    said so, making such a run indistinguishable in its own output from a run
-    on a good cache. The live scanner's own "Distinct normalized title+outcome
-    keys" counter cannot cover this: it lives in find_time_series_pairs, which
-    the backtester never calls, and it moves the OTHER way here — it detects
-    the one-leg-labelled case, where keys SPLIT, whereas a wholesale-blank
-    cache makes keys MERGE.
-
-    Only subtitle coverage escalates to WARNING. event_title coverage shares
-    the INFO line but is never warned on, because it is legitimately near zero
-    on a healthy cache; the reasoning and the measured coverages behind both
-    decisions live in config.py beside BACKTEST_OUTCOME_LABEL_WARN_FRACTION, so
-    that no figure from another run is baked into a string emitted on every run
-    (TS-07).
-
-    Advisory only: this reads the records and logs. No market, group, pair or
-    entry is dropped, filtered or altered, and no count the run reports moves.
-
-    It also RETURNS what it just measured, so the same figure can reach the
-    dashboard (DR-66b): a run over a label-less cache used to log the warning
-    and then render a bare "Pooled empirical k̂" card with no caveat anywhere on
-    the page, while backtest.py's own closing line points the operator at that
-    page. Measuring and reporting in one call is a deliberate departure from
-    the check_shard_coverage / _log_shard_coverage pure-plus-loud split: the
-    single pass is the memory-sensitive part and must not be duplicated, and
-    the threshold must be evaluated exactly once so the log line and the page
-    cannot disagree about where the floor sits.
-
-    This function is the one-shot composition of the census's two halves —
-    _OutcomeLabelTally counts, _report_outcome_label_coverage logs and returns
-    — for a caller holding a whole iterable. _search_settled_pairs (the
-    backtest's and the pair database's pair search) uses the two halves
-    directly instead (SS-1): it feeds the tally inside its FIRST pass
-    over the corpus, so the census never costs a pass of its own, and reports
-    at the position this census has always logged from. Both routes run the
-    same counting and the same reporting code, so they cannot disagree.
-
-    Args:
-        markets (Iterable[dict]): The eligible market records, in the compact
-            historical._market_to_dict form. Walked EXACTLY ONCE, counting
-            `total` as it goes rather than asking for a length, so a one-shot
-            iterator serves as well as a list and no second list is ever
-            materialized, since this can be millions of records.
-
-    Returns:
-        OutcomeLabelCoverage: Scalars only (counts, fractions and one
-            verdict) — the numbers this census just logged, with below_floor
-            carrying the very comparison the WARNING branches on. On an empty
-            corpus, total 0 with both fractions None (undefined, not zero),
-            below_floor False and all three phrasing counts 0. Holds no
-            reference to any record (see _report_outcome_label_coverage).
-    """
-    tally = _OutcomeLabelTally()
-    for m in markets:
-        tally.add(m)
-    return _report_outcome_label_coverage(tally)
 
 
 @dataclass(frozen=True)
@@ -15274,16 +15140,15 @@ def _prepare_candidates(
         )
         # None rather than an empty _Candidates so the caller can tell "no
         # simulation is possible in this window" apart from "nothing was ever
-        # tradeable". run_backtest (through _prepare_entries) and
-        # run_backtest_sweep each turn it into the same empty-result shape the
-        # zero-trade path already produces, so backtest.py / generate_dashboard
-        # need no changes to handle this early-exit.
+        # tradeable". run_backtest_sweep turns it into the same empty-result
+        # shape the zero-trade path already produces, so backtest.py /
+        # generate_dashboard need no special case for this early-exit.
         #
         # No _Candidates at all, so no census either: the fetch never ran, so
-        # no corpus was ever censused. _prepare_entries turns this into its
-        # (None, None) pair and run_backtest_sweep into label_coverage=None,
-        # which reads on the page as "not measured" — the truth, and distinct
-        # from a corpus that WAS censused and held zero records.
+        # no corpus was ever censused. run_backtest_sweep turns this into
+        # label_coverage=None, which reads on the page as "not measured" — the
+        # truth, and distinct from a corpus that WAS censused and held zero
+        # records.
         return None
 
     # The steps the pair database's list shares: the settled-market fetch,
@@ -15379,7 +15244,7 @@ def _prepare_candidates(
         scheduled_close_markets=scheduled_markets)
 
     # Every pair, labelled with its type, in scan order — the order every
-    # entry pass walks and therefore the order of _prepare_entries' output.
+    # entry pass walks and therefore the order of _entries_for_band's output.
     all_pairs = [(p, "time_series") for p in ts_pairs]
 
     # The ladder flag is stored exactly as received (None included): every
@@ -16522,8 +16387,8 @@ def _entries_for_band(
         _skips (_CloseRuleTally | None): PRIVATE, keyword-only. A tally every
             _find_entry call of this pass adds what "Skip if closing within"
             removed to, for the run log; None (the default) counts nothing.
-            _prepare_entries and _sweep_from_candidates hand one to the
-            run's own pass only, and only with the rule on.
+            _sweep_from_candidates hands one to the run's own pass only, and
+            only with the rule on.
         _close_days (int | None): PRIVATE, keyword-only. A "Skip if closing
             within" choice of the menu (config.BUY_MIN_DAYS_TO_CLOSE_CHOICES)
             to apply in this pass instead of the run's own: its days, or 0
@@ -16620,150 +16485,6 @@ def _entries_for_band(
             len(refused), "; ".join(refused[:INTEGRITY_MAX_EXAMPLES]),
             "" if len(refused) <= INTEGRITY_MAX_EXAMPLES else "; ...")
     return raw_entries
-
-
-def _prepare_entries(
-    hist_client: Any,
-    live_client,
-    start_date: date,
-    use_cache: bool,
-    max_horizon_days: int | None,
-    same_event_ladders: bool | None = None,
-    *,
-    depth_model: DepthModel | None = None,
-    fee_multipliers: dict | None = None,
-    scheduled_close: bool | None = None,
-    stale_quote_max_age: Any = None,
-    max_volume_share: Any = None,
-    buy_min_days_to_close: Any = None,
-) -> tuple[list[dict] | None, OutcomeLabelCoverage | None]:
-    """
-    Run the half of the backtest that does not depend on the interval discount.
-
-    It is _prepare_candidates() plus one _entries_for_band() pass at the
-    DEFAULT band, config's BACKTEST_DEFAULT_SPREAD_BAND (0.0, 1.0), i.e. no
-    band. None of it uses a probability model, so _simulate_at_discount()
-    can be re-run at many discounts k over this one expensive pass.
-    run_backtest() is its one production caller (run_backtest_sweep() runs
-    one entry pass per band itself). Output pinned by
-    tests/test_backtester.py::TestPrepareEntriesGolden.
-
-    Args:
-        hist_client (Any): Signed client for the historical archive/live endpoints.
-        live_client: Client passed through to _prepare_candidates(), which
-            fetches the settled markets and each pair market's event fee
-            override and event facts with it.
-        start_date (date): Earliest settlement date to include.
-        use_cache (bool): Whether to reuse the disk-cached assembled market list.
-        max_horizon_days (int | None): Optional opt-in bet-horizon cap mirroring
-            scanner.filter_markets_within_horizon on the live path, but relative
-            to each simulated checkpoint rather than real-world now: at a given
-            checkpoint, a pair can only enter if the later-closing leg
-            closes within max_horizon_days of THAT checkpoint. None applies no
-            cap. Passed straight through to _find_entry() for each pair.
-        same_event_ladders (bool | None): Whether two dated cumulative rungs
-            of ONE event may pair. None (the default) resolves this
-            module's TIME_SERIES_SAME_EVENT_LADDERS (bound from config at
-            import) at call time; patching config itself is a silent no-op —
-            see _extract_pairs' own entry. Handed
-            verbatim to _prepare_candidates(), which gives it to the
-            _extract_pairs() call and carries it, unresolved, to every
-            _find_entry() call of the entry pass — load-bearing: the two must
-            agree, or a pair this function proposes is replayed under the
-            other rule's ordering.
-        depth_model (DepthModel | None): Keyword-only. The depth model the
-            entries' quotes carry, so their trades walk synthetic books; None
-            (default) fills every trade at the top of the book.
-        fee_multipliers (dict | None): Keyword-only. series ticker -> fee
-            multiplier, handed straight to _prepare_candidates(); None
-            (default) reads the cached copy there.
-        scheduled_close (bool | None): Keyword-only. Whether to read each
-            market's scheduled close where a live run reads its close, handed
-            straight to _prepare_candidates(); None (default) resolves
-            BACKTEST_SCHEDULED_CLOSE there, at call time.
-        stale_quote_max_age (Any): Keyword-only. The stale-quote limit in
-            seconds, handed straight to _prepare_candidates(); None (default)
-            resolves BACKTEST_STALE_QUOTE_MAX_AGE_SECONDS there, False turns
-            the check off.
-        max_volume_share (Any): Keyword-only. The volume cap's share, handed
-            straight to _prepare_candidates(); None (default) resolves
-            BACKTEST_MAX_VOLUME_SHARE there, False turns the cap off.
-        buy_min_days_to_close (Any): Keyword-only. The "Skip if closing
-            within" minimum in days, handed straight to
-            _prepare_candidates(); None (default) resolves
-            BUY_MIN_DAYS_TO_CLOSE_DEFAULT there, False or 0 turns the rule
-            off. With the rule on, the entry pass's counts of what it
-            removed are logged in one line (_log_close_rule_tally).
-
-    Returns:
-        tuple[list[dict] | None, OutcomeLabelCoverage | None]: The prepared
-            entries and this run's outcome-label census.
-
-            Element 0 is one record per pair that produced an entry, in scan
-            order (every one a time-series pair), each shaped
-            {"pair_type": str, "canon": str, "group_key": object, "entry": dict}
-            where "entry" is _find_entry()'s return dict (which already carries
-            the possibly-swapped mA/mB). An empty list means no pair was ever
-            tradeable. It is None — the codebase's
-            return-None-on-validation-failure convention — when the
-            feasibility pre-check fails, a "no simulation is possible in this
-            window at all" signal distinct from "nothing entered". The
-            sentinel lives on element 0: a caller that forgets to unpack
-            holds a 2-tuple, which is never None, so its
-            `if raw_entries is None` guard would silently go false.
-
-            Element 1 is the OutcomeLabelCoverage the census measured over the
-            eligible-market corpus — carried out so the dashboard can render
-            the same caveat the log warns about — and is None on
-            exactly the feasibility-short-circuit path, where the fetch never
-            ran and there was no corpus to census. That is distinct from a
-            censused corpus of zero records, which carries total=0.
-
-    Raises:
-        ValueError: Before any fetch, from _prepare_candidates(), when
-            SCHEDULED_RUN cannot place the entry checkpoints (a configuration
-            error).
-        KeyError: Propagates out of the candlestick-fetch pool
-            (_fetch_candles_parallel) if a ticker needed by a candidate pair
-            was not properly excluded by the eligibility prefilter — this is
-            treated as a real defect (a market that should never have reached
-            this stage), not degraded into "no price history".
-    """
-    # Everything through the candlestick fetch. None means the feasibility
-    # pre-check failed and nothing was fetched — so no census either.
-    candidates = _prepare_candidates(
-        hist_client, live_client, start_date, use_cache, max_horizon_days,
-        same_event_ladders=same_event_ladders,
-        fee_multipliers=fee_multipliers, scheduled_close=scheduled_close,
-        stale_quote_max_age=stale_quote_max_age, max_volume_share=max_volume_share,
-        buy_min_days_to_close=buy_min_days_to_close,
-    )
-    if candidates is None:
-        return None, None
-
-    # ── Pass 1a: locate each pair's tradeable Mondays (k-independent) ──
-    # _find_entry applies price and deadline thresholds only — it holds no
-    # probability model — so this sweep yields identical entries at every
-    # interval discount and is run exactly once, ahead of any sizing. At the
-    # default spread band (spread_band=None, which _find_entry resolves to
-    # config.BACKTEST_DEFAULT_SPREAD_BAND, i.e. no band), with the tier floors
-    # on, it is the tier rule alone. With "Skip if closing within" on, what
-    # it removed is counted for the run log
-    skips = None if candidates.buy_min_days_to_close is None else _CloseRuleTally()
-    raw_entries = _entries_for_band(candidates, spread_band=None, _skips=skips)
-    # The prices that value each entry's trades at market while open, taken
-    # from the candles before they are released with this function's locals,
-    # with the depth model their synthetic books are built from
-    _attach_leg_quotes(raw_entries, candidates.candles_by_ticker, candidates.start_date,
-                       depth_model, stale_max_age=candidates.stale_quote_max_age,
-                       volume_share=candidates.max_volume_share)
-
-    logging.info("Prepared %d candidate entries for sizing", len(raw_entries))
-    _log_qualifying_mondays(raw_entries, None)
-    if skips is not None:
-        # What "Skip if closing within" removed in this, the run's one pass
-        _log_close_rule_tally(skips, candidates.buy_min_days_to_close, None)
-    return raw_entries, candidates.label_coverage
 
 
 # Why _size_trade refused a candidate whose walked book left no size worth buying
@@ -17871,9 +17592,9 @@ def _simulate_at_discount(
 
     for pair_id, rec in enumerate(raw_entries):
         # Group identity and the _find_entry result, exactly as recorded by
-        # _entries_for_band (inside _prepare_entries, or once per band in a
-        # sweep) — mA/mB inside the entry may have been swapped there so that
-        # market A is the earlier contract.
+        # _entries_for_band (once per band in a sweep) — mA/mB inside the
+        # entry may have been swapped there so that market A is the earlier
+        # contract.
         pair_type = rec["pair_type"]
         if pair_type != "time_series":
             # The backtest simulates time-series pairs only: never priced,
@@ -17954,12 +17675,13 @@ def _simulate_at_discount(
             # config.time_series_profit_prob — the single definition
             # strategy._kelly_p_at and dashboard._kelly_fraction also call, so
             # the three can never drift (called directly by name here; a test
-            # pins the two-link chain run_backtest -> _simulate_at_discount ->
-            # the helper). The k is the pair's own on that Monday, read below
-            # through config.pair_interval_discount, the rule live sizing
-            # reads: the run's k (settings.interval_discount, this function's
-            # k argument or, given None as run_backtest passes, this module's
-            # copy of config.py's k, effective_k above),
+            # pins the chain run_backtest_sweep -> _sweep_from_candidates ->
+            # _simulate_at_discount -> the helper). The k is the pair's own on
+            # that Monday, read below through config.pair_interval_discount,
+            # the rule live sizing reads: the run's k
+            # (settings.interval_discount, this function's k argument or,
+            # given None, as a run with no --interval-discount passes, this
+            # module's copy of config.py's k, effective_k above),
             # or with per-category k that day's table's cell for the pair.
             # A quote whose YES ask sits below its own YES bid is a crossed
             # book: live enrichment drops it, and its midpoint could let
@@ -19833,19 +19555,18 @@ def _interval_calibration(
     fractions of the same quantity, so they compare directly.
 
     The population is deliberately k-INDEPENDENT: it reads the prepared
-    entries directly (_prepare_entries()' output, or one spread band's
-    _entries_for_band() output inside a sweep), NOT _simulate_at_discount()'s
-    surviving candidates, so it is NOT filtered by the Kelly gate. Filtering
-    by Kelly would make the estimate circular — the in-between rate would be
-    measured only among the pairs the CURRENT k already liked, so a wrong k
-    would confirm itself. Being k-independent also means one computation is
-    valid for every k at one band, which is why BacktestSweep holds one of
-    these per band rather than each SweepPoint holding its own. It is not
-    band-independent: a band decides which pairs enter at all. It reads each
-    pair's mid spread at its first qualifying Monday's quotes (the entry's own
-    pA, nA, pB and nB), never at the Monday a simulation trades it on: that
-    Monday depends on k, so using it would bring back the circularity
-    described above. A first Monday whose quote is crossed (a market's YES
+    entries directly (one spread band's _entries_for_band() output), NOT
+    _simulate_at_discount()'s surviving candidates, so it is NOT filtered by
+    the Kelly gate. Filtering by Kelly would make the estimate circular — the
+    in-between rate would be measured only among the pairs the CURRENT k
+    already liked, so a wrong k would confirm itself. Being k-independent also
+    means one computation is valid for every k at one band, which is why
+    BacktestSweep holds one of these per band rather than each SweepPoint
+    holding its own. It is not band-independent: a band decides which pairs
+    enter at all. It reads each pair's mid spread at its first qualifying
+    Monday's quotes (the entry's own pA, nA, pB and nB), never at the Monday a
+    simulation trades it on: that Monday depends on k, so using it would bring
+    back the circularity described above. A first Monday whose quote is crossed (a market's YES
     ask below its own YES bid) is measured like any other, at its mid
     spread, though the Kelly gate never trades a crossed Monday.
 
@@ -19878,11 +19599,11 @@ def _interval_calibration(
         (_calibration_bucket).
 
     Args:
-        raw_entries (list[dict]): Prepared entries (_prepare_entries() output,
-            or one band's _entries_for_band() output) — one record per pair
-            that produced an entry. A record of any pair type other than
-            time-series is ignored: only a time-series pair has an in-between
-            cell and a deadline gap, and the backtest refuses any other.
+        raw_entries (list[dict]): Prepared entries (one band's
+            _entries_for_band() output) — one record per pair that produced
+            an entry. A record of any pair type other than time-series is
+            ignored: only a time-series pair has an in-between cell and a
+            deadline gap, and the backtest refuses any other.
         spread_min (float | None): The backtest spread band's FLOOR the
             entries were detected under, handed to
             config.min_price_diff_for_gap so each gap band's `tier` is the
@@ -20897,157 +20618,6 @@ def _category_k_line(results: CategoryKResults, initial_balance: float) -> str:
             f"table); size cap {_cap_text(results.size_cap, 'no cap')} and wait after a trade "
             f"{_wait_days_text(results.rebalance_wait_days)} ({results.cap_source}); "
             f"{', '.join(returns)}; {scores}; {left}")
-
-
-def run_backtest(
-    hist_client: Any,
-    live_client,
-    start_date: date = date(2024, 1, 1),
-    initial_balance: float = 10_000.0,
-    use_cache: bool = True,
-    max_horizon_days: int | None = None,
-    *,
-    fee_multipliers: dict | None = None,
-    scheduled_close: bool | None = None,
-    stale_quote_max_age: Any = None,
-    max_volume_share: Any = None,
-    buy_min_days_to_close: Any = None,
-) -> tuple[list[BacktestTrade], pd.DataFrame]:
-    """
-    Replay the time-series pair strategy on all settled Kalshi markets from start_date.
-
-    Thin composition of the backtest's two halves, at the interval discount
-    config.TIME_SERIES_INTERVAL_PROB_DISCOUNT (config.py's k, the backtest's
-    default; a live run prices at the saved live defaults' k):
-    _prepare_entries() does the k-independent work and
-    _simulate_at_discount(..., k=None) does the k-dependent work.
-
-    Algorithm (the step split between the two helpers is noted):
-      1. Fetch all settled markets since start_date.                [prepare]
-      2. Drop markets that provably can never enter (_can_ever_enter). [prepare]
-      3. Group into potential time-series pairs.                    [prepare]
-      4. Fetch hourly candlesticks for every ticker appearing in a
-         potential pair, in parallel across CANDLESTICK_FETCH_MAX_WORKERS
-         threads.                                                   [prepare]
-      5. Find every entry checkpoint (config.SCHEDULED_RUN's weekly moment) where
-         the pair was tradeable at the threshold (with "Skip if closing
-         within" on, only those at least that many days before both
-         markets close).                                            [prepare]
-      6. Keep each pair's qualifying Mondays that pass the Kelly gate;
-         exclude (and count, with one summary WARNING) any candidate whose
-         settlement was earlier-YES/later-NO — impossible for a
-         cumulative-deadline pair, so a premise violation rather than a
-         payout.                                                   [simulate]
-      7. Walk the entries in date order with a running cash balance: each
-         trade bets a share of that Monday's portfolio value (cash plus open
-         trades at market) but spends at most the cash left, shrinking to fit;
-         at most one open time-series trade per ladder; each pair trades at
-         most once (only run_backtest_sweep's Rebalance family, through
-         _simulate_at_discount(add_to_held=True, trim_to_kelly=True), adds to
-         a pair it still holds); record the actual profit or loss.  [simulate]
-      8. Build an equity curve from the trade timeline.             [simulate]
-
-    Args:
-        hist_client (Any): Signed client for the historical archive/live endpoints.
-        live_client: Client handed through _prepare_entries() to
-            _prepare_candidates(), which fetches the settled markets and each
-            pair market's event fee override and event facts with it.
-        start_date (date): Earliest settlement date to include.
-        initial_balance (float): Simulated starting cash balance in dollars.
-        use_cache (bool): Whether to reuse the disk-cached assembled market list.
-        max_horizon_days (int | None): Optional opt-in bet-horizon cap mirroring
-            scanner.filter_markets_within_horizon on the live path, but relative
-            to each simulated checkpoint rather than real-world now: at a given
-            checkpoint, a pair can only enter if the later-closing leg
-            closes within max_horizon_days of THAT checkpoint. None (default)
-            applies no cap. Passed straight through to _find_entry().
-        fee_multipliers (dict | None): Keyword-only. series ticker -> fee
-            multiplier, handed through _prepare_entries() to
-            _prepare_candidates(); None (default) reads the cached copy
-            there.
-        scheduled_close (bool | None): Keyword-only. Whether to read each
-            market's scheduled close where a live run reads its close, handed
-            straight to _prepare_candidates(); None (default) resolves
-            BACKTEST_SCHEDULED_CLOSE there, at call time.
-        stale_quote_max_age (Any): Keyword-only. The stale-quote limit in
-            seconds, handed through _prepare_entries() to
-            _prepare_candidates(); None (default) resolves
-            BACKTEST_STALE_QUOTE_MAX_AGE_SECONDS there, False turns it off.
-        max_volume_share (Any): Keyword-only. The volume cap's share, handed
-            through _prepare_entries() to _prepare_candidates(); None
-            (default) resolves BACKTEST_MAX_VOLUME_SHARE there, False turns
-            it off.
-        buy_min_days_to_close (Any): Keyword-only. The "Skip if closing
-            within" minimum in days, handed through _prepare_entries() to
-            _prepare_candidates(), which resolves and checks it before
-            anything is fetched; None (default) reads
-            BUY_MIN_DAYS_TO_CLOSE_DEFAULT there, False or 0 turns it off.
-
-    Returns:
-        tuple[list[BacktestTrade], pd.DataFrame]: (trades, equity_df).
-            trades is one BacktestTrade per purchase, in entry-date order
-            (empty if none were ever entered). equity_df has columns
-            [date, portfolio_value, daily_return], one row per day from
-            start_date - 1 day (the untouched initial balance) through today,
-            flat at initial_balance if trades is empty. portfolio_value is cash
-            plus open positions at market (see _build_equity_curve), so
-            deploying capital moves it only by the fees.
-
-    Raises:
-        ValueError: Before any fetch, from _prepare_candidates(), when
-            SCHEDULED_RUN cannot place the entry checkpoints (a configuration
-            error), or for a stale-quote limit, volume cap or "Skip if
-            closing within" minimum it refuses.
-        KeyError: Propagates out of the candlestick-fetch pool
-            (_fetch_candles_parallel) if a ticker needed by a candidate pair
-            was not properly excluded by the eligibility prefilter — this is
-            treated as a real defect (a market that should never have reached
-            this stage), not degraded into "no price history".
-
-    Note:
-        Before any network call, _prepare_entries() checks whether [start_date,
-        today] holds at least one entry checkpoint (a SCHEDULED_RUN weekday).
-        If not, no trade can ever be entered regardless of what the fetch would return,
-        so the fetch is skipped entirely, that helper returns None, and this
-        returns the same empty-result shape as the zero-trade path ([], an
-        equity curve flat at initial_balance — for a future start_date, its
-        leading row plus start_date's own) with a WARNING logged.
-    """
-    logging.info("Starting backtest from %s with $%.2f", start_date, initial_balance)
-
-    # The k-independent half: fetch, group, pair and locate each pair's
-    # tradeable Mondays. None means the feasibility pre-check failed.
-    #
-    # The outcome-label census rides out alongside the entries (DR-66b), but
-    # this entry point returns the historical two-tuple and feeds no dashboard,
-    # so it is discarded here — the census has already logged itself.
-    #
-    # No same_event_ladders argument, deliberately: this function takes no
-    # ladder parameter (every existing caller passes none), and omitting the
-    # keyword leaves _prepare_entries' None sentinel to resolve this module's
-    # TIME_SERIES_SAME_EVENT_LADDERS (bound from config at import) at call
-    # time — the value the live finder uses. A harness that wants ladders on or
-    # off here (they follow the switch, on by the 2026-09-26 decision) must patch
-    # backtester.TIME_SERIES_SAME_EVENT_LADDERS, not the config attribute, which
-    # this module never reads; the supported lever is
-    # run_backtest_sweep(same_event_ladders=...), which needs no patching.
-    raw_entries, _ = _prepare_entries(
-        hist_client, live_client, start_date, use_cache, max_horizon_days,
-        fee_multipliers=fee_multipliers,
-        scheduled_close=scheduled_close, stale_quote_max_age=stale_quote_max_age,
-        max_volume_share=max_volume_share, buy_min_days_to_close=buy_min_days_to_close,
-    )
-    if raw_entries is None:
-        # Same empty-result shape the zero-trade path produces, so backtest.py
-        # and generate_dashboard need no special case for this early-exit.
-        return [], _build_equity_curve([], start_date, initial_balance)
-
-    # The k-dependent half, at the config discount: k=None is the "no override"
-    # sentinel the simulation resolves to this module's copy of
-    # TIME_SERIES_INTERVAL_PROB_DISCOUNT, config.py's k, the one this backtest
-    # defaults to
-    point = _simulate_at_discount(raw_entries, start_date, initial_balance, k=None)
-    return point.trades, point.equity_df
 
 
 def _total_return(point: SweepPoint, initial_balance: float) -> float:
@@ -25019,11 +24589,10 @@ def _sweep_from_candidates(
                         for leg in ("mA", "mB")},
         daily=candidates.daily_rebalance)
     # Nothing below reads a candle or the pair list. Releasing both here keeps
-    # the peak at a single-band run's entry-pass peak and, like the
-    # single-band path (whose pair list dies with _prepare_entries' locals),
-    # holds no pair tuple through the simulations: the entry dicts carry the
-    # market records they need (mA/mB) and never a candle, and the records'
-    # quotes keep only small sampled arrays. Only the scalar fields —
+    # the peak at a single-band run's entry-pass peak and holds no pair tuple
+    # through the simulations: the entry dicts carry the market records they
+    # need (mA/mB) and never a candle, and the records' quotes keep only
+    # small sampled arrays. Only the scalar fields —
     # label_coverage, start_date, same_event_ladders, corpus_provenance — are
     # read after this point. The pre-passes' rescan lists are lists of pair
     # tuples too, so they go with them (their entries already live on in
@@ -25048,10 +24617,10 @@ def _sweep_from_candidates(
     _log_interval_calibration(calibration)
 
     # The run's actual result. interval_discount is handed over verbatim —
-    # including the None sentinel — so a no-override run prices identically to
-    # run_backtest(). Announced before it runs, like every swept point below —
-    # its slot used to be unnumbered, so "Sweeping 2/13" was the FIRST counter
-    # a reader saw and slot 1 appeared to be missing (TS-21).
+    # including the None sentinel, which the simulation resolves to this
+    # module's copy of config.py's k. Announced before it runs, like every
+    # swept point below: without this line "Sweeping 2/13" would be the FIRST
+    # counter a reader saw, and slot 1 would appear to be missing (TS-21).
     logging.info("Simulating the primary interval discount: k = %s",
                  "config default" if interval_discount is None
                  else f"{interval_discount:.2f}")
@@ -25480,17 +25049,31 @@ def run_backtest_sweep(
     Replay the time-series pair strategy at one interval discount, or at a grid
     of them — and, optionally, across a grid of time-series spread bands.
 
-    The richer sibling of run_backtest(): same simulation, but it also returns
-    the empirical-discount calibration and, by default, one full re-simulation
-    per discount on config.INTERVAL_DISCOUNT_SWEEP so a report can offer a k
-    selector without a re-run. With band_sweep it additionally crosses every
+    The entry point backtest.py calls for a full run. It fetches the markets
+    settled since start_date, drops those that provably can never enter
+    (_can_ever_enter), groups the rest into potential time-series pairs,
+    fetches the hourly candlesticks of every market in a pair, and finds
+    every entry checkpoint (config.SCHEDULED_RUN's weekly moment) at which
+    each pair passed the entry rules. A simulation then keeps the checkpoints
+    that pass the Kelly gate and walks them in date order with a running cash
+    balance: each trade bets a share of that Monday's portfolio value (cash
+    plus open trades at market) but spends at most the cash left, at most one
+    time-series trade is open per ladder, and each pair trades at most once
+    (a simulation that rebalances, _simulate_at_discount's add_to_held, may
+    add to a pair it still holds). A candidate that settled earlier-YES /
+    later-NO, impossible for a cumulative-deadline pair, is left out and
+    counted in one WARNING.
+
+    Beside that one result (primary) it returns the empirical-discount
+    calibration and, by default, one full re-simulation per discount on
+    config.INTERVAL_DISCOUNT_SWEEP, so a report can offer a k selector
+    without a re-run. With band_sweep it additionally crosses every
     band of config.SPREAD_BAND_SWEEP_FLOORS x SPREAD_BAND_SWEEP_CEILINGS with
     that k grid and simulates the time-series (ladders + cross-event),
     ladder and cross-event populations, a split-half check and an
     excluding-top-event check per cell (on the "all" and "time_series"
-    points) — the backtest-only scenario explorer. run_backtest() remains the
-    two-tuple entry point; this is what backtest.py calls when it needs the
-    sweep payload.
+    points) — the backtest-only scenario explorer. A caller that wants one
+    run alone passes sweep=False and reads primary's trades and equity_df.
 
     It is the composition _prepare_candidates() + _sweep_from_candidates().
     The expensive half runs ONCE: _prepare_candidates() (fetch, prefilter,
@@ -25504,9 +25087,9 @@ def run_backtest_sweep(
 
     The primary point is simulated at the primary band with the caller's
     interval_discount passed through verbatim, sentinel included, so with no
-    override (and the default band) it prices exactly as run_backtest() does
-    (k=None is resolved inside _simulate_at_discount, to this module's copy
-    of TIME_SERIES_INTERVAL_PROB_DISCOUNT).
+    override it prices at config.py's k: k=None is resolved inside
+    _simulate_at_discount, to this module's copy of
+    TIME_SERIES_INTERVAL_PROB_DISCOUNT.
     Its resolved k is then read back off the point and unioned into the sweep
     grid, so the primary is always an EXACT grid member — an
     --interval-discount 0.62 run gets a grid entry at exactly 0.62 rather than
@@ -26403,7 +25986,7 @@ def _build_equity_curve(
     # the day instead (CapSweep's lazy runs pin their eager point's), so a
     # simulation that runs after UTC midnight ends where its sibling did.
     today = datetime.now(UTC).date() if end_date is None else end_date
-    # Floored at 1: a start_date after today (reachable through run_backtest /
+    # Floored at 1: a start_date after today (reachable through
     # run_backtest_sweep, whose Monday-feasibility short-circuit builds an empty
     # curve for whatever window it was handed) makes the raw span zero or
     # negative. The leading row below already keeps the frame from being the

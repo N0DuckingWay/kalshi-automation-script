@@ -2567,7 +2567,7 @@ _TRIM_DAYS = ("first.lone_gap_days if lone and settings.k_by_days is not None "
 
 class TestTimeSeriesKellyParity:
     """The three sizers — strategy._kelly_p / compute_trade, dashboard._kelly_fraction
-    and the backtester (run_backtest -> _simulate_at_discount) — must all price
+    and the backtester (_simulate_at_discount) — must all price
     the time-series probability through config.time_series_profit_prob, so the
     model cannot drift between live sizing, the backtest and the dashboard."""
 
@@ -2774,12 +2774,14 @@ class TestTimeSeriesKellyParity:
             assert spec.kind is spec.KEYWORD_ONLY and spec.default is spec.empty
 
     def test_ast_backtester_prices_through_helper(self):
-        # Pass 1's k-dependent scoring moved into _simulate_at_discount when the
-        # calibration sweep landed. The invariant is unchanged — the backtester
-        # must price time-series through the shared config helper and never
-        # reimplement the formula — so it is pinned as a two-link chain.
+        # The backtester must price time-series through the shared config
+        # helper and never reimplement the formula. A backtest reaches the
+        # pricing in three calls, each pinned here: run_backtest_sweep hands
+        # the candidates to _sweep_from_candidates, which runs every
+        # simulation through _simulate_at_discount, which prices each entry.
         assert _function_calls(backtester, "_simulate_at_discount", "time_series_profit_prob")
-        assert _function_calls(backtester, "run_backtest", "_simulate_at_discount")
+        assert _function_calls(backtester, "_sweep_from_candidates", "_simulate_at_discount")
+        assert _function_calls(backtester, "run_backtest_sweep", "_sweep_from_candidates")
         # ... at the pair's own k on that Monday: the rule live sizing reads
         # (config.pair_interval_discount), at that Monday's settings and the
         # Kalshi category the record was filed under once, by the filing rule
@@ -4603,10 +4605,9 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(backtester, "_books_for", "_cut_levels")
         assert _function_calls(backtester, "sale_ladder", "_cut_levels")
         assert _function_calls(backtester, "_leg_quotes", "_volume_ahead")
-        for caller in ("_prepare_entries", "_sweep_from_candidates"):
-            (value,) = _keyword_values(backtester, caller, "_attach_leg_quotes",
-                                       "volume_share")
-            assert ast.unparse(value) == "candidates.max_volume_share", caller
+        (value,) = _keyword_values(backtester, "_sweep_from_candidates",
+                                   "_attach_leg_quotes", "volume_share")
+        assert ast.unparse(value) == "candidates.max_volume_share"
         assert _function_calls(backtester, "_prepare_candidates", "_resolve_max_volume_share")
         assert _function_calls(backtester, "run_backtest_sweep", "_resolve_max_volume_share")
 
@@ -4662,10 +4663,9 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(backtester, "_prepare_candidates",
                                "_resolve_stale_quote_max_age")
         assert _function_calls(backtester, "run_backtest_sweep", "_resolve_stale_quote_max_age")
-        for caller in ("_prepare_entries", "_sweep_from_candidates"):
-            (value,) = _keyword_values(backtester, caller, "_attach_leg_quotes",
-                                       "stale_max_age")
-            assert ast.unparse(value) == "candidates.stale_quote_max_age", caller
+        (value,) = _keyword_values(backtester, "_sweep_from_candidates",
+                                   "_attach_leg_quotes", "stale_max_age")
+        assert ast.unparse(value) == "candidates.stale_quote_max_age"
         (value,) = _keyword_values(backtester, "_attach_leg_quotes", "_leg_quotes",
                                    "stale_max_age")
         assert ast.unparse(value) == "stale_max_age"
@@ -4675,7 +4675,8 @@ class TestTimeSeriesKellyParity:
         # writer, _attach_leg_quotes, puts on each entry record under
         # "leg_quotes", which Pass 1b alone reads (into BacktestTrade.marks):
         # the key is spelled only in those two functions, anywhere in the
-        # package. Both callers that release candles call the writer first.
+        # package. The caller that releases the candles
+        # (_sweep_from_candidates) calls the writer first.
         import importlib
         import pkgutil
 
@@ -4691,7 +4692,6 @@ class TestTimeSeriesKellyParity:
         writer = ("kalshi_betting.backtester", "_attach_leg_quotes")
         reader = ("kalshi_betting.backtester", "_simulate_at_discount")
         assert homes == {writer, reader}
-        assert _function_calls(backtester, "_prepare_entries", "_attach_leg_quotes")
         assert _function_calls(backtester, "_sweep_from_candidates", "_attach_leg_quotes")
         # One quote read at a checkpoint (_leg_mark, for _open_value and
         # _open_leg_stake) and one day-end path (_open_value_path): a quote is
@@ -5402,9 +5402,8 @@ class TestTimeSeriesKellyParity:
         assert len(own_bids(historical)) == 2
         assert _function_calls(historical, "candle_sale_bids", "usable_candle_ask")
         assert _function_calls(historical, "bid_before", "candle_sale_bids")
-        # The NO ask's ceiling has one value, config's, which historical and
-        # the backtester both import
-        assert backtester._CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
+        # The NO ask's ceiling has one value, config's, which historical
+        # imports; the backtester reads it only through usable_candle_ask
         assert historical.CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
 
     def test_ast_the_price_paid_and_the_book_each_have_one_reader(self):

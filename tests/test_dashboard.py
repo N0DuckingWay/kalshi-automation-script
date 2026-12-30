@@ -120,6 +120,7 @@ from . import dashboard_chunks_golden, dashboard_golden
 from . import model_results_fixture as _mfx
 from . import test_backtester as _tb
 from .conftest import (
+    label_coverage_of,
     make_k_by_days,
     make_k_table,
     make_model_pin,
@@ -836,7 +837,7 @@ class TestDeadlinePhrasingIsRendered:
         return cumulative + snapshot + unknown
 
     def test_from_census_states_each_bucket_with_the_right_label(self):
-        coverage = backtester._log_outcome_label_coverage(self._corpus())
+        coverage = label_coverage_of(self._corpus())
         html = dashboard._deadline_phrasing_html(coverage)
         assert "3 of 10 eligible markets are worded as a cumulative" in html
         assert "2 are snapshots" in html
@@ -17743,7 +17744,7 @@ def _cl_check_runs(data: dict, chunks: dict, family) -> int:
                 if not tier_floors and not data["tier_binds"][bi]:
                     assert data[key][ci][bi] == data["grid_close"][ci][bi]
                     continue
-                cell = family.cell(days, _CL_BANDS[bi], _CL_KS[ki], tier_floors=tier_floors)
+                cell = family.sweep(days, tier_floors=tier_floors).cell(_CL_BANDS[bi], _CL_KS[ki])
                 _cl_same(chunks[cid], cell[data["caps"][capi]["value"]]["all"])
                 checked += 1
     return checked
@@ -17793,7 +17794,7 @@ class TestCloseData:
             **sweep.close_sweep.end_dates, (_KC_B1, 0.6, "all"): late})
         sweep = dataclasses.replace(sweep, close_sweep=family)
         last = pd.Timestamp(_CL_END)
-        uncut = family.cell(0, _KC_B1, 0.6)[0.2]["all"].equity_df
+        uncut = family.sweep(0).cell(_KC_B1, 0.6)[0.2]["all"].equity_df
         assert pd.Timestamp(uncut["date"].iloc[-1]) == pd.Timestamp(late)
         handed: list = []
         real = dashboard._ChunkVisitor.close
@@ -17807,7 +17808,7 @@ class TestCloseData:
         # The chunk each choice's grid names at that cell is the family's run
         # there, cut to that day
         for ci, days in enumerate(data["close"]):
-            cut = dashboard._cut_to_axis(family.cell(days, _KC_B1, 0.6), last)
+            cut = dashboard._cut_to_axis(family.sweep(days).cell(_KC_B1, 0.6), last)
             for capi, cap in enumerate(data["caps"]):
                 _cl_same(chunks[data["grid_close"][ci][1][0][capi]], cut[cap["value"]]["all"])
         # ... and so is every curve a choice's chunk is packed from (the
@@ -18523,7 +18524,7 @@ class TestCloseScript:
         at = {days: [c for c in cells if c[0] == f"on {days} 0 1 1"][0][-1]
               for days in data["close"]}
         assert len({at[0], at[14], data["grid"][0][1][1]}) == 3
-        family = sweep.close_sweep.cell(14, _CL_BANDS[0], _CL_KS[1])[0.2]["all"]
+        family = sweep.close_sweep.sweep(14).cell(_CL_BANDS[0], _CL_KS[1])[0.2]["all"]
         kpis = dashboard._performance_kpis(family.equity_df, family.trades, 1000.0)
         drawn = snaps["on 14 0 1 1"]["text"]
         assert {name: drawn[f"kpi-{name}"] for name, *_ in kpis} == {

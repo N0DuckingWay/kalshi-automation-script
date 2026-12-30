@@ -2721,8 +2721,8 @@ class TestRefreshPairData:
 
 
 class TestSummaryBlock:
-    """A default run's summary block is unchanged: it reports the PRIMARY
-    point, exactly as the plain run_backtest() path used to."""
+    """A run's summary block reports the sweep's PRIMARY point: the run at the
+    settings it was started with, never another cell of the grid."""
 
     def test_summary_reports_the_primary_point(self, cli, monkeypatch, caplog):
         cli["result"] = _sweep(n_trades=2)
@@ -3788,8 +3788,8 @@ class TestRebuildFromTheSavedSweep:
         assert loaded.close_sweep.days == swept.close_sweep.days == (3, 7, 14)
         band, k = swept.close_sweep.bands[0], swept.close_sweep.ks[0]
         for days in swept.close_sweep.days:
-            mine = swept.close_sweep.cell(days, band, k)
-            theirs = loaded.close_sweep.cell(days, band, k)
+            mine = swept.close_sweep.sweep(days).cell(band, k)
+            theirs = loaded.close_sweep.sweep(days).cell(band, k)
             assert list(mine) == list(theirs) == list(swept.close_sweep.caps)
             for cap, by_pop in mine.items():
                 assert ([dataclasses.astuple(t) for t in by_pop["all"].trades]

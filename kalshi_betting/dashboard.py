@@ -2812,13 +2812,12 @@ def _label_coverage_html(coverage: OutcomeLabelCoverage | None) -> str:
     Render the outcome-label census as a line, or as a banner when it is low.
 
     The figure this prints is the one backtester's outcome-label census
-    already logged (backtester._report_outcome_label_coverage(), which
-    _log_outcome_label_coverage() and _prepare_candidates both report through)
-    — the SAME measurement from the same single pass over the same corpus,
-    carried through BacktestSweep.label_coverage — so the page and
-    the log can never report two different numbers. The below-floor verdict is
-    likewise the carried one, never re-derived here: the constant is imported
-    only to PRINT where the floor sits.
+    already logged (backtester._report_outcome_label_coverage()) — the SAME
+    measurement from the same single pass over the same corpus, carried
+    through BacktestSweep.label_coverage — so the page and the log can never
+    report two different numbers. The below-floor verdict is likewise the
+    carried one, never re-derived here: the constant is imported only to PRINT
+    where the floor sits.
 
     Rendered even when coverage is healthy (DR-66b). Absence of a warning must
     not be the only signal a run was clean, because that is indistinguishable
@@ -3433,8 +3432,7 @@ def _section_interval_discount(
         sweep (BacktestSweep | None): The sweep payload from
             backtester.run_backtest_sweep(). None (or a sweep with no points)
             renders the same short placeholder every other builder emits for
-            empty input — the case where the caller ran the plain
-            run_backtest() path and has no sweep to show.
+            empty input — the case where the caller has no sweep to show.
         kd (dict | None): The section's data for every k and size cap the
             filter bar offers, at the primary band (_KdVisitor.payload, with
             its "dates", which the section draws its curve on — the base
@@ -24352,8 +24350,8 @@ def generate_dashboard(
 
     Args:
         trades (list[BacktestTrade]): Completed backtest trades from
-            run_backtest() (or run_backtest_sweep()'s primary point). May be
-            empty, in which case all charts show placeholder messages.
+            run_backtest_sweep()'s primary point. May be empty, in which
+            case all charts show placeholder messages.
         equity_df (pd.DataFrame): Daily equity curve DataFrame with columns
             [date, portfolio_value, daily_return], produced by _build_equity_curve().
             Its dates are the page's axis: every other scenario's curve is

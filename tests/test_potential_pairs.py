@@ -78,6 +78,8 @@ import pytest
 
 from kalshi_betting import backtester, config, historical, market_details, pair_db, scanner
 
+from .conftest import label_coverage_of
+
 # A Thursday: the first entry checkpoint after it is Monday 5 January 2026
 _START = date(2026, 1, 1)
 _HOUR = 3_600
@@ -865,7 +867,7 @@ class TestTheBacktestIsUnchanged:
                 for (mA, mB, canon, key), _kind in candidates.all_pairs] == [
             (mA["ticker"], mB["ticker"], canon, key) for mA, mB, canon, key in expected]
         assert {kind for _p, kind in candidates.all_pairs} == {"time_series"}
-        assert candidates.label_coverage == backtester._log_outcome_label_coverage(eligible)
+        assert candidates.label_coverage == label_coverage_of(eligible)
         messages = caplog.messages
         grouped = sum(len(v) for v in groups.values())
         assert (f"Groups of two or more markets: {len(groups)} time-series ({grouped} "

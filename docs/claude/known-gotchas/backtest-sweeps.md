@@ -108,7 +108,7 @@ When fewer than half the markets carry an outcome label, different strikes are t
 - **A healthy run shows the figure too.** A missing warning must never be the only sign, because it looks the same as a missing check.
 - **The verdict is the carried `below_floor` flag.** Never work it out again, or the log's WARNING and the page's banner could disagree. The limit is `config.BACKTEST_OUTCOME_LABEL_WARN_FRACTION`, 50%.
 - **Below the limit:** a red line at the top, a red banner in the Interval Discount section, and a changed color and label on the `k̂` cards, so a screenshot of the cards alone still carries the caveat.
-- **`_prepare_entries` returns two values** (DR-66b): the entries and the label counts. Unpack them. When the window holds no Monday the first is `None`, and a caller that tests the pair itself would miss that and simulate a tuple.
+- **The counts travel with the pairs found** (DR-66b), as `label_coverage` on what `backtester._prepare_candidates` returns. When the window holds no Monday that function returns `None`: nothing was downloaded or counted, and the page says "not measured for this run". Test for `None` before reading anything off it.
 
 ## What makes two runs comparable
 
@@ -156,7 +156,7 @@ The band sweep simulates 36 spread bands (`config.SPREAD_BAND_SWEEP_FLOORS` by `
 - **Four populations per cell:** all, time-series, ladders (both markets in one event) and cross-event. Each is its own simulation from the starting balance, not a slice. "All" and "time-series" hold the same pairs today, because the backtest buys nothing else.
 - **`_simulate_at_discount` refuses a population name it does not know,** so a typing error cannot mislabel a run.
 - **Memory:** a kept curve takes about 138 KB over 2,460 days. A band sweep from 2020-01-01 kept 1,872 curves, about 258 MB, and the runs with tier floors off added 936, about 129 MB (measured 2026-09-23 and 2026-09-26). It grows with the days in the window, not with the pairs.
-- **In a test,** patch `backtester._prepare_candidates` for `run_backtest_sweep` and `_prepare_entries` for `run_backtest`. Pass `same_event_ladders=` as an argument, because patching `config.TIME_SERIES_SAME_EVENT_LADDERS` changes nothing in `backtester`.
+- **In a test,** patch `backtester._prepare_candidates` to run `run_backtest_sweep` on made-up pairs. Pass `same_event_ladders=` as an argument, because patching `config.TIME_SERIES_SAME_EVENT_LADDERS` changes nothing in `backtester`.
 
 ## The split-half and top-event checks
 
@@ -227,7 +227,7 @@ The run applies one "Skip if closing within" choice to everything, 7 days unless
 - **The choice is an argument (`_close_days`), never a field of `_Candidates`,** so the pair search and the price download stay as the run set them. Only the named callers may pass it (`tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_only_the_other_choices_and_per_category_k_name_a_close_choice`).
 - **Off is 0 in every key, never `None`.** A choice must be a whole number of days, 0 or more, with no repeat. `_resolve_close_choices` refuses anything else before the download. It reads `backtester`'s name, so a test patches that one.
 - **Every cell ends on its eager twin's last day.** `CloseSweep.sweep` refuses a cell with no such day, because a plain `CapSweep` would quietly end it on the day it is read.
-- **Known limit:** `CloseSweep.cell` refuses a `k` off the grid, but a plain `CapSweep` taken from `sweep()` does not. Such a cell ends on today.
+- **Known limit:** nothing refuses a `k` off the grid. `CloseSweep.sweep` takes no `k`, and the plain `CapSweep` it returns does not check one, so such a cell ends on today.
 - **Not measured:** the disk space and time these choices add to a full page.
 
 **On the page:**

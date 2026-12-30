@@ -289,7 +289,6 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 **Look first at:**
 
 - `run_backtest_sweep`: the whole replay, as `backtest.py` calls it. It gives a `BacktestSweep`
-- `run_backtest`: one run at one setting
 - `potential_pairs`: the pair database's list of pairs, and its downloads (hourly prices, one-minute prices, trades)
 - `_prepare_candidates`: downloads the data and finds the pairs, once for every setting
 - `_search_settled_pairs` and `_extract_pairs`: the pair search. `potential_pairs` shares it for the pair database

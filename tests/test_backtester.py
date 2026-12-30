@@ -57,7 +57,6 @@ from kalshi_betting.backtester import (
     _parse_iso_datetime,
     _project_candles,
     _settlement_receipt,
-    run_backtest,
     run_backtest_sweep,
 )
 from kalshi_betting.config import (
@@ -84,6 +83,7 @@ from kalshi_betting.strategy import compute_trade
 
 from .conftest import (
     apply_pre_toggle_defaults,
+    label_coverage_of,
     make_k_by_days,
     make_k_table,
     make_model_pin,
@@ -113,6 +113,86 @@ def _md(ticker, event_ticker, title="", subtitle="", event_title=""):
         "title": title,
         "subtitle": subtitle,
     }
+
+
+def _one_run(**kwargs):
+    """
+    Run one backtest at the backtester's own k, with none of the sweeps.
+
+    Args:
+        **kwargs: run_backtest_sweep's arguments, `sweep` aside.
+
+    Returns:
+        tuple[list[BacktestTrade], pd.DataFrame]: The run's trades and its
+            equity curve (the sweep's primary point).
+    """
+    point = run_backtest_sweep(sweep=False, **kwargs).primary
+    return point.trades, point.equity_df
+
+
+def _prepared_entries(hist_client, live_client, start_date, use_cache=True,
+                      max_horizon_days=None, same_event_ladders=None, *, depth_model=None,
+                      **kwargs):
+    """
+    The entries _simulate_at_discount trades, found by one pass at the default spread band.
+
+    Takes the steps a backtest takes before its first simulation:
+    _prepare_candidates, one _entries_for_band pass, and _attach_leg_quotes,
+    which writes on each record the prices that value its trades.
+
+    Args:
+        hist_client: Client for the historical endpoints (a mock).
+        live_client: Client for the live endpoints (a mock).
+        start_date (date): The backtest's first date.
+        use_cache (bool): Handed to _prepare_candidates.
+        max_horizon_days (int | None): Handed to _prepare_candidates.
+        same_event_ladders (bool | None): Handed to _prepare_candidates.
+        depth_model (DepthModel | None): Keyword-only. The depth model the
+            quotes carry; None fills every trade at the top of the book.
+        **kwargs: _prepare_candidates' other keyword arguments.
+
+    Returns:
+        tuple[list[dict] | None, OutcomeLabelCoverage | None]: The entry
+            records, in scan order, and the outcome-label counts. Both are
+            None if the window holds no entry checkpoint.
+    """
+    found = backtester._prepare_candidates(hist_client, live_client, start_date, use_cache,
+                                           max_horizon_days,
+                                           same_event_ladders=same_event_ladders, **kwargs)
+    if found is None:
+        return None, None
+    entries = backtester._entries_for_band(found, spread_band=None)
+    backtester._attach_leg_quotes(entries, found.candles_by_ticker, found.start_date,
+                                  depth_model, stale_max_age=found.stale_quote_max_age,
+                                  volume_share=found.max_volume_share)
+    return entries, found.label_coverage
+
+
+def _candle_at_or_before(candles: list[dict], ts: int) -> dict | None:
+    """
+    Find a market's most recent candle at or before one moment, by a walk from its first candle.
+
+    The known-right answer for backtester._candles_at_or_before, which looks
+    up many moments in one pass (TestCandlesAtOrBefore), and for the samples
+    LegQuotes keeps (TestLegQuotes).
+
+    Args:
+        candles (list[dict]): Candle dicts, each with a "ts" key (Unix
+            seconds, the end of its hour), in time order.
+        ts (int): The moment to look up, in Unix seconds.
+
+    Returns:
+        dict | None: The last candle whose "ts" is at or before the moment.
+            Returns None if there is none.
+    """
+    result = None
+    for c in candles:
+        if c["ts"] <= ts:
+            result = c
+        else:
+            # Candles are sorted ascending, so once we exceed ts we can stop
+            break
+    return result
 
 
 class TestPairKey:
@@ -927,8 +1007,7 @@ class TestFeeMultipliersReachPrepareCandidates:
         assert seen == [passed] and (passed is None or seen[0] is passed)
 
     def test_the_multipliers_are_keyword_only_everywhere(self):
-        for func in (backtester._prepare_candidates, backtester._prepare_entries,
-                     run_backtest, run_backtest_sweep):
+        for func in (backtester._prepare_candidates, run_backtest_sweep):
             param = inspect.signature(func).parameters["fee_multipliers"]
             assert param.kind is inspect.Parameter.KEYWORD_ONLY, func.__name__
             assert param.default is None, func.__name__
@@ -1830,7 +1909,7 @@ class TestRunBacktestPnL:
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
 
-        trades, equity = run_backtest(
+        trades, equity = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -1958,7 +2037,7 @@ class TestKellyShrinkParity:
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
 
-        trades, _ = run_backtest(
+        trades, _ = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -2003,7 +2082,7 @@ class TestKellyShrinkParity:
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
 
-        trades, _ = run_backtest(
+        trades, _ = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -2060,7 +2139,7 @@ class TestRunBacktestMalformedTimestamps:
                             lambda _c, ticker, *a, **k: fetched.append(ticker) or [])
 
         with caplog.at_level(logging.INFO):
-            trades, equity = run_backtest(
+            trades, equity = _one_run(
                 hist_client=MagicMock(), live_client=MagicMock(),
                 start_date=date(2026, 1, 1), initial_balance=1000.0,
             )
@@ -2156,7 +2235,7 @@ class TestActiveTickerRelease:
                             lambda *a, **k: self._markets(tx_settlement))
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-        trades, _ = run_backtest(
+        trades, _ = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -3569,7 +3648,7 @@ class TestRunBacktestEndToEndWithPrefilter:
 
         monkeypatch.setattr(backtester, "fetch_candlesticks", _fetch_candles)
 
-        trades, equity = run_backtest(
+        trades, equity = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -3585,7 +3664,7 @@ class TestRunBacktestEndToEndWithPrefilter:
         # equality compares every field but its quotes and its report-only ones)
         monkeypatch.setattr(backtester, "fetch_all_settled_markets",
                             lambda *a, **k: valid_markets)
-        alone, _ = run_backtest(
+        alone, _ = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -3595,8 +3674,8 @@ class TestRunBacktestEndToEndWithPrefilter:
 class TestExtractPairsPerformanceSmoke:
     """Performance regression guard for the windowed time-series sweep.
 
-    Scoped to _extract_pairs directly rather than the full run_backtest
-    pipeline: grouping (_group_by_normalized_title) is already a single
+    Scoped to _extract_pairs directly rather than a whole backtest:
+    grouping (_group_by_normalized_title) is already a single
     O(n) pass over the market list, so it was never the
     bottleneck — _extract_pairs' pairwise enumeration is the O(n^2) risk this
     whole change exists to fix, so it's the meaningful unit to time here.
@@ -4301,9 +4380,9 @@ class TestFetchCandlesParallel:
         assert self._volume_summaries(caplog) == []
 
     def test_run_backtest_surfaces_worker_exception(self, monkeypatch):
-        # Same guarantee end-to-end: the three existing run_backtest fixtures
-        # rely on an unknown ticker raising KeyError out of the whole run as a
-        # prefilter regression guard, so the pool must stay transparent there.
+        # Same guarantee end-to-end: this file's whole-run fixtures rely on an
+        # unknown ticker raising KeyError out of the whole run as a prefilter
+        # regression guard, so the pool must stay transparent there.
         # The fixture is one time-series pair, so both legs' candles are asked for.
         markets = _time_series_markets()
         monkeypatch.setattr(backtester, "fetch_all_settled_markets",
@@ -4312,8 +4391,8 @@ class TestFetchCandlesParallel:
                             lambda _c, ticker, *a, **k: {}[ticker])
 
         with pytest.raises(KeyError):
-            run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                         start_date=date(2026, 1, 1), initial_balance=1000.0)
+            _one_run(hist_client=MagicMock(), live_client=MagicMock(),
+                     start_date=date(2026, 1, 1), initial_balance=1000.0)
 
 
 class TestCandleEndpointRouting:
@@ -4477,7 +4556,7 @@ class TestPrepareEntriesMemoryInstrumentation:
                             lambda *a, **k: self._markets())
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-        return run_backtest(
+        return _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=10_000.0,
         )
@@ -4607,7 +4686,7 @@ class TestPrepareEntriesMemoryInstrumentation:
                             lambda _c, ticker, *a, **k: candles.get(ticker, []))
         monkeypatch.setattr(backtester, "_fetch_candles_parallel", _spy)
         with caplog.at_level("INFO"):
-            trades, _ = run_backtest(
+            trades, _ = _one_run(
                 hist_client=MagicMock(), live_client=MagicMock(),
                 start_date=date(2026, 1, 1), initial_balance=10_000.0)
 
@@ -4661,7 +4740,7 @@ class TestOutcomeLabelCoverageCensus:
 
     def test_warning_fires_on_a_label_less_market_list(self, caplog):
         with caplog.at_level("INFO"):
-            backtester._log_outcome_label_coverage(self._unlabelled(100))
+            label_coverage_of(self._unlabelled(100))
         warnings = self._census_records(caplog, "WARNING")
         assert len(warnings) == 1
         # The consequence: which key degrades, and that the headline numbers
@@ -4682,7 +4761,7 @@ class TestOutcomeLabelCoverageCensus:
         capped. Warning on it would fire every run."""
         markets = [m | {"event_title": ""} for m in self._labelled(100)]
         with caplog.at_level("INFO"):
-            backtester._log_outcome_label_coverage(markets)
+            label_coverage_of(markets)
         assert self._census_records(caplog, "WARNING") == []
         assert "event_title on 0 (0.00%)" in self._census_records(caplog, "INFO")[0]
 
@@ -4692,7 +4771,7 @@ class TestOutcomeLabelCoverageCensus:
         no records at all. One INFO line still goes out, so the census line's
         absence always means the helper did not run."""
         with caplog.at_level("INFO"):
-            backtester._log_outcome_label_coverage([])
+            label_coverage_of([])
         assert self._census_records(caplog, "WARNING") == []
         info = self._census_records(caplog, "INFO")
         assert info == ["Outcome-label coverage: no eligible markets to census"]
@@ -4702,8 +4781,7 @@ class TestOutcomeLabelCoverageCensus:
         # run (TS-07). Every numeric token here is this call's own count, a
         # percentage derived from it, or the configured floor.
         with caplog.at_level("INFO"):
-            backtester._log_outcome_label_coverage(
-                self._labelled(1) + self._unlabelled(3))
+            label_coverage_of(self._labelled(1) + self._unlabelled(3))
         info = self._census_records(caplog, "INFO")[0]
         warning = self._census_records(caplog, "WARNING")[0]
         assert re.findall(r"\d+(?:\.\d+)?", info) == [
@@ -4744,7 +4822,7 @@ class TestOutcomeLabelCoverageCensus:
                             lambda *a, **k: self._markets())
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-        return run_backtest(
+        return _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=10_000.0,
         )
@@ -4759,9 +4837,9 @@ class TestOutcomeLabelCoverageCensus:
 
 
 class TestOutcomeLabelCoverageIsCarried:
-    """DR-66b: the census must also cross out of _prepare_entries, because that
-    is the only scope the market records it censused are held in (the corpus,
-    and since SS-1 the groupable subset), and their lifetime must not be
+    """DR-66b: the census must also cross out of _prepare_candidates, because
+    its pair search is the only scope the market records it censused are held
+    in (the corpus and the groupable subset), and their lifetime must not be
     extended (TS-07).
 
     The carrier is a RETURN VALUE rather than an optional sink precisely
@@ -4781,7 +4859,7 @@ class TestOutcomeLabelCoverageIsCarried:
         unknown = [{"title": "Q"} for _ in range(5)]
         markets = cumulative + snapshot + unknown
         with caplog.at_level("INFO"):
-            coverage = backtester._log_outcome_label_coverage(markets)
+            coverage = label_coverage_of(markets)
 
         assert coverage.total == 10
         assert coverage.with_subtitle == 3
@@ -4822,12 +4900,9 @@ class TestOutcomeLabelCoverageIsCarried:
         floor = backtester.BACKTEST_OUTCOME_LABEL_WARN_FRACTION
         assert floor == 0.50
         # One market either side of the floor, and exactly on it.
-        low = backtester._log_outcome_label_coverage(
-            [{"subtitle": "Y"}] * 49 + [{}] * 51)
-        exact = backtester._log_outcome_label_coverage(
-            [{"subtitle": "Y"}] * 50 + [{}] * 50)
-        high = backtester._log_outcome_label_coverage(
-            [{"subtitle": "Y"}] * 51 + [{}] * 49)
+        low = label_coverage_of([{"subtitle": "Y"}] * 49 + [{}] * 51)
+        exact = label_coverage_of([{"subtitle": "Y"}] * 50 + [{}] * 50)
+        high = label_coverage_of([{"subtitle": "Y"}] * 51 + [{}] * 49)
         assert low.below_floor is True
         # Strictly below: a run sitting exactly on the floor is not warned on,
         # matching the `<` the WARNING branches on.
@@ -4835,7 +4910,7 @@ class TestOutcomeLabelCoverageIsCarried:
         assert high.below_floor is False
 
     def test_an_empty_corpus_reports_undefined_not_zero(self):
-        coverage = backtester._log_outcome_label_coverage([])
+        coverage = label_coverage_of([])
         assert coverage.total == 0
         # None, not 0.0 — the fraction is undefined on an empty corpus, and a
         # 0.0 here would render as "0% coverage" and warn.
@@ -4905,7 +4980,7 @@ class TestCorpusProvenanceIsCarried:
 
 class TestRunBacktestFeasibilityPreCheck:
     """No entry checkpoint in the window (no Monday, on the shipped schedule)
-    means no trade can enter, so run_backtest must skip the fetch entirely.
+    means no trade can enter, so the backtest must skip the fetch entirely.
 
     `backtester.datetime` (not the stdlib one) is patched with a thin subclass
     whose `.now(tz)` is frozen, since backtester.py imports `datetime` by name
@@ -4944,7 +5019,7 @@ class TestRunBacktestFeasibilityPreCheck:
         self._fetch_should_not_be_called(monkeypatch)
 
         with caplog.at_level("WARNING"):
-            trades, equity = run_backtest(
+            trades, equity = _one_run(
                 hist_client=MagicMock(), live_client=MagicMock(),
                 start_date=start, initial_balance=500.0,
             )
@@ -5355,7 +5430,7 @@ class TestCheckpointOpeningBalanceSizing:
         # pair's $190.00 of contracts.
         self._patch(monkeypatch)
 
-        trades, _ = run_backtest(
+        trades, _ = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -5397,7 +5472,7 @@ class TestCheckpointOpeningBalanceSizing:
         monkeypatch.setattr(backtester, "BUDGET_FRACTION", 0.60)
         self._patch(monkeypatch)
 
-        trades, _ = run_backtest(
+        trades, _ = _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=1000.0,
         )
@@ -5418,7 +5493,7 @@ class TestCheckpointOpeningBalanceSizing:
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestRunBacktestTimeSeriesFlow:
-    """End-to-end flow of a time-series pair through run_backtest.
+    """End-to-end flow of a time-series pair through a whole backtest.
 
     Figures are at pre_toggle_defaults' k 0.75 and 20% cap for every pair.
 
@@ -5474,7 +5549,7 @@ class TestRunBacktestTimeSeriesFlow:
                             lambda *a, **k: markets)
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-        return run_backtest(
+        return _one_run(
             hist_client=MagicMock(), live_client=MagicMock(),
             start_date=date(2026, 1, 1), initial_balance=10_000.0,
         )
@@ -5482,7 +5557,7 @@ class TestRunBacktestTimeSeriesFlow:
     @staticmethod
     def _expected_kelly(pA, nB, pB, nA=None):
         # p - (1 - p)/b computed from the config helpers, so this pins the
-        # model THROUGH run_backtest rather than a hardcoded number. b's
+        # model THROUGH a whole backtest rather than a hardcoded number. b's
         # denominator carries the fee: the losing cell loses cost + fees, so
         # that is the capital actually at risk (DR-62). p reads the four
         # quotes' mid spread (DR-78), EA's NO ask defaulting to 1 - pA
@@ -5553,8 +5628,7 @@ class TestRunBacktestTimeSeriesFlow:
                             lambda *a, **k: markets)
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-        entries, _ = backtester._prepare_entries(MagicMock(), MagicMock(), date(2026, 1, 1),
-                                                 True, None)
+        entries, _ = _prepared_entries(MagicMock(), MagicMock(), date(2026, 1, 1), True, None)
         assert len(entries) == 1
 
         def premise_lines(**kw):
@@ -5595,9 +5669,9 @@ class TestRunBacktestTimeSeriesFlow:
     def _prepared(self, monkeypatch, result_a, result_b, eb_yes=None, eb_no=None):
         # _run installs the fixture's fetch monkeypatches and leaves them in
         # force, so the prologue below replays exactly the same markets and
-        # candles run_backtest just consumed.
+        # candles that run just consumed.
         self._run(monkeypatch, result_a, result_b, eb_yes=eb_yes, eb_no=eb_no)
-        raw_entries, _coverage = backtester._prepare_entries(
+        raw_entries, _coverage = _prepared_entries(
             MagicMock(), MagicMock(), date(2026, 1, 1), True, None
         )
         return raw_entries
@@ -5626,7 +5700,7 @@ class TestRunBacktestTimeSeriesFlow:
 def _cal_entry(gap_days, pA, pB, result_a, result_b, pair_type="time_series",
                event_ticker=None, *, nA=None, nB=None, settled_a=None, settled_b=None,
                entry_date=date(2026, 1, 5)):
-    """Build one _prepare_entries record shaped as _interval_calibration reads it.
+    """Build one entry record shaped as _interval_calibration reads it.
 
     event_ticker, when given, is market A's event ticker; by default mA carries
     no event_ticker key at all, the shape every older fixture here uses. nA and
@@ -5906,7 +5980,7 @@ class TestCalibrationObservationsAreCarried:
         # cross-event time-series entry, both traded.
         golden = TestPrepareEntriesGolden()
         golden._patch(monkeypatch)
-        entries, _ = backtester._prepare_entries(
+        entries, _ = _prepared_entries(
             MagicMock(), MagicMock(), golden._START, True, None,
             same_event_ladders=True,
         )
@@ -6011,7 +6085,7 @@ class TestCalibrationObservationDates:
         monkeypatch.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: golden._CANDLES[ticker])
-        entries, _ = backtester._prepare_entries(
+        entries, _ = _prepared_entries(
             MagicMock(), MagicMock(), golden._START, True, None, same_event_ladders=True)
         observations = _interval_calibration(entries).observations
         first_monday = {r["entry"]["mA"]["event_ticker"]: r["entry"]["entry_date"]
@@ -6691,19 +6765,6 @@ class TestRunBacktestSweep:
         assert result.primary.k == backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT
         assert len(result.primary.trades) == 1
 
-    def test_primary_reproduces_run_backtest(self, monkeypatch):
-        # The whole blast-radius promise: run_backtest is unchanged, and the
-        # sweep's primary is the same simulation by a different door.
-        self._patch(monkeypatch)
-        trades, equity = run_backtest(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=self._START, initial_balance=10_000.0,
-        )
-        result = self._sweep(monkeypatch, sweep=False)
-        assert [astuple(t) for t in result.primary.trades] == [
-            astuple(t) for t in trades]
-        pd.testing.assert_frame_equal(result.primary.equity_df, equity)
-
     def test_preparation_and_calibration_run_once(self, monkeypatch):
         # The expensive, network-bound half must not be repeated per discount;
         # the calibration must not either, because it is k-independent.
@@ -6971,7 +7032,7 @@ class TestFeasibilityWindowIsMeasuredInUTC:
         reached = []
         monkeypatch.setattr(backtester, "fetch_all_settled_markets",
                             lambda *a, **k: reached.append(True) or [])
-        out, coverage = backtester._prepare_entries(
+        out, coverage = _prepared_entries(
             MagicMock(), MagicMock(), self._START, False, None,
         )
         assert reached == [True]
@@ -6991,9 +7052,9 @@ class TestPrepareEntriesGolden:
     band, run one after the other, must produce EXACTLY the rows below.
 
     The expected rows are the time-series rows of LITERALS captured by
-    running main's _prepare_entries (fe0a758, before the split existed) over
-    this fixture — not re-derived from the code under test, which would make
-    the check tautological. The fixture is the TestRunBacktestSweep EA/EB
+    running the code of commit fe0a758, where both steps were one function,
+    over this fixture — not re-derived from the code under test, which would
+    make the check tautological. The fixture is the TestRunBacktestSweep EA/EB
     time-series pair; a same-event ladder whose rungs close at one instant
     (so the stated gap, not close_time, orders the legs and picks the 0.30
     tier — Monday 1's 0.25 spread would clear the 0.15 tier a close gap of 0
@@ -7131,7 +7192,7 @@ class TestPrepareEntriesGolden:
 
     def _prepare(self, monkeypatch, ladders):
         self._patch(monkeypatch)
-        return backtester._prepare_entries(
+        return _prepared_entries(
             MagicMock(), MagicMock(), self._START, True, None,
             same_event_ladders=ladders,
         )
@@ -7485,9 +7546,9 @@ class TestFindEntryRecordsEveryQualifyingMonday:
 
 class TestCandlesAtOrBefore:
     """_candles_at_or_before finds a market's latest candle at or before every
-    Monday of a window in one pass. These tests check that it gives
-    _candle_at_or_before's answer every time, and that it reads each candle
-    about once."""
+    Monday of a window in one pass. These tests check that it gives the plain
+    walk's answer every time (_candle_at_or_before, above), and that it reads
+    each candle about once."""
 
     @staticmethod
     def _candles(rng: random.Random, shape: str) -> list[dict]:
@@ -7516,7 +7577,7 @@ class TestCandlesAtOrBefore:
                 # ... and in any order: a target below its predecessor rescans
                 rng.shuffle(targets)
             got = backtester._candles_at_or_before(candles, targets)
-            want = [backtester._candle_at_or_before(candles, ts) for ts in targets]
+            want = [_candle_at_or_before(candles, ts) for ts in targets]
             assert len(got) == len(want) == len(targets)
             # The candle objects themselves, or both None
             assert all(g is w for g, w in zip(got, want, strict=True)), (candles, targets)
@@ -9315,9 +9376,9 @@ class TestAddToHeldCapParity:
 
 
 class TestPrepareCandidates:
-    """_prepare_candidates is everything _prepare_entries did through the
-    candlestick fetch, and carries the inputs the entry pass must share with
-    pair extraction (the DR-73c agreement rule)."""
+    """_prepare_candidates runs everything through the candlestick fetch, and
+    carries the inputs the entry pass must share with pair extraction (the
+    DR-73c agreement rule)."""
 
     @pytest.mark.parametrize("ladders", [None, True, False])
     def test_it_carries_start_horizon_and_the_unresolved_ladder_flag(
@@ -9635,7 +9696,7 @@ class TestGroupableSubset:
 
         expected = self._reference_pairs(eligible, ladders)
         assert _pair_shape(c.all_pairs) == _pair_shape(expected)
-        assert c.label_coverage == backtester._log_outcome_label_coverage(eligible)
+        assert c.label_coverage == label_coverage_of(eligible)
         # Not vacuous: real pairs, every one a time-series pair, and the
         # ladder with ladders on.
         assert len(c.all_pairs) >= 10
@@ -9657,7 +9718,7 @@ class TestGroupableSubset:
         with caplog.at_level("INFO"):
             c = self._prepare()
         assert _pair_shape(c.all_pairs) == _pair_shape(expected)
-        assert c.label_coverage == backtester._log_outcome_label_coverage(eligible)
+        assert c.label_coverage == label_coverage_of(eligible)
         # Every eligible record with a key is kept, singletons included; one
         # with an empty key (a title that normalizes away) is still not
         keyed = [m for m in eligible if backtester._ts_group_key(m)]
@@ -10232,7 +10293,7 @@ class TestBacktestTradePopulationLabels:
     def test_a_ladder_and_a_cross_event_pair(self, monkeypatch):
         golden = TestPrepareEntriesGolden()
         golden._patch(monkeypatch)
-        entries, _ = backtester._prepare_entries(
+        entries, _ = _prepared_entries(
             MagicMock(), MagicMock(), golden._START, True, None,
             same_event_ladders=True,
         )
@@ -11766,7 +11827,7 @@ class TestCloseSweep:
                 for days in family.days:
                     for band in bands:
                         for k in family.ks:
-                            cell = family.cell(days, band, k, tier_floors=tier_floors)
+                            cell = family.sweep(days, tier_floors=tier_floors).cell(band, k)
                             assert tuple(cell) == family.caps
                             # The main run's eager twin of this (band, k)
                             twin = eagers[tier_floors][(band, k, "all")]
@@ -11832,7 +11893,6 @@ class TestCloseSweep:
 
     def test_a_choice_or_setting_it_does_not_hold_is_refused(self, close_run):
         family = close_run.on.close_sweep
-        band = family.bands[0]
         with pytest.raises(ValueError, match="the run's own choice"):
             family.sweep(7)
         for bad in (5, 7.0, 14.0, True, None, "3"):
@@ -11840,8 +11900,6 @@ class TestCloseSweep:
                 family.sweep(bad)
         with pytest.raises(ValueError, match="size caps"):
             family.sweep(3, caps=(0.123,))
-        with pytest.raises(ValueError, match="k 0.6 is not one of"):
-            family.cell(3, band, 0.6)
         bare = dc_replace(family, off_bands=(), off_entries_by_days={}, off_end_dates={})
         with pytest.raises(ValueError, match="tier-floors-off"):
             bare.sweep(3, tier_floors=False)
@@ -11855,8 +11913,6 @@ class TestCloseSweep:
                 holed = dc_replace(family, **{name: gone})
                 with pytest.raises(ValueError, match="no end day"):
                     holed.sweep(3, tier_floors=tier_floors)
-                with pytest.raises(ValueError, match="no end day"):
-                    holed.cell(3, band, family.ks[1], tier_floors=tier_floors)
 
     def test_a_family_s_days_never_name_the_run_s_own(self, close_run):
         family = close_run.on.close_sweep
@@ -11874,7 +11930,7 @@ class TestCloseSweep:
             family.days, family.caps, family.bands, family.off_bands, family.ks)
         band, k = (0.0, 1.0), 0.75
         for days in family.days:
-            a, b = family.cell(days, band, k), copy.cell(days, band, k)
+            a, b = family.sweep(days).cell(band, k), copy.sweep(days).cell(band, k)
             for cap in family.caps:
                 TestSellSweep._same_run(a[cap]["all"], b[cap]["all"])
 
@@ -12044,8 +12100,7 @@ class TestSizeCap:
         monkeypatch.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
-        entries, _ = backtester._prepare_entries(MagicMock(), MagicMock(), self._START,
-                                                 True, None)
+        entries, _ = _prepared_entries(MagicMock(), MagicMock(), self._START, True, None)
         assert len(entries) == 1
         return entries
 
@@ -12054,8 +12109,8 @@ class TestSizeCap:
 
     def test_none_sizes_as_before(self, monkeypatch):
         entries = self._entries(monkeypatch)
-        trades, equity = run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                                      start_date=self._START, initial_balance=10_000.0)
+        trades, equity = _one_run(hist_client=MagicMock(), live_client=MagicMock(),
+                                  start_date=self._START, initial_balance=10_000.0)
         for point in (self._sim(entries), self._sim(entries, size_cap=None),
                       self._sim(entries, size_cap=backtester.BUDGET_FRACTION)):
             assert [astuple(t) for t in point.trades] == [astuple(t) for t in trades]
@@ -14329,7 +14384,7 @@ class TestLegQuotes:
             if end >= settle:
                 assert sample == ([1.0], [0.0]), day
             else:
-                c = backtester._candle_at_or_before(candles, end)
+                c = _candle_at_or_before(candles, end)
                 assert sample == ([c["yes_ask_close"]], [c["no_ask_close"]]), day
             day += timedelta(days=1)
         for monday in (date(2026, 1, 5), date(2026, 1, 12), date(2026, 1, 19),
@@ -14339,7 +14394,7 @@ class TestLegQuotes:
             if moment >= settle:
                 assert got == (1.0, 0.0), monday
             else:
-                c = backtester._candle_at_or_before(candles, moment)
+                c = _candle_at_or_before(candles, moment)
                 assert got == (c["yes_ask_close"], c["no_ask_close"]), monday
         # The candle ending AT the checkpoint counts there, and the one ending
         # at midnight counts at the end of the day before
@@ -15059,7 +15114,6 @@ class TestTheSellRuleIsShared:
             for side in ("yes", "no"):
                 assert self._same(backtester._usable_ask(raw, side),
                                   historical.usable_candle_ask(raw, side))
-        assert backtester._CANDLE_NO_ASK_CEILING == historical.CANDLE_NO_ASK_CEILING
 
 
 class TestSellAtShareOfPotentialProfit:
@@ -16387,14 +16441,12 @@ class TestSellSweep:
         for bad in (3, True, 0):
             with pytest.raises(ValueError, match="minimum days .* is not one of"):
                 sell.sweep(0.5, min_days=bad)
-        with pytest.raises(ValueError, match="not one of"):
-            sell.cell(0.5, band, k, min_days=2)
         with pytest.raises(ValueError, match="needs a sell level"):
             sell.sweep(None, min_days=1)
         swept = sell.sweep(0.5, min_days=14)
         assert (swept.sell_at, swept.sell_min_days) == (0.5, 14)
         assert sell.sweep(0.5).sell_min_days is None
-        point = sell.cell(0.25, band, k, min_days=21)[1.0]["all"]
+        point = sell.sweep(0.25, min_days=21).cell(band, k)[1.0]["all"]
         assert (point.sell_at, point.sell_min_days) == (0.25, 21)
 
     @pytest.mark.parametrize("bad", [(0,), (), (2, 2), 3])
@@ -16454,7 +16506,7 @@ class TestSellSweep:
         for tier_floors, bands, _entries, _days in self._settings(sell):
             for band in bands:
                 for level in sell.levels:
-                    cell = sell.cell(level, band, sell.ks[0], tier_floors=tier_floors)
+                    cell = sell.sweep(level, tier_floors=tier_floors).cell(band, sell.ks[0])
                     for pops in cell.values():
                         assert {(t.event_ticker, t.category)
                                 for t in pops["all"].trades} <= events
@@ -17402,7 +17454,8 @@ class TestBandReachesEveryResimulation:
                 cs.cell(band, cs.ks[0])
         for tier_floors, bands in ((True, res.sell_sweep.bands), (False, res.sell_sweep.off_bands)):
             for band in bands:
-                res.sell_sweep.cell(0.5, band, res.sell_sweep.ks[0], tier_floors=tier_floors)
+                res.sell_sweep.sweep(0.5, tier_floors=tier_floors).cell(
+                    band, res.sell_sweep.ks[0])
         assert eager > 50 and len(calls) > eager + 50
         assert {tier for _band, tier, _pop, _recs in calls} == {True, False}
         checked = 0
@@ -22878,7 +22931,7 @@ class TestWalkedSellSweep:
         walked = sold = 0
         for level in sell.levels:
             for k in sell.ks:
-                cell = sell.cell(level, sell.bands[0], k)
+                cell = sell.sweep(level).cell(sell.bands[0], k)
                 for pops in cell.values():
                     for t in pops["all"].trades:
                         assert t.book_walked
@@ -24723,9 +24776,6 @@ class TestSkipClosingSwitch:
             with pytest.raises(ValueError, match="Skip if closing within"):
                 run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
                                    start_date=date(2026, 1, 1), buy_min_days_to_close=bad)
-            with pytest.raises(ValueError, match="Skip if closing within"):
-                run_backtest(hist_client=MagicMock(), live_client=MagicMock(),
-                             start_date=date(2026, 1, 1), buy_min_days_to_close=bad)
 
     def test_a_horizon_at_or_below_the_minimum_warns_and_the_run_goes_on(self, monkeypatch,
                                                                          caplog):
@@ -27025,7 +27075,7 @@ class TestSweepModelReplays:
                           if (point.spread_band, point.k, point.population) == (band, k, "all")]
             assert scenario.size_cap == cap and scenario.tier_floors is False
         else:
-            scenario = result.close_sweep.cell(7, band, k)[cap]["all"]
+            scenario = result.close_sweep.sweep(7).cell(band, k)[cap]["all"]
         whole = backtester._simulate_at_discount(
             kw["saved_entries"], date(2026, 1, 1), 10_000.0,
             end_date=backtester._curve_end_date(scenario),

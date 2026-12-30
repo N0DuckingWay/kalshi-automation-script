@@ -3799,11 +3799,10 @@ WORKER_HANG_MIN_SECONDS = 2 * 60 * 60
 # How often the log names a task that is still running, in seconds
 WORKER_STILL_RUNNING_SECONDS = 10 * 60
 
-# GROUPABLE-market count above which backtester._prepare_candidates (the first
-# half of _prepare_entries) warns the operator about the RAM the
-# grouping/pairing step holds, and the per-record estimate the warning
-# multiplies by. Groupable = the eligible markets (those passing
-# _can_ever_enter) whose time-series grouping key is shared with another
+# GROUPABLE-market count above which backtester._prepare_candidates warns the
+# operator about the RAM the grouping/pairing step holds, and the per-record
+# estimate the warning multiplies by. Groupable = the eligible markets (those
+# passing _can_ever_enter) whose time-series grouping key is shared with another
 # eligible market: since SS-1 they are the only records _prepare_candidates
 # builds a list of for grouping, because every other eligible record would
 # form a single-member group, which the grouping drops.
@@ -3870,9 +3869,9 @@ WORKER_STILL_RUNNING_SECONDS = 10 * 60
 BACKTEST_MARKETS_RAM_WARN      = 500_000
 BACKTEST_RECORD_BYTES_ESTIMATE = 2_700
 
-# Outcome-label (subtitle) coverage below which backtester._prepare_candidates
-# (the first half of _prepare_entries) escalates its coverage census from INFO
-# to WARNING (DR-66).
+# Outcome-label (subtitle) coverage below which
+# backtester._report_outcome_label_coverage escalates the coverage census from
+# INFO to WARNING (DR-66).
 #
 # The subtitle is the outcome discriminator in the backtest's grouping key,
 # the time-series key scanner.time_series_group_key() builds. A record whose
