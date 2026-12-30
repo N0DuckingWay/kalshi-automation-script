@@ -1727,6 +1727,30 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
     # The months split the first view's hours between them, none twice
     assert sum(found.rows for found in results.month_scores.values()) == results.views[
         (base_run.tested_months[0], "all")].rows
+    # Each band of mid spread: the same scores on the hours of every month that fall in it
+    assert list(results.band_scores) == list(range(10))
+    for band, found in results.band_scores.items():
+        for column in (*columns, price):
+            kind = next((kind for kind in trained if config.MODEL_NAMES[kind] == column),
+                        trained[0])
+            rows = model_lab.scored_rows(base_run.predictions_file, kind,
+                                         _ts(base_run.tested_months[0]), "all")
+            spreads = [config.time_series_mid_spread(*map(float, asks)) for asks in rows.asks]
+            here = np.array([band / 10 <= round(spread, 6) < (band + 1) / 10 for spread in spreads])
+            assert found.rows == here.sum()
+            names = np.array(rows.groups, dtype=object)[rows.group][here]
+            assert found.events == len(set(names.tolist()))
+            k = {rule.name: _REPLAY_K, price: 1.0}.get(column)
+            p = (rows.p if k is None else np.array(
+                [config.time_series_profit_prob(spread, k=k) for spread in spreads]))[here]
+            want = model_lab.forecast_metrics(p, rows.paid[here], model_lab.would_buy(
+                p, rows.break_even[here]), names, seed=config.MODEL_SEED)
+            for metric in config.MODEL_METRICS:
+                assert found.metrics[metric][column] == want[metric], (band, column, metric)
+    # The bands split the first view's hours between them too, over more than one band
+    counts = [found.rows for found in results.band_scores.values()]
+    assert sum(counts) == results.views[(base_run.tested_months[0], "all")].rows
+    assert sum(count > 0 for count in counts) > 1
     # A forecast at the price never beats the cost plus fee, so it never buys
     assert all(found.metrics["precision"][price][0] is None
                for found in results.month_scores.values())

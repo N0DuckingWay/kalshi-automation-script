@@ -22251,7 +22251,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v21"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v22"
 
     # ── In the sweep: the entries' three sources ──
 

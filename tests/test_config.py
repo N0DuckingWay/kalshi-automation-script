@@ -4521,6 +4521,22 @@ def _yes_settings(table: config.KTable | None = None, **changes) -> LiveSettings
         **{**config.CATEGORY_K_FIXED_TOGGLES, **changes})
 
 
+class TestModelSpreadBand:
+    """The rows of the Models page's "By mid spread" table (model_spread_band)."""
+
+    @pytest.mark.parametrize("mid_spread, band", [
+        # An edge counts in the band above it, also when cent prices leave it a
+        # float step short (as 0.35 - 0.05 may)
+        (0.1, 1), (0.35 - 0.05, 3), (0.19999999999999998, 2), (0.9, 9),
+        # Half a cent below an edge is still the band below
+        (0.095, 0), (0.295, 2), (0.895, 8), (0.05, 0), (0.55, 5),
+        # $1 has no band above it, and a spread of $0 or less none below
+        (1.0, 9), (0.0, 0), (-0.02, 0),
+    ])
+    def test_the_band_of_a_mid_spread(self, mid_spread, band):
+        assert config.model_spread_band(mid_spread) == band
+
+
 class TestKTable:
     """The per-category k table (DR-81): its band rule (category_k_band), its
     cells and their checks (KCell, KTable), its lookup, its JSON

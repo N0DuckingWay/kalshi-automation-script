@@ -12,7 +12,7 @@ Purpose:
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.
 
-    The page has ten sections. The first, "Models and your saved settings",
+    The page has eleven sections. The first, "Models and your saved settings",
     has two menus, From (the first day of a tested month) and Rows (all
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
@@ -40,8 +40,10 @@ Purpose:
     figures for every column; the 20 is config.MODEL_IMPORTANCE_TOP), "By
     month" (one table with a row for each tested month and a column for
     Kalshi's price, the saved settings and each model, whose menu picks the
-    figure shown, and the pairs left out of training) and "How to read this page" (plain notes, the final model files
-    and the kinds of model with no results). A page with no results, results
+    figure shown), "By mid spread" (the same columns with a row for each 10%
+    band of mid spread, over every tested month) and "How to read this page"
+    (plain notes, the final model files and the kinds of model with no
+    results). A page with no results, results
     of the wrong shape or no tested month says so in words.
 
     build_model_page() never raises and never changes the results it is
@@ -65,7 +67,8 @@ Dependencies:
     input columns read, and the pinned chart library), dashboard
     (_point_kpis, the one definition of the money figures: trades, win rate,
     return, end value, max drawdown, Sharpe and Sortino ratios; and the
-    functions behind its last three, for single months), event_types (which
+    functions behind its last three, for single months; and
+    _entry_mid_spread, the mid spread a trade was bought at), event_types (which
     input columns hold only a yes or a no), glossary (the Terms link and
     section), input_definitions (the short definition of each input column
     that a chart's row and the pop-up show), pair_features (COLUMN_MEANINGS,
@@ -120,10 +123,10 @@ Notes:
       saved live settings its backtest read. This module compares them with
       nothing: live_dashboard.py does, each time the Models tab is chosen, and
       shows a warning above the page when they are no longer the saved ones.
-    - The ten sections are the rows of _SECTIONS, in page order, each with
+    - The eleven sections are the rows of _SECTIONS, in page order, each with
       the id and heading its SEC_* and HEADING_* constants give. Only the
-      first, "Top 20 input columns" and "By month" have menus; the rest are
-      tables, notes and charts. A
+      first, "Top 20 input columns", "By month" and "By mid spread" have
+      menus; the rest are tables, notes and charts. A
       page with no tested month builds only the sections marked
       without_views: the first (which says no month was tested), "Accuracy
       tests" (whose reports come from a test of its own) and the last
@@ -178,7 +181,7 @@ NOTHING_TESTED = "No month was tested, so there are no results to compare."
 NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
 
 # The sections, in page order: each has an id ("sec-<id>") and a heading. All
-# ten are listed here so each id and heading has one definition; _SECTIONS says
+# eleven are listed here so each id and heading has one definition; _SECTIONS says
 # which of them the page builds
 SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
 SEC_CHOICES, HEADING_CHOICES = "choices", "Training choices"
@@ -193,6 +196,7 @@ SEC_INPUTS = "inputs"
 # page is built, so only a test that patches it can make the two differ)
 HEADING_INPUTS = f"Top {config.MODEL_IMPORTANCE_TOP} input columns"
 SEC_MONTHS, HEADING_MONTHS = "months", "By month"
+SEC_BANDS, HEADING_BANDS = "bands", "By mid spread"
 SEC_NOTES, HEADING_NOTES = "notes", "How to read this page"
 
 # The menus. The first From month is the default and is marked as covering
@@ -565,21 +569,27 @@ MONTHS_NO_RULES = ("The menu has no return figures: no live settings are saved, 
 MONTHS_REVERSED_NOTE = ("Calibration reversed a model's ranking in: {months}. On the newest "
                         "events, kept back from its training, the pairs it ranked highest did "
                         "worse than the pairs it ranked lowest.")
-LEFT_OUT_HEADING = "Pairs left out of training"
-LEFT_OUT_EMPTY = "No pairs were left out of any month's training."
-# One column for each of config.MODEL_OUTCOMES: its header and what it means
-LEFT_OUT_COLUMNS = {
-    "yes/yes": ("Both YES", "Both contracts settled YES: the pair pays $1."),
-    "no/no": ("Both NO", "Both contracts settled NO: the pair pays $1."),
-    "no/yes": ("A NO and B YES",
-               "The earlier contract (A) settled NO and the later one (B) YES, so the event "
-               "happened between the two deadlines: the pair pays $0."),
-}
-LEFT_OUT_NOTE = ("For each tested month, these pairs' later deadline passed at least {days} "
-                 "days before the month began, but a contract of the pair had not settled by "
-                 "then, so the month's model could not learn from them. A is the contract "
-                 "with the earlier deadline and B the later one; each pair is counted by how "
-                 "it settled.")
+
+# By mid spread
+BANDS_EMPTY = "No figures by mid spread were saved, so there is nothing to show here."
+BANDS_LABEL = "Show"
+BANDS_HEADERS = ("Mid spread", "Events", "Share paid")
+BANDS_TIPS = ("The gap between the two contracts' middle prices, later less earlier.",
+              "Pairs on one event settle together, so this is how many separate results the row has.",
+              "Of the hours counted, the share whose pair paid.")
+BANDS_BAND = "{low}\u2013{high}%"
+BANDS_RETURN = "Money, buying any pair"
+BANDS_LEAD = ("Every tested month together, split by the pair's mid spread: Kalshi's own chance, in "
+              "percent, that the event happens between the two deadlines, which is when the pair "
+              "loses. A wider spread is a riskier pair.")
+BANDS_FORECAST_NOTE = ("Compare across a row, not down a column: how many pairs pay changes from row "
+                       "to row, and that alone moves most scores. Hover over a mid spread for how "
+                       "many hours were scored, and over a figure for its 90% range.")
+BANDS_MONEY_NOTE = ("A trade counts in the row of its mid spread on the day it was bought. Each model "
+                    "could buy any pair{saved}. {price} buys nothing: as a forecast it never beats a "
+                    "pair's cost plus fee.")
+BANDS_MONEY_SAVED = "; {name} bought only what your saved rules allow"
+BANDS_NOT_MEASURED = "K by days had no values yet when the first month began"
 
 # Training choices
 CHOICES_LEAD = ("How the models on this page were trained, beside your settings when the page was "
@@ -1327,6 +1337,17 @@ _MONTH_MONEY_ROWS = (
          "count as risk. One month is few days, so expect big swings."),
 )
 
+# The money figures of "By mid spread", in menu order: the trades of one replay in each band
+_BAND_MONEY_ROWS = (
+    _Row("return_on_cost", "Return on cost", _signed_share,
+         "Profit after fees as a share of what the trades cost, fees included.",
+         needs_trades=True),
+    _Row("profit", "Profit", _dollars, "What the trades made or lost after fees, in dollars."),
+    _Row("trades", "Trades", _whole, "How many trades were bought."),
+    _Row("win_rate", "Win rate", _share, "The share of the trades that made money after fees.",
+         needs_trades=True),
+)
+
 
 # ─── What every section reads ─────────────────────────────────────────────────
 
@@ -1596,14 +1617,17 @@ def _header_cell(ctx: _Build, column: str, marked: str | None) -> str:
     return f'<th scope="col" class="num">{_esc(name)}{sub}</th>'
 
 
-def _not_measured_cell() -> str:
+def _not_measured_cell(why: str = NOT_MEASURED_TITLE) -> str:
     """
-    The cell of a column the month has no result for.
+    The cell of a column that has no result there.
+
+    Args:
+        why (str): The hover text; the default is a month's reason.
 
     Returns:
         str: HTML for the cell, with why on hover.
     """
-    return f'<td class="num" title="{_esc(NOT_MEASURED_TITLE)}">{NOT_MEASURED}</td>'
+    return f'<td class="num" title="{_esc(why)}">{NOT_MEASURED}</td>'
 
 
 def _forecast_cell(row: _Row, cell: tuple, rows_counted: int) -> str:
@@ -3417,7 +3441,7 @@ def _month_money(point: Any, months: list[date], risk_free: Any) -> dict[date, d
 
 def _months_columns(results: Any, view: Any) -> tuple[str, ...]:
     """
-    The columns of the "By month" table, in order.
+    The columns of the "By month" and "By mid spread" tables, in order.
 
     Args:
         results (Any): The backtester.ModelResults.
@@ -3504,28 +3528,6 @@ def _months_table(ctx: _Build, columns: tuple[str, ...], cell: Callable[[date, s
     return f'<div class="scroll"><table><tr>{head}</tr>{"".join(lines)}</table></div>'
 
 
-def _left_out_table(results: Any) -> str:
-    """
-    The pairs left out of each tested month's training, by how they settled.
-
-    Args:
-        results (Any): The backtester.ModelResults.
-
-    Returns:
-        str: HTML for the table: a row for each month in settle_dropped (oldest
-            first) and a column for each of config.MODEL_OUTCOMES; an outcome a
-            month does not list counts 0.
-    """
-    headers = ("Month", *(LEFT_OUT_COLUMNS[outcome][0] for outcome in config.MODEL_OUTCOMES))
-    tips = {number: LEFT_OUT_COLUMNS[outcome][1]
-            for number, outcome in enumerate(config.MODEL_OUTCOMES, start=1)}
-    rows = [[_month_text(month),
-             *(_count_text(results.settle_dropped[month].get(outcome, 0))
-               for outcome in config.MODEL_OUTCOMES)]
-            for month in sorted(results.settle_dropped)]
-    return _table(headers, rows, numeric=tuple(range(1, len(headers))), tips=tips)
-
-
 def _months_section(ctx: _Build, reg: _Reg) -> str:
     """
     The "By month" section.
@@ -3537,19 +3539,46 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
     Returns:
         str: HTML for the body: a menu of figures and one table that shows
             the figure chosen, by month, for Kalshi's price, the saved
-            settings and every model; then the pairs left out of training.
-            Every figure's table is in the page and all but the first are
-            hidden.
+            settings and every model. Every figure's table is in the page
+            and all but the first are hidden.
     """
-    results = ctx.results
-    parts = [_months_block(ctx, reg) if results.month_scores else _note(MONTHS_EMPTY)]
-    parts.append(f"<h3>{_esc(LEFT_OUT_HEADING)}</h3>")
-    if results.settle_dropped:
-        parts.append(_left_out_table(results))
-        parts.append(_note(LEFT_OUT_NOTE.format(days=config.MODEL_LABEL_SETTLE_DAYS)))
-    else:
-        parts.append(_note(LEFT_OUT_EMPTY))
-    return "".join(parts)
+    return _months_block(ctx, reg) if ctx.results.month_scores else _note(MONTHS_EMPTY)
+
+
+def _figure_menu(reg: _Reg, prefix: str, menu_label: str, groups: list[tuple[str, list[_Row]]],
+                 block: Callable[[_Row], str]) -> str:
+    """
+    A menu of figures and one block for each, of which the page shows the chosen one.
+
+    Args:
+        reg (_Reg): Where the menu and its views are registered.
+        prefix (str): What the menu's and blocks' ids are named after ("months").
+        menu_label (str): The words before the menu.
+        groups (list[tuple[str, list[_Row]]]): The menu's groups in order,
+            each its words and its figures. The first figure is shown at first.
+        block (Callable[[_Row], str]): Draws a figure's table and notes.
+
+    Returns:
+        str: HTML: the menu, then every figure's block under a line that says
+            what the figure means, all but the first hidden.
+    """
+    options, blocks, views = "", [], []
+    for label, rows in groups:
+        options += f'<optgroup label="{_esc(label)}">'
+        for row in rows:
+            first = not blocks
+            div = f"{prefix}-{row.key}"
+            options += (f'<option value="{_esc(row.key)}"{" selected" if first else ""}>'
+                        f"{_esc(row.label)}</option>")
+            blocks.append(f'<div id="{div}"{"" if first else " hidden"}>'
+                          + _note(f"{row.label}: {row.tip}") + block(row) + "</div>")
+            views.append({"div": div, "use": [0], "key": [row.key], "charts": []})
+        options += "</optgroup>"
+    menu = f"sel-{prefix}"
+    reg.panel([menu], views)
+    return (f'<div class="menus"><span><label for="{menu}">{_esc(menu_label)}</label>'
+            f'<select id="{menu}" autocomplete="off">{options}</select></span></div>'
+            + "".join(blocks))
 
 
 def _months_block(ctx: _Build, reg: _Reg) -> str:
@@ -3609,35 +3638,131 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
         figures = money[column].get(start)
         return _not_measured_cell() if figures is None else _money_cell(row, figures)
 
-    options, blocks, views = "", [], []
-    for label, rows in groups:
-        options += f'<optgroup label="{_esc(label)}">'
-        for row in rows:
-            first = not blocks
-            draw, note = ((forecast, MONTHS_FORECAST_NOTE) if row.key in forecast_rows
-                          else (amount, money_note))
-            div = f"months-{row.key}"
-            options += (f'<option value="{_esc(row.key)}"{" selected" if first else ""}>'
-                        f"{_esc(row.label)}</option>")
-            blocks.append(f'<div id="{div}"{"" if first else " hidden"}>'
-                          + _note(f"{row.label}: {row.tip}")
-                          + _months_table(ctx, columns, partial(draw, row),
-                                          counts=draw is forecast)
-                          + _note(note) + "</div>")
-            views.append({"div": div, "use": [0], "key": [row.key], "charts": []})
-        options += "</optgroup>"
-    reg.panel(["sel-months"], views)
+    def block(row: _Row) -> str:
+        """
+        Draw one figure's table and the note under it.
+
+        Args:
+            row (_Row): The figure.
+
+        Returns:
+            str: HTML.
+        """
+        draw, note = ((forecast, MONTHS_FORECAST_NOTE) if row.key in forecast_rows
+                      else (amount, money_note))
+        return (_months_table(ctx, columns, partial(draw, row), counts=draw is forecast)
+                + _note(note))
+
     # Which months' models calibration turned around, kept with each model's checks
     reversed_in = [f"{_month_text(entry[0])} ({config.MODEL_NAMES[kind]})"
                    for kind in _kinds_with(results, results.month_checks)
                    for entry in results.month_checks[kind] if entry[-1] == "reversed"]
-    return ('<div class="menus"><span>'
-            f'<label for="sel-months">{_esc(MONTHS_LABEL)}</label>'
-            f'<select id="sel-months" autocomplete="off">{options}</select></span></div>'
-            + "".join(blocks)
+    return (_figure_menu(reg, "months", MONTHS_LABEL, groups, block)
             + ("" if money else _note(MONTHS_NO_RULES))
             + (_note(MONTHS_REVERSED_NOTE.format(months=", ".join(reversed_in)))
                if reversed_in else ""))
+
+
+# ── By mid spread ──
+
+def _band_money(point: Any) -> list[dict]:
+    """
+    Add up one replay's trades in each band of mid spread.
+
+    Args:
+        point (Any): The backtester.SweepPoint.
+
+    Returns:
+        list[dict]: For each band, lowest first, each of _BAND_MONEY_ROWS'
+            keys -> its figure. The return and win rate are None in a band
+            with no trade.
+    """
+    bought: list[list] = [[] for _ in range(config.MODEL_SPREAD_BAND_COUNT)]
+    for trade in point.trades:
+        # The mid spread the trade was sized at, by the backtest page's own rule
+        bought[config.model_spread_band(dashboard._entry_mid_spread(trade))].append(trade)
+    found = []
+    for trades in bought:
+        profit = sum(trade.profit for trade in trades)
+        spent = sum(trade.total_cost + trade.fees for trade in trades)
+        found.append({"trades": len(trades), "profit": profit,
+                      "return_on_cost": profit / spent if spent else None,
+                      "win_rate": (sum(trade.profit > 0 for trade in trades) / len(trades)
+                                   if trades else None)})
+    return found
+
+
+def _bands_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "By mid spread" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Where the section registers its menu and views.
+
+    Returns:
+        str: HTML for the body: a menu of figures and one table that shows
+            the figure chosen, a row for each band of mid spread and a column
+            for Kalshi's price, the saved settings and every model, over all
+            the tested months; or one line saying there is none.
+    """
+    results = ctx.results
+    if not results.band_scores:
+        return _note(BANDS_EMPTY)
+    # The view that starts at the first month: the same hours and replays, not split
+    view = _view_at(ctx, ctx.starts[0], config.MODEL_ROW_SETS[0])
+    columns = _months_columns(results, view)
+    price, forecast_rows = columns[0], {row.key: row for row in _FORECAST_ROWS}
+    money = {column: _band_money(view.replays[column]) for column in columns[1:]
+             if column not in view.not_measured}
+    # A forecast at Kalshi's price never beats a pair's cost plus fee, so it buys nothing
+    money[price] = [{"trades": 0, "profit": 0.0}] * config.MODEL_SPREAD_BAND_COUNT
+    marked = _marked_column(results, view)
+    names = "".join(_header_cell(ctx, column, marked) for column in columns)
+
+    def block(row: _Row) -> str:
+        """
+        Draw one figure's table and the note under it.
+
+        Args:
+            row (_Row): The figure.
+
+        Returns:
+            str: HTML. Only a forecast score's table says how many events and
+                hours a band has, since a money figure counts trades instead.
+        """
+        scores = row.key in forecast_rows
+        head = "".join(
+            f'<th scope="col"{_num_class(at, (1, 2))}{_tip(BANDS_TIPS[at])}>{_esc(header)}</th>'
+            for at, header in enumerate(BANDS_HEADERS if scores else BANDS_HEADERS[:1]))
+        lines = []
+        for band, scored in results.band_scores.items():
+            low, high = (f"{100 * edge / config.MODEL_SPREAD_BAND_COUNT:g}"
+                         for edge in (band, band + 1))
+            hours = _tip(_noun(scored.rows, "hour") if scores else None)
+            cells = f'<th scope="row"{hours}>{_esc(BANDS_BAND.format(low=low, high=high))}</th>'
+            if scores:
+                paid = scored.metrics["share_paid"][columns[1]][0]
+                cells += (f'<td class="num">{_count_text(scored.events)}</td>'
+                          f'<td class="num">{_figure_text(paid, _share)}</td>')
+            for column in columns:
+                if column in view.not_measured:
+                    cells += _not_measured_cell(BANDS_NOT_MEASURED)
+                elif scores:
+                    cells += _forecast_cell(row, scored.metrics[row.key][column], scored.rows)
+                else:
+                    cells += _money_cell(row, money[column][band])
+            lines.append(f"<tr>{cells}</tr>")
+        saved = ("" if results.saved_name is None
+                 else BANDS_MONEY_SAVED.format(name=results.saved_name))
+        return (f'<div class="scroll"><table><tr>{head}{names}</tr>{"".join(lines)}</table></div>'
+                + _note(BANDS_FORECAST_NOTE if scores
+                        else BANDS_MONEY_NOTE.format(saved=saved, price=price)))
+
+    groups = [(label, [forecast_rows[key] for key in keys])
+              for label, keys in (MONTHS_ACCURACY, MONTHS_LOSS)]
+    return _note(BANDS_LEAD) + _figure_menu(
+        reg, "bands", BANDS_LABEL, [*groups, (BANDS_RETURN, list(_BAND_MONEY_ROWS))], block)
 
 
 # ── How to read this page ──
@@ -3743,6 +3868,7 @@ _SECTIONS: tuple[_Section, ...] = (
     _Section(SEC_CALIBRATION, HEADING_CALIBRATION, _calibration_section, True, False),
     _Section(SEC_INPUTS, HEADING_INPUTS, _inputs_section, False, False),
     _Section(SEC_MONTHS, HEADING_MONTHS, _months_section, False, False),
+    _Section(SEC_BANDS, HEADING_BANDS, _bands_section, False, False),
     _Section(SEC_NOTES, HEADING_NOTES, _notes_section, False, True),
 )
 
