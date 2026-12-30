@@ -76,7 +76,7 @@ LISTING = {"KXFIXCRY": ("Crypto", ("BTC",)), "KXFIXECO": ("Economics", ("CPI",))
 # The run's families of results, all on, as a full backtest has them
 FAMILIES = {"band_sweep": True, "tier_off_sweep": True, "cap_sweep": True, "sell_sweep": True,
             "rebalance_sweep": True, "move_sweep": True, "maturity_sweep": True,
-            "wait_sweep": True, "close_sweep": True, "category_k_sweep": True,
+            "wait_sweep": True, "close_sweep": True, "weight_sweep": True, "category_k_sweep": True,
             "compare_rankings": True, "measure_k_by_days": True}
 
 

@@ -295,7 +295,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 - `_simulate_at_discount`: one simulation, day by day, with its purchases, sales, trims and payouts
 - `_size_trade`: sizes one trade over a modeled book, through `scanner._enrich_pair` and `strategy.compute_trade`
 - `_build_equity_curve` and `_open_value`: what the account is worth on each day
-- `CapSweep`, `SellSweep`, `RebalanceSweep`, `CloseSweep`: runs made only when the page asks for them
+- `CapSweep`, `SellSweep`, `RebalanceSweep`, `CloseSweep`: runs made only when the page asks for them. `WeightSweep` is the same kind, for the other weightings, and no page reads it
 - `_category_k_results`, `_ranking_replays`, `_k_by_days_results`, `_model_results`: the comparisons made during a run
 
 **It must never:**

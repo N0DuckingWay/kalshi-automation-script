@@ -14,7 +14,7 @@ Purpose:
     --spread-min, --spread-max, --no-band-sweep,
     --no-cap-sweep, --no-sell-sweep, --no-rebalance-sweep,
     --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
-    --no-category-k-sweep, --workers (or its old name --sell-workers),
+    --no-weight-sweep, --no-category-k-sweep, --workers (or its old name --sell-workers),
     --no-eda, --no-pair-page, --no-model-page,
     --no-pair-data / --pair-data-only, --no-models,
     --dashboard-only, --new-models-only, --accept-changed-simulator),
@@ -400,6 +400,14 @@ Notes:
     then offers the run's own choice alone). A live run applies its own
     saved "Skip if closing within" choice (main.py --buy-min-days-to-close
     for one run).
+
+    The other weightings are ON by default too (weight_sweep=True): the
+    result carries a lazy WeightSweep (BacktestSweep.weight_sweep), which
+    sizes the run's own pairs by each weighting of config.WEIGHTING_CHOICES
+    besides Kelly (equal risk and maximum Sharpe) at every scenario of the
+    grid, simulated only when a report reads it. It holds the run's own
+    pairs, not copies, so it adds almost nothing to the run or to its saved
+    file. --no-weight-sweep skips it. Live runs size by Kelly alone.
 
     The per-category k option is ON by default too (category_k_sweep=True).
     Per-category k sizes, adds to and trims each time-series pair at the k
@@ -2066,15 +2074,15 @@ def _load_saved_inputs(path: Path) -> dict[str, Any]:
 def _without_families(sweep: BacktestSweep, *, cap_sweep: bool, sell_sweep: bool,
                       rebalance_sweep: bool, move_sweep: bool,
                       maturity_sweep: bool, close_sweep: bool,
-                      category_k_sweep: bool,
-                      wait_sweep: bool = True) -> tuple[BacktestSweep, list[str]]:
+                      category_k_sweep: bool, wait_sweep: bool = True,
+                      weight_sweep: bool = True) -> tuple[BacktestSweep, list[str]]:
     """
     Drop families from a loaded sweep, as a run given the matching --no-*-sweep flags builds it.
 
     Each flag that is False drops its family, so the rebuilt page leaves its
     select disabled and skips its simulations: a quick page for checking a
-    change. Without the size-cap sweep, a run builds the Sell, Rebalance
-    and close families at its own cap alone, so those that stay are narrowed
+    change. Without the size-cap sweep, a run builds the Sell, Rebalance,
+    close and weighting families at its own cap alone, so those that stay are narrowed
     to it too. Without the minimum price movements, the Rebalance family
     stays and carries none; without the "Rebalance until" choices, or the
     other waits after a trade, likewise.
@@ -2089,6 +2097,8 @@ def _without_families(sweep: BacktestSweep, *, cap_sweep: bool, sell_sweep: bool
             close_sweep, category_k_sweep (bool): Whether each family stays.
         wait_sweep (bool): Keyword-only. Whether the Rebalance family keeps
             its other waits after a trade. True (default).
+        weight_sweep (bool): Keyword-only. Whether the other weightings stay.
+            True (default).
 
     Returns:
         tuple[BacktestSweep, list[str]]: The sweep the page is built from
@@ -2103,7 +2113,7 @@ def _without_families(sweep: BacktestSweep, *, cap_sweep: bool, sell_sweep: bool
             dropped.append("the size caps (--no-cap-sweep)")
         # The other lazy families at the run's own cap, as a run without the
         # size-cap sweep builds them
-        for name in ("sell_sweep", "rebalance_sweep", "close_sweep"):
+        for name in ("sell_sweep", "rebalance_sweep", "close_sweep", "weight_sweep"):
             family = getattr(sweep, name)
             if family is not None and family.caps != (family.primary_cap,):
                 changes[name] = replace(family, caps=(family.primary_cap,))
@@ -2130,6 +2140,9 @@ def _without_families(sweep: BacktestSweep, *, cap_sweep: bool, sell_sweep: bool
     if not close_sweep and sweep.close_sweep is not None:
         changes["close_sweep"] = None
         dropped.append("the other \"Skip if closing within\" choices (--no-close-sweep)")
+    if not weight_sweep and sweep.weight_sweep is not None:
+        changes["weight_sweep"] = None
+        dropped.append("the other weightings (--no-weight-sweep)")
     if not category_k_sweep and sweep.category_k is not None:
         changes["category_k"] = None
         dropped.append("per-category k (--no-category-k-sweep)")
@@ -2343,7 +2356,8 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
         inputs["sweep"], cap_sweep=not args.no_cap_sweep, sell_sweep=not args.no_sell_sweep,
         rebalance_sweep=not args.no_rebalance_sweep, move_sweep=not args.no_move_sweep,
         maturity_sweep=not args.no_maturity_sweep, close_sweep=not args.no_close_sweep,
-        category_k_sweep=not args.no_category_k_sweep, wait_sweep=not args.no_wait_sweep)
+        category_k_sweep=not args.no_category_k_sweep, wait_sweep=not args.no_wait_sweep,
+        weight_sweep=not args.no_weight_sweep)
     if dropped:
         logging.info("Dashboard rebuilt without: %s", "; ".join(dropped))
     # What an earlier build of this run finished before it stopped, and the
@@ -2649,6 +2663,13 @@ def _build_parser() -> argparse.ArgumentParser:
              "(main.py --buy-min-days-to-close for one run)",
     )
     parser.add_argument(
+        "--no-weight-sweep", action="store_true",
+        help="Skip the other weightings: the same pairs sized by equal risk and by maximum "
+             "Sharpe instead of Kelly. Each scenario at one is simulated only when a report "
+             "reads it, so skipping them saves no time in the run itself. Backtest only — a "
+             "live run always sizes by Kelly",
+    )
+    parser.add_argument(
         "--no-category-k-sweep", action="store_true",
         help="Skip the per-category k option's table and its four runs (per-category k "
              "sizes, adds to and trims each time-series pair at the k measured on its own "
@@ -2844,7 +2865,8 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     --no-buy-min-days-to-close, --rank-by, --spread-min,
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
-    --no-close-sweep, --no-category-k-sweep, --workers (or --sell-workers), --no-eda,
+    --no-close-sweep, --no-weight-sweep, --no-category-k-sweep,
+    --workers (or --sell-workers), --no-eda,
     --no-pair-page, --no-model-page, --no-pair-data, --pair-data-only, --no-models,
     --dashboard-only, --new-models-only, --accept-changed-simulator); with
     --new-models-only it hands over to _update_models, and with
@@ -2901,6 +2923,8 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     "Rebalance until" choices and its other waits after a trade) are read
     the same way, and so are the lazily
     simulated other "Skip if closing within" choices (result.close_sweep).
+    The other weightings (result.weight_sweep) are saved with the rest, and
+    no page reads them.
     Per-category k's results (result.category_k, its table, four runs and
     forecast scores, simulated during the run from the /series listing read
     here once) are saved with the rest; the dashboard's Per-category k Table
@@ -3106,6 +3130,9 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     # ... and the other "Skip if closing within" choices: a few more entry
     # passes during the run, and nothing simulated until a report reads them
     close_sweep = not args.no_close_sweep
+    # ... and the other weightings: the run's own pairs again, so they cost the
+    # run nothing, and nothing is simulated until a report reads them
+    weight_sweep = not args.no_weight_sweep
     # ... and the per-category k option: its table, built from this run's
     # candidates, and, once enough have settled, its four runs, simulated
     # during the run (not lazily), so the opt-out saves run time
@@ -3304,6 +3331,8 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
             wait_sweep=wait_sweep,
             # The other "Skip if closing within" choices (simulated only when read)
             close_sweep=close_sweep,
+            # The run's own pairs at the other weightings (simulated only when read)
+            weight_sweep=weight_sweep,
             # Per-category k's table, four runs and forecast scores (simulated now)
             category_k_sweep=category_k_sweep,
             # ... each candidate of its tables filed by the listing read above
@@ -3321,7 +3350,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
             compare_rankings=True,
             # K by days measured under them and compared with their k (simulated now)
             measure_k_by_days=True,
-        )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models page's results (models) unless --no-models
+        )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, the lazy other weightings (weight_sweep) unless --no-weight-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models page's results (models) unless --no-models
     # What the dashboard is handed, saved before the page is built, so
     # --dashboard-only can rebuild the page (or finish a build that stopped)
     # without running the backtest again. period_end is the window's last day,

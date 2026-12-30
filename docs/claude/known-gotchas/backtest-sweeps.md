@@ -230,6 +230,16 @@ At a cap above everything Kelly asks for, a higher cap changes nothing, so those
 - **A `CapSweep` at another weighting takes no ready-made points and runs no split-half or top-event check.** The run's own points, and both checks, size by Kelly. Its cells need `end_dates`.
 - **Guard tests:** `tests/test_backtester.py::TestWeighting`. `test_equal_risk_never_shares_a_cap_too_early` fails if the share at the best price is used.
 
+### The other weightings in the saved run
+
+`backtester.WeightSweep` (`BacktestSweep.weight_sweep`) holds the inputs of every scenario at equal risk and at maximum Sharpe: each spread band, tier setting, `k` and size cap. Nothing in it is simulated until `sweep(weighting)` is read, and no page reads it. `--no-weight-sweep` leaves it out.
+
+- **It holds the run's own lists of pairs, never copies.** A weighting changes how much a pair gets, not which pairs may be bought, so it needs no search of its own. The saved file stores each pair once and hardly grows. Guard test: `tests/test_backtester.py::TestWeightSweep::test_it_holds_the_runs_own_entries`.
+- **It never holds Kelly.** The run's own results are Kelly's, so asking the family for Kelly raises `ValueError`.
+- **It does not depend on per-category k or K by days.** The run's own results are sized at one `k` whatever is saved for live runs. Those two only size runs of their own.
+- **Every cell ends on its eager twin's last day.** `WeightSweep.sweep` refuses a setting when any of its cells has no such day.
+- **`--new-models-only` does not read it.** It takes the run's pairs from the other families, which hold the same ones.
+
 ## The other Skip if closing within choices
 
 The run applies one "Skip if closing within" choice to everything, 7 days unless `--buy-min-days-to-close` or `--no-buy-min-days-to-close` says otherwise. `backtester.CloseSweep` holds the entries of the menu's other choices (`config.BUY_MIN_DAYS_TO_CLOSE_CHOICES`: off, 3, 7 and 14 days), so the page can show each. `--no-close-sweep` drops it. [The rule itself](backtest-entries.md#skip-if-closing-within-in-the-backtest) is described with the entry rules.

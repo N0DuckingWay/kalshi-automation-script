@@ -354,7 +354,13 @@ Notes:
     before that cap: _simulate_at_discount(..., weighting=...), one of
     config.WEIGHTING_CHOICES. Kelly is the default. At any other,
     config.weighted_share gives the share and Kelly still decides which pairs
-    are bought. Live runs size by Kelly alone.
+    are bought. Live runs size by Kelly alone. With weight_sweep,
+    run_backtest_sweep also returns the two weightings besides Kelly
+    (BacktestSweep.weight_sweep, a WeightSweep) over the run's own pairs and
+    the same grid, tier floors on and off, the "all" population only, never
+    adding, trimming or selling. It simulates nothing during the run; each
+    cell is simulated when a report reads it, ending its curves on the day
+    its eager twin's ended.
 
     With cap_sweep, run_backtest_sweep also returns a CapSweep over every other
     cap of SIZE_CAP_SWEEP (defined here, not in config.py), seeded from the
@@ -3428,7 +3434,7 @@ class CapSweep:
     trims, a population
     with neither an eager point nor a day in end_dates (a hand-built
     CapSweep, say) reads the clock at simulation time (end_dates says what
-    the others do). The sell, Rebalance and close families build CapSweeps
+    the others do). The sell, Rebalance, close and weighting families build CapSweeps
     with no eager point and hand them the run's end-date maps instead.
 
     Retention (TS-07's residency rule, declared): the sweep keeps
@@ -3603,7 +3609,7 @@ class CapSweep:
             curves end on, for a cell with no eager point (the eager map is
             empty for a sweep whose setting no eager run shares: one that
             adds to held pairs, sells early, trims to Kelly or sizes by
-            another weighting than Kelly, or one of
+            another weighting than Kelly (WeightSweep's), or one of
             CloseSweep's, over another "Skip if closing within" choice's
             entries); a cell with an eager point ends where that point's
             curve ended. A cell in neither map ends on today (UTC) on a sweep
@@ -5417,6 +5423,151 @@ class CloseSweep:
         if k not in self.ks:
             raise ValueError(f"k {k!r} is not one of {self.ks}")
         return self.sweep(days, tier_floors=tier_floors).cell(band, k)
+
+
+@dataclass(frozen=True)
+class WeightSweep:
+    """
+    The other weightings: every scenario of the filter bar's first four menus at each, simulated on demand.
+
+    A weighting is the rule for how much of the account a pair gets before
+    the size cap (config.WEIGHTING_CHOICES). The backtest's main results are
+    sized by Kelly. This family sizes the same pairs by each other weighting,
+    equal risk and maximum Sharpe, so a report can show each one's results at
+    every spread band, Tier floors setting, k and size cap. Nothing is
+    simulated while the backtest runs: sweep() builds, for one weighting and
+    Tier floors setting, a CapSweep at that weighting over the run's own
+    entries, the "all" population only. Every simulation here holds each
+    pair until it pays out: none adds to held pairs, trims or sells, and none
+    runs the split-half or top-event check, which size by Kelly.
+
+    No eager run sizes by another weighting, so such a CapSweep has no eager
+    point to take its curves' last day from. Each cell ends on the day the
+    run's own eager "all" point of the same (band, k) ended (end_dates /
+    off_end_dates), and sweep() refuses (ValueError) a setting whose map
+    lacks a day for any of its (band, k) cells. Each cap is simulated until
+    one reaches the largest share the weighting could give any pair, which
+    every larger cap shares (CapSweep).
+
+    Retention: the entry maps are the run's own objects, the ones its
+    size-cap, sell and Rebalance families hold, never copies. A weighting
+    changes how much a pair gets and never which pairs may be bought, so it
+    needs no entries of its own. Pickled inside the whole BacktestSweep, each
+    entry is therefore stored once, and the family adds almost nothing to the
+    saved file. On a run with none of those three families it alone keeps the
+    entries.
+
+    Attributes:
+        weightings (tuple[str, ...]): The weightings besides the run's own,
+            in the order of config.WEIGHTING_CHOICES.
+        own_weighting (str): What the run's own results are sized by; they
+            are the main ones, never this family's.
+        caps (tuple[float, ...]): The size caps of every scenario (the
+            size-cap sweep's, or the run's own alone).
+        primary_cap (float): The run's own cap.
+        bands (tuple): The tier-on bands.
+        off_bands (tuple): The bands a deadline-gap tier binds at, re-run
+            with the tier floors off; () without the tier-floors-off family.
+        ks (tuple[float, ...]): The k grid.
+        primary_k (float): The run's own k.
+        start_date (date): The backtest's start date.
+        initial_balance (float): The balance every simulation starts from.
+        entries_by_band (dict): Band -> the run's own tier-on entries. Not in
+            repr.
+        off_entries_by_band (dict): Binding band -> the run's own tier-off
+            entries; {} without the tier-floors-off family. Not in repr.
+        end_dates (dict): (band, k, "all") -> the day the run's own tier-on
+            eager point's curve ended. Not in repr.
+        off_end_dates (dict): The same for the tier-off family. Not in repr.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. Default config.RANK_BY_DEFAULT.
+    """
+    weightings: tuple[str, ...]
+    own_weighting: str
+    caps: tuple[float, ...]
+    primary_cap: float
+    bands: tuple
+    off_bands: tuple
+    ks: tuple[float, ...]
+    primary_k: float
+    start_date: date
+    initial_balance: float
+    entries_by_band: dict = field(repr=False)
+    off_entries_by_band: dict = field(repr=False)
+    end_dates: dict = field(repr=False)
+    off_end_dates: dict = field(repr=False)
+    rank_by: str = RANK_BY_DEFAULT
+
+    def __post_init__(self) -> None:
+        """
+        Refuse weightings that name the run's own, or that config does not offer.
+
+        Raises:
+            ValueError: If own_weighting is one of weightings (its results are
+                the main ones), or any of them is not one of
+                config.WEIGHTING_CHOICES.
+        """
+        for weighting in (self.own_weighting, *self.weightings):
+            _checked_weighting(weighting)
+        if self.own_weighting in self.weightings:
+            raise ValueError(
+                f"WeightSweep's weightings {self.weightings!r} name the run's own weighting "
+                f"{self.own_weighting!r}, whose results are the main ones")
+
+    def sweep(self, weighting: str, *, tier_floors: bool = True,
+              caps: Iterable[float] | None = None) -> CapSweep:
+        """
+        The lazy size-cap sweep at one weighting and Tier floors setting.
+
+        Args:
+            weighting (str): One of self.weightings.
+            tier_floors (bool): Keyword-only. True (default) for the tier-on
+                bands; False for the bands the tiers bind at, re-run with the
+                tier floors off.
+            caps (Iterable[float] | None): Keyword-only. The caps to simulate,
+                each one of self.caps; None (default) means every one.
+
+        Returns:
+            CapSweep: Over the run's own entries at that setting's bands,
+                every k and the caps chosen, each pair sized by the
+                weighting, the "all" population only, with no eager point and
+                no checks, each cell ending on its eager twin's day; it
+                neither adds to held pairs, trims nor sells. Nothing is
+                simulated until one of its cells is read.
+
+        Raises:
+            ValueError: For a weighting not in self.weightings (the run's own
+                included: its results are the main ones), tier floors off on
+                a run without the tier-floors-off family, a cap not in
+                self.caps, or an end-date map with no day for one of the
+                setting's (band, k) cells.
+        """
+        if weighting not in self.weightings:
+            own = (" (the run's own weighting, whose results are the main ones)"
+                   if weighting == self.own_weighting else "")
+            raise ValueError(f"weighting {weighting!r}{own} is not one of {self.weightings}")
+        if not tier_floors and not self.off_bands:
+            raise ValueError("this run has no tier-floors-off family to weight")
+        chosen = self.caps if caps is None else tuple(sorted(set(caps)))
+        if any(cap not in self.caps for cap in chosen):
+            raise ValueError(f"size caps {chosen!r} are not all among {self.caps}")
+        bands = self.bands if tier_floors else self.off_bands
+        end_dates = self.end_dates if tier_floors else self.off_end_dates
+        # Refused here for the whole setting, before any cell is simulated,
+        # rather than by CapSweep when the cell without a day is read
+        missing = [(band, k) for band in bands for k in self.ks
+                   if end_dates.get((band, k, "all")) is None]
+        if missing:
+            raise ValueError(f"no end day recorded for the (band, k) cells {missing!r}: "
+                             "their curves would end on whatever day they were read")
+        return CapSweep(
+            caps=chosen, primary_cap=self.primary_cap, bands=tuple(bands), ks=self.ks,
+            primary_k=self.primary_k, start_date=self.start_date,
+            initial_balance=self.initial_balance, split_date=None, checks=False,
+            entries_by_band=self.entries_by_band if tier_floors else self.off_entries_by_band,
+            eager={}, tier_floors=tier_floors, end_dates=end_dates, rank_by=self.rank_by,
+            weighting=weighting)
 
 
 @dataclass
@@ -7797,6 +7948,13 @@ class BacktestSweep:
             "all" population only, never adding, trimming or selling). None
             unless run_backtest_sweep(close_sweep=True) ran on a feasible
             window. Every other field here is the run's own choice's.
+        weight_sweep (WeightSweep | None): The other weightings, equal risk
+            and maximum Sharpe: the run's own pairs sized by each, at every
+            band, Tier floors setting, k and size cap, simulated when a
+            report reads them (the "all" population only, never adding,
+            trimming or selling). It holds the run's own entries, not
+            copies. None unless run_backtest_sweep(weight_sweep=True) ran on
+            a feasible window. The run's own results are sized by Kelly.
         category_k (CategoryKResults | None): Per-category k's results: the
             all-time table, the four runs (Rebalance no, and yes until
             maturity, 1 day and 7 days) and the forecast scores. Its runs'
@@ -7916,6 +8074,8 @@ class BacktestSweep:
     # The other "Skip if closing within" choices, lazy (None unless
     # run_backtest_sweep(close_sweep=True))
     close_sweep: CloseSweep | None = None
+    # The other weightings, lazy (None unless run_backtest_sweep(weight_sweep=True))
+    weight_sweep: WeightSweep | None = None
     # Per-category k's table, four runs and scores (None unless
     # run_backtest_sweep(category_k_sweep=True) could build a table)
     category_k: CategoryKResults | None = None
@@ -24311,6 +24471,7 @@ def _sweep_from_candidates(
     move_sweep: bool = False,
     maturity_sweep: bool = False,
     close_sweep: bool = False,
+    weight_sweep: bool = False,
     wait_sweep: bool = False,
     category_k_sweep: bool = False,
     series_categories: Mapping | None = None,
@@ -24484,6 +24645,17 @@ def _sweep_from_candidates(
     per choice and Tier floors setting (its entries over its bands), then
     one naming the family's grid once it is built.
 
+    With weight_sweep, Phase 2 returns a WeightSweep
+    (BacktestSweep.weight_sweep): the run's own entries at every weighting
+    but the one the run's results are sized by (Kelly,
+    config.WEIGHTING_DEFAULT), over the same bands, k grid and caps as the
+    close family, tier floors on and off. Phase 1 finds nothing more for it,
+    since a weighting changes only how much a pair gets, and nothing is
+    simulated here: each cell ends its curves on the day its eager twin's
+    ended, from the same end-date maps. One INFO line names its grid. It is
+    built whatever k's the saved live settings hold for each pair, since
+    every result of the run's own is sized at one k.
+
     With category_k_sweep, Phase 1 also takes the entries per-category k's
     own rules find (config.CATEGORY_K_FIXED_TOGGLES: tier floors off,
     spread band 0-1, "Skip if closing within" off) from the first source
@@ -24603,6 +24775,9 @@ def _sweep_from_candidates(
             BacktestSweep.close_sweep. False (default) finds none and returns
             None: the run's passes and log lines are exactly those of a run
             without it.
+        weight_sweep (bool): Keyword-only. When True, also return the
+            weighting family described above on BacktestSweep.weight_sweep.
+            False (default) returns None.
         wait_sweep (bool): Keyword-only. When True (rebalance_sweep
             required), the Rebalance family also carries the waits after a
             trade of config.REBALANCE_WAIT_DAYS_CHOICES besides this module's
@@ -24656,8 +24831,8 @@ def _sweep_from_candidates(
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
-            carried from candidates), close_sweep, category_k, models and
-            rank_by — see BacktestSweep.
+            carried from candidates), close_sweep, weight_sweep, category_k,
+            models and rank_by — see BacktestSweep.
 
     Raises:
         ValueError: If rank_by is not one of config.RANK_BY_CHOICES; if
@@ -25145,13 +25320,13 @@ def _sweep_from_candidates(
     # it holds references to points already kept above, never a copy.
     eager: dict[tuple, SweepPoint] = {}
     # (band, k, "all") -> the last day the eager "all" point's curve ends on.
-    # The sell, Rebalance and close families end every cell's curves there
+    # The sell, Rebalance, close and weighting families end every cell's curves there
     # too, so a cell and its eager twin cover one span. Filled only with one
     # of those families (the tier-off loop fills its own map, since the two
     # share keys).
     lazy_end_dates: dict[tuple, date | None] = {}
     lazy_off_end_dates: dict[tuple, date | None] = {}
-    lazy_families = sell_sweep or rebalance_sweep or close_sweep
+    lazy_families = sell_sweep or rebalance_sweep or close_sweep or weight_sweep
     for bi, band in enumerate(bands, start=1):
         entries = entries_by_band[band]
         # The primary's is the object already measured and logged above.
@@ -25195,8 +25370,8 @@ def _sweep_from_candidates(
                 # single-band run (band_sweep False) still seeds its cells
                 eager[(band, point_k, "all")] = point
             if lazy_families:
-                # Keyed by the exact band and k objects the sell, Rebalance
-                # and close cells are read with (the tuples this loop and
+                # Keyed by the exact band and k objects the sell, Rebalance,
+                # close and weighting cells are read with (the tuples this loop and
                 # CapSweep.bands/.ks hold)
                 lazy_end_dates[(band, point_k, "all")] = _curve_end_date(point)
             if not band_sweep:
@@ -25260,7 +25435,7 @@ def _sweep_from_candidates(
     # carries it, resolved at simulation time) unioned into SIZE_CAP_SWEEP, as
     # the k grid unions its primary, so the eager points are always exact
     # members. Read by the size-cap sweeps and, with the size-cap sweep on, by
-    # the sell, Rebalance and close families; a run without the size-cap
+    # the sell, Rebalance, close and weighting families; a run without the size-cap
     # sweep never reads a point's stamped cap here.
     caps = (tuple(sorted(set(SIZE_CAP_SWEEP) | {primary.size_cap}))
             if cap_sweep else ())
@@ -25361,6 +25536,27 @@ def _sweep_from_candidates(
                      ", ".join(_close_choice_label(days) for days in close_days) or "none",
                      len(close_caps), len(bands), len(tier_off_bands), len(grid))
 
+    weighted = None
+    if weight_sweep:
+        # The run's own entries, the very objects the families above hold, at
+        # each weighting but Kelly over the same grid, tier floors on and off:
+        # the size-cap sweep's caps when it ran, else the run's own cap. No
+        # eager run sizes by another weighting, so each cell takes its curves'
+        # last day from the end-date maps built above; nothing simulated here
+        weight_caps = caps if cap_sweep else (primary.size_cap,)
+        weighted = WeightSweep(
+            weightings=tuple(w for w in WEIGHTING_CHOICES if w != WEIGHTING_DEFAULT),
+            own_weighting=WEIGHTING_DEFAULT,
+            caps=weight_caps, primary_cap=primary.size_cap, bands=tuple(bands),
+            off_bands=tuple(tier_off_bands), ks=tuple(grid), primary_k=effective_k,
+            start_date=start_date, initial_balance=initial_balance,
+            entries_by_band=entries_by_band, off_entries_by_band=tier_off_entries,
+            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates, rank_by=rank_by)
+        logging.info("Other weightings: %s x %d size cap(s) x %d band(s) (%d with the tier "
+                     "floors off) x %d k, each simulated when a report reads it",
+                     ", ".join(WEIGHTING_LABELS[w] for w in weighted.weightings),
+                     len(weight_caps), len(bands), len(tier_off_bands), len(grid))
+
     category_k = None
     if category_k_sweep:
         # Per-category k's tables, four runs and scores, from its own
@@ -25456,6 +25652,8 @@ def _sweep_from_candidates(
         extra_data_report=candidates.extra_data_report,
         # The other "Skip if closing within" choices, lazy (None: not asked for)
         close_sweep=closed,
+        # The run's own pairs at the other weightings, lazy (None: not asked for)
+        weight_sweep=weighted,
         # Per-category k's results (None: not asked for, or no table built)
         category_k=category_k,
         # The Models tab's results (None: no training run handed in, or
@@ -25497,6 +25695,7 @@ def run_backtest_sweep(
     max_volume_share: Any = None,
     buy_min_days_to_close: Any = None,
     close_sweep: bool = False,
+    weight_sweep: bool = False,
     category_k_sweep: bool = False,
     series_categories: Mapping | None = None,
     model_run: Any = None,
@@ -25600,6 +25799,12 @@ def run_backtest_sweep(
     results over the same grid, tier floors on and off, simulated only when
     a report reads them, with no adding to held pairs, no trimming and no
     selling. _sweep_from_candidates logs what it found and one summary line.
+
+    With weight_sweep, the result also carries the run's own pairs sized by
+    each weighting besides Kelly (BacktestSweep.weight_sweep), over the same
+    grid, tier floors on and off, simulated only when a report reads them,
+    with no adding to held pairs, no trimming and no selling.
+    _sweep_from_candidates logs one summary line.
 
     With category_k_sweep, the result also carries per-category k's results
     (BacktestSweep.category_k, _category_k_results): the table built from
@@ -25755,6 +25960,12 @@ def run_backtest_sweep(
             passes to the run and no simulation. False (default) returns
             None, as does the infeasible window. Backtest-only: a live run
             applies its own saved choice.
+        weight_sweep (bool): Keyword-only. When True, also return
+            BacktestSweep.weight_sweep — a lazy WeightSweep over every
+            weighting of config.WEIGHTING_CHOICES but Kelly, over the same
+            grid and caps as close_sweep. It adds no entry pass and no
+            simulation to the run. False (default) returns None, as does the
+            infeasible window. Backtest-only: a live run sizes by Kelly.
         category_k_sweep (bool): Keyword-only. When True, also return
             BacktestSweep.category_k, per-category k's results, built after
             the run's primary point from the entries per-category k's own
@@ -25819,9 +26030,9 @@ def run_backtest_sweep(
             the live_* fields, entry_checkpoint, the
             lazy sell_sweep, depth_model, the lazy rebalance_sweep, the
             run's settings (scheduled_close, stale_quote_max_age,
-            max_volume_share, buy_min_days_to_close), the lazy close_sweep,
-            category_k, models, rank_by, ranking_replays and k_by_days —
-            see BacktestSweep.
+            max_volume_share, buy_min_days_to_close), the lazy close_sweep
+            and weight_sweep, category_k, models, rank_by, ranking_replays
+            and k_by_days — see BacktestSweep.
 
     Raises:
         ValueError: Before any fetch or log line, if rank_by is not one of
@@ -25873,7 +26084,8 @@ def run_backtest_sweep(
         (config_same_event_ladders), the entry checkpoint
         and, when usable live defaults are saved, the live_* fields recorded,
         and the live-rule line logged either way, so callers need no special
-        case. No sell, Rebalance or close family is built there (all are None).
+        case. No sell, Rebalance, close or weighting family is built there
+        (all are None).
 
         Before the fetch, one INFO line names the entry checkpoint and its UTC
         times over [start_date, today]; it never raises. _prepare_candidates
@@ -26197,6 +26409,8 @@ def run_backtest_sweep(
                                                       else buy_min_days),
                                # No entries were found, so no other choice either
                                close_sweep=None,
+                               # ... and none to size by another weighting
+                               weight_sweep=None,
                                # ... and no candidate to build a per-category k table from
                                category_k=None,
                                models=models,
@@ -26219,7 +26433,7 @@ def run_backtest_sweep(
             sell_sweep=sell_sweep, live=live,
             depth_model=depth_model, rebalance_sweep=rebalance_sweep,
             move_sweep=move_sweep, maturity_sweep=maturity_sweep,
-            close_sweep=close_sweep, wait_sweep=wait_sweep,
+            close_sweep=close_sweep, weight_sweep=weight_sweep, wait_sweep=wait_sweep,
             category_k_sweep=category_k_sweep,
             # Kalshi's category listing, which files each candidate for the
             # per-category k tables as live runs file a pair

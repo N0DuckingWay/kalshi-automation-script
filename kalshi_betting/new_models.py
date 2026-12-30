@@ -840,7 +840,9 @@ def find_pairs(saved: SavedRun) -> Pairs:
     # How the Models page reads the saved settings: one column of their own, or a model's
     rule = backtester._saved_rule(live, saved.models.saved_read_on, sweep.primary.size_cap)
     close = sweep.close_sweep
-    # The run's own pairs, by spread band: every one of these results holds the same
+    # The run's own pairs, by spread band: every one of these results holds the same.
+    # The other weightings (weight_sweep) are not read: they size those same pairs
+    # another way, so they hold no pair that the results here lack
     own = sweep.rebalance_sweep or sweep.sell_sweep
     family = close or own
     if family is None:

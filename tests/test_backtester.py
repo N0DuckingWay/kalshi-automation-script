@@ -12079,6 +12079,56 @@ class TestBandSweepPhaseOneSubset:
                 assert any(m.startswith("Legs valued on a quote") for m in off_messages)
 
 
+def _patch_close_grid(mp: pytest.MonkeyPatch) -> None:
+    """
+    Serve TestBandSweepPhaseOneSubset's close fixture on a narrowed grid, for close_run and weight_run.
+
+    Args:
+        mp (pytest.MonkeyPatch): What patches backtester: the fixture's
+            markets and candles in place of Kalshi's, floors 0 and 0.25 x
+            ceilings 0.6 and 1, k 0.5 beside the primary 0.75, and a clock
+            that always reads 2026-09-26, so every curve ends on that day.
+    """
+    fixture = TestBandSweepPhaseOneSubset()
+    markets = fixture._close_markets()
+    mp.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
+    mp.setattr(backtester, "fetch_candlesticks",
+               lambda _c, ticker, *a, **k: fixture._CLOSE_CANDLES[ticker])
+    mp.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0, 0.25))
+    mp.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (0.6, 1.0))
+    mp.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (0.5,))
+    mp.setattr(backtester, "datetime", type(
+        "Clock", (TestCapSweepEndDate._Clock,),
+        {"moment": datetime(2026, 9, 26, 12, 0, tzinfo=UTC)}))
+
+
+def _logged_grid_run(start: date, **options) -> tuple["backtester.BacktestSweep", list[str]]:
+    """
+    Run one sweep over _patch_close_grid's fixture, with the band, tier-off and size-cap sweeps on.
+
+    Args:
+        start (date): The run's start date.
+        **options: run_backtest_sweep's keywords, which may turn those off.
+
+    Returns:
+        tuple[backtester.BacktestSweep, list[str]]: The result, and every line it logged.
+    """
+    handler = _LogCapture()
+    root = logging.getLogger()
+    old_level = root.level
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    try:
+        result = run_backtest_sweep(
+            hist_client=MagicMock(), live_client=MagicMock(), start_date=start,
+            initial_balance=10_000.0, same_event_ladders=True,
+            **{"band_sweep": True, "tier_off_sweep": True, "cap_sweep": True, **options})
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    return result, list(handler.messages)
+
+
 @pytest.fixture(scope="class")
 def close_run():
     """The close fixture of TestBandSweepPhaseOneSubset (ICE, DEW, MIST and
@@ -12098,36 +12148,12 @@ def close_run():
     mp = pytest.MonkeyPatch()
     try:
         apply_pre_toggle_defaults(toggles)
-        fixture = TestBandSweepPhaseOneSubset()
-        markets = fixture._close_markets()
-        mp.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
-        mp.setattr(backtester, "fetch_candlesticks",
-                   lambda _c, ticker, *a, **k: fixture._CLOSE_CANDLES[ticker])
-        mp.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0, 0.25))
-        mp.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (0.6, 1.0))
-        mp.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (0.5,))
-        mp.setattr(backtester, "datetime", type(
-            "Clock", (TestCapSweepEndDate._Clock,),
-            {"moment": datetime(2026, 9, 26, 12, 0, tzinfo=UTC)}))
+        _patch_close_grid(mp)
         start = date(2026, 1, 1)
 
         def run(own, **kw):
-            handler = _LogCapture()
-            root = logging.getLogger()
-            old_level = root.level
-            root.setLevel(logging.INFO)
-            root.addHandler(handler)
-            try:
-                res = run_backtest_sweep(
-                    hist_client=MagicMock(), live_client=MagicMock(), start_date=start,
-                    initial_balance=10_000.0, same_event_ladders=True,
-                    buy_min_days_to_close=own,
-                    **{"band_sweep": True, "tier_off_sweep": True, "cap_sweep": True,
-                       "close_sweep": True, **kw})
-            finally:
-                root.removeHandler(handler)
-                root.setLevel(old_level)
-            return res, list(handler.messages)
+            return _logged_grid_run(start, buy_min_days_to_close=own,
+                                    **{"close_sweep": True, **kw})
 
         on, msgs_on = run(7)
         off, msgs_off = run(7, close_sweep=False)
@@ -12334,6 +12360,236 @@ class TestCloseSweep:
         monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
         assert run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
                                   start_date=date(2026, 1, 1)).close_sweep is None
+
+
+@pytest.fixture(scope="class")
+def weight_run():
+    """The close fixture on close_run's narrowed grid (_patch_close_grid)
+    through run_backtest_sweep, with every other lazy family OFF, so the
+    end-date maps come from the weightings alone. Runs: with the weightings
+    ("on"), without them ("off"), and with them but no size-cap sweep
+    ("no_cap")."""
+    toggles = pytest.MonkeyPatch()
+    mp = pytest.MonkeyPatch()
+    try:
+        apply_pre_toggle_defaults(toggles)
+        _patch_close_grid(mp)
+        start = date(2026, 1, 1)
+        on, msgs_on = _logged_grid_run(start, weight_sweep=True)
+        off, msgs_off = _logged_grid_run(start)
+        no_cap, _ = _logged_grid_run(start, weight_sweep=True, cap_sweep=False)
+        mp.undo()
+        yield SimpleNamespace(on=on, off=off, no_cap=no_cap, msgs_on=msgs_on,
+                              msgs_off=msgs_off, start=start)
+    finally:
+        mp.undo()
+        toggles.undo()
+
+
+@pytest.mark.usefixtures("weight_run")
+class TestWeightSweep:
+    """run_backtest_sweep(weight_sweep=True): the run's own pairs sized by
+    equal risk and by maximum Sharpe, a lazy WeightSweep over the two, tier
+    floors on and off, the "all" population only, with no adding to held
+    pairs, no trimming and no selling. The run's own results do not change;
+    every cell is simulated when read, equals a direct simulation of the
+    run's own entries at that weighting, and ends on the day the run's own
+    eager point of that (band, k) ended. It holds the run's own entry
+    dicts, never copies, so a saved run stores each once."""
+
+    _OTHERS = "Other weightings"
+    _TWO = (config.WEIGHTING_EQUAL_RISK, config.WEIGHTING_MAX_SHARPE)
+
+    @staticmethod
+    def _settings(run):
+        """(tier_floors, bands, end dates, entries, the run's size-cap sweep) for each setting."""
+        family = run.weight_sweep
+        return ((True, family.bands, family.end_dates, family.entries_by_band, run.cap_sweep),
+                (False, family.off_bands, family.off_end_dates, family.off_entries_by_band,
+                 run.tier_off_cap_sweep))
+
+    def test_the_family_holds_both_other_weightings_over_the_run_s_grid(self, weight_run):
+        on, no_cap = weight_run.on, weight_run.no_cap
+        family = on.weight_sweep
+        assert (family.weightings, family.own_weighting) == (self._TWO, config.WEIGHTING_KELLY)
+        # The size-cap sweep's caps, bands and k grid, tier floors on and off
+        assert family.caps == on.cap_sweep.caps and len(family.caps) > 1
+        assert family.bands == on.cap_sweep.bands and len(family.bands) == 4
+        assert family.off_bands == on.tier_off_cap_sweep.bands == family.bands
+        assert family.ks == on.cap_sweep.ks == (0.5, 0.75)
+        assert (family.primary_cap, family.primary_k) == (on.primary.size_cap, on.primary.k)
+        assert (family.start_date, family.initial_balance) == (weight_run.start, 10_000.0)
+        # Each Tier floors setting's own last days, which could differ
+        assert family.end_dates is not family.off_end_dates
+        assert family.sweep(self._TWO[0]).end_dates is family.end_dates
+        assert (family.sweep(self._TWO[0], tier_floors=False).end_dates
+                is family.off_end_dates)
+        # Without the size-cap sweep, the run's own cap alone
+        assert no_cap.weight_sweep.caps == (no_cap.primary.size_cap,)
+        assert [m for m in weight_run.msgs_on if m.startswith(self._OTHERS)] == [
+            f"{self._OTHERS}: Equal risk, Maximum Sharpe x {len(family.caps)} size cap(s) x 4 "
+            "band(s) (4 with the tier floors off) x 2 k, each simulated when a report "
+            "reads it"]
+
+    def test_every_cell_equals_a_direct_simulation_and_ends_on_the_main_day(self, weight_run):
+        run, checked, other_sizes = weight_run.on, 0, dict.fromkeys(self._TWO, 0)
+        family = run.weight_sweep
+        for tier_floors, bands, end_dates, entries, capped in self._settings(run):
+            for weighting in self._TWO:
+                sweep = family.sweep(weighting, tier_floors=tier_floors)
+                assert (sweep.weighting, sweep.checks, sweep.eager) == (weighting, False, {})
+                for band in bands:
+                    for k in family.ks:
+                        cell = sweep.cell(band, k)
+                        assert tuple(cell) == family.caps
+                        # The main run's eager twin of this (band, k)
+                        twin = capped.eager[(band, k, "all")]
+                        end = end_dates[(band, k, "all")]
+                        assert end == backtester._curve_end_date(twin) == date(2026, 9, 26)
+                        for cap, by_pop in cell.items():
+                            assert set(by_pop) == {"all"}
+                            point = by_pop["all"]
+                            assert (point.weighting, point.add_to_held, point.trim_to_kelly,
+                                    point.sell_at, point.tier_floors, point.size_cap,
+                                    point.halves, point.ex_top_event) == (
+                                weighting, False, False, None, tier_floors, cap, None, None)
+                            assert backtester._curve_end_date(point) == end
+                            direct = backtester._simulate_at_discount(
+                                entries[band], weight_run.start, 10_000.0, k=k,
+                                spread_band=band, size_cap=cap, quiet=True, end_date=end,
+                                weighting=weighting,
+                                **({} if tier_floors else {"tier_floors": False}))
+                            TestSellSweep._same_run(point, direct)
+                            checked += 1
+                        # The run's own twin, sized by Kelly, holds another number of contracts
+                        mine = {t.ticker_a: t.n for t in cell[family.primary_cap]["all"].trades}
+                        other_sizes[weighting] += mine != {t.ticker_a: t.n for t in twin.trades}
+        assert checked == 2 * 2 * 4 * 2 * len(family.caps)
+        # Not vacuous: each weighting sizes some cells as Kelly does not
+        assert all(count > 0 for count in other_sizes.values()), other_sizes
+
+    def test_only_the_caps_asked_for_are_simulated(self, weight_run):
+        family = weight_run.on.weight_sweep
+        few = (family.caps[4], family.caps[1])
+        sweep = family.sweep(self._TWO[0], caps=few)
+        assert sweep.caps == tuple(sorted(few))
+        assert tuple(sweep.cell(family.bands[0], 0.5)) == tuple(sorted(few))
+
+    def test_with_the_family_on_the_run_s_own_results_do_not_change(self, weight_run):
+        on, off = weight_run.on, weight_run.off
+        assert off.weight_sweep is None
+        same = TestTierOffSweep._same_point
+        same(on.primary, off.primary)
+        for mine, theirs in ((on.points, off.points), (on.scenarios, off.scenarios),
+                             (on.tier_off_scenarios, off.tier_off_scenarios)):
+            assert len(mine) == len(theirs) > 0
+            for a, b in zip(mine, theirs, strict=True):
+                same(a, b)
+        # Every other field, the lazy size-cap sweeps aside, is equal
+        lazy = {"primary", "points", "scenarios", "tier_off_scenarios", "cap_sweep",
+                "tier_off_cap_sweep", "weight_sweep"}
+        for f in fields(backtester.BacktestSweep):
+            if f.name not in lazy:
+                assert getattr(on, f.name) == getattr(off, f.name), f.name
+        # Every log line but the weightings' own is the same, in the same order
+        assert [m for m in weight_run.msgs_on if not m.startswith((self._OTHERS, "Peak RSS"))] \
+            == [m for m in weight_run.msgs_off if not m.startswith("Peak RSS")]
+
+    def test_a_choice_or_setting_it_does_not_hold_is_refused(self, weight_run):
+        family = weight_run.on.weight_sweep
+        band = family.bands[0]
+        with pytest.raises(ValueError, match="the run's own weighting"):
+            family.sweep(config.WEIGHTING_KELLY)
+        for bad in ("Equal risk", "", None, 0.08, True):
+            with pytest.raises(ValueError, match="is not one of"):
+                family.sweep(bad)
+        with pytest.raises(ValueError, match="size caps"):
+            family.sweep(self._TWO[0], caps=(0.123,))
+        bare = dc_replace(family, off_bands=(), off_entries_by_band={}, off_end_dates={})
+        with pytest.raises(ValueError, match="tier-floors-off"):
+            bare.sweep(self._TWO[0], tier_floors=False)
+        assert bare.sweep(self._TWO[0]).cell(band, 0.5)
+        # A cell with no end day is refused in sweep() itself, naming the cell
+        for tier_floors, bands, end_dates, _entries, _capped in self._settings(weight_run.on):
+            key = (bands[-1], family.ks[0], "all")
+            for gone in ({k: v for k, v in end_dates.items() if k != key},
+                         {**end_dates, key: None}):
+                name = "end_dates" if tier_floors else "off_end_dates"
+                with pytest.raises(ValueError, match="no end day"):
+                    dc_replace(family, **{name: gone}).sweep(self._TWO[1],
+                                                            tier_floors=tier_floors)
+
+    def test_a_family_s_weightings_never_name_the_run_s_own(self, weight_run):
+        family = weight_run.on.weight_sweep
+        with pytest.raises(ValueError, match="the run's own weighting"):
+            dc_replace(family, weightings=config.WEIGHTING_CHOICES)
+        with pytest.raises(ValueError, match="weighting must be one of"):
+            dc_replace(family, weightings=(*self._TWO, "Kelly"))
+
+    def test_it_holds_the_runs_own_entries(self, weight_run):
+        run = weight_run.on
+        # As a full backtest saves it: the whole result in one pickle
+        saved = pickle.dumps(run, protocol=pickle.HIGHEST_PROTOCOL)
+        for sweep in (run, pickle.loads(saved)):
+            held = 0
+            for _tiers, bands, _ends, entries, capped in self._settings(sweep):
+                assert entries is capped.entries_by_band
+                assert tuple(entries) == bands
+                for band in bands:
+                    own = capped.entries_by_band[band]
+                    assert len(entries[band]) == len(own) > 0
+                    assert all(a is b for a, b in zip(entries[band], own, strict=True))
+                    held += len(own)
+            assert held > 8
+        # So the file grows by the family's own few fields, not by its entries
+        without = pickle.dumps(dc_replace(run, weight_sweep=None),
+                               protocol=pickle.HIGHEST_PROTOCOL)
+        alone = pickle.dumps(run.weight_sweep, protocol=pickle.HIGHEST_PROTOCOL)
+        assert len(saved) - len(without) < len(alone) / 5
+
+    def test_the_family_survives_pickling(self, weight_run):
+        family = weight_run.on.weight_sweep
+        copy = pickle.loads(pickle.dumps(family))
+        assert (copy.weightings, copy.own_weighting, copy.caps, copy.bands, copy.off_bands,
+                copy.ks) == (family.weightings, family.own_weighting, family.caps, family.bands,
+                             family.off_bands, family.ks)
+        band, k = (0.0, 1.0), 0.75
+        for weighting in family.weightings:
+            a, b = (f.sweep(weighting).cell(band, k) for f in (family, copy))
+            for cap in family.caps:
+                assert a[cap]["all"].trades
+                TestSellSweep._same_run(a[cap]["all"], b[cap]["all"])
+
+    @pytest.mark.parametrize("own_ks", [
+        lambda: {"pair_choice": config.PAIR_CHOICE_EXPECTED, "k_by_days": make_k_by_days()},
+        lambda: {**config.CATEGORY_K_FIXED_TOGGLES, "category_k": make_k_table()}],
+        ids=["K by days", "per-category k"])
+    def test_saved_settings_with_a_k_for_each_pair_change_nothing_in_it(self, monkeypatch,
+                                                                       own_ks):
+        # The run's own results are sized at one k whatever the saved live
+        # settings hold, so the weightings are built and trade the same
+        options = {"weight_sweep": True, "sweep": False}
+        plain = TestRunBacktestSweep()._sweep(monkeypatch, **options).weight_sweep
+        saved = dc_replace(config.live_settings(), **own_ks())
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        beside = TestRunBacktestSweep()._sweep(
+            monkeypatch, measure_k_by_days=True, category_k_sweep=True,
+            series_categories={"EVA": ("Politics", ()), "EVB": ("Politics", ())}, **options)
+        family = beside.weight_sweep
+        assert (family.weightings, family.ks) == (self._TWO, (beside.primary.k,))
+        for weighting in self._TWO:
+            mine, theirs = (f.sweep(weighting).cell(f.bands[0], f.ks[0])[f.primary_cap]["all"]
+                            for f in (family, plain))
+            # Compared field by field but for the quotes a trade keeps to be valued
+            # on later: per-category k's runs rebalance, which stores them daily
+            assert mine.trades and mine.trades == theirs.trades
+
+    def test_a_window_with_no_monday_has_none(self, monkeypatch):
+        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+        assert run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                  start_date=date(2026, 1, 1),
+                                  weight_sweep=True).weight_sweep is None
+
 
 @pytest.mark.usefixtures("golden_band_sweep")
 class TestTimeSeriesPopulation:
@@ -22501,7 +22757,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v19"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v20"
 
     # ── In the sweep: the entries' three sources ──
 
@@ -29184,6 +29440,8 @@ class TestRankBy:
             list(result.sell_sweep.sold_grid(band, k, **tiers))
             for days in result.close_sweep.days:
                 result.close_sweep.sweep(days, **tiers).cell(band, k)
+            for weighting in result.weight_sweep.weightings:
+                result.weight_sweep.sweep(weighting, **tiers).cell(band, k)
 
     @pytest.mark.parametrize("choice", config.RANK_BY_CHOICES)
     def test_the_choice_reaches_every_simulation_of_a_run(self, monkeypatch, choice):
@@ -29193,7 +29451,7 @@ class TestRankBy:
         result = TestRunBacktestSweep()._sweep(
             monkeypatch, band_sweep=True, tier_off_sweep=True, cap_sweep=True, sell_sweep=True,
             rebalance_sweep=True, move_sweep=True, maturity_sweep=True, wait_sweep=True,
-            close_sweep=True, rank_by=choice,
+            close_sweep=True, weight_sweep=True, rank_by=choice,
             model_run=TestSweepModelReplays()._model_run(monkeypatch))
         assert result.rank_by == choice
         during = len(asked)
@@ -29201,7 +29459,8 @@ class TestRankBy:
         # Models tab's replays and the Backtest tab's
         assert during > 60 and result.models.views and result.models.cap_replays
         # A pickled family goes to a worker process with its ranking
-        for family in (result.sell_sweep, result.rebalance_sweep, result.close_sweep):
+        for family in (result.sell_sweep, result.rebalance_sweep, result.close_sweep,
+                       result.weight_sweep):
             assert pickle.loads(pickle.dumps(family)).rank_by == choice
         self._read_every_family(result)
         assert len(asked) > during + 20

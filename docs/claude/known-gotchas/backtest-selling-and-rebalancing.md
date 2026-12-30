@@ -30,7 +30,7 @@ How the backtest sells, trims and adds to the pairs it holds, how each rule diff
 - **Checkpoint:** the moment the simulation trades, 09:00 Los Angeles time (`backtester.SCHEDULED_RUN`). Mondays only, or every day in a run that rebalances.
 - **Position:** every open trade joined by a shared market. That is a pair plus all that was added to it.
 - **Lone leg:** for a trim, the later market of a pair, still open after the earlier one paid out $0. For a sale or an add-on, any single market left after its partner paid out.
-- **Family:** a group of runs the backtest saves the inputs of but does not simulate. `BacktestSweep` holds them: `CapSweep` (size caps), `SellSweep`, `RebalanceSweep` and `CloseSweep` ("Skip if closing within"). The runs are simulated while the page is built.
+- **Family:** a group of runs the backtest saves the inputs of but does not simulate. `BacktestSweep` holds them: `CapSweep` (size caps), `SellSweep`, `RebalanceSweep`, `CloseSweep` ("Skip if closing within") and `WeightSweep` ([the other weightings](backtest-sweeps.md#the-other-weightings-in-the-saved-run)). All but `WeightSweep`'s, which no page reads, are simulated while the page is built.
 - **Cell:** one Tier floors setting, spread band and `k`. A band's cells each cover every size cap.
 - **Chunk:** the packed trades and curve of one scenario, as the page loads them.
 - **Modeled ladder:** the bids `depth_model` estimates below a candle's best bid, from the market's volume. A real book is not on record.

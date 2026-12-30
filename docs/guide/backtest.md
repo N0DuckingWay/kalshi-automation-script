@@ -126,7 +126,7 @@ python3 -m kalshi_betting.backtest --no-same-event-ladders --no-scheduled-close
 
 ### What the page simulates
 
-These are all on by default. Each flag leaves something out, so the run or the page build is shorter and the page smaller.
+These are all on by default. Each flag leaves something out, so the run or the page build is shorter and the page smaller. The exception is `--no-weight-sweep`, which only leaves results out of the saved run.
 
 ```bash
 # A much quicker page: no Sell and no Rebalance menus
@@ -144,6 +144,7 @@ python3 -m kalshi_betting.backtest --no-sell-sweep --no-rebalance-sweep
 | `--no-maturity-sweep` | The "Rebalance until" menu; Rebalance stays |
 | `--no-wait-sweep` | Every "Wait after a trade" but 7 days; Rebalance stays |
 | `--no-close-sweep` | Every "Skip if closing within" but the run's own |
+| `--no-weight-sweep` | Nothing: no menu shows these results. The saved run then lacks the same pairs sized by equal risk and by maximum Sharpe instead of Kelly |
 | `--no-category-k-sweep` | The Per-category k menu and table. A full run then also removes an earlier run's `k_table.json` |
 
 `--no-sell-sweep` and `--no-rebalance-sweep` save the most time. A menu that was left out is shown shut or with only the run's own value.
@@ -195,7 +196,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalan
 
 Use this after a change to the page's own code, or to finish a page build that stopped. It loads the saved run and builds every page again. It asks Kalshi for nothing and trains no model, but it downloads the Treasury bill yields again (unless a stopped build kept them) and the S&P 500's prices.
 
-The menus that are simulated while the page is built are simulated again, so a full rebuild takes as long as that step of the full run. The `--no-...-sweep` flags for the size caps, Sell, Rebalance, its three menus, "Skip if closing within" and per-category k leave those out, and the page flags (`--no-eda`, `--no-pair-page`, `--no-model-page`), `--workers` and `--no-resume` work too. A rebuild keeps an earlier `k_table.json` when the saved run has no per-category k runs, and writes the file again when it has them.
+The menus that are simulated while the page is built are simulated again, so a full rebuild takes as long as that step of the full run. The `--no-...-sweep` flags for the size caps, Sell, Rebalance, its three menus, "Skip if closing within" and per-category k leave those out, and the page flags (`--no-eda`, `--no-pair-page`, `--no-model-page`), `--workers` and `--no-resume` work too. `--no-weight-sweep` is accepted, but changes nothing on the page and saves no time. A rebuild keeps an earlier `k_table.json` when the saved run has no per-category k runs, and writes the file again when it has them.
 
 The flags that shape a run (`--start-date`, `--balance`, `--no-cache`, `--latest-data`, `--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`, `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing within" flags, `--no-pair-data`, `--pair-data-only`, `--no-models` and `--new-models-only`) are refused with it, because the saved run already has its own values.
 

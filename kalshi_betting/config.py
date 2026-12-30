@@ -1379,9 +1379,13 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v19 adds ModelResults.input_effects and ModelResults.shap, what each input
-# column does to each final model's forecast; a v18 file lacks them.
-# (v18 added ModelResults.month_scores, every column's and Kalshi's price's
+# v20 adds BacktestSweep.weight_sweep, the run's pairs sized by equal risk and
+# by maximum Sharpe (backtester.WeightSweep), and the weighting each
+# simulation sized by (weighting on SweepPoint and CapSweep); a v19 file
+# lacks them.
+# (v19 added ModelResults.input_effects and ModelResults.shap, what each input
+# column does to each final model's forecast. v18 added
+# ModelResults.month_scores, every column's and Kalshi's price's
 # forecast scores on each tested month's own hours. v17 added a third view to
 # each tested month of ModelResults.views, scored only on the hours the saved
 # rules allow (MODEL_ROW_SET_RULES), when there are such rules. v16 added the
@@ -1428,7 +1432,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v19"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v20"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
