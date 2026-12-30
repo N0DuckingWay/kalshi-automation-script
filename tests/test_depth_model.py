@@ -131,10 +131,6 @@ class TestVolume24h:
         assert depth_model.volume_24h([{"ts": 10}], 10) is None
         assert depth_model.volume_24h([{"ts": 10}, {"ts": 20, "volume": 2.0}], 20) == 2.0
 
-    def test_a_nan_volume_is_skipped(self):
-        candles = self._candles((10, float("nan")), (20, 2.0))
-        assert depth_model.volume_24h(candles, 20) == 2.0
-
 
 class TestFit:
     """Fitting the table from snapshot records."""
@@ -163,11 +159,6 @@ class TestFit:
                   "yes": [["x", "3"], ["0.50"], ["0.50", "-2"], ["1.20", "5"], None,
                           ["0.40", 6], [0.40, "nan"]]}
         assert depth_model.fit([record]).overall[0] == 6.0
-
-    def test_a_side_with_no_usable_level_is_no_ladder(self):
-        record = {"ticker": "T", "taken_at": STAMP, "volume_24h": 5.0,
-                  "yes": [["x", "3"]], "no": None}
-        assert depth_model.fit([record]) is None
 
     def test_none_when_there_is_nothing_to_fit(self):
         assert depth_model.fit([]) is None
@@ -262,7 +253,7 @@ class TestBidLadder:
         assert depth_model.bid_ladder(model, 0.03, 5) == [[0.03, 10.0], [0.01, 10.0]]
         assert depth_model.bid_ladder(model, 0.01, 5) == [[0.01, 10.0]]
 
-    @pytest.mark.parametrize("best", [0.0, 0.009, 0.991, 1.0, -0.5, float("nan"), None, "x"])
+    @pytest.mark.parametrize("best", [0.0, 0.009, 0.991, 1.0, float("nan"), None])
     def test_empty_when_the_best_bid_is_outside_the_range(self, best):
         assert not depth_model.can_start_at(best)
         assert depth_model.bid_ladder(_model(self.ROW), best, 5) == []

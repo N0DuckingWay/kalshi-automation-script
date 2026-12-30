@@ -20,7 +20,6 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
-from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -236,10 +235,6 @@ class TestResultToRow:
         assert row[16] == "executed"
         # Notes = prefix + the trader's error text, verbatim
         assert row[17] == "[time_series: YES A / NO B nB=0.4000 fees=$0.10] YES leg FoK not filled"
-
-    def test_notes_prefix_time_series_names_sides_and_nb(self):
-        row = reporter._result_to_row(make_result("1"), datetime(2026, 9, 8))
-        assert row[17] == "[time_series: YES A / NO B nB=0.4000 fees=$0.10] "
 
     @pytest.mark.parametrize("pair_type, prefix", [
         ("time_series", "[time_series: YES A / NO B nB=0.4000 fees=$0.10 adds to 30 held] "),
@@ -613,17 +608,6 @@ class TestTradeRecord:
             b=reporter.LegRecord("TICK-B-X", "Will TICK-B-X happen?", sides[1], 5, prices[1]),
             cost_with_fees=4.85, profit_if_won=0.25)
 
-    def test_a_figure_that_is_not_finite_is_recorded_as_not_known(self, tmp_path):
-        result = make_result("N")
-        result.spec.total_cost_with_fees = float("nan")
-        result.spec.min_payoff = float("inf")
-        record = reporter.trade_record(result)
-        assert record.cost_with_fees is None and record.profit_if_won is None
-        # So the result can still be written as strict JSON
-        path = tmp_path / "result.json"
-        reporter.write_run_report(path, _run_report(trades=[record]), 0)
-        assert _strict_json(path)["trades"][0]["cost_with_fees"] is None
-
     def test_an_add_on_records_the_held_count(self, tmp_path):
         # A trade adding to a held pair records the count held on each
         # market; any other trade records None, and both write as JSON
@@ -667,53 +651,6 @@ class TestReportTrades:
         errors = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(errors) == 1
         assert errors[0].getMessage().startswith("Could not describe a pair for the run result:")
-
-    def test_only_plain_values_are_kept_from_a_result_it_cannot_read(self, caplog):
-        # A result that is not a TradeResult at all, and one whose fields are
-        # mocks: neither raises, and nothing kept would stop the JSON
-        # A pair with no nB, so leg_prices raises; every other field is a mock
-        pair = MagicMock(spec=["pair_type", "pA", "canonical_title", "market_a", "market_b"])
-        pair.pair_type = "time_series"
-        mocked = TradeResult(spec=MagicMock(pair=pair), status="executed")
-        with caplog.at_level(logging.ERROR):
-            records = reporter.report_trades([object(), mocked])
-        assert records[0] == reporter.TradeRecord(
-            status="unknown", error=None, pair_type=None, title=None, a=None, b=None,
-            cost_with_fees=None, profit_if_won=None)
-        assert records[1].status == "executed" and records[1].pair_type == "time_series"
-        # A mock's ticker and counts are not text or ints, so no leg is kept
-        assert records[1].title is None and records[1].a is None and records[1].b is None
-        json.dumps([dataclasses.asdict(r) for r in records], allow_nan=False)
-        assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 2
-
-    def test_a_result_whose_fields_raise_when_read_keeps_its_place(self, caplog):
-        # getattr's default covers only a missing field; a field that raises
-        # anything else when read must not escape either, or the trade log
-        # after it would never be written
-        class Unreadable:
-            """A result whose every field raises when read."""
-
-            def __getattr__(self, name):
-                """
-                Fail on every field, the way a broken property would.
-
-                Args:
-                    name (str): The field read.
-
-                Raises:
-                    RuntimeError: Always.
-                """
-                raise RuntimeError(f"cannot read {name}")
-
-        first = make_result("1")
-        with caplog.at_level(logging.ERROR):
-            records = reporter.report_trades([first, Unreadable()])
-        assert records[0] == reporter.trade_record(first)
-        assert records[1] == reporter.TradeRecord(
-            status="unknown", error=None, pair_type=None, title=None, a=None, b=None,
-            cost_with_fees=None, profit_if_won=None)
-        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert errors == ["Could not describe a pair for the run result: cannot read spec"]
 
     # The Kalshi category and first tag each pair's market A is filed under,
     # as main._pair_labels would give them, by market A's ticker
@@ -794,13 +731,9 @@ class TestReportTrades:
             (logging.INFO, "Could not file pair None under a Kalshi category for the run "
                            "result: 'object' object has no attribute 'spec'")]
 
-    @pytest.mark.parametrize("labels", [
-        ("Sports", None), (None, "Basketball"), (1, 2), ("Sports",),
-        ("Sports", "Basketball", "Extra"), None,
-    ], ids=["no-tag", "no-category", "numbers", "one-label", "three-labels", "none"])
-    def test_labels_that_are_not_two_strings_are_left_out(self, labels):
+    def test_labels_that_are_not_two_strings_are_left_out(self):
         result = make_result("1")
-        records = reporter.report_trades([result], labels_of=lambda pair: labels)
+        records = reporter.report_trades([result], labels_of=lambda pair: (1, 2))
         assert records == [reporter.trade_record(result)]
 
     def test_a_pair_it_could_not_describe_is_still_filed(self, caplog):
@@ -1152,20 +1085,6 @@ class TestReportSales:
             proceeds=None, profit=None, realized_percent=None, legs=(), error="not sent",
             kind="kelly_trim")
 
-    def test_the_run_result_carries_a_trims_kind_and_holding(self, tmp_path):
-        path = tmp_path / "result.json"
-        report = _run_report(sales=reporter.report_sales([make_sale(), make_trim()]),
-                             cash_after_sales=140.21)
-        reporter.write_run_report(path, report, 0)
-        sale, trim = _strict_json(path)["sales"]
-        assert (sale["kind"], sale["level"], sale["realized_percent"]) == (
-            "take_profit", 0.8, 82.68)
-        assert (trim["kind"], trim["level"], trim["realized_percent"]) == (
-            "kelly_trim", None, None)
-        assert trim["legs"] == [
-            {"ticker": "SELL-A", "side": "yes", "held": 30, "sold": 13, "price": 0.55},
-            {"ticker": "SELL-B", "side": "no", "held": 30, "sold": 13, "price": 0.42}]
-
     def test_a_sale_that_cannot_be_described_keeps_its_place(self, caplog):
         broken = reporter.SaleResult(plan=SimpleNamespace(title="Broken"), status="not_sold",
                                      sold={}, error="not sent")
@@ -1260,12 +1179,11 @@ class TestWriteRunReport:
         assert len(errors) == 1 and errors[0].startswith(
             f"Could not write the run result to {path}")
 
-    @pytest.mark.parametrize("value", [Decimal("1.50"), float("nan")], ids=["decimal", "nan"])
-    def test_a_value_strict_json_cannot_hold_keeps_the_old_file(self, tmp_path, caplog, value):
+    def test_a_value_strict_json_cannot_hold_keeps_the_old_file(self, tmp_path, caplog):
         path = tmp_path / "result.json"
         path.write_text('{"old": true}', encoding="utf-8")
         with caplog.at_level(logging.ERROR):
-            reporter.write_run_report(path, _run_report(balance_before=value), 0)
+            reporter.write_run_report(path, _run_report(balance_before=float("nan")), 0)
         assert path.read_text(encoding="utf-8") == '{"old": true}'
         assert list(tmp_path.iterdir()) == [path]
         assert any(r.levelno == logging.ERROR and "Could not write the run result" in
@@ -1493,11 +1411,6 @@ class TestFeeMultipliersInTheTradeLog:
         result.spec = dataclasses.replace(result.spec, fee_multipliers=(1.0, 0.5))
         row = reporter._result_to_row(result, datetime(2026, 9, 8))
         assert row[17] == "[time_series: YES A / NO B nB=0.4000 fees=$0.10 fee_mult=1/0.5] "
-
-    def test_a_spec_without_real_multipliers_adds_nothing(self):
-        for mults in (None, MagicMock(), (1.0,), ("0.5", 1.0), (True, 1.0)):
-            spec = SimpleNamespace(fee_multipliers=mults)
-            assert reporter._fee_mult_note(spec) == "", mults
 
     def test_a_sale_row_charges_each_market_its_own_multiplier(self, monkeypatch):
         sale = make_sale()

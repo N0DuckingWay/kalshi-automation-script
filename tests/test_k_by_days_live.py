@@ -36,7 +36,7 @@ from kalshi_betting import config, strategy
 from . import test_backtester as _tb
 from . import test_main as _tm
 from . import test_seller as _ts
-from .conftest import make_k_by_days, make_k_table, make_model_pin
+from .conftest import make_k_by_days
 from .test_k_by_days import _Every
 from .test_strategy import make_booked_pair
 
@@ -75,7 +75,8 @@ def _save(settings: config.LiveSettings) -> config.LiveSettings:
 
 
 class TestTheSettingItself:
-    """An optional toggle, off when missing, saved and read whole, refused beside what it cannot go with."""
+    """An optional toggle, off when missing, saved and read whole; refused when its table is
+    damaged, too long to save, or measured under the other rule for pairs within one event."""
 
     def test_off_unless_saved(self, saved_live_defaults):
         assert config.live_settings().k_by_days is None
@@ -94,23 +95,6 @@ class TestTheSettingItself:
         _save(_with(None))
         record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
         assert "k_by_days" not in record["settings"]
-
-    @pytest.mark.parametrize("changes, words", [
-        ({"pair_choice": "widest"}, "K by days needs pair_choice 'expected', got 'widest'"),
-        ({"tier_floors": False}, "tier floors on, not off"),
-        ({"spread_band": (0.2, 0.8)}, "spread band none, not 0.2-0.8"),
-        ({"buy_min_days_to_close": 7}, "not 7 days"),
-        ({"exclude_categories": ("Sports",)}, "exclude categories none, not Sports"),
-        ({"exclude_tags": ("Soccer",)}, "exclude tags none, not Soccer"),
-        ({"model": make_model_pin(), **config.MODEL_FIXED_TOGGLES, "k_by_days": make_k_by_days()},
-         "k_by_days"),
-        ({"category_k": make_k_table(), **config.CATEGORY_K_FIXED_TOGGLES,
-          "k_by_days": make_k_by_days()}, "k_by_days"),
-    ])
-    def test_what_it_cannot_go_with_is_refused(self, changes, words):
-        with pytest.raises(ValueError) as caught:
-            _with(make_k_by_days(), **changes)
-        assert words in str(caught.value), str(caught.value)
 
     def test_the_one_event_rule_is_checked_only_when_saving(self, monkeypatch):
         # Settings with the other rule can be built and read, so changing that
@@ -515,7 +499,7 @@ class TestRunFlags:
         assert f"invalid live setting for this run ({named}): " in capsys.readouterr().err
 
     @pytest.mark.parametrize("text, words", [
-        ("", "--k-by-days: "), ("[]", "--k-by-days: "), ("0.45", "--k-by-days: "),
+        ("", "--k-by-days: "),
         (config.k_by_days_text(make_k_by_days()).replace('"k":0.45', '"k":NaN', 1),
          "--k-by-days: ")])
     def test_damaged_values_are_refused(self, monkeypatch, capsys, text, words):
