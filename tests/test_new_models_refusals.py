@@ -93,11 +93,11 @@ def test_a_missing_saved_run_asks_for_a_full_one(folder):
 def test_a_full_run_is_asked_for_from_the_same_first_day(folder, monkeypatch, check):
     monkeypatch.setattr(nm, check, lambda *_: (_ for _ in ()).throw(nm.Refused("They differ.")))
     assert _refused(folder).endswith(
-        "A full backtest is needed: python3 -m kalshi_betting.backtest --start-date 2026-03-01")
+        f"A full backtest is needed: python3 -m kalshi_betting.backtest --start-date {fixture.START}")
 
 
 @pytest.mark.parametrize("change, end", [
-    ({"format": "backtest-sweep-v1", "fingerprint_parts": None}, " --start-date 2026-03-01"),
+    ({"format": "backtest-sweep-v1", "fingerprint_parts": None}, f" --start-date {fixture.START}"),
     ({"start_date": "2026-03"}, ""), ({"start_date": None}, "")],
     ids=["an older format", "no whole day", "no day"])
 def test_the_first_day_is_read_from_a_saved_run_that_cannot_be_used(folder, change, end):
@@ -267,7 +267,7 @@ def test_a_training_that_cannot_even_start_is_refused(folder, monkeypatch, error
 
 
 FORECASTS = f"{config.MODELS_DIRNAME}/{config.MODEL_PREDICTIONS_FILENAME}"
-COMMAND = "python3 -m kalshi_betting.backtest --start-date 2026-03-01"
+COMMAND = f"python3 -m kalshi_betting.backtest --start-date {fixture.START}"
 FULL_RUN = f"A full backtest is needed: {COMMAND}"
 
 
@@ -312,10 +312,11 @@ def test_no_full_backtest_asks_to_delete_the_forecasts(folder, no_training, kept
     """
     Its own training finds a damaged file and makes the forecasts again.
 
-    No other check reads the page in the middle.
+    No other check reads the page that is emptied: it holds XGBoost's forecasts, and
+    only Logit's are read before the training.
     """
     path = folder / FORECASTS
-    _damage(path, kept=kept)
+    _damage(path, 0.4, kept=kept)
     said = _refused(folder)
     assert says in said and "Run this again" not in said
     assert said.endswith(f"\n{FULL_RUN}") and "elete" not in said
@@ -779,7 +780,7 @@ def test_a_full_run_is_only_asked_for_once_nothing_is_beside_the_pair_database(
     said = _refused(folder)
     says = "\n" + _beside(path.name, names, _full_after(path.name, *names))
     # Without a saved run nothing says which day to start from
-    assert said.endswith(says.removesuffix(" --start-date 2026-03-01")
+    assert said.endswith(says.removesuffix(f" --start-date {fixture.START}")
                          if why == "no saved run" else says)
     # It is never said without the files that have to go first
     assert "full backtest is needed" not in said
@@ -841,7 +842,7 @@ def test_a_pair_database_without_a_column_of_today_s_code_needs_a_full_run(folde
     said = _refused(folder)
     assert "The pair database does not hold what today's code trains on." in said
     assert said.endswith("A full backtest is needed: python3 -m kalshi_betting.backtest "
-                         "--start-date 2026-03-01")
+                         f"--start-date {fixture.START}")
 
 
 def test_a_training_that_fails_for_another_reason_says_what_to_do(folder, monkeypatch):
