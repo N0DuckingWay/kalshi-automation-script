@@ -19202,7 +19202,7 @@ class TestTrimWait:
 
     # ── A week or less holds nothing back; more does ──
 
-    def test_a_wait_of_a_week_or_less_holds_no_trim_back(self, monkeypatch, caplog):
+    def test_a_wait_of_a_week_holds_no_trim_back(self, monkeypatch, caplog):
         records = self._records()
         self._wait(monkeypatch, 0)
         base = self._sim(records)
