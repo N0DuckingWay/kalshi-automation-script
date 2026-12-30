@@ -43,7 +43,7 @@ from .test_strategy import make_booked_pair
 pytestmark = pytest.mark.usefixtures("pre_toggle_defaults")
 
 # Each group's first and last day, and the k _TABLE gives it
-_EDGES = [(0, 0.3), (7, 0.3), (8, 0.5), (15, 0.5), (16, 0.7), (30, 0.7)]
+_EDGES = [(0, 0.3), (7, 0.3), (8, 0.5), (15, 0.5), (16, 0.7), (31, 0.7)]
 _KS = (0.3, 0.5, 0.7)
 # The same edges for trims, at higher k's: a held pair is past its Kelly share
 # only at a k that leaves it little chance of paying
@@ -553,4 +553,4 @@ def test_every_edge_day_is_in_the_group_it_names():
     assert [(day, table.lookup(day).k) for day, _ in _EDGES] == _EDGES
     assert [days for pair in config.DEADLINE_GAP_GROUPS for days in pair] == [
         day for day, _ in _EDGES]
-    assert table.lookup(31) is None and table.lookup(None) is None
+    assert table.lookup(32) is None and table.lookup(None) is None
