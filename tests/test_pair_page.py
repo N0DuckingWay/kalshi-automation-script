@@ -45,7 +45,7 @@ Dependencies:
 Notes:
     Every build here writes its page into the test's own folder: a test that
     called build_pair_page() with no out_path would write into the checkout.
-    A synthetic database is written with pair_db.create_layout and plain
+    A synthetic database is written with pair_db's two layout steps and plain
     INSERTs by _write_db, from a list of _Spec; pair_db.open_read_only checks
     it as it checks a real one, so a spec must agree with itself.
 """
@@ -266,7 +266,8 @@ def _write_db(path: Path, specs: list[_Spec]) -> Path:
     """
     conn = sqlite3.connect(path)
     try:
-        pair_db.create_layout(conn, [])
+        pair_db.create_tables(conn)
+        pair_db.finish_layout(conn, [])
         with conn:
             for number, spec in enumerate(specs, start=1):
                 a_yes = spec.paid is None

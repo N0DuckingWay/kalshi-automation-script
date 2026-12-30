@@ -91,7 +91,7 @@ If you space the runs further apart, set `SCHEDULER_BLIND_MAX_RETRIES` in `confi
 
 The scheduler stops a run once it has run for four hours (`SCHEDULER_JOB_TIMEOUT_SECONDS`). Only the time the computer is awake counts, so on the wall clock a run can last longer.
 
-**The stop comes wherever the run is, even between a pair's two orders**, so check the account after a `Job killed after …` ERROR. Do not lower the limit if you turn combo markets on (`INCLUDE_MVE_MARKETS`): reading them alone can take about two and a half hours.
+**The stop comes wherever the run is, even between a pair's two orders**, so check the account after a `Job killed after …` ERROR.
 
 While one run is going, the scheduler starts no other. If run times pass meanwhile, one run starts once it ends, for the latest of them, and the others are dropped.
 
@@ -155,7 +155,7 @@ If the path of the project or of Python holds a line break or a backslash, a cro
 
 After a live run that ends with exit code `0`, the scheduler can start a small separate program that saves the markets settled since it last ran, so a later backtest has less to download. It places no trades and only reads from Kalshi. **It is off by default.**
 
-Each pull saves any of the last three finished days not on disk yet, once a day has been over for six hours, and brings the file of today's markets up to date. A backtest run from the same checkout uses both without being told to. A pull saves no price history, and does nothing while combo markets are turned on (`INCLUDE_MVE_MARKETS`).
+Each pull saves any of the last three finished days not on disk yet, once a day has been over for six hours, and brings the file of today's markets up to date. A backtest run from the same checkout uses both without being told to. A pull saves no price history.
 
 ### Turn it on or off
 

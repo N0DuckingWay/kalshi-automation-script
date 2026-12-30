@@ -1633,7 +1633,7 @@ def _kelly_fraction(pA: float, nA: float, pB: float, nB: float, pair_type: str,
     deadlines). The two win cells are event by A (A=YES, hence B=YES) and never
     by B (A=NO, B=NO); A=YES/B=NO is impossible for a cumulative-deadline pair,
     a premise both pair-finders screen for in the legs' wording
-    (scanner.deadline_phrasing). Returns 0.0 when there is no edge.
+    (scanner.deadline_profile). Returns 0.0 when there is no edge.
 
     A pair of any other type gets 0.0 too, no edge: the page shows
     time-series trades only (the backtest simulates no other kind), and this
@@ -2812,13 +2812,12 @@ def _label_coverage_html(coverage: OutcomeLabelCoverage | None) -> str:
     Render the outcome-label census as a line, or as a banner when it is low.
 
     The figure this prints is the one backtester's outcome-label census
-    already logged (backtester._report_outcome_label_coverage(), which
-    _log_outcome_label_coverage() and _prepare_candidates both report through)
-    — the SAME measurement from the same single pass over the same corpus,
-    carried through BacktestSweep.label_coverage — so the page and
-    the log can never report two different numbers. The below-floor verdict is
-    likewise the carried one, never re-derived here: the constant is imported
-    only to PRINT where the floor sits.
+    already logged (backtester._report_outcome_label_coverage()) — the SAME
+    measurement from the same single pass over the same corpus, carried
+    through BacktestSweep.label_coverage — so the page and the log can never
+    report two different numbers. The below-floor verdict is likewise the
+    carried one, never re-derived here: the constant is imported only to PRINT
+    where the floor sits.
 
     Rendered even when coverage is healthy (DR-66b). Absence of a warning must
     not be the only signal a run was clean, because that is indistinguishable
@@ -3433,8 +3432,7 @@ def _section_interval_discount(
         sweep (BacktestSweep | None): The sweep payload from
             backtester.run_backtest_sweep(). None (or a sweep with no points)
             renders the same short placeholder every other builder emits for
-            empty input — the case where the caller ran the plain
-            run_backtest() path and has no sweep to show.
+            empty input — the case where the caller has no sweep to show.
         kd (dict | None): The section's data for every k and size cap the
             filter bar offers, at the primary band (_KdVisitor.payload, with
             its "dates", which the section draws its curve on — the base
@@ -6273,7 +6271,7 @@ def _tick_phrase(ticks: _MenuTicks, *, as_instruction: bool) -> str:
     kept unticked. A box unticked takes its twins with it, as a box ticked
     does, so the count here is of groups of letter-case twins, each counted
     once, as the reader clicks them. The summary line counts every name
-    instead (_selection_name's "only ..."), so the two can say one selection
+    instead (its "only ..."), so the two can say one selection
     different ways. The tags are said the short way by the same rule, All
     tags ticked and then the tags kept unticked: All tags ticks every tag the
     menu shows, which once the categories are set is every tag of the
@@ -9605,9 +9603,9 @@ def _bar_reach(kd_follows: bool, explorer_follows: bool, *, explorer_caps: bool 
 # {scenario} is "scenario" filled (_scenario_phrase: a band's _band_where —
 # with the tier floors off, its _tier_off_where — a k's text and a size cap's
 # _cap_text), {count} and {band_count} a _trade_count, {n} a bare count and
-# {selection} the menus' ticks named (_selection_name). "other_scenario" closes the
-# whole-run view of any scenario but the primary, and "other_run" the primary
-# band, k and size cap with the tier floors off at a band where they bind
+# {selection} the menus' ticks named (the page script's selectionName).
+# "other_scenario" closes the whole-run view of any scenario but the primary,
+# and "other_run" the primary band, k and size cap with the tier floors off at a band where they bind
 # (its own simulation too). "missing" is a scenario the run never simulated
 # (a cell a hand-built sweep left out, or a binding band's tier-floors-off
 # view at a size cap other than the run's own), "loading" the line shown
@@ -9693,8 +9691,8 @@ _SUMMARY_TEMPLATES = {
     # every tag of the categories kept ticked
     "none_kept": ("Showing no trades of the run at {scenario}: nothing is left after "
                   "the exclusions."),
-    # A selection named (_selection_name), a kept category with every tag
-    # ticked counting as left out: every category left out ("sel_none");
+    # A selection named (the page script's selectionName), a kept category
+    # with every tag ticked counting as left out: every category left out ("sel_none");
     # while no more categories are kept than are left out, the ones kept
     # ("sel_only", each a category's name, or the category except its ticked
     # tags, "sel_less"); otherwise the ones left out ("sel_excluded") and
@@ -19501,8 +19499,8 @@ def _filter_summary_text(text: dict, scenario: str, primary: bool,
         primary (bool): Whether it is the run's primary scenario (band, k
             and size cap all the run's own, with the tier floors on — or off
             at a band where they never bind).
-        selection (str | None): The menus' ticks as _selection_name names
-            them ("Sports excluded", "only Sports · Basketball"), or None for
+        selection (str | None): The menus' ticks as the page script's selectionName
+            names them ("Sports excluded", "only Sports · Basketball"), or None for
             the whole run.
         n (int): Trades in the selection.
         n_band (int): Trades in the whole run at that scenario.
@@ -19540,132 +19538,6 @@ def _filter_summary_text(text: dict, scenario: str, primary: bool,
                                    band_count=_trade_count(n_band))
         out += text["mix_note"] if mix else ""
     return out + (text["rebalance_note"] if rebalance else "") + text["unfiltered"]
-
-
-def _selection_name(kept: list[tuple[str, list[str]]], excluded: list[str],
-                    text: dict | None = None, *,
-                    tag_counts: dict[str, int] | None = None) -> str:
-    """
-    Name the menus' ticks, as the summary line does.
-
-    A kept category every one of whose tags is ticked has nothing left, so
-    it is named as left out, after the categories ticked in the Exclude
-    categories menu (in the order kept lists them). Every category left out
-    reads as "sel_none". While no more categories remain than are left out,
-    the categories remaining are named ("sel_only"): a category's own name
-    ("Economics") where no tag of it is ticked, else the category except
-    its ticked tags ("sel_less"), the names joined by "sel_join" when one of
-    them names tags (cut by "only_more"), else by "names_join" (cut by
-    "names_more"). Otherwise the categories left out ("sel_excluded"), then
-    each remaining category with ticked tags except them ("sel_less"), the
-    parts joined by "sel_join" (cut by "sel_more"). A tag ticked counts only
-    in its own category (a case twin's tag of the same name is ticked with
-    it, and named under its own category). Up to _SELECTION_NAMES_SHOWN
-    names of a list are spelled out, past that the first few and how many
-    more: "names_more" for categories, "tag_more" or "tags_more" for tags.
-    The page's script builds the same string from the same templates
-    (D.text; its selectionName), which the tests check it against.
-
-    Args:
-        kept (list[tuple[str, list[str]]]): Each category not ticked in the
-            Exclude categories menu, in menu order, with the names of the
-            tags ticked in it (empty when none is).
-        excluded (list[str]): The categories ticked in the Exclude
-            categories menu, in menu order. At least one category is left
-            out or one tag ticked.
-        text (dict | None): The templates (the payload's "text"); None
-            (default) reads _SUMMARY_TEMPLATES.
-        tag_counts (dict[str, int] | None): Keyword-only. How many tags the
-            Exclude tags menu lists for each kept category, so a category
-            with every one ticked is named as left out, as the script names
-            it; the tests pass it to check the script's line. None (default)
-            treats no category as fully ticked.
-
-    Returns:
-        str: e.g. "Economics excluded", "only Health; Sports except
-            Basketball", "Economics excluded; Sports except Basketball,
-            Hockey" or "every category excluded".
-    """
-    text = _SUMMARY_TEMPLATES if text is None else text
-    counts = tag_counts or {}
-
-    def capped(entries: list[str], join: str, more: str) -> str:
-        """
-        A list joined, cut to _SELECTION_NAMES_SHOWN entries and how many more.
-
-        Args:
-            entries (list[str]): The entries, at least one.
-            join (str): What joins two entries.
-            more (str): The template naming the first few and how many more.
-
-        Returns:
-            str: The entries as the summary line spells them.
-        """
-        shown = join.join(entries[:_SELECTION_NAMES_SHOWN])
-        extra = len(entries) - _SELECTION_NAMES_SHOWN
-        return shown if extra <= 0 else more.format(names=shown, n=extra)
-
-    def listed(names: list[str]) -> str:
-        """
-        A list of category names as the summary line spells it.
-
-        Args:
-            names (list[str]): The names, at least one.
-
-        Returns:
-            str: The names joined by "names_join", cut by "names_more".
-        """
-        return capped(names, text["names_join"], text["names_more"])
-
-    def tag_list(names: list[str]) -> str:
-        """
-        A list of tag names as the summary line spells it.
-
-        Args:
-            names (list[str]): The names, at least one.
-
-        Returns:
-            str: The names joined by "names_join", cut by "tag_more" (one
-                more) or "tags_more".
-        """
-        extra = len(names) - _SELECTION_NAMES_SHOWN
-        more = text["tag_more"] if extra == 1 else text["tags_more"]
-        return capped(names, text["names_join"], more)
-
-    # A kept category with every one of its tags ticked has nothing left: it
-    # is named with the categories left out
-    remaining = [(category, tags) for category, tags in kept
-                 if not tags or len(tags) != counts.get(category)]
-    left_out = list(excluded) + [category for category, tags in kept
-                                 if tags and len(tags) == counts.get(category)]
-    if not remaining:
-        return text["sel_none"]
-
-    def except_tags(category: str, tags: list[str]) -> str:
-        """
-        A remaining category named except its ticked tags.
-
-        Args:
-            category (str): The category's name.
-            tags (list[str]): The names of the tags ticked in it, at least one.
-
-        Returns:
-            str: "sel_less" filled.
-        """
-        return text["sel_less"].format(category=category, tags=tag_list(tags))
-
-    if left_out and len(remaining) <= len(left_out):
-        labels = [except_tags(category, tags) if tags else category
-                  for category, tags in remaining]
-        if any(tags for _, tags in remaining):
-            return text["sel_only"].format(
-                names=capped(labels, text["sel_join"], text["only_more"]))
-        return text["sel_only"].format(names=listed(labels))
-    parts = []
-    if left_out:
-        parts.append(text["sel_excluded"].format(names=listed(left_out)))
-    parts.extend(except_tags(category, tags) for category, tags in remaining if tags)
-    return capped(parts, text["sel_join"], text["sel_more"])
 
 
 def _menu_html(menu_id: str, all_label: str, rows: list[str], *, button: str,
@@ -24352,8 +24224,8 @@ def generate_dashboard(
 
     Args:
         trades (list[BacktestTrade]): Completed backtest trades from
-            run_backtest() (or run_backtest_sweep()'s primary point). May be
-            empty, in which case all charts show placeholder messages.
+            run_backtest_sweep()'s primary point. May be empty, in which
+            case all charts show placeholder messages.
         equity_df (pd.DataFrame): Daily equity curve DataFrame with columns
             [date, portfolio_value, daily_return], produced by _build_equity_curve().
             Its dates are the page's axis: every other scenario's curve is

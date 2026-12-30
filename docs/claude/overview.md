@@ -47,7 +47,7 @@ The pair settles in exactly one of three ways:
 The live finder (`scanner.find_time_series_pairs`) and the backtest (`backtester._extract_pairs`) share these rules. [time-series-pairing.md](known-gotchas/time-series-pairing.md) has each one in full, with its open limits.
 
 - **Same question and same outcome (DR-01):** markets are grouped by `scanner.time_series_group_key`: event title and market title with dates removed, plus the outcome label. A daily price family lists dozens of strikes under one title, so without the label two different strikes would pair. The label is `subtitle`, read from the API's `yes_sub_title` when `subtitle` is missing.
-- **Two cumulative deadlines (DR-67):** both markets' wording must state a "by \<date\>" deadline, and the two deadlines must differ (`scanner.deadline_phrasing`, `scanner.cumulative_deadline_pair`). Wording it cannot read is refused. The outcome label is read first, then the title, then the event title, and only the field that decides supplies the date (DR-69).
+- **Two cumulative deadlines (DR-67):** both markets' wording must state a "by \<date\>" deadline, and the two deadlines must differ (`scanner.deadline_profile`, `scanner.cumulative_deadline_pair`). Wording it cannot read is refused. The outcome label is read first, then the title, then the event title, and only the field that decides supplies the date (DR-69).
 - **Not two events of one series:** two events of one series are refused when their wording is identical (DR-02, DR-54), because they are two instances of one recurring fixture and the deadline is not in the wording. They are also refused when their event titles match once dates are removed (SW-03): each week of "What will Trump say this week?" is its own window, not part of the next one.
 - **What the series rule costs:** it refuses every cross-event pair inside one series, genuine ones included. That is a missed trade, never a wrong one. One question listed by two different series still pairs.
 - **Rungs of one event (DR-73):** two markets of one event pair only as a deadline ladder: both cumulative, with two different stated dates. A set of options such as "Trump" and "Harris" never qualifies. `config.TIME_SERIES_SAME_EVENT_LADDERS` is `True`.
@@ -72,9 +72,9 @@ A same-title pair is one question listed twice, by two different series. The bot
 
 ## Combo (MVE) markets
 
-- **Not read, live or in the backtest:** `config.INCLUDE_MVE_MARKETS` is `False`. Reading them took 36 of a 37-minute live run, and none formed a pair, because their wording names no deadline.
+- **Not read, live or in the backtest:** no code reads them. Reading them took 36 of a 37-minute live run, and none formed a pair, because their wording names no deadline.
 - **What was measured (2026-11-10):** of about 7.1 million open combos, 6,457 had a YES ask from 1 to 99 cents. Every one of those was a parlay of sports games or races. The live finder returned the same 26 pairs with and without them.
 - **Shard check:** the exchange shard labelled "Combos" (`config.COMBO_SHARD_DESCRIPTION`) yields no markets on purpose, so `scanner.unread_combo_shards` leaves it out of the coverage check, with one INFO line.
-- **Backtest cache:** the saved market list has `_nomve` in its name, so a list built with combos is not mistaken for it (DR-57).
-- **If turned back on:** two identically worded combos never pair, because every `KXMVE*` series counts as one series (`config.MVE_SERIES_FAMILY_PREFIX`, DR-54/55). One with a "by \<date\>" deadline in its label or event title can pair; one with no date is refused (DR-67).
-- **Grouping does not change:** the switch decides which markets are fetched, never how they are grouped. Event titles are read either way, so an option label such as "Trump" cannot pair across unrelated events.
+- **Backtest:** every market request leaves them out (`mve_filter="exclude"`), and the saved market list has `_nomve` in its name, so a list built with combos is not mistaken for it (DR-57).
+- **If one were ever read:** two identically worded combos would never pair, because every `KXMVE*` series counts as one series (`config.MVE_SERIES_FAMILY_PREFIX`, DR-54/55). That rule stays, and so does the event title in the group key, so an option label such as "Trump" cannot pair across unrelated events.
+- **To read them again:** the reader is in git history, at commit `8683fab`. [The combo listing](known-gotchas/kalshi-api-and-shards.md#the-combo-listing) says what it needs.

@@ -684,7 +684,7 @@ def checked_onehot_names(names: Iterable[str]) -> tuple[str, ...]:
 
     A one-hot column holds 1 when a pair's contract carries a given Kalshi
     category or tag and 0 when it does not; its name goes into SQL
-    (pair_db.create_layout) and into the list of columns a model may read
+    (pair_db.finish_layout) and into the list of columns a model may read
     (model_input_columns), so each is checked here first. Quoting a name in
     SQL is no substitute for this check.
 
@@ -728,7 +728,7 @@ def model_input_columns(onehot_names: Iterable[str]) -> tuple[str, ...]:
     number or hour, a ticker, an outcome (a_resolved_yes, b_resolved_yes,
     pair_paid, impossible), a time (label_known_ts, a contract's open, close
     or settlement time) or how long the pair lasted (first_ts, last_ts,
-    hours). pair_db.create_layout lists the modelling view's columns in its
+    hours). pair_db.finish_layout lists the modelling view's columns in its
     order, and pair_db.write_pair_data stores it in the meta table; the tests
     (tests/test_pair_features.py) and the test database's meta table
     (tests/pair_data_fixture.py) use it too.
@@ -1929,7 +1929,7 @@ def onehot_row(onehot: Iterable[Any],
 
     Args:
         onehot (Iterable[Any]): The database's one-hot columns, in table
-            order: the same pair_db.OnehotColumn list pair_db.create_layout
+            order: the same pair_db.OnehotColumn list pair_db.finish_layout
             takes, each with .name, .kind ("category" or "tag"), .leg ("a" or
             "b") and .label (Kalshi's words).
         leg_labels (Mapping[str, tuple[str | None, tuple[str, ...]]]): For

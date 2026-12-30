@@ -1694,15 +1694,14 @@ class TestTakeProfitHoldDays:
 
 class TestCandleNoAskCeiling:
     """CANDLE_NO_ASK_CEILING: the highest NO ask a candle can carry, which is
-    no quote. historical clamps to it and refuses it; the backtester's alias
-    is the same object."""
+    no quote. historical, which stores a candle's NO ask no higher than it and
+    refuses a NO ask at it as no quote, reads this same value."""
 
     def test_one_value_everywhere(self):
         from kalshi_betting import historical
 
         assert config.CANDLE_NO_ASK_CEILING == 0.99
         assert historical.CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
-        assert backtester._CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
 
 
 class TestTakeProfitReached:

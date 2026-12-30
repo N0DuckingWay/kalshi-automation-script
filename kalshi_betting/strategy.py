@@ -248,35 +248,6 @@ def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
                                   gap_days=known_gap_days(pair))
 
 
-def _kelly_p(pair: CandidatePair, settings: LiveSettings) -> float | None:
-    """
-    The pair's chance of profit at its own k; None when it has no k or no forecast.
-
-    _kelly_p_at at the k pair_k gives the pair; see it for the model. Only
-    tests call it. A pair that is not time-series has no forecast and is
-    refused first, before its k or its mid spread is read, as compute_trade
-    refuses it. With per-category k on, a pair the table gives no k has no
-    chance of profit here, and in model mode neither has a pair with no
-    score: it never falls back to the run's single k or config.py's.
-
-    Args:
-        pair (CandidatePair): Supplies pair_type and, for time_series,
-            category, mid_spread and model_p.
-        settings (LiveSettings): The run's toggles; read for the pair's k.
-
-    Returns:
-        float | None: p, the "p" in compute_trade's Kelly formula; None for a
-            pair that is not time-series, a time-series pair without a
-            usable mid spread, or one the run's rule gives no k (per-category
-            k with no category, model mode with no score).
-    """
-    # The bot trades time-series pairs only: nothing to forecast on
-    if pair.pair_type != "time_series":
-        return None
-    k = pair_k(pair, settings)
-    return None if k is None else _kelly_p_at(pair, k)
-
-
 def _kelly_p_at(pair: CandidatePair, k: float | None) -> float | None:
     """
     The pair's chance of profit: the forecast the Kelly formula sizes on.

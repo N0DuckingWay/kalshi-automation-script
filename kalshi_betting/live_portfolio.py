@@ -2225,21 +2225,6 @@ def _cash_reader(account: Account, ledger: Ledger) -> Callable[[datetime], Decim
     return cash
 
 
-def cash_at(account: Account, ledger: Ledger, moment: datetime) -> Decimal:
-    """
-    The cash at a moment: the cash now, less every cash change after it.
-
-    Args:
-        account (Account): The account, from read_account.
-        ledger (Ledger): The ledger, from build_ledger.
-        moment (datetime): An aware moment.
-
-    Returns:
-        Decimal: The cash then, in dollars.
-    """
-    return _cash_reader(account, ledger)(moment)
-
-
 def build_history(account: Account, ledger: Ledger, marks: Marks,
                   group_of: Callable[[str], str], start: datetime) -> History:
     """
@@ -2797,7 +2782,7 @@ def check_logged_cash(account: Account, ledger: Ledger, runs: list[RunStart],
     Check each real run's logged "Balance before" against the cash rebuilt from Kalshi's records.
 
     Every real run is checked, those before the bot's first fill included:
-    the cash is rebuilt (cash_at, which holds at any moment) just before the
+    the cash is rebuilt (_cash_reader, which holds at any moment) just before the
     run's first bot fill, or at its log time when it had none. For a banner
     above a run's sales (RunStart.sold_markets), it is rebuilt just before the
     earlier of that fill and its first fill on a market it sold, in the window

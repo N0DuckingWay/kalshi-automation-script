@@ -4,7 +4,7 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Suite-wide pytest fixtures and four helpers. Twenty-five autouse guards
+    Suite-wide pytest fixtures and six helpers. Twenty-five autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -114,6 +114,8 @@ Purpose:
     builds a valid per-category k table (config.KTable) with one k in every
     cell, for a test that turns per-category k on, and make_model_pin a
     valid model pin (config.ModelPin), for a test that turns model mode on.
+    label_coverage_of counts a list of markets' outcome labels as a backtest
+    counts its corpus's, for a test of those counts or of their page text.
 
 Dependencies:
     Imports kalshi_betting.historical (its cache paths, CACHE_DIR and
@@ -144,8 +146,8 @@ Dependencies:
     backtester, backtest and main (the by-value copies they bind, and
     main's Popen), and tests/pair_data_fixture.py (write_pair_data_fixture,
     which pair_data_db calls). Imported by pytest, and by test modules for
-    apply_pre_toggle_defaults, save_config_live_defaults, make_k_table and
-    SHIPPED_CACHE_DIR / SHIPPED_CANDLES_DIR.
+    apply_pre_toggle_defaults, save_config_live_defaults, make_k_table,
+    label_coverage_of and SHIPPED_CACHE_DIR / SHIPPED_CANDLES_DIR.
 
 Notes:
     A test that runs historical.fetch_all_settled_markets reaches the real
@@ -847,6 +849,27 @@ def make_model_pin(kind: str = "xgboost", prefix: str = "1a2b3c4d") -> config.Mo
     """
     return config.ModelPin(kind=kind, file=f"{kind}-20261216T093000Z-{prefix}.joblib",
                            digest=prefix + "e" * 56)
+
+
+def label_coverage_of(markets: list[dict]) -> backtester.OutcomeLabelCoverage:
+    """
+    Count a list of markets' outcome labels and log the result, as a backtest does.
+
+    A backtest adds each market of its corpus to one tally as it reads them,
+    then reports the tally once (backtester._report_outcome_label_coverage);
+    this does the same over a list.
+
+    Args:
+        markets (list[dict]): Market records, in the shape
+            historical.fetch_all_settled_markets returns.
+
+    Returns:
+        backtester.OutcomeLabelCoverage: The counts the log line reported.
+    """
+    tally = backtester._OutcomeLabelTally()
+    for market in markets:
+        tally.add(market)
+    return backtester._report_outcome_label_coverage(tally)
 
 
 def save_config_live_defaults() -> None:

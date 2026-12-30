@@ -53,7 +53,7 @@ from kalshi_betting.scanner import (
     pair_held,
     prefix_fill_prices,
 )
-from kalshi_betting.strategy import TradeSpec, _kelly_p, compute_trade, select_portfolio
+from kalshi_betting.strategy import TradeSpec, compute_trade, select_portfolio
 
 from .conftest import make_k_table
 
@@ -258,15 +258,15 @@ class TestKellyP:
         # Control: as time-series pairs, two pairs on different quotes (books
         # with no width, so mid spreads of 0.30 and 0.10) have a forecast
         pairs = [make_pair(pA=0.30, pB=0.60, nB=0.40), make_pair(pA=0.10, pB=0.20, nB=0.80)]
-        assert [_kelly_p(pair, live_settings()) for pair in pairs] == [
+        assert [strategy._kelly_p_at(pair, strategy.pair_k(pair, live_settings()))
+                for pair in pairs] == [
             pytest.approx(1.0 - 0.75 * 0.30), pytest.approx(1.0 - 0.75 * 0.10)]
-        # As any other type each has none, at every k, and neither its k, its
-        # mid spread nor the model is read for it
-        for name in ("pair_k", "pair_mid_spread", "time_series_profit_prob"):
+        # As any other type each has none, at every k, and neither its mid
+        # spread nor the model is read for it
+        for name in ("pair_mid_spread", "time_series_profit_prob"):
             monkeypatch.setattr(strategy, name, _must_not_run(name))
         for pair in pairs:
             pair.pair_type = pair_type
-            assert _kelly_p(pair, live_settings()) is None
             for k in (0.4, 0.75, 1.0):
                 assert strategy._kelly_p_at(pair, k) is None, k
 
@@ -490,8 +490,6 @@ class TestComputeTradeSettings:
         spec = compute_trade(booked, 1_000_000, settings=_live(k=0.6))
         assert spec is not None
         assert spec.kelly_p == pytest.approx(at_06.kelly_p)
-        # _kelly_p reads the same k
-        assert strategy._kelly_p(pair, _live(k=0.6)) == pytest.approx(at_06.kelly_p)
 
 
 def _silent(*_args, **_kwargs) -> None:
@@ -1560,10 +1558,9 @@ def _pair_k_problems(source: str) -> list[str]:
     pair_interval_discount(settings, getattr(pair, "category", None),
     pair_mid_spread(pair), model_p=getattr(pair, "model_p", None),
     gap_days=known_gap_days(pair)), at the pair's own category, mid spread,
-    model score and days between its deadlines, and _kelly_p prices at its k
-    too. The module
-    reads no run's k (settings.interval_discount): the one interval_discount
-    it reads is the spec's, in _spec_at_count, the k the spec was sized at.
+    model score and days between its deadlines. The module reads no run's k
+    (settings.interval_discount): the one interval_discount it reads is the
+    spec's, in _spec_at_count, the k the spec was sized at.
 
     Args:
         source (str): Source text of strategy.py.
@@ -1629,10 +1626,6 @@ def _pair_k_problems(source: str) -> list[str]:
             "gap_days=known_gap_days(pair))"]:
         problems.append("pair_k does not read the one rule at the pair's category, "
                         "mid spread, model score and days between its deadlines")
-    kelly_p = _def_named(source, "_kelly_p")
-    if (unparsed(kelly_p, "pair_k") != ["pair_k(pair, settings)"] or binds_k(kelly_p) != 1
-            or unparsed(kelly_p, "_kelly_p_at") != ["_kelly_p_at(pair, k)"]):
-        problems.append("_kelly_p does not price at the pair's own k")
     # The one interval_discount read: the spec's, in _spec_at_count; and no
     # attribute read by name, as getattr(settings, "interval_discount") would
     tree = ast.parse(source)
@@ -2566,8 +2559,8 @@ _TRIM_DAYS = ("first.lone_gap_days if lone and settings.k_by_days is not None "
 
 
 class TestTimeSeriesKellyParity:
-    """The three sizers — strategy._kelly_p / compute_trade, dashboard._kelly_fraction
-    and the backtester (run_backtest -> _simulate_at_discount) — must all price
+    """The three sizers — strategy._kelly_p_at / compute_trade, dashboard._kelly_fraction
+    and the backtester (_simulate_at_discount) — must all price
     the time-series probability through config.time_series_profit_prob, so the
     model cannot drift between live sizing, the backtest and the dashboard."""
 
@@ -2721,7 +2714,6 @@ class TestTimeSeriesKellyParity:
         # the run's table gives the pair): read once per pair and handed to
         # every size checked and to the spec (_pair_k_problems)
         assert _function_calls(strategy, "compute_trade", "pair_k")
-        assert _function_calls(strategy, "_kelly_p", "pair_k")
         assert _function_calls(strategy, "pair_k", "pair_interval_discount")
         assert strategy.pair_interval_discount is config.pair_interval_discount
         assert _pair_k_problems(inspect.getsource(strategy)) == []
@@ -2774,12 +2766,14 @@ class TestTimeSeriesKellyParity:
             assert spec.kind is spec.KEYWORD_ONLY and spec.default is spec.empty
 
     def test_ast_backtester_prices_through_helper(self):
-        # Pass 1's k-dependent scoring moved into _simulate_at_discount when the
-        # calibration sweep landed. The invariant is unchanged — the backtester
-        # must price time-series through the shared config helper and never
-        # reimplement the formula — so it is pinned as a two-link chain.
+        # The backtester must price time-series through the shared config
+        # helper and never reimplement the formula. A backtest reaches the
+        # pricing in three calls, each pinned here: run_backtest_sweep hands
+        # the candidates to _sweep_from_candidates, which runs every
+        # simulation through _simulate_at_discount, which prices each entry.
         assert _function_calls(backtester, "_simulate_at_discount", "time_series_profit_prob")
-        assert _function_calls(backtester, "run_backtest", "_simulate_at_discount")
+        assert _function_calls(backtester, "_sweep_from_candidates", "_simulate_at_discount")
+        assert _function_calls(backtester, "run_backtest_sweep", "_sweep_from_candidates")
         # ... at the pair's own k on that Monday: the rule live sizing reads
         # (config.pair_interval_discount), at that Monday's settings and the
         # Kalshi category the record was filed under once, by the filing rule
@@ -2864,13 +2858,9 @@ class TestTimeSeriesKellyParity:
         # eligible. Same shape as the series-prefix pin below.
         assert _function_calls(scanner, "_market_deadline_profile", "deadline_profile")
         assert _function_calls(backtester, "_deadline_profile_dict", "deadline_profile")
-        # DR-69: the field walk is _deciding_field, and BOTH the verdict
-        # (deadline_phrasing) and the verdict-plus-spans (deadline_profile)
-        # read it, so the spans can never come from a different field than
-        # the verdict. A second copy of the walk in either would re-open
-        # exactly that divergence.
+        # DR-69: the field walk is _deciding_field, and the verdict and the
+        # deadline it names both come from the one field it returns
         assert _function_calls(scanner, "deadline_profile", "_deciding_field")
-        assert _function_calls(scanner, "deadline_phrasing", "_deciding_field")
         # The pair database's two filters read a market's wording through
         # the pair finder's own field extraction, so the exact test agrees
         # with the pair finder and the download filter drops only a market
@@ -3760,7 +3750,7 @@ class TestTimeSeriesKellyParity:
                 "validate_pair_price", "pre_execution_check", "_pair_max_sum",
                 "live_time_series_floor", "time_series_spread_refusal",
                 "max_kelly_fraction", "_run_dev", "_run_prod", "compute_trade",
-                "_evaluate_size", "_solve_marginal_size", "_kelly_p",
+                "_evaluate_size", "_solve_marginal_size",
                 "_compute_trade_specs", "_no_pairs_msg", "_log_live_settings",
                 "describe_live_settings", "live_rule_warnings", "_filter_by_category",
                 "describe_trade_filter", "filter_markets_closing_far_enough"} <= set(
@@ -4161,7 +4151,7 @@ class TestTimeSeriesKellyParity:
         main_calls = {call_name(n.func) for n in ast.walk(main_fn) if isinstance(n, ast.Call)}
         # (so the walk's check cannot pass on a main() missing a dispatch or the resolution)
         assert {"_run_dev", "_run_prod", "_resolve_live_settings"} <= main_calls, main_calls
-        # Non-vacuous: _kelly_p and _evaluate_size price at the pair's own k
+        # Non-vacuous: _evaluate_size prices at the pair's own k
         # (strategy.pair_k), the sizer and enrichment each turn a fraction
         # into a count, and the pair's k reaches each of the sizer's steps:
         # _evaluate_size from compute_trade, _solve_marginal_size,
@@ -4169,7 +4159,7 @@ class TestTimeSeriesKellyParity:
         # compute_trade, _halving_search from _solve_marginal_size's two
         # searches, and _holds_kelly_share from compute_trade's two refusals
         assert explicit_calls.get("time_series_profit_prob", 0) >= 1, explicit_calls
-        assert explicit_calls.get("_kelly_p_at", 0) >= 2, explicit_calls
+        assert explicit_calls.get("_kelly_p_at", 0) >= 1, explicit_calls
         assert explicit_calls.get("max_affordable_pairs", 0) >= 2, explicit_calls
         assert explicit_calls.get("_evaluate_size", 0) >= 3, explicit_calls
         assert explicit_calls.get("_solve_marginal_size", 0) >= 1, explicit_calls
@@ -4603,10 +4593,9 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(backtester, "_books_for", "_cut_levels")
         assert _function_calls(backtester, "sale_ladder", "_cut_levels")
         assert _function_calls(backtester, "_leg_quotes", "_volume_ahead")
-        for caller in ("_prepare_entries", "_sweep_from_candidates"):
-            (value,) = _keyword_values(backtester, caller, "_attach_leg_quotes",
-                                       "volume_share")
-            assert ast.unparse(value) == "candidates.max_volume_share", caller
+        (value,) = _keyword_values(backtester, "_sweep_from_candidates",
+                                   "_attach_leg_quotes", "volume_share")
+        assert ast.unparse(value) == "candidates.max_volume_share"
         assert _function_calls(backtester, "_prepare_candidates", "_resolve_max_volume_share")
         assert _function_calls(backtester, "run_backtest_sweep", "_resolve_max_volume_share")
 
@@ -4662,10 +4651,9 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(backtester, "_prepare_candidates",
                                "_resolve_stale_quote_max_age")
         assert _function_calls(backtester, "run_backtest_sweep", "_resolve_stale_quote_max_age")
-        for caller in ("_prepare_entries", "_sweep_from_candidates"):
-            (value,) = _keyword_values(backtester, caller, "_attach_leg_quotes",
-                                       "stale_max_age")
-            assert ast.unparse(value) == "candidates.stale_quote_max_age", caller
+        (value,) = _keyword_values(backtester, "_sweep_from_candidates",
+                                   "_attach_leg_quotes", "stale_max_age")
+        assert ast.unparse(value) == "candidates.stale_quote_max_age"
         (value,) = _keyword_values(backtester, "_attach_leg_quotes", "_leg_quotes",
                                    "stale_max_age")
         assert ast.unparse(value) == "stale_max_age"
@@ -4675,7 +4663,8 @@ class TestTimeSeriesKellyParity:
         # writer, _attach_leg_quotes, puts on each entry record under
         # "leg_quotes", which Pass 1b alone reads (into BacktestTrade.marks):
         # the key is spelled only in those two functions, anywhere in the
-        # package. Both callers that release candles call the writer first.
+        # package. The caller that releases the candles
+        # (_sweep_from_candidates) calls the writer first.
         import importlib
         import pkgutil
 
@@ -4691,7 +4680,6 @@ class TestTimeSeriesKellyParity:
         writer = ("kalshi_betting.backtester", "_attach_leg_quotes")
         reader = ("kalshi_betting.backtester", "_simulate_at_discount")
         assert homes == {writer, reader}
-        assert _function_calls(backtester, "_prepare_entries", "_attach_leg_quotes")
         assert _function_calls(backtester, "_sweep_from_candidates", "_attach_leg_quotes")
         # One quote read at a checkpoint (_leg_mark, for _open_value and
         # _open_leg_stake) and one day-end path (_open_value_path): a quote is
@@ -5402,9 +5390,8 @@ class TestTimeSeriesKellyParity:
         assert len(own_bids(historical)) == 2
         assert _function_calls(historical, "candle_sale_bids", "usable_candle_ask")
         assert _function_calls(historical, "bid_before", "candle_sale_bids")
-        # The NO ask's ceiling has one value, config's, which historical and
-        # the backtester both import
-        assert backtester._CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
+        # The NO ask's ceiling has one value, config's, which historical
+        # imports; the backtester reads it only through usable_candle_ask
         assert historical.CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
 
     def test_ast_the_price_paid_and_the_book_each_have_one_reader(self):
@@ -5598,7 +5585,6 @@ class TestTimeSeriesKellyParity:
         # renamed keyword would silently add to nothing, since it defaults to none
         assert _function_calls(main, "_run_prod", "get_held_positions")
         assert _function_calls(main, "_run_prod", "held_pairs")
-        assert not _function_calls(main, "_run_prod", "get_held_tickers")
         [value] = _keyword_values(main, "_run_prod", "find_time_series_pairs", "add_on_pairs")
         assert isinstance(value, ast.Name) and value.id == "add_on_pairs"
         # ... and the finder reads the pairs it is handed

@@ -13,7 +13,7 @@ Purpose:
     Kalshi's value of the open positions (_positions_value_cents: integer
     cents, a dollar string by presence, or None when unreadable or outside
     0 to 2**53 cents) and the breakdown entries whose cash was left out
-    (cash_left_out; cash_complete is True when there are none).
+    (cash_left_out, () when there are none).
 
     TestClientSendsEachRequestOnce checks that the client build_client makes
     sends an order at most once: urllib3 (the connection library under the
@@ -515,13 +515,12 @@ class TestReadAccountBalance:
         # No breakdown at all: the aggregate, which counts every shard, is read
         ([], ()),
     ], ids=["clean", "balance unreadable", "no breakdown"])
-    def test_cash_complete_says_whether_every_entry_was_counted(self, breakdown, left_out):
+    def test_an_entry_whose_cash_was_not_counted_is_named(self, breakdown, left_out):
         # A trim sized on cash that misses a shard would sell too much, so the
         # read names each entry whose cash it left out (the run then trims nothing)
         account = read_account_balance(_balance_client(
             {"balance_dollars": "60.0000", "balance_breakdown": breakdown}))
         assert account.cash_left_out == left_out
-        assert account.cash_complete is (not left_out)
 
     def test_integer_cents_are_read_as_is_and_zero_is_an_answer(self):
         assert _positions_value_cents({"portfolio_value": 39796}) == 39796

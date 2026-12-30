@@ -1853,14 +1853,14 @@ class TestHistory:
         changes = ([(e.time, e.cash) for e in ledger.events] + [(f.time, f.amount) for f in flows]
                    + [(c.time, c.amount) for c in credits])
         moments = sorted({when for when, _ in changes} | {START, read_at})
+        cash_then = live_portfolio._cash_reader(account, ledger)
         for moment in moments:
             forward = start_cash + sum((amount for when, amount in changes if when <= moment),
                                        D(0))
-            assert live_portfolio.cash_at(account, ledger, moment) == forward
+            assert cash_then(moment) == forward
         history = live_portfolio.build_history(account, ledger, Marks({}, {}, read_at), _crypto,
                                                START)
-        assert history.cash == tuple(float(live_portfolio.cash_at(account, ledger, moment))
-                                     for moment in history.times)
+        assert history.cash == tuple(float(cash_then(moment)) for moment in history.times)
         assert sum(history.flows) == pytest.approx(float(sum((f.amount for f in flows), D(0))))
 
     def _half_sold_pair(self, sale_price: str) -> History:

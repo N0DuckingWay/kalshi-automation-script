@@ -1019,8 +1019,14 @@ _CUMULATIVE_ENTRY_CASES = (
 )
 
 
+def _verdict(event_title, title, subtitle):
+    """Which kind of question a market's three wording fields ask, as the pair
+    finder reads it."""
+    return scanner.deadline_profile(event_title, title, subtitle)[0]
+
+
 class TestCumulativeDeadlineRule:
-    """deadline_phrasing() separates "will X happen BY <date>" (cumulative —
+    """deadline_profile()'s verdict separates "will X happen BY <date>" (cumulative —
     nested, so a later deadline can only add probability) from "what is X ON
     <date>" (a snapshot, which does not nest at all).
 
@@ -1054,7 +1060,7 @@ class TestCumulativeDeadlineRule:
         ("Michal Olbrycht wins", scanner.DEADLINE_UNKNOWN),
     ])
     def test_title_classification(self, title, expected):
-        assert scanner.deadline_phrasing("", title, "") == expected
+        assert _verdict("", title, "") == expected
 
     @pytest.mark.parametrize("title", [
         "Will the Fed cut by 50 bps in December 2026?",
@@ -1065,7 +1071,7 @@ class TestCumulativeDeadlineRule:
         # "by" must be followed by a DATE token. These are magnitudes, and the
         # first of them is a real Kalshi shape whose two months merge into one
         # normalized group.
-        assert scanner.deadline_phrasing("", title, "") != scanner.DEADLINE_CUMULATIVE
+        assert _verdict("", title, "") != scanner.DEADLINE_CUMULATIVE
 
     @pytest.mark.parametrize("args", [
         (None, None, None),
@@ -1075,7 +1081,7 @@ class TestCumulativeDeadlineRule:
         # Same fail-safe-by-type rule strategy._depth_levels follows. Real:
         # historical._market_to_dict stores subtitle as
         # `subtitle or yes_sub_title`, which is None when both are absent.
-        assert scanner.deadline_phrasing(*args) == scanner.DEADLINE_UNKNOWN
+        assert _verdict(*args) == scanner.DEADLINE_UNKNOWN
 
     def test_conflicting_markers_across_fields(self):
         # control — kills M04a, M04c. Cross-field precedence
@@ -1086,23 +1092,23 @@ class TestCumulativeDeadlineRule:
         #
         # The subtitle decides over a snapshot TITLE. Kills a title-checked-
         # before-subtitle reorder (M04a).
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "", "Bitcoin price on Sep 15, 2026?", "$80,000 by June 30",
         ) == scanner.DEADLINE_CUMULATIVE
         # With no subtitle marker, the TITLE decides over the event title —
         # here the title is cumulative and the event title is a snapshot
         # window ("in 2026"). Kills an event-title-checked-before-title
-        # reorder (M04c). This test calls deadline_phrasing directly, so it
+        # reorder (M04c). This test calls deadline_profile directly, so it
         # cannot observe an arg swap INSIDE _market_deadline_profile (M23e) —
         # that one is pinned separately by
         # TestDeadlineProfileParity::test_dict_and_live_extraction_agree in
         # test_backtester.py, which calls _market_deadline_profile itself.
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "Will X happen in 2026?", "Will X happen before Jan 1, 2027?", "",
         ) == scanner.DEADLINE_CUMULATIVE
         # Same field-order relation, the other direction: a snapshot TITLE
         # beats a cumulative event title (the real KXCITYCHAMPS/FIDE shape).
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "Will X happen by Dec 31, 2026?", "Top 10 in October?", "",
         ) == scanner.DEADLINE_SNAPSHOT
 
@@ -1111,10 +1117,10 @@ class TestCumulativeDeadlineRule:
         # tested before a cumulative one, or a title naming both reads as
         # cumulative. M05 swaps _field_phrasing's snapshot-table and
         # cumulative-table tests (one alternation search each since DR-70).
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "", "Will BTC be above $100k at the close before Oct 1, 2026?", "",
         ) == scanner.DEADLINE_SNAPSHOT
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "", "Will BTC be above $100k in Q3 2026 by Sep 30, 2026?", "",
         ) == scanner.DEADLINE_SNAPSHOT
 
@@ -1132,7 +1138,7 @@ class TestCumulativeDeadlineRule:
         # entry (e.g. narrowing "at the close|open|end" to "at the close"
         # alone still passes every row here) — that is a known residual, not
         # a claim this test makes.
-        assert scanner.deadline_phrasing("", phrase, "") == scanner.DEADLINE_SNAPSHOT
+        assert _verdict("", phrase, "") == scanner.DEADLINE_SNAPSHOT
 
     def test_capitalised_and_november(self):
         # control — kills a dropped re.IGNORECASE flag on either alternation
@@ -1144,7 +1150,7 @@ class TestCumulativeDeadlineRule:
         assert scanner.deadline_profile(
             "", "Before Oct 1, 2026", "",
         ) == (scanner.DEADLINE_CUMULATIVE, ("before oct 1, 2026",))
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "", "On Nov 16, 2026", "",
         ) == scanner.DEADLINE_SNAPSHOT
         assert scanner.deadline_profile(
@@ -1179,7 +1185,7 @@ class TestSubContractDeadlineWins:
     def test_bare_strike_sub_contract_falls_through_to_a_snapshot_title(self):
         # THE regression guard for the override: the KXBTCD/KXSOLD daily
         # families must still be refused.
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "Bitcoin price on Sep 15, 2026 at 5pm EDT?",
             "Bitcoin price on Sep 15, 2026?",
             "$82,750 or above",
@@ -1189,7 +1195,7 @@ class TestSubContractDeadlineWins:
         # An intraday family must not fail OPEN through its own sub-contract
         # now that the subtitle leads. "by 5pm" names no date, so the verdict
         # falls through rather than reading as a cumulative deadline.
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "", "Bitcoin price?", "$82,750 or above by 5pm",
         ) != scanner.DEADLINE_CUMULATIVE
 
@@ -1335,7 +1341,7 @@ class TestDateTokenBoundaries:
         "Will X happen by Dec 31, 2026, after Sep30, 2026?",
     ])
     def test_snapshot(self, title):
-        assert scanner.deadline_phrasing("", title, "") == scanner.DEADLINE_SNAPSHOT
+        assert _verdict("", title, "") == scanner.DEADLINE_SNAPSHOT
 
 
 class TestCumulativeDeadlinePairPredicate:
@@ -2741,9 +2747,10 @@ class TestAlternationIsUsed:
     loop over the per-pattern lists."""
 
     def test_field_phrasing_reads_the_alternations(self, monkeypatch):
-        # regression — with both per-pattern lists emptied, the pre-DR-70
-        # loops (and a skip-only implementation) find nothing and return None.
-        monkeypatch.setattr(scanner, "_COMPILED_SNAPSHOT", [])
+        # regression — with every per-pattern list emptied, a loop over the
+        # patterns finds nothing and returns None.
+        monkeypatch.setattr(scanner, "_SNAPSHOT_PATTERNS", [])
+        monkeypatch.setattr(scanner, "_CUMULATIVE_DEADLINE_PATTERNS", [])
         monkeypatch.setattr(scanner, "_COMPILED_CUMULATIVE", [])
         assert scanner._field_phrasing("on June 30") == scanner.DEADLINE_SNAPSHOT
         assert scanner._field_phrasing("Before Oct 1, 2026") == scanner.DEADLINE_CUMULATIVE
@@ -2764,12 +2771,12 @@ class TestDuplicateFieldSkip:
             return original(text)
 
         monkeypatch.setattr(scanner, "_field_phrasing", counting)
-        assert scanner.deadline_phrasing("x", "x", "x") == scanner.DEADLINE_UNKNOWN
+        assert _verdict("x", "x", "x") == scanner.DEADLINE_UNKNOWN
         assert calls == ["x"]
         # In-test positive control: a DIFFERENT event title after two
         # identical fields is still scanned, and still decides.
         calls.clear()
-        assert scanner.deadline_phrasing(
+        assert _verdict(
             "Will X happen by June 1, 2026?", "x", "x",
         ) == scanner.DEADLINE_CUMULATIVE
         assert calls == ["x", "Will X happen by June 1, 2026?"]
@@ -5340,13 +5347,10 @@ def _orderbook_payload_client(payload: dict):
 
 
 class TestFetchOrderbookKeyMapping:
-    """_fetch_orderbook must couple the container key to its OWN candidate side-key
-    sets: orderbook_fp -> yes_dollars/no_dollars (dollars); orderbook ->
-    yes_dollars/no_dollars (dollars) or the SDK-aliased legacy true/false arrays
-    (integer cents, converted to dollars before parsing). A null/empty container is
-    an empty book; a non-empty container matching none of its own sets is a
-    potential API-shape mismatch — logged and treated as unavailable (None), never
-    cross-read against the other generation."""
+    """_fetch_orderbook reads the book under orderbook_fp, as yes_dollars and
+    no_dollars (dollar text). A null or empty book has no resting bids. A reply
+    of any other shape is logged with its keys and gives no book (None), never an
+    empty one."""
 
     def test_current_format_parses(self):
         # orderbook_fp container with dollar-string side arrays (the live shape)
@@ -5355,31 +5359,9 @@ class TestFetchOrderbookKeyMapping:
         ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-CURRENT")
         assert ob == {"yes": [["0.50", "10"]], "no": [["0.40", "5"]]}
 
-    def test_orderbook_container_dollar_keys_parse(self):
-        # The SDK's Orderbook model REQUIRES yes_dollars/no_dollars even under the
-        # plain `orderbook` container — that shape must parse identically.
-        payload = {"orderbook": {"yes_dollars": [["0.50", "10"]],
-                                 "no_dollars": [["0.40", "5"]]}}
-        ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-OB-DOLLARS")
-        assert ob == {"yes": [["0.50", "10"]], "no": [["0.40", "5"]]}
-
-    def test_orderbook_container_legacy_cent_keys_convert_to_dollars(self, caplog):
-        # The legacy integer-cent arrays are aliased "true"/"false" by the SDK.
-        # A 45c YES bid must become a 0.45 dollar bid -> NO ask at 0.55, and
-        # NOTHING may be silently dropped (cents through the dollars parser would
-        # yield 1-45 = -44 and be discarded with no warning at all).
-        payload = {"orderbook": {"true": [[45, 100], [40, 50]],
-                                 "false": [[30, 20]]}}
-        with caplog.at_level(logging.WARNING):
-            ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-CENTS")
-        assert ob == {"yes": [[0.45, 100], [0.40, 50]], "no": [[0.30, 20]]}
-        assert caplog.text == ""
-        # Downstream complement: YES bid 0.45 -> NO ask 0.55 at the same qty
-        assert _bids_to_ask_levels(ob["yes"]) == [(0.55, 100.0), (0.60, 50.0)]
-
-    def test_mixed_generation_keys_return_none_and_warn(self, caplog):
-        # orderbook_fp container but with the OTHER generation's side keys —
-        # must not cross-read; returns None and logs a key-mismatch warning.
+    def test_other_side_keys_return_none_and_warn(self, caplog):
+        # The book is there but not under its two side keys: gives None and
+        # logs a key-mismatch warning.
         payload = {"orderbook_fp": {"true": [[50, 10]], "false": [[40, 5]]}}
         with caplog.at_level(logging.WARNING):
             ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-MIXED")
@@ -5420,8 +5402,8 @@ class TestFetchOrderbookKeyMapping:
         assert caplog.text == ""
 
     def test_empty_dict_container_is_an_empty_book(self, caplog):
-        # Same for an empty-dict container, under either generation
-        payload = {"orderbook": {}}
+        # Same for an empty-dict container
+        payload = {"orderbook_fp": {}}
         with caplog.at_level(logging.WARNING):
             ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-EMPTYC")
         assert ob == {"yes": [], "no": []}
@@ -5487,14 +5469,13 @@ class TestFetchOrderbookFailureIsOneLine:
         ]
 
 
-class TestFetchOpenEventsMveStatusFilter:
+class TestFetchOpenEvents:
     def test_standard_events_also_filter_nested_market_status(self):
         # Regression: an "open" event can still nest a market that has already
         # resolved (e.g. one option in a multi-choice event settles while the
         # event itself stays open). status="open" on get_events() filters
-        # EVENTS, not their nested markets — the standard (non-MVE) path must
-        # apply the same "active" filter the MVE path already had, or a
-        # stale settled market slips into pair detection.
+        # EVENTS, not their nested markets, so the fetch must apply an "active"
+        # filter of its own, or a stale settled market slips into pair detection.
         event = {"title": "Weather Event", "markets": [
             _raw_market("STD-ACT", "Rain tomorrow", status="active"),
             _raw_market("STD-SET", "Snow tomorrow", status="settled"),
@@ -5502,9 +5483,6 @@ class TestFetchOpenEventsMveStatusFilter:
 
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         markets = fetch_open_events_with_markets(client)
         tickers = {m.ticker for m in markets}
@@ -5522,9 +5500,6 @@ class TestFetchOpenEventsMveStatusFilter:
         ]}
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         [m] = fetch_open_events_with_markets(client)
         assert float(m.yes_ask_dollars) == pytest.approx(0.35)
@@ -5533,14 +5508,12 @@ class TestFetchOpenEventsMveStatusFilter:
         assert m.close_time == datetime(2026, 6, 1, 12, 30, tzinfo=UTC)
         assert m.event_ticker == "EVT-STD-1"
 
-    def test_each_market_carries_its_own_events_title_in_both_loops(self, monkeypatch,
-                                                                     caplog):
-        # Both event loops put each event's title on every market of that
-        # event, the title its ladder labels are read from; an event with no
+    def test_each_market_carries_its_own_events_title(self, caplog):
+        # The fetch puts each event's title on every market of that event,
+        # the title its ladder labels are read from; an event with no
         # title gives "", as it does for a looked-up held market. An event
         # that names a competition gives its markets nothing more: no market
         # carries the label and no line mentions it
-        monkeypatch.setattr(scanner, "INCLUDE_MVE_MARKETS", True)
         league = {"competition": "NBA"}
         standard = [
             {"title": "Weather Event", "markets": [_raw_market("STD-RAIN", "Rain tomorrow"),
@@ -5549,17 +5522,13 @@ class TestFetchOpenEventsMveStatusFilter:
              "markets": [_raw_market("STD-HAIL", "Hail tomorrow")]},
             {"markets": [_raw_market("STD-NONE", "Fog tomorrow")]},
         ]
-        mve = [{"title": "Parlay", "product_metadata": league,
-                "markets": [_raw_market("MVE-1", "All legs hit")]}]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page(standard))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page(mve))
         with caplog.at_level(logging.INFO):
             by_ticker = {m.ticker: m for m in fetch_open_events_with_markets(client)}
         assert {t: m._event_title for t, m in by_ticker.items()} == {
             "STD-RAIN": "Weather Event", "STD-SNOW": "Weather Event",
-            "STD-HAIL": "Other Event", "STD-NONE": "", "MVE-1": "Parlay"}
+            "STD-HAIL": "Other Event", "STD-NONE": ""}
         assert not any(hasattr(m, "_event_competition") for m in by_ticker.values())
         assert caplog.messages
         assert not any("competition" in message.lower() for message in caplog.messages)
@@ -5575,9 +5544,6 @@ class TestFetchOpenEventsMveStatusFilter:
         )
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=[page1, page2])
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         markets = fetch_open_events_with_markets(client)
         assert {m.ticker for m in markets} == {"PAGE1", "PAGE2"}
@@ -5625,9 +5591,6 @@ class TestFetchOpenEventsMveStatusFilter:
 
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=paged_events)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.INFO):
             markets = fetch_open_events_with_markets(client)
@@ -5653,13 +5616,13 @@ def _positions_page(ticker: str, cursor: str | None) -> SimpleNamespace:
 
 
 class TestCursorLoopBounds:
-    """TS-05: scanner.py's three cursor loops were the only unbounded scans
+    """TS-05: scanner.py's cursor loops were the only unbounded scans
     left in the ingest path. The stuck-cursor guard proved only ONE failure
     shape (a cursor repeating consecutively); a keyset cycling with period > 1
     (A, B, A, B, ...) never repeats consecutively and paged forever. Each loop
     now remembers every cursor it has requested AND stops at SCANNER_MAX_PAGES,
     which bounds the walk against pathologies nobody enumerated. Tested here on
-    the open-events loop and the positions loop."""
+    the open-events loop; TestGetHeldPositions tests the positions loop."""
 
     def test_standard_events_cycling_cursor_stops_pagination(self, caplog):
         # A, B, A: the third page's cursor never equals the one just used, so
@@ -5671,9 +5634,6 @@ class TestCursorLoopBounds:
         ]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=pages)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.WARNING):
             markets = fetch_open_events_with_markets(client)
@@ -5683,24 +5643,6 @@ class TestCursorLoopBounds:
         assert client.get_events_without_preload_content.call_count == 3
         assert "cursor did not advance" in caplog.text
         assert "Open-events fetch" in caplog.text
-
-    def test_get_held_tickers_cycling_cursor_stops_and_warns(self, caplog):
-        from kalshi_betting.scanner import get_held_tickers
-
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(side_effect=[
-            _positions_page("HELD-1", "A"),
-            _positions_page("HELD-2", "B"),
-            _positions_page("HELD-3", "A"),
-        ])
-
-        with caplog.at_level(logging.WARNING):
-            held = get_held_tickers(client)
-
-        assert held == {"HELD-1", "HELD-2", "HELD-3"}
-        assert client.get_positions_without_preload_content.call_count == 3
-        assert "cursor did not advance" in caplog.text
-        assert "Positions fetch" in caplog.text
 
     def test_standard_events_page_cap_stops_pagination(self, caplog, monkeypatch):
         # A server handing back a FRESH cursor forever defeats both the
@@ -5720,9 +5662,6 @@ class TestCursorLoopBounds:
 
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=endless)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.WARNING):
             markets = fetch_open_events_with_markets(client)
@@ -5731,29 +5670,6 @@ class TestCursorLoopBounds:
         assert client.get_events_without_preload_content.call_count == 5
         assert "reached SCANNER_MAX_PAGES (5)" in caplog.text
         assert "Open-events fetch" in caplog.text
-
-    def test_get_held_tickers_page_cap_stops_pagination(self, caplog, monkeypatch):
-        from itertools import count
-
-        from kalshi_betting.scanner import get_held_tickers
-
-        monkeypatch.setattr(scanner, "SCANNER_MAX_PAGES", 5)
-        counter = count()
-
-        def endless(**kwargs):
-            n = next(counter)
-            return _positions_page(f"HELD-{n}", f"CUR-{n}")
-
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(side_effect=endless)
-
-        with caplog.at_level(logging.WARNING):
-            held = get_held_tickers(client)
-
-        assert len(held) == 5
-        assert client.get_positions_without_preload_content.call_count == 5
-        assert "reached SCANNER_MAX_PAGES (5)" in caplog.text
-        assert "Positions fetch" in caplog.text
 
     def test_complete_stream_ending_on_the_cap_does_not_warn(self, caplog, monkeypatch):
         # The cap check runs BEFORE `cursor = new_cursor` and before the
@@ -5772,9 +5688,6 @@ class TestCursorLoopBounds:
         ]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=pages)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.WARNING):
             markets = fetch_open_events_with_markets(client)
@@ -5856,7 +5769,7 @@ def _reference_held_set(rows: list) -> set:
 
 class TestGetHeldPositions:
     """get_held_positions reads each held market's side, exposure and fees
-    paid; get_held_tickers is its tickers. The held set must be exactly the
+    paid. The held set must be exactly the
     tickers with a non-zero or unreadable count, because every held market is
     kept out of new trades, and a count or cost it cannot read must never be
     paired (held_pairs refuses a HeldPosition whose count is None)."""
@@ -5966,7 +5879,6 @@ class TestGetHeldPositions:
         # Non-vacuous: blank tickers and unreadable counts are both in the oracle
         assert "" in expected and "ABC" in expected and "FLAT" not in expected
         assert set(get_held_positions(_listing_client(_listing(rows)))) == expected
-        assert scanner.get_held_tickers(_listing_client(_listing(rows))) == expected
 
     def test_a_flat_row_whose_ticker_is_no_string_is_skipped(self):
         # A ticker sent as a JSON list names no market; its flat row must be
@@ -5974,7 +5886,7 @@ class TestGetHeldPositions:
         rows = [{"ticker": ["KX-A"], "position_fp": "0"},
                 {"ticker": "KX-B", "position_fp": "3"}]
         assert _reference_held_set(rows) == {"KX-B"}
-        assert scanner.get_held_tickers(_listing_client(_listing(rows))) == {"KX-B"}
+        assert set(get_held_positions(_listing_client(_listing(rows)))) == {"KX-B"}
 
     def test_a_held_row_whose_ticker_is_no_string_raises_as_the_reference_does(self):
         # Held under a ticker that cannot be a set member: the reference rule
@@ -6009,14 +5921,19 @@ class TestGetHeldPositions:
         get_held_positions(client, complete_out=out)
         assert out == {"complete": True}
 
-    def test_complete_is_false_after_a_repeated_cursor(self):
+    @pytest.mark.parametrize("cursors", [["C1", "C1"], ["C1", "C2", "C1"]])
+    def test_complete_is_false_after_a_repeated_cursor(self, cursors, caplog):
+        # A cursor sent twice in a row, and one that comes back later: the
+        # second never equals the one just used
         out: dict = {}
-        client = _listing_client(_positions_page("A", "C1"), _positions_page("B", "C1"))
-        held = get_held_positions(client, complete_out=out)
-        assert set(held) == {"A", "B"}
+        client = _listing_client(*(_positions_page(f"H-{n}", c) for n, c in enumerate(cursors)))
+        with caplog.at_level(logging.WARNING):
+            held = get_held_positions(client, complete_out=out)
+        assert set(held) == {f"H-{n}" for n in range(len(cursors))}
         assert out == {"complete": False}
+        assert "Positions fetch: cursor did not advance" in caplog.text
 
-    def test_complete_is_false_after_the_page_cap(self, monkeypatch):
+    def test_complete_is_false_after_the_page_cap(self, monkeypatch, caplog):
         from itertools import count
 
         monkeypatch.setattr(scanner, "SCANNER_MAX_PAGES", 5)
@@ -6025,9 +5942,12 @@ class TestGetHeldPositions:
         client.get_positions_without_preload_content = MagicMock(
             side_effect=lambda **kwargs: _positions_page(f"H-{next(counter)}", f"C-{next(counter)}"))
         out: dict = {}
-        get_held_positions(client, complete_out=out)
+        with caplog.at_level(logging.WARNING):
+            held = get_held_positions(client, complete_out=out)
+        assert len(held) == 5
         assert client.get_positions_without_preload_content.call_count == 5
         assert out == {"complete": False}
+        assert "Positions fetch: reached SCANNER_MAX_PAGES (5)" in caplog.text
 
     def test_complete_is_false_when_the_walk_raises(self):
         out = {"complete": True}
@@ -6451,7 +6371,7 @@ class TestHeldMarketLookupMemo:
 
 
 # Five settlements as the live reply sent them (GET /portfolio/settlements, read
-# 2026-10-08): newer fixed-point spellings, with revenue still in cents
+# 2026-10-08): counts and costs as text, revenue in cents
 _LIVE_SETTLEMENTS = [
     {"event_ticker": "KXKENNEDYREOPEN-28", "exchange_index": 0, "fee_cost": "0.030500",
      "market_result": "no", "no_count_fp": "0.00", "no_total_cost_dollars": "0.000000",
@@ -6480,11 +6400,12 @@ _LIVE_SETTLEMENTS = [
      "yes_total_cost_dollars": "6.670000"},
 ]
 
-# One settlement in the older spellings the pinned SDK documents: integer
-# counts, costs and revenue in CENTS, fee_cost a dollar string
-_LEGACY_SETTLEMENT = {
-    "ticker": "KXOLD-26JAN-B1", "event_ticker": "KXOLD-26JAN", "market_result": "yes",
-    "yes_count": 10, "yes_total_cost": 460, "no_count": 0, "no_total_cost": 0,
+# One settlement that paid out: revenue is whole CENTS, every other amount is
+# dollar or contract text
+_PAID_SETTLEMENT = {
+    "ticker": "KXPAID-26JAN-B1", "event_ticker": "KXPAID-26JAN", "market_result": "yes",
+    "yes_count_fp": "10.00", "yes_total_cost_dollars": "4.600000",
+    "no_count_fp": "0.00", "no_total_cost_dollars": "0.000000",
     "revenue": 1000, "fee_cost": "0.120000", "settled_time": "2026-01-02T03:04:05Z",
     "value": 100,
 }
@@ -6504,8 +6425,8 @@ def _settlements_client(*pages) -> MagicMock:
 
 class TestGetSettlements:
     """get_settlements reads every market the account traded that has paid out.
-    Live selling values a held market's paid-out partner from it, so it reads
-    both spellings Kalshi has sent, turns cents into dollars exactly, and gives
+    Live selling values a held market's paid-out partner from it, so it turns
+    cents into dollars exactly, and gives
     None (never a partial list) when a page cannot be read or the list is cut
     short."""
 
@@ -6531,43 +6452,34 @@ class TestGetSettlements:
         # Silent at zero
         assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
-    def test_the_legacy_sdk_shape_is_read_in_dollars(self):
-        got = scanner.get_settlements(_settlements_client(_settlements_page([_LEGACY_SETTLEMENT])))
-        assert got == [scanner.Settlement(
-            "KXOLD-26JAN-B1", "KXOLD-26JAN", "yes", 10.0, 0.0, 4.6, 0.0, 0.12, 10.0,
-            datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC))]
-
     @pytest.mark.parametrize("cents, dollars", [
         (46, 0.46), (1, 0.01), (7, 0.07), (29, 0.29), (12345, 123.45), (0, 0.0),
     ])
     def test_cents_become_dollars_exactly(self, cents, dollars):
-        row = dict(_LEGACY_SETTLEMENT, yes_total_cost=cents, revenue=cents)
+        row = dict(_PAID_SETTLEMENT, revenue=cents)
         [got] = scanner.get_settlements(_settlements_client(_settlements_page([row])))
-        assert got.yes_cost_dollars == dollars
         assert got.revenue_dollars == dollars
 
-    @pytest.mark.parametrize("field", ["revenue"])
     @pytest.mark.parametrize("value", ["46", 46.0, "23.000000", 0.46, "1e1000002",
                                        "1e999999999999999999", -1])
-    def test_an_older_cents_field_must_be_a_whole_number(self, field, value, caplog):
-        # A string or a decimal-point number under an older cents name may be a
+    def test_a_cents_field_must_be_a_whole_number(self, value, caplog):
+        # A string or a decimal-point number in the cents field may be a
         # dollar amount; read as cents it would be 100 times too small
-        row = dict(_LEGACY_SETTLEMENT, **{field: value})
-        client = _settlements_client(_settlements_page([_LEGACY_SETTLEMENT, row]))
+        row = dict(_PAID_SETTLEMENT, revenue=value)
+        client = _settlements_client(_settlements_page([_PAID_SETTLEMENT, row]))
         with caplog.at_level(logging.INFO):
             got = scanner.get_settlements(client)
-        assert [s.ticker for s in got] == ["KXOLD-26JAN-B1"]
+        assert [s.ticker for s in got] == ["KXPAID-26JAN-B1"]
         assert "Settlements read: 1 (1 unreadable)" in caplog.text
 
     def test_presence_decides_never_truthiness(self):
-        # A newer field of zero is a real zero, not a reason to read the older one
-        row = dict(_LIVE_SETTLEMENTS[0], revenue_dollars="0", revenue=500,
-                   yes_count_fp="0", yes_count=9)
+        # A dollar field of zero is a real zero, not a reason to read the cents one
+        row = dict(_LIVE_SETTLEMENTS[0], revenue_dollars="0", revenue=500)
         [got] = scanner.get_settlements(_settlements_client(_settlements_page([row])))
-        assert (got.revenue_dollars, got.yes_count) == (0.0, 0.0)
+        assert got.revenue_dollars == 0.0
 
-    def test_an_unreadable_newer_field_never_falls_back(self):
-        row = dict(_LEGACY_SETTLEMENT, revenue_dollars=None)
+    def test_an_unreadable_dollar_field_never_falls_back_to_cents(self):
+        row = dict(_PAID_SETTLEMENT, revenue_dollars=None)
         assert scanner.get_settlements(_settlements_client(_settlements_page([row]))) == []
 
     def test_min_ts_is_asked_for_on_every_page(self):
@@ -6623,7 +6535,9 @@ class TestGetSettlements:
         assert len(warnings) == 1 and "left out 1 record(s)" in warnings[0]
         assert "Settlements read: 1 (1 unreadable)" in caplog.text
 
-    @pytest.mark.parametrize("field", ["fee_cost", "revenue"])
+    @pytest.mark.parametrize("field", [
+        "yes_count_fp", "no_count_fp", "yes_total_cost_dollars", "no_total_cost_dollars",
+        "fee_cost", "revenue"])
     def test_a_missing_field_is_unreadable(self, field):
         row = {k: v for k, v in _LIVE_SETTLEMENTS[0].items() if k != field}
         assert scanner.get_settlements(_settlements_client(_settlements_page([row]))) == []
@@ -8799,9 +8713,6 @@ class TestFetchOpenEventsShardTagging:
         client.get_events_without_preload_content = MagicMock(
             return_value=_raw_page(list(std_events))
         )
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
         return client
 
     def test_standard_loop_keeps_and_tags_every_shard(self):
@@ -8953,9 +8864,6 @@ class TestSubtitleFallback:
         ]}
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
         [m] = fetch_open_events_with_markets(client)
         return m
 
@@ -9174,9 +9082,6 @@ class TestTickStructureIngest:
         ]}
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
         [m] = fetch_open_events_with_markets(client)
         return m
 
@@ -9284,13 +9189,10 @@ class TestTickSizeForPrice:
         assert "KXTEST-1" in caplog.text
 
 
-class TestCombosNotReadByDefault:
-    """Combo (MVE) markets are not read by default, live or in the backtest.
-
-    config.INCLUDE_MVE_MARKETS is off: the live fetch skips the combo events
-    listing (most of a run's time, and none of those markets forms a pair),
-    and the shard the exchange keeps for combos is then left out of the
-    coverage check instead of being reported as empty every run."""
+class TestUnreadComboShards:
+    """The live fetch never reads combo (MVE) markets, so the shard the
+    exchange keeps for them is left out of the coverage check instead of being
+    reported as empty every run."""
 
     @staticmethod
     def _status(description, trading_active=True):
@@ -9300,25 +9202,6 @@ class TestCombosNotReadByDefault:
             "intra_exchange_transfers_active": True,
             "description": description,
         }
-
-    def test_the_default_is_off_in_config_and_in_every_binding(self):
-        # scanner (the live fetch) and historical (the backtest's fetches)
-        # each bind the constant by value, so all three must read off
-        from kalshi_betting import historical
-        assert config.INCLUDE_MVE_MARKETS is False
-        assert scanner.INCLUDE_MVE_MARKETS is False
-        assert historical.INCLUDE_MVE_MARKETS is False
-
-    def test_a_default_fetch_never_reads_the_combo_listing(self, caplog):
-        client = MagicMock()
-        client.get_events_without_preload_content = MagicMock(return_value=_raw_page([
-            {"title": "Weather Event", "markets": [_raw_market("STD-1", "Rain tomorrow")]},
-        ]))
-        with caplog.at_level(logging.INFO):
-            markets = fetch_open_events_with_markets(client)
-        assert [m.ticker for m in markets] == ["STD-1"]
-        client.get_multivariate_events_without_preload_content.assert_not_called()
-        assert "Fetched 1 open markets, kept 1 (MVE included: False)" in caplog.messages
 
     def test_the_empty_combo_shard_is_named_as_unread(self):
         statuses = {0: self._status("Default"), 1: self._status("Combos"),
@@ -9348,11 +9231,6 @@ class TestCombosNotReadByDefault:
         # Trading-inactive: the check already skips it, and the run reports
         # it as halted rather than as unread
         statuses = {0: self._status("Default"), 1: self._status("Combos", trading_active=False)}
-        assert unread_combo_shards(statuses, {0}) == set()
-
-    def test_nothing_is_left_out_while_combos_are_read(self, monkeypatch):
-        monkeypatch.setattr(scanner, "INCLUDE_MVE_MARKETS", True)
-        statuses = {0: self._status("Default"), 1: self._status("Combos")}
         assert unread_combo_shards(statuses, {0}) == set()
 
     def test_an_unread_shard_is_never_a_coverage_gap(self):
@@ -10172,36 +10050,6 @@ class TestHorizonFilterLogging:
         assert "T" in line.split("before ")[1]
 
 
-class TestCoerceIntCents:
-    """
-    TS-28: _coerce_int_cents had no direct coverage. It decides whether a
-    legacy `true`/`false` bid array is really carrying whole cents; getting it
-    wrong sends dollars through the cents path (x100) or drops a real level.
-    """
-
-    def test_rejects_a_fractional_value(self):
-        # A fractional "cent" means the array is really dollars. Multiplying it
-        # through the cents path would be a 100x price error.
-        assert scanner._coerce_int_cents(0.45) is None
-        assert scanner._coerce_int_cents("0.45") is None
-
-
-class TestCentsBidsToDollarBids:
-    """
-    TS-28: _cents_bids_to_dollar_bids converts the legacy integer-cent arrays
-    to dollars BEFORE _bids_to_ask_levels, which is dollars-only by contract.
-    Feeding cents straight through that parser yields 1 - 45 = -44, which is
-    then silently discarded — a full book becomes a silent empty one (BS-12).
-    """
-
-    def test_drops_out_of_range_levels_with_a_warning(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            out = scanner._cents_bids_to_dollar_bids(
-                "KXT-1", "true", [[0, 5], [45, 100], [100, 5]])
-        assert out == [[0.45, 100]]
-        assert caplog.text.count("KXT-1") == 2
-
-
 # ─── The sell rule's book arithmetic: walk_bids, bid_ladder, floor_to_tick ──
 
 def _old_ladder_average(ladder: list[list[float]], contracts: float) -> float | None:
@@ -10465,25 +10313,22 @@ class TestEventFeeOverrides:
         assert scanner.ApiMarket(ticker="T", event_ticker="E", title="", subtitle="",
                                  status="active", close_time=None)._event_fee_override == unknown
 
-    def test_ingest_attaches_each_events_override_in_both_loops(self, monkeypatch):
-        monkeypatch.setattr(scanner, "INCLUDE_MVE_MARKETS", True)
+    def test_ingest_attaches_each_events_override(self):
         standard = [
             {"title": "Full fee event", "fee_multiplier_override": 1.0,
              "markets": [_raw_market("STD-OVR", "Rain tomorrow")]},
             {"title": "Plain", "markets": [_raw_market("STD-NONE", "Snow tomorrow")]},
             {"title": "Odd", "fee_multiplier_override": "half",
              "markets": [_raw_market("STD-ODD", "Hail tomorrow")]},
+            {"title": "Free", "fee_multiplier_override": 0.0,
+             "markets": [_raw_market("STD-FREE", "Fog tomorrow")]},
         ]
-        mve = [{"title": "Parlay", "fee_multiplier_override": 0.0,
-                "markets": [_raw_market("MVE-OVR", "All legs hit")]}]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page(standard))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page(mve))
         by_ticker = {m.ticker: m for m in fetch_open_events_with_markets(client)}
         assert {t: m._event_fee_override for t, m in by_ticker.items()} == {
             "STD-OVR": 1.0, "STD-NONE": None,
-            "STD-ODD": scanner.EVENT_FEE_OVERRIDE_UNKNOWN, "MVE-OVR": 0.0}
+            "STD-ODD": scanner.EVENT_FEE_OVERRIDE_UNKNOWN, "STD-FREE": 0.0}
 
 
 class TestActivelyPricedAndNeverPaired:
@@ -10574,7 +10419,7 @@ class TestFetchCountsMarketsNoPairCouldUse:
         assert ingest == {"read": 5, "read_shards": {0, 1}, "never_paired": 2}
         assert "Ingested markets by shard: {0: 4, 1: 1}" in caplog.messages
         assert "Markets no pair could use: 2 of 5 read (left out)" in caplog.messages
-        assert "Fetched 5 open markets, kept 3 (MVE included: False)" in caplog.messages
+        assert "Fetched 5 open markets, kept 3" in caplog.messages
 
 
 class TestLeavingOutUnpairableMarketsChangesNoPair:
