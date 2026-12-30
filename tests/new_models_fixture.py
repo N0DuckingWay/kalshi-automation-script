@@ -31,6 +31,7 @@ Notes:
 import ast
 import contextlib
 import functools
+import tempfile
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -45,16 +46,18 @@ from kalshi_betting.treasury import SOURCE_CACHE, RiskFreeRates
 from tests import model_lab_fixture as lab
 from tests.conftest import make_k_by_days, make_k_table, make_model_pin
 
-# The first day of the backtest: the first month the small models are tested on
-START = date(2026, 3, 1)
+# The first day of the backtest: the first month the small models are tested on, which
+# SMALL's fewest pairs decides. The tests take their dates from here
+START = date(2026, 7, 1)
 BALANCE = 10_000.0
 # The moment the run believes it is: after the pair database's last day
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 # Two T-bill rates, so the page's return ratios have something to subtract
-RATES = RiskFreeRates(((date(2026, 2, 2), 0.04), (date(2026, 6, 1), 0.035)), SOURCE_CACHE, None)
-# Small models, trained in a second or two each. Every change to training is off
+RATES = RiskFreeRates(((date(2026, 6, 1), 0.04), (date(2026, 9, 7), 0.035)), SOURCE_CACHE, None)
+# Small models, trained in a second or two each. Every change to training is off. The
+# fewest pairs to train on leaves five months to test, and each month adds to every training
 SMALL = {
-    "MODEL_MIN_TRAIN_PAIRS": 20, "MODEL_MIN_TRAIN_EVENTS": 6,
+    "MODEL_MIN_TRAIN_PAIRS": 160, "MODEL_MIN_TRAIN_EVENTS": 6,
     "MODEL_MIN_CALIBRATION_EVENTS": 3, "MODEL_MIN_ONEHOT_EVENTS": 3,
     "MODEL_TRAIN_MAX_ROWS": 2_000, "MODEL_BOOTSTRAP_RESAMPLES": 40,
     "MODEL_PERMUTATION_ROWS": 200, "MODEL_PERMUTATION_REPEATS": 1,
@@ -164,6 +167,11 @@ def small_constants(patcher: pytest.MonkeyPatch) -> None:
     patcher.setattr(backtester, "TAKE_PROFIT_LEVELS", (0.5,))
     patcher.setattr(backtester, "TAKE_PROFIT_MIN_DAYS", (1,))
     patcher.setattr(backtester, "MIN_PRICE_MOVES", (0.05,))
+    # Two choices are enough for a menu. 7 days is the run's own wait, so it has to stay
+    patcher.setattr(backtester, "REBALANCE_MATURITY_DAYS", (0, 7))
+    patcher.setattr(backtester, "REBALANCE_WAIT_DAYS_CHOICES", (1, 7))
+    # So short a backtest settles 79 pairs, and the page's per-category k menu needs this many
+    patcher.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 40)
     # Room enough on the disk, however full this computer's is
     patcher.setattr(new_models.shutil, "disk_usage", lambda _path: SimpleNamespace(free=10 ** 12))
     # The page's stock-market comparison: no download
@@ -264,6 +272,18 @@ def settled_markets(patcher: pytest.MonkeyPatch) -> Iterator[None]:
         yield
 
 
+@functools.cache
+def _pair_database() -> bytes:
+    """
+    Make the pair database once; the same call always makes the same one.
+
+    Returns:
+        bytes: The database file's content.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        return lab.write_model_lab_fixture(Path(folder) / "made_up.sqlite").read_bytes()
+
+
 def train(folder: Path) -> model_lab.TrainingRun:
     """
     Write the pair database and train the small models on it.
@@ -274,7 +294,7 @@ def train(folder: Path) -> model_lab.TrainingRun:
     Returns:
         model_lab.TrainingRun: The training run.
     """
-    lab.write_model_lab_fixture(folder / config.PAIR_DATA_FILENAME)
+    (folder / config.PAIR_DATA_FILENAME).write_bytes(_pair_database())
     return model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
                            log_file=config.MODEL_LAB_LOG_FILE)
 

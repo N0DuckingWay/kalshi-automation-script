@@ -259,5 +259,5 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 
 ### Shared test data
 
-- **Made-up databases and results:** `pair_data_fixture.py` (four pairs), `model_lab_fixture.py` (enough to train on), `model_results_fixture.py` (the Models page's input) and `new_models_fixture.py` (one small full backtest).
+- **Made-up databases and results:** `pair_data_fixture.py` (four pairs), `model_lab_fixture.py` (enough to train on), `model_results_fixture.py` (the Models page's input) and `new_models_fixture.py` (one small full backtest of five months; each month more makes every test that trains slower, so its tests take their dates from its `START`).
 - **`tests/fixtures/kalshi_payloads/`** holds saved Kalshi replies, from its live and its archived listings, and `scheduled_closes_sample.json` a sample of saved close times.
