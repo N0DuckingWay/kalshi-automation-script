@@ -64,7 +64,7 @@ The suite took about 32 minutes on one machine, so CI runs it on four at once. E
 
 - **How it is split:** `tests/ci_parts.py` splits by test class, because a class can share one slow setup. The slowest class goes first, into the part with the least work. Every part collects the whole suite and works out the same split.
 - **How nothing is lost:** each part writes a record of the tests it ran. The `test` job runs `python3 -m tests.ci_parts check part-reports --parts 4`, which fails unless each test ran in exactly one part.
-- **Times:** `tests/ci_test_seconds.json` holds how long each slow class takes. A missing or old time only makes the parts uneven.
+- **Times:** `tests/ci_test_seconds.json` holds how long each slow class takes. A missing or old time never loses a test, but it makes the parts uneven: with old times one part took 47 minutes and another 19. Record them again after adding a slow test file.
 - **To change the number of parts,** change the matrix list in `ci.yml` and every `4` beside it. `tests/test_ci_parts.py` checks that they agree.
 - **Decision: no choosing of tests by changed file.** By imports alone, most commits to the bot's code would still need at least 71% of the test time, and imports miss the tests that read source files and documents as text.
 
