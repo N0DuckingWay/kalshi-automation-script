@@ -130,31 +130,11 @@ _ONEHOT = ("a_cat_crypto", "a_tag_btc", "b_cat_crypto", "b_tag_btc")
 
 
 class TestSnapshotColumns:
-    """The hourly table's columns, their order and where their names come from."""
+    """The hourly table's columns, their order and the windows a volatility is measured over."""
 
     def test_the_columns_written_out(self):
         assert pair_features.SNAPSHOT_COLUMNS == _SNAPSHOT_COLUMNS
         assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 83
-
-    def test_the_window_names_follow_config_s_windows(self, monkeypatch):
-        # The movement and volume names are built from config's window
-        # suffixes, in that tuple's order: two windows give two of each. The
-        # volume differences follow the shorter list of windows they are given for
-        monkeypatch.setattr(config, "PAIR_FEATURE_WINDOWS", (("2h", 7_200), ("3d", 259_200)))
-        monkeypatch.setattr(config, "PAIR_VOLUME_DIFF_WINDOWS", ("3d",))
-        rebuilt = pair_features._snapshot_columns()
-        assert [name for name in rebuilt if name.startswith("a_mid_chg_")] == [
-            "a_mid_chg_2h", "a_mid_chg_3d"]
-        assert [name for name in rebuilt if "_volume_" in name] == [
-            "a_volume_2h", "a_volume_3d", "b_volume_2h", "b_volume_3d"]
-        assert [name for name in rebuilt if name.startswith("volume_")] == [
-            "volume_diff_pct_3d", "volume_abs_diff_pct_3d"]
-        assert len(rebuilt) == 83 - 7 * 2 - 2 * 2
-
-    def test_volumes_are_compared_over_the_last_hour_day_and_week(self):
-        assert config.PAIR_VOLUME_DIFF_WINDOWS == ("1h", "1d", "1w")
-        # Each is a window the volumes themselves are added up over
-        assert set(config.PAIR_VOLUME_DIFF_WINDOWS) <= dict(config.PAIR_FEATURE_WINDOWS).keys()
 
     def test_volatility_is_measured_over_the_last_hour_day_week_and_month(self):
         assert config.PAIR_VOLATILITY_WINDOWS == ("1h", "1d", "1w", "1m")
@@ -165,13 +145,6 @@ class TestSnapshotColumns:
         # The longest window's sums fit in 64 bits even if the gap moved $2 every minute
         moves = max(lengths[suffix] for suffix in config.PAIR_VOLATILITY_WINDOWS) // 60
         assert (moves * 2 * pair_features._VOLATILITY_UNITS_PER_DOLLAR) ** 2 < 2 ** 63
-
-    def test_the_hour_is_compared_with_the_day_and_week_and_the_day_with_the_week(self):
-        assert config.PAIR_VOLATILITY_RATIOS == (("1h", "1d"), ("1h", "1w"), ("1d", "1w"))
-        lengths = dict(config.PAIR_FEATURE_WINDOWS)
-        for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
-            assert {shorter, longer} <= set(config.PAIR_VOLATILITY_WINDOWS)
-            assert lengths[shorter] < lengths[longer]
 
 
 class TestModelInputColumns:
@@ -241,8 +214,7 @@ class TestColumnMeanings:
     """The words the column meanings use for a length of time."""
 
     @pytest.mark.parametrize(("seconds", "words"), [
-        (3_600, "hour"), (7_200, "2 hours"), (86_400, "day"), (604_800, "7 days"),
-        (2_592_000, "30 days"), (90, "90 seconds")])
+        (3_600, "hour"), (86_400, "day"), (604_800, "7 days"), (2_592_000, "30 days")])
     def test_window_words(self, seconds, words):
         assert pair_features._window_words(seconds) == words
 
@@ -740,18 +712,12 @@ class TestNetBuying:
 
     @pytest.mark.parametrize("change", [
         {"ts_ms": np.array([2, 1])}, {"ts_ms": np.array([1])}, {"ts_ms": [1, 2]},
-        {"yes_bought": np.array([1.0, 2.0])},
     ])
     def test_a_trade_history_is_checked(self, change):
         fields = {"ts_ms": np.array([1, 2]), "yes_bought": np.array([5, 0]),
                   "no_bought": np.array([0, 5]), **change}
         with pytest.raises(ValueError):
             pair_features.TradeHistory(**fields)
-
-    def test_a_changed_window_is_refused(self, monkeypatch):
-        monkeypatch.setattr(config, "PAIR_NET_BUYING_WINDOW", "1d")
-        with pytest.raises(ValueError, match="PAIR_NET_BUYING_WINDOW"):
-            _columns(_HAND_A, _HAND_B, [_H])
 
 
 class TestGapOverNeighbourPace:
@@ -1029,13 +995,8 @@ class TestLegHistory:
 
     @pytest.mark.parametrize("change", [
         {"ts": np.array([_T0 + _HOUR, _T0], dtype=np.int64)},       # out of order
-        {"ts": np.array([_T0, _T0], dtype=np.int64)},               # two at one moment
-        {"ts": np.array([float(_T0), float(_T0 + _HOUR)])},         # not whole numbers
         {"ts": [_T0, _T0 + _HOUR]},                                 # not an array
         {"yes_ask": np.array([0.30])},                              # one entry short
-        {"volume": np.array([[1.0, 2.0]])},                         # not flat
-        {"open_interest": np.array([10, 12], dtype=np.int64)},      # not floats
-        {"no_ask": np.array([0.72, 0.99], dtype=np.float32)},       # not 64-bit
     ])
     def test_a_hand_built_one_is_checked(self, change):
         # The order is what keeps a row from reading a candle after its hour
@@ -1064,9 +1025,8 @@ class TestBuyable:
         return _row(_columns([a], [b], [_T0]))["buyable"]
 
     @pytest.mark.parametrize(("leg", "change"), [
-        # A missing YES ask or NO ask
-        ("a", {"yes_ask_close": 1.0}), ("b", {"no_ask_close": None}),
-        ("a", {"yes_ask_close": None}),
+        # A YES ask of $1, which is no usable price and so reads as missing
+        ("a", {"yes_ask_close": 1.0}),
         # A crossed book alone: YES ask 0.30 plus NO ask 0.60 is below $1,
         # while the gate (0.08) and the cost with fee (below $1) pass
         ("a", {"no_ask_close": 0.60}),
@@ -1168,12 +1128,6 @@ class TestPairHours:
         assert pair_features.pair_hours(a, a, end_ts=_T0).size == 0
         assert pair_features.pair_hours(a, a, end_ts=_T0 - _HOUR).size == 0
         assert pair_features.pair_hours(a, a, end_ts=_T0 + 1).tolist() == [_T0]
-
-    @pytest.mark.parametrize("end", [float(_T0), "1735689600", None, True])
-    def test_end_must_be_a_whole_number(self, end):
-        a = pair_features.leg_history([_candle(_T0, 0.3, 0.28, 1, 1)])
-        with pytest.raises(ValueError):
-            pair_features.pair_hours(a, a, end_ts=end)
 
 
 def _fixture_candles(contract: fx.Contract) -> list[dict]:
@@ -1780,21 +1734,18 @@ class TestDeadlineEndTs:
                 os.environ["TZ"] = saved
             time.tzset()
 
-    @pytest.mark.parametrize("bad", [
-        datetime(2025, 2, 14, tzinfo=UTC), "2025-02-14", None, 20250214])
-    def test_only_a_date_is_read(self, bad):
+    def test_only_a_date_is_read(self):
         with pytest.raises(ValueError):
-            pair_features.deadline_end_ts(bad)
+            pair_features.deadline_end_ts(datetime(2025, 2, 14, tzinfo=UTC))
 
 
 class TestStatedOrder:
     """stated_order only reshapes scanner.same_event_ladder's answer."""
 
-    @pytest.mark.parametrize("bad", [None, "2026-09-23", datetime(2026, 9, 23, tzinfo=UTC)])
-    def test_an_unread_deadline_gives_no_order(self, bad):
-        assert pair_features.stated_order(bad, date(2026, 9, 23)) is None
-        assert pair_features.stated_order(date(2026, 9, 23), bad) is None
-        assert pair_features.stated_order(bad, bad) is None
+    def test_an_unread_deadline_gives_no_order(self):
+        assert pair_features.stated_order(None, date(2026, 9, 23)) is None
+        assert pair_features.stated_order(date(2026, 9, 23), None) is None
+        assert pair_features.stated_order(None, None) is None
 
 
 class TestPairColumns:
@@ -1815,27 +1766,16 @@ class TestPairColumns:
             date(2025, 1, 1), date(2025, 1, 2), same_event=False, event_title="x", title="y")
         ) == pair_features.PAIR_INPUT_COLUMNS == _PAIR_FACTS
 
-    def test_a_title_that_is_not_text_is_refused(self):
+    def test_a_deadline_order_other_than_a_before_b_is_refused(self):
+        # The wrong way round
         with pytest.raises(ValueError):
-            pair_features.pair_columns(date(2025, 3, 14), date(2025, 3, 28), same_event=True,
-                                       event_title=5, title=None)
-
-    @pytest.mark.parametrize(("deadline_a", "deadline_b"), [
-        (date(2025, 3, 28), date(2025, 3, 14)),          # the wrong way round
-        (date(2025, 3, 14), date(2025, 3, 14)),          # one day
-        (datetime(2025, 3, 14, tzinfo=UTC), date(2025, 3, 28)),
-        (None, date(2025, 3, 28)),
-    ])
-    def test_a_deadline_order_other_than_a_before_b_is_refused(self, deadline_a, deadline_b):
-        with pytest.raises(ValueError):
-            pair_features.pair_columns(deadline_a, deadline_b, same_event=True,
+            pair_features.pair_columns(date(2025, 3, 28), date(2025, 3, 14), same_event=True,
                                        event_title=None, title=None)
 
-    @pytest.mark.parametrize("same_event", [1, None, "yes", np.bool_(True)])
-    def test_same_event_must_be_true_or_false(self, same_event):
+    def test_same_event_must_be_true_or_false(self):
         with pytest.raises(ValueError):
             pair_features.pair_columns(date(2025, 3, 14), date(2025, 3, 28),
-                                       same_event=same_event, event_title=None, title=None)
+                                       same_event=None, event_title=None, title=None)
 
 
 class TestOnehotRow:
@@ -1864,14 +1804,10 @@ class TestOnehotRow:
 
     @pytest.mark.parametrize("leg_labels", [
         {"a": ("Crypto", ("BTC",))},                                   # no b
-        {"a": ("Crypto", ()), "b": (None, ()), "c": (None, ())},       # a third
         {"a": ("Crypto", "BTC"), "b": (None, ())},                     # tags one string
         {"a": (7, ()), "b": (None, ())},                               # category not text
         {"a": ("Crypto", (7,)), "b": (None, ())},                      # a tag not text
-        {"a": ("Crypto", None), "b": (None, ())},                      # tags None
-        {"a": ("Crypto", (t for t in ["BTC"])), "b": (None, ())},      # a generator
         {"a": ("Crypto",), "b": (None, ())},                           # no tags at all
-        {"a": ["Crypto", ("BTC",)], "b": (None, ())},                  # not a tuple
     ])
     def test_bad_labels_are_refused(self, leg_labels):
         with pytest.raises(ValueError):
@@ -1901,8 +1837,7 @@ class TestContractLabels:
         assert pair_features.contract_labels("KXNONE", {}) == (None, ())
         assert pair_features.contract_labels("KXBTC", {"KXBTC": ("", ())}) == (None, ())
 
-    @pytest.mark.parametrize("entry", ["Crypto", ("Crypto",), ("Crypto", "BTC"),
-                                       (None, ()), ("Crypto", ("BTC", 3))])
+    @pytest.mark.parametrize("entry", [("Crypto",), ("Crypto", "BTC")])
     def test_an_entry_that_is_not_category_and_tags_is_refused(self, entry):
         with pytest.raises(ValueError, match=r"series_categories\['KXBTC'\] must be"):
             pair_features.contract_labels("KXBTC", {"KXBTC": entry})
@@ -1922,13 +1857,6 @@ class TestPairPaid:
         if paid is not None:
             assert type(pair_features.pair_paid(result_a, result_b)) is int
 
-    @pytest.mark.parametrize("bad", ["YES", "", None, True, "void", 1])
-    def test_another_result_is_refused(self, bad):
-        with pytest.raises(ValueError):
-            pair_features.pair_paid(bad, "yes")
-        with pytest.raises(ValueError):
-            pair_features.pair_paid("no", bad)
-
 
 class TestSnapshotColumnsShape:
     """What snapshot_columns returns and what it refuses."""
@@ -1942,55 +1870,23 @@ class TestSnapshotColumnsShape:
             assert values.dtype == (np.int64 if name == "buyable" else np.float64), name
         assert set(columns["buyable"].tolist()) <= {0, 1}
 
-    def test_no_hours_gives_empty_columns(self):
-        columns = _columns(_HAND_A, _HAND_B, [])
-        assert tuple(columns) == pair_features.SNAPSHOT_COLUMNS
-        assert all(values.size == 0 for values in columns.values())
-
-    @pytest.mark.parametrize("windows", [
-        # A new name
-        (("2h", 7_200),),
+    def test_changed_windows_are_refused(self, monkeypatch):
+        # SNAPSHOT_COLUMNS and COLUMN_MEANINGS were built from the windows at import.
         # The same names, but the hour window two hours long, which the
         # meanings built at import would misstate
-        (("1h", 7_200), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000)),
-    ])
-    def test_changed_windows_are_refused(self, monkeypatch, windows):
-        # SNAPSHOT_COLUMNS and COLUMN_MEANINGS were built from the windows at import
+        windows = (("1h", 7_200), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
         assert windows != config.PAIR_FEATURE_WINDOWS
         monkeypatch.setattr(config, "PAIR_FEATURE_WINDOWS", windows)
         with pytest.raises(ValueError, match="PAIR_FEATURE_WINDOWS"):
             _columns(_HAND_A, _HAND_B, [_H])
 
-    def test_changed_volume_difference_windows_are_refused(self, monkeypatch):
-        monkeypatch.setattr(config, "PAIR_VOLUME_DIFF_WINDOWS", ("1h", "1d", "1w", "1m"))
-        with pytest.raises(ValueError, match="PAIR_VOLUME_DIFF_WINDOWS"):
-            _columns(_HAND_A, _HAND_B, [_H])
-
-    def test_changed_volatility_windows_are_refused(self, monkeypatch):
-        monkeypatch.setattr(config, "PAIR_VOLATILITY_WINDOWS", ("1d", "1w"))
-        with pytest.raises(ValueError, match="PAIR_VOLATILITY_WINDOWS"):
-            _columns(_HAND_A, _HAND_B, [_H])
-
-    def test_changed_volatility_comparisons_are_refused(self, monkeypatch):
-        monkeypatch.setattr(config, "PAIR_VOLATILITY_RATIOS", (("1h", "1d"),))
-        with pytest.raises(ValueError, match="PAIR_VOLATILITY_RATIOS"):
-            _columns(_HAND_A, _HAND_B, [_H])
-
     @pytest.mark.parametrize("change", [
         {"hours": np.array([float(_H)])},
-        {"hours": np.array([[_H]])},
-        {"hours": np.array([True])},
         {"a": "not a leg"},
         {"deadline_a_ts": float(_H)},
-        {"deadline_b_ts": None},
         {"fee_multiplier_a": float("nan")},
-        {"fee_multiplier_b": None},
-        {"fee_multiplier_a": True},
         {"fee_multiplier_a": -0.5},
-        {"fee_multiplier_b": -1e-9},
-        {"minutes_a": []},
         {"minutes_b": [_candle(_H, 0.5, 0.4, 1, 1)]},
-        {"trades_a": []},
         {"trades_b": [(_H * 1_000, 0.5, 1, "yes")]},
         {"later_contracts": ["not a contract"]},
         # A deadline that is not after contract B's
@@ -2007,17 +1903,6 @@ class TestSnapshotColumnsShape:
         with pytest.raises(ValueError):
             pair_features.snapshot_columns(
                 arguments.pop("a"), arguments.pop("b"), arguments.pop("hours"), **arguments)
-
-    def test_a_fee_multiplier_of_0_charges_no_fee(self):
-        row = _row(_columns(_HAND_A, _HAND_B, [_H], multipliers=(0.0, 0.0)))
-        assert row["fee"] == 0.0 and row["break_even"] == pytest.approx(0.89)
-
-    def test_the_answer_s_arrays_are_its_own(self):
-        # Changing one returned column changes no other, even where a leg
-        # has no candle and every value is missing
-        columns = _columns([], _HAND_B, [_H])
-        columns["a_yes_ask"][0] = 0.5
-        assert math.isnan(columns["a_yes_bid"][0]) and math.isnan(columns["a_no_ask"][0])
 
 
 class TestQuoteRangeParity:

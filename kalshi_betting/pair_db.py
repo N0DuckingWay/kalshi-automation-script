@@ -732,8 +732,7 @@ def create_layout(conn: sqlite3.Connection, onehot: Iterable[OnehotColumn]) -> N
     It runs exactly the statements of the two steps (the layout is written
     once, in _layout_statements), for a caller that knows its one-hot
     columns from the start; the test database and write_pair_data use the
-    two steps themselves, and tests/test_pair_db.py checks that both ways
-    make the same layout. It writes no meta row and no pair; the caller
+    two steps themselves. It writes no meta row and no pair; the caller
     writes those, and must write one pair_onehot row for every pair (see the
     module's Notes). It runs as one transaction, committed at the end, so on
     an ordinary connection a failure leaves the database as it was.

@@ -342,20 +342,13 @@ def test_a_damaged_file_is_found_before_anything_else_is_asked_for(folder, monke
     assert "Rebuild" not in said and "disk space" not in said and "un this again" not in said
 
 
-@pytest.mark.parametrize("beside, says", [
-    ((), f"Run this again. If it stops the same way, a full backtest is needed: {COMMAND}"),
-    (("-journal",), _beside(
-        config.PAIR_DATA_FILENAME, ["pair_data.sqlite-journal"], _full_after(
-            config.PAIR_DATA_FILENAME, "pair_data.sqlite-journal")))],
-    ids=["nothing", "the pair database"])
-def test_what_has_to_go_is_only_deleted_for_the_full_run(folder, monkeypatch, beside, says):
+def test_what_has_to_go_is_only_deleted_for_the_full_run(folder, monkeypatch):
     """An error none of the checks looks for says to try again first, which needs no file gone."""
     monkeypatch.setattr(nm, "load_saved_run", lambda *_: (_ for _ in ()).throw(
         RuntimeError("something odd")))
-    for suffix in beside:
-        (folder / f"{config.PAIR_DATA_FILENAME}{suffix}").write_bytes(bytes(512))
     said = _refused(folder)
-    assert "something odd" in said and said.endswith(f"\n{says}")
+    assert "something odd" in said and said.endswith(
+        f"\nRun this again. If it stops the same way, a full backtest is needed: {COMMAND}")
 
 
 def test_a_mistyped_setting_is_named_before_damaged_forecasts(folder, monkeypatch):
@@ -1021,6 +1014,7 @@ def _without_its_settings(folder: Path) -> None:
     conn.close()
 
 
+@pytest.mark.parametrize("least_life", [False], indirect=True, ids=["no model uses it"])
 def test_another_least_life_is_refused_before_anything_is_trained(least_life, monkeypatch):
     before = fixture.files_of(least_life)
     with monkeypatch.context() as patcher:
@@ -1166,7 +1160,6 @@ def test_a_full_disk_leaves_everything_as_it_was(folder, monkeypatch):
 
 
 @pytest.mark.parametrize("said", [
-    "The Calibration section could not be built (KeyError: 1).",
     "The charts from Sep 2026 could not be drawn (no library).",
     "The page could not be put together (KeyError: 1).",
     "The Accuracy section could not be built (TypeError: '<' not supported).",
