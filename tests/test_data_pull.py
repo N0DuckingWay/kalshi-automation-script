@@ -103,6 +103,12 @@ def _day_file(day):
     return historical._day_store_path("live_days", _day_lo(day))
 
 
+def _as_written(day):
+    """What changes when a saved day's file is written again, but not when it is only read."""
+    found = _day_file(day).stat()
+    return found.st_ino, found.st_size, found.st_mtime_ns
+
+
 def _open_file(day):
     return historical._day_store_path("open_day", _day_lo(day))
 
@@ -134,13 +140,13 @@ class TestWhatAPullSaves:
 
     def test_a_saved_day_is_not_downloaded_or_written_again(self, kalshi):
         _pull()
-        before = {day: _day_file(day).stat() for day in (
+        before = {day: _as_written(day) for day in (
             "2026-06-07", "2026-06-08", "2026-06-09")}
         kalshi.asked.clear()
         kalshi.clock["now"] = NOW + timedelta(hours=1)
         assert _pull() == 0
         assert [asked[1] for asked in kalshi.asked] == [None]
-        assert {day: _day_file(day).stat() for day in before} == before
+        assert {day: _as_written(day) for day in before} == before
 
     def test_a_damaged_saved_day_is_downloaded_again(self, kalshi):
         _pull()
