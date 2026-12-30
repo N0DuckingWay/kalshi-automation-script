@@ -6389,7 +6389,7 @@ class TestKByDays:
         assert config.K_BY_DAYS_SETTLE_DAYS == config.MODEL_LABEL_SETTLE_DAYS
 
     @pytest.mark.parametrize("days, k", [(0, 0.45), (7, 0.45), (8, 0.9), (15, 0.9), (16, 0.6),
-                                         (30, 0.6), (31, None), (-1, None), (None, None),
+                                         (31, 0.6), (32, None), (-1, None), (None, None),
                                          (7.0, None), (True, None)])
     def test_a_pair_s_k_is_that_of_its_group_of_days(self, days, k):
         settings = _days_settings()
