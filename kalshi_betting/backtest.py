@@ -2682,7 +2682,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip the other weightings: the same pairs sized by equal risk and by maximum "
              "Sharpe instead of Kelly. Each scenario at one is simulated while the dashboard "
              "is built, so skipping them shortens the page build, not the backtest before it. "
-             "No menu shows them. Backtest only — a live run always sizes by Kelly",
+             "The backtest page's Weighting select shows them; skipping them leaves that "
+             "select on Kelly alone. Backtest only — a live run always sizes by Kelly",
     )
     parser.add_argument(
         "--no-category-k-sweep", action="store_true",
@@ -2939,8 +2940,8 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     "Rebalance until" choices and its other waits after a trade) are read
     the same way, and so are the lazily
     simulated other "Skip if closing within" choices (result.close_sweep).
-    The other weightings (result.weight_sweep) are read the same way; the
-    page's menus show none of them.
+    The other weightings (result.weight_sweep) are read the same way, for
+    its Weighting select.
     Per-category k's results (result.category_k, its table, four runs and
     forecast scores, simulated during the run from the /series listing read
     here once) are saved with the rest; the dashboard's Per-category k Table

@@ -169,7 +169,7 @@ class TestPages:
             "Sortino ratio", "Time-series pair", "Ladder / cross-event pair",
             "In-between outcome", "Mid spread", "Model based trading", "Model",
             "Per-category k", "Spread band", "Tier floors",
-            "Kelly fraction", "Size cap", "Rebalance", "Min. price movement",
+            "Kelly fraction", "Contract weighting", "Size cap", "Rebalance", "Min. price movement",
             "Rebalance until", "Skip if closing within", "Fills", "k", "k̂ (empirical k)",
             "k̂ − k", "95% CI (under k̂)", "Brier score", "Log loss",
             "Calibration curve (reliability chart)", "Slippage", "Split-half check (H1 / H2)",

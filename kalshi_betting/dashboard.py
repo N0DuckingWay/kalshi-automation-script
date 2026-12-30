@@ -48,14 +48,15 @@ Purpose:
     the size cap and rebalancing chosen, below), Per-category k ("No":
     every scenario at the one k the k select chooses; "Yes", on a page that
     can show it: the run's per-category k runs, below), Spread band, Tier
-    floors, k, Size cap, Skip if closing
-    within, Rebalance, Min. price movement, Rebalance until, Sell, Min. days
-    to maturity, Exclude categories, Exclude tags — re-scopes every
+    floors, k, Size cap, Weighting, Skip if closing within, Rebalance, Min.
+    price movement, Rebalance until, Sell, Min. days to maturity, Exclude
+    categories, Exclude tags — re-scopes every
     trade-derived section (performance, decomposition, calibration,
     diagnostics, risk, the benchmark's strategy row) to the run at another
     spread band, with the deadline-gap tier floors on (the run as simulated)
     or off (the band sweep's tier-floors-off run of that band), interval
-    discount k and per-trade size cap, at another "Skip if closing within"
+    discount k and per-trade size cap, at another weighting (the rule for how
+    much of the account each pair gets), at another "Skip if closing within"
     choice, with or without rebalancing the pairs
     the run still holds, holding every position to its pay-out or selling it at
     a share of its potential profit (no nearer to maturity than a number of
@@ -199,7 +200,7 @@ Purpose:
     choices ("close", "close_own") and each choice's chunk ids per scenario
     ("grid_close" and its tier-floors-off twin, with "close_state" and the
     words the script needs, "close_text"). The bar's "Skip if closing
-    within" select, right after Size cap, picks one: the run's own choice
+    within" select, right after Weighting, picks one: the run's own choice
     (marked primary) or another, whose chunk at the scenario on screen is
     read from that choice's own grid, never from another choice's or the
     main grid (a choice that trades the very list another scenario does
@@ -223,8 +224,21 @@ Purpose:
     the last of those choices. To the walk a weighting is one more such
     choice, named by a word of config.WEIGHTING_CHOICES instead of a number
     of days (_with_weight): it reaches the same scenarios, packs and shares
-    chunks the same way, and costs itself alone when it fails. Its chunks
-    are written beside the page; no menu shows them.
+    chunks the same way, and costs itself alone when it fails. The base
+    block carries the weightings ("weight"), each one's chunk ids per
+    scenario ("grid_weight" and its tier-floors-off twin), whether any has
+    results ("weight_shown") and the words the script needs ("weight_text").
+    The bar's Weighting select, right after Size cap, opens on Kelly (the
+    page as rendered) and picks one, whose chunk is read from that
+    weighting's own grid alone: a scenario it has none for reads as not
+    simulated, never as Kelly's. Those runs neither rebalance nor sell and
+    hold the run's own "Skip if closing within" choice, so at a weighting
+    other than Kelly those selects are shut, keeping their values, and a
+    grey note says so; the Scenario Explorer, the k-hat section and cards
+    and the Interval Discount section always show Kelly's. Live runs size by
+    Kelly alone, so the bar tells the Trading tab nothing there. A page
+    whose run worked out no other weighting (or none the page could read)
+    offers Kelly alone, shut, with a grey note saying why.
 
     Per-category k (BacktestSweep.category_k, a backtester.CategoryKResults)
     sizes, adds to and trims each time-series pair at the k measured on its
@@ -949,6 +963,7 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TRADING_DAYS_PER_YEAR,
     TRADING_QUERY_MAX_BYTES,
+    WEIGHTING_DEFAULT,
     WEIGHTING_LABELS,
     KByDays,
     KCell,
@@ -9364,7 +9379,7 @@ _SIDECAR_MISSING = ("its file {file} could not be loaded: reload the page, since
                     f"{DASHBOARD_FILES_DIRNAME} beside the page")
 _SIDECAR_EMPTY = "its file {file} held no data"
 
-# The filter bar's "Skip if closing within" select, right after Size cap: the
+# The filter bar's "Skip if closing within" select, right after Weighting: the
 # setting's name as the bar's label (written out in _filter_bar_html, where
 # the Trading tab's test reads the labels), the summary line and the red note
 # name it; its hover text, the rule on every page (_CLOSE_TITLE) and, on a
@@ -9498,6 +9513,55 @@ def _close_own_option(value) -> tuple[str, str]:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return str(value), _close_option(value)
     return "", "not recorded"
+
+
+# The filter bar's Weighting select, right after Size cap (its label is
+# written out in _filter_bar_html, where the Trading tab's test reads the
+# labels): the rule for how much of the account each pair gets, Kelly (the
+# page as rendered) or one of the other weightings the run worked out. The
+# words an option whose weighting the page has no results for adds; the grey
+# note beside the select when the page shows no other weighting, by whether
+# the run worked them out at all ("unavailable") or not ("not simulated");
+# the grey note the page's script shows there at a weighting other than
+# Kelly, and the one it shows at another "Skip if closing within" choice,
+# which shuts the select; and the red note that says why the Trading tab does
+# not follow a weighting other than Kelly
+_WEIGHT_OPTION_UNAVAILABLE = " (no results)"
+_WEIGHT_NOTES = {
+    "not simulated": "(the other weightings were not simulated in this backtest)",
+    "unavailable": "(this page has no results for the other weightings; see the log)",
+}
+_WEIGHT_OTHER_NOTE = (
+    "The results at this weighting have no rebalancing and no selling, and use this run's own "
+    "closing choice, so those menus are shut. The Scenario Explorer, the k̂ sections and the "
+    "Interval Discount section stay on Kelly, and in the Kelly chart the dots leave the line "
+    "because trades were not sized by Kelly.")
+_WEIGHT_SHUT_NOTE = ("Weighting is shut at this closing choice, whose results are all sized by "
+                     "Kelly.")
+_WEIGHT_SYNC = "Live runs always size by Kelly, so the Trading tab keeps the settings it had."
+
+
+def _weight_text(weightings: list[str]) -> dict:
+    """
+    The words the page's script needs for the weightings besides Kelly.
+
+    _filter_payload ships them as the base block's "weight_text", and only
+    on a page whose run worked out the other weightings.
+
+    Args:
+        weightings (list[str]): The other weightings, words of
+            config.WEIGHTING_CHOICES, in the base block's "weight" order.
+
+    Returns:
+        dict: "note" (_WEIGHT_OTHER_NOTE, the grey note at a weighting other
+            than Kelly), "sync" (_WEIGHT_SYNC, the red note there), "shut"
+            (_WEIGHT_SHUT_NOTE, the grey note at another "Skip if closing
+            within" choice) and "phrases" (what a scenario's summary phrase
+            gains at each weighting, e.g. ", weighted by Equal risk", in
+            "weight" order).
+    """
+    return {"note": _WEIGHT_OTHER_NOTE, "sync": _WEIGHT_SYNC, "shut": _WEIGHT_SHUT_NOTE,
+            "phrases": [f", weighted by {WEIGHTING_LABELS[name]}" for name in weightings]}
 
 # What the filter bar reaches beyond the seven sections it re-scopes whole,
 # said once, for the bar's summary line and its tests: the interval-discount
@@ -19072,6 +19136,7 @@ def _filter_payload(
     maturity_state: str = "not simulated",
     wait_state: str = "not simulated",
     close_state: str | None = None,
+    weighted: bool = False,
     category_k: dict | None = None,
     own_close=None,
     models: dict | None = None,
@@ -19099,7 +19164,10 @@ def _filter_payload(
     carried other "Skip if closing within" choices (close_state not None),
     each choice's grids too (chunks.close_grids(), close_off_grids()), which
     the bar's "Skip if closing within" select draws, and the words the
-    page's script needs for them (_close_text). When the chunk visitor
+    page's script needs for them (_close_text). When it carried the other
+    weightings (weighted), each one's grids too (chunks.weight_grids(),
+    weight_off_grids()), which the bar's Weighting select draws, and the
+    script's words for them (_weight_text). When the chunk visitor
     packed per-category k's four runs (category_k not None), which run is
     in which chunk, where the runs' size cap sits among the bar's caps and
     the digest of the all-time table, which each run's points name; the
@@ -19195,6 +19263,9 @@ def _filter_payload(
             key for them at all; else what the block says when no
             choice has a view, "unavailable" (the page could not use or read
             them; the log says why). Ignored when one has a view: "shown".
+        weighted (bool): Keyword-only. Whether the run carried the other
+            weightings (BacktestSweep.weight_sweep); False (default) gives
+            the block no key for them at all.
         category_k (dict | None): Keyword-only. Each of per-category k's
             four runs' key in source.category_k.runs -> its chunk id
             (_ChunkVisitor.pack_category_k); None (default) when the visitor
@@ -19327,7 +19398,15 @@ def _filter_payload(
             choice has a view, else close_state) and "close_text"
             (_close_text: the setting's name, each choice's words and
             summary phrase, the grey note at any choice but the run's own
-            and the red note's two templates); only when category_k is not
+            and the red note's two templates); only when weighted, the data
+            of the weightings besides Kelly, which the bar's Weighting
+            select draws: "weight" (each one's word, in the menu's order, one
+            whose results could not be read included; [] when they do not fit
+            the page's grid or cannot be read), "grid_weight" and
+            "grid_weight_off" (as "grid_close" and "grid_close_off", one entry
+            per weighting — chunks.weight_grids(), weight_off_grids()),
+            "weight_shown" (whether some weighting has a view) and
+            "weight_text" (_weight_text); only when category_k is not
             None, per-category k's four runs (each pair sized, added to and
             trimmed at the k of its own Kalshi category and mid-spread band;
             their chunks price each trade's Kelly point at its own k and
@@ -19422,6 +19501,10 @@ def _filter_payload(
     # ... and their tier-floors-off twins, which Per-category k "Yes" reads
     # too: it needs the choice off with the tier floors off
     close_off = chunks.close_off_grids() if (close_state is not None and off_view) else None
+    # The weightings besides Kelly: each one's grid, null for one the page has
+    # no view of, read only when the run carried them; the bar's Weighting
+    # select opens when one has a view
+    grid_weight = chunks.weight_grids() if weighted else []
     # Per-category k's runs' spread band and size cap among the bar's, each
     # matched by exact value, as the live defaults' are, and whether the
     # bar's Per-category k menu offers "Yes" (None) or why not
@@ -19620,6 +19703,17 @@ def _filter_payload(
             "grid_close_off": close_off,
             "close_state": "shown" if close_view else close_state,
             "close_text": _close_text(list(source.close_days)),
+        }),
+        # The weightings besides Kelly, only when the run carried them (no
+        # key at all otherwise): their words, each one's grid and its
+        # tier-floors-off twin (null without that view), whether any has a
+        # view, and the words the page's script needs for them
+        **({} if not weighted else {
+            "weight": list(source.weight_names),
+            "grid_weight": grid_weight,
+            "grid_weight_off": chunks.weight_off_grids() if off_view else None,
+            "weight_shown": any(grid is not None for grid in grid_weight),
+            "weight_text": _weight_text(list(source.weight_names)),
         }),
         # Per-category k's four runs, only when the visitor packed them: each
         # run's chunk, the runs' cap among the bar's and their wait after a
@@ -20018,9 +20112,9 @@ def _model_files(results) -> dict:
 def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
                      model_saved: str | None = None) -> str:
     """
-    Render the sticky filter bar: fourteen <select>s, two check-box menus, its notes and a summary line.
+    Render the sticky filter bar: fifteen <select>s, two check-box menus, its notes and a summary line.
 
-    Sixteen controls in all. First, Model based trading: "No"
+    Seventeen controls in all. First, Model based trading: "No"
     (_MODEL_OPTION_NO, value "no", selected: every scenario as the other
     menus pick it) and, on a page whose payload offers it ("model_offer",
     _model_why), "Yes" (_MODEL_OPTION_YES, value "yes": a trained model's
@@ -20049,7 +20143,7 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
     "Yes" shows and holds (_CATK_TITLE). A page that does not offer "Yes"
     puts a grey note beside it (flt-catk-note) naming the first reason
     ("catk_why": _CATK_WHY's words in _CATK_NOT_OFFERED). Then
-    Spread band, Tier floors, k, Size cap, Skip if closing within,
+    Spread band, Tier floors, k, Size cap, Weighting, Skip if closing within,
     Rebalance, Min. price movement, Rebalance until, Wait after a trade, Sell
     and Min. days to maturity choose the scenario —
     each option one of the grid's axes, the run's own marked
@@ -20064,7 +20158,18 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
     ("off"), its title spelling out both rules (_TIER_SELECT_TITLE); a payload
     with no tier-floors-off view ("grid_off" null) puts a grey "(not
     simulated for this run)" note beside it, and the script never enables it.
-    The "Skip if closing within" select after Size cap offers, on a page
+    The Weighting select after Size cap offers Kelly (selected: the page as
+    rendered) and, on a page whose payload shows the other weightings
+    ("weight_shown"), each of them ("weight"), an option's value its word and
+    its text config.WEIGHTING_LABELS'; one whose grid is null
+    ("grid_weight") is rendered disabled, its text closed by
+    _WEIGHT_OPTION_UNAVAILABLE. The grey note beside it (flt-weight-note) is
+    then rendered empty: the script fills it at a weighting other than
+    Kelly, and at another "Skip if closing within" choice. Any other page
+    offers Kelly alone, shut, that note saying whether
+    the run worked out the others (_WEIGHT_NOTES: "unavailable" when the
+    payload carries "weight", "not simulated" when not).
+    The "Skip if closing within" select after it offers, on a page
     whose payload shows the other choices of that setting ("close_state"
     "shown"), the run's own choice ("close_own", selected and marked
     " (primary)": the page as rendered) and every other choice the run
@@ -20220,6 +20325,21 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
                  "(not simulated for this run)</span>")
     # Escaped whole, quotes included, so the attribute can never end early
     tier_title = html.escape(_TIER_SELECT_TITLE)
+    # Weighting: Kelly (the page as rendered) and, where the page shows them,
+    # each other weighting; one the page has no results for is shut and says
+    # so, never drawn from Kelly's files
+    weight_opts = (f'<option value="{WEIGHTING_DEFAULT}" selected>'
+                   f'{html.escape(WEIGHTING_LABELS[WEIGHTING_DEFAULT])}</option>')
+    # Filled by the script at a weighting other than Kelly
+    weight_why = ""
+    if payload.get("weight_shown") is True:
+        for name, grid in zip(payload["weight"], payload["grid_weight"], strict=True):
+            weight_opts += (f'<option value="{name}"{" disabled" if grid is None else ""}>'
+                            + html.escape(WEIGHTING_LABELS[name] + (
+                                _WEIGHT_OPTION_UNAVAILABLE if grid is None else ""))
+                            + "</option>")
+    else:
+        weight_why = _WEIGHT_NOTES["unavailable" if "weight" in payload else "not simulated"]
     # "Skip if closing within": the run's own choice (the page as rendered)
     # and, where the page shows them, every other choice the run worked out,
     # ascending, each option's value its days; a choice the page has no
@@ -20453,6 +20573,10 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
         f'{options(payload["ks"], pk)}</select></label>&nbsp;&nbsp;'
         f'<label>Size cap: <select id="flt-cap" disabled autocomplete="off">'
         f'{options(payload["caps"], pc)}</select></label>&nbsp;&nbsp;'
+        f'<label>Weighting: <select id="flt-weight" disabled autocomplete="off">'
+        f'{weight_opts}</select></label>'
+        '&nbsp;<span id="flt-weight-note" style="color:#9E9E9E; font-size:13px;">'
+        f'{html.escape(weight_why)}</span>&nbsp;&nbsp;'
         f'<label>Skip if closing within: <select id="flt-close" disabled autocomplete="off" '
         f'title="{close_title}">{close_opts}</select></label>{close_note}&nbsp;&nbsp;'
         f'<label>Rebalance: <select id="flt-rebalance" disabled autocomplete="off" '
@@ -20694,7 +20818,7 @@ def _pack_text(raw: str) -> str:
 # trade and Sell selects say — those runs neither rebalance nor sell — and a choice or cell the
 # page has no chunk for is a scenario the run never simulated, never
 # another choice's chunk (chunkAt); an option whose choice has no grid
-# under the Tier floors choice shown is shut (markCloseOptions). There the
+# under the Tier floors choice shown is shut (markOptions). There the
 # Rebalance, Min. price movement, "Rebalance until", Wait after a trade, Sell
 # and Min. days selects are shut and keep their values (GREYED, refreshClose), so the
 # run's own choice shows them again as they were, and a grey note
@@ -20709,7 +20833,29 @@ def _pack_text(raw: str) -> str:
 # knows no proposal that names them), and once told the shut selects show
 # the values the bar knows (keepShut). Like Rebalance it reaches neither
 # the k-hat figures, the interval-discount section nor the scenario
-# explorer. The Per-category k select (flt-catk, SHOWN[13]) opens only on a
+# explorer. The Weighting select (flt-weight, SHOWN[16]) picks the rule for
+# how much of the account each pair gets: "kelly" (the page as rendered) or
+# another weighting the run worked out (a word of D.weight: weightAt); it is
+# open only on a page whose base block shows one (D.weight_shown). At another
+# weighting a scenario's chunk is that weighting's own, in D.grid_weight[i]
+# (D.grid_weight_off[i] with the tier floors off: weightGridAt), and a
+# weighting or cell the page has no chunk for is a scenario the run never
+# simulated, never Kelly's chunk (chunkAt); an option whose weighting has no
+# grid under the Tier floors choice shown is shut (markOptions). Those runs
+# neither rebalance nor sell and hold the run's own closing choice, so the
+# GREYED selects and "Skip if closing within" are shut there and keep their
+# values, a grey note (flt-weight-note, D.weight_text.note) says so, and the
+# scenario's phrase names the weighting (D.weight_text.phrases); Weighting
+# itself is shut at another closing choice (refreshClose, with a grey note of
+# its own, D.weight_text.shut) and on Kelly at
+# Per-category k "Yes" and Model based trading "Yes". Live runs size by
+# Kelly alone, so at another weighting the Trading tab is told nothing, the
+# red note says why (D.weight_text.sync, syncBlocked), a setting picked
+# there is told once Kelly is back, by this select or by either "Yes"
+# (keepPicks), and a proposal puts the select on Kelly
+# (wanted, applyQuery). Like Rebalance it reaches neither the k-hat figures,
+# the interval-discount section nor the scenario explorer. The Per-category
+# k select (flt-catk, SHOWN[13]) opens only on a
 # page that offers "Yes" (D.catk_offer, with D.grid_catk). At "Yes" the
 # sections show per-category k's runs, each pair at the k of its own
 # category and mid-spread band: Rebalance and "Rebalance until" pick among
@@ -20888,6 +21034,11 @@ _FILTER_JS = r"""
   // (a value naming D.close[i]); open only on a page whose base block shows
   // some other choice (closeShown)
   var closeSel = document.getElementById('flt-close');
+  // "Weighting": each pair sized by Kelly ("kelly", the page as rendered) or
+  // by another weighting the run worked out (a word of D.weight); open only
+  // on a page whose base block shows one (weightShown). A page built without
+  // the menu has none, and reads as Kelly throughout
+  var weightSel = document.getElementById('flt-weight');
   // "Per-category k": the scenarios the other selects pick, every pair at
   // the one k the k select chooses ("off", No), or per-category k's runs,
   // each pair at the k of its own category and mid-spread band ("yes",
@@ -20913,7 +21064,7 @@ _FILTER_JS = r"""
   // opened on its own is its own parent, and tells and takes nothing
   var FRAMED = !!window.parent && window.parent !== window;
   var SELECTS = (modelOnSel ? [modelOnSel] : []).concat(
-    modelSel ? [modelSel] : [], catkSel ? [catkSel] : [],
+    modelSel ? [modelSel] : [], catkSel ? [catkSel] : [], weightSel ? [weightSel] : [],
     [bandSel, tierSel, kSel, capSel, closeSel, rebalanceSel, moveSel, untilSel, waitSel,
      sellSel, daysSel]);
   // The selects Per-category k "Yes" shuts on the values its runs held
@@ -20921,7 +21072,8 @@ _FILTER_JS = r"""
   // among the runs, and Per-category k itself
   var HELD = [bandSel, tierSel, kSel, capSel, closeSel, moveSel, waitSel, sellSel, daysSel];
   // The selects whose results exist for the run's own "Skip if closing
-  // within" choice only: shut, keeping their values, at any other (refreshClose)
+  // within" choice and for Kelly only: shut, keeping their values, at any
+  // other choice or weighting (refreshClose)
   var GREYED = [rebalanceSel, moveSel, untilSel, waitSel, sellSel, daysSel];
   // The k-hat chart's own "Group by" select follows the bar's rules
   var khatGroup = document.getElementById('khat-group');
@@ -20941,8 +21093,9 @@ _FILTER_JS = r"""
   // "Skip if closing within" choice (its days, as the select's value) and
   // the Wait after a trade choice ("0" for the run's own wait, or a wait's
   // place in D.waits plus one), the Per-category k choice ("off" / "yes"),
-  // the Model based trading choice ("no" / "yes") and the Model choice (a
-  // kind, or "" on a page with none).
+  // the Model based trading choice ("no" / "yes"), the Model choice (a
+  // kind, or "" on a page with none) and the Weighting choice ("kelly", or
+  // a word of D.weight).
   // SELL: every Sell block ("dash-sell-<i>")
   // inflated or inflating, by i — one band's chunk ids under one Tier floors
   // setting at every sell level and minimum of days, inflated the first time
@@ -21132,6 +21285,11 @@ _FILTER_JS = r"""
   function closeKnown() {
     return !!(D && D.close && typeof D.close_own === 'number' && D.close_text);
   }
+  // Whether the page shows a weighting besides Kelly: its base block carries
+  // them and some one has a grid. On any other page the select stays shut on
+  // Kelly
+  function weightShown() { return !!(weightSel && D && D.weight_shown); }
+  function weightVal() { return weightSel ? weightSel.value : 'kelly'; }
   // The Per-category k choice c reads "yes" only on a page whose base block
   // offers it (D.catk_offer, with its runs' chunk ids, D.grid_catk); the
   // select stays shut on No on any other
@@ -21180,17 +21338,38 @@ _FILTER_JS = r"""
     var grids = offAt(t) ? D.grid_close_off : D.grid_close;
     return (grids && grids[i]) || null;
   }
+  // The Weighting choice w as its place in D.weight, or null for Kelly, for
+  // anything else, on a page that shows no other weighting, and at
+  // Per-category k choice c "Yes" or Model based trading choice mon "Yes",
+  // whose runs are Kelly's. A weighting is a word and a closing choice a
+  // number of days, so neither ever reads as the other
+  function weightAt(w, c, mon) {
+    if (catkAt(c) || modelAt(mon) || !weightShown()) { return null; }
+    var i = D.weight.indexOf(w);
+    return i >= 0 ? i : null;
+  }
+  // The grid of chunk ids of the weighting at place i of D.weight under a
+  // Tier floors choice t, or null when the page holds none for it
+  function weightGridAt(t, i) {
+    var grids = offAt(t) ? D.grid_weight_off : D.grid_weight;
+    return (grids && grids[i]) || null;
+  }
   // The chunk id of a scenario: band b, k, cap c, Tier floors choice t, Sell
   // choice s, Min. days choice d, Rebalance choice r, Min. price movement
   // choice m, "Rebalance until" choice u, "Skip if closing within" choice x,
   // Wait after a trade choice w, Per-category k choice catk, Model based
-  // trading choice mon and Model choice mk. At mon "Yes" the id is the
+  // trading choice mon, Model choice mk and Weighting choice wg (left out:
+  // Kelly). At mon "Yes" the id is the
   // replay of model mk at cap c that r and u pick (D.grid_model[mk][c],
   // modelKey), null where the page holds none; the other choices are not
   // read: the replays held them (the exclusions are a view of the chunk, as
   // for any). At catk "Yes"
   // the id is the run of per-category k that r and u pick (D.grid_catk,
-  // catkKey), the other choices not read: its runs held them. At a choice x
+  // catkKey), the other choices not read: its runs held them. At a weighting
+  // wg other than Kelly the id is that weighting's own, in its grid under t
+  // (weightGridAt), and x, r, m, u, w, s and d are not read: its runs hold
+  // the run's own closing choice and neither rebalance nor sell, and a
+  // missing grid or cell is null, never Kelly's chunk. At a choice x
   // other than the run's own the id is that choice's own, in its grid under t
   // (closeGridAt), and r, m, u, w, s and d are not read: its runs neither
   // rebalance nor sell, and a missing grid or cell is null — never another
@@ -21210,7 +21389,7 @@ _FILTER_JS = r"""
   // is that wait's, at the choice and minimum shown, in the scenario's cell
   // of waitGridAt's grid (null when the page holds no such grid); where that
   // cell is null it is the run's own wait's, as above.
-  function chunkAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk) {
+  function chunkAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk, wg) {
     if (modelAt(mon)) {
       var caps = D.grid_model[mk], held = caps ? caps[c] : null;
       var replay = held ? held[modelKey(r, u)] : null;
@@ -21219,6 +21398,12 @@ _FILTER_JS = r"""
     if (catkAt(catk)) {
       var run = D.grid_catk[catkKey(r, u)];
       return typeof run === 'number' ? run : null;
+    }
+    var gi = weightAt(wg, catk, mon);
+    if (gi !== null) {
+      var sg = weightGridAt(t, gi);
+      var sized = sg && sg[b] && sg[b][k] ? sg[b][k][c] : null;
+      return typeof sized === 'number' ? sized : null;
     }
     var xi = closeAt(x, catk, mon);
     if (xi !== null) {
@@ -21231,9 +21416,9 @@ _FILTER_JS = r"""
       if (!g) { return null; }
       var mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
       if (wi > 0) {
-        var wg = waitGridAt(t);
-        if (!wg) { return null; }
-        var waits = wg[b][k][c];
+        var waitGrid = waitGridAt(t);
+        if (!waitGrid) { return null; }
+        var waits = waitGrid[b][k][c];
         // A null cell: no wait changes this scenario's runs, so it shows
         // the run's own wait, below
         if (waits) {
@@ -21277,11 +21462,18 @@ _FILTER_JS = r"""
   function cellChunk() {
     return chunkAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                    daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                   closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind());
+                   closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind(),
+                   weightVal());
   }
   // The select names a "Skip if closing within" choice other than the run's
   // own, whose runs neither rebalance nor sell
   function closeOther() { return closeAt(closeSel.value, catkVal(), modelVal()) !== null; }
+  // The Weighting select names a weighting other than Kelly, whose runs
+  // neither rebalance nor sell and hold the run's own closing choice
+  function weightOther() { return weightAt(weightVal(), catkVal(), modelVal()) !== null; }
+  // The scenario chosen neither rebalances nor sells: another closing choice,
+  // or another weighting
+  function plainRuns() { return closeOther() || weightOther(); }
   // At Per-category k "Yes", the scenario its figures are compared with:
   // the same rules (spread band 0-1, no tier floors, "Skip if closing
   // within" off, no sell level, any price movement, the runs' size cap and
@@ -21561,6 +21753,31 @@ _FILTER_JS = r"""
     return ['tier_floors', 'spread_min', 'spread_max', 'buy_min_days_to_close'].some(moved)
       || folded(names) !== folded(theirs);
   }
+  // Per-category k or Model based trading "Yes" picked at a weighting other
+  // than Kelly: the k and size cap the reader picked there (PICKED), which the
+  // Trading tab was never told, become what the bar keeps as the Trading
+  // tab's (TRADING). "Yes" puts Weighting on Kelly and moves the selects to
+  // the values its runs held, so what it tells, and where "No" puts the
+  // selects back, read those picks from TRADING, as they do for picks made at
+  // Kelly. The spread band joins them only while the Trading tab's model keeps
+  // the reader's own band (ownRules), since "Yes" tells the runs' own band in
+  // every other case. Written there too, it would stay when "Yes" cannot be
+  // drawn, and hide from breaksDays that K by days was measured at another
+  // band. Read from the scenario drawn (SHOWN), so called before "Yes" moves
+  // any select. With no proposal known there is nothing to write them into:
+  // "Yes" then tells k and the size cap as the bar shows them
+  function keepPicks() {
+    if (!SHOWN || TRADING === null || weightAt(SHOWN[16], SHOWN[13], SHOWN[14]) === null) {
+      return;
+    }
+    var band = D.bands[SHOWN[0]].value, k = D.ks[SHOWN[1]].value, cap = D.caps[SHOWN[2]].value;
+    if (PICKED.band && band && ownRules(TRADING)) {
+      TRADING.spread_min = [String(band[0])];
+      TRADING.spread_max = [String(band[1])];
+    }
+    if (PICKED.k && k > 0) { TRADING.k = [String(k)]; }
+    if (PICKED.cap && cap > 0) { TRADING.size_cap = [String(cap)]; }
+  }
   // The query's [field, value] pairs at Per-category k "Yes", whatever the
   // reader picked: category_k as the digest of the table this page's runs
   // read (D.catk_digest); model mode off (the server refuses a table beside
@@ -21722,9 +21939,11 @@ _FILTER_JS = r"""
     return null;
   }
   // Why the Trading tab cannot follow the scenario on screen, or null when
-  // it can: a scenario that cannot become live settings
+  // it can: a weighting other than Kelly, which no live run trades
+  // (D.weight_text.sync), a scenario that cannot become live settings
   // (D.text.sync_unrecorded), or ticks that stop it (syncBlockedByTicks)
   function syncBlocked() {
+    if (weightOther()) { return D.weight_text.sync; }
     return syncPairs() === null ? D.text.sync_unrecorded : syncBlockedByTicks();
   }
   // A message for the dashboard's tab page, sent to each of its two
@@ -21851,11 +22070,11 @@ _FILTER_JS = r"""
   // The run's own scenario: its cell, with the tiers on — or off at a band
   // the tiers do not reach (D.tier_binds false), whose off view IS that run —
   // Rebalance no, no sell level, the run's own "Skip if closing within"
-  // choice, Per-category k No and Model based trading No (a run that
-  // rebalances or sells, applies another choice, or sizes each pair at its
-  // own k, is never the run as rendered)
+  // choice, Kelly, Per-category k No and Model based trading No (a run that
+  // rebalances or sells, applies another choice, sizes by another weighting,
+  // or sizes each pair at its own k, is never the run as rendered)
   function isPrimary() {
-    return isPrimaryCell() && !catkOn() && !modelOn() && !closeOther()
+    return isPrimaryCell() && !catkOn() && !modelOn() && !plainRuns()
       && !rebalanceOn(rebalanceSel.value)
       && sellAt(sellSel.value) === null && (!tiersOff() || !D.tier_binds[bandIndex()]);
   }
@@ -22485,14 +22704,17 @@ _FILTER_JS = r"""
   // that level's phrase and the phrase of the Min. days choice d. At a "Skip
   // if closing within" choice x other than the run's own (left out: the
   // run's own), whose runs neither rebalance nor sell, it is closed by that
-  // choice's phrase instead (D.close_text.phrases). At Per-category k choice
+  // choice's phrase instead (D.close_text.phrases); at a Weighting choice wg
+  // other than Kelly (left out: Kelly), whose runs do neither at the run's
+  // own closing choice, by that weighting's (D.weight_text.phrases). At
+  // Per-category k choice
   // catk "Yes" it is Python's per-category k phrase (D.text.catk_scenario:
   // the band, no k, the cap), closed by the rebalancing phrases alone (the
   // days limit's and the wait's): its runs sell nothing and wait for no
   // price movement. At Model based trading choice mon "Yes" it is Python's
   // model phrase (D.text.model_scenario: the name of model mk, the cap and
   // the rebalancing choice's words, D.text.model_rebalance)
-  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk) {
+  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk, wg) {
     if (modelAt(mon)) {
       var named = modelSel ? Array.prototype.filter.call(modelSel.options, function(o) {
         return o.value === mk;
@@ -22507,11 +22729,12 @@ _FILTER_JS = r"""
         + (rebalanceOn(r) ? D.text.rebalance + (ri > 0 ? D.maturity[ri - 1].phrase : '')
                             + (rw > 0 ? D.waits[rw - 1].phrase : '') : '');
     }
-    var xi = closeAt(x, catk, mon);
-    if (xi !== null) { r = 'no'; s = 'none'; }
+    var gi = weightAt(wg, catk, mon), xi = gi === null ? closeAt(x, catk, mon) : null;
+    if (gi !== null || xi !== null) { r = 'no'; s = 'none'; }
     var level = sellAt(s), mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
     return fill(D.text.scenario, {where: bandsAt(t)[b].where, k: D.ks[k].text,
                                   cap: D.caps[c].text})
+      + (gi !== null ? D.weight_text.phrases[gi] : '')
       + (xi !== null ? D.close_text.phrases[xi] : '')
       + (rebalanceOn(r) ? D.text.rebalance + (mi > 0 ? D.moves[mi - 1].phrase : '')
                           + (ui > 0 ? D.maturity[ui - 1].phrase : '')
@@ -22522,7 +22745,8 @@ _FILTER_JS = r"""
   function scenario() {
     return scenarioAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                       daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                      closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind());
+                      closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind(),
+                      weightVal());
   }
   // The summary line: the templates _filter_summary_text fills for the view
   // Python rendered, filled here for every other one. With any tick it
@@ -22557,8 +22781,9 @@ _FILTER_JS = r"""
     // While Rebalance is yes, Python's note on what an added purchase and a
     // part sold count as; and while a sell level is chosen its note on what a
     // sale is — neither at a "Skip if closing within" choice other than the
-    // run's own, whose runs neither rebalance nor sell
-    var own = !closeOther();
+    // run's own or a weighting other than Kelly, whose runs neither
+    // rebalance nor sell
+    var own = !plainRuns();
     setText('flt-summary', text + (own && rebalanceOn(rebalanceSel.value) && shown
                                    ? T.rebalance_note : '')
             + (own && sellAt(sellSel.value) !== null && shown ? T.sell_note : '') + T.unfiltered);
@@ -23046,13 +23271,18 @@ _FILTER_JS = r"""
   }
   // Each "Skip if closing within" option but the run's own shut where its
   // choice has no grid under the Tier floors choice shown, as Python renders
-  // one that has none at all: such a choice is never drawn from another's file
-  function markCloseOptions() {
-    if (!closeShown()) { return; }
-    for (var i = 0; i < closeSel.options.length; i++) {
-      var at = closeAt(closeSel.options[i].value, 'off');
-      if (at !== null) { closeSel.options[i].disabled = !closeGridAt(tierSel.value, at); }
-    }
+  // one that has none at all: such a choice is never drawn from another's
+  // file; and each Weighting option but Kelly likewise
+  function markOptions() {
+    Array.prototype.forEach.call(closeSel.options, function(o) {
+      var at = closeAt(o.value, 'off');
+      if (at !== null) { o.disabled = !closeGridAt(tierSel.value, at); }
+    });
+    if (!weightSel) { return; }
+    Array.prototype.forEach.call(weightSel.options, function(o) {
+      var at = weightAt(o.value, 'off');
+      if (at !== null) { o.disabled = !weightGridAt(tierSel.value, at); }
+    });
   }
 
   function render(v, excluded, tags) {
@@ -23327,12 +23557,13 @@ _FILTER_JS = r"""
     kSel.disabled = false;
     capSel.disabled = false;
     tierSel.disabled = !D.grid_off;
-    closeSel.disabled = !closeShown();
+    closeSel.disabled = !closeShown() || weightOther();
     menusDisabled(false);
   }
   // Per-category k "Yes" picked: every select its runs held is set to the
   // value they used — spread band 0-1 (D.catk_band) with the tier floors
-  // off, "Skip if closing within" off (its select's "0"), no sell level, any
+  // off, "Skip if closing within" off (its select's "0"), Kelly (whose
+  // runs they are), no sell level, any
   // price movement, the runs' size cap (D.catk_cap) and their wait after a
   // trade (D.catk_wait) — and both menus to nothing ticked. The k select keeps its value (the single-k figures read
   // it) and the Min. days select keeps its own (it counts only with a sell
@@ -23342,7 +23573,8 @@ _FILTER_JS = r"""
     tierSel.value = 'off';
     relabelBands();
     closeSel.value = '0';
-    markCloseOptions();
+    if (weightSel) { weightSel.value = 'kelly'; }
+    markOptions();
     capSel.value = String(D.catk_cap);
     sellSel.value = 'none';
     moveSel.value = '0';
@@ -23382,13 +23614,14 @@ _FILTER_JS = r"""
     kSel.disabled = false;
     capSel.disabled = false;
     tierSel.disabled = !D.grid_off;
-    closeSel.disabled = !closeShown();
+    closeSel.disabled = !closeShown() || weightOther();
     menusDisabled(false);
   }
   // Model based trading "Yes" picked: every select the replays held is set
   // to the value they used — Per-category k No, spread band 0-1
   // (D.model_band), Tier floors "off", "Skip if closing within" off
-  // (its select's "0"), no sell level, and the minimum price movement and
+  // (its select's "0"), Kelly (whose runs they are), no sell level, and the
+  // minimum price movement and
   // wait after a trade they kept (D.model_move, D.model_wait). k, the size
   // cap, Rebalance, "Rebalance until" and the menus' ticks keep theirs
   function setModelHeld() {
@@ -23397,7 +23630,8 @@ _FILTER_JS = r"""
     tierSel.value = 'off';
     relabelBands();
     closeSel.value = '0';
-    markCloseOptions();
+    if (weightSel) { weightSel.value = 'kelly'; }
+    markOptions();
     sellSel.value = 'none';
     moveSel.value = String(D.model_move);
     waitSel.value = String(D.model_wait);
@@ -23415,7 +23649,7 @@ _FILTER_JS = r"""
     relabelBands();
     kSel.value = String(w.k);
     closeSel.value = w.x;
-    markCloseOptions();
+    markOptions();
     moveSel.value = w.m;
     waitSel.value = w.wt;
   }
@@ -23426,18 +23660,27 @@ _FILTER_JS = r"""
   // note beside the select says what that choice's results leave out
   // (D.close_text.note). Back at the run's own choice the note is cleared
   // and they open as refreshSell leaves them: Rebalance whenever the page
-  // has its view, the others as its choice says. On a page that shows no
-  // other choice nothing changes
+  // has its view, the others as its choice says. The same at a weighting
+  // other than Kelly, which shuts "Skip if closing within" too
+  // (D.weight_text.note); the Weighting select itself is shut at another
+  // closing choice, as its own grey note then says (D.weight_text.shut), and
+  // at Per-category k "Yes" and Model based trading "Yes", whose runs are Kelly's. On a page that shows neither nothing
+  // changes
   function refreshClose() {
     if (!D) { return; }
-    var other = closeOther();
-    if (other) {
+    var other = closeOther(), sized = weightOther();
+    if (other || sized) {
       GREYED.forEach(function(s) { s.disabled = true; });
     } else {
       rebalanceSel.disabled = !D.grid_rebalance;
     }
     if (D.close_text && closeShown()) {
       setText('flt-close-note', other ? D.close_text.note : '');
+    }
+    if (weightShown()) {
+      weightSel.disabled = other || catkOn() || modelOn();
+      closeSel.disabled = !closeShown() || sized;
+      setText('flt-weight-note', sized ? D.weight_text.note : other ? D.weight_text.shut : '');
     }
   }
   // Draw the scenario the selects and the menus' ticks name, from a chunk
@@ -23452,7 +23695,7 @@ _FILTER_JS = r"""
     refreshMenus();
     SHOWN = [bandIndex(), kIndex(), capIndex(), excluded, tags, tierSel.value,
              rebalanceSel.value, sellSel.value, daysSel.value, moveSel.value, untilSel.value,
-             closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind()];
+             closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind(), weightVal()];
     render(v, excluded, tags);
     refreshSell();
     return true;
@@ -23475,12 +23718,13 @@ _FILTER_JS = r"""
   // every select but Rebalance and "Rebalance until" is shut again on the
   // values its runs held (holdCatk). So do the Model based trading and Model
   // choices, and at "Yes" the selects the replays held are shut again
-  // (holdModel)
+  // (holdModel); and the Weighting choice, with what it shuts (refreshClose)
   function putBack(err) {
     var tried = scenario(), ticks = selectionName(excludedCats(), tagTicks());
     if (catkSel) { catkSel.value = SHOWN[13]; }
     if (modelOnSel) { modelOnSel.value = SHOWN[14]; }
     if (modelSel) { modelSel.value = SHOWN[15]; }
+    if (weightSel) { weightSel.value = SHOWN[16]; }
     bandSel.value = String(SHOWN[0]);
     tierSel.value = SHOWN[5];
     closeSel.value = SHOWN[11];
@@ -23491,7 +23735,7 @@ _FILTER_JS = r"""
     sellSel.value = SHOWN[7];
     daysSel.value = SHOWN[8];
     relabelBands();
-    markCloseOptions();
+    markOptions();
     kSel.value = String(SHOWN[1]);
     capSel.value = String(SHOWN[2]);
     setTicks(SHOWN[3], SHOWN[4]);
@@ -23500,7 +23744,7 @@ _FILTER_JS = r"""
     refreshSell();
     var still = scenarioAt(SHOWN[0], SHOWN[1], SHOWN[2], SHOWN[5], SHOWN[7], SHOWN[8],
                            SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11], SHOWN[12],
-                           SHOWN[13], SHOWN[14], SHOWN[15]);
+                           SHOWN[13], SHOWN[14], SHOWN[15], SHOWN[16]);
     // A mix that could not be shown: the ticks tried and the scenario they
     // were tried at, then what is ticked again now — and at which scenario,
     // when the selects went back to another one too
@@ -23605,8 +23849,8 @@ _FILTER_JS = r"""
   }
   // A browser can restore a <select>'s last choice, or a box's tick, on a
   // reload, or on going back; the page as rendered is the primary scenario's
-  // unfiltered view with the tier floors on, the run's own "Skip if closing
-  // within" choice, Rebalance no, no minimum price movement, "Rebalance
+  // unfiltered view with the tier floors on, Kelly, the run's own "Skip if
+  // closing within" choice, Rebalance no, no minimum price movement, "Rebalance
   // until" at maturity, the run's own wait after a trade and no sell level,
   // so the bar is
   // set back to it: every select to its rendered
@@ -23647,12 +23891,13 @@ _FILTER_JS = r"""
       SHOWN = D.primary.concat([[], [], tierSel.value, rebalanceSel.value, sellSel.value,
                                 daysSel.value, moveSel.value, untilSel.value,
                                 closeSel.value, waitSel.value, catkVal(), modelVal(),
-                                modelKind()]);
+                                modelKind(), weightVal()]);
     }
     // A run with no tier-off (or Rebalance, or Sell) view keeps that select
     // disabled, and a page that shows no other "Skip if closing within"
-    // choice keeps that one shut; the Min. days select opens only while Sell
-    // names a level, the Min. price movement, "Rebalance until" and Wait
+    // choice, or no weighting besides Kelly, keeps that one shut; the Min.
+    // days select opens only while Sell names a level, the Min. price
+    // movement, "Rebalance until" and Wait
     // after a trade selects only while Rebalance is yes, and Sell is shut
     // while a rebalancing scenario is chosen (refreshSell, just below, shuts
     // what this loop opened); the Per-category k select opens only on a page
@@ -23663,10 +23908,10 @@ _FILTER_JS = r"""
       s.disabled = (s === tierSel && !D.grid_off) || (s === rebalanceSel && !D.grid_rebalance)
         || (s === sellSel && !D.sell_blocks) || (s === closeSel && !closeShown())
         || (s === catkSel && !catkAt('yes')) || (s === modelOnSel && !modelAt('yes'))
-        || (s === modelSel && !modelOn());
+        || (s === modelSel && !modelOn()) || (s === weightSel && !weightShown());
     });
     menusDisabled(false);
-    markCloseOptions();
+    markOptions();
     refreshSell();
     // Ready: the tab page, on a page shown in its frame, is told so once, and
     // answers with the Trading tab's proposal (applyQuery)
@@ -23692,6 +23937,7 @@ _FILTER_JS = r"""
     catkSel.addEventListener('change', function() {
       if (!D || !catkAt('yes')) { return; }
       if (catkOn()) {
+        keepPicks();
         setHeld();
       } else if (TRADING !== null) {
         var ci = TRADING.size_cap ? placeOf(D.caps, queryNumber(TRADING.size_cap[0])) : -1;
@@ -23712,7 +23958,12 @@ _FILTER_JS = r"""
   if (modelOnSel) {
     modelOnSel.addEventListener('change', function() {
       if (!D || !modelAt('yes')) { return; }
-      if (modelOn()) { setModelHeld(); } else { modelBack(); }
+      if (modelOn()) {
+        keepPicks();
+        setModelHeld();
+      } else {
+        modelBack();
+      }
       refreshSell();
       readerChose(['modelon']);
     });
@@ -23736,7 +23987,7 @@ _FILTER_JS = r"""
     // "Yes" (the select stays shut)
     if (!D || !D.grid_off || catkOn() || modelOn()) { return; }
     relabelBands();
-    markCloseOptions();
+    markOptions();
     readerChose(['tier']);
   });
   closeSel.addEventListener('change', function() {
@@ -23744,11 +23995,26 @@ _FILTER_JS = r"""
     // stays shut). At another choice the Rebalance and Sell selects shut,
     // keeping their values, and open again at the run's own (refreshClose);
     // only the choice itself counts as picked, so those go to the Trading
-    // tab as it has them. Shut at Per-category k "Yes" too
-    if (!closeShown() || catkOn() || modelOn()) { return; }
+    // tab as it has them. Shut at another weighting and at Per-category k
+    // "Yes" too
+    if (!closeShown() || weightOther() || catkOn() || modelOn()) { return; }
     refreshSell();
     readerChose(['close']);
   });
+  // Weighting: at another than Kelly the Rebalance, Sell and "Skip if
+  // closing within" selects shut, keeping their values, and open again at
+  // Kelly (refreshClose). It is no live setting, so it counts as no pick:
+  // the Trading tab is told nothing there (syncBlocked), and at Kelly again
+  // what the reader picked meanwhile. Nothing to switch to on a page that
+  // shows no other weighting, nor while the select is shut (another closing
+  // choice, Per-category k "Yes" or Model based trading "Yes")
+  if (weightSel) {
+    weightSel.addEventListener('change', function() {
+      if (!weightShown() || closeOther() || catkOn() || modelOn()) { return; }
+      refreshSell();
+      readerChose([]);
+    });
+  }
   // Rebalance back to no on a page with the Sell view: Sell and Min. days
   // go to the Trading tab's sell level and minimum of days (TRADING), as the
   // bar shows them with rebalancing off (wanted), so a level the bar could
@@ -23766,9 +24032,9 @@ _FILTER_JS = r"""
   }
   rebalanceSel.addEventListener('change', function() {
     // Nothing to switch to without the Rebalance view, nor at a "Skip if
-    // closing within" choice other than the run's own (the select stays shut;
-    // so do the five after it)
-    if (!D || !D.grid_rebalance || closeOther()) { return; }
+    // closing within" choice other than the run's own or a weighting other
+    // than Kelly (the select stays shut; so do the five after it)
+    if (!D || !D.grid_rebalance || plainRuns()) { return; }
     // Sell goes to no level and shuts while Rebalance is yes, and opens again
     // on the Trading tab's sell level when it goes back to no (sellBack); the
     // Min. price movement, "Rebalance until" and Wait after a trade selects
@@ -23785,7 +24051,7 @@ _FILTER_JS = r"""
   moveSel.addEventListener('change', function() {
     // The minimum counts only while Rebalance is yes, on a page that carries
     // the minimums (the select is shut otherwise)
-    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()
+    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || plainRuns() || catkOn()
         || modelOn()) {
       return;
     }
@@ -23794,7 +24060,7 @@ _FILTER_JS = r"""
   untilSel.addEventListener('change', function() {
     // The days count only while Rebalance is yes, on a page that carries the
     // choices (the select is shut otherwise)
-    if (!D || !D.grid_maturity || !rebalanceOn(rebalanceSel.value) || closeOther()) {
+    if (!D || !D.grid_maturity || !rebalanceOn(rebalanceSel.value) || plainRuns()) {
       return;
     }
     readerChose(['until']);
@@ -23802,7 +24068,7 @@ _FILTER_JS = r"""
   waitSel.addEventListener('change', function() {
     // The wait counts only while Rebalance is yes, on a page that carries the
     // other waits (the select is shut otherwise)
-    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()
+    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || plainRuns() || catkOn()
         || modelOn()) {
       return;
     }
@@ -23810,7 +24076,7 @@ _FILTER_JS = r"""
   });
   sellSel.addEventListener('change', function() {
     // Nothing to switch to without the Sell view (the select stays shut)
-    if (!D || !D.sell_blocks || closeOther() || catkOn() || modelOn()) { return; }
+    if (!D || !D.sell_blocks || plainRuns() || catkOn() || modelOn()) { return; }
     // The Min. days select opens with a level and shuts when Sell names none.
     // It counts as picked only when the level opens it (the bar shows the
     // minimum the level opens it on); from one level to another it goes as
@@ -23822,7 +24088,7 @@ _FILTER_JS = r"""
   });
   daysSel.addEventListener('change', function() {
     // The days count only while Sell names a level (the select is shut otherwise)
-    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || closeOther() || catkOn()
+    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || plainRuns() || catkOn()
         || modelOn()) {
       return;
     }
@@ -24036,7 +24302,8 @@ _FILTER_JS = r"""
   // value for is named (T.model_proposal: the minimum price movement or the
   // wait after a trade live runs use, against the saved values the replays
   // held), and so is a per-category k table, which shows Per-category k No
-  // there
+  // there. The weighting is Kelly's always: every proposal is of settings
+  // that size by it
   function wanted(q) {
     var T = D.text, F = T.sync_fields, missing = [];
     function one(name) { var v = q[name]; return v && v.length ? v[0] : null; }
@@ -24105,7 +24372,7 @@ _FILTER_JS = r"""
     var w = {b: bandIndex(), k: kIndex(), c: capIndex(), t: tierSel.value,
              r: rebalanceSel.value, m: moveSel.value, u: untilSel.value,
              wt: waitSel.value, s: sellSel.value, d: daysSel.value, x: closeSel.value,
-             catk: catkVal(), mon: modelVal(), mk: modelKind(), ex: [], tags: [],
+             catk: catkVal(), mon: modelVal(), mk: modelKind(), wg: 'kelly', ex: [], tags: [],
              missing: missing};
     // K by days, which the bar has no control for, named whatever else it shows
     if (daysOn(q)) { missing.push(T.sync_days_on); }
@@ -24378,8 +24645,9 @@ _FILTER_JS = r"""
   // read), Rebalance and "Rebalance until" count: every other select is held.
   // At Model based trading choice mon "Yes" the Model choice mk, the size
   // cap, the ticks, Rebalance and "Rebalance until" count: the replays held
-  // every other select
-  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt, catk, mon, mk) {
+  // every other select. The Weighting choice wg counts as its place in
+  // D.weight ('' for Kelly)
+  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt, catk, mon, mk, wg) {
     if (modelAt(mon)) {
       var held = syncLists(ex, tags);
       return ['model', mk, c, held.cats.join(','), held.tags.join(','),
@@ -24390,10 +24658,11 @@ _FILTER_JS = r"""
       return ['catk', k, rebalanceOn(r) ? 'yes' : 'no', untilAt(r, u)].join('|');
     }
     var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x, catk, mon);
+    var gi = weightAt(wg, catk, mon);
     return [b, k, c, lists.cats.join(','), lists.tags.join(','), lists.split ? 'split' : '',
             offAt(t) ? 'off' : 'on', rebalanceOn(r) ? 'yes' : 'no', moveAt(r, m),
             untilAt(r, u), level === null ? '' : level, level === null ? '' : d,
-            xi === null ? '' : xi, waitAt(r, wt)].join('|');
+            xi === null ? '' : xi, waitAt(r, wt), gi === null ? '' : gi].join('|');
   }
   // The bar's selects and ticks as they stand: the scenario on screen, or
   // the one a proposal still loading will draw
@@ -24401,7 +24670,7 @@ _FILTER_JS = r"""
     return stateKey(bandIndex(), kIndex(), capIndex(), excludedCats(), tagTicks(),
                     tierSel.value, rebalanceSel.value, sellSel.value, daysSel.value,
                     moveSel.value, untilSel.value, closeSel.value, waitSel.value, catkVal(),
-                    modelVal(), modelKind());
+                    modelVal(), modelKind(), weightVal());
   }
   // Show the Trading tab's proposal on the bar: every setting the bar can
   // show is chosen, every category and tag it excludes ticked with its
@@ -24432,16 +24701,17 @@ _FILTER_JS = r"""
     UNSHOWN = false;
     setText('flt-sync-note', proposalNote(w.missing));
     if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.wt, w.catk,
-                 w.mon, w.mk) === barKey()) {
+                 w.mon, w.mk, w.wg) === barKey()) {
       return;
     }
     if (catkSel) { catkSel.value = w.catk; }
     if (modelOnSel) { modelOnSel.value = w.mon; }
     if (modelSel) { modelSel.value = w.mk; }
+    if (weightSel) { weightSel.value = w.wg; }
     bandSel.value = String(w.b);
     tierSel.value = w.t;
     relabelBands();
-    markCloseOptions();
+    markOptions();
     kSel.value = String(w.k);
     capSel.value = String(w.c);
     closeSel.value = w.x;
@@ -25017,6 +25287,8 @@ def generate_dashboard(
                 # within" choices: None ships no key for them at all
                 close_state=("unavailable" if getattr(sweep, "close_sweep", None) is not None
                              else None),
+                # ... and whether it carried the weightings besides Kelly
+                weighted=getattr(sweep, "weight_sweep", None) is not None,
                 # Per-category k's four runs' chunk ids: None (no run of
                 # them packed) ships no key for them at all
                 category_k=catk_ids,

@@ -126,7 +126,7 @@ python3 -m kalshi_betting.backtest --no-same-event-ladders --no-scheduled-close
 
 ### What the page simulates
 
-These are all on by default. Each flag leaves something out, so the run or the page build is shorter and the page smaller. `--no-weight-sweep` changes nothing you can see on the page, but the build is shorter.
+These are all on by default. Each flag leaves something out, so the run or the page build is shorter and the page smaller.
 
 ```bash
 # A much quicker page: no Sell and no Rebalance menus
@@ -144,7 +144,7 @@ python3 -m kalshi_betting.backtest --no-sell-sweep --no-rebalance-sweep
 | `--no-maturity-sweep` | The "Rebalance until" menu; Rebalance stays |
 | `--no-wait-sweep` | Every "Wait after a trade" but 7 days; Rebalance stays |
 | `--no-close-sweep` | Every "Skip if closing within" but the run's own |
-| `--no-weight-sweep` | Nothing on the page itself: no menu shows these results. The saved run and the page's folder of files then lack the same pairs sized by equal risk and by maximum Sharpe instead of Kelly |
+| `--no-weight-sweep` | Every Weighting but Kelly |
 | `--no-category-k-sweep` | The Per-category k menu and table. A full run then also removes an earlier run's `k_table.json` |
 
 `--no-sell-sweep` and `--no-rebalance-sweep` save the most time. A menu that was left out is shown shut or with only the run's own value.
@@ -309,7 +309,7 @@ Sections 7 and 8 use the live settings that were saved when the backtest ran. Th
 
 ### The filter bar
 
-Every combination the bar offers is a real simulation, except the last two menus. The Trading tab follows what you choose. When it would replace a saved setting, a grey note says what it will propose. Opened as a file outside the dashboard, the page sends nothing.
+Every combination the bar offers is a real simulation, except the last two menus. The Trading tab follows what you choose, except Weighting, which is for the backtest only. When it would replace a saved setting, a grey note says what it will propose. Opened as a file outside the dashboard, the page sends nothing.
 
 | Menu | What it chooses |
 |---|---|
@@ -319,6 +319,7 @@ Every combination the bar offers is a real simulation, except the last two menus
 | Tier floors | Whether the least gap also depends on the days between deadlines |
 | k | The k that sets the chance of profit |
 | Size cap | The largest share of the account one trade may take: 5% to 95% in steps of 5%, or no cap |
+| Weighting | How much of the account each pair gets: Kelly, Equal risk or Maximum Sharpe (see [Three ways to size a pair](#three-ways-to-size-a-pair)) |
 | Skip if closing within | Off, 3, 7 or 14 days |
 | Rebalance, Min. price movement, Rebalance until, Wait after a trade | See [Rebalancing held pairs](#rebalancing-held-pairs) |
 | Sell, Min. days to maturity | See [Selling at a share of potential profit](#selling-at-a-share-of-potential-profit) |
@@ -328,11 +329,27 @@ What to know before you compare results:
 
 - **Excluding a category or tag** shows what the remaining trades added to the run. It is not a run without the others, which would have had more money for the rest.
 - **Rebalancing and selling are never shown together.** With Rebalance at "yes", Sell is shut.
-- **At another "Skip if closing within"** than the run's own, there is no rebalancing and no selling, and those menus are shut.
+- **At another "Skip if closing within"** than the run's own, there is no rebalancing and no selling, and those menus are shut. Weighting is shut there too.
 - **Per-category k "Yes"** shows four runs made at your saved size cap and wait, over every spread band, with the tier floors and "Skip if closing within" off, and no selling. Only Rebalance and Rebalance until can still be changed. It needs at least 100 potential purchases that settled before the last Monday. Each Monday uses a table built only from what had settled by then. Until 100 have settled, it uses the table of the whole run instead, so the earliest Mondays are sized with results a live run could not have known.
 - **Model based trading "Yes"** shows a model's replays over every spread band, with the tier floors and "Skip if closing within" off, no selling, and your saved price movement and wait. The size cap, Rebalance, Rebalance until and the exclusions stay free. When there are no replays, a grey note says why.
 - **"Tier floors: off"** leaves the band's own lowest gap as the only floor. It changes 18 of the 36 bands, those whose floor is below $0.30.
 - **If the page says a file is missing**, reload it. If that does not help, check that the folder `backtest_dashboard_files` is beside the page.
+
+### Three ways to size a pair
+
+The Weighting menu keeps the same pairs and the same rules for buying, and changes only how much each pair gets. The size cap still applies.
+
+| Weighting | How much a pair gets | In practice |
+|---|---|---|
+| Kelly | More where the edge is bigger | What live runs do. The page opens on it |
+| Equal risk | The same expected swing in every pair | Nearly the same number of contracts in every pair |
+| Maximum Sharpe | The pair's expected return divided by its risk | Very close to Kelly |
+
+- **It never decides whether to buy.** All three buy a pair only when its chance of paying beats its cost with fees. Bigger bets can still leave too little cash for a later pair.
+- **At Equal risk or Maximum Sharpe** there is no rebalancing and no selling, and the run's own "Skip if closing within" applies. Those menus are shut and keep their values. A grey note says so.
+- **Some sections stay on Kelly:** the Scenario Explorer, the measured k and the Interval Discount (k) section. In the Kelly chart the dots leave the line, because Kelly did not size those trades.
+- **It is for the backtest only.** The Trading tab keeps the settings it had, and a red note says so. What you pick on the other menus meanwhile is sent once you go back to Kelly, also by "Yes" on Per-category k or Model based trading. Opening the Trading tab puts the menu back on Kelly.
+- **Per-category k and Model based trading** size by Kelly too. "Yes" on either puts the menu on Kelly and shuts it.
 
 ### The Scenario Explorer
 

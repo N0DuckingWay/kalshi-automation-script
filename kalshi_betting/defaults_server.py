@@ -28,7 +28,8 @@ Purpose:
         (with none saved, the seed values, config.LIVE_DEFAULTS_SEED); with
         fields in its address (from a link, --seed, or its own dropdown bar) it
         proposes those. At its top, a bar of nineteen controls, the backtest
-        page's filter bar's in that
+        page's filter bar's (all but Weighting, since a live run always
+        sizes by Kelly) in that
         bar's order and words, Model rules (which that bar has not, since its
         model figures cover all pairs), Pair choice (which it has not, since
         a backtest always weighs every pair) and K by days (which it has not
@@ -38,7 +39,8 @@ Purpose:
         rules (whether to trade at a trained model's forecast of the chance a
         pair pays, in place of k, which model file, and whether it buys from
         all pairs or only those the spread band and "Skip if closing within"
-        allow), then the other sixteen;
+        allow), then the other sixteen (that bar's other fourteen, Pair
+        choice and K by days);
         choosing another value shows the page again proposing it, and
         nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
@@ -3815,7 +3817,8 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
     Nineteen controls, the backtest page's filter bar's in that bar's order
-    and words, and Model rules, Pair choice and K by days, which that bar has
+    and words, all but Weighting (a live run always sizes by Kelly), and
+    Model rules, Pair choice and K by days, which that bar has
     not: first model mode's three dropdowns, Model based trading and
     Model (_model_menus) and Model rules, then Per-category k, Spread band, Tier floors, k,
     Size cap, Skip if closing within, Pair choice, K by days

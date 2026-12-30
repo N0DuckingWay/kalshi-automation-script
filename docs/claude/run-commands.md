@@ -244,7 +244,7 @@ Most of the page's menus are simulated while the page is built, so leaving one o
 | `--no-maturity-sweep` | Rebalance until only |
 | `--no-wait-sweep` | Waits after a trade other than the run's own (7 days) |
 | `--no-close-sweep` | Other "Skip if closing within" choices |
-| `--no-weight-sweep` | The other weightings (equal risk and maximum Sharpe), which the run saves and no menu shows |
+| `--no-weight-sweep` | Weightings other than Kelly (equal risk and maximum Sharpe) |
 | `--no-category-k-sweep` | The per-category k table and its four runs |
 | `--no-eda` | Building the Data page |
 | `--no-pair-page` | Building the Pairs page |

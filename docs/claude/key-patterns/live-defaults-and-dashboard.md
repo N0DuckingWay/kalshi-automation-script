@@ -117,7 +117,7 @@ Five rules hold it together:
 
 - **With no query,** the page proposes the saved defaults exactly, and reads "0 of 18 settings change". With none saved it proposes the seed, every setting counts as a change, and Dry run waits for a save.
 - **Saved values a link cannot carry** (a name with two spaces in a row, the same name twice or in two letter cases, over 400 names) give a page with no buttons and a link to the seed's values.
-- **The bar has nineteen menus:** Model rules, Pair choice and K by days of its own, and the sixteen of the backtest page's bar. A choice loads the page again and saves nothing.
+- **The bar has nineteen menus:** Model rules, Pair choice and K by days of its own, and sixteen of the backtest page's bar's seventeen. That bar's Weighting is not here, because live runs always size by Kelly. A choice loads the page again and saves nothing.
 - **A setting that per-category k, K by days or model mode holds fixed** offers only its fixed value. A link that moves one is refused, and asks for No first.
 - **A table, a set of values or a model travels in a link as its fingerprint.** One that is no longer saved or on file shows the saved defaults with a note.
 - **A link that leaves a setting out keeps the saved value,** except that it excludes nothing it does not name ([settings links](../../guide/live-trading.md#settings-links)).

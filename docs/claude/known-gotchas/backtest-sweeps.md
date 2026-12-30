@@ -232,13 +232,22 @@ At a cap above everything Kelly asks for, a higher cap changes nothing, so those
 
 ### The other weightings in the saved run
 
-`backtester.WeightSweep` (`BacktestSweep.weight_sweep`) holds the inputs of every scenario at equal risk and at maximum Sharpe: each spread band, tier setting, `k` and size cap. Nothing in it is simulated until `sweep(weighting)` is read, which the page build does (`dashboard._with_weight`). It writes the results beside the page, but no menu shows them. `--no-weight-sweep` leaves it out.
+`backtester.WeightSweep` (`BacktestSweep.weight_sweep`) holds the inputs of every scenario at equal risk and at maximum Sharpe: each spread band, tier setting, `k` and size cap. Nothing in it is simulated until `sweep(weighting)` is read, which the page build does (`dashboard._with_weight`). The bar's Weighting menu shows them. `--no-weight-sweep` leaves it out.
 
 - **It holds the run's own lists of pairs, never copies.** A weighting changes how much a pair gets, not which pairs may be bought, so it needs no search of its own. The saved file stores each pair once and hardly grows. Guard test: `tests/test_backtester.py::TestWeightSweep::test_it_holds_the_runs_own_entries`.
 - **It never holds Kelly.** The run's own results are Kelly's, so asking the family for Kelly raises `ValueError`.
 - **It does not depend on per-category k or K by days.** The run's own results are sized at one `k` whatever is saved for live runs. Those two only size runs of their own.
 - **Every cell ends on its eager twin's last day.** `WeightSweep.sweep` refuses a setting when any of its cells has no such day.
 - **`--new-models-only` does not read it.** It takes the run's pairs from the other families, which hold the same ones.
+
+**On the page:**
+
+- **A weighting is a word and a closing choice a number of days.** The page's script reads them through separate functions and grids (`weightAt`, `closeAt`), though Python walks both alike. Never merge them.
+- **A scenario with no result at a weighting reads "was not simulated by this run".** It must never fall through to Kelly's chunk, which would show Kelly's trades under another name.
+- **At another weighting** Rebalance, Sell, the menus that go with them and "Skip if closing within" are shut but keep their values. The two kinds of choice shut each other, because no run combines them. Per-category k "Yes" and Model based trading "Yes" hold Weighting at Kelly.
+- **The Trading tab is told nothing there** (`syncBlocked`), and a red note says why. What was picked meanwhile is told once the menu is back on Kelly, also when Per-category k or Model based trading "Yes" puts it there (`keepPicks`, which must run before "Yes" moves any menu). Any proposal from the Trading tab puts the menu on Kelly (`wanted`). Never add Weighting to `SYNC_FIELDS`, `config.LiveSettings` or `defaults_server.py`.
+- **A lost weighting costs itself alone,** as a closing choice does, and its option reads "(no results)". With none, the menu is shut on Kelly with a note: "the other weightings were not simulated in this backtest" or "this page has no results for the other weightings; see the log".
+- **Guard tests:** `tests/test_dashboard.py::TestWeightMenu` and `TestWeightScript`.
 
 ## The other Skip if closing within choices
 
@@ -272,16 +281,17 @@ Its entries come from fixed rules: tier floors off, band 0 to 1, and "Skip if cl
 
 ## The filter bar
 
-The filter bar sits at the top of the Backtest page: fourteen menus and two lists of check boxes (`dashboard._filter_bar_html`). The guide says [what each one chooses](../../guide/backtest.md#the-filter-bar). Each scenario it offers is a real simulation.
+The filter bar sits at the top of the Backtest page: fifteen menus and two lists of check boxes (`dashboard._filter_bar_html`). The guide says [what each one chooses](../../guide/backtest.md#the-filter-bar). Each scenario it offers is a real simulation.
 
 ### What the bar changes, and what it does not
 
 - **It changes** the trade sections, the trade count at the top, and the `k̂` cards and chart.
+- **Weighting changes only the trade sections and that count.** Every other section stays on Kelly.
 - **The Interval Discount section** follows only `k` and the size cap. It always shows the primary band with tier floors on.
 - **The Scenario Explorer** follows the band, tier floors, `k` and size cap, never a category or tag.
 - **Nothing moves** the per-category k table, "Your Live Settings Under Each Pair Ranking" or "K by Days Between Deadlines".
 - **The summary line says what the bar reaches on this page** (`dashboard._bar_reach`). It must never claim more, so a section that could not be built changes the sentence.
-- **`k̂` depends on the band and the tier floors,** never on `k`, the cap, rebalancing or selling.
+- **`k̂` depends on the band and the tier floors,** never on `k`, the cap, the weighting, rebalancing or selling.
 
 ### Leaving out categories and tags
 
