@@ -119,7 +119,10 @@ _SMALL = {
     "MODEL_RESHAPED_INPUTS": False,
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
-        "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
+        # Each split looks at most of the columns: few carry the made-up signal, and
+        # 8 trees that each looked at a handful would find it only by luck
+        "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1,
+                          "max_features": 0.75},
         "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
                     "tree_method": "hist"},
         "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},

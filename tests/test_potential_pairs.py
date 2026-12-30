@@ -232,12 +232,13 @@ class _Served:
         fetches (list[dict]): One entry per fetch: its start date, the
             download filter's name and the filter itself.
         candle_calls (list[tuple]): (ticker, open_ts, close_ts, use_cache,
-            endpoint keywords) for every candle read.
+            endpoint keywords) for every read of hourly candles.
+        minute_calls (list[tuple]): The same for every read of one-minute ones.
     """
 
     def __init__(self, monkeypatch, records: list[dict], *, corpus_dir: Path | None = None,
                  provenance: historical.CorpusProvenance | None = None,
-                 candles: dict | None = None, after_fetch=None):
+                 candles: dict | None = None, minutes: dict | None = None, after_fetch=None):
         """
         Patch the three reads.
 
@@ -251,14 +252,18 @@ class _Served:
                 provenance.
             candles (dict | None): Ticker -> candle list; a ticker missing
                 gets none.
+            minutes (dict | None): Ticker -> one-minute candle list; by
+                default its hourly candles, which are complete.
             after_fetch: Called with no arguments as each fetch returns.
         """
         self.fetches: list[dict] = []
         self.candle_calls: list[tuple] = []
+        self.minute_calls: list[tuple] = []
         self._records = records
         self._dir = corpus_dir
         self._provenance = provenance
         self._candles = candles or {}
+        self._minutes = self._candles if minutes is None else minutes
         self._after = after_fetch
         monkeypatch.setattr(backtester, "fetch_all_settled_markets", self.fetch)
         monkeypatch.setattr(backtester, "fetch_candlesticks", self.candles_of)
@@ -297,7 +302,7 @@ class _Served:
         return historical.SettledCorpus(path, meta, count, provenance=self._provenance)
 
     def candles_of(self, hist_client, ticker, open_ts, close_ts, use_cache=True, *args,
-                   **endpoint):
+                   period_minutes=60, **endpoint):
         """
         Give a ticker's candles inside the window asked for.
 
@@ -308,13 +313,16 @@ class _Served:
             close_ts (int): The window's end, Unix seconds.
             use_cache (bool): Recorded.
             *args: Unused.
+            period_minutes (int): Minutes per candle, 60 or 1.
             **endpoint: Recorded.
 
         Returns:
             list[dict]: The candles from open_ts to close_ts, both included.
         """
-        self.candle_calls.append((ticker, open_ts, close_ts, use_cache, endpoint))
-        return [c for c in self._candles.get(ticker, []) if open_ts <= c["ts"] <= close_ts]
+        calls, served = {60: (self.candle_calls, self._candles),
+                         1: (self.minute_calls, self._minutes)}[period_minutes]
+        calls.append((ticker, open_ts, close_ts, use_cache, endpoint))
+        return [c for c in served.get(ticker, []) if open_ts <= c["ts"] <= close_ts]
 
 
 def _pair_tickers(pairs) -> list[frozenset]:
@@ -899,7 +907,7 @@ def _rain_pair() -> list[dict]:
 
 def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataSummary:
     """
-    Build a pair database from a list through pair_db.write_pair_data, with the list's four fields.
+    Build a pair database from a list through pair_db.write_pair_data, with the list's fields.
 
     Args:
         listed (backtester.PotentialPairList): The list.
@@ -910,6 +918,7 @@ def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataS
     """
     return pair_db.write_pair_data(
         listed.pairs, listed.candles_for, trades_for=listed.trades_for,
+        minutes_for=listed.minutes_for,
         series_categories={"KXRAINA": ("Climate and Weather", ("Rain",)),
                            "KXRAINB": ("Climate and Weather", ("Rain",))},
         data_through=listed.data_through, out=out, provenance=listed.provenance)
@@ -1176,6 +1185,8 @@ class TestTheProvenance:
             "groups": len(groups),
             "potential_pairs": len(listed.pairs),
             "candle_fill_failures": 1 if "RA" in tickers else 0,
+            # Every contract with hourly candles got one-minute ones
+            "minute_fill_failures": 0,
         }
         assert "RA" in tickers
         assert listed.data_through == date(2026, 3, 30)
@@ -1247,6 +1258,110 @@ class TestTheCandleReader:
         # A contract the fill did serve is read back from the cache as usual
         assert listed.candles_for("RAIN20") == _candles(records[1])
         assert [call[0] for call in served.candle_calls] == ["RAIN20"]
+
+
+class TestTheOneMinuteReader:
+    """The one-minute candles are saved with the hourly ones, and minutes_for reads them back."""
+
+    @staticmethod
+    def _listed(monkeypatch, *, candles=None, minutes=None, use_cache=True):
+        """
+        Build the rain pair's list.
+
+        Args:
+            monkeypatch: pytest's patcher.
+            candles (dict | None): The hourly candles; both contracts' by default.
+            minutes (dict | None): The one-minute ones; the hourly ones by default.
+            use_cache (bool): Handed on.
+
+        Returns:
+            tuple: The stubs and the list.
+        """
+        records = _rain_pair()
+        if candles is None:
+            candles = {m["ticker"]: _candles(m) for m in records}
+        served = _Served(monkeypatch, records, candles=candles, minutes=minutes)
+        return served, backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=use_cache)
+
+    @pytest.mark.parametrize("use_cache", [True, False])
+    def test_each_contract_s_whole_life_is_asked_for_once_by_the_hourly_request(
+            self, monkeypatch, db_start, use_cache):
+        served, listed = self._listed(monkeypatch, use_cache=use_cache)
+        # The same windows, the same endpoint first, and --no-cache asks for them again too
+        assert sorted(served.minute_calls, key=str) == sorted(served.candle_calls, key=str)
+        assert {call[3] for call in served.minute_calls} == {use_cache}
+        assert listed.provenance["minute_fill_failures"] == 0
+        assert listed.minutes_missing_share == 0.0
+        served.minute_calls.clear()
+        assert listed.minutes_for("RAIN10") == _candles(_rain_pair()[0])
+        assert [call[3] for call in served.minute_calls] == [True]
+
+    def test_a_contract_with_no_hourly_candles_is_not_asked_for(self, monkeypatch, db_start):
+        [_ten, twenty] = _rain_pair()
+        served, listed = self._listed(monkeypatch, candles={"RAIN20": _candles(twenty)})
+        assert [call[0] for call in served.minute_calls] == ["RAIN20"]
+        # It is counted with the hourly candles' misses, not with these
+        assert listed.provenance["minute_fill_failures"] == 0
+        assert listed.minutes_for("RAIN10") is None and len(served.minute_calls) == 1
+
+    def test_a_contract_that_got_none_is_asked_for_once_more_and_then_left(self, monkeypatch,
+                                                                          db_start, caplog):
+        caplog.set_level(logging.INFO)
+        [_ten, twenty] = _rain_pair()
+        served, listed = self._listed(monkeypatch, minutes={"RAIN20": _candles(twenty)})
+        assert sorted(call[0] for call in served.minute_calls) == ["RAIN10", "RAIN10", "RAIN20"]
+        # The second try never reads a saved file: an answer with no price at
+        # all is saved as an empty one, which would be read back unasked
+        assert [call[3] for call in served.minute_calls if call[0] == "RAIN10"] == [True, False]
+        assert listed.provenance["minute_fill_failures"] == 1
+        # Both were open for the same time
+        assert listed.minutes_missing_share == 0.5
+        served.minute_calls.clear()
+        assert listed.minutes_for("RAIN10") is None and served.minute_calls == []
+        assert listed.minutes_for("RAIN20") is not None
+        assert any(m.startswith("Pair database list: one-minute prices saved for 1 of 2 markets, "
+                                "in ") for m in caplog.messages)
+
+    def test_the_second_try_can_succeed(self, monkeypatch, db_start):
+        records = _rain_pair()
+        candles = {m["ticker"]: _candles(m) for m in records}
+        served = _Served(monkeypatch, records, candles=candles)
+        failed = []
+
+        def flaky(client, ticker, *args, period_minutes=60, **endpoint):
+            """Fail RAIN10's first request for one-minute candles."""
+            if period_minutes == 1 and ticker == "RAIN10" and not failed:
+                failed.append(ticker)
+                return []
+            return served.candles_of(client, ticker, *args, period_minutes=period_minutes,
+                                     **endpoint)
+
+        monkeypatch.setattr(backtester, "fetch_candlesticks", flaky)
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        assert failed == ["RAIN10"] and listed.minutes_missing_share == 0.0
+        assert listed.minutes_for("RAIN10") == candles["RAIN10"]
+
+    def test_the_missing_share_goes_by_the_time_open_and_not_by_the_contract(self, monkeypatch):
+        # One contract of ten, open for 91 of the 100 days they were open between them
+        requests = [backtester._CandleRequest(f"M{i}", 0, 86_400 * (91 if i == 0 else 1), "", False)
+                    for i in range(10)]
+        monkeypatch.setattr(backtester, "fetch_candlesticks", lambda client, ticker, *a, **k: (
+            [] if ticker == "M0" else [{"ts": 60}]))
+        missing, share = backtester._fill_minute_candles(MagicMock(), requests, True)
+        assert missing == frozenset({"M0"}) and share == pytest.approx(0.91)
+        assert backtester._fill_minute_candles(MagicMock(), [], True) == (frozenset(), 0.0)
+
+    def test_the_writer_gets_figures_from_the_list(self, monkeypatch, tmp_path, db_start):
+        _served, listed = self._listed(monkeypatch)
+        out = tmp_path / "pairs.sqlite"
+        _write(listed, out)
+        conn = pair_db.open_read_only(out)
+        try:
+            [(rows, known)] = conn.execute(
+                "SELECT count(*), count(spread_volatility_1h) FROM snapshots").fetchall()
+        finally:
+            conn.close()
+        assert 0 < known <= rows
 
 
 class TestTheTradeReader:

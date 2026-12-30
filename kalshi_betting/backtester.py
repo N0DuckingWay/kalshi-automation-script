@@ -82,7 +82,8 @@ Dependencies:
     defaults),
     CANDLESTICK_FETCH_MAX_WORKERS, CANDLESTICK_PERIOD_INTERVAL_MINUTES (the
     candle length, the grid _candle_window_open and _checkpoint_floor round
-    down to),
+    down to), MINUTE_CANDLE_PERIOD_MINUTES (the length of the one-minute
+    candles the pair database's fill saves too),
     LARGE_GROUP_WARN_THRESHOLD,
     INTERVAL_DISCOUNT_SWEEP and the band grid SPREAD_BAND_SWEEP_FLOORS /
     SPREAD_BAND_SWEEP_CEILINGS (both read only by _sweep_from_candidates;
@@ -528,8 +529,9 @@ Notes:
     candle cache by _fill_candle_cache, each market with the request
     _candle_request builds for the backtest's own fetch too, so a later
     backtest from config.PAIR_DATA_START_DATE or after reads them from the
-    cache. Its contracts' trades are fetched into the trades cache by
-    _fill_trades_cache, which the pair database needs to say which side was
+    cache. The same fill then saves the contracts' one-minute candles in a
+    folder of their own, which only the pair database reads. Its contracts'
+    trades are fetched into the trades cache by _fill_trades_cache, which the pair database needs to say which side was
     being bought; a contract whose trades are not known in full gets none.
 
     Time-series pairs buy YES on the earlier-closing contract (market A) and
@@ -607,6 +609,7 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
+    MINUTE_CANDLE_PERIOD_MINUTES,
     MODEL_AVERAGE_KIND,
     MODEL_CALIBRATION_BINS,
     MODEL_FILE_KINDS,
@@ -13067,11 +13070,11 @@ def _day_start_ts(day: date) -> int:
 @dataclass(frozen=True)
 class _CandleRequest:
     """
-    One market's request for its hourly candles, as both candle readers send it.
+    One market's request for its candles, as both candle readers send it.
 
     The backtest's candle fetch (_fetch_candles_parallel) and the pair
-    database's candle-cache fill (_fill_candle_cache, and the candles_for
-    reader potential_pairs hands the database writer) each build a market's
+    database's candle-cache fill (_fill_candle_cache, and the candles_for and
+    minutes_for readers potential_pairs hands the database writer) each build a market's
     request with _candle_request, so both follow one rule: the window opens
     at the later of that run's first day (00:00 UTC) and the market's own
     open, floored to the hour, and closes one day past its recorded close,
@@ -13179,7 +13182,7 @@ def _candles_in_window(candles: list[dict], open_ts: int, close_ts: int) -> list
     """
     Keep only the candles of one candle request's window: those ending from its start to its end.
 
-    A candle's "ts" is the end of its hour, in Unix seconds. A candle is kept
+    A candle's "ts" is the end of its hour (or minute), in Unix seconds. A candle is kept
     when open_ts <= ts <= close_ts, both ends included, as both of Kalshi's
     candle endpoints return them for a request (measured; see
     docs/claude/known-gotchas/backtest-data.md). A saved file can be wider
@@ -13193,7 +13196,8 @@ def _candles_in_window(candles: list[dict], open_ts: int, close_ts: int) -> list
     this module: the backtest's candle worker
     (_fetch_projected_candles), the pair database's candle fill
     (_cache_one_candle_series) and its candle reader (potential_pairs'
-    candles_for) all keep or count candles through it. The depth model's
+    read_back, behind candles_for and minutes_for) all keep or count candles
+    through it. The depth model's
     snapshot (depth_model._read_market) reads candles too, but always
     downloads them fresh, never from a saved file.
 
@@ -13574,7 +13578,7 @@ def _fetch_candles_parallel(
 
 
 def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
-                             use_cache: bool) -> bool:
+                             use_cache: bool, period_minutes: int) -> bool:
     """
     Fetch one market's candles into the candle cache and say whether its window holds any.
 
@@ -13582,7 +13586,7 @@ def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
     dropped as soon as this returns: historical.fetch_candlesticks has
     already written them to the market's cache file, which is all the fill
     is for. Only the candles inside the request's window count
-    (_candles_in_window, the rule candles_for reads them back by), so a
+    (_candles_in_window, the rule they are read back by), so a
     saved file wider than the request whose window holds no candle counts
     as no candles, as a file saved for just that window would.
 
@@ -13591,6 +13595,9 @@ def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
         request (_CandleRequest): The market's request (_candle_request).
         use_cache (bool): Whether a cached file that covers the window may be
             read instead of asking Kalshi.
+        period_minutes (int): Minutes per candle
+            (config.CANDLESTICK_PERIOD_INTERVAL_MINUTES or
+            MINUTE_CANDLE_PERIOD_MINUTES).
 
     Returns:
         bool: True when at least one candle inside the request's window came
@@ -13603,18 +13610,21 @@ def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
     # candles count
     return bool(_candles_in_window(
         fetch_candlesticks(hist_client, request.ticker, request.open_ts,
-                           request.close_ts, use_cache, **request.endpoint()),
+                           request.close_ts, use_cache, period_minutes=period_minutes,
+                           **request.endpoint()),
         request.open_ts, request.close_ts))
 
 
-def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
-                       use_cache: bool) -> frozenset[str]:
+def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest], use_cache: bool,
+                       period_minutes: int = CANDLESTICK_PERIOD_INTERVAL_MINUTES
+                       ) -> frozenset[str]:
     """
     Fill the candle cache for many markets at once, holding none of their candles.
 
     The pair database's candle step: potential_pairs calls it for every
-    market of its list before the database writer reads them back one at a
-    time (through the candles_for reader potential_pairs hands it), so the
+    market of its list, for its hourly candles and then for its one-minute
+    ones, before the database writer reads them back one at a time (through
+    the candles_for and minutes_for readers potential_pairs hands it), so the
     run never holds every market's candles at once. CANDLESTICK_FETCH_MAX_WORKERS
     threads each run _cache_one_candle_series, which returns only whether
     any candle came back inside the market's request window. A worker's
@@ -13624,7 +13634,7 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
     (as _fetch_candles_parallel does).
 
     The tickers that got no candles inside their window are returned so that
-    candles_for can answer None for them without asking Kalshi again (it
+    those readers can answer None for them without asking Kalshi again (it
     would keep none of their candles anyway): the candle reader
     never caches a fetch that failed (as a market neither endpoint serves
     does), so each later read of such a market would otherwise be one more
@@ -13635,6 +13645,7 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
         requests (Sequence[_CandleRequest]): One request per market.
         use_cache (bool): Whether a cached file that covers a window may be
             read instead of asking Kalshi.
+        period_minutes (int): Minutes per candle; hourly candles by default.
 
     Returns:
         frozenset[str]: The tickers of the requests that got no candles back
@@ -13647,11 +13658,13 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
     if not requests:
         return frozenset()
     empty: set[str] = set()
+    kind = ("candle" if period_minutes == CANDLESTICK_PERIOD_INTERVAL_MINUTES
+            else "one-minute price")
     # A progress line at about every tenth of the markets
     step = max(1, len(requests) // 10)
     with ThreadPoolExecutor(max_workers=CANDLESTICK_FETCH_MAX_WORKERS) as pool:
-        futures = {pool.submit(_cache_one_candle_series, hist_client, request, use_cache):
-                   request.ticker for request in requests}
+        futures = {pool.submit(_cache_one_candle_series, hist_client, request, use_cache,
+                               period_minutes): request.ticker for request in requests}
         done = 0
         try:
             for future in as_completed(futures):
@@ -13659,14 +13672,60 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
                     empty.add(futures[future])
                 done += 1
                 if done % step == 0 and done < len(requests):
-                    logging.info("  Pair database list: candle cache progress: %d / %d",
+                    logging.info("  Pair database list: %s cache progress: %d / %d", kind,
                                  done, len(requests))
         except BaseException:
             # Without this the executor's exit would work through every
             # still-queued market before the error reached the caller
             pool.shutdown(wait=False, cancel_futures=True)
+            # Leaving the pool still waits for the markets being read, and one
+            # market's one-minute prices can take over a hundred requests
+            logging.info("  Pair database list: stopping once the markets being read are "
+                         "saved (%s cache), which can take some minutes; whatever is stopped "
+                         "sooner is downloaded again", kind)
             raise
     return frozenset(empty)
+
+
+def _fill_minute_candles(hist_client: Any, requests: Sequence[_CandleRequest], use_cache: bool
+                         ) -> tuple[frozenset[str], float]:
+    """
+    Save the one-minute candles of many markets, giving each one that got none a second try.
+
+    The pair database measures its volatilities on them. A market's
+    whole life is asked for, 5,000 minutes at a time, and nothing is saved
+    unless every one of its requests is answered. The longest markets take
+    over a hundred requests, so they are the likeliest to fail once.
+
+    Args:
+        hist_client (Any): Historical KalshiClient.
+        requests (Sequence[_CandleRequest]): The requests of the markets that
+            have hourly candles.
+        use_cache (bool): Whether a saved file that covers a window may be
+            read instead of asking Kalshi. The second try always asks.
+
+    Returns:
+        tuple[frozenset[str], float]: The markets that got none; and how much
+            of the time all the markets were open is theirs, 0 to 1. The
+            share goes by time and not by market because a long-lived
+            market fills more rows of the pair database than a short one.
+    """
+    started = time.monotonic()
+    missing = _fill_candle_cache(hist_client, requests, use_cache, MINUTE_CANDLE_PERIOD_MINUTES)
+    if missing:
+        logging.info("Pair database list: %d markets got no one-minute prices; asking once "
+                     "more for each", len(missing))
+        missing = _fill_candle_cache(
+            hist_client, [request for request in requests if request.ticker in missing],
+            # Never a saved file here: Kalshi answering with no price at all is
+            # saved as an empty one, which would be read back unasked
+            False, MINUTE_CANDLE_PERIOD_MINUTES)
+    logging.info("Pair database list: one-minute prices saved for %d of %d markets, in %.0f s",
+                 len(requests) - len(missing), len(requests), time.monotonic() - started)
+    open_seconds = {request.ticker: request.close_ts - request.open_ts for request in requests}
+    total = sum(open_seconds.values())
+    lost = sum(open_seconds[ticker] for ticker in missing)
+    return missing, (lost / total if total else 0.0)
 
 
 def _fill_trades_cache(hist_client: Any, settled: Mapping[str, int | None]) -> int:
@@ -15409,8 +15468,8 @@ class PotentialPairList:
     """
     The pair database's list of potential pairs, with what the database writer needs beside it.
 
-    potential_pairs builds it; pair_db.write_pair_data takes its five
-    fields (pairs, candles_for, trades_for, provenance and data_through).
+    potential_pairs builds it; pair_db.write_pair_data takes every field but
+    minutes_missing_share, which backtest._unbuildable_reason reads.
 
     Attributes:
         pairs (tuple[PotentialPair, ...]): Every potential time-series pair
@@ -15426,6 +15485,12 @@ class PotentialPairList:
             contract's trades back from the trades cache the build filled:
             the tuples market_details.load_market_trades gives, or None when
             they are not known in full.
+        minutes_for (Callable[[str], list[dict] | None]): Reads one
+            contract's one-minute candles back from their cache the build
+            filled, or None when it has none or they cannot be read.
+        minutes_missing_share (float): How much of the time the contracts
+            with hourly candles were open belongs to those that got no
+            one-minute candles, 0 to 1.
         provenance (dict[str, str | int]): The facts about the market data
             the pairs were found in, keyed by exactly
             pair_db.PROVENANCE_KEYS, in the forms pair_db.META_KEYS gives.
@@ -15435,6 +15500,8 @@ class PotentialPairList:
     pairs: tuple[PotentialPair, ...]
     candles_for: Callable[[str], list[dict] | None]
     trades_for: Callable[[str], list[tuple] | None]
+    minutes_for: Callable[[str], list[dict] | None]
+    minutes_missing_share: float
     provenance: dict
     data_through: date
 
@@ -15551,7 +15618,7 @@ def _potential_leg(m: dict) -> PotentialLeg | None:
 def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
                     latest_data: bool = False) -> PotentialPairList:
     """
-    Build the pair database's list of every potential time-series pair, and fill its two caches.
+    Build the pair database's list of every potential time-series pair, and fill its caches.
 
     The list pair_db.write_pair_data builds the pair database from. It reads
     every market settled since config.PAIR_DATA_START_DATE and finds pairs
@@ -15581,8 +15648,10 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
     hour) to one day past its recorded close, routed by the corpus's
     archive cutoff. The candles are not kept; the candles_for reader this
     returns reads one contract's back at a time, and answers None, with no
-    request, for a contract the fill got no candles for. The trades cache is
-    filled the same way (_fill_trades_cache), whatever use_cache says: a
+    request, for a contract the fill got no candles for. The one-minute
+    candles of every contract that got hourly ones follow, by the same
+    requests (_fill_minute_candles, with minutes_for to read them back). The
+    trades cache is filled the same way (_fill_trades_cache), whatever use_cache says: a
     settled market trades no more and a cached file always holds every
     trade, so only the markets without one are asked for.
 
@@ -15600,7 +15669,7 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
             instead of using it as it is; needs use_cache.
 
     Returns:
-        PotentialPairList: The pairs, the two readers, the provenance
+        PotentialPairList: The pairs, the three readers, the provenance
             facts for the database's meta table and data_through.
 
     Raises:
@@ -15702,6 +15771,9 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         "no candles (none served, or no close time to end a request at)",
         len(needed), time.monotonic() - started, candle_failures,
     )
+    without_minutes, minutes_missing_share = _fill_minute_candles(
+        hist_client, [request for ticker, request in requests.items() if ticker not in unserved],
+        use_cache)
     started = time.monotonic()
     without_trades = _fill_trades_cache(hist_client, settled)
     logging.info("Pair database list: trades cached for %d of %d markets, in %.0f s",
@@ -15722,9 +15794,10 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         read = market_details.load_market_trades(None, ticker, settled_before_trades_cutoff=True)
         return None if read is None else read[0]
 
-    def candles_for(ticker: str) -> list[dict] | None:
+    def read_back(period_minutes: int, missing: frozenset[str], ticker: str
+                  ) -> list[dict] | None:
         """
-        Read one contract's hourly candles back from the candle cache.
+        Read one contract's candles of one length back from the candle cache.
 
         Sends the same request the fill sent (a cached file that covers it
         is read; otherwise Kalshi is asked once more) and keeps only the
@@ -15736,6 +15809,8 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         it.
 
         Args:
+            period_minutes (int): Minutes per candle, as the fill asked for them.
+            missing (frozenset[str]): The contracts that fill got none for.
             ticker (str): The contract's ticker.
 
         Returns:
@@ -15745,13 +15820,14 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
                 raised. Never raises.
         """
         request = requests.get(ticker)
-        if request is None or ticker in unserved:
+        if request is None or ticker in missing:
             return None
         try:
             # Cross-module: the backtest's candle reader, from the cache the
             # fill just wrote
             candles = fetch_candlesticks(hist_client, ticker, request.open_ts,
-                                         request.close_ts, True, **request.endpoint())
+                                         request.close_ts, True, period_minutes=period_minutes,
+                                         **request.endpoint())
             # Only the candles inside the request's window, the rule the
             # backtest's candle worker keeps candles by too
             kept = _candles_in_window(candles, request.open_ts, request.close_ts)
@@ -15760,6 +15836,11 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
                             ticker, type(exc).__name__, exc)
             return None
         return kept or None
+
+    candles_for = functools.partial(read_back, CANDLESTICK_PERIOD_INTERVAL_MINUTES, unserved)
+    # A contract with no hourly candles was never asked for its one-minute ones
+    minutes_for = functools.partial(read_back, MINUTE_CANDLE_PERIOD_MINUTES,
+                                    unserved | without_minutes)
 
     # Every fact pair_db.PROVENANCE_KEYS names, in the forms META_KEYS gives
     provenance = {
@@ -15772,8 +15853,11 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool,
         "groups": counts["groups"],
         "potential_pairs": len(pairs),
         "candle_fill_failures": candle_failures,
+        "minute_fill_failures": len(without_minutes),
     }
     return PotentialPairList(pairs=pairs, candles_for=candles_for, trades_for=trades_for,
+                             minutes_for=minutes_for,
+                             minutes_missing_share=minutes_missing_share,
                              provenance=provenance, data_through=data_through)
 
 

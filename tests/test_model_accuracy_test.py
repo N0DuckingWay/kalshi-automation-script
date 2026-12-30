@@ -700,7 +700,7 @@ def test_other_saved_rules_are_another_try_and_no_report_names_them(files, avera
     folder, other = tmp_path / "again", tmp_path / "live_defaults.json"
     shutil.copytree(average_run, folder)
     # Values so odd that no score is likely to be one of them
-    rules = {**_RULES, "interval_discount": 0.2173, "spread_band": (0.0837, 0.6131),
+    rules = {**_RULES, "interval_discount": 0.2643, "spread_band": (0.0837, 0.6131),
              "buy_min_days_to_close": 3, "exclude_categories": ("Economics", "Zebras"),
              "exclude_tags": ("Okapis",)}
     with monkeypatch.context() as patcher:
@@ -723,9 +723,9 @@ def test_other_saved_rules_are_another_try_and_no_report_names_them(files, avera
 
     kept = answer["facts"]["saved_rules"]
     assert kept == json.loads((folder / "tries.json").read_text())[-1]["saved_rules"]
-    assert kept["one_k"] == 0.2173 and kept["excluded_categories"] == ["Economics", "Zebras"]
+    assert kept["one_k"] == 0.2643 and kept["excluded_categories"] == ["Economics", "Zebras"]
     # The k and the band's two ends as a report could show them: as they are, rounded or in percent
-    shown = {told for value in (0.2173, 0.0837, 0.6131)
+    shown = {told for value in (0.2643, 0.0837, 0.6131)
              for told in (f"{value:.4f}", f"{value:.3f}", f"{value:.2%}", f"{value:.1%}")}
     reports = {path.name: path.read_text() for path in folder.glob("*.md")}
     assert set(reports) == {"main_try.md", "average.md", "blend.md", "new_events.md"}

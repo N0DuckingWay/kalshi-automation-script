@@ -344,8 +344,8 @@ class TestRefusals:
         with pytest.raises(pair_db.PairDataError, match="no format row"):
             pair_db.open_read_only(path)
 
-    @pytest.mark.parametrize("stored", ["pair-data-v4", "pair-data-v5", "pair-data-v7", "",
-                                        "PAIR-DATA-V6"])
+    @pytest.mark.parametrize("stored", ["pair-data-v4", "pair-data-v5", "pair-data-v6",
+                                        "pair-data-v8", "", "PAIR-DATA-V7"])
     def test_another_format_is_refused(self, tmp_path, stored):
         path = _copy(tmp_path)
         _change(path, f"UPDATE meta SET value = '{stored}' WHERE key = 'format'")
@@ -696,7 +696,7 @@ _PROVENANCE = {"grouped_records": 21,
                "corpus_file": "settled_markets_2024-01-01_pair-data-v1_nomve.jsonl.gz",
                "corpus_assembled_at": "2025-07-01T11:40:00Z", "archive_cutoff": "",
                "corpus_records": 180, "eligible_records": 40, "groups": 6,
-               "potential_pairs": 4, "candle_fill_failures": 0}
+               "potential_pairs": 4, "candle_fill_failures": 0, "minute_fill_failures": 0}
 # Kalshi's list of series for the test database's contracts: every series but
 # pair 2's contract B's, which the list lacks
 _FIXTURE_SERIES = {c.series: (c.category, c.tags) for c in fx.CONTRACTS
@@ -805,9 +805,26 @@ def _fixture_trades_for(ticker: str) -> list[tuple] | None:
     return None if trades is None else list(trades)
 
 
+def _fixture_minutes_for(ticker: str) -> list[dict] | None:
+    """
+    Read one of the test database's contracts' one-minute candles, as minutes_for.
+
+    Args:
+        ticker (str): The contract.
+
+    Returns:
+        list[dict] | None: Its candles; None when they are not known or the
+            test database lacks it.
+    """
+    contract = {c.ticker: c for c in fx.CONTRACTS}.get(ticker)
+    if contract is None or contract.minutes is None:
+        return None
+    return _fixture_candles(dataclasses.replace(contract, candles=contract.minutes))
+
+
 def _write(path: Path, pairs, candles_for, *, series=None, provenance=None,
-           trades_for=_fixture_trades_for, data_through: date = _DATA_THROUGH
-           ) -> pair_db.PairDataSummary:
+           trades_for=_fixture_trades_for, minutes_for=_fixture_minutes_for,
+           data_through: date = _DATA_THROUGH) -> pair_db.PairDataSummary:
     """
     Run the writer with this file's defaults.
 
@@ -818,13 +835,14 @@ def _write(path: Path, pairs, candles_for, *, series=None, provenance=None,
         series: Kalshi's list of series; the test database's by default.
         provenance: The caller's facts; _PROVENANCE by default.
         trades_for: The trade reader; the test database's by default.
+        minutes_for: The one-minute candle reader; the test database's by default.
         data_through (date): The day the data was gathered.
 
     Returns:
         pair_db.PairDataSummary: What was written.
     """
     return pair_db.write_pair_data(
-        pairs, candles_for, trades_for=trades_for,
+        pairs, candles_for, trades_for=trades_for, minutes_for=minutes_for,
         series_categories=_FIXTURE_SERIES if series is None else series,
         data_through=data_through, out=path,
         provenance=_PROVENANCE if provenance is None else provenance)
@@ -1096,7 +1114,8 @@ class TestWriterHandsEachContractItsOwnFacts:
                 leg, leg, hours, deadline_a_ts=pair_features.deadline_end_ts(a.stated_deadline),
                 deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
                 fee_multiplier_a=multiplier_a, fee_multiplier_b=multiplier_b,
-                trades_a=None, trades_b=None, later_contracts=())
+                trades_a=None, trades_b=None, minutes_a=None, minutes_b=None,
+                later_contracts=())
 
         conn = pair_db.open_read_only(path)
         try:
@@ -1245,6 +1264,36 @@ class TestWriterTradesAndLaterDeadlines:
         with pytest.raises(pair_db.PairDataError, match="trades_for"):
             _write(tmp_path / "db.sqlite", self._rungs(self._LAST_USABLE), self._candles,
                    trades_for=lambda ticker: "no trades")
+
+    def test_each_contract_is_read_on_its_own_one_minute_prices(self, tmp_path, caplog):
+        caplog.set_level(logging.INFO)
+        path = tmp_path / "db.sqlite"
+        # R1's price jumps and comes back in the first hour; R2's never moves; and
+        # R3's one-minute candles are not known
+        first = _T + _HOUR
+        minutes = {"LAD-R1": [{**self._candles("LAD-R1")[0], "ts": first - 600,
+                               "yes_ask_close": 0.99, "no_ask_close": 0.99},
+                              {**self._candles("LAD-R1")[0], "ts": first - 60}],
+                   "LAD-R2": self._candles("LAD-R2")}
+        asked = []
+        _write(path, self._rungs(self._LAST_USABLE), self._candles,
+               minutes_for=lambda ticker: asked.append(ticker) or minutes.get(ticker))
+        a = self._column(path, "a_volatility_1h")
+        b = self._column(path, "b_volatility_1h")
+        gap = self._column(path, "spread_volatility_1h")
+        moved = [value for value in a[("LAD-R1", "LAD-R2")] if value]
+        assert len(moved) == 1 and moved == [v for v in gap[("LAD-R1", "LAD-R2")] if v]
+        assert not any(b[("LAD-R1", "LAD-R2")])
+        assert b[("LAD-R1", "LAD-R3")] == gap[("LAD-R1", "LAD-R3")] == [None] * self._HOURS
+        # Each contract's candles are read once
+        assert sorted(asked) == ["LAD-R1", "LAD-R2", "LAD-R3"]
+        [end] = [m for m in caplog.messages if m.startswith("Pair database: wrote")]
+        assert "contracts with no one-minute prices (their volatilities are empty): 1; " in end
+
+    def test_a_one_minute_reader_that_gives_something_else_stops_the_build(self, tmp_path):
+        with pytest.raises(pair_db.PairDataError, match="minutes_for"):
+            _write(tmp_path / "db.sqlite", self._rungs(self._LAST_USABLE), self._candles,
+                   minutes_for=lambda ticker: "no candles")
 
     def test_the_event_type_comes_from_contract_a_s_titles(self, tmp_path):
         a = dataclasses.replace(_hand_leg("IPO-A", date(2025, 5, 20)),
@@ -1643,6 +1692,7 @@ class TestWriterSafeSwap:
                            match="would hold 4 pairs, fewer than the 5 it must keep"):
             pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
                                     trades_for=_fixture_trades_for,
+                                    minutes_for=_fixture_minutes_for,
                                     series_categories=_FIXTURE_SERIES,
                                     data_through=_DATA_THROUGH, out=path,
                                     provenance=_PROVENANCE, min_pairs=5)
@@ -1658,6 +1708,7 @@ class TestWriterSafeSwap:
         path, before = old
         summary = pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
                                           trades_for=_fixture_trades_for,
+                                          minutes_for=_fixture_minutes_for,
                                           series_categories=_FIXTURE_SERIES,
                                           data_through=_DATA_THROUGH, out=path,
                                           provenance=_PROVENANCE, min_pairs=floor)
@@ -1846,7 +1897,7 @@ class TestWriterRefusesBadInput:
         {"provenance": {"grouped_records": 21}},
         {"provenance": {**_PROVENANCE, "extra": 1}},
         {"provenance": {key: value for key, value in _PROVENANCE.items()
-                        if key != "candle_fill_failures"}},
+                        if key != "minute_fill_failures"}},
         {"provenance": {**_PROVENANCE, "grouped_records": True}},
         {"provenance": {**_PROVENANCE, "grouped_records": 2.5}},
         {"provenance": {**_PROVENANCE, "corpus_assembled_at": None}},
@@ -1860,6 +1911,7 @@ class TestWriterRefusesBadInput:
         with pytest.raises(ValueError):
             pair_db.write_pair_data(arguments.pop("pairs"), _fixture_candles_for(),
                                     trades_for=_fixture_trades_for,
+                                    minutes_for=_fixture_minutes_for,
                                     out=path, **arguments)
         assert list(tmp_path.iterdir()) == []
 
@@ -1958,10 +2010,13 @@ class TestWriterLog:
         assert "impossible 1" in end and "never open together 0" in end
         assert ("contracts of the list whose recorded close is later than "
                 "their settlement (no row of their pairs is from after it): 0; ") in end
-        # Only the Starship pair's trades are known, and no contract asks a
-        # question at a third deadline
+        # Only the Starship pair's trades and one-minute prices are known, the
+        # prices with one hour missing, and no contract asks a question at a
+        # third deadline
         assert end.endswith("contracts whose trades are not known in full (their net buying "
-                            "is empty): 6; pairs with a contract at a later deadline to "
+                            "is empty): 6; contracts with no one-minute prices (their "
+                            "volatilities are empty): 6; hourly rows whose one-minute prices are "
+                            "incomplete (that hour's moves are not known): 1; pairs with a contract at a later deadline to "
                             "compare with: 0")
         assert all(m.isascii() for m in (start, end))
         # memory_use's line, whenever this system reports memory

@@ -88,8 +88,9 @@ Purpose:
     run, so class-scoped fixtures never see the real file, and at each
     test's own tmp_path, so no test reads the real database or leaves one
     for the next; and two point the backtest's cache folder
-    (historical.CACHE_DIR, backtest_cache/) and its candle cache folder
-    (historical._CANDLES_DIR, candlesticks_v3/ inside it) away from the
+    (historical.CACHE_DIR, backtest_cache/) and its two candle cache folders
+    (historical._CANDLES_DIR, candlesticks_v3/ inside it, and
+    historical._MINUTE_CANDLES_DIR, candlesticks_1m_v1/) away from the
     checkout's the same two ways, so no test reads the candles or settled
     markets a real backtest cached, or writes into them; a test that points
     either folder somewhere itself still wins; and two point the models
@@ -99,8 +100,8 @@ Purpose:
     (config.MODEL_LAB_LOG_FILE, kalshi_model_lab.log) away from the
     checkout's the same two ways, so no test reads the checkout's trained
     models or writes there, or adds to its training log.
-    SHIPPED_CACHE_DIR and
-    SHIPPED_CANDLES_DIR keep the two folders as the package ships them, for a
+    SHIPPED_CACHE_DIR, SHIPPED_CANDLES_DIR and SHIPPED_MINUTE_CANDLES_DIR
+    keep the three folders as the package ships them, for a
     test of those paths. pair_data_db writes the test pair database
     (tests/pair_data_fixture.py: four pairs, one for each way a pair can
     settle) at that per-test path, for a test that reads one.
@@ -946,18 +947,21 @@ def _isolate_pair_data(tmp_path, monkeypatch):
 # the guards' folders
 SHIPPED_CACHE_DIR = historical.CACHE_DIR
 SHIPPED_CANDLES_DIR = historical._CANDLES_DIR
+# The one-minute candle folder beside it (candlesticks_1m_v1/), the same way
+SHIPPED_MINUTE_CANDLES_DIR = historical._MINUTE_CANDLES_DIR
 
 
 def _point_cache_folders(mp: pytest.MonkeyPatch, folder: Path) -> None:
     """
-    Point the backtest's cache folder and candle cache folder inside folder.
+    Point the backtest's cache folder and two candle cache folders inside folder.
 
     historical.CACHE_DIR (the settled-market files, the day files, the
-    depth snapshots and the rest of backtest_cache/) and
-    historical._CANDLES_DIR (each market's hourly candles) are read when they
-    are used, so moving both moves every read and write of either, and both
-    keep their shipped names, so the candle folder stays inside the cache
-    folder as it ships. treasury binds CACHE_DIR by value too (its rates
+    depth snapshots and the rest of backtest_cache/),
+    historical._CANDLES_DIR (each market's hourly candles) and
+    historical._MINUTE_CANDLES_DIR (the pair database's one-minute candles)
+    are read when they are used, so moving all three moves every read and
+    write of any, and each keeps its shipped name, so the candle folders stay
+    inside the cache folder as they ship. treasury binds CACHE_DIR by value too (its rates
     file's path, which _isolate_treasury_rates moves on its own); that
     binding moves with the others so no module keeps the checkout's folder.
 
@@ -968,6 +972,7 @@ def _point_cache_folders(mp: pytest.MonkeyPatch, folder: Path) -> None:
     cache = folder / SHIPPED_CACHE_DIR.name
     mp.setattr(historical, "CACHE_DIR", cache)
     mp.setattr(historical, "_CANDLES_DIR", cache / SHIPPED_CANDLES_DIR.name)
+    mp.setattr(historical, "_MINUTE_CANDLES_DIR", cache / SHIPPED_MINUTE_CANDLES_DIR.name)
     mp.setattr(treasury, "CACHE_DIR", cache)
 
 

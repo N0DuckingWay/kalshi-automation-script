@@ -30,8 +30,8 @@ Purpose:
     (tests/pair_data_fixture.py) is built through the two steps, and the
     tests open it with open_read_only. write_pair_data writes a whole
     database from a list of potential pairs (PotentialPair, two PotentialLeg
-    records each) and ways to read each contract's cached candles and trades, through
-    the same two steps, into a temporary file that takes the old database's
+    records each) and ways to read each contract's cached candles (hourly and
+    one-minute) and trades, through the same two steps, into a temporary file that takes the old database's
     place only once it is complete, and only when it keeps the fewest pairs
     its caller asks for (min_pairs; a build under it raises
     TooFewPairsError). stored_pair_count counts the pairs a database holds,
@@ -146,7 +146,7 @@ LEFT_OUT_KEYS = ("impossible", "deadline_unread", "same_day_deadlines", "duplica
 # every one of them (PotentialPairList.provenance)
 PROVENANCE_KEYS = ("grouped_records", "corpus_file", "corpus_assembled_at",
                    "archive_cutoff", "corpus_records", "eligible_records", "groups",
-                   "potential_pairs", "candle_fill_failures")
+                   "potential_pairs", "candle_fill_failures", "minute_fill_failures")
 
 # Every key of the meta table, with its plain meaning. Each value is stored
 # as text, in the form its meaning gives: a name (the format, or a file
@@ -220,6 +220,8 @@ META_KEYS: dict[str, str] = {
     "candle_fill_failures": ("How many of that list's contracts got no hourly candles "
                              "when the candle cache was filled: none were served, or "
                              "the contract has no close time to end a request at."),
+    "minute_fill_failures": ("How many of that list's contracts with hourly candles got no "
+                             "one-minute candles, so their volatilities are empty."),
     "peak_memory_mib": (
         "The most memory the process that built the database had held in RAM "
         "by the end of the build (its peak resident set size, which counts "
@@ -1145,6 +1147,12 @@ class _Stored:
         reordered (int): How many stored pairs the raw list named B-first.
         without_trades (set[str]): The stored contracts whose trades are not
             known in full, so whose net buying is empty.
+        without_minutes (set[str]): The stored contracts with no one-minute
+            candles, so whose volatilities are empty.
+        incomplete_minutes (int): How many stored hourly rows have a contract
+            whose one-minute candles are not complete
+            (pair_features.minutes_complete), so whose moves in that hour
+            count as not known.
         with_later (int): How many stored pairs had at least one contract at
             a later deadline to read gap_over_neighbour_pace from.
     """
@@ -1153,6 +1161,8 @@ class _Stored:
     rows: int = 0
     reordered: int = 0
     without_trades: set[str] = field(default_factory=set)
+    without_minutes: set[str] = field(default_factory=set)
+    incomplete_minutes: int = 0
     with_later: int = 0
 
 
@@ -1202,28 +1212,30 @@ class _RecentlyRead:
         return value
 
 
-def _read_candles(candles_for: Callable[[str], list[dict] | None], ticker: str
+def _read_candles(name: str, read: Callable[[str], list[dict] | None], ticker: str
                   ) -> pair_features.LegHistory | None:
     """
-    Read one contract's candles through candles_for, as a LegHistory.
+    Read one contract's candles, hourly or one-minute, as a LegHistory.
 
     Args:
-        candles_for (Callable[[str], list[dict] | None]): Reads one
-            contract's cached candles by ticker; None when they cannot be read.
+        name (str): The reader's name in write_pair_data ("candles_for" or
+            "minutes_for"), for the message when it gives the wrong thing.
+        read (Callable[[str], list[dict] | None]): Reads one contract's
+            cached candles by ticker; None when they cannot be read.
         ticker (str): The contract's ticker.
 
     Returns:
-        LegHistory | None: Its candles. Returns None if candles_for gave
+        LegHistory | None: Its candles. Returns None if the reader gave
             None, an empty list, or a list in which no candle has a
             readable end time (so the contract has no candle to use).
 
     Raises:
-        PairDataError: If candles_for gives something other than a list
+        PairDataError: If the reader gives something other than a list
             or tuple of candles, or None.
     """
-    candles = candles_for(ticker)
+    candles = read(ticker)
     if candles is not None and not isinstance(candles, (list, tuple)):
-        raise PairDataError(f"candles_for({ticker!r}) must give a list of candles or None, "
+        raise PairDataError(f"{name}({ticker!r}) must give a list of candles or None, "
                             f"not {type(candles).__name__}")
     # The one reading of a candle's fields, the pair database's
     # meanings: the cached candles turned into arrays
@@ -1664,7 +1676,8 @@ def _later_contracts(contracts: list[PotentialLeg], legs: _RecentlyRead
 
 
 def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _RecentlyRead,
-                 trades: _RecentlyRead, later: Mapping[str, list[PotentialLeg]],
+                 trades: _RecentlyRead, minutes: _RecentlyRead,
+                 later: Mapping[str, list[PotentialLeg]],
                  series_categories: Mapping[str, object], left_out: dict[str, int]) -> _Stored:
     """
     Store every ordered pair both of whose contracts' candles can be read and
@@ -1674,7 +1687,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
     hours (pair_features.pair_hours, ending at the first of the two recorded
     closes and the two settlement times, _rows_end_ts), every hourly column
     (pair_features.snapshot_columns, which is also handed both contracts'
-    trades and the contracts at later deadlines), the pair facts
+    trades, their one-minute candles and the contracts at later deadlines),
+    the pair facts
     (pair_features.pair_columns) and what the pair paid
     (pair_features.pair_paid). Each column comes from pair_features alone;
     nothing here changes a value. A pair whose candles cannot be read is
@@ -1688,6 +1702,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
         ordered (list[_OrderedPair]): The pairs, sorted (_ordered_pairs).
         legs (_RecentlyRead): Reads each contract's candles (_read_candles).
         trades (_RecentlyRead): Reads each contract's trades (_read_trades).
+        minutes (_RecentlyRead): Reads each contract's one-minute candles
+            (_read_candles).
         later (Mapping[str, list[PotentialLeg]]): The contracts at later
             deadlines than each contract B's (_later_deadlines).
         series_categories (Mapping[str, object]): Kalshi's list of series,
@@ -1718,6 +1734,7 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
             left_out["never_open_together"] += 1
             continue
         trades_a, trades_b = trades.get(a.ticker), trades.get(b.ticker)
+        minutes_a, minutes_b = minutes.get(a.ticker), minutes.get(b.ticker)
         later_contracts = _later_contracts(later.get(b.ticker, []), legs)
         # Every hourly column, by its one definition; hours to deadline run
         # to each contract's stated deadline, never its recorded close, and
@@ -1728,6 +1745,7 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
             deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
             fee_multiplier_a=float(a.fee_multiplier), fee_multiplier_b=float(b.fee_multiplier),
             trades_a=trades_a, trades_b=trades_b,
+            minutes_a=minutes_a, minutes_b=minutes_b,
             later_contracts=later_contracts)
         # The pair facts a model may read: one event's ladder or not, the
         # days between the stated deadlines (it refuses any other order), and
@@ -1766,6 +1784,16 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
         stored.with_later += int(bool(later_contracts))
         stored.without_trades.update(
             leg.ticker for leg, read in ((a, trades_a), (b, trades_b)) if read is None)
+        stored.without_minutes.update(
+            leg.ticker for leg, read in ((a, minutes_a), (b, minutes_b)) if read is None)
+        # Hours in which a contract's one-minute candles stop short of its
+        # hourly price: some are missing, so snapshot_columns counted none of
+        # the hour's moves
+        incomplete = np.zeros(hours.shape, dtype=bool)
+        for candles, read in ((candles_a, minutes_a), (candles_b, minutes_b)):
+            if read is not None:
+                incomplete |= ~pair_features.minutes_complete(candles, read, hours)
+        stored.incomplete_minutes += int(np.count_nonzero(incomplete))
         left_out["impossible"] += int(paid is None)
     if batch:
         conn.executemany(insert_snapshot, batch)
@@ -1974,6 +2002,7 @@ def _checked_size(name: str) -> int:
 def write_pair_data(pairs: Iterable[PotentialPair],
                     candles_for: Callable[[str], list[dict] | None], *,
                     trades_for: Callable[[str], list[tuple] | None],
+                    minutes_for: Callable[[str], list[dict] | None],
                     series_categories: Mapping[str, tuple[str, tuple[str, ...]]],
                     data_through: date, out: Path,
                     provenance: Mapping[str, str | int],
@@ -2010,7 +2039,7 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     views (finish_layout), then every pair's one-hot row and the meta table,
     every key of META_KEYS. The finished file is flushed to the disk and
     renamed over out (os.replace). Only the most recently used contracts'
-    candles and trades are held (config.PAIR_DATA_LEG_CACHE_SIZE), and hourly rows are
+    candles, one-minute candles and trades are held (config.PAIR_DATA_LEG_CACHE_SIZE), and hourly rows are
     inserted config.PAIR_DATA_INSERT_BATCH_ROWS at a time. It logs one line
     when it starts, one with the peak memory (memory_use.log_peak_rss) and
     one when it ends, which also says how many contracts of the list it was
@@ -2035,6 +2064,10 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             Reads one contract's cached trades by ticker, the tuples
             market_details.load_market_trades gives; None when they are not
             known in full, which leaves that contract's net buying empty.
+        minutes_for (Callable[[str], list[dict] | None]): Keyword-only.
+            Reads one contract's cached one-minute candles by ticker, the
+            dicts historical.fetch_candlesticks stores for them; None when
+            they are not known, which leaves its volatilities empty.
         series_categories (Mapping[str, tuple[str, tuple[str, ...]]]):
             historical.load_series_categories' mapping, series ticker to
             (category, tags), "" for no category.
@@ -2061,8 +2094,8 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             a sound database: before anything is written, two different
             records of one contract, or a contract's open, close or
             settlement time after the end of data_through's UTC day; during
-            the build, candles_for or trades_for giving something other than
-            a list or None, a series' entry in series_categories that is
+            the build, candles_for, trades_for or minutes_for giving something
+            other than a list or None, a series' entry in series_categories that is
             not (category, tags), or fewer pairs stored than min_pairs
             (TooFewPairsError, a PairDataError); or
             if a "-journal", "-wal" or "-shm" file
@@ -2120,8 +2153,11 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         create_tables(conn)
         stored = _write_pairs(
             conn, ordered,
-            _RecentlyRead(functools.partial(_read_candles, candles_for), cache_size),
+            _RecentlyRead(functools.partial(_read_candles, "candles_for", candles_for),
+                          cache_size),
             _RecentlyRead(functools.partial(_read_trades, trades_for), cache_size),
+            _RecentlyRead(functools.partial(_read_candles, "minutes_for", minutes_for),
+                          cache_size),
             _later_deadlines(ordered, data_through), series_categories, left_out)
         conn.commit()
         # Every pair is written, so the count is final: a build that lost
@@ -2184,10 +2220,13 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         "%.1f s, peak memory %s; %d stored in the other order from the raw list; set "
         "aside: %s; contracts of the list whose recorded close is later than their "
         "settlement (no row of their pairs is from after it): %d; contracts whose trades "
-        "are not known in full (their net buying is empty): %d; pairs with a contract at a "
+        "are not known in full (their net buying is empty): %d; contracts with no one-minute "
+        "prices (their volatilities are empty): %d; hourly rows whose one-minute prices "
+        "are incomplete (that hour's moves are not known): %d; pairs with a contract at a "
         "later deadline to compare with: %d", target, summary.pairs,
         summary.contracts, summary.rows, size_bytes / _BYTES_PER_MIB, seconds,
         "not reported" if peak is None else f"{peak:.0f} MiB", summary.reordered,
         ", ".join(f"{key.replace('_', ' ')} {count}" for key, count in left_out.items()),
-        late_closes, len(stored.without_trades), stored.with_later)
+        late_closes, len(stored.without_trades), len(stored.without_minutes),
+        stored.incomplete_minutes, stored.with_later)
     return summary

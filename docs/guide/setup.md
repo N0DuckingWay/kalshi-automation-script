@@ -144,6 +144,7 @@ backtest_cache/
   live_days/                      recently settled markets, by day settled
   open_day/                       today's settled markets, from the hourly data pull
   candlesticks_v3/                hourly prices, one file per market
+  candlesticks_1m_v1/             one-minute prices, for the pair database only
   trades/                         every trade of each pair market
   market_details.jsonl.gz         each pair market's times, strikes and rules text
   event_titles_v2.json            event titles
