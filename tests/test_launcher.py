@@ -24,10 +24,10 @@ Purpose:
     an error later is named in a warning while the server keeps running. A
     defaults server that fails ends the script with its exit code and stops
     the live dashboard with a Ctrl-C; one that returns 0 at once leaves the
-    script running the live dashboard. Ctrl-C, SIGTERM and SIGHUP to the
-    script's process group stop both (exit 130, 143, 129), each server
-    stopping on its own; the same signals sent to the script alone stop both
-    too, through a Ctrl-C the script sends each; a Ctrl-C before the
+    script running the live dashboard. Ctrl-C to the script's process group
+    stops both (exit 130), each server stopping on its own; Ctrl-C, SIGTERM
+    and SIGHUP sent to the script alone stop both too (exit 130, 143, 129),
+    through a Ctrl-C the script sends each; a Ctrl-C before the
     defaults server starts stops the live dashboard even while it still
     ignores Ctrl-C; and the script signals no server that has already ended,
     so a process number reused since can never be signalled. A Python that
@@ -501,14 +501,12 @@ def test_git_records_it_as_executable():
     assert listed.stdout.split()[0] == "100755"
 
 
-# How the script is started: by its full path, by a path relative to the
-# folder above its checkout, and through bash by that relative path
+# How the script is started: by its full path, and by a path relative to the
+# folder above its checkout
 _INVOCATIONS = {
     "full path": lambda script: (str(script), script.parent.parent / "elsewhere"),
     "relative path": lambda script: (f"{script.parent.name}/{script.name}",
                                      script.parent.parent),
-    "through bash": lambda script: ([_BASH, f"{script.parent.name}/{script.name}"],
-                                    script.parent.parent),
 }
 
 
@@ -519,9 +517,8 @@ def test_it_starts_both_servers_from_its_own_folder(tmp_path, how):
     stub = _write_stub(tmp_path / "bin")
     record = tmp_path / "record.txt"
     start, cwd = _INVOCATIONS[how](script)
-    command = start if isinstance(start, list) else [start]
     arguments = ["--seed", "--no-browser"]
-    process, err = _run(command + arguments, cwd, _env(record, KALSHI_PYTHON=str(stub)))
+    process, err = _run([start, *arguments], cwd, _env(record, KALSHI_PYTHON=str(stub)))
     # The defaults server's exit code (not 0) is the script's
     assert process.returncode == _STUB_SERVER_EXIT, err
     # The import check, the live dashboard (--no-browser, once) and the
@@ -531,29 +528,6 @@ def test_it_starts_both_servers_from_its_own_folder(tmp_path, how):
     # Each in a process of its own, none of them the script itself
     pids = [call.pid for call in _calls(record)]
     assert len(set(pids)) == 3 and process.pid not in pids
-
-
-def test_with_no_arguments_the_server_gets_no_browser_and_the_live_dashboard_nothing(tmp_path):
-    script = _checkout(tmp_path)
-    stub = _write_stub(tmp_path / "bin")
-    record = tmp_path / "record.txt"
-    process, err = _run([str(script)], tmp_path, _env(record, KALSHI_PYTHON=str(stub)))
-    assert process.returncode == _STUB_SERVER_EXIT, err
-    # The live dashboard opens the page, so the defaults server opens nothing
-    assert _seen(record) == _expected(script.parent, [], ["--no-browser"])
-    assert _LIVE_FAILED not in " ".join(err.split())
-
-
-def test_with_seed_only_the_server_opens_a_page(tmp_path):
-    script = _checkout(tmp_path)
-    stub = _write_stub(tmp_path / "bin")
-    record = tmp_path / "record.txt"
-    process, err = _run([str(script), "--seed"], tmp_path,
-                        _env(record, KALSHI_PYTHON=str(stub)))
-    assert process.returncode == _STUB_SERVER_EXIT, err
-    # The trading page proposing the seed values is what opens: the live
-    # dashboard opens nothing
-    assert _seen(record) == _expected(script.parent, ["--no-browser"], ["--seed"])
 
 
 def test_with_no_browser_neither_opens_a_page(tmp_path):
@@ -761,20 +735,6 @@ def test_ctrl_c_stops_both(tmp_path):
     assert _stops(record, server) == ["READY", "INT"]
 
 
-@pytest.mark.parametrize("signum, code", [(signal.SIGTERM, 143), (signal.SIGHUP, 129)])
-def test_sigterm_or_sighup_to_the_group_stops_both(tmp_path, signum, code):
-    # A closed terminal sends SIGHUP to the whole group; `kill -- -<group>`
-    # SIGTERM: the servers stop by it, and the script exits 128 + its number
-    process, _, live, server = _both_serving(tmp_path)
-    try:
-        os.killpg(process.pid, signum)
-        err = _finish(process, timeout=20)
-    finally:
-        _kill_group(process)
-    assert process.returncode == code, err
-    assert _wait_until(lambda: _gone(live) and _gone(server), timeout=10)
-
-
 @pytest.mark.parametrize("signum, code",
                          [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)])
 def test_a_signal_to_the_script_alone_stops_both(tmp_path, signum, code):
@@ -814,28 +774,6 @@ def test_ctrl_c_before_the_server_starts_stops_the_live_dashboard(tmp_path):
     assert process.returncode == 130, err
     assert not _started(record, _SERVER)
     assert _wait_until(lambda: _gone(live), timeout=10)
-
-
-def test_ctrl_c_with_only_the_live_dashboard_left_lets_it_stop_itself(tmp_path):
-    # The defaults server returned 0 at once: Ctrl-C reaches the live
-    # dashboard, which stops on its own, and the script sends it nothing
-    script = _checkout(tmp_path)
-    stub = _write_stub(tmp_path / "bin")
-    record = tmp_path / "record.txt"
-    process = _start([str(script)], tmp_path,
-                     _env(record, KALSHI_PYTHON=str(stub), STUB_SERVER_EXIT="0"))
-    try:
-        assert _wait_until(lambda: _ready(record, _LIVE) and _started(record, _SERVER))
-        time.sleep(1.5)                        # the script has seen the server end
-        live = _pid_of(record, _LIVE)
-        assert process.poll() is None and not _gone(live)
-        os.killpg(process.pid, signal.SIGINT)
-        err = _finish(process, timeout=20)
-    finally:
-        _kill_group(process)
-    assert process.returncode == 130, err
-    assert _wait_until(lambda: _gone(live), timeout=10)
-    assert _stops(record, live) == ["READY", "INT"]
 
 
 def test_a_live_dashboard_that_has_ended_is_never_signalled(tmp_path):

@@ -2924,11 +2924,10 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
 
     The summary block reports the PRIMARY point of the sweep — the run at the
     effective interval discount, the primary spread band and the run's own
-    per-trade size cap — so a default run's summary block reads exactly as
-    the plain run_backtest() path's did. The other swept discounts and bands
-    exist for the dashboard (its page-wide filter bar, whose k select the
-    Interval Discount section follows, its scenario explorer and k-hat
-    breakdown) and the calibration report; the tier-floors-off family is read
+    per-trade size cap. The other swept discounts and bands exist for the
+    dashboard (its page-wide filter bar, whose k select the Interval Discount
+    section follows, its scenario explorer and k-hat breakdown) and the
+    calibration report; the tier-floors-off family is read
     by the dashboard's filter bar, k-hat breakdown and scenario explorer
     (their Tier floors choice), carried to generate_dashboard on the sweep;
     and the lazily simulated size caps (result.cap_sweep, and the

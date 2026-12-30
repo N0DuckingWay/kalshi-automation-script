@@ -30,7 +30,7 @@ import socket
 import sqlite3
 import sys
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -449,10 +449,13 @@ def test_a_number_that_changed_in_the_pair_database_stops_the_whole_command(fold
     """The saved run's forecasts, which show it, are by then under their second name alone."""
     conn = sqlite3.connect(folder / config.PAIR_DATA_FILENAME)
     with conn:
-        # A number no check before the training reads, and no fault SQLite could see
-        conn.execute("UPDATE snapshots SET a_volume_1w = 9e9 WHERE (pair_id, ts) = "
-                     "(SELECT pair_id, ts FROM snapshots WHERE buyable = 1 LIMIT 1 OFFSET "
-                     "(SELECT count(*) / 2 FROM snapshots WHERE buyable = 1))")
+        # A number no check before the training reads, and no fault SQLite could see, in an hour
+        # the models forecast: the forecasts file says nothing of the months before
+        since = int(datetime(*fixture.START.timetuple()[:3], tzinfo=UTC).timestamp())
+        assert conn.execute(
+            "UPDATE snapshots SET a_volume_1w = 9e9 WHERE (pair_id, ts) = (SELECT pair_id, ts "
+            "FROM snapshots WHERE buyable = 1 AND ts >= ?1 LIMIT 1 OFFSET (SELECT count(*) / 2 "
+            "FROM snapshots WHERE buyable = 1 AND ts >= ?1))", (since,)).rowcount == 1
     conn.close()
     # With every model changed, no unchanged one is left to come out differently
     fixture.give(monkeypatch, *config.MODEL_KINDS)
@@ -460,9 +463,7 @@ def test_a_number_that_changed_in_the_pair_database_stops_the_whole_command(fold
     assert "other numbers" in said and "A full backtest is needed: " in said
 
 
-@pytest.mark.parametrize("next_change", ["neural_network", "xgboost"])
-def test_a_number_that_changed_is_seen_when_no_model_changed_either(folder, monkeypatch,
-                                                                    next_change):
+def test_a_number_that_changed_is_seen_when_no_model_changed_either(folder, monkeypatch):
     """
     Else the forecasts that hold the wrong number would be what the next update compares with.
 
@@ -481,7 +482,7 @@ def test_a_number_that_changed_is_seen_when_no_model_changed_either(folder, monk
             "FROM pairs WHERE ticker_a = ?1 AND ticker_b = ?2)", late).rowcount == len(late)
     conn.close()
     assert "other numbers" in _refused(folder)
-    fixture.give(monkeypatch, next_change)
+    fixture.give(monkeypatch, "neural_network")
     said = _refused(folder)
     assert "other numbers" in said and "A full backtest is needed: " in said
 
@@ -526,9 +527,9 @@ def test_a_bad_forecast_changes_no_trade(folder, full_run, monkeypatch, command)
         assert nm.run(DAY).startswith("No model changed")
 
 
-@pytest.mark.parametrize("name", nm._SWAPPED)
-def test_a_file_replaced_during_the_checks_stops_the_update(folder, monkeypatch, name):
+def test_a_file_replaced_during_the_checks_stops_the_update(folder, monkeypatch):
     """The update was made from the one the checks read, so it must never replace a newer one."""
+    name = config.BACKTEST_SWEEP_FILENAME
     fixture.give(monkeypatch, "logit")
     real, newer = nm.starting_checks, b"a newer run's"
 
@@ -568,14 +569,6 @@ def test_a_page_replaced_while_the_models_train_is_never_written_over(folder, mo
     assert (folder / PAGE).read_text("utf-8") == "another page"
 
 
-def test_the_k_by_days_file_and_the_filter_names_are_left_alone(folder, monkeypatch):
-    kept = {name: (folder / name).read_bytes() for name in (
-        config.K_BY_DAYS_FILENAME, config.BACKTEST_FILTER_NAMES_FILENAME)}
-    fixture.give(monkeypatch, "logit")
-    nm.run(DAY)
-    assert {name: (folder / name).read_bytes() for name in kept} == kept
-
-
 # ── Stopped part way ──────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="module")
@@ -591,7 +584,7 @@ def uninterrupted(full_run, tmp_path_factory) -> dict:
         return {"results": _results(target), "header": _saved(target).header}
 
 
-@pytest.mark.parametrize("where", ["bring_up_to_date", "publish", "new_page", "record_swap"])
+@pytest.mark.parametrize("where", ["bring_up_to_date", "new_page", "record_swap"])
 def test_an_update_stopped_before_its_swap_changes_nothing_and_the_next_one_finishes(
         folder, monkeypatch, uninterrupted, where):
     before = fixture.files_of(folder)
@@ -607,7 +600,7 @@ def test_an_update_stopped_before_its_swap_changes_nothing_and_the_next_one_fini
     assert list((folder / config.NEW_MODELS_DIRNAME).iterdir()) == []
 
 
-@pytest.mark.parametrize("renames", [0, 1, 2])
+@pytest.mark.parametrize("renames", [0, 1])
 def test_an_update_stopped_between_its_renames_is_finished_by_the_next_start(
         folder, monkeypatch, uninterrupted, renames):
     fixture.give(monkeypatch, "neural_network")

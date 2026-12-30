@@ -132,7 +132,7 @@ After a successful run, the scheduler can start `data_pull.py`, which saves newl
 - **A download holding under 90% of an earlier copy's markets is refused** (`DATA_PULL_MIN_KEPT_SHARE`). It is a bad reply, not news.
 - **It looks back at most 3 finished days.** A longer gap is left to the next backtest.
 
-Exit 0 covers a finished pull and every planned stop: turned off, combo markets on, another pull going, a live run going, or out of time. `kalshi_data_pull.log` says which. Exit 1 is an error. `python3 -m kalshi_betting.data_pull --ignore-setting` runs one pull by hand.
+Exit 0 covers a finished pull and every planned stop: turned off, another pull going, a live run going, or out of time. `kalshi_data_pull.log` says which. Exit 1 is an error. `python3 -m kalshi_betting.data_pull --ignore-setting` runs one pull by hand.
 
 ### Changing the setting
 

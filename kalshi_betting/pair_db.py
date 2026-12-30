@@ -24,9 +24,9 @@ Purpose:
 
     The layout is made in two steps, create_tables (the tables whose columns
     are fixed) and then finish_layout (the one-hot table, the time index and
-    both views); create_layout runs both in one transaction. open_read_only
-    opens a database for reading, refusing (PairDataError) a file that is
-    not a pair database of this format. The test database
+    both views). open_read_only opens a database for reading, refusing
+    (PairDataError) a file that is not a pair database of this format. The
+    test database
     (tests/pair_data_fixture.py) is built through the two steps, and the
     tests open it with open_read_only. write_pair_data writes a whole
     database from a list of potential pairs (PotentialPair, two PotentialLeg
@@ -207,8 +207,7 @@ META_KEYS: dict[str, str] = {
     "corpus_records": ("How many settled contracts the pairs were looked for in (that "
                        "file's, or a list's when no file was read): every contract with "
                        "a yes or no result that settled from the start date on, one "
-                       "record per ticker, combo markets left out while "
-                       "config.INCLUDE_MVE_MARKETS is off, less those whose own title "
+                       "record per ticker, combo markets left out, less those whose own title "
                        "or outcome label already rules out every pair."),
     "eligible_records": ("How many of those contracts are worded as a cumulative "
                          "deadline that names a date ('by <date>'), the wording test: "
@@ -386,7 +385,7 @@ def _number_check(name: str, *, kind: str, may_be_empty: bool) -> str:
 
 def _checked_onehot(onehot: Iterable[OnehotColumn]) -> tuple[OnehotColumn, ...]:
     """
-    Check the one-hot columns create_layout is to make, before any SQL is built.
+    Check the one-hot columns finish_layout is to make, before any SQL is built.
 
     Args:
         onehot (Iterable[OnehotColumn]): The one-hot columns, in table order.
@@ -481,7 +480,7 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
     runs it); the second makes pair_onehot, whose columns are the one-hot
     columns, the snapshots_ts index and both views (finish_layout runs it),
     so a writer can learn the one-hot columns from the pairs it stored and
-    build the index after the hourly rows are in. create_layout runs both.
+    build the index after the hourly rows are in.
 
     Beyond the keys, the tables' CHECK constraints refuse these rows: a
     contract's result other than 'yes' or 'no', a resolved_yes that
@@ -721,43 +720,6 @@ def finish_layout(conn: sqlite3.Connection, onehot: Iterable[OnehotColumn]) -> N
     _refuse_too_many_columns(conn, names)
     _tables, finish = _layout_statements(names)
     _run_layout(conn, finish, columns, "finish_layout")
-
-
-def create_layout(conn: sqlite3.Connection, onehot: Iterable[OnehotColumn]) -> None:
-    """
-    Make every table, the index and both views of a pair database, and list
-    the one-hot columns in onehot_columns: create_tables and finish_layout
-    together, in one transaction.
-
-    It runs exactly the statements of the two steps (the layout is written
-    once, in _layout_statements), for a caller that knows its one-hot
-    columns from the start; the test database and write_pair_data use the
-    two steps themselves, and tests/test_pair_db.py checks that both ways
-    make the same layout. It writes no meta row and no pair; the caller
-    writes those, and must write one pair_onehot row for every pair (see the
-    module's Notes). It runs as one transaction, committed at the end, so on
-    an ordinary connection a failure leaves the database as it was.
-
-    Args:
-        conn (sqlite3.Connection): A writable connection to an empty
-            database, with no transaction open.
-        onehot (Iterable[OnehotColumn]): The one-hot columns, in the order
-            pair_onehot and the modelling view list them; empty for none.
-
-    Raises:
-        ValueError: If a one-hot column fails the checks of _checked_onehot
-            (its name, kind, leg or label), checked before any SQL runs, or a
-            transaction is already open on conn.
-        PairDataError: If the one-hot columns would make a view wider than
-            SQLite allows (_refuse_too_many_columns), checked before any SQL runs.
-        sqlite3.Error: If SQLite refuses a statement, for example because a
-            table already exists.
-    """
-    columns = _checked_onehot(onehot)
-    names = tuple(column.name for column in columns)
-    _refuse_too_many_columns(conn, names)
-    tables, finish = _layout_statements(names)
-    _run_layout(conn, tables + finish, columns, "create_layout")
 
 
 def _refuse_unsafe_file(target: Path, resolved: Path) -> None:

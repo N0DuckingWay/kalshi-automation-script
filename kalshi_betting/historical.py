@@ -29,16 +29,16 @@ Dependencies:
     event_fee_override (the one reading of an event's fee multiplier
     override, so load_event_fee_overrides reads one as live ingest does); and
     PROJECT_ROOT plus a dozen-plus tuning constants
-    (MARKET_PAGE_SIZE, MVE_TITLE_LOOKUP_MAX_PAGES, SETTLED_FETCH_MAX_WORKERS,
-    SETTLED_FETCH_CHUNK_RECORDS, ARCHIVE_MAX_BARREN_PAGES,
-    ARCHIVE_FIRST_CREATED_DATE, EVENT_COMPETITION_MAX_LOOKUPS,
+    (MARKET_PAGE_SIZE, SETTLED_FETCH_MAX_WORKERS, SETTLED_FETCH_CHUNK_RECORDS,
+    ARCHIVE_MAX_BARREN_PAGES, ARCHIVE_FIRST_CREATED_DATE,
+    EVENT_COMPETITION_MAX_LOOKUPS,
     EVENT_TITLE_FALLBACK_MAX_LOOKUPS, EVENT_TITLE_FALLBACK_MAX_WORKERS,
     EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS,
     EVENT_TITLE_LISTING_MAX_BARREN_PAGES, MVE_SERIES_FAMILY_PREFIX,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES, MINUTE_CANDLE_PERIOD_MINUTES,
     CANDLESTICK_MAX_CANDLES_PER_REQUEST, CANDLE_NO_ASK_CEILING,
     RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS, MARKET_DETAILS_PAGE_SIZE,
-    SCANNER_MAX_PAGES, INCLUDE_MVE_MARKETS, PROD_URL, PRICE_EPSILON) from config.py. Exports
+    SCANNER_MAX_PAGES, PROD_URL, PRICE_EPSILON) from config.py. Exports
     build_historical_client() and build_prod_live_client(), both called by
     backtest.py (NOT backtester.py, which never builds its own clients;
     build_prod_live_client() also by depth_model.py, market_details.py and
@@ -122,14 +122,14 @@ Notes:
     to the original sequential walks if the API drifts. See
     fetch_all_settled_markets for the full contract.
 
-    Day-slice files come in two interchangeable formats: the legacy single
-    gzipped JSON document written by _day_store_save, and the streamed
-    "jsonl-v1" line format written by _DayStreamWriter (which is what the
-    fetch workers use, so no worker ever holds a whole UTC day — millions of
-    records at 2026-08 volumes — in memory). _day_store_iter reads both (and
-    _day_store_load is its all-or-nothing list form); see the day-store
-    section for the routing rule. The live frontier (current, partial) day is
-    never saved as a finished day; it streams through a sink that keeps only the
+    Day-slice files hold one JSON value per line, gzipped (the "jsonl-v1"
+    format): the first line is the meta block and every later line one market.
+    _DayStreamWriter writes them as the records arrive, so no worker ever
+    holds a whole UTC day (millions of records at 2026-08 volumes) in memory,
+    and _day_store_iter reads them back (_day_store_load is its all-or-nothing
+    list form); see the day-store section. The live frontier (current,
+    partial) day is never saved as a finished day; it streams through a sink
+    that keeps only the
     caller's prefilter-passing records as each batch arrives and spools them
     to an anonymous temporary file (_fetch_live_phase, _FrontierSpool), so
     neither the partial day nor its prefilter-passing subset — which on the
@@ -228,13 +228,11 @@ from .config import (
     EVENT_TITLE_FALLBACK_MAX_WORKERS,
     EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS,
     EVENT_TITLE_LISTING_MAX_BARREN_PAGES,
-    INCLUDE_MVE_MARKETS,
     MARKET_DETAILS_PAGE_SIZE,
     MARKET_PAGE_SIZE,
     MINUTE_CANDLE_CACHE_FIELDS_VERSION,
     MINUTE_CANDLE_PERIOD_MINUTES,
     MVE_SERIES_FAMILY_PREFIX,
-    MVE_TITLE_LOOKUP_MAX_PAGES,
     PRICE_EPSILON,
     PROD_URL,
     PROJECT_ROOT,
@@ -249,7 +247,7 @@ from .scanner import EVENT_FEE_OVERRIDE_UNKNOWN, event_fee_override, event_serie
 # tens of millions of compact market dicts per full-history fetch. orjson is an
 # optional extra (`pip install -e ".[perf]"`) and emits plain JSON, so slices
 # written with it are readable by the stdlib fallback and vice versa — existing
-# caches never need refetching over this. See _day_store_save/_day_store_load.
+# caches never need refetching over this. See _DayStreamWriter/_day_store_iter.
 try:
     import orjson
 
@@ -1653,12 +1651,11 @@ def _load_or_build_event_titles(
     fetch the title mapping separately via the events endpoint.
 
     Two-tier resolution to keep API calls bounded:
-      1. Bulk pull events (settled, closed, open) and — only when
-         INCLUDE_MVE_MARKETS is True — their multivariate counterparts.
-         For most backtests this covers nearly every non-combo event_ticker in
-         a few hundred paginated calls.
+      1. Bulk pull events (settled, closed, open). For most backtests this
+         covers nearly every non-combo event_ticker in a few hundred paginated
+         calls.
       2. For any tickers still unresolved (very old archived events that have aged
-         out of the bulk listings, and combo events), fall back to per-ticker
+         out of the bulk listings, and any combo event), fall back to per-ticker
          get_event() calls — run in parallel, paced per worker by
          EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS, and capped at
          EVENT_TITLE_FALLBACK_MAX_LOOKUPS, since each costs a round trip and
@@ -1724,8 +1721,7 @@ def _load_or_build_event_titles(
             event_tickers, read from the MERGED view — this run's answers
             layered over the accumulator. Tickers that could not be resolved
             anywhere, and deferred tickers the accumulator holds no title for,
-            map to "". Caller treats those markets as ungrouped (effectively
-            MVE-excluded).
+            map to "". The caller groups those markets by their own title alone.
 
             It used to return this run's resolution ALONE, which under
             --no-cache handed back the "" poison pill for every ticker the
@@ -1762,9 +1758,10 @@ def _load_or_build_event_titles(
     remaining = (sum(1 for tkr in event_tickers if tkr not in disk_titles)
                  if use_cache else len(event_tickers))
 
-    # Bulk pull non-MVE events across all statuses. Each get_events call returns
-    # up to 200 events; pagination continues until cursor is empty or all misses
-    # are resolved (whichever comes first).
+    # Bulk pull events across all statuses (Kalshi leaves combo events out of
+    # this listing). Each get_events call returns up to 200 events; pagination
+    # continues until cursor is empty or all misses are resolved (whichever
+    # comes first).
     #
     # Raw-response call: the modeled get_events deserializes into EventData,
     # whose `category` field the pinned SDK types as a REQUIRED string. The live
@@ -1820,56 +1817,8 @@ def _load_or_build_event_titles(
             if not cursor or not remaining:
                 break
 
-    # Bulk pull multivariate events — these are excluded from get_events by API
-    # design. The MVE listing is effectively unbounded (hundreds of thousands of
-    # auto-generated collection events), so this loop is capped at
-    # MVE_TITLE_LOOKUP_MAX_PAGES; tickers not found by then fall through to the
-    # bounded per-ticker lookup below instead of paging for hours.
-    # Raw-response for the same nullable-category reason as above.
-    # Only worth paging when MVE markets can be in the wanted set at all —
-    # with INCLUDE_MVE_MARKETS off every market fetch excluded them upstream.
-    if remaining and INCLUDE_MVE_MARKETS:
-        cursor = None
-        barren = 0
-        for page_no in range(1, MVE_TITLE_LOOKUP_MAX_PAGES + 1):
-            # Same events-listing page cap as the status-listing loop above.
-            kwargs = {"limit": MARKET_PAGE_SIZE}
-            if cursor:
-                kwargs["cursor"] = cursor
-            data = api_call_with_retry(
-                fetch_json_page,
-                live_client.get_multivariate_events_without_preload_content,
-                **kwargs,
-            )
-            resolved_here = 0
-            for ev in data.get("events") or []:
-                tkr = ev.get("event_ticker")
-                if tkr in event_tickers and _unresolved(tkr):
-                    title = ev.get("title") or ""
-                    fresh[tkr] = title
-                    by_listing += bool(title)
-                    remaining -= 1
-                    resolved_here += 1
-            if page_no % 100 == 0:
-                logging.info("Event titles [MVE listing]: %d/%d pages scanned, "
-                             "%d/%d still unresolved", page_no,
-                             MVE_TITLE_LOOKUP_MAX_PAGES, remaining, total_missing)
-            # Same productivity bail-out as the status listings above; the MVE
-            # listing is the most unbounded of the three.
-            barren = 0 if resolved_here else barren + 1
-            if barren >= EVENT_TITLE_LISTING_MAX_BARREN_PAGES:
-                logging.info(
-                    "Event titles [MVE listing]: no new titles in %d consecutive "
-                    "pages after %d scanned — moving on with %d/%d unresolved",
-                    barren, page_no, remaining, total_missing,
-                )
-                break
-            cursor = data.get("cursor")
-            if not cursor or not remaining:
-                break
-
-    # Per-ticker fallback for events that aren't in the bulk listings (or fell
-    # past the MVE page cap). Uses a raw signed GET because the modeled
+    # Per-ticker fallback for events that aren't in the bulk listings. Uses a
+    # raw signed GET because the modeled
     # get_event embeds nested Market models the pinned SDK can no longer
     # deserialize (see module Notes). A failed lookup is recorded as "" (a
     # genuine answer) so it is not retried on every backtest run.
@@ -2193,30 +2142,6 @@ def _pb_varint(value: int) -> bytes:
             return bytes(out)
 
 
-def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
-    """
-    Decode a protobuf varint from buf starting at pos.
-
-    Args:
-        buf (bytes): Buffer containing the varint.
-        pos (int): Offset of the varint's first byte.
-
-    Returns:
-        tuple[int, int]: (decoded value, offset just past the varint).
-
-    Raises:
-        IndexError: If the varint runs past the end of buf.
-    """
-    value = shift = 0
-    while True:
-        byte = buf[pos]
-        value |= (byte & 0x7F) << shift
-        pos += 1
-        if not (byte & 0x80):
-            return value, pos
-        shift += 7
-
-
 def _encode_archive_cursor(seconds: int, nanos: int, ticker: str) -> str:
     """
     Build an archive pagination cursor for a (created_time, ticker) position.
@@ -2241,49 +2166,6 @@ def _encode_archive_cursor(seconds: int, nanos: int, ticker: str) -> str:
     msg = (b"\x0a" + _pb_varint(len(ts_msg)) + ts_msg
            + b"\x12" + _pb_varint(len(tkr)) + tkr)
     return base64.urlsafe_b64encode(msg).decode().rstrip("=")
-
-
-def _decode_archive_cursor(cursor: str) -> tuple[int, int, str] | None:
-    """
-    Decode an archive pagination cursor into its keyset position.
-
-    Args:
-        cursor (str): Cursor string returned by /historical/markets.
-
-    Returns:
-        tuple[int, int, str] | None: (created_time seconds, nanos, ticker),
-            or None if the cursor doesn't parse as the expected protobuf.
-    """
-    try:
-        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
-        pos = 0
-        seconds = nanos = 0
-        ticker = ""
-        while pos < len(raw):
-            tag, pos = _pb_read_varint(raw, pos)
-            field, wire_type = tag >> 3, tag & 7
-            if wire_type == 2:  # length-delimited
-                length, pos = _pb_read_varint(raw, pos)
-                payload = raw[pos:pos + length]
-                pos += length
-                if field == 1:  # nested Timestamp
-                    sub = 0
-                    while sub < len(payload):
-                        sub_tag, sub = _pb_read_varint(payload, sub)
-                        sub_val, sub = _pb_read_varint(payload, sub)
-                        if sub_tag >> 3 == 1:
-                            seconds = sub_val
-                        elif sub_tag >> 3 == 2:
-                            nanos = sub_val
-                elif field == 2:
-                    ticker = payload.decode()
-            elif wire_type == 0:
-                _, pos = _pb_read_varint(raw, pos)
-            else:
-                return None
-        return seconds, nanos, ticker
-    except (ValueError, IndexError, UnicodeDecodeError):
-        return None
 
 
 class _FetchProgress:
@@ -2383,23 +2265,18 @@ def _format_duration(seconds: float) -> str:
 
 # ─── Day-slice disk store ─────────────────────────────────────────────────────
 
-# Day slices exist in TWO on-disk formats, both first-class and both readable:
-#
-#   legacy dict  — one gzipped JSON document {"meta": {...}, "markets": [...]}.
-#                  Written by _day_store_save. Hundreds of MB of these already
-#                  sit in backtest_cache/, so they must keep loading forever.
-#   "jsonl-v1"   — gzipped JSON Lines: line 1 is {"meta": {..., "format":
-#                  "jsonl-v1"}}, every later line is ONE compact market dict.
-#                  Written incrementally by _DayStreamWriter so a fetch worker
-#                  never holds a whole UTC day (millions of records) in RAM.
+# A day slice is a gzipped JSON Lines file, in the format named "jsonl-v1":
+# line 1 is {"meta": {..., "format": "jsonl-v1"}}, every later line is ONE
+# compact market dict. _DayStreamWriter writes it record by record, so a fetch
+# worker never holds a whole UTC day (millions of records) in RAM. A day with
+# no markets is the meta line alone.
 #
 # The tag lives inside the meta block, which is otherwise pass-through, so an
 # expect_meta identity check is unaffected by its presence.
 #
-# Since SS-1 the assembled settled-market cache (settled_markets_*.jsonl.gz,
-# see fetch_all_settled_markets) is written in the same "jsonl-v1" framing by
-# the same writer and read by the same reader, _day_store_iter; only its meta
-# block differs.
+# The assembled settled-market cache (settled_markets_*.jsonl.gz, see
+# fetch_all_settled_markets) is written in the same format by the same writer
+# and read by the same reader, _day_store_iter; only its meta block differs.
 _SLICE_FORMAT_JSONL = "jsonl-v1"
 
 # What reading a gzipped slice can raise when the FILE is at fault, as opposed
@@ -2483,7 +2360,7 @@ def _slice_dumps(obj) -> bytes:
 
 def _slice_loads(raw: bytes):
     """
-    Parse one day-slice JSON document (a whole legacy payload, or one JSONL line).
+    Parse one line of a day slice: its meta line, or one market.
 
     Args:
         raw (bytes): UTF-8 JSON bytes.
@@ -2624,19 +2501,16 @@ def _day_store_iter(
     The single reader of the on-disk slice format, shared by _day_store_load
     (which gathers it into a list, all or nothing), by _DaySliceStream (the
     lazy per-phase view fetch_all_settled_markets assembles from) and by
-    SettledCorpus (the assembled cache). Reads BOTH formats (see the format
-    note above): the legacy single JSON document and the streamed "jsonl-v1"
-    line format. Routing is done on file CONTENT, never on whether a
-    whole-file parse succeeds — an empty "jsonl-v1" day is a lone meta line,
-    which parses perfectly well as a JSON document, so a "did json.loads
-    work?" test would misclassify it as legacy and silently report every
-    empty day as having no meta match.
+    SettledCorpus (the assembled cache).
 
-    The JSONL path parses and yields one line at a time, so neither a
+    The first line must be the meta line: a JSON object with no "markets" key.
+    A first line that also holds the records under "markets" is not a file
+    these writers make, and is refused like any other unreadable file, so the
+    day is downloaded again.
+
+    It parses and yields one line at a time, so neither a
     multi-million-record day nor the assembled corpus is ever materialized by
-    this function; `keep` is applied per record before it is yielded. The
-    legacy path necessarily parses its whole document first (it is one JSON
-    value) and then yields from it.
+    this function; `keep` is applied per record before it is yielded.
 
     The meta block is checked before the first record is yielded. A problem
     found further in — a malformed line, a truncated or damaged stream —
@@ -2673,9 +2547,9 @@ def _day_store_iter(
 
     Raises:
         _SliceUnreadable: When the file is absent, not gzip, truncated,
-            damaged, not valid JSON, not of the expected shape (a non-object
-            record, meta block or document, or a non-list "markets"), or its
-            meta does not match `expect_meta`.
+            damaged, not valid JSON, not of the expected shape (a first line
+            that is not a meta line, or a non-object meta block or record), or
+            its meta does not match `expect_meta`.
     """
     if not path.exists():
         raise _SliceUnreadable(f"{path}: file does not exist")
@@ -2692,61 +2566,36 @@ def _day_store_iter(
             raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
         try:
             head = _slice_loads(first_line)
-        except ValueError:
-            # Not a self-contained first line. The only way our own writers
-            # produce this is a corrupt file, but a legacy slice written by
-            # some other tool could be pretty-printed across lines, so fall
-            # through to the whole-document parse below rather than
-            # declaring the file dead.
-            head = None
-        if isinstance(head, dict) and "markets" not in head:
-            # JSONL: a dict first line WITHOUT a "markets" key is the meta
-            # line (the absence of "markets" is the discriminator, and it
-            # holds for the meta-only empty-day file too).
-            _check_slice_meta(path, head.get("meta"), expect_meta)
-            _copy_meta(head.get("meta"), meta_out)
-            lines = iter(fh)
-            while True:
-                # Streaming, one record at a time: this is what keeps a
-                # multi-million-record file bounded on the read side. The
-                # read and the parse are guarded separately from `keep`, so a
-                # predicate failure is never mistaken for a damaged file.
-                try:
-                    line = next(lines)
-                except StopIteration:
-                    return
-                except _SLICE_READ_ERRORS as exc:
-                    raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
-                if not line.strip():
-                    continue
-                try:
-                    record = _slice_loads(line)
-                except ValueError as exc:
-                    raise _SliceUnreadable(f"{path}: malformed record line ({exc})") from exc
-                if not isinstance(record, dict):
-                    raise _SliceUnreadable(f"{path}: a record line is not a JSON object")
-                if keep is None or keep(record):
-                    yield record
-        try:
-            rest = fh.read()
-        except _SLICE_READ_ERRORS as exc:
-            raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
-    try:
-        payload = head if (head is not None and not rest.strip()) else _slice_loads(
-            first_line + rest
-        )
-    except ValueError as exc:
-        raise _SliceUnreadable(f"{path}: not valid JSON ({exc})") from exc
-    if not isinstance(payload, dict):
-        raise _SliceUnreadable(f"{path}: document is not a JSON object")
-    _check_slice_meta(path, payload.get("meta"), expect_meta)
-    _copy_meta(payload.get("meta"), meta_out)
-    markets = payload.get("markets") or []
-    if not isinstance(markets, list) or not all(isinstance(m, dict) for m in markets):
-        raise _SliceUnreadable(f"{path}: \"markets\" is not a list of JSON objects")
-    for m in markets:
-        if keep is None or keep(m):
-            yield m
+        except ValueError as exc:
+            raise _SliceUnreadable(f"{path}: first line is not valid JSON ({exc})") from exc
+        # The first line holds the meta block alone; one that also holds the
+        # records is no file these writers make, and reads as unreadable
+        if not isinstance(head, dict) or "markets" in head:
+            raise _SliceUnreadable(f"{path}: first line is not a header")
+        _check_slice_meta(path, head.get("meta"), expect_meta)
+        _copy_meta(head.get("meta"), meta_out)
+        lines = iter(fh)
+        while True:
+            # Streaming, one record at a time: this is what keeps a
+            # multi-million-record file bounded on the read side. The
+            # read and the parse are guarded separately from `keep`, so a
+            # predicate failure is never mistaken for a damaged file.
+            try:
+                line = next(lines)
+            except StopIteration:
+                return
+            except _SLICE_READ_ERRORS as exc:
+                raise _SliceUnreadable(f"{path}: unreadable ({exc!r})") from exc
+            if not line.strip():
+                continue
+            try:
+                record = _slice_loads(line)
+            except ValueError as exc:
+                raise _SliceUnreadable(f"{path}: malformed record line ({exc})") from exc
+            if not isinstance(record, dict):
+                raise _SliceUnreadable(f"{path}: a record line is not a JSON object")
+            if keep is None or keep(record):
+                yield record
 
 
 def _day_store_load(
@@ -2757,15 +2606,13 @@ def _day_store_load(
     """
     Load a day-slice file if it exists and its metadata matches expectations.
 
-    The all-or-nothing form of _day_store_iter (see there for both formats,
-    the content-based routing rule and the per-record `keep`): the records are
-    gathered into a list only once the whole file has been read cleanly. Any
-    malformed line, unreadable file, or meta mismatch fails the WHOLE slice
-    (returns None → the caller refetches the day); a partially decodable slice
-    is never returned, which is the same contract the single-document format
-    always had. Used by the phases' reuse prescans (with _discard_all, so
-    nothing is retained) and by direct callers; assembly streams through
-    _DaySliceStream instead.
+    The all-or-nothing form of _day_store_iter (see there for the format and
+    the per-record `keep`): the records are gathered into a list only once the
+    whole file has been read cleanly. Any malformed line, unreadable file, or
+    meta mismatch fails the WHOLE slice (returns None → the caller refetches
+    the day); a partially decodable slice is never returned. Used by the
+    phases' reuse prescans (with _discard_all, so nothing is retained) and by
+    direct callers; assembly streams through _DaySliceStream instead.
 
     Args:
         path (Path): File path from _day_store_path().
@@ -2790,42 +2637,6 @@ def _day_store_load(
         return None
 
 
-def _day_store_save(path: Path, meta: dict, markets: list[dict]) -> None:
-    """
-    Atomically persist one completed day slice in the LEGACY single-document format.
-
-    Written gzip-compressed (the settled-market history is tens of millions of
-    records; plain JSON would be ~10x larger) via a temp file + rename so an
-    interrupted run can never leave a truncated file that a later run would
-    trust.
-
-    Serialized with orjson when available, otherwise the stdlib json module.
-    Both produce plain JSON, so a slice written by one is readable by the other
-    — existing caches stay valid regardless of which is installed.
-
-    Deliberately still writes the legacy format rather than "jsonl-v1": it is
-    handed a fully-materialized list anyway, so it gains nothing from
-    streaming. It is NOT on any production path — both persisting fetch
-    workers use _DayStreamWriter, because they are exactly the callers that
-    must not hold a whole day in memory — so this is the legacy format's
-    writer of record, exercised by the tests and kept so the format both
-    writers must stay compatible with cannot rot. The legacy READ path is
-    live: hundreds of MB of legacy slices are already on disk and
-    _day_store_load still routes to them (TS-26).
-
-    Args:
-        path (Path): Destination path from _day_store_path().
-        meta (dict): Metadata block checked by _day_store_load on reuse.
-        markets (list[dict]): Compact market dicts (see _market_to_dict).
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _temporary_path(path)
-    payload = {"meta": meta, "markets": markets}
-    with gzip.open(tmp, "wb", compresslevel=1) as fh:
-        fh.write(_slice_dumps(payload))
-    tmp.replace(path)
-
-
 class _DayStreamWriter:
     """
     Incremental writer for one "jsonl-v1" file: a day slice, or the assembled cache.
@@ -2843,7 +2654,7 @@ class _DayStreamWriter:
     assembled corpus is never held in memory either; only the meta block it is
     given differs from a day slice's.
 
-    Atomicity contract is identical to _day_store_save: everything is written
+    An interrupted write leaves no file behind: everything is written
     to a temporary file of this process's own (_temporary_path) and only put
     in place by commit() or commit_unless_saved(), so the visible file is
     either absent or complete — a later run can never trust a slice that was
@@ -3031,11 +2842,11 @@ def _live_day_meta() -> dict:
     of them saved is accepted by the other.
 
     Returns:
-        dict: The keys _check_slice_meta compares. Combo markets on or off is
-            one of them, so a day saved under the other setting is
-            downloaded again.
+        dict: The keys _check_slice_meta compares. "include_mve" says the
+            day was downloaded without combo markets, so a day saved with
+            them is downloaded again.
     """
-    return {"kind": "live_settled_day", "include_mve": INCLUDE_MVE_MARKETS, "complete": True}
+    return {"kind": "live_settled_day", "include_mve": False, "complete": True}
 
 
 def _day_store_meta(lo: int, expect_meta: dict) -> dict:
@@ -3256,7 +3067,7 @@ def _archive_cursor_synthesis_ok(hist_client: Any, hist_kwargs: dict) -> bool:
 
     Args:
         hist_client (Any): Authenticated KalshiClient from build_historical_client().
-        hist_kwargs (dict): Base query params (limit, optional mve_filter).
+        hist_kwargs (dict): Base query params (limit, mve_filter).
 
     Returns:
         bool: True when cursor synthesis is verified safe to use.
@@ -3296,7 +3107,7 @@ def _fetch_archive_day(
         hist_client (Any): Authenticated KalshiClient.
         day_lo (int): Slice lower bound, epoch seconds (UTC midnight, inclusive).
         day_hi (int): Slice upper bound, epoch seconds (exclusive).
-        hist_kwargs (dict): Base query params (limit, optional mve_filter).
+        hist_kwargs (dict): Base query params (limit, mve_filter).
         progress (_FetchProgress): Shared page counter for log output.
         emit (Callable[[list[dict]], None] | None): Optional sink for chunked
             output. When given, records are handed over in batches of at most
@@ -3407,7 +3218,7 @@ def _check_archive_floor(hist_client: Any, first_ts: int, hist_kwargs: dict) -> 
     Args:
         hist_client (Any): Authenticated KalshiClient.
         first_ts (int): The first created-day the phase reads, UTC midnight.
-        hist_kwargs (dict): Base query params (limit, optional mve_filter), as
+        hist_kwargs (dict): Base query params (limit, mve_filter), as
             every archive page is asked for; the page below the first day is
             empty while the constant holds, so the limit costs nothing.
     """
@@ -3479,7 +3290,7 @@ def _fetch_archive_sequential(
         hist_client (Any): Authenticated KalshiClient.
         start_ts (int): Backtest window start, epoch seconds.
         cutoff_ts (int): Archive/live boundary from /historical/cutoff.
-        hist_kwargs (dict): Base query params (limit, optional mve_filter).
+        hist_kwargs (dict): Base query params (limit, mve_filter).
         keep (Callable[[dict], bool] | None): Optional per-record predicate
             (the caller's prefilter); None keeps every in-window binary
             record, exactly as before it existed. It never affects the walk
@@ -3586,7 +3397,7 @@ def _fetch_and_store_archive_day(
     Args:
         hist_client (Any): Authenticated KalshiClient.
         day_lo (int): UTC-midnight lower bound of the created-day to fetch.
-        hist_kwargs (dict): Base query params (limit, optional mve_filter).
+        hist_kwargs (dict): Base query params (limit, mve_filter).
         progress (_FetchProgress): Shared page counter for log output.
         expect_meta (dict): Reuse-gating keys to stamp into the slice file.
 
@@ -3664,7 +3475,7 @@ def _fetch_archive_phase(
         hist_client (Any): Authenticated KalshiClient.
         start_ts (int): Backtest window start, epoch seconds (UTC midnight).
         cutoff_ts (int): Archive/live boundary from /historical/cutoff.
-        hist_kwargs (dict): Base query params (limit, optional mve_filter).
+        hist_kwargs (dict): Base query params (limit, mve_filter).
         keep (Callable[[dict], bool] | None): Optional per-record predicate,
             applied only by the sequential fallback, per record as its pages
             arrive, so the list it holds never accumulates records the caller
@@ -3735,7 +3546,7 @@ def _fetch_archive_phase(
         expect_meta = {
             "kind": "archive_created_day",
             "cutoff_ts": cutoff_ts,
-            "include_mve": INCLUDE_MVE_MARKETS,
+            "include_mve": False,
             "complete": True,
         }
         # Only day identities are tracked here, never their records: the
@@ -3873,11 +3684,10 @@ def _fetch_live_window(
     cursor = None
     first_page = True
     while True:
-        kwargs: dict = {"status": "settled", "limit": 1000, "min_settled_ts": win_lo}
+        kwargs: dict = {"status": "settled", "limit": 1000, "min_settled_ts": win_lo,
+                        "mve_filter": "exclude"}
         if win_hi is not None:
             kwargs["max_settled_ts"] = win_hi
-        if not INCLUDE_MVE_MARKETS:
-            kwargs["mve_filter"] = "exclude"
         if cursor:
             kwargs["cursor"] = cursor
         # Raw-response call: the modeled get_markets can no longer deserialize
@@ -3974,9 +3784,8 @@ def _fetch_live_sequential(
     cursor = None
     page_no = 0
     while True:
-        kwargs: dict = {"status": "settled", "limit": 1000, "min_settled_ts": live_min_ts}
-        if not INCLUDE_MVE_MARKETS:
-            kwargs["mve_filter"] = "exclude"
+        kwargs: dict = {"status": "settled", "limit": 1000, "min_settled_ts": live_min_ts,
+                        "mve_filter": "exclude"}
         if cursor:
             kwargs["cursor"] = cursor
         # Raw-response call: the modeled get_markets can no longer deserialize
@@ -4446,7 +4255,7 @@ def _open_day_meta(day_lo: int) -> dict:
             the kind differs from _live_day_meta's, so the file can never be
             read as a finished day.
     """
-    return {"kind": "live_open_day", "include_mve": INCLUDE_MVE_MARKETS, "complete": False,
+    return {"kind": "live_open_day", "include_mve": False, "complete": False,
             "day": _day_name(day_lo)}
 
 
@@ -4513,8 +4322,8 @@ def _read_open_day(day: _OpenDay, day_lo: int,
     Returns:
         _SavedOpenDay | None: What the top-up needs. None when the whole day
             must be downloaded: there is no file, its cut is not after
-            midnight, or (with a WARNING) it is damaged, for another day or
-            combo setting, or not newest first.
+            midnight, or (with a WARNING) it is damaged, for another day,
+            saved with combo markets, or not newest first.
     """
     path = _day_store_path("open_day", day_lo)
     if not path.exists():
@@ -5000,7 +4809,7 @@ def _assembled_cache_meta(start_date: date, prefilter_tag: str | None) -> dict:
     The meta block an assembled cache file must carry to be served for a request.
 
     Every key here is part of the RESULT's identity, exactly as each component
-    of the filename is (start date, prefilter tag, the DR-57 MVE flag): the
+    of the filename is (start date, prefilter tag, the DR-57 no-combos mark): the
     filename already separates them, and repeating them in the meta block means
     a file copied or renamed onto another request's name is refused rather
     than trusted. The format tag is the one _DayStreamWriter writes.
@@ -5023,7 +4832,7 @@ def _assembled_cache_meta(start_date: date, prefilter_tag: str | None) -> dict:
         "kind": _ASSEMBLED_CACHE_KIND,
         "start_date": start_date.isoformat(),
         "prefilter_tag": prefilter_tag,
-        "include_mve": INCLUDE_MVE_MARKETS,
+        "include_mve": False,
         "format": _SLICE_FORMAT_JSONL,
     }
 
@@ -5671,7 +5480,7 @@ class SettledCorpus:
     The settled-market corpus as a disk-backed, re-iterable sequence of market dicts.
 
     What fetch_all_settled_markets returns: a view of the assembled cache file
-    settled_markets_<start_date>[_<tag>][_nomve].jsonl.gz. Every `for m in
+    settled_markets_<start_date>[_<tag>]_nomve.jsonl.gz. Every `for m in
     corpus` re-opens the file and yields its records one at a time, as fresh
     dicts, in the assembled order, so the corpus is never held in memory — the
     whole point of SS-1, where a 7-day window's eligible corpus measured
@@ -6156,40 +5965,6 @@ def _served_stale(corpus: SettledCorpus) -> SettledCorpus:
     return corpus.with_provenance(dc_replace(provenance, stale=True))
 
 
-def _first_live_settle(corpus: SettledCorpus, cutoff_ts: int) -> int | None:
-    """
-    When the newest record of an assembled cache's live part settled: the first record at or after its cutoff.
-
-    A full assembly writes its archive records first (each settled before the
-    cutoff it read), then its live records, its frontier window first (that
-    day's records, as the endpoint serves them), then whole days newest
-    first; so the first record settled at or after the cutoff belongs to
-    the frontier day — or, when that window held nothing, to an earlier day,
-    which only makes an extension read one more stored day. Walks the
-    archive part once and stops there.
-
-    Args:
-        corpus (SettledCorpus): The validated cache.
-        cutoff_ts (int): The archive cutoff it was assembled under.
-
-    Returns:
-        int | None: That record's settlement, epoch seconds (whole); None
-            when no record settled at or after the cutoff.
-    """
-    walk = iter(corpus)
-    try:
-        for m in walk:
-            settle = _iso_epoch(m.get("settlement_ts"))
-            if settle is not None and settle >= cutoff_ts:
-                return int(settle)
-        return None
-    finally:
-        # An abandoned walk: close its file now, not when it is collected
-        close = getattr(walk, "close", None)
-        if close is not None:
-            close()
-
-
 def _up_to_date_corpus(
     corpus: SettledCorpus,
     hist_client: Any,
@@ -6217,22 +5992,15 @@ def _up_to_date_corpus(
         "extended");
       * the cutoff has moved past its frontier day (markets it would need
         have migrated into the archive, which the live endpoint no longer
-        serves), moved backward, or the cache records no cutoff or assembly
-        time: None, and the caller re-assembles in full — each with an INFO
-        line giving the reason;
+        serves), moved backward, or the cache records no cutoff, frontier day
+        or assembly time: None, and the caller re-assembles in full — each
+        with an INFO line giving the reason;
       * the cutoff read, or the extension itself, fails: a WARNING naming the
         failure, and the cache is served as it was ("stale"), its provenance
         marked stale so the closing log line and the dashboard header do not
         call it today's (_served_stale).
-    A cache written before live_frontier_ts existed counts as today's when it
-    was assembled today, and otherwise is extended from the day BEFORE the
-    one it was assembled on, or from the day its newest live record settled
-    on when that is earlier (_first_live_settle, one walk of its archive
-    part): an assembly that ran across one or more UTC midnights captured
-    its frontier day only partly, and a day slice already on disk costs a
-    read, not a fetch. A meta value no datetime can hold reads as
-    unrecorded (_meta_epoch), so a damaged block costs a re-assembly, never
-    an exception.
+    A meta value no datetime can hold reads as unrecorded (_meta_epoch), so a
+    damaged block costs a re-assembly, never an exception.
 
     Args:
         corpus (SettledCorpus): The validated cache.
@@ -6263,43 +6031,21 @@ def _up_to_date_corpus(
     # Range-checked: a value no datetime can hold reads as unrecorded, so a
     # damaged meta block costs a re-assembly, never an exception
     frontier = _meta_epoch(meta.get("live_frontier_ts"))
-    assembled_lo: int | None = None
-    if frontier is not None:
-        if frontier == today_lo and not latest:
-            return corpus, "today"
-        if frontier > today_lo:
-            logging.info("Assembled cache %s says its frontier day is after today "
-                         "by this host's clock — re-assembling the window in full", name)
-            return None
-    else:
-        assembled_ts = int(assembled.timestamp())
-        assembled_lo = assembled_ts - (assembled_ts % _DAY_SECONDS)
-        if assembled_lo == today_lo and not latest:
-            return corpus, "today"
-        if assembled_lo > today_lo:
-            logging.info("Assembled cache %s says it was assembled after today by "
-                         "this host's clock — re-assembling the window in full", name)
-            return None
+    if frontier is None:
+        logging.info("Assembled cache %s records no frontier day, so it cannot be "
+                     "brought up to date — re-assembling the window in full", name)
+        return None
+    if frontier == today_lo and not latest:
+        return corpus, "today"
+    if frontier > today_lo:
+        logging.info("Assembled cache %s says its frontier day is after today "
+                     "by this host's clock — re-assembling the window in full", name)
+        return None
     old_cutoff = _meta_epoch(meta.get("archive_cutoff_ts"))
     if old_cutoff is None:
         logging.info("Assembled cache %s records no archive cutoff, so it cannot be "
                      "brought up to date — re-assembling the window in full", name)
         return None
-    if frontier is None:
-        # No frontier recorded (a cache written before the stamp existed):
-        # extend from the day before it was assembled, or from the day its
-        # newest live record settled on if that is earlier — an assembly can
-        # run across more than one UTC midnight between its live fetch and
-        # its stamp, and extending from too late a day would drop the rest
-        # of its frontier day for good
-        frontier = assembled_lo - _DAY_SECONDS
-        newest = _first_live_settle(corpus, old_cutoff)
-        if newest is not None:
-            frontier = min(frontier, newest - newest % _DAY_SECONDS)
-        if _meta_epoch(frontier) is None:
-            logging.info("Assembled cache %s records no frontier day, and none can be "
-                         "worked out from it — re-assembling the window in full", name)
-            return None
     try:
         # The one network read a decision needs
         raw = _historical_get(hist_client, f"{_API_PREFIX}/historical/cutoff")
@@ -6416,16 +6162,14 @@ def fetch_all_settled_markets(
     not un-yield records already consumed (see _DaySliceStream).
 
     The assembled result is streamed into a gzipped JSON-lines cache file
-    named settled_markets_<start_date>[_<prefilter_tag>][_nomve].jsonl.gz
+    named settled_markets_<start_date>[_<prefilter_tag>]_nomve.jsonl.gz
     (the day slices' "jsonl-v1" framing, written atomically through
     _DayStreamWriter), so subsequent backtests skip fetching entirely. Every
     component of that name is part of the result's identity, and its meta
     block repeats them (_assembled_cache_meta): the prefilter tag because a
-    filtered result is a strict subset, and the _nomve marker because
-    INCLUDE_MVE_MARKETS changes which markets are fetched at all (DR-57). Only
-    the False case (the default) is marked, so the caches built while combos
-    were read keep their unmarked names and the two kinds never share a
-    file. On use_cache=True, when the .jsonl.gz file
+    filtered result is a strict subset, and the _nomve marker because the
+    file holds no combo markets (DR-57): a file without that marker was
+    built with them, and is never read. On use_cache=True, when the .jsonl.gz file
     exists it is validated by one full streaming walk (all or nothing: any
     decode error, truncation or meta mismatch is a WARNING and a miss), and
     then brought up to date (_up_to_date_corpus): served as it is, with ZERO
@@ -6531,21 +6275,11 @@ def fetch_all_settled_markets(
     # otherwise a filtered cache could be served to an unfiltered caller (or a
     # cache built under different filter semantics silently reused).
     suffix = f"_{prefilter_tag}" if prefilter_tag else ""
-    # DR-57: INCLUDE_MVE_MARKETS changes WHAT IS FETCHED (it adds
-    # mve_filter="exclude" to the archive query and to every live page), so it
-    # is part of the assembled cache's identity exactly as prefilter_tag is —
-    # without it a run configured to EXCLUDE MVE is served an MVE-INCLUSIVE
-    # assembly (~99.7% combo markets in practice) and reports results over a
-    # universe its own config excludes, with nothing abnormal in the output.
-    # Only the False case (the default) is marked, so the caches built while
-    # combos were included keep their unmarked names and the two kinds never
-    # share a file. The per-day slice
-    # stores need no such marker — their meta already carries include_mve
-    # (see _fetch_archive_phase / _fetch_live_phase), so a change invalidates
-    # them on the existing gate; their PATHS are not flag-keyed, so each
-    # change refetches and overwrites them.
-    mve_suffix = "" if INCLUDE_MVE_MARKETS else "_nomve"
-    stem = f"settled_markets_{start_date.isoformat()}{suffix}{mve_suffix}"
+    # DR-57: "_nomve" says the file holds no combo markets. A file without it was
+    # built with them (about 99.7% of its records), so it answers another
+    # question and must never be served here. The per-day slices need no such
+    # mark in their names: their meta says it ("include_mve": False).
+    stem = f"settled_markets_{start_date.isoformat()}{suffix}_nomve"
     cache_path = CACHE_DIR / f"{stem}.jsonl.gz"
     cache_meta = _assembled_cache_meta(start_date, prefilter_tag)
     if use_cache:
@@ -6590,16 +6324,13 @@ def fetch_all_settled_markets(
     # structurally 0-trade any more. The cutoff is stamped into the assembled
     # cache below, as information a later hit reports.
 
-    # Build the historical-endpoint base kwargs; gate the MVE filter on the config flag.
-    # When INCLUDE_MVE_MARKETS is True, omitting mve_filter lets MVE markets through;
-    # when False, the legacy "exclude" behaviour is preserved.
+    # Build the historical-endpoint base kwargs. mve_filter="exclude" leaves out
+    # combo markets, which the bot never reads and which are millions of records.
     # 1000 is this endpoint family's own hard cap (verified live 2026-07-13),
     # not MARKET_PAGE_SIZE (200) — that constant is the /events listing cap
     # used by _load_or_build_event_titles. Different endpoint family, don't
     # "fix" this to MARKET_PAGE_SIZE in a future sweep.
-    hist_kwargs: dict = {"limit": 1000}
-    if not INCLUDE_MVE_MARKETS:
-        hist_kwargs["mve_filter"] = "exclude"
+    hist_kwargs: dict = {"limit": 1000, "mve_filter": "exclude"}
 
     # ── Historical endpoint ───────────────────────────────────────────────────
     logging.info("Fetching historical settled markets (settled before API cutoff)...")
@@ -6686,15 +6417,11 @@ def fetch_all_settled_markets(
         # ── Attach event titles ───────────────────────────────────────────────
         # Collect unique event_tickers and look up their titles in one batch so the
         # backtester can build (event_title + market_title) grouping keys — for
-        # binary markets too: the live scanner attaches _event_title to EVERY
-        # market regardless of INCLUDE_MVE_MARKETS (scanner._market_from_dict on
-        # the binary listing path of fetch_open_events_with_markets), so the
-        # grouping key carries the event title live in both modes.
-        # Resolving only when MVE is on made the flag silently drop the event
-        # title from the backtester's key and group binary markets live
-        # keeps apart. The flag now gates only the MVE-listing phase inside
-        # _load_or_build_event_titles (no MVE ticker can be wanted when every
-        # market fetch passed mve_filter="exclude").
+        # yes/no markets too: the live scanner attaches _event_title to EVERY
+        # market it reads (scanner._market_from_dict, in
+        # fetch_open_events_with_markets), so its grouping key carries the
+        # event title, and a key without it here would group markets live
+        # keeps apart.
         logging.info("Resolving event titles for %d unique event_tickers", len(event_tickers))
         # Resolve event_ticker -> title so grouping keys match the live scanner's
         titles = _load_or_build_event_titles(live_client, event_tickers, use_cache=use_cache)
@@ -7015,9 +6742,8 @@ def _merge_candle_pages(candles: list[dict]) -> list[dict]:
     so a candle in an overlap can come back from both; the first copy in
     timestamp order is kept (the sort is stable, so that is the earlier
     request's). Sorting is what makes the result safe for
-    backtester._candles_at_or_before (and its reference,
-    _candle_at_or_before), which stop at the first candle past each moment
-    and so need an ascending series.
+    backtester._candles_at_or_before, which stops at the first candle past
+    each moment and so needs an ascending series.
 
     Only called when a window took more than one request: a single response
     is returned exactly as the endpoint ordered it, as it always was.

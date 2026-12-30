@@ -1236,7 +1236,7 @@ def _save_state(
     Called twice per run_job() invocation: once to CLAIM the slot before the
     subprocess is spawned (finished_at=None, exit_code=None), and once to
     finalize it afterwards on every exit path. Same tmp+replace idiom as
-    historical.py's `_save_json_cache` / `_day_store_save` — the write goes
+    historical.py's `_save_json_cache` — the write goes
     to a sibling temp file that is renamed over the destination, so a crash
     mid-write can never leave a truncated state file that a later run (or
     the catch-up check) would read back and trust.

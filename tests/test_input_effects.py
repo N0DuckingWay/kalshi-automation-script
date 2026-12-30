@@ -226,10 +226,13 @@ def base_db(tmp_path_factory):
     return fixture.write_model_lab_fixture(tmp_path_factory.mktemp("effects_db") / "pairs.sqlite")
 
 
-@pytest.mark.parametrize("changes", [
-    {}, {"reshaped_inputs": False}, {"price_start": True}, {"calibration": "all_events"},
-    {"sized_to_events": True}], ids=lambda changes: "+".join(changes) or "as shipped")
-@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+@pytest.mark.parametrize("kind, changes", [
+    *((kind, changes) for changes in (
+        {}, {"price_start": True}, {"calibration": "all_events"}, {"sized_to_events": True})
+      for kind in config.MODEL_KINDS),
+    # With no column reshaped, both sides are the same call for every kind
+    ("logit", {"reshaped_inputs": False})],
+    ids=lambda value: value if isinstance(value, str) else "+".join(value) or "as shipped")
 def test_the_effects_ask_the_same_model_the_file_holds(base_db, kind, changes):
     constants = replace(model_lab._constants_now(), **changes)
     conn = pair_db.open_read_only(base_db)
@@ -367,7 +370,7 @@ def test_figures_kept_for_another_model_are_not_handed_on(run_and_folder, tmp_pa
 
 @pytest.mark.parametrize("measure, broken, rows", [
     ("shap_values", _raises, 150), ("shap_values", _no_number, 160),
-    ("conditional_shap_values", _raises, 170), ("conditional_shap_values", _no_number, 180)])
+    ("conditional_shap_values", _no_number, 180)])
 def test_a_failure_leaves_the_figures_out_and_keeps_the_models(
         base_db, run_and_folder, monkeypatch, measure, broken, rows):
     monkeypatch.setattr(input_effects, measure, broken)

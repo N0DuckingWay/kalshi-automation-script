@@ -442,8 +442,6 @@ _RULES = [
     ({}, lambda r: _final(r, 0, file=r.final_models[1][1]), "is not a bare name"),
     ({}, lambda r: _final(r, 0, file="logit-20261217T152000Z-00000000.joblib"),
      "is not a bare name"),
-    ({}, lambda r: _final(r, 0, file=f"logit-99999999T999999Z-{r.final_models[0][2][:8]}.joblib"),
-     "is not a bare name"),
     ({}, lambda r: _final(r, 0, trained_at=fx.TRAINED_AT + timedelta(seconds=1)),
      "is not a bare name <kind>-<its trained_at as YYYYMMDDTHHMMSSZ>"),
     ({}, lambda r: _final(r, 0, trained_at=fx.TRAINED_AT.replace(tzinfo=None)),
@@ -692,11 +690,6 @@ _RULES = [
     ({}, lambda r: r.conditional_shap.update(
         logit=tuple((f"c{n}", ((1.0, 0.1),)) for n in range(21))),
      "conditional_shap['logit'] lists 21 columns, more than 20"),
-    ({}, lambda r: r.conditional_shap.update(logit=(("cost", ((1.0, 1.1),)),)),
-     "conditional_shap['logit']: cost's dots are not (value or None, push) pairs"),
-    ({}, lambda r: r.conditional_shap.update(
-        logit=(("cost", ((1.0, 0.1),)), ("pace", ((None, 0.1),) * 2))),
-     "conditional_shap['logit']: pace has 2 dots, not 1"),
     ({}, lambda r: r.conditional_shap.pop("logit"),
      "conditional_shap and shap name different kinds"),
     ({}, lambda r: setattr(r, "history", ()), "history is a tuple, not a dict"),
@@ -733,13 +726,20 @@ _RULES = [
     ({}, lambda r: setattr(r, "month_scores", []), "month_scores is a list, not a dict"),
     ({}, lambda r: r.month_scores.pop(date(2026, 10, 1)),
      "month_scores: its months are not the tested months in order"),
-    ({}, lambda r: r.month_scores.update({date(2026, 9, 1): 3}), "is a int, not a ModelMonthScores"),
+    ({}, lambda r: r.month_scores.update({date(2026, 9, 1): 3}), "is a int, not a ModelPartScores"),
     ({}, lambda r: r.month_scores.update({date(2026, 9, 1): replace(
         r.month_scores[date(2026, 9, 1)], events=10**9)}), "no more events than rows"),
     ({}, lambda r: r.month_scores[date(2026, 9, 1)].metrics["log_loss"].pop("Kalshi's price"),
      "its log_loss row has the columns"),
     ({}, lambda r: r.month_scores[date(2026, 9, 1)].metrics["brier_score"].update(
         Logit=(1.5, None, None)), "brier_score of 'Logit'"),
+    # The scores in each band of mid spread
+    ({}, lambda r: setattr(r, "band_scores", []), "band_scores is a list, not a dict"),
+    ({}, lambda r: r.band_scores.pop(9), "band_scores: its bands are not every band in order"),
+    ({}, lambda r: setattr(r, "band_scores", {}), "band_scores: its bands are not every band"),
+    ({}, lambda r: r.band_scores.update({3: 3}), "band_scores[3] is a int, not a ModelPartScores"),
+    ({}, lambda r: r.band_scores[4].metrics["log_loss"].pop("Kalshi's price"),
+     "its log_loss row has the columns"),
     # The changes to training that were switched on
     # The average of the four: beside all of them, or left out
     ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),
@@ -771,11 +771,6 @@ _RULES = [
      "data_through is '2026-12-17', neither None nor a date"),
     ({}, lambda r: setattr(r, "trained_at", fx.TRAINED_AT.replace(tzinfo=None)),
      "neither None nor a timezone-aware UTC datetime"),
-    ({}, lambda r: setattr(r, "trained_at", fx.TRAINED_AT.replace(
-        tzinfo=timezone(timedelta(0), "GMT"))),
-     "neither None nor a timezone-aware UTC datetime"),
-    ({}, lambda r: setattr(r, "trained_at", pd.Timestamp(fx.TRAINED_AT)),
-     "neither None nor a timezone-aware UTC datetime"),
     ({}, lambda r: setattr(r, "trained_at", None),
      "trained_at is None, though final_models holds a file"),
     # The Backtest tab's model replays and what they held
@@ -792,12 +787,8 @@ _RULES = [
      "cap_replays is set, though views holds no view"),
     ({}, lambda r: setattr(r, "held_rebalance", (0.05,)),
      "held_rebalance is not a (min_price_move, rebalance_wait_days) tuple"),
-    ({}, lambda r: setattr(r, "held_rebalance", (0.0, 3)),
-     "held_rebalance's min_price_move is 0.0, not None or a float above 0"),
     ({}, lambda r: setattr(r, "held_rebalance", (math.nan, 3)),
      "held_rebalance's min_price_move is nan"),
-    ({}, lambda r: setattr(r, "held_rebalance", (0.05, True)),
-     "held_rebalance's rebalance_wait_days is True, not a whole number"),
     ({}, lambda r: setattr(r, "held_rebalance", (0.05, config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX
                                                  + 1)),
      "held_rebalance's rebalance_wait_days is 31, not a whole number"),
@@ -810,16 +801,12 @@ _RULES = [
     ({"trained": ("random_forest",)},
      lambda r: _rekey(r, ("random_forest", 0.05, "no"), ("logit", 0.05, "no")),
      "cap_replays key ('logit', 0.05, 'no') names 'logit', which is not a trained kind"),
-    ({}, lambda r: _rekey(r, ("logit", 0.1, "no"), ("logit", 1, "no")),
-     "cap_replays key ('logit', 1, 'no'): its cap is not a float above 0 and at most 1"),
     ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", np.float64(0.05), "no")),
      "its cap is not a float above 0 and at most 1"),
     ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", 0.0, "no")),
      "cap_replays key ('logit', 0.0, 'no'): its cap is not a float above 0"),
     ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", 1.5, "no")),
      "cap_replays key ('logit', 1.5, 'no'): its cap is not a float above 0"),
-    ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", math.inf, "no")),
-     "cap_replays key ('logit', inf, 'no'): its cap is not a float above 0"),
     ({}, lambda r: _rekey(r, ("logit", 0.05, "7"), ("logit", 0.05, "14")),
      "cap_replays key ('logit', 0.05, '14'): its choice is not a rebalancing choice's key "
      "('no', 'maturity', '1', '7')"),

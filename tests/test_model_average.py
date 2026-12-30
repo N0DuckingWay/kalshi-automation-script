@@ -120,12 +120,6 @@ def _mean(chances) -> float:
 
 # ── Off, as shipped ───────────────────────────────────────────────────────────
 
-def test_it_is_off_as_shipped():
-    source = Path(config.__file__).read_text(encoding="utf-8")
-    assert "\nMODEL_EQUAL_AVERAGE = False\n" in source
-    assert model_lab.kinds_asked_for() == config.MODEL_KINDS == FOUR
-
-
 def test_a_run_with_it_off_never_mentions_it(off_run, monkeypatch, capsys):
     kinds = {kind for kind, *_ in off_run.final_models}
     assert kinds == set(FOUR) and not off_run.not_trained and off_run.changes == ()

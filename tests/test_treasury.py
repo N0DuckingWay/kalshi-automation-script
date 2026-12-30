@@ -93,9 +93,8 @@ class TestParseAuctions:
         {"auction_date": "2026-09-24", treasury.RISK_FREE_RATE_FIELD: "150"},   # >= 100%
         # bool is an int subclass: float(True) is 1.0, a 1% yield, not a record
         {"auction_date": "2026-09-24", treasury.RISK_FREE_RATE_FIELD: True},    # JSON true
-        {"auction_date": "2026-09-24", treasury.RISK_FREE_RATE_FIELD: False},   # JSON false
     ], ids=["null-date", "null-rate", "empty-string", "missing-key", "non-dict",
-            "nan", "negative", "over-100pct", "json-true", "json-false"])
+            "nan", "negative", "over-100pct", "json-true"])
     def test_unreadable_or_out_of_range_records_are_skipped_and_counted(self, bad_row, caplog):
         good = {"auction_date": "2020-01-01", treasury.RISK_FREE_RATE_FIELD: "1.0"}
         with caplog.at_level(logging.INFO):

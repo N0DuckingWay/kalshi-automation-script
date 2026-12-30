@@ -122,10 +122,10 @@ Dependencies:
     math, validate_pair_price); _http.py (signed requests, retried position reads
     and readers for error replies); auth.py (read_shard_balances);
     reporter.py (TradeResult); strategy.py (TradeSpec); and ApiException from
-    the kalshi_python_sync SDK. scanner's ceil_to_tick, v2_limit_price and
-    v2_top_of_grid_price are re-exported here as _ceil_to_tick,
-    _v2_limit_price and _v2_top_of_grid_price (the unwind's price). Called by main.py
-    after select_portfolio() picks the trades.
+    the kalshi_python_sync SDK. scanner's v2_limit_price and
+    v2_top_of_grid_price are re-exported here as _v2_limit_price and
+    _v2_top_of_grid_price (the unwind's price). Called by main.py after
+    select_portfolio() picks the trades.
     Selling also uses config.SALE_HEDGE_SLIPPAGE_TICKS, scanner.walk_bids and
     reporter.SaleResult, and reads seller.py's plans by field (never importing seller).
 
@@ -284,7 +284,6 @@ from .strategy import TradeSpec
 # "the size and the cap disagree", and a second copy guarantees a second
 # disagreement. Kept under the historical private names because every call
 # site, docstring and test in this module already refers to them that way.
-_ceil_to_tick = ceil_to_tick
 _v2_limit_price = v2_limit_price
 
 # Tolerance for comparing position deltas against whole-contract expectations.

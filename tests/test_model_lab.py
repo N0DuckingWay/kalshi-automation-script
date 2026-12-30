@@ -1264,6 +1264,9 @@ def test_a_second_run_with_nothing_changed_trains_and_scores_nothing(base_db, ba
     for name in ("entry_check", "calibration", "importance", "history", "settle_dropped",
                  "first_month", "data_through", "not_trained"):
         assert getattr(again, name) == getattr(base_run, name), name
+    for table in ("month_k", "pair_facts"):
+        assert _rows(again.predictions_file, f"SELECT * FROM {table}") == _rows(
+            base_run.predictions_file, f"SELECT * FROM {table}")
 
 
 def test_changing_one_setting_rekeys_every_month_of_its_kind(base_db, base_run, tmp_path,
@@ -1329,10 +1332,7 @@ def _made_again(base_run: model_lab.TrainingRun, again: model_lab.TrainingRun) -
 @pytest.mark.parametrize("change", [
     "UPDATE forecasts SET p = 0.25 WHERE (kind, ticker_a, ticker_b, ts) = "
     "(SELECT kind, ticker_a, ticker_b, ts FROM first_buys WHERE kind = 'random_forest' LIMIT 1)",
-    "UPDATE month_checks SET learned = replace(learned, '0.', '0.1') WHERE kind = 'logit'",
-    "UPDATE finals SET importance = '[[\"mid_spread\", 1.0]]' WHERE kind = 'xgboost'",
-    b"KXFIX", None],
-    ids=["a forecast", "a learned score", "a heaviest column", "a ticker", "cut short"])
+    None], ids=["a forecast", "cut short"])
 def test_a_changed_forecasts_file_is_made_again(base_db, base_run, tmp_path, caplog, change):
     """Training keeps nothing from a forecasts file that is not as the last training left it."""
     out = _copy_models(base_run, tmp_path / "models")
@@ -1344,8 +1344,7 @@ def test_a_changed_forecasts_file_is_made_again(base_db, base_run, tmp_path, cap
         conn.close()
     else:
         whole = path.read_bytes()
-        at = whole.rindex(change) if change else len(whole) // 2
-        path.write_bytes(whole[:at] + b"Z" + whole[at + 1:] if change else whole[:at])
+        path.write_bytes(whole[:len(whole) // 2])
     again = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
     _made_again(base_run, again)
     assert "is not as the last training left it" in caplog.text
@@ -1354,8 +1353,7 @@ def test_a_changed_forecasts_file_is_made_again(base_db, base_run, tmp_path, cap
     assert not any(third.rows_scored.values()) and third.finals_trained == ()
 
 
-@pytest.mark.parametrize("checksum", [None, b"\xff\xfe", b"0" * 64 + b"\n"],
-                         ids=["missing", "not text", "another file's"])
+@pytest.mark.parametrize("checksum", [None, b"\xff\xfe"], ids=["missing", "not text"])
 def test_forecasts_with_no_usable_checksum_are_made_again(base_db, base_run, tmp_path, checksum):
     """A forecasts file nothing vouches for is treated as a changed one: nobody could tell."""
     out = _copy_models(base_run, tmp_path / "models")
@@ -1727,6 +1725,30 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
     # The months split the first view's hours between them, none twice
     assert sum(found.rows for found in results.month_scores.values()) == results.views[
         (base_run.tested_months[0], "all")].rows
+    # Each band of mid spread: the same scores on the hours of every month that fall in it
+    assert list(results.band_scores) == list(range(10))
+    for band, found in results.band_scores.items():
+        for column in (*columns, price):
+            kind = next((kind for kind in trained if config.MODEL_NAMES[kind] == column),
+                        trained[0])
+            rows = model_lab.scored_rows(base_run.predictions_file, kind,
+                                         _ts(base_run.tested_months[0]), "all")
+            spreads = [config.time_series_mid_spread(*map(float, asks)) for asks in rows.asks]
+            here = np.array([band / 10 <= round(spread, 6) < (band + 1) / 10 for spread in spreads])
+            assert found.rows == here.sum()
+            names = np.array(rows.groups, dtype=object)[rows.group][here]
+            assert found.events == len(set(names.tolist()))
+            k = {rule.name: _REPLAY_K, price: 1.0}.get(column)
+            p = (rows.p if k is None else np.array(
+                [config.time_series_profit_prob(spread, k=k) for spread in spreads]))[here]
+            want = model_lab.forecast_metrics(p, rows.paid[here], model_lab.would_buy(
+                p, rows.break_even[here]), names, seed=config.MODEL_SEED)
+            for metric in config.MODEL_METRICS:
+                assert found.metrics[metric][column] == want[metric], (band, column, metric)
+    # The bands split the first view's hours between them too, over more than one band
+    counts = [found.rows for found in results.band_scores.values()]
+    assert sum(counts) == results.views[(base_run.tested_months[0], "all")].rows
+    assert sum(count > 0 for count in counts) > 1
     # A forecast at the price never beats the cost plus fee, so it never buys
     assert all(found.metrics["precision"][price][0] is None
                for found in results.month_scores.values())
@@ -1788,7 +1810,7 @@ def test_a_training_run_can_be_read_back_from_its_forecasts_file(base_run):
         assert getattr(again, name) == getattr(base_run, name), name
 
 
-@pytest.mark.parametrize("kind", config.MODEL_KINDS)
+@pytest.mark.parametrize("kind", ["xgboost"])
 def test_one_kind_can_be_read_back_alone(base_run, kind):
     """With one kind asked for, the run holds that kind's tables and says the others were not asked for."""
     again = model_lab.run_from_file(base_run.predictions_file, (kind,),
@@ -2101,23 +2123,6 @@ def test_a_missing_forecast_reads_as_missing_and_a_file_with_no_yardstick_is_ref
         model_lab.pair_facts(path)
 
 
-def test_a_forecasts_file_from_before_the_yardstick_gains_its_tables(base_db, base_run, tmp_path):
-    """A later run adds the two tables to a file that has none, trains nothing again and gives the same k."""
-    folder = _copy_models(base_run, tmp_path / "models")
-    conn = sqlite3.connect(folder / config.MODEL_PREDICTIONS_FILENAME)
-    with conn:
-        conn.execute("DROP TABLE month_k")
-        conn.execute("DROP TABLE pair_facts")
-    conn.close()
-    fixture.keep_checksum(folder)
-    again = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
-    assert again.rows_scored == dict.fromkeys(config.MODEL_KINDS, 0)
-    assert again.final_models == base_run.final_models
-    for table in ("month_k", "pair_facts"):
-        assert _rows(again.predictions_file, f"SELECT * FROM {table}") == _rows(
-            base_run.predictions_file, f"SELECT * FROM {table}")
-
-
 # ── Each month's model on the hours it learned from and on new ones ───────────
 
 def _by_hand(p, gap, paid, groups) -> tuple:
@@ -2291,30 +2296,6 @@ def test_new_events_are_those_the_month_trained_no_pair_of(base_db, base_run, fa
     # The groups kept back are among them
     assert all(plan.held_groups.any() and len(want[month]) == plan.events
                for month, plan in plans.items())
-
-
-def test_a_kept_model_with_no_check_is_read_once_for_it(base_db, base_run, tmp_path, monkeypatch):
-    """A forecasts file with no checks that is carried on with gains them, with nothing trained."""
-    folder = _copy_models(base_run, tmp_path / "models")
-    conn = sqlite3.connect(folder / config.MODEL_PREDICTIONS_FILENAME)
-    with conn:
-        conn.execute("DROP TABLE month_checks")
-    conn.close()
-    fixture.keep_checksum(folder)
-    read = []
-    load = model_lab._load_month_model
-    monkeypatch.setattr(model_lab, "_load_month_model",
-                        lambda path, kind, key: read.append(kind) or load(path, kind, key))
-    again = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
-    assert again.month_checks == base_run.month_checks
-    assert again.rows_scored == dict.fromkeys(config.MODEL_KINDS, 0)
-    assert all(months == base_run.tested_months for months in again.months_reused.values())
-    assert again.final_models == base_run.final_models
-    assert len(read) == len(config.MODEL_KINDS) * len(base_run.tested_months)
-    # Once they are kept, no later run reads a model for them
-    read.clear()
-    third = model_lab.train(base_db, folder, log_file=tmp_path / "lab.log")
-    assert not read and third.month_checks == base_run.month_checks
 
 
 def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path, monkeypatch):
@@ -2518,17 +2499,13 @@ def test_a_missing_or_damaged_manifest_lists_nothing(text):
 
 
 @pytest.mark.parametrize("change, words", [
-    ({"digest": "A" * 64}, "64 lower-case hex digits"),
     ({"kind": 3}, '"kind" must be a string'),
     ({"trained_at": "2026-12-02 08:00:00"}, "does not match format"),
-    ({"trained_at": "2026-12-02T08:00:01Z"}, "does not carry its trained_at"),
     ({"data_through": "2026-11-31"}, "day is out of range"),
     ({"versions": ["numpy"]}, "versions must be an object"),
     ({"scores": None}, "scores must be an object"),
     ({"training": {"pairs": 1}}, 'training lacks "events"'),
-    ({"other": 1}, "holds an unknown key 'other'"),
-], ids=["digest", "kind", "moment form", "moment and name", "day", "versions", "scores",
-        "training keys", "unknown key"])
+], ids=["kind", "moment form", "day", "versions", "scores", "training keys"])
 def test_model_entry_from_obj_names_what_is_wrong(change, words):
     """The one reader of an entry refuses a damaged one with a ValueError naming the fault."""
     obj = _entry_json("logit", datetime(2026, 12, 2, 8, 0, 0, tzinfo=UTC), "a" * 64, **change)

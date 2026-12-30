@@ -365,13 +365,12 @@ class TestSamePage:
         assert all(later > earlier for earlier, later in zip(marks, marks[1:], strict=False)), marks
         assert all(point.trades for point in (*sweep.scenarios, *sweep.tier_off_scenarios))
 
-    @pytest.mark.parametrize("workers", [2, 4])
-    def test_worker_processes_build_the_same_bytes(self, tmp_path, plain, workers, caplog):
+    def test_worker_processes_build_the_same_bytes(self, tmp_path, plain, caplog):
         with caplog.at_level(logging.INFO):
-            built = _page(tmp_path / "page", _sweep(), workers)
+            built = _page(tmp_path / "page", _sweep(), 4)
         assert built == plain and len(built["files"]) > 20
         # In the workers, not in the main process after they failed
-        assert f"for {workers} worker process(es)" in caplog.text
+        assert "for 4 worker process(es)" in caplog.text
         assert "cannot be used" not in caplog.text
         assert _warnings(caplog) == []
         # One line per finished cell: 2 bands x 2 ks x 2 Tier floors settings

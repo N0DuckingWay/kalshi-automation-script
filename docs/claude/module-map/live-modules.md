@@ -116,7 +116,7 @@ Every constant, the run's settings (`LiveSettings`), the saved-defaults file, an
 - **`DEFAULTS_SERVER_SPREAD_BANDS` looks like a copy of the backtest's grid, on purpose.** Live modules may not name the backtest's band constants, so the server's list has a name of its own. It lists choices for a person and never decides a trade.
 - **Most paths here are read when they are used** (`LIVE_DEFAULTS_FILE`, `LIVE_RUNS_DIR`, `MODELS_DIR`, `PAIR_DATA_FILE`, the lock files), so tests can point them elsewhere. Keep it so: do not copy one into another module's constant.
 - **A few modules hold a path of their own, fixed at import:** `reporter.PROD_LOG_PATH` (the trade log), `historical.CACHE_DIR`, `scheduler._SCHEDULER_LOG_PATH` and the key files in `auth`. A test must patch those in that module; patching `config` would leave it writing to the real file.
-- **`KELLY_TRIM_MAX_BID_DROP` must equal the last of `DEPTH_MODEL_DISTANCES`,** or live trims and backtest trims reach different depths. `tests/test_config.py::TestKellyTrimBids` checks it.
+- **`KELLY_TRIM_MAX_BID_DROP` must equal the last of `DEPTH_MODEL_DISTANCES`,** or live trims and backtest trims reach different depths. `tests/test_seller.py::TestTrimParityWithTheBacktest` checks it.
 - **`create_new_output` never overwrites a file** (TS-18). Use it for every generated workbook.
 - **`count_text` writes a contract count in full.** Python's `%g` would print 1234567 as 1.23457e+06, so do not use it for counts.
 

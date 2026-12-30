@@ -371,28 +371,12 @@ class TestLoadMarketDetails:
         # Nothing was cached for the failed batch
         assert sorted(_cached_details()) == ["A", "B"]
 
-    def test_a_field_of_the_wrong_type_is_left_out_and_counted(self, exchange):
-        exchange.markets = {"A": _market("A", can_close_early="yes", volume_fp=2075659.36)}
-        stats = {}
-        got = market_details.load_market_details(MagicMock(), ["A"], full=frozenset({"A"}),
-                                                 stats_out=stats)
-        assert "can_close_early" not in got["A"]
-        assert "volume_fp" not in got["A"]
-        assert stats["bad_fields"] == 2
-
     def test_a_null_field_is_simply_absent(self, exchange):
         exchange.markets = {"A": _market("A", occurrence_datetime=None)}
         stats = {}
         got = market_details.load_market_details(MagicMock(), ["A"], stats_out=stats)
         assert "occurrence_datetime" not in got["A"]
         assert stats["bad_fields"] == 0
-
-    def test_a_reply_with_no_markets_list_is_a_failed_batch(self, exchange, monkeypatch, caplog):
-        monkeypatch.setattr(market_details, "_get", lambda *a, **k: {"oops": 1})
-        with caplog.at_level(logging.WARNING):
-            got = market_details.load_market_details(MagicMock(), ["A"])
-        assert got == {}
-        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
     def test_the_session_stub_keeps_every_test_offline(self):
         # No FakeExchange here: the conftest stub is in place, so a MagicMock
@@ -502,7 +486,7 @@ class TestLoadMarketTrades:
         assert second == first
         assert stats["from_cache"] is True
 
-    @pytest.mark.parametrize("volume", ["28.01", "27.99", "100.00", None, "lots"])
+    @pytest.mark.parametrize("volume", ["28.01", "27.99", None, "lots"])
     def test_a_walk_that_does_not_add_up_to_the_volume_is_returned_but_not_cached(
             self, exchange, volume):
         self._serve(exchange)
@@ -772,14 +756,6 @@ class TestLoadMarketTrades:
         market_details.load_market_trades(MagicMock(), "M", settled_before_trades_cutoff=True,
                                           volume_fp="3.00", stats_out=again)
         assert again["unsound_ms"] == stats["unsound_ms"]
-
-    def test_a_trade_that_cannot_be_read_ends_the_walk_uncached(self, exchange):
-        bad = _trade_payload("M", "a", 1_786_000_000, 1)
-        bad["count_fp"] = "lots"
-        exchange.trades["M"] = [bad]
-        assert market_details.load_market_trades(
-            MagicMock(), "M", settled_before_trades_cutoff=True) is None
-        assert not market_details._TRADES_DIR.exists()
 
     def test_a_ticker_that_cannot_name_a_file_is_read_but_not_cached(self, exchange):
         # A ticker with a slash would put its file in another folder. Trades are

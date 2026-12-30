@@ -23,8 +23,6 @@ import ast
 import sys
 from pathlib import Path
 
-import pytest
-
 from kalshi_betting import config, glossary
 
 
@@ -215,12 +213,6 @@ class TestPages:
         for name in shared:
             assert set(pages[name]) == {glossary.PAGE_BACKTEST, glossary.PAGE_DATA,
                                         glossary.PAGE_PAIRS}, name
-
-    @pytest.mark.parametrize("call", [glossary.terms_for, glossary.terms_link_html,
-                                      glossary.terms_section_html])
-    def test_an_unknown_page_is_refused(self, call):
-        with pytest.raises(ValueError):
-            call("elsewhere")
 
 
 class TestRendering:

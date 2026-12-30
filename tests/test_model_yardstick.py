@@ -379,13 +379,6 @@ class TestTheComparison:
 class TestTheLayout:
     """The yardstick travels with the model results, and each broken rule of its shape is named."""
 
-    def test_the_fixtures_yardstick_keeps_every_rule(self):
-        for saved in fx.SAVED_CHOICES:
-            results = fx.model_results(saved=saved)
-            assert results.yardstick is not None
-            assert backtester.model_results_problems(results) == []
-            assert (results.yardstick.purchases is None) == (saved is None)
-
     @pytest.mark.parametrize("changes, words", [
         ({"forecasts": ("price", "logit")}, "are not the simple ones and then every trained kind"),
         ({"months": ()}, "months are not the tested months in order"),

@@ -64,7 +64,7 @@ The suite took about 32 minutes on one machine, so CI runs it on four at once. E
 
 - **How it is split:** `tests/ci_parts.py` splits by test class, because a class can share one slow setup. The slowest class goes first, into the part with the least work. Every part collects the whole suite and works out the same split.
 - **How nothing is lost:** each part writes a record of the tests it ran. The `test` job runs `python3 -m tests.ci_parts check part-reports --parts 4`, which fails unless each test ran in exactly one part.
-- **Times:** `tests/ci_test_seconds.json` holds how long each slow class takes. A missing or old time only makes the parts uneven.
+- **Times:** `tests/ci_test_seconds.json` holds how long each slow class takes. A missing or old time never loses a test, but it makes the parts uneven: with old times one part took 47 minutes and another 19. Record them again after adding a slow test file.
 - **To change the number of parts,** change the matrix list in `ci.yml` and every `4` beside it. `tests/test_ci_parts.py` checks that they agree.
 - **Decision: no choosing of tests by changed file.** By imports alone, most commits to the bot's code would still need at least 71% of the test time, and imports miss the tests that read source files and documents as text.
 
@@ -174,7 +174,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 |---|---|
 | `test_auth.py` | Building the client, reading the balance on each shard, and no hidden resend of an order |
 | `test_config.py` | Fees, the forecast, the live settings, the saved defaults file, the tables of k and the shipped values |
-| `test_http.py` | Which failed reads are tried again, and that signed requests never are |
+| `test_http.py` | Which failed reads are tried again, how a signed request is built, and how a failed request is described |
 | `test_main.py` | Whole dev and production runs on made-up Kalshi replies, the flags, the exit codes and the run lock |
 | `test_scanner.py` | Titles, deadlines, ladders, pair finding, order books and held pairs |
 | `test_strategy.py` | Sizing, choosing pairs, and that live and backtest share one definition of each shared rule |
@@ -259,5 +259,5 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 
 ### Shared test data
 
-- **Made-up databases and results:** `pair_data_fixture.py` (four pairs), `model_lab_fixture.py` (enough to train on), `model_results_fixture.py` (the Models page's input) and `new_models_fixture.py` (one small full backtest).
+- **Made-up databases and results:** `pair_data_fixture.py` (four pairs), `model_lab_fixture.py` (enough to train on), `model_results_fixture.py` (the Models page's input) and `new_models_fixture.py` (one small full backtest of five months; each month more makes every test that trains slower, so its tests take their dates from its `START`).
 - **`tests/fixtures/kalshi_payloads/`** holds saved Kalshi replies, from its live and its archived listings, and `scheduled_closes_sample.json` a sample of saved close times.

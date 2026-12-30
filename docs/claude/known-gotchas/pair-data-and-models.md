@@ -469,7 +469,7 @@ With no old file, or one that is damaged or of another format, there is no small
 A full backtest compares the trained models with your saved live settings and keeps the comparison in its saved results. The Models page and the Backtest tab's model menus are drawn from it. No live run builds or reads it.
 
 - **Where it is:** `BacktestSweep.models` holds one `backtester.ModelResults`. Its `views` hold one `ModelView` for each tested month and each set of rows. The two docstrings give every field's shape and bounds.
-- **Several classes of its parts have docstrings too:** `ModelMonthScores` (each month alone), `ModelYardstick` (against Kalshi's price), `ModelRulesReplays` (under your own rules) and `RankingReplays`.
+- **Several classes of its parts have docstrings too:** `ModelPartScores` (each month alone, and each band of mid spread), `ModelYardstick` (against Kalshi's price), `ModelRulesReplays` (under your own rules) and `RankingReplays`.
 - **A trained kind has exactly one entry in `final_models`.** Every other kind is in `not_trained` with a reason in plain words. Only the average of the four may be in neither, when nobody asked for it.
 - **`backtester.model_results_problems` is the one check of the layout.** It never raises. It returns one sentence for each problem, and results with a problem are not kept.
 - **The check cannot tell that a figure is right.** It works nothing out again from the replays or the database. It only sees that a figure has the shape and the bounds of one.
@@ -477,7 +477,7 @@ A full backtest compares the trained models with your saved live settings and ke
 ### Rules for changing the layout
 
 - **Name no class of `config.py` in the results.** Use plain tuples, dicts, strings, numbers and dates, or a class of `backtester.py`, so a saved backtest loads without other classes. Guard test: `tests/test_model_results.py`.
-- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v22`). Older saved backtests are then refused.
+- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v23`). Older saved backtests are then refused.
 - **Changing these classes, their check or the `MODEL_*` constants the backtester reads makes `--dashboard-only` refuse the last saved backtest,** a model's name on the page included. They are part of the simulator's fingerprint. Run a full backtest, or add `--accept-changed-simulator` when the change cannot alter a result.
 - **In a test, patch the backtester's own name** (`backtester.MODEL_KINDS`, say), not config's. The backtester copies these constants when it is imported.
 
@@ -1127,6 +1127,8 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 - **In the By month table a column is one account that is never reset.** The months' returns multiply up to the whole replay's, and a trade counts in the month it was bought.
 - **Work out the Treasury bill charge on the whole replay, then cut it to months.** A month cut first would treat money already in open trades as idle.
 - **By month's returns always follow your saved rules.** With no saved settings there are none, and a line says so. With a model saved at "All pairs", each column's own replay is shown.
+- **By mid spread cuts the first month's "All hours" view into ten bands** (`config.model_spread_band`), so its rows add up to that view. A column that view could not measure is "not measured" in every band. Its money comes from the same view's replays, where a model may buy any pair, so it differs from By month's.
+- **Pairs left out of training are counted but not shown.** `ModelResults.settle_dropped` holds them, and `--new-models-only` compares it.
 - **The final model files' scores are their kind's,** from the month-by-month tests. They are not a score of that one file.
 - **"Training choices" compares six choices only:** what a forecast starts from, the calibration events, the models' settings (sized to events or not), the input columns, the row weights and the average. A change to `MODEL_PARAMS`, or to the days and counts training uses, is not seen. The warning can appear only on a `--dashboard-only` rebuild after a change.
 - **The SHAP charts and the table under them can list columns in a different order.** A chart goes by the largest average push, the table by weight.

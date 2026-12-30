@@ -693,8 +693,29 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
     return rows
 
 
+def _band_scores(trained: tuple[str, ...], saved_name: str | None
+                 ) -> dict[int, backtester.ModelPartScores]:
+    """
+    Make up the scores in each band of mid spread: every column's and Kalshi's price's.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds.
+        saved_name (str | None): The saved settings' column name, when they have one.
+
+    Returns:
+        dict[int, backtester.ModelPartScores]: ModelResults.band_scores: ten
+            bands whose hours add up to the first "all" view's 45,880. The
+            last has six events, too few for a range.
+    """
+    # Made anew for each band, so a test can change one band alone
+    return {band: backtester.ModelPartScores(
+        rows=1_000 * (band + 1) if band < 9 else 880, events=60 - 6 * band,
+        metrics=_month_scores(trained, saved_name)[MONTHS[3 if band == 9 else band % 3]].metrics)
+        for band in range(10)}
+
+
 def _month_scores(trained: tuple[str, ...], saved_name: str | None
-                  ) -> dict[date, backtester.ModelMonthScores]:
+                  ) -> dict[date, backtester.ModelPartScores]:
     """
     Make up each month's own scores: every column's and Kalshi's price's.
 
@@ -703,7 +724,7 @@ def _month_scores(trained: tuple[str, ...], saved_name: str | None
         saved_name (str | None): The saved settings' column name, when they have one.
 
     Returns:
-        dict[date, backtester.ModelMonthScores]: ModelResults.month_scores.
+        dict[date, backtester.ModelPartScores]: ModelResults.month_scores.
     """
     columns = (*(config.MODEL_NAMES[kind] for kind in trained),
                *((saved_name,) if saved_name else ()), config.MODEL_YARDSTICK_NAMES["price"])
@@ -717,7 +738,7 @@ def _month_scores(trained: tuple[str, ...], saved_name: str | None
             for metric in ("recall", "f1", "f0_5"):
                 metrics[metric][columns[-1]] = (0.0, 0.0, 0.0)
         # The layout's own record of one month's scores
-        scores[start] = backtester.ModelMonthScores(
+        scores[start] = backtester.ModelPartScores(
             rows=(10_440, 14_465, 20_563, 412)[month], events=(96, 88, 101, 6)[month],
             metrics=metrics)
     return scores
@@ -1155,4 +1176,5 @@ def model_results(*, saved: str | None = "band",
                         else None),
         yardstick=_yardstick(kinds, saved) if kinds else None,
         month_checks={kind: _month_checks(kind, slot[kind]) for kind in kinds},
-        month_scores=_month_scores(kinds, saved_name) if kinds else {})
+        month_scores=_month_scores(kinds, saved_name) if kinds else {},
+        band_scores=_band_scores(kinds, saved_name) if kinds else {})

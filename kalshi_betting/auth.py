@@ -535,16 +535,6 @@ class AccountBalance:
     positions_value_cents: int | None
     cash_left_out: tuple[str, ...] = ()
 
-    @property
-    def cash_complete(self) -> bool:
-        """
-        Whether the cash counts every shard entry of the reply.
-
-        Returns:
-            bool: False when cash_left_out names an entry, else True.
-        """
-        return not self.cash_left_out
-
 
 def _positions_value_cents(data: dict) -> int | None:
     """

@@ -41,32 +41,23 @@ What Kalshi sends that the models do not expect:
 
 - **Two bounds on every cursor loop in `scanner.py` (TS-05):** it remembers every cursor it has requested, so a list that cycles (A, B, A, B) stops. It also stops at `config.SCANNER_MAX_PAGES` (20,000 pages). A cursor stop logs a WARNING containing `cursor did not advance`.
 - **Why:** the positions list is read before anything else, so an endless walk there means the run never scans at all.
-- **Do not remove or merge the combo listing's own stop:** that walk also ends after 25 pages in a row with no active market (`config.MVE_MAX_EMPTY_PAGES`). It must count active markets, not markets: Kalshi's sandbox serves thousands of pages of closed ones.
-- **The backtest's title lookup** reads at most 500 combo pages (`config.MVE_TITLE_LOOKUP_MAX_PAGES`).
 
 ## The combo listing
 
-Combo markets (Kalshi calls them MVE, multivariate events) have a listing of their own, which grows without end. The bot does not read it (`config.INCLUDE_MVE_MARKETS` is off).
+Combo markets (Kalshi calls them MVE, multivariate events) have a listing of their own, which grows without end. No code reads it.
 
-- **Why it is off:** on 2026-11-10 it took 36 minutes of a 37-minute run (5,475 pages, 639,261 combos), and none formed a pair.
-- **How long 20,000 pages take:** about 2 hours 10 minutes at 2.6 pages a second (2026-11-09), and about 2 hours 30 minutes at the slowest pace measured, 2.25 pages a second (2026-11-06).
-- **The scheduler's limit must stay above that:** `config.SCHEDULER_JOB_TIMEOUT_SECONDS` (4 hours) kills a scheduled run whatever it is doing, sending orders included. A run started by hand or from the dashboard has no limit.
+- **Why not:** on 2026-11-10 it took 36 minutes of a 37-minute run (5,475 pages, 639,261 combos), and none formed a pair.
+- **What a reader would need:** a stop of its own after 25 pages in a row with no active market. It must count active markets, not markets: Kalshi's sandbox serves thousands of pages of closed ones. The reader at commit `8683fab` had one.
+- **How long 20,000 pages take:** about 2 hours 30 minutes at the slowest pace measured, 2.25 pages a second (2026-11-06). `config.SCHEDULER_JOB_TIMEOUT_SECONDS` (4 hours) must stay above that if combos are ever read again: it kills a scheduled run whatever it is doing, sending orders included.
 
 ## Order book keys
 
-`scanner._fetch_orderbook` accepts two reply shapes, listed in `scanner._ORDERBOOK_SIDE_KEYS`.
+`scanner._fetch_orderbook` reads one reply shape: the book under `orderbook_fp`, as two lists of bids, `yes_dollars` and `no_dollars`, whose prices are dollar text.
 
-| Container | Side keys | Unit |
-|---|---|---|
-| `orderbook_fp` (what production sends) | `yes_dollars`, `no_dollars` | Dollar strings |
-| `orderbook` (the SDK's shape) | `yes_dollars`, `no_dollars` | Dollar strings |
-| `orderbook` (older arrays) | `true`, `false` | Whole cents |
-
-- **Never mix the shapes:** the container is chosen by which key is present, not by whether it is empty, and only its own side keys are read, both or neither. Two separate `or` lookups could read cents as dollars.
-- **Cents are checked and converted first:** a price must be a whole cent from 1 to 99, and is divided by 100 before the shared parser sees it. A bad level is dropped with a WARNING. Unconverted cents would turn a full book into an empty one with no word in the log (BS-12).
 - **Null or `{}` is an empty book,** with no warning (BS-28). A null or empty side has no bids.
-- **Anything else fails closed:** a non-empty container that matches none of its key sets gives None, with a `Potential orderbook key mismatch` WARNING. An unknown container also gives None with a WARNING.
-- **The `orderbook` rows are a defence only (BS-03):** Kalshi removed its integer price fields on 2026-03-12, so production should never send the cents shape. A healthy production run logs no mismatch.
+- **Anything else fails closed:** a book that lacks either list gives None, with a `Potential orderbook key mismatch` WARNING. A reply without `orderbook_fp` also gives None, with a WARNING that names its keys. The pair is then left out of the run.
+- **Never read an unknown shape as an empty book:** every pair would be left out with no word in the log. Prices in whole cents did exactly that once (BS-12).
+- **Kalshi's older shape is not read (BS-03):** a book under `orderbook`, in cents or dollars. Kalshi removed its integer price fields on 2026-03-12, and its API description lists only `orderbook_fp` (version 3.43.0, read 2026-12-30). If one ever comes back, the WARNING says so; the pinned SDK still describes it.
 
 ## Exchange shards
 
@@ -106,7 +97,7 @@ After the fetch, `scanner.check_shard_coverage` compares the shards Kalshi lists
 - **It counts markets read, before anything is left out.**
 - **A halted shard is not flagged,** since the fetch already warned. A shard whose flag is unknown is still checked.
 - **With no status to compare,** it logs that coverage is not assessable.
-- **The combo shard is left out while combos are not read:** `scanner.unread_combo_shards` finds it by its description, `config.COMBO_SHARD_DESCRIPTION` ("Combos"), and one INFO line says `Shard N (Combos) not read`. A halt on that shard is still reported. Its cash still counts and can still be moved. If Kalshi renames it, the empty-shard finding comes back rather than hiding a gap.
+- **The combo shard is left out, since combos are not read:** `scanner.unread_combo_shards` finds it by its description, `config.COMBO_SHARD_DESCRIPTION` ("Combos"), and one INFO line says `Shard N (Combos) not read`. A halt on that shard is still reported. Its cash still counts and can still be moved. If Kalshi renames it, the empty-shard finding comes back rather than hiding a gap.
 - **The caller passes only shards with cash above zero.** The function cannot tell a zero balance from a funded shard.
 
 ## Order routing is per leg

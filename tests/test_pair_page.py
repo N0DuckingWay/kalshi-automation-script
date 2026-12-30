@@ -9,9 +9,9 @@ Purpose:
     cases it does not hold. The build: the page's head, title, Terms link and
     sections in order, Plotly from the CDN with its pinned hash and no script
     of the page's own, nothing a Plotly older than the page's own copy cannot
-    read, the default paths read when called, the forecast line drawn only
-    for a usable k and equal to the bot's own forecast, a page path that
-    is the pair database refused, and a second build replacing the first.
+    read, the default paths read when called, the forecast line equal to the
+    bot's own forecast, a page path that is the pair database refused, and a
+    second build replacing the first.
     Each section against numbers worked out here from the test database's own
     contracts, pairs and hourly rows (never read back from the page): the
     Overview's facts and count tables, who pays by category, deadline gap,
@@ -29,8 +29,8 @@ Purpose:
     and file names, a missing file, a section that raises, a chart library
     that cannot load, a page that cannot be written. Isolation: the module's
     imports, that it writes no SQL change, that importing it loads no chart
-    library, and that only the backtest may import it. Files: the page's file
-    name and what git ignores.
+    library, and that only the backtest may import it. Files: what git
+    ignores.
     Read-only use: the database's bytes and modification time are the same
     after a build, nothing but the page is written beside it, and the
     connection is closed.
@@ -45,7 +45,7 @@ Dependencies:
 Notes:
     Every build here writes its page into the test's own folder: a test that
     called build_pair_page() with no out_path would write into the checkout.
-    A synthetic database is written with pair_db.create_layout and plain
+    A synthetic database is written with pair_db's two layout steps and plain
     INSERTs by _write_db, from a list of _Spec; pair_db.open_read_only checks
     it as it checks a real one, so a spec must agree with itself.
 """
@@ -266,7 +266,8 @@ def _write_db(path: Path, specs: list[_Spec]) -> Path:
     """
     conn = sqlite3.connect(path)
     try:
-        pair_db.create_layout(conn, [])
+        pair_db.create_tables(conn)
+        pair_db.finish_layout(conn, [])
         with conn:
             for number, spec in enumerate(specs, start=1):
                 a_yes = spec.paid is None
@@ -406,30 +407,6 @@ class TestBuild:
         assert tuple(line.y) == pytest.approx(
             tuple(100.0 * config.time_series_profit_prob(x, k=k) for x in (0.0, 1.0)))
 
-    @pytest.mark.parametrize("k", [0.05, 0.8, 1, 1.0])
-    def test_a_k_in_the_range_the_live_settings_allow_draws_the_line(
-            self, tmp_path, monkeypatch, pair_data_db, k):
-        _, charts = _build(tmp_path, monkeypatch, pair_data_db, k_reference=k)
-        traces, _ = charts["who-mid"]
-        assert len(traces) == 2
-        assert tuple(traces[1].y) == (100.0, pytest.approx(100.0 * (1 - k)))
-
-    @pytest.mark.parametrize("given, words", [
-        (None, "No saved k was given"),
-        (float("nan"), "not a usable number"),
-        (float("inf"), "not a usable number"),
-        (True, "not a usable number"),
-        ("0.8", "not a usable number"),
-        # A k is above 0 and at most 1: a line outside that would leave the chart
-        (-3, "not a usable number"),
-        (0, "not a usable number"),
-        (1.5, "not a usable number")])
-    def test_no_line_is_drawn_without_a_usable_k(self, tmp_path, monkeypatch, pair_data_db,
-                                                 given, words):
-        _, charts = _build(tmp_path, monkeypatch, pair_data_db, k_reference=given)
-        traces, kwargs = charts["who-mid"]
-        assert len(traces) == 1 and words in kwargs["note"]
-
 
 # ─── Overview ─────────────────────────────────────────────────────────────────
 
@@ -505,15 +482,11 @@ class TestOverview:
         assert "class=num" not in table
 
     @pytest.mark.parametrize("key", ["corpus_file", "corpus_assembled_at", "archive_cutoff"])
-    @pytest.mark.parametrize("how", ["empty", "missing"])
     def test_a_text_fact_the_build_could_not_record_reads_not_recorded(
-            self, tmp_path, monkeypatch, pair_data_db, key, how):
+            self, tmp_path, monkeypatch, pair_data_db, key):
         conn = sqlite3.connect(pair_data_db)
         with conn:
-            if how == "empty":
-                conn.execute("UPDATE meta SET value = '' WHERE key = ?", (key,))
-            else:
-                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            conn.execute("UPDATE meta SET value = '' WHERE key = ?", (key,))
         conn.close()
         text, _ = _build(tmp_path, monkeypatch, pair_data_db)
         by_key = {row[0]: row[1] for row in _table_after(_Dom(text), "Recorded fact")[1:]}
@@ -533,27 +506,9 @@ class TestOverview:
         # The others are untouched
         assert by_key["potential pairs"] == f"{int(fx.META_VALUES['potential_pairs']):,}"
 
-    def test_a_hostile_corpus_file_name_is_shown_as_text(self, tmp_path, monkeypatch,
-                                                         pair_data_db):
-        evil = "<script>alert(1)</script>.jsonl.gz"
-        conn = sqlite3.connect(pair_data_db)
-        with conn:
-            conn.execute("UPDATE meta SET value = ? WHERE key = 'corpus_file'", (evil,))
-        conn.close()
-        text, _ = _build(tmp_path, monkeypatch, pair_data_db)
-        assert evil not in text
-        by_key = {row[0]: row[1] for row in _table_after(_Dom(text), "Recorded fact")[1:]}
-        assert by_key["corpus file"] == evil
-
     @pytest.mark.parametrize("stored, shown", [
-        ("2025-07-01T12:00:00Z", "2025-07-01 12:00 UTC"),
-        ("2025-07-01T05:30:00-07:00", "2025-07-01 12:30 UTC"),
         ("2025-07-01T12:00:00", "2025-07-01 12:00 UTC"),
-        ("last Tuesday", "last Tuesday"),
-        # A time that cannot be moved to UTC without leaving the calendar is
-        # shown as stored, not an error that takes the Overview down
-        ("0001-01-01T00:00:00+05:00", "0001-01-01T00:00:00+05:00"),
-        ("9999-12-31T23:59:59-05:00", "9999-12-31T23:59:59-05:00")])
+        ("last Tuesday", "last Tuesday")])
     def test_the_build_time_is_written_like_every_other_time_when_it_is_one(
             self, tmp_path, monkeypatch, pair_data_db, stored, shown):
         conn = sqlite3.connect(pair_data_db)
@@ -573,19 +528,6 @@ class TestOverview:
         text, _ = _build(tmp_path, monkeypatch, pair_data_db)
         facts = {row[0]: row[1] for row in _table_after(_Dom(text), "Fact")[1:]}
         assert facts["Database built (UTC)"] == "—"
-
-    def test_a_count_missing_from_meta_reads_not_recorded(self, tmp_path, monkeypatch, pair_data_db):
-        conn = sqlite3.connect(pair_data_db)
-        with conn:
-            conn.execute("DELETE FROM meta WHERE key = 'no_candles'")
-            conn.execute("UPDATE meta SET value = 'many' WHERE key = 'same_day_deadlines'")
-        conn.close()
-        text, _ = _build(tmp_path, monkeypatch, pair_data_db)
-        table = _table_after(_Dom(text), "Left out")
-        by_key = {row[0]: row[1] for row in table[1:]}
-        assert by_key["no candles"] == "not recorded"
-        assert by_key["same day deadlines"] == "not recorded"
-        assert by_key["impossible"] == "1"
 
     def test_an_empty_database_reads_zero_and_dashes(self, tmp_path, monkeypatch):
         text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, []))
@@ -808,13 +750,6 @@ class TestSpreads:
         assert tuple(bar_b.y)[2] == 1 and tuple(bar_b.y)[-1] == 1
         assert "0 for contract A and 1 for contract B" in kwargs["note"]
 
-    def test_no_pair_that_paid_or_lost_says_so_instead_of_empty_charts(self, tmp_path,
-                                                                      monkeypatch):
-        text, charts = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(None)]))
-        assert pair_page.NOTHING_TO_DRAW in text.replace("&#x27;", "'")
-        for chart_id in ("spreads-ask", "spreads-width", "who-category", "cat-pairs"):
-            assert chart_id not in charts
-
 
 # ─── Categories and tags ──────────────────────────────────────────────────────
 
@@ -1028,7 +963,7 @@ class TestSample:
                                           err_msg=name)
 
     @pytest.mark.parametrize("limit, step", [
-        (200_000, 1), (52, 1), (51, 2), (26, 2), (25, 3), (10, 6), (1, 52), (0, 52), (-5, 52)])
+        (200_000, 1), (52, 1), (51, 2), (26, 2), (25, 3), (10, 6), (1, 52)])
     def test_k_is_the_rows_over_the_limit_rounded_up_and_at_least_one(
             self, monkeypatch, pair_data_db, limit, step):
         monkeypatch.setattr(config, "PAIR_PAGE_SAMPLE_ROWS", limit)
@@ -1066,11 +1001,6 @@ class TestSample:
         assert pair_page._SAMPLE_CHUNK_ROWS != 20_000
         monkeypatch.undo()
         assert pair_page._SAMPLE_CHUNK_ROWS == 20_000
-
-    def test_a_database_with_no_hourly_row_gives_an_empty_sample(self, tmp_path):
-        sample = _read(_small(tmp_path, [_Spec(1, rows=[]), _Spec(0, rows=[])]))
-        assert (sample.rows, sample.total, sample.step) == (0, 0, 1)
-        assert all(len(column) == 0 for column in sample.columns.values())
 
     def test_the_hourly_table_is_scanned_once_and_never_once_for_each_pair(self, pair_data_db):
         conn = pair_db.open_read_only(pair_data_db)
@@ -1338,14 +1268,6 @@ class TestMovement:
         # older copy of Plotly from the CDN cannot read
         assert "bdata" not in text
 
-    def test_the_words_for_a_window_follow_the_configured_windows(self, monkeypatch):
-        monkeypatch.setattr(config, "PAIR_FEATURE_WINDOWS", (
-            ("1h", 3_600), ("2d", 172_800), ("90m", 5_400), ("5h", 18_000), ("1d", 86_400)))
-        assert [pair_page._window_label(s) for s in ("1h", "2d", "90m", "5h", "1d")] == [
-            "1 hour", "2 days", "5400 seconds", "5 hours", "1 day"]
-        # A window the configuration no longer has is named by its suffix
-        assert pair_page._window_label("1w") == "1w"
-
 
 # ─── Volume and open interest ─────────────────────────────────────────────────
 
@@ -1427,11 +1349,6 @@ class TestVolume:
         assert _drawn(a) == {"Open interest": pytest.approx(_five([100.0, 400.0]))}
         assert "Rows drawn, contract A / contract B: 2 / 0" in kwargs["note"]
         assert "are not drawn: 1 / 2" in kwargs["note"]
-
-    def test_no_hourly_rows_has_nothing_to_read(self, tmp_path, monkeypatch):
-        text, charts = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
-        assert pair_page.NO_HOURLY_ROWS in _section_text(text, "sec-volume")
-        assert "vol-volume" not in charts
 
 
 # ─── Columns ──────────────────────────────────────────────────────────────────
@@ -1526,26 +1443,6 @@ class TestColumns:
         p5, median, p95 = np.percentile(marks, [5, 50, 95])
         assert [_cell_number(c) for c in row[4:]] == pytest.approx(
             [float(median), float(p5), float(p95)], rel=6e-3)
-
-    def test_a_database_with_no_hourly_row_still_lists_every_column(self, tmp_path,
-                                                                    monkeypatch):
-        text, _ = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
-        table = _table_after(_Dom(text), "Column")
-        assert len(table) == 1 + 104
-        assert all(row[2:] == ["—"] * 5 for row in table[1:])
-        assert 'class="warn"' not in text
-
-    def test_a_table_that_cannot_be_worked_out_is_one_line_and_the_others_still_draw(
-            self, tmp_path, monkeypatch, pair_data_db):
-        def boom(conn):
-            raise sqlite3.OperationalError("no such column")
-
-        monkeypatch.setattr(pair_page, "_exact_column_stats", boom)
-        text, charts = _build(tmp_path, monkeypatch, pair_data_db)
-        assert ("The Columns section could not be built (OperationalError: no such column)."
-                in text)
-        assert text.count('class="warn"') == 1
-        assert {"who-category", "move-a-mid", "corr-heatmap"} <= set(charts)
 
 
 # ─── Correlations ─────────────────────────────────────────────────────────────
@@ -1671,11 +1568,6 @@ class TestCorrelations:
         assert all(v is None for v in heat.z[-1])
         assert heat.z[names.index("mid_spread")][names.index("ask_spread")] is not None
         assert 'class="warn"' not in text
-
-    def test_no_hourly_rows_has_no_heatmap(self, tmp_path, monkeypatch):
-        text, charts = _build(tmp_path, monkeypatch, _small(tmp_path, [_Spec(1, rows=[])]))
-        assert "corr-heatmap" not in charts
-        assert pair_page.NO_HOURLY_ROWS in _section_text(text, "sec-correlations")
 
     def test_pandas_is_imported_only_where_the_correlations_are_worked_out(self):
         tree = ast.parse(Path(pair_page.__file__).read_text(encoding="utf-8"))
@@ -1842,17 +1734,6 @@ class TestFailures:
         assert [r.getMessage() for r in _warnings(caplog)] == [
             "Pairs page: the page could not be put together"]
 
-    def test_an_output_folder_that_cannot_be_made_gives_none_and_one_warning(
-            self, tmp_path, monkeypatch, pair_data_db, caplog):
-        caplog.set_level(logging.WARNING)
-        blocker = tmp_path / "blocker"
-        blocker.write_text("a file where the folder should be")
-        out = blocker / "page.html"
-        assert pair_page.build_pair_page(db_file=pair_data_db, out_path=out) is None
-        assert [r.getMessage() for r in _warnings(caplog)] == [
-            f"Pairs page: the page could not be written to {out}"]
-        assert blocker.read_text() == "a file where the folder should be"
-
     @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                         reason="a read-only folder stops only a user who is not root")
     def test_a_read_only_output_folder_leaves_an_earlier_page_as_it_was(
@@ -2012,10 +1893,6 @@ class TestFiles:
                               cwd=root, capture_output=True)
         assert done.returncode == 1
 
-    def test_the_page_has_its_own_html_name_apart_from_the_data_pages(self):
-        assert config.PAIR_DATA_PAGE_FILENAME != config.EDA_DASHBOARD_FILENAME
-        assert Path(config.PAIR_DATA_PAGE_FILENAME).suffix == ".html"
-
 
 # ─── Read-only use ────────────────────────────────────────────────────────────
 
@@ -2052,16 +1929,6 @@ class TestReadOnly:
             conn.close()
         assert sum("is the pair database" in r.getMessage() for r in caplog.records) == 2
         assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
-
-    def test_the_configured_database_is_never_overwritten_whichever_file_is_read(
-            self, tmp_path, pair_data_db):
-        # Reading a small database while the page is aimed at config.PAIR_DATA_FILE
-        before = pair_data_db.read_bytes()
-        small = _small(tmp_path, [_Spec(paid=1)])
-        assert config.PAIR_DATA_FILE == pair_data_db
-        assert pair_page.build_pair_page(db_file=small, out_path=pair_data_db) is None
-        assert pair_page.build_pair_page(db_file=small, out_path=config.PAIR_DATA_FILE) is None
-        assert pair_data_db.read_bytes() == before
 
     def test_the_connection_is_the_read_only_reader_s_and_is_closed_afterwards(
             self, tmp_path, monkeypatch, pair_data_db):

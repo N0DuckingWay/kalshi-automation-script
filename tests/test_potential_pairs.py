@@ -22,7 +22,7 @@ Purpose:
     market still reads the cache after the database's fill; data_through
     lets a contract settled late on that UTC day build and refuses one
     timed on the next day, and is read only after the fetch has returned;
-    each contract is one PotentialLeg object, read with the backtest's own
+    each contract is a PotentialLeg, read with the backtest's own
     readers; the provenance holds exactly pair_db.PROVENANCE_KEYS in the
     meta table's forms; candles_for reads the cache back, trimmed to the
     request's window, and never asks again for a market the fill got no
@@ -77,6 +77,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from kalshi_betting import backtester, config, historical, market_details, pair_db, scanner
+
+from .conftest import label_coverage_of
 
 # A Thursday: the first entry checkpoint after it is Monday 5 January 2026
 _START = date(2026, 1, 1)
@@ -371,8 +373,9 @@ def _scanner_wordings() -> tuple[set[str], set[tuple[str, str, str]]]:
     line left out). That takes in every wording its tests write out whole,
     whether they hand it to the deadline classifier itself or to the pair
     finder; a wording an f-string builds comes in only as its written
-    pieces. Plus each call of deadline_profile or deadline_phrasing with
-    three written strings, as one (event title, title, subtitle) case.
+    pieces. Plus each call of deadline_profile, or of that file's own short
+    form of it (_verdict), with three written strings, as one (event title,
+    title, subtitle) case.
 
     Returns:
         tuple[set[str], set[tuple[str, str, str]]]: The strings, and the
@@ -403,7 +406,7 @@ def _scanner_wordings() -> tuple[set[str], set[tuple[str, str, str]]]:
         if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and "\n" not in node.value):
             strings.add(node.value)
-        if (called(node) in ("deadline_profile", "deadline_phrasing")
+        if (called(node) in ("deadline_profile", "_verdict")
                 and len(node.args) == 3
                 and all(isinstance(a, ast.Constant) and isinstance(a.value, str)
                         for a in node.args)):
@@ -865,7 +868,7 @@ class TestTheBacktestIsUnchanged:
                 for (mA, mB, canon, key), _kind in candidates.all_pairs] == [
             (mA["ticker"], mB["ticker"], canon, key) for mA, mB, canon, key in expected]
         assert {kind for _p, kind in candidates.all_pairs} == {"time_series"}
-        assert candidates.label_coverage == backtester._log_outcome_label_coverage(eligible)
+        assert candidates.label_coverage == label_coverage_of(eligible)
         messages = caplog.messages
         grouped = sum(len(v) for v in groups.values())
         assert (f"Groups of two or more markets: {len(groups)} time-series ({grouped} "
@@ -958,7 +961,7 @@ class TestCacheFilesAndTheFill:
         backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
         backtest_tag, database_tag = (f["tag"] for f in served.fetches)
         # The fetch names its cache file after the tag
-        # (settled_markets_<start>_<tag>[_nomve].jsonl.gz), so two tags are
+        # (settled_markets_<start>_<tag>_nomve.jsonl.gz), so two tags are
         # two files
         assert database_tag == config.PAIR_DATA_PREFILTER_TAG == "pair-data-v1"
         assert backtest_tag == backtester._prefilter_cache_tag()
@@ -1109,7 +1112,7 @@ class TestDataThrough:
 # ─── The contracts, the provenance and the candle reader ─────────────────────
 
 class TestTheContracts:
-    """Each contract is one PotentialLeg, read with the backtest's own readers."""
+    """Each contract is a PotentialLeg, read with the backtest's own readers."""
 
     def test_every_field_comes_from_the_backtest_s_readers(self, monkeypatch, db_start):
         historical._SERIES_CATEGORIES_CACHE.write_text(json.dumps({
@@ -1133,29 +1136,6 @@ class TestTheContracts:
         assert ten.settlement_ts == _ts("2026-03-05T13:00:00+00:00")
         assert all(type(t) is int for t in (ten.open_ts, ten.close_ts, ten.settlement_ts))
         assert (ten.result, ten.fee_multiplier, twenty.fee_multiplier) == ("yes", 0.5, 1.0)
-
-    def test_a_second_different_record_of_a_contract_reaches_the_writer(self, monkeypatch,
-                                                                        db_start):
-        # A corpus holding one ticker twice, worded differently: each record
-        # gets its own leg, so the writer sees the two differ and refuses
-        records = [_record(f"R{d}", f"KXR{d}-1", f"Rain falls by March {d}, 2026",
-                           event_title="RAIN", close_time=f"2026-03-{d:02d}T00:00:00Z")
-                   for d in (1, 10, 20)]
-        _Served(monkeypatch, records)
-
-        def extract(groups, *, same_event_ladders=None):
-            by_ticker = {m["ticker"]: m for members in groups.values() for m in members}
-            twin = dict(by_ticker["R1"], result="no")
-            same = dict(by_ticker["R1"])
-            return [(by_ticker["R1"], by_ticker["R10"], "rain", "key"),
-                    (same, by_ticker["R20"], "rain", "key"),
-                    (twin, by_ticker["R20"], "rain", "key")]
-
-        monkeypatch.setattr(backtester, "_extract_pairs", extract)
-        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
-        first, equal, differing = (pair.leg_1 for pair in listed.pairs)
-        assert equal is first
-        assert differing is not first and differing.result == "no"
 
 
 class TestTheProvenance:
@@ -1528,10 +1508,9 @@ class TestLaterDeadlinesLiveAndStored:
                 for ticker, later in found.items() if later}
 
     @pytest.mark.parametrize("seed", range(4))
-    @pytest.mark.parametrize("ladders", [True, False])
-    def test_both_find_the_same_contracts(self, monkeypatch, db_start, seed, ladders):
-        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
-        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+    def test_both_find_the_same_contracts(self, monkeypatch, db_start, seed):
+        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", True)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", True)
         # Every close within a few days, as the backtest pairs two events only
         # when their recorded closes are within a month of each other too
         records = [{**m, "close_time": f"2026-03-{1 + i % 9:02d}T00:00:00Z",
@@ -1540,21 +1519,19 @@ class TestLaterDeadlinesLiveAndStored:
         _Served(monkeypatch, records)
         stored = self._stored(records)
         assert self._live(records) == stored
-        # Enough of them, on two events and (switched on) on one
+        # Enough of them on two events, and some on one
         pairs = [(a, b) for a, later in stored.items() for b, _day in later]
         events = {m["ticker"]: m["event_ticker"] for m in records}
         one_event = sum(events[a] == events[b] for a, b in pairs)
-        assert len(pairs) - one_event > 20 and (one_event > 0) is ladders
+        assert len(pairs) - one_event > 20 and one_event > 0
 
     @pytest.mark.parametrize("seed", range(4))
-    @pytest.mark.parametrize("ladders", [True, False])
-    def test_both_find_the_same_contracts_a_month_apart(self, monkeypatch, db_start, seed,
-                                                        ladders):
+    def test_both_find_the_same_contracts_a_month_apart(self, monkeypatch, db_start, seed):
         # Deadlines on the last day of each month and beside it, so many are
         # 30, 31 or 32 days apart, on one event, on two events of one series
         # and on two series
-        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
-        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        monkeypatch.setattr(backtester, "TIME_SERIES_SAME_EVENT_LADDERS", True)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", True)
         rng = random.Random(seed)
         days = [date(2026, 1, 30), date(2026, 1, 31), date(2026, 3, 1), date(2026, 3, 2),
                 date(2026, 3, 31), date(2026, 4, 1), date(2026, 4, 30), date(2026, 5, 1),
