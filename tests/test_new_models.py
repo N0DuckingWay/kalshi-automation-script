@@ -1026,6 +1026,9 @@ def test_saved_settings_of_every_kind_give_what_a_full_run_gives(
         name not in ("none saved", "a model, all pairs"))
     assert nm.first_difference(whole.ranking_replays, update.sweep.ranking_replays, "it") is None
     assert nm.first_difference(whole.k_by_days, update.sweep.k_by_days, "it") is None
+    # Measured, wherever there are pairs enough: a sentence saying why not is always the same
+    assert isinstance(update.sweep.k_by_days, backtester.KByDaysResults) is (
+        name not in ("none saved", "one k, closing rule"))
     before = checked.saved.sweep.ranking_replays
     if checked.saved.models.saved_model_kind is None:
         # No model in it, so it is the saved run's own

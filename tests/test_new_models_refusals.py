@@ -312,10 +312,11 @@ def test_no_full_backtest_asks_to_delete_the_forecasts(folder, no_training, kept
     """
     Its own training finds a damaged file and makes the forecasts again.
 
-    No other check reads the page in the middle.
+    No other check reads the page that is emptied: it holds XGBoost's forecasts, and
+    only Logit's are read before the training.
     """
     path = folder / FORECASTS
-    _damage(path, kept=kept)
+    _damage(path, 0.4, kept=kept)
     said = _refused(folder)
     assert says in said and "Run this again" not in said
     assert said.endswith(f"\n{FULL_RUN}") and "elete" not in said

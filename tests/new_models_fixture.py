@@ -160,7 +160,7 @@ def small_constants(patcher: pytest.MonkeyPatch) -> None:
     """
     for name, value in SMALL.items():
         patcher.setattr(config, name, value)
-    patcher.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0, 0.1))
+    patcher.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0, 0.2))
     patcher.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (1.0,))
     patcher.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (0.75,))
     patcher.setattr(backtester, "SIZE_CAP_SWEEP", (0.1, 0.2))
@@ -170,8 +170,10 @@ def small_constants(patcher: pytest.MonkeyPatch) -> None:
     # Two choices are enough for a menu. 7 days is the run's own wait, so it has to stay
     patcher.setattr(backtester, "REBALANCE_MATURITY_DAYS", (0, 7))
     patcher.setattr(backtester, "REBALANCE_WAIT_DAYS_CHOICES", (1, 7))
-    # So short a backtest settles 79 pairs, and the page's per-category k menu needs this many
+    # So short a backtest settles 79 pairs, too few for the page's per-category k menu and
+    # its K by days section, which then only says that nothing was measured
     patcher.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 40)
+    patcher.setattr(backtester, "K_BY_DAYS_MIN_PAIRS", 30)
     # Room enough on the disk, however full this computer's is
     patcher.setattr(new_models.shutil, "disk_usage", lambda _path: SimpleNamespace(free=10 ** 12))
     # The page's stock-market comparison: no download
@@ -463,11 +465,11 @@ def saved_settings() -> dict[str, config.LiveSettings | None]:
     base = replace(config.live_settings(), origin="saved for the test")
     model = {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin("xgboost")}
     rules = {**config.model_fixed_toggles("my_rules"), "model": make_model_pin("logit"),
-             "model_rules": "my_rules", "spread_band": (0.1, 1.0)}
+             "model_rules": "my_rules", "spread_band": (0.2, 1.0)}
     return {
         "none saved": None,
         "one k": base,
-        "one k, a band": replace(base, spread_band=(0.1, 1.0), tier_floors=False),
+        "one k, a band": replace(base, spread_band=(0.2, 1.0), tier_floors=False),
         "one k, closing rule": replace(base, buy_min_days_to_close=3),
         "per-category k": replace(base, **config.CATEGORY_K_FIXED_TOGGLES,
                                   category_k=make_k_table(categories=("Crypto", "Politics"))),
