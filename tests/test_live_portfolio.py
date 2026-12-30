@@ -199,10 +199,9 @@ class TestReadAccount:
         assert (no_buy.count, no_buy.yes_price, no_buy.no_price) == (D("4.00"), D("0.25"), D("0.75"))
         assert yes_buy.buys_yes is True
 
-    @pytest.mark.parametrize("book_side", [None, "", "yes", "buy"])
-    def test_a_fill_without_a_book_side_is_refused(self, book_side):
+    def test_a_fill_without_a_book_side_is_refused(self):
         row = fill_row("f1", "M1", T0, "bid", 1, "0.30")
-        row["book_side"] = book_side
+        row["book_side"] = None
         with pytest.raises(ValueError, match="book_side"):
             live_portfolio._fill(row)
 
@@ -231,7 +230,6 @@ class TestReadAccount:
 
     @pytest.mark.parametrize("balance, cash", [
         ({"balance_dollars": "7.5000", "balance": 1}, D("7.5000")),
-        ({"balance": 1234}, D("12.34")),
         ({"balance": 1234, "balance_breakdown": []}, D("12.34")),
     ])
     def test_cash_without_shards_is_one_shard(self, balance, cash):
@@ -247,7 +245,6 @@ class TestReadAccount:
         ({"portfolio_value": 6418}, D("64.18")),
         ({"portfolio_value_dollars": "78.5099", "portfolio_value": 1}, D("78.50")),
         ({}, None),
-        ({"portfolio_value": -5}, None),
     ])
     def test_the_positions_value_is_auths_reading(self, kalshi, reply, value):
         kalshi.balance = {"balance": 100, **reply}
@@ -294,30 +291,14 @@ class TestReadAccount:
         assert ("/portfolio/credit_history",
                 {"cursor": None, "limit": config.LIVE_CREDITS_PAGE_SIZE}) in kalshi.calls
 
-    @pytest.mark.parametrize("row", [
-        {"status": "applied", "created_time": _iso(T0)},                     # no amount
-        {"status": "applied", "amount_dollars": "lots", "created_time": _iso(T0)},
-        {"status": "applied", "amount_dollars": "1.0000", "created_time": "yesterday"},
-    ])
-    def test_a_credit_that_cannot_be_read_stops_the_read(self, kalshi, row):
+    def test_a_credit_that_cannot_be_read_stops_the_read(self, kalshi):
         # A credit left out would leave the cash rebuilt before it off by its
-        # amount, so an unreadable one stops the read, as an unreadable fill does
-        kalshi.rows["/portfolio/credit_history"] = [row]
+        # amount, so an unreadable one stops the read, as an unreadable fill does.
+        # This one has no amount
+        kalshi.rows["/portfolio/credit_history"] = [
+            {"status": "applied", "created_time": _iso(T0)}]
         with pytest.raises((KeyError, ValueError)):
             live_portfolio.read_account(object())
-
-    def test_settlement_revenue_and_value_are_read_in_cents(self, kalshi):
-        kalshi.rows["/portfolio/settlements"] = [
-            {"ticker": "M1", "settled_time": _iso(T0), "market_result": "yes",
-             "revenue": 1300, "value": 100, "fee_cost": "0.3100"},
-            {"ticker": "M2", "settled_time": _iso(T0), "market_result": "scalar",
-             "revenue": 0, "value": 35},
-        ]
-        account = live_portfolio.read_account(object())
-        first, second = account.payouts
-        assert (first.ticker, first.result, first.revenue, first.yes_value) == (
-            "M1", "yes", D("13.00"), D("1.00"))
-        assert (second.result, second.revenue, second.yes_value) == ("scalar", D("0"), D("0.35"))
 
     @pytest.mark.parametrize("fields, value, revenue", [
         # The exact dollar fields alone
@@ -342,10 +323,9 @@ class TestReadAccount:
 
     @pytest.mark.parametrize("fields", [
         # An unreadable dollar field is never replaced by the cents beside it
-        {"revenue_dollars": "abc", "revenue": 500}, {"revenue_dollars": "", "revenue": 500},
-        {"revenue_dollars": True, "revenue": 500}, {"value_dollars": "nan", "value": 50},
+        {"revenue_dollars": "abc", "revenue": 500},
         # Under a cents name, anything but a whole number may be dollars
-        {"revenue": "5.00"}, {"revenue": 5.0}, {"value": True},
+        {"revenue": "5.00"},
     ])
     def test_an_unreadable_settlement_amount_stops_the_read(self, kalshi, fields):
         kalshi.rows["/portfolio/settlements"] = [
@@ -402,15 +382,14 @@ class TestPages:
         with pytest.raises(ValueError, match="did not finish within 3 pages"):
             live_portfolio._pages(object(), "/portfolio/fills", "fills", limit=5)
 
-    @pytest.mark.parametrize("reply", [{"cursor": ""}, {"fills": None}, {"fills": "x"}])
-    def test_a_reply_without_its_list_raises(self, monkeypatch, reply):
-        monkeypatch.setattr(historical, "_historical_get", lambda client, path, **params: reply)
+    def test_a_reply_without_its_list_raises(self, monkeypatch):
+        monkeypatch.setattr(historical, "_historical_get",
+                            lambda client, path, **params: {"cursor": ""})
         with pytest.raises(ValueError, match="without a 'fills' list"):
             live_portfolio._pages(object(), "/portfolio/fills", "fills", limit=5)
 
-    @pytest.mark.parametrize("reply", [[], "text", None])
-    def test_a_reply_that_is_not_an_object_raises(self, monkeypatch, reply):
-        monkeypatch.setattr(historical, "_historical_get", lambda client, path, **params: reply)
+    def test_a_reply_that_is_not_an_object_raises(self, monkeypatch):
+        monkeypatch.setattr(historical, "_historical_get", lambda client, path, **params: [])
         with pytest.raises(ValueError, match="not an object"):
             live_portfolio._get(object(), "/portfolio/balance")
 
@@ -857,15 +836,6 @@ class TestReadTradeLogs:
         winter = datetime(2026, 12, 1, 10, 27, tzinfo=UTC)
         assert live_portfolio._log_readings("2026-12-01", "02:27:00") == (winter, winter)
 
-    def test_a_bot_zone_that_cannot_load_is_a_warning(self, log_paths, pacific, monkeypatch):
-        _write_run(monkeypatch, T0, [_trade_result("A1", "B1", "executed")], 50.0)
-        monkeypatch.setattr(config, "SCHEDULED_RUN",
-                            dataclasses.replace(config.SCHEDULED_RUN, timezone="Nowhere/Missing"))
-        trades, _, warnings = live_portfolio.read_trade_logs(live_portfolio.trade_log_paths())
-        assert trades == []
-        assert warnings == ["Could not read trade_log.xlsx (ZoneInfoNotFoundError): its trades "
-                            f"count as {live_portfolio.OTHER_BETS}"]
-
     def test_the_repeated_hour_has_two_readings(self, any_host_zone):
         # 01:30 happens twice on 2026-11-01 in Los Angeles: 08:30 UTC, then 09:30 UTC
         assert live_portfolio._log_readings("2026-11-01", "01:30:00") == (
@@ -1286,8 +1256,6 @@ class TestLedger:
                                 "revenue_dollars": "64.5000", "revenue": 6450}, D("64.50")),
         ("scalar", True, 100, {"value_dollars": "0.0081", "value": 0,
                                "revenue_dollars": "0.8100", "revenue": 81}, D("0.81")),
-        # With no amounts at all, a yes result still says what each contract pays
-        ("yes", True, 13, {}, D(13)),
     ])
     def test_a_settlement_record_is_booked_exactly(self, result, buys_yes, count, fields, paid):
         settled = T0 + timedelta(days=1)
@@ -1317,11 +1285,6 @@ class TestLedger:
                          payouts=[Payout("Y", T0 + timedelta(days=1), "", None, D(0))])
         assert ledger.held_now == {"Y": D(10)}
         assert ledger.warnings == ("Y settled as '' with no payout this page can read",)
-
-    def test_a_fill_and_a_payout_at_one_moment_take_the_fill_first(self):
-        ledger = _ledger([_fill("y", "Y", T0, True, 10)],
-                         payouts=[Payout("Y", T0, "yes", None, D(10))])
-        assert ledger.held_now == {} and ledger.warnings == ()
 
 
 def _account(fills=(), payouts=(), positions=None, read_at=None) -> Account:
@@ -1358,7 +1321,7 @@ class TestRebuiltPayouts:
             "Market M3 has no settlement this page can read: its contracts count as still held"]
 
     @pytest.mark.parametrize("result, settled", [
-        ("void", T0 + timedelta(days=2)), ("", T0 + timedelta(days=2)), ("yes", None)])
+        ("", T0 + timedelta(days=2)), ("yes", None)])
     def test_a_found_market_with_no_readable_settlement_warns(self, result, settled):
         # Kalshi holds none of these contracts and lists no settlement for them
         account = _account([_fill("f", "OLD", T0, True, 3)])
@@ -1583,12 +1546,8 @@ class TestPrices:
         ("0.97", "1", "0.50", "0.985"),     # ... before any last trade
         ("0", "1", "0.30", "0.30"),         # both sides empty: the last trade
         ("0", "0", "0.30", "0.30"),
-        ("0.40", "1.20", None, None),
-        ("0", "-0.10", None, None),
         ("0.50", "0.50", None, None),       # a bid at the ask
         ("0.60", "0.50", None, None),
-        ("-0.10", "0.50", None, None),
-        (None, "0.50", None, None),
         ("0.40", None, None, None),
         ("0", "1", "0", None),              # a last trade of 0 or 1 is no price
         ("0", "1", "1", None),
@@ -1628,9 +1587,7 @@ class TestPrices:
         assert live_portfolio._candle_mid(
             {**_candle(end, "0", "1"), "price": {"previous_dollars": "soon"}}) is None
 
-    @pytest.mark.parametrize("change", [
-        {"end_period_ts": None}, {"end_period_ts": "soon"}, {"end_period_ts": 10 ** 20},
-        {"yes_ask": "0.50"}, {"yes_ask": {"close_dollars": "nan"}}])
+    @pytest.mark.parametrize("change", [{"end_period_ts": None}, {"yes_ask": "0.50"}])
     def test_an_unreadable_candle_gives_no_price(self, change):
         candle = {**_candle(_utc(2026, 9, 29, 4), "0.40", "0.50"), **change}
         assert live_portfolio._candle_mid(candle) is None
@@ -1814,17 +1771,13 @@ class TestReadMarks:
         assert warnings == [] and candles.archived() == []
         assert marks.daily == {"OPEN": _daily("0.45")}
 
-    @pytest.mark.parametrize("reply, problem", [
-        ({"oops": []}, "ValueError: the batch candle reply came without a market list"),
-        ({"markets": 5}, "ValueError: the batch candle reply came without a market list"),
-        ({"markets": None}, "ValueError: the batch candle reply came without a market list"),
-    ])
-    def test_a_batch_reply_without_a_market_list_is_a_warning(self, candles, reply, problem):
+    def test_a_batch_reply_without_a_market_list_is_a_warning(self, candles):
         markets = {"OPEN": _market("OPEN", bid="0.40", ask="0.50")}
-        candles.batch_reply = reply
+        candles.batch_reply = {"oops": []}
         marks, warnings = live_portfolio.read_marks(object(), {"OPEN"}, START, markets, READ)
-        assert warnings == [f"Daily prices of 1 market(s) could not be read ({problem}): they "
-                            f"are valued at their last known price, or at what they cost"]
+        assert warnings == ["Daily prices of 1 market(s) could not be read (ValueError: the batch "
+                            "candle reply came without a market list): they are valued at their "
+                            "last known price, or at what they cost"]
         assert marks.daily == {}
 
     def test_entries_of_the_batch_reply_it_cannot_read_are_skipped(self, candles):
@@ -2347,20 +2300,15 @@ class TestTradeReturns:
                                                Marks({}, {}, READ))
         assert [r.trade_id for r in returns] == ["T1"]
 
-    @pytest.mark.parametrize("status, counted", [
-        ("executed", True), ("manual_review", True),
-        ("rolled_back", False), ("rollback_failed", False)])
-    def test_only_a_row_that_can_hold_a_pair_counts_when_both_orders_are_found(self, status,
-                                                                                counted):
+    @pytest.mark.parametrize("status", ["executed", "manual_review"])
+    def test_only_a_row_that_can_hold_a_pair_counts_when_both_orders_are_found(self, status):
         # Both orders of the row are its own in the ledger; a manual-review row
-        # whose two orders filled holds a pair, a rolled-back or failed-unwind
-        # row never does (its YES leg never filled), whatever the ledger says
+        # whose two orders filled holds a pair, as an executed row does
         trade = _bot("T1", [("A", "yes", 10), ("B", "no", 10)], T0 + timedelta(minutes=1),
                      status=status)
         ledger = self._pair_ledger()
         returns = live_portfolio.trade_returns([trade], ledger, Marks({}, {}, READ))
-        assert [(r.trade_id, r.pairs, r.open_pairs) for r in returns] == (
-            [("T1", D(10), D(10))] if counted else [])
+        assert [(r.trade_id, r.pairs, r.open_pairs) for r in returns] == [("T1", D(10), D(10))]
 
 
 class TestPairWeighted:

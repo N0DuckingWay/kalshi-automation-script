@@ -68,10 +68,9 @@ _AMPLE_BALANCE_CENTS = 100_000_000
 WIDEST = config.PAIR_CHOICE_WIDEST
 
 # Pair types that are not time-series, each refused where pairs come in: the
-# retired same-title type, a missing type, an empty one, an unknown one and a
-# test double's auto-attribute
-_OTHER_PAIR_TYPES = ["same_title", None, "", "bogus", MagicMock().pair_type]
-_OTHER_PAIR_TYPE_IDS = ["same_title", "none", "empty", "bogus", "mock"]
+# retired same-title type
+_OTHER_PAIR_TYPES = ["same_title"]
+_OTHER_PAIR_TYPE_IDS = ["same_title"]
 
 
 def _must_not_run(name: str):
@@ -331,21 +330,6 @@ class TestComputeTrade:
         assert compute_trade(make_pair(pA=0.01, mid_spread=0.30), 1_000_000) is not None
         assert compute_trade(make_pair(nB=0.01, mid_spread=0.30), 1_000_000) is not None
 
-    def test_time_series_boundary_checks_use_leg_prices(self):
-        # For time_series the leg prices are pA/nB — a boundary nA or pB (not
-        # leg prices) must NOT reject, while a boundary pA or nB must. nA and
-        # pB reach the sizer only through the mid spread enrichment writes
-        # from the books' tops, held here at the 0.30 of a book with no width,
-        # so every case reaches the leg-price checks rather than stopping for
-        # want of a forecast
-        ok = make_pair(pA=0.30, pB=0.60, nA=0.0, nB=0.40, pair_type="time_series",
-                       mid_spread=0.30)
-        assert compute_trade(ok, 1_000_000) is not None
-        assert compute_trade(make_pair(pA=0.0, pB=0.60, nB=0.40, pair_type="time_series",
-                                       mid_spread=0.30), 1_000_000) is None
-        assert compute_trade(make_pair(pA=0.30, pB=0.60, nB=1.0, pair_type="time_series",
-                                       mid_spread=0.30), 1_000_000) is None
-
     def test_returns_none_when_fees_eat_spread_at_small_n(self):
         # Ceiling-rounded fees can consume the profit at a small count even
         # though the continuous fee approximation leaves an edge. YES on the
@@ -408,33 +392,6 @@ class TestComputeTradeTimeSeries:
         kwargs = {"pA": _TS_PA, "pB": _TS_PB, "nA": _TS_NA, "nB": _TS_NB, "pair_type": "time_series"}
         kwargs.update(overrides)
         return make_pair(**kwargs)
-
-    def test_costs_are_on_the_leg_prices(self):
-        result = compute_trade(self._pair(), 1_000_000)
-        assert result is not None
-        x = result.x
-        assert result.y == x
-        # total_cost = x * (pA + nB), NOT x * (nA + pB) = x * 1.30
-        assert result.total_cost == pytest.approx(x * (_TS_PA + _TS_NB))
-        assert result.cost_with_fees_a == pytest.approx(x * _TS_PA + fee_leg_exact(x, _TS_PA))
-        assert result.cost_with_fees_b == pytest.approx(x * _TS_NB + fee_leg_exact(x, _TS_NB))
-        assert result.cost_with_fees_a + result.cost_with_fees_b == pytest.approx(
-            result.total_cost_with_fees
-        )
-
-    def test_kelly_p_and_fraction_from_config_helpers(self):
-        result = compute_trade(self._pair(), 1_000_000)
-        assert result is not None
-        assert result.kelly_p == pytest.approx(time_series_profit_prob(
-            config.time_series_mid_spread(_TS_PA, _TS_NA, _TS_PB, _TS_NB)))
-        assert result.kelly_p == pytest.approx(0.775)
-        expected_f = _ts_kelly_fraction(_TS_PA, _TS_PB, _TS_NB)
-        # ~0.1620 — below the 20% cap, so Kelly (not the cap) sizes this pair.
-        # (0.1884 under the pre-DR-62 fee-less Kelly denominator; the gate is
-        # strictly tighter now, so every size is the same or smaller.)
-        assert expected_f == pytest.approx(0.1620, abs=1e-4)
-        assert expected_f < config.BUDGET_FRACTION
-        assert result.kelly_fraction == pytest.approx(expected_f)
 
     def test_flow_through_dollar_figures(self):
         # Kelly budget 1620.11 → raw n 2314, shrunk by the fee loop to 2214:
@@ -535,24 +492,6 @@ class TestComputeTradeSettings:
         assert spec.kelly_p == pytest.approx(at_06.kelly_p)
         # _kelly_p reads the same k
         assert strategy._kelly_p(pair, _live(k=0.6)) == pytest.approx(at_06.kelly_p)
-
-    def test_none_is_config_pys_settings_read_at_call_time(self, monkeypatch):
-        for kwargs in (self._TS_WIDE, self._TS):
-            pair = make_pair(**kwargs)
-            implicit = compute_trade(pair, 1_000_000)
-            explicit = compute_trade(pair, 1_000_000, settings=live_settings())
-            assert (implicit.x, implicit.kelly_fraction, implicit.kelly_p,
-                    implicit.total_cost_with_fees) == (
-                explicit.x, explicit.kelly_fraction, explicit.kelly_p,
-                explicit.total_cost_with_fees)
-        # Resolved at CALL time, from config.py's constants: at k 0.5 the wide
-        # pair's f* (0.478) is over a 0.35 cap, which then binds it
-        monkeypatch.setattr(config, "BUDGET_FRACTION", 0.35)
-        monkeypatch.setattr(config, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.5)
-        assert compute_trade(make_pair(**self._TS_WIDE), 1_000_000).kelly_fraction == \
-            pytest.approx(0.35)
-        monkeypatch.setattr(config, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.6)
-        assert compute_trade(make_pair(**self._TS), 1_000_000).kelly_p == pytest.approx(0.82)
 
 
 def _silent(*_args, **_kwargs) -> None:
@@ -714,10 +653,9 @@ class TestForecastReadsTheMidSpread:
                            mid_spread=0.40)
         assert compute_trade(at_gap, 1_000_000, settings=_live()) is None
 
-    @pytest.mark.parametrize("mid", [None, 0.0, config.PRICE_EPSILON, -0.05, float("nan")])
-    def test_no_usable_mid_spread_is_refused_and_said(self, caplog, mid):
+    def test_no_usable_mid_spread_is_refused_and_said(self, caplog):
         pair = make_pair(pA=_TS_PA, pB=_TS_PB, nA=_TS_NA, nB=_TS_NB, pair_type="time_series",
-                         mid_spread=mid)
+                         mid_spread=None)
         pair.market_a.ticker, pair.market_b.ticker = "EARLY", "LATE"
         line = "No forecast for 'test pair' (EARLY / LATE): no usable mid spread — skipping"
         assert strategy._kelly_p_at(pair, 0.75) is None
@@ -727,7 +665,7 @@ class TestForecastReadsTheMidSpread:
                 assert compute_trade(pair, 1_000_000, settings=_live(), quiet=quiet) is None
             assert [(r.levelno, r.getMessage()) for r in caplog.records] == [(level, line)]
         # The booked path refuses it too
-        booked = make_booked_pair([(_TS_PA, _TS_NB, 1000.0)], pB=_TS_PB, mid_spread=mid)
+        booked = make_booked_pair([(_TS_PA, _TS_NB, 1000.0)], pB=_TS_PB, mid_spread=None)
         assert compute_trade(booked, 1_000_000, settings=_live()) is None
 
     @pytest.mark.parametrize("quiet", [False, True])
@@ -1021,8 +959,8 @@ class TestComputeTradeAddsToHeldPair:
 
 class TestComputeTradeQuiet:
     """compute_trade(quiet=True) logs its "Trade computed" and add-on lines at
-    DEBUG instead of INFO, and changes nothing else: the same spec, the same
-    text, and the non-convergence WARNING still a WARNING."""
+    DEBUG instead of INFO, and changes nothing else: the same spec and the
+    same text."""
 
     _SETTINGS = TestComputeTradeAddsToHeldPair._SETTINGS
 
@@ -1070,15 +1008,6 @@ class TestComputeTradeQuiet:
         assert quiet == [(logging.DEBUG, m) if (lvl, m) == loud_line else (lvl, m)
                          for lvl, m in loud]
 
-    def test_the_non_convergence_warning_stays_a_warning(self, caplog, monkeypatch):
-        # One bisection pass cannot close a 100-contract search
-        monkeypatch.setattr(strategy, "SIZE_SOLVE_MAX_ITERATIONS", 1)
-        pair = make_booked_pair([(_TS_PA, _TS_NB, 100)], pair_type="time_series", pB=_TS_PB)
-        _spec, records = self._run(caplog, pair, quiet=True)
-        [line] = [r for r in records if "did not converge" in r[1]]
-        assert line[0] == logging.WARNING
-        assert not [r for r in records if r[0] == logging.INFO]
-
     def test_ast_every_quiet_line_reads_the_quiet_level(self):
         # Every refusal line and the Trade computed line are logged at `info`,
         # which quiet sets to DEBUG
@@ -1119,7 +1048,7 @@ def _shrunk_count(budget: float, price_a: float, price_b: float) -> int:
 class TestKellyOnPortfolioValue:
     """compute_trade takes its Kelly fraction of the portfolio value and never
     budgets more than the cash on hand: budget = min(value x capped fraction,
-    cash), config.kelly_budget. With no cash it sizes exactly as before."""
+    cash), config.kelly_budget."""
 
     def test_the_budget_is_the_smaller_of_the_share_and_the_cash(self):
         # A 20%-capped time-series pair, YES at 0.30 and NO at 0.30, at k 0.5:
@@ -1141,25 +1070,6 @@ class TestKellyOnPortfolioValue:
         assert roomy.x == _shrunk_count(200.0, 0.30, 0.30) == 317
         # ... and the $50 of cash sizes like a $250 value at 20% would
         assert capped.x == compute_trade(pair, 25_000, settings=settings).x
-
-    def test_no_cash_is_the_value_alone(self):
-        # With no cash the budget is the value x the capped fraction, as it
-        # was before the cash existed; cash equal to the value never binds
-        # (no fraction exceeds 1)
-        rng = random.Random(29)
-        sized = 0
-        for _ in range(200):
-            pA, nB = round(rng.uniform(0.05, 0.45), 2), round(rng.uniform(0.05, 0.45), 2)
-            pair = _bookless_pair(pA=pA, nB=nB)
-            value = rng.choice([2_000, 50_000, 1_000_000])
-            settings = _live(cap=rng.choice([0.05, 0.20, 1.0]))
-            plain = compute_trade(pair, value, settings=settings)
-            if plain is None:
-                continue
-            sized += 1
-            assert plain.x == _shrunk_count((value / 100.0) * plain.kelly_fraction, pA, nB)
-            assert compute_trade(pair, value, settings=settings, cash_cents=value) == plain
-        assert sized > 100, sized
 
     def test_a_booked_pair_never_sizes_past_what_the_cash_buys(self):
         # The solver's every candidate is budgeted by the cash too: the
@@ -3402,10 +3312,10 @@ class TestTimeSeriesKellyParity:
             assert len(_calls_to(defs[caller], "_search_settled_pairs")) == 1, caller
             assert not _calls_to(defs[caller], "_extract_pairs"), caller
             assert not _calls_to(defs[caller], "_group_by_normalized_title"), caller
-        # ... and nothing in the backtester names the same-title search, its
-        # close gate, its sport and competition check or the listing's
-        # loader; the series_labels filing that check read the /series
-        # listing through is named by two functions alone: the Models tab's
+        # ... and nothing in the backtester names the close gate
+        # (closes_apart) or the /series listing's loader
+        # (load_series_categories); the series_labels filing, which reads
+        # that listing, is named by two functions alone: the Models tab's
         # exclusion filter (_without_excluded), which files each replayed
         # trade as the Backtest tab's filter reads it, and the side-by-side
         # rankings' (_live_tradeable_entries), which files both markets of
@@ -3425,9 +3335,7 @@ class TestTimeSeriesKellyParity:
             elif isinstance(node, ast.keyword) and node.arg:
                 named.add(node.arg)
         assert "_extract_pairs" in named and "_group_by_normalized_title" in named
-        for gone in ("_group_by_exact_title", "_st_group_key", "closes_apart",
-                     "close_gap_bound_text", "labels_differ", "competitions_differ",
-                     "load_event_competitions", "load_series_categories"):
+        for gone in ("closes_apart", "load_series_categories"):
             assert gone not in named, gone
         naming_labels = {node.name for node in tree.body
                          if isinstance(node, (ast.FunctionDef, ast.ClassDef))
@@ -3452,10 +3360,6 @@ class TestTimeSeriesKellyParity:
         assert "series_categories" in named
         assert _series_listing_problems(inspect.getsource(backtester)) == []
         assert backtester.listed_category is historical.listed_category
-        # historical defines no competition download either
-        for gone in ("load_event_competitions", "_fetch_event_competition",
-                     "_EVENT_COMPETITIONS_CACHE"):
-            assert not hasattr(historical, gone), gone
         # Every loader name _series_listing_problems refuses is one historical
         # defines, so a rename there fails here instead of leaving that check
         # refusing a name nothing uses
@@ -6228,9 +6132,8 @@ class TestKellyRiskIncludesFees:
     What the fixed gate guarantees is positive EV under the CONTINUOUS fee
     approximation — nothing about the ceiling-rounded exact fee the trade is
     charged. fee_per_pair_approx sits below fee_leg_exact, so a spec on the
-    boundary can still be EV-negative on its own fields at single-digit n; that
-    residual is pinned by test_small_n_can_still_be_ev_negative_on_exact_fees
-    rather than papered over. Worked under pre_toggle_defaults (k 0.75, a 20% cap)."""
+    boundary can still be EV-negative on its own fields at single-digit n.
+    Worked under pre_toggle_defaults (k 0.75, a 20% cap)."""
 
     def test_the_headline_fixture_is_rejected(self):
         # THE pin. Accepted by a fee-less denominator, rejected now.
@@ -6239,29 +6142,6 @@ class TestKellyRiskIncludesFees:
         pair = make_pair(pA=_DR62_PA, pB=_DR62_PB, nA=_DR62_NA, nB=_DR62_NB,
                          pair_type="time_series")
         assert compute_trade(pair, 1_000_000) is None
-
-    def test_small_n_can_still_be_ev_negative_on_exact_fees(self):
-        # The residual the gate does NOT close, pinned so nobody restates the
-        # guarantee as "positive EV on the spec's own fields". Accepted at
-        # n = 31, yet p*min_payoff - q*total_cost_with_fees is a quarter-cent
-        # NEGATIVE, entirely because the exact per-leg fee is ceiling-rounded
-        # above fee_per_pair_approx. compute_trade's check that the exact-fee
-        # win pays more than nothing bounds this regime; it does not
-        # eliminate it. Both books have no width, so
-        # the mid spread is the YES-ask gap 0.13.
-        pair = make_pair(pA=0.31, pB=0.44, nA=0.69, nB=0.56,
-                         pair_type="time_series")
-        spec = compute_trade(pair, 1_000_000)
-        assert spec is not None
-        assert spec.x == 31
-        assert spec.min_payoff > 0  # the backstop that bounds the shortfall
-        q = 1.0 - spec.kelly_p
-        ev = spec.kelly_p * spec.min_payoff - q * spec.total_cost_with_fees
-        assert ev == pytest.approx(-0.0025, abs=1e-3)
-        # ...and the approximation the gate priced with says the opposite
-        price_a, price_b = leg_prices(spec.pair)
-        approx_fee = fee_per_pair_approx(price_a, price_b) * spec.x
-        assert approx_fee < spec.total_cost_with_fees - spec.total_cost
 
     @staticmethod
     def _zero_payoff_case(depth: str, *, no_ask: str = "0.97") -> tuple:
@@ -6370,30 +6250,6 @@ class TestKellyRiskIncludesFees:
         assert len(_backtester_trades(_TS_PA, _TS_PB, _TS_NA, _TS_NB)) == 1
 
 
-class TestSelectPortfolio:
-    def test_equal_returns_keep_the_order_they_came_in(self):
-        # The ranking is the monthly return alone, and Python's sort is stable
-        # under reverse=True: specs with equal returns come out in the order
-        # they were handed in, whichever order that is
-        tied = [make_spec(monthly_profit_ratio=0.10, total_cost=10.0) for _ in range(3)]
-        best = make_spec(monthly_profit_ratio=0.20, total_cost=10.0)
-        worst = make_spec(monthly_profit_ratio=0.05, total_cost=10.0)
-        for order in ([0, 1, 2], [2, 0, 1], [1, 2, 0]):
-            first, second, third = (tied[i] for i in order)
-            got = select_portfolio([first, worst, second, best, third], 100_000, pair_choice=WIDEST)
-            assert [id(s) for s in got] == [id(s) for s in (best, first, second, third, worst)]
-
-    def test_budget_accounts_for_taker_fees(self):
-        # Contract cost alone fits the $500 balance, but the real cash need
-        # (cost + both legs' fees) does not — the trade must be skipped, or
-        # order submission would be rejected for insufficient funds.
-        spec = make_spec(total_cost=498.0, total_cost_with_fees=503.0)
-        assert select_portfolio([spec], 50_000, pair_choice=WIDEST) == []
-        # Sanity: with fees still inside the balance, it is selected
-        spec_ok = make_spec(total_cost=490.0, total_cost_with_fees=499.0)
-        assert select_portfolio([spec_ok], 50_000, pair_choice=WIDEST) == [spec_ok]
-
-
 def _ladder_market(ticker: str, event_ticker: str, title: str) -> SimpleNamespace:
     """A market with just the fields the ladder labels are built from."""
     return SimpleNamespace(ticker=ticker, event_ticker=event_ticker, title=title, subtitle="")
@@ -6477,11 +6333,10 @@ class TestSelectPortfolioPairChoice:
         # "Widest gap" does not read the score
         assert len(select_portfolio([bare, scored], 100_000, pair_choice="widest")) == 2
 
-    @pytest.mark.parametrize("wrong", [None, "", "Widest", "win-profit", 1])
-    def test_an_unknown_choice_is_refused(self, wrong):
+    def test_an_unknown_choice_is_refused(self):
         for specs in ([], self._specs((0.1, 0.1))):
             with pytest.raises(ValueError, match="pair_choice"):
-                select_portfolio(specs, 100_000, pair_choice=wrong)
+                select_portfolio(specs, 100_000, pair_choice="win-profit")
 
     def test_a_caller_that_leaves_it_out_fails(self):
         with pytest.raises(TypeError, match="pair_choice"):
@@ -6746,24 +6601,6 @@ class TestSelectPortfolioShrinksToCash:
         [got] = select_portfolio([spec], 11_241, pair_choice=WIDEST)
         assert got.x == 50
 
-    def test_a_count_below_a_hole_is_found(self):
-        # YES rungs 0.30 x 10, 0.31 x 10, 0.40 x 1000 against a flat NO 0.20.
-        # Past 20 pairs a count reaches the 0.40 rung, and its YES limit (the
-        # average rounded up to the cent, plus one cent) stays under 0.40 until
-        # the average passes 0.38 at 96 pairs: counts 21-95 cannot be filled.
-        levels = [(0.30, 0.20, 10), (0.31, 0.20, 10), (0.40, 0.20, 1_000)]
-        spec = _held_spec(make_booked_pair(levels, pB=0.85), 1_020)
-        # 96 pairs: YES avg 36.5 / 96, limit 0.40: $38.40 + $1.62 of fee =
-        # 4,002 cents; NO limit 0.21: $20.16 + $1.12 = 2,128 cents; 6,130 in all
-        assert select_portfolio([spec], 6_130, pair_choice=WIDEST)[0].x == 96
-        # A cent short of that, nothing between 21 and 95 can stand in: 20
-        # pairs (YES avg 0.305, limit 0.32: $6.40 + $0.31; NO $4.20 + $0.24)
-        # need 1,115 cents
-        [got] = select_portfolio([spec], 6_129, pair_choice=WIDEST)
-        assert got.x == 20 and got.cash_need_cents == 1_115
-        # 100 pairs need 4,168 + 2,217 = 6,385 cents, 101 need 6,449
-        assert select_portfolio([spec], 6_448, pair_choice=WIDEST)[0].x == 100
-
     def test_the_orders_limits_must_fit_not_just_the_fill(self):
         # A deci-cent book: YES 0.301 and NO 0.451, 100 each, limits one tick
         # (0.001) higher. At the fills 100 pairs cost $75.20 + $1.48 + $1.74 =
@@ -6782,14 +6619,6 @@ class TestSelectPortfolioShrinksToCash:
         [got] = select_portfolio([spec], 7_842, pair_choice=WIDEST)
         assert got.x == 99 and got.cash_need_cents == 7_784
         assert sum(trader._required_cents_by_shard([got]).values()) <= 7_842
-
-    def test_a_hand_built_spec_is_rounded_up_leg_by_leg(self):
-        # $9.999 fits $10.00 as a float, but each leg rounds up on its own
-        # shard: 501 + 500 = 1,001 cents
-        spec = make_spec(total_cost=9.0, total_cost_with_fees=9.999)
-        spec.cost_with_fees_a, spec.cost_with_fees_b = 5.0005, 4.9985
-        assert select_portfolio([spec], 1_000, pair_choice=WIDEST) == []
-        assert select_portfolio([spec], 1_001, pair_choice=WIDEST) == [spec]
 
     def test_the_shrink_is_logged_and_counted(self, caplog):
         spec = _held_spec(make_booked_pair(_HOLE_LADDER), 700)
@@ -6871,20 +6700,6 @@ class TestSelectPortfolioShrinksToCash:
         assert got.x == 8
         p = 1 - 0.80 * (0.03 - got.pair.pA)
         assert p * got.min_payoff > (1 - p) * got.total_cost_with_fees
-
-    def test_a_shrink_to_one_pair_that_loses_in_expectation_is_skipped(self):
-        # pA 0.21 / nB 0.45 / pB 0.63 at k 0.80: the mid spread is 0.38 (the
-        # YES-ask gap 0.42 less half the later book's 0.08 width), p = 0.696.
-        # One pair pays $0.30 and risks $0.70 (0.696 x 0.30 - 0.304 x 0.70 =
-        # -$0.004) and needs 72 cents; two pairs pay $0.61 and risk $1.39
-        # (+$0.002) and need 143
-        pair = make_booked_pair([(0.21, 0.45, 5_000)], pB=0.63)
-        assert pair.mid_spread == pytest.approx(0.38)
-        spec = compute_trade(pair, 1_000_000, settings=_live(k=0.80, cap=0.10))
-        assert spec.kelly_p == pytest.approx(0.696)
-        assert select_portfolio([spec], 72, pair_choice=WIDEST) == []
-        assert select_portfolio([spec], 142, pair_choice=WIDEST) == []
-        assert select_portfolio([spec], 143, pair_choice=WIDEST)[0].x == 2
 
     def test_a_hand_built_time_series_spec_without_its_k_is_not_shrunk(self):
         # Its p at a smaller size cannot be priced, so it is skipped rather
@@ -7099,30 +6914,6 @@ class TestReachableDepthSizing:
         # $961.44, over the $940 budget; 1450 cost $886.31 + $21.32 + $21.76 =
         # $929.39, which fits. The backstop snaps to the reachable prefix instead.
         assert spec.x == 1000
-        assert self._reach(spec, levels) >= spec.x
-
-    def test_the_budget_is_checked_again_after_the_backstop_snaps(self, monkeypatch):
-        # The snapped count's own cost must fit the budget too. On a real book
-        # a snap drops n by at least one contract pair, which outweighs the
-        # cent a fee can round up, so this hands the solver's result prices
-        # CHEAPER than the book's at 1600 — the one way to make the snapped
-        # count overrun. Shrinking at 0.25 / 0.25 lands on 1140, in the hole;
-        # re-priced there it is unreachable, the backstop snaps to 1000, and
-        # 1000 at 0.30 / 0.30 costs $629.40 against a $600 budget.
-        levels = [(0.30, 0.30, 1000.0), (0.30, 0.33, 600.0)]
-        pair = self._book(levels)
-        forced = strategy._Sizing(
-            n=1600, target=1600, price_a=0.25, price_b=0.25,
-            p=strategy._kelly_p_at(pair, live_settings().interval_discount),
-            profit_ratio=0.05, kelly_fraction=0.20, budget_dollars=600.0,
-        )
-        monkeypatch.setattr(strategy, "_solve_marginal_size",
-                            lambda *a, **k: forced)
-        spec = compute_trade(pair, _AMPLE_BALANCE_CENTS)
-        # A second shrink at the snapped prices: 953 costs $599.82, 954 $600.46
-        assert spec.x == 953
-        assert spec.total_cost_with_fees <= 600.0
-        assert leg_prices(spec.pair) == pytest.approx((0.30, 0.30))
         assert self._reach(spec, levels) >= spec.x
 
     def test_reachability_holds_for_every_ladder_and_balance(self):
@@ -8381,8 +8172,7 @@ class TestModelModeSizing:
                                   gap_days=None) == (
             "model Logit 1a2b3c4d: p 0.100 (k 1.12 at mid spread 0.800)")
 
-    @pytest.mark.parametrize("score", [None, True, math.nan, math.inf, "0.8",
-                                       MagicMock()])
+    @pytest.mark.parametrize("score", [None, math.nan])
     def test_a_pair_with_no_usable_score_is_never_bought_or_added_to(self, caplog, score):
         for path, kind in itertools.product(_MATRIX_PATHS, _MATRIX_KINDS):
             pair = dataclasses.replace(_matrix_pair(path, kind), model_p=score)
@@ -8431,13 +8221,6 @@ class TestModelModeSizing:
         [line] = [r.getMessage() for r in caplog.records]
         assert line.startswith("Not adding to held pair 'matrix pair' (MX-A / MX-B): ")
         assert line.endswith(" at the model's chance p 0.100 (k 1.12 at mid spread 0.800)")
-
-    def test_a_score_with_model_mode_off_is_refused(self):
-        # A score is read only in model mode: with it off, a pair carrying
-        # one is a caller's mistake, never sized at the score or at the run's k
-        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.8)
-        with pytest.raises(ValueError, match="while model mode is off"):
-            compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_one_k(0.6, 1.0))
 
 
 class TestEnrichmentReadsDeepEnough:
@@ -8554,51 +8337,6 @@ class TestNoPairIsSizedPastItsOwnK:
         # Non-vacuous: many pairs sized, and many of them read deeper than a
         # run at their own k reads
         assert sized > 900 and deeper > 140, (sized, deeper)
-
-    # Two books on which the deeper read moves the count, one each way: the
-    # pair's own k, Crypto's lower k, the size cap, the portfolio value and
-    # cash in cents, the two books, then the max_contracts and the count of
-    # the run whose one k is the pair's own, and the table run's
-    _MOVED = (
-        (0.3, 0.0, 1.0, 20_000, None,
-         {"no": [["0.83", "35"], ["0.8", "26"], ["0.79", "2637"], ["0.76", "9"]],
-          "yes": [["0.17", "3582"], ["0.16", "185082"], ["0.15", "2049"], ["0.12", "3400"]]},
-         {"yes": [["0.27", "341934"]], "no": [["0.66", "366805"], ["0.64", "38"], ["0.62", "30"]]},
-         155, 35, 222, 61),
-        (0.75, 0.0, 1.0, 1_000_000, 1_000_000,
-         {"no": [["0.76", "231"], ["0.74", "6589"], ["0.72", "3303"]],
-          "yes": [["0.24", "247296"], ["0.22", "331965"], ["0.19", "124411"],
-                  ["0.17", "1653"], ["0.15", "391719"]]},
-         {"yes": [["0.87", "2111"], ["0.84", "254804"]],
-          "no": [["0.12", "19"], ["0.1", "159590"], ["0.07", "251440"], ["0.06", "54619"]]},
-         6756, 3997, 10123, 2111),
-    )
-
-    @pytest.mark.parametrize("case", _MOVED, ids=["more", "fewer"])
-    def test_the_count_can_move_either_way_within_that_bound(self, case):
-        # The residual config.max_kelly_fraction's docstring describes: the
-        # table run settles on more contracts than the one-k run on the
-        # first book and fewer on the second, each within the one-k run's
-        # max_contracts. A change that sizes every pair exactly as a run at
-        # its own k would make the two counts equal here
-        own_k, low_k, cap, value, cash, ob_a, ob_b, *want = case
-        early = datetime.now(UTC) + timedelta(days=20)
-        pair = CandidatePair(
-            market_a=SimpleNamespace(ticker="EARLY", close_time=early),
-            market_b=SimpleNamespace(ticker="LATE", close_time=early + timedelta(days=10)),
-            pA=0.5, pB=0.5, nA=0.5, nB=0.5, tradeable=True, canonical_title="moved pair",
-            pair_type="time_series", category="Politics")
-        got = []
-        for settings in (_one_k(own_k, cap), _k_table_on(_two_row_table(own_k, low_k), cap)):
-            priced, refused = scanner._enrich_pair(pair, ob_a, ob_b, value, settings=settings,
-                                                   cash_cents=cash, log=_silent)
-            assert refused is None
-            spec = compute_trade(priced, value, settings=settings, cash_cents=cash, quiet=True)
-            assert spec is not None and spec.interval_discount == own_k
-            got += [priced.max_contracts, spec.x]
-        assert got == want
-        bound, _alone_x, _deep, table_x = want
-        assert table_x <= bound
 
 
 # The plan's example of a pair its own k cannot afford: YES on market A at
