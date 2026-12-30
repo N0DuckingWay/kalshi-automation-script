@@ -267,7 +267,7 @@ A ladder is one question asked at several deadlines. Two markets are on one ladd
 
 - **The rule:** a pair or lone leg is trimmed only from a plan (`seller.plan_trims`) made while all of these hold:
   - every held market's ladder is known, and the positions listing was read to its end;
-  - the cash on every shard was counted (`AccountBalance.cash_complete`);
+  - the cash on every shard was counted (`AccountBalance.cash_left_out` is empty);
   - Kalshi's value of the open positions was read, kept by the check and above $0;
   - no order rests on the account.
 - **Resting orders:** Kalshi holds a resting order's cash in neither its balance nor its value of the open positions. `scanner.get_resting_orders` is read last, and only when the other conditions hold. A list that cannot be read counts as one resting order.
@@ -355,7 +355,7 @@ A ladder is one question asked at several deadlines. Two markets are on one ladd
 
 - **The rule:** the toggles reach the live path as one frozen `LiveSettings` per run. A helper that reads a toggle requires `settings`; never give it a default. With a default, or a second resolution, a run's override applies at one site while another reads `config.py` or the saved file.
 - **Who resolves it:** `main._resolve_live_settings` reads the saved live defaults through `config.live_defaults()`, once per run, and lays `main.py`'s toggle flags over them. It is that reader's one live caller. `config.live_settings()`, which reads config.py's own constants, is no live run's source. The only functions that may call it are the entry points listed in the test's `_LIVE_SETTINGS_RESOLVERS`, once, when handed no settings. Only tests and direct calls do that.
-- **Helpers that require it:** `scanner._pair_max_sum`, `scanner._enrich_pair`, `strategy._kelly_p`, `strategy._evaluate_size`, `strategy._solve_marginal_size`, `main._compute_trade_specs`, `main._filter_by_category`, `main._with_categories`, `seller.plan_sales`, `seller.plan_trims` and `seller.plan_add_ons`.
+- **Helpers that require it:** `scanner._pair_max_sum`, `scanner._enrich_pair`, `strategy._evaluate_size`, `strategy._solve_marginal_size`, `main._compute_trade_specs`, `main._filter_by_category`, `main._with_categories`, `seller.plan_sales`, `seller.plan_trims` and `seller.plan_add_ons`.
 - **One object keeps the bound true:** the sizer reads its k and the per-trade cap from the same `settings` as enrichment's affordability bound (`config.max_kelly_fraction`), so the bound always covers the size.
 - **Pass `k` and the Kelly fraction explicitly:** `time_series_profit_prob(k=None)` and `max_affordable_pairs(fraction=None)` read `config.py`, so every live call passes the value it sizes at. `_evaluate_size`, `_solve_marginal_size`, `_halving_search` and `_holds_kelly_share` take the pair's `k` by keyword only, with no default.
 - **Constants no live module may read:** `TIME_SERIES_TIER_FLOORS`, `TIME_SERIES_SPREAD_BAND`, `TIME_SERIES_INTERVAL_PROB_DISCOUNT`, `BUDGET_FRACTION`, `TRADE_EXCLUDE_CATEGORIES`, `TRADE_EXCLUDE_TAGS`, `REBALANCE`, `MIN_PRICE_MOVE`, `REBALANCE_MIN_DAYS_TO_MATURITY`, `REBALANCE_MIN_DAYS_SINCE_TRADE`, `SELL_AT`, `SELL_MIN_DAYS`, `BUY_MIN_DAYS_TO_CLOSE`, `CATEGORY_K`, `K_BY_DAYS`, `PAIR_CHOICE`, `MODEL` and `MODEL_RULES`.

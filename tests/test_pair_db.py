@@ -23,7 +23,7 @@ Purpose:
     pair_features'; pair_features.COLUMN_MEANINGS gives one meaning for
     every column SQLite reports and none for a column that does not exist;
     the tables' checks refuse an inconsistent row, including a number of the
-    wrong kind; create_layout refuses a bad one-hot name, and one-hot
+    wrong kind; finish_layout refuses a bad one-hot name, and one-hot
     columns that would make a view wider than SQLite allows, before any SQL
     runs; and class-scoped fixtures, which set up before any per-test
     fixture, see conftest's session folder, never the checkout's file.
@@ -504,7 +504,7 @@ class TestColumnMeanings:
 
 
 class TestLayout:
-    """The tables' keys, types and checks, and create_layout's refusal of a bad one-hot name."""
+    """The tables' keys, types and checks, and finish_layout's refusal of a bad one-hot name."""
 
     def test_keys_types_and_the_index(self, db):
         schema = dict(db.execute("SELECT name, sql FROM sqlite_master").fetchall())
@@ -577,11 +577,13 @@ class TestLayout:
         path = tmp_path / "new.sqlite"
         conn = sqlite3.connect(path)
         try:
+            pair_db.create_tables(conn)
+            before = conn.execute("SELECT name FROM sqlite_master").fetchall()
             with pytest.raises(ValueError):
-                pair_db.create_layout(conn, [
+                pair_db.finish_layout(conn, [
                     pair_db.OnehotColumn("a_cat_crypto", "category", "a", "Crypto"),
                     pair_db.OnehotColumn("a_cat_x;drop table pairs", "tag", "a", "X")])
-            assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == (0,)
+            assert conn.execute("SELECT name FROM sqlite_master").fetchall() == before
         finally:
             conn.close()
 
@@ -1814,7 +1816,7 @@ class TestWriterLog:
 
 
 class TestLayoutSteps:
-    """create_layout and SQLite's limit on how many columns a view may have."""
+    """finish_layout and SQLite's limit on how many columns a view may have."""
 
     def test_too_many_one_hot_columns_are_refused_before_any_sql(self, tmp_path):
         def names(count):
@@ -1836,12 +1838,14 @@ class TestLayoutSteps:
             conn = sqlite3.connect(tmp_path / f"limit{count}.sqlite")
             try:
                 conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, limit)
+                pair_db.create_tables(conn)
+                before = conn.execute("SELECT name FROM sqlite_master").fetchall()
                 if refused:
                     with pytest.raises(pair_db.PairDataError, match="4 one-hot columns"):
-                        pair_db.create_layout(conn, names(count))
-                    assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == (0,)
+                        pair_db.finish_layout(conn, names(count))
+                    assert conn.execute("SELECT name FROM sqlite_master").fetchall() == before
                 else:
-                    pair_db.create_layout(conn, names(count))
+                    pair_db.finish_layout(conn, names(count))
                     assert len(_columns(conn, "modelling")) == limit
             finally:
                 conn.close()
