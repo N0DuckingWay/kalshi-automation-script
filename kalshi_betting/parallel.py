@@ -14,9 +14,9 @@ Purpose:
 Dependencies:
     Imports config.py (the limits) and memory_use.py (a worker's peak
     memory). Imported by dashboard.py (the Rebalance, "Skip if closing
-    within" and Sell simulations) and backtest.py (how many workers to use,
-    and the record of the code a run started with). It knows nothing about
-    what a task does.
+    within" and Sell simulations and those of the other weightings) and
+    backtest.py (how many workers to use, and the record of the code a run
+    started with). It knows nothing about what a task does.
 
 Notes:
     A worker is a spawned process, which imports the program afresh, so the

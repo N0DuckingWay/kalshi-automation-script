@@ -30,7 +30,7 @@ How the backtest sells, trims and adds to the pairs it holds, how each rule diff
 - **Checkpoint:** the moment the simulation trades, 09:00 Los Angeles time (`backtester.SCHEDULED_RUN`). Mondays only, or every day in a run that rebalances.
 - **Position:** every open trade joined by a shared market. That is a pair plus all that was added to it.
 - **Lone leg:** for a trim, the later market of a pair, still open after the earlier one paid out $0. For a sale or an add-on, any single market left after its partner paid out.
-- **Family:** a group of runs the backtest saves the inputs of but does not simulate. `BacktestSweep` holds them: `CapSweep` (size caps), `SellSweep`, `RebalanceSweep`, `CloseSweep` ("Skip if closing within") and `WeightSweep` ([the other weightings](backtest-sweeps.md#the-other-weightings-in-the-saved-run)). All but `WeightSweep`'s, which no page reads, are simulated while the page is built.
+- **Family:** a group of runs the backtest saves the inputs of but does not simulate. `BacktestSweep` holds them: `CapSweep` (size caps), `SellSweep`, `RebalanceSweep`, `CloseSweep` ("Skip if closing within") and `WeightSweep` ([the other weightings](backtest-sweeps.md#the-other-weightings-in-the-saved-run)). All are simulated while the page is built. `WeightSweep`'s are written beside the page, but no menu shows them.
 - **Cell:** one Tier floors setting, spread band and `k`. A band's cells each cover every size cap.
 - **Chunk:** the packed trades and curve of one scenario, as the page loads them.
 - **Modeled ladder:** the bids `depth_model` estimates below a candle's best bid, from the market's volume. A real book is not on record.
@@ -323,7 +323,7 @@ The grey notes beside the menus warn of it. See [the live defaults and the dashb
 
 ## Worker processes
 
-`parallel.WorkerSlots` runs them for the Rebalance, "Skip if closing within" and Sell menus, one menu after another.
+`parallel.WorkerSlots` runs them for the Rebalance, "Skip if closing within" and Sell menus, one menu after another. The other weightings (the same pairs sized by equal risk or maximum Sharpe) run in one job with "Skip if closing within": to that code a weighting is one more choice, named by a word instead of a number of days. One that fails costs that weighting alone.
 
 ### How many, and the memory and disk they need
 
@@ -344,7 +344,7 @@ The grey notes beside the menus warn of it. See [the live defaults and the dashb
 
 ### Settings a worker is handed
 
-A worker starts from `config`'s own values. The main process hands it the ones a run or a test may have changed: `SCHEDULED_RUN`, `TAKE_PROFIT_HOLD_DAYS`, `REBALANCE_MIN_DAYS_SINCE_TRADE` and `CONFIRMED_FEE_MULTIPLIERS` (`_ViewSetup.install`, `_SellTask`).
+A worker starts from `config`'s own values. The main process hands it the ones a run or a test may have changed: `SCHEDULED_RUN`, `TAKE_PROFIT_HOLD_DAYS`, `REBALANCE_MIN_DAYS_SINCE_TRADE`, `CONFIRMED_FEE_MULTIPLIERS` and `EQUAL_RISK_PER_PAIR` (`_ViewSetup.install`, `_SellTask`). `_SellTask` lacks the wait and `EQUAL_RISK_PER_PAIR`, because no Sell run uses either.
 
 **Add any other such setting in both places and to `_kept_inputs`.** Otherwise the workers simulate with `config`'s value, or a stopped build is taken up with the old one.
 
@@ -352,7 +352,7 @@ A worker starts from `config`'s own values. The main process hands it the ones a
 
 - Only the main process numbers the files, in the order of the walk. The page is byte for byte the same at any count (`tests/test_view_workers.py::TestSamePage`).
 - `_SellTask` and `_ViewTask` stay separate, because a Sell run never rebalances.
-- The code that cuts a family down to one band (`_rebalance_band`, `_close_band`) belongs in `dashboard.py`. A change to `backtester.py` makes `--dashboard-only` refuse the saved run.
+- The code that cuts a family down to one band (`_rebalance_band`, `_close_band`, `_weight_band`) belongs in `dashboard.py`. A change to `backtester.py` makes `--dashboard-only` refuse the saved run.
 
 ### When a worker fails
 

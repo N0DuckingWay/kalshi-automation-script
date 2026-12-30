@@ -257,7 +257,7 @@ Most of the page's menus are simulated while the page is built, so leaving one o
 
 ### Worker processes
 
-`--workers N` sets how many processes simulate the Rebalance, "Skip if closing within" and Sell menus. The default is the smallest of the CPU count less 2, 8 (`config.WORKER_MAX`), and how many 1 GB workers fit in the memory left after 4 GB for the system and 3.5 GB for the main process. The log names the count and what limited it. The page is the same, byte for byte, at any count. With 1, everything runs in the main process. `--sell-workers` is the old name; give one or the other. More in [Worker processes](../guide/backtest.md#worker-processes).
+`--workers N` sets how many processes simulate the Rebalance, "Skip if closing within" and Sell menus and the other weightings (equal risk and maximum Sharpe). The default is the smallest of the CPU count less 2, 8 (`config.WORKER_MAX`), and how many 1 GB workers fit in the memory left after 4 GB for the system and 3.5 GB for the main process. The log names the count and what limited it. The page is the same, byte for byte, at any count. With 1, everything runs in the main process. `--sell-workers` is the old name; give one or the other. More in [Worker processes](../guide/backtest.md#worker-processes).
 
 ## Pair database and models in a backtest
 

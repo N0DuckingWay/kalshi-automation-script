@@ -126,7 +126,7 @@ python3 -m kalshi_betting.backtest --no-same-event-ladders --no-scheduled-close
 
 ### What the page simulates
 
-These are all on by default. Each flag leaves something out, so the run or the page build is shorter and the page smaller. The exception is `--no-weight-sweep`, which only leaves results out of the saved run.
+These are all on by default. Each flag leaves something out, so the run or the page build is shorter and the page smaller. `--no-weight-sweep` changes nothing you can see on the page, but the build is shorter.
 
 ```bash
 # A much quicker page: no Sell and no Rebalance menus
@@ -144,7 +144,7 @@ python3 -m kalshi_betting.backtest --no-sell-sweep --no-rebalance-sweep
 | `--no-maturity-sweep` | The "Rebalance until" menu; Rebalance stays |
 | `--no-wait-sweep` | Every "Wait after a trade" but 7 days; Rebalance stays |
 | `--no-close-sweep` | Every "Skip if closing within" but the run's own |
-| `--no-weight-sweep` | Nothing: no menu shows these results. The saved run then lacks the same pairs sized by equal risk and by maximum Sharpe instead of Kelly |
+| `--no-weight-sweep` | Nothing on the page itself: no menu shows these results. The saved run and the page's folder of files then lack the same pairs sized by equal risk and by maximum Sharpe instead of Kelly |
 | `--no-category-k-sweep` | The Per-category k menu and table. A full run then also removes an earlier run's `k_table.json` |
 
 `--no-sell-sweep` and `--no-rebalance-sweep` save the most time. A menu that was left out is shown shut or with only the run's own value.
@@ -196,7 +196,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalan
 
 Use this after a change to the page's own code, or to finish a page build that stopped. It loads the saved run and builds every page again. It asks Kalshi for nothing and trains no model, but it downloads the Treasury bill yields again (unless a stopped build kept them) and the S&P 500's prices.
 
-The menus that are simulated while the page is built are simulated again, so a full rebuild takes as long as that step of the full run. The `--no-...-sweep` flags for the size caps, Sell, Rebalance, its three menus, "Skip if closing within" and per-category k leave those out, and the page flags (`--no-eda`, `--no-pair-page`, `--no-model-page`), `--workers` and `--no-resume` work too. `--no-weight-sweep` is accepted, but changes nothing on the page and saves no time. A rebuild keeps an earlier `k_table.json` when the saved run has no per-category k runs, and writes the file again when it has them.
+The menus that are simulated while the page is built are simulated again, so a full rebuild takes as long as that step of the full run. The `--no-...-sweep` flags for the size caps, Sell, Rebalance, its three menus, "Skip if closing within", the other weightings and per-category k leave those out, and the page flags (`--no-eda`, `--no-pair-page`, `--no-model-page`), `--workers` and `--no-resume` work too. A rebuild keeps an earlier `k_table.json` when the saved run has no per-category k runs, and writes the file again when it has them.
 
 The flags that shape a run (`--start-date`, `--balance`, `--no-cache`, `--latest-data`, `--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`, `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing within" flags, `--no-pair-data`, `--pair-data-only`, `--no-models` and `--new-models-only`) are refused with it, because the saved run already has its own values.
 
@@ -379,7 +379,7 @@ Checking every day makes these menus slow to build: by an estimate, never measur
 
 ## Worker processes
 
-Most of a page build goes into the Rebalance, "Skip if closing within" and Sell menus. Several worker processes simulate them at once, at low priority, so the Mac stays usable. The page is the same whatever the number.
+Most of a page build goes into the Rebalance, "Skip if closing within" and Sell menus. Several worker processes simulate them, and the same pairs sized by equal risk and by maximum Sharpe, at once, at low priority, so the Mac stays usable. The page is the same whatever the number.
 
 - **The default** is the smallest of three figures: the processor's cores less 2, 8, and how many 1 GB workers fit in the memory left after 4 GB for the system and 3.5 GB for the backtest. The log says which one set it.
 - **`--workers N`** sets another number, also with `--dashboard-only`. `--workers 1` uses no worker and keeps nothing for a build that stops.

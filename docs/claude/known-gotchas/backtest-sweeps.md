@@ -232,7 +232,7 @@ At a cap above everything Kelly asks for, a higher cap changes nothing, so those
 
 ### The other weightings in the saved run
 
-`backtester.WeightSweep` (`BacktestSweep.weight_sweep`) holds the inputs of every scenario at equal risk and at maximum Sharpe: each spread band, tier setting, `k` and size cap. Nothing in it is simulated until `sweep(weighting)` is read, and no page reads it. `--no-weight-sweep` leaves it out.
+`backtester.WeightSweep` (`BacktestSweep.weight_sweep`) holds the inputs of every scenario at equal risk and at maximum Sharpe: each spread band, tier setting, `k` and size cap. Nothing in it is simulated until `sweep(weighting)` is read, which the page build does (`dashboard._with_weight`). It writes the results beside the page, but no menu shows them. `--no-weight-sweep` leaves it out.
 
 - **It holds the run's own lists of pairs, never copies.** A weighting changes how much a pair gets, not which pairs may be bought, so it needs no search of its own. The saved file stores each pair once and hardly grows. Guard test: `tests/test_backtester.py::TestWeightSweep::test_it_holds_the_runs_own_entries`.
 - **It never holds Kelly.** The run's own results are Kelly's, so asking the family for Kelly raises `ValueError`.

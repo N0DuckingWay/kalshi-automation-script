@@ -19822,6 +19822,329 @@ class TestCloseScript:
         assert TestTradingSync._query(raw)["buy_min_days_to_close"] == "14"
 
 
+# ─── The other weightings ─────────────────────────────────────────────────────
+
+# The two weightings besides Kelly, in the order the family names them
+_WG = (config.WEIGHTING_EQUAL_RISK, config.WEIGHTING_MAX_SHARPE)
+
+
+def _wg_sweep(*, tiers: bool = True, close: bool = False, weightings: tuple = _WG,
+              cls: type | None = None) -> BacktestSweep:
+    """
+    _cl_sweep's run of real simulations plus a real backtester.WeightSweep over its own entries.
+
+    The family sizes the run's own pairs by each of `weightings`, at the _kc
+    grid's axes, with a tier-floors-off half at the one band the tiers bind
+    at when `tiers`; every cell ends its curve on _CL_END, as the run's own
+    do. `close` adds the other "Skip if closing within" choices. `cls` builds
+    the family as a subclass (_wg_refusing). Nothing of it is simulated until
+    a cell is read.
+    """
+    sweep = _cl_sweep(tiers=tiers, family=close)
+    ends = {(band, k, "all"): _CL_END for band in _CL_BANDS for k in _CL_KS}
+    return dataclasses.replace(sweep, weight_sweep=(cls or backtester.WeightSweep)(
+        weightings=weightings, own_weighting=config.WEIGHTING_KELLY, caps=_CL_CAPS,
+        primary_cap=0.2, bands=_CL_BANDS, off_bands=(_KC_B0,) if tiers else (), ks=_CL_KS,
+        primary_k=0.75, start_date=_FLT_START, initial_balance=1000.0,
+        entries_by_band=sweep.cap_sweep.entries_by_band,
+        off_entries_by_band=sweep.tier_off_cap_sweep.entries_by_band if tiers else {},
+        end_dates=ends,
+        off_end_dates=({key: day for key, day in ends.items() if key[0] == _KC_B0}
+                       if tiers else {})))
+
+
+def _wg_refusing(refused: str) -> type:
+    """A WeightSweep class that refuses the weighting `refused`, as it refuses one with no end day."""
+    class Refusing(backtester.WeightSweep):
+        """The family, one of whose weightings cannot be read."""
+
+        def sweep(self, weighting, **kwargs):
+            """WeightSweep.sweep, which refuses `refused`."""
+            if weighting != refused:
+                return super().sweep(weighting, **kwargs)
+            gapped = {key: day for key, day in self.end_dates.items()
+                      if key != (_KC_B1, 0.75, "all")}
+            return backtester.WeightSweep.sweep(dataclasses.replace(self, end_dates=gapped),
+                                                weighting, **kwargs)
+    return Refusing
+
+
+def _wg_grid(sweep: BacktestSweep, **kwargs):
+    """The grid of scenarios the page of a sweep walks (dashboard._grid_source)."""
+    return dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df, 0.75,
+                                  **kwargs)
+
+
+def _wg_walk(sweep: BacktestSweep) -> tuple:
+    """(the grid walked, the chunk visitor) of a sweep's page walk, every chunk held in memory."""
+    walked, chunker, _kd = dashboard._build_filter_grid(
+        _wg_grid(sweep), sweep.primary.trades, sweep.primary.equity_df, 0.75, _FLT_START, 1000.0,
+        _FLT_SERIES_TIERS)
+    return walked, chunker
+
+
+def _wg_chunks(chunker) -> dict[int, dict]:
+    """{chunk id: chunk} of everything a chunk visitor packed."""
+    return {cid: _unpack(block) for cid, block in enumerate(chunker.chunks)}
+
+
+def _wg_check_runs(sweep: BacktestSweep, walked, chunker) -> int:
+    """
+    Assert every cell of every weighting's grids is a fresh simulation at that weighting.
+
+    Each cell is simulated here straight from the run's own entries
+    (_simulate_at_discount), never through the family, and its chunk must
+    hold that run's trades and figures. A band the tier floors never bind at
+    shows its tier-on row with them off. Returns how many were compared.
+    """
+    chunks, compared = _wg_chunks(chunker), 0
+    entries = {True: sweep.weight_sweep.entries_by_band,
+               False: sweep.weight_sweep.off_entries_by_band}
+    settings = [(True, chunker.weight_grids())]
+    if walked.tier_binds is not None:
+        settings.append((False, chunker.weight_off_grids()))
+    for tier_floors, grids in settings:
+        assert len(grids) == len(walked.weight_names)
+        for weighting, grid in zip(walked.weight_names, grids, strict=True):
+            if grid is None:
+                continue
+            for bi, ki, ci, cid in _cl_cells(grid):
+                band = walked.bands[bi]
+                own = tier_floors or not walked.tier_binds[bi]
+                _cl_same(chunks[cid], backtester._simulate_at_discount(
+                    entries[own][band], _FLT_START, 1000.0, k=walked.ks[ki], spread_band=band,
+                    size_cap=walked.caps[ci], quiet=True, end_date=_CL_END, weighting=weighting,
+                    **({} if own else {"tier_floors": False})))
+                compared += 1
+    return compared
+
+
+def _wg_warnings(caplog) -> list[str]:
+    """Every WARNING about a weighting."""
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and "weighting" in r.getMessage()]
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightData:
+    """What the page's walk works out for the two weightings besides Kelly
+    (equal risk and maximum Sharpe): every scenario of the bar's band, Tier
+    floors, k and size cap at each, one weighting at a time after every other
+    cell, each new trade list packed as a chunk."""
+
+    @pytest.mark.parametrize("close", [False, True])
+    def test_each_weighting_s_grid_is_a_fresh_simulation_at_every_cell(self, close):
+        sweep = _wg_sweep(close=close)
+        walked, chunker = _wg_walk(sweep)
+        assert walked.weight_names == walked.weight_attached == _WG
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * (12 + 12)
+        # Not vacuous: each weighting holds other trades than Kelly's and than
+        # the other's at some scenario, with the tier floors on and off
+        on, off = chunker.weight_grids(), chunker.weight_off_grids()
+        for grid, main in ((on, chunker.grid), (off, chunker.off_grid())):
+            assert grid[0] != main and grid[1] != main and grid[0] != grid[1]
+        assert on[0][0] != off[0][0] and on[0][1] == off[0][1]
+        # The closing choices keep their own grids beside them
+        assert walked.close_attached == ((0, 3, 14) if close else ())
+        assert len(chunker.close_grids()) == (3 if close else 0)
+
+    def test_a_page_without_the_tier_floors_view_has_no_grid_for_it(self):
+        sweep = _wg_sweep(tiers=False)
+        walked, chunker = _wg_walk(sweep)
+        assert walked.tier_binds is None and chunker.weight_off_grids() is None
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * 12
+
+    def test_a_run_without_the_family_has_no_grid(self):
+        walked, chunker = _wg_walk(_cl_sweep(family=False))
+        assert (walked.weight_names, walked.weight_attached, walked.weight_family) == ((), (), None)
+        assert chunker.weight_grids() == [] and chunker.weight_off_grids() == []
+
+    def test_the_walk_reads_the_weightings_last_one_at_a_time(self, monkeypatch):
+        order: list[tuple] = []
+        real = dashboard._ChunkVisitor.close
+
+        def close(self, days, bi, ki, ci, pops, *, off=False):
+            """_ChunkVisitor.close, noting each choice and setting as it starts."""
+            if not order or order[-1] != (days, off):
+                order.append((days, off))
+            return real(self, days, bi, ki, ci, pops, off=off)
+        monkeypatch.setattr(dashboard._ChunkVisitor, "close", close)
+        _wg_walk(_wg_sweep(close=True))
+        assert order == [(choice, off) for choice in (0, 3, 14, *_WG) for off in (False, True)]
+
+    def test_the_log_names_each_weighting(self, caplog):
+        with caplog.at_level(logging.INFO):
+            _wg_walk(_wg_sweep())
+        lines = [r.getMessage() for r in caplog.records if "read for" in r.getMessage()]
+        for label in ("Equal risk", "Maximum Sharpe"):
+            mine = [line for line in lines if f"read for the {label} weighting" in line]
+            # A line per cell: four with the tier floors on, two with them off
+            assert len(mine) == 4 + 2
+            assert sum("with the tier floors off" in line for line in mine) == 2
+
+    def test_the_bar_s_lists_hold_what_a_weighting_could_trade(self):
+        # A pair the size caps' runs do not hold, in the family's own entries
+        snow = _tb._ladder_record(_tb._ladder_market("SNOW-A", "KXSNOW-1", "2026-02-10"),
+                                  _tb._ladder_market("SNOW-B", "KXSNOW-2", "2026-03-20"),
+                                  "snow", (_tb._LADDER_M1,))
+        sweep = _wg_sweep()
+        bare = _wg_grid(sweep).events
+        family = sweep.weight_sweep
+        for side in ("entries_by_band", "off_entries_by_band"):
+            held = getattr(family, side)
+            wider = dataclasses.replace(family, **{
+                side: {**held, _KC_B0: [*held[_KC_B0], snow]}})
+            source = _wg_grid(dataclasses.replace(sweep, weight_sweep=wider))
+            added = {("KXSNOW-1", backtester.infer_category("KXSNOW-1"))}
+            assert source.events - bare == added
+            # The grid the walk swaps in when a tier-off cell fails keeps them
+            assert source.off_fallback().events - bare == added
+            assert source.off_fallback().weight_attached == _WG
+
+    def test_the_scenario_explorer_s_own_grid_has_no_weighting(self):
+        # It reads the run's own results alone, so none is attached for it
+        source = _wg_grid(_wg_sweep(close=True), use_cap_sweep=False, with_close=False)
+        assert (source.weight_names, source.weight_attached, source.close_sweeps) == ((), (), {})
+        # ... unlike the walk's own grid at the run's one size cap
+        source = _wg_grid(_wg_sweep(close=True), use_cap_sweep=False)
+        assert source.caps == (0.2,) and source.weight_attached == _WG
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightFailures:
+    """What a failure costs the other weightings. One that cannot be read or
+    simulated costs that weighting alone, with one WARNING naming it: every
+    other weighting, "Skip if closing within" choice and scenario keeps its
+    chunks. Every other path that drops chunks keeps each weighting's own."""
+
+    @staticmethod
+    def _same_but_for(sweep: BacktestSweep, lost: str) -> None:
+        """
+        Assert the walk that lost one weighting packed what a run without that weighting packs.
+
+        Every chunk is the same text under the same id, and every grid but
+        the lost weighting's names the same ids.
+        """
+        (kept,) = (name for name in _WG if name != lost)
+        walked, chunker = _wg_walk(sweep)
+        there, absent = _wg_walk(_wg_sweep(close=True, weightings=(kept,)))
+        assert walked.weight_names == _WG and walked.weight_attached == (kept,)
+        assert {key[0] for key in walked.close_sweeps} == {0, 3, 14, kept}
+        at = _WG.index(lost)
+        for mine, theirs in ((chunker.weight_grids(), absent.weight_grids()),
+                             (chunker.weight_off_grids(), absent.weight_off_grids())):
+            assert mine[at] is None and theirs[0] is not None
+            assert [grid for i, grid in enumerate(mine) if i != at] == theirs
+        assert (chunker.grid, chunker.off_grid()) == (absent.grid, absent.off_grid())
+        assert chunker.close_grids() == absent.close_grids()
+        assert chunker.close_off_grids() == absent.close_off_grids()
+        assert chunker.chunks == absent.chunks and not chunker.failed
+        assert there.close_attached == walked.close_attached == (0, 3, 14)
+
+    @pytest.mark.parametrize("lost", _WG)
+    def test_a_weighting_whose_cell_raises_costs_that_weighting_alone(self, monkeypatch, caplog,
+                                                                      lost):
+        packed: list[int] = []
+        real = dashboard._ChunkVisitor.close
+
+        def counted(self, days, *args, **kwargs):
+            """_ChunkVisitor.close, counting the chunks the lost weighting packs."""
+            before = len(self.chunks)
+            real(self, days, *args, **kwargs)
+            if days == lost:
+                packed.append(len(self.chunks) - before)
+        monkeypatch.setattr(dashboard._ChunkVisitor, "close", counted)
+        # Its last cell, with the tier floors off, after every other was packed
+        _cl_raise_at(monkeypatch, lambda capped: capped.weighting == lost
+                     and not capped.tier_floors, _KC_B0, 0.75)
+        with caplog.at_level(logging.WARNING):
+            self._same_but_for(_wg_sweep(close=True), lost)
+        assert _wg_warnings(caplog) == [
+            f"A simulation for the {config.WEIGHTING_LABELS[lost]} weighting failed; the page "
+            "has no results for that choice"]
+        # Not vacuous: it packed chunks of its own before it failed
+        assert sum(packed) > 0
+
+    @pytest.mark.parametrize("lost", _WG)
+    def test_a_weighting_the_family_refuses_costs_that_weighting_alone(self, caplog, lost):
+        with caplog.at_level(logging.WARNING):
+            self._same_but_for(_wg_sweep(close=True, cls=_wg_refusing(lost)), lost)
+        assert _wg_warnings(caplog) == [
+            f"The {config.WEIGHTING_LABELS[lost]} weighting results could not be read; the page "
+            "has none for that choice"]
+        # Its traceback is the family's own refusal
+        (record,) = [r for r in caplog.records if "could not be read" in r.getMessage()]
+        assert "no end day recorded" in str(record.exc_info[1])
+
+    def test_a_failed_closing_choice_keeps_every_weighting(self, monkeypatch, caplog):
+        sweep = _wg_sweep(close=True)
+        entries = sweep.close_sweep.entries_by_days[14]
+        _cl_raise_at(monkeypatch, lambda capped: capped.entries_by_band is entries, _KC_B1, 0.75)
+        with caplog.at_level(logging.WARNING):
+            walked, chunker = _wg_walk(sweep)
+        assert walked.close_attached == (0, 3) and walked.weight_attached == _WG
+        assert _wg_warnings(caplog) == [] and len(_cl_warnings(caplog)) == 1
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * (12 + 12)
+
+    def test_the_size_cap_fallback_keeps_the_weightings_it_can(self, monkeypatch, caplog):
+        # The size-cap sweep's last cell raises, so the whole grid is walked
+        # again at the run's own cap, without the weighting already refused
+        sweep = _wg_sweep(cls=_wg_refusing(_WG[0]))
+        _cl_raise_at(monkeypatch, lambda capped: capped is sweep.cap_sweep, _KC_B1, 0.75)
+        with caplog.at_level(logging.WARNING):
+            walked, chunker = _wg_walk(sweep)
+        assert walked.caps == (0.2,)
+        assert walked.weight_names == _WG and walked.weight_attached == (_WG[1],)
+        assert _wg_warnings(caplog) == [
+            "The Equal risk weighting results could not be read; the page has none for that "
+            "choice"]
+        assert _wg_check_runs(sweep, walked, chunker) == 4 + 4
+
+    def test_the_tier_floors_off_fallback_keeps_every_weighting_at_every_cap(self, monkeypatch,
+                                                                             caplog):
+        sweep = _wg_sweep()
+        _cl_raise_at(monkeypatch, lambda capped: capped is sweep.tier_off_cap_sweep, _KC_B0, 0.6)
+        with caplog.at_level(logging.WARNING):
+            walked, chunker = _wg_walk(sweep)
+        assert "The tier-floors-off size-cap sweep could not be simulated" in caplog.text
+        assert walked.off_cap_sweep is None and _wg_warnings(caplog) == []
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * (12 + 12)
+
+    @pytest.mark.parametrize("axis, value", [
+        ("bands", (_KC_B0,)), ("ks", (0.75,)), ("caps", (0.05, 0.2)), ("off_bands", ())])
+    def test_a_family_of_another_grid_is_left_out(self, caplog, axis, value):
+        sweep = _wg_sweep()
+        family = dataclasses.replace(sweep.weight_sweep, **{axis: value})
+        with caplog.at_level(logging.WARNING):
+            source = _wg_grid(dataclasses.replace(sweep, weight_sweep=family))
+        assert (source.weight_names, source.weight_attached, source.close_sweeps) == ((), (), {})
+        (warning,) = _wg_warnings(caplog)
+        assert "do not match the page's grid of scenarios" in warning
+
+    def test_a_family_that_cannot_be_read_or_holds_none_is_left_out(self, caplog):
+        sweep = _wg_sweep()
+        broken = dataclasses.replace(sweep.weight_sweep)
+        object.__setattr__(broken, "bands", None)
+        for family, words in ((broken, "could not be read"),
+                              (dataclasses.replace(sweep.weight_sweep, weightings=()),
+                               "no weighting besides its own")):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                source = _wg_grid(dataclasses.replace(sweep, weight_sweep=family))
+            assert (source.weight_names, source.weight_family) == ((), None)
+            (warning,) = _wg_warnings(caplog)
+            assert words in warning
+
+    def test_a_run_that_recorded_no_spread_band_has_none(self, caplog):
+        sweep = _wg_sweep()
+        primary = dataclasses.replace(sweep.primary, spread_band=None)
+        with caplog.at_level(logging.WARNING):
+            source = _wg_grid(dataclasses.replace(sweep, primary=primary, points=[primary]))
+        assert source.bands == (None,) and source.weight_names == ()
+        (warning,) = _wg_warnings(caplog)
+        assert "records no spread band" in warning
+
+
 class TestSoldTradeRow:
     """A trade sold before it paid out: its row names each leg's sale (or the
     payout of a leg whose market paid out first) beside how it settled; every

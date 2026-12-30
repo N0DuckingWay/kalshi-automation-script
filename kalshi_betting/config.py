@@ -3742,16 +3742,17 @@ CACHE_TEMP_FILE_MAX_AGE_SECONDS = 24 * 60 * 60
 CANDLESTICK_FETCH_MAX_WORKERS = 8
 
 # The backtest dashboard simulates its Rebalance, "Skip if closing within" and
-# Sell menus in worker processes (parallel.py). Processes, not threads: the
-# work is pure-Python simulation, which threads would run one at a time. Their
-# default count (backtest.py --workers) is the smallest of three limits: the
-# machine's cores less WORKER_SPARE_CORES (left for the main process, which
-# works too, and an hourly live run); WORKER_MAX; and how many of
-# WORKER_MEMORY_GB fit in the memory left after WORKER_SYSTEM_MEMORY_GB for the
-# system and other apps and WORKER_MAIN_MEMORY_GB for the main process, which
-# holds the whole run. Each worker holds one spread band's trades at a time.
-# On 12 cores and 16 GB that is 8. A count of 1 runs everything in the main
-# process (what the tests use).
+# Sell menus and the other weightings (equal risk and maximum Sharpe) in worker
+# processes (parallel.py). Processes, not threads: the work is pure-Python
+# simulation, which threads would run one at a time. Their default count
+# (backtest.py --workers) is the smallest of three limits: the machine's cores
+# less WORKER_SPARE_CORES (left for the main process, which works too, and an
+# hourly live run); WORKER_MAX; and how many of WORKER_MEMORY_GB fit in the
+# memory left after WORKER_SYSTEM_MEMORY_GB for the system and other apps and
+# WORKER_MAIN_MEMORY_GB for the main process, which holds the whole run. Each
+# worker holds one spread band's trades at a time. On 12 cores and 16 GB
+# that is 8. A count of 1 runs everything in the main process (what the tests
+# use).
 WORKER_SPARE_CORES = 2
 WORKER_MAX = 8
 WORKER_MEMORY_GB = 1.0

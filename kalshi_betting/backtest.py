@@ -208,11 +208,12 @@ Notes:
     other command, when it is taken.
 
     --workers N sets how many worker processes the dashboard simulates its
-    Rebalance, "Skip if closing within" and Sell menus in (default: what the
-    machine's cores and memory allow, parallel.worker_count; 1 runs them in
-    the main process; --sell-workers is its old name). The
-    workers are spawned, so they re-import this module: main() must only ever
-    run under the `if __name__ == "__main__"` guard at the bottom of the file.
+    Rebalance, "Skip if closing within" and Sell menus and the other
+    weightings in (default: what the machine's cores and memory allow,
+    parallel.worker_count; 1 runs them in the main process; --sell-workers is
+    its old name). The workers are spawned, so they re-import this module:
+    main() must only ever run under the `if __name__ == "__main__"` guard at
+    the bottom of the file.
 
     The depth model is fitted before the fetch from the order-book snapshots
     saved by `python3 -m kalshi_betting.depth_model snapshot`, and handed to
@@ -2195,7 +2196,8 @@ def _workers(requested: int | None) -> int:
     code_hashes()
     count, reason = worker_count(requested)
     logging.info("The dashboard's Rebalance, \"Skip if closing within\" and Sell simulations "
-                 "will use %d worker process%s (%s)%s", count, "" if count == 1 else "es", reason,
+                 "and those of the other weightings will use %d worker process%s (%s)%s",
+                 count, "" if count == 1 else "es", reason,
                  ": the main process itself" if count == 1 else "")
     return count
 
@@ -2665,9 +2667,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-weight-sweep", action="store_true",
         help="Skip the other weightings: the same pairs sized by equal risk and by maximum "
-             "Sharpe instead of Kelly. Each scenario at one is simulated only when a report "
-             "reads it, so skipping them saves no time in the run itself. Backtest only — a "
-             "live run always sizes by Kelly",
+             "Sharpe instead of Kelly. Each scenario at one is simulated while the dashboard "
+             "is built, so skipping them shortens the page build, not the backtest before it. "
+             "No menu shows them. Backtest only — a live run always sizes by Kelly",
     )
     parser.add_argument(
         "--no-category-k-sweep", action="store_true",
@@ -2693,10 +2695,10 @@ def _build_parser() -> argparse.ArgumentParser:
     workers.add_argument(
         "--workers", type=int, default=None, metavar="N",
         help="Worker processes the dashboard simulates its Rebalance, \"Skip if closing "
-             "within\" and Sell menus in (default: what this machine's cores and memory "
-             f"allow, at most {WORKER_MAX} — config.WORKER_MAX; the log says what limited "
-             "it); 1 runs them in the main process. Each worker holds one spread band's "
-             "trades, so memory grows with the count",
+             "within\" and Sell menus and the other weightings in (default: what this "
+             f"machine's cores and memory allow, at most {WORKER_MAX} — config.WORKER_MAX; the "
+             "log says what limited it); 1 runs them in the main process. Each worker holds "
+             "one spread band's trades, so memory grows with the count",
     )
     workers.add_argument("--sell-workers", dest="workers", type=int, default=None,
                          metavar="N", help="The old name of --workers; give one or the other")
@@ -2923,8 +2925,8 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     "Rebalance until" choices and its other waits after a trade) are read
     the same way, and so are the lazily
     simulated other "Skip if closing within" choices (result.close_sweep).
-    The other weightings (result.weight_sweep) are saved with the rest, and
-    no page reads them.
+    The other weightings (result.weight_sweep) are read the same way; the
+    page's menus show none of them.
     Per-category k's results (result.category_k, its table, four runs and
     forecast scores, simulated during the run from the /series listing read
     here once) are saved with the rest; the dashboard's Per-category k Table

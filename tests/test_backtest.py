@@ -1155,10 +1155,10 @@ class TestCategoryKSweepArgument:
 
 class TestWorkersArgument:
     """--workers: how many worker processes the dashboard simulates its
-    Rebalance, "Skip if closing within" and Sell menus in. By default what the
-    machine's cores and memory allow (parallel.worker_count); handed to
-    generate_dashboard, and logged with what limited it. --sell-workers is
-    its old name."""
+    Rebalance, "Skip if closing within" and Sell menus and the other
+    weightings in. By default what the machine's cores and memory allow
+    (parallel.worker_count); handed to generate_dashboard, and logged with
+    what limited it. --sell-workers is its old name."""
 
     @pytest.mark.parametrize(("cpus", "memory_gb", "expected"), [
         (1, 16, 1), (2, 16, 1), (4, 16, 2), (8, 16, 6), (12, 16, 8), (64, 64, config.WORKER_MAX),
@@ -4025,6 +4025,7 @@ class TestRebuildFromTheSavedSweep:
         ("cap_sweep", "move_sweep", "maturity_sweep"),
         ("sell_sweep", "rebalance_sweep"),
         ("close_sweep",),
+        ("weight_sweep",),
         ("category_k_sweep",),
     ])
     def test_the_skip_flags_build_the_page_a_run_with_them_builds(self, saved_golden_run, off):
@@ -4034,7 +4035,7 @@ class TestRebuildFromTheSavedSweep:
         expected = _page_and_sidecars(expected_page)
         kept = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
-                "category_k_sweep": True}
+                "weight_sweep": True, "category_k_sweep": True}
         kept.update(flags)
         loaded = saved_golden_run.loaded
         sweep, dropped = backtest._without_families(loaded["sweep"], **kept)

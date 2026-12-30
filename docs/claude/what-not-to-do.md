@@ -444,7 +444,7 @@ The defaults server (`defaults_server.py`) is a tool a person runs. Its pages wr
 
 ### Spawn the dashboard's workers only under a `__main__` guard
 
-- **The rule:** `generate_dashboard(..., workers=N)` with N above 1 spawns processes (`parallel.WorkerSlots`) that simulate its Rebalance, "Skip if closing within" and Sell menus. A spawned worker imports the caller's main module again, so a script that builds a page at import time would build it again in every worker. `backtest.py` runs `main()` only under its guard. The Data page's builder (`eda.py`) spawns workers too and needs the same guard.
+- **The rule:** `generate_dashboard(..., workers=N)` with N above 1 spawns processes (`parallel.WorkerSlots`) that simulate its Rebalance, "Skip if closing within" and Sell menus and the other weightings. A spawned worker imports the caller's main module again, so a script that builds a page at import time would build it again in every worker. `backtest.py` runs `main()` only under its guard. The Data page's builder (`eda.py`) spawns workers too and needs the same guard.
 - **Never move them to the fork start method:** fork is unsafe on macOS.
 - **Never publish a page apart from its folder of chunk files:** `dashboard._publish_page` renames the page and deletes the older builds' folders together, under the lock, so the page in place always has the chunks it names.
 

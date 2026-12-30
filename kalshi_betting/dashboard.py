@@ -217,6 +217,15 @@ Purpose:
     out no other choice (or none the page could read) offers the run's own
     alone, shut, with a grey note saying why.
 
+    The other weightings (BacktestSweep.weight_sweep, a lazy
+    backtester.WeightSweep: the run's own pairs sized by equal risk or by
+    maximum Sharpe instead of Kelly) are worked out in the same phase, after
+    the last of those choices. To the walk a weighting is one more such
+    choice, named by a word of config.WEIGHTING_CHOICES instead of a number
+    of days (_with_weight): it reaches the same scenarios, packs and shares
+    chunks the same way, and costs itself alone when it fails. Its chunks
+    are written beside the page; no menu shows them.
+
     Per-category k (BacktestSweep.category_k, a backtester.CategoryKResults)
     sizes, adds to and trims each time-series pair at the k measured on its
     own Kalshi category's candidates in the band of its mid spread, read
@@ -443,9 +452,10 @@ Purpose:
 Dependencies:
     Imports log_step (each step's time, peak memory and free disk space in
     the log) from step_log.py, and WorkerSlots (the worker processes the
-    Rebalance, "Skip if closing within" and Sell menus are simulated in)
-    from parallel.py. Imports KeptWork (the folder that keeps finished cells,
-    for a build that stops to be taken up again) from resume.py.
+    Rebalance, "Skip if closing within" and Sell menus and the other
+    weightings are simulated in) from parallel.py. Imports KeptWork (the
+    folder that keeps finished cells, for a build that stops to be taken up
+    again) from resume.py.
     Imports PAGE_BACKTEST, terms_link_html and terms_section_html from
     glossary.py (the Terms link and section), BacktestSweep, BacktestTrade, CorpusProvenance (historical.py's,
     re-exported by backtester.py), IntervalCalibration, OutcomeLabelCoverage
@@ -481,7 +491,8 @@ Dependencies:
     a backtester.SameMove for a minimum price movement that repeats another
     run, and whose maturity_grid a backtester.SameMaturity for a "Rebalance
     until" choice that does) and close_sweep (a backtester.CloseSweep, whose
-    sweep() builds one choice's lazy CapSweep) and category_k (a
+    sweep() builds one choice's lazy CapSweep), weight_sweep (a
+    backtester.WeightSweep, the same for one weighting) and category_k (a
     backtester.CategoryKResults: its runs, size_cap and the digest of its
     table for the runs' chunks; for the Per-category k Table section also
     the table itself, the candidate counts (candidates, table_candidates,
@@ -678,7 +689,8 @@ Notes:
     method), their "Rebalance until" choices (maturity_cell, to the
     visitors with a `maturity` method), their other waits after a trade
     (wait_cell, to the visitors with a `wait` method) and, last, each other
-    "Skip if closing within" choice in turn (_GridSource.close_sweeps, to the
+    "Skip if closing within" choice and then each other weighting in turn
+    (_GridSource.close_sweeps, to the
     visitors with a `close` method: the chunk visitor) — by
     visitors that keep only what they
     build (the Sell select's cells are not walked: _build_sell_grid simulates
@@ -716,8 +728,8 @@ Notes:
     WARNING, the header saying so, the tier-on cap axis kept); an Add to
     held pairs cell that cannot be simulated costs only that choice (one
     WARNING, the select shut with a note, every other chunk kept), and so
-    does a "Skip if closing within" choice whose results cannot be read or
-    simulated (one WARNING naming it, every other chunk kept), and a Sell
+    does a "Skip if closing within" choice or a weighting whose results
+    cannot be read or simulated (one WARNING naming it, every other chunk kept), and a Sell
     band whose simulations fail (one WARNING naming the band,
     its cells shown as never simulated) or a Sell build that cannot run at
     all (one WARNING, the select shut); a chunk that
@@ -937,6 +949,7 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TRADING_DAYS_PER_YEAR,
     TRADING_QUERY_MAX_BYTES,
+    WEIGHTING_LABELS,
     KByDays,
     KCell,
     KTable,
@@ -10323,7 +10336,9 @@ class _GridSource:
             checkpoint), each listed even when its results could not be
             read, so the page can name it. Empty when the run carried no such
             family, or one that holds no choice, does not fit this grid or
-            cannot be read (_with_close).
+            cannot be read (_with_close). The walk reads the other
+            weightings beside these choices, so the word "choice" below and
+            in the walk means one of either kind.
         close_own (int | None): The run's own choice (CloseSweep.own_days, 0
             for off), whose results are the grid's main ones; None without
             close_days.
@@ -10332,7 +10347,8 @@ class _GridSource:
             could be built, less any the walk could not read to the end.
         close_sweeps (dict): (choice, tier floors off) -> the
             backtester.CapSweep that choice's cells come from at the grid's
-            caps (CloseSweep.sweep), simulated as the walk reads them: the
+            caps (CloseSweep.sweep, or WeightSweep.sweep for a weighting,
+            whose key is its word), simulated as the walk reads them: the
             tier-on one for every attached choice and, when the grid has the
             tier-floors-off view, the tier-off one too (read at the binding
             bands only). Empty without an attached choice.
@@ -10363,6 +10379,18 @@ class _GridSource:
             the view.
         close_family: The backtester.CloseSweep behind close_sweeps, the
             same way.
+        weight_names (tuple[str, ...]): The weightings besides Kelly the run
+            carries (backtester.WeightSweep.weightings, words of
+            config.WEIGHTING_CHOICES: the rule for how much of the account a
+            pair gets before the size cap), in the family's order, each
+            listed even when its results could not be read. The walk reads
+            each as one more choice after close_attached's. Empty when the
+            run carried no such family, or one that holds none, does not fit
+            this grid or cannot be read (_with_weight).
+        weight_attached (tuple[str, ...]): The weightings of weight_names
+            whose results the walk reads, as close_attached is of close_days.
+        weight_family: The backtester.WeightSweep behind their entries of
+            close_sweeps, for the worker processes.
     """
     bands: tuple
     ks: tuple
@@ -10402,6 +10430,9 @@ class _GridSource:
     models: object | None = None
     rebalance_family: object | None = None
     close_family: object | None = None
+    weight_names: tuple[str, ...] = ()
+    weight_attached: tuple[str, ...] = ()
+    weight_family: object | None = None
 
 
 def _primary_calibration(sweep: BacktestSweep | None) -> IntervalCalibration | None:
@@ -10919,18 +10950,86 @@ def _with_sell(source: "_GridSource", sweep: BacktestSweep | None) -> "_GridSour
         source.off_fallback(), **fields))
 
 
-def _close_choice_text(days: int) -> str:
+def _close_choice_text(days: int | str) -> str:
     """
-    Name one "Skip if closing within" choice in a log line.
+    Name one "Skip if closing within" choice, or one weighting, in a log line.
 
     Args:
-        days (int): The choice in whole days, 0 for off.
+        days (int | str): The choice in whole days, 0 for off; or a
+            weighting's word (config.WEIGHTING_CHOICES).
 
     Returns:
         str: '"Skip if closing within" off', or e.g. '"Skip if closing
-            within" 3 days' (backtester's wording of a choice).
+            within" 3 days' (backtester's wording of a choice), or "the
+            Equal risk weighting".
     """
+    if isinstance(days, str):
+        # config's own words for a weighting, as every report names it
+        return f"the {WEIGHTING_LABELS[days]} weighting"
     return f'"Skip if closing within" {_close_choice_label(days)}'
+
+
+def _binding_bands(source: "_GridSource") -> set | None:
+    """
+    The bands a tier floor binds at, where a choice's tier-floors-off cells are read.
+
+    Args:
+        source (_GridSource): The grid.
+
+    Returns:
+        set | None: Those bands; None when the grid has no tier-floors-off view.
+    """
+    return (None if source.tier_binds is None else
+            {band for band, own in zip(source.bands, source.tier_binds, strict=True) if own})
+
+
+def _choice_sweeps(source: "_GridSource", family, choices: tuple, *, skip: frozenset,
+                   named: Callable) -> tuple[tuple, dict, frozenset]:
+    """
+    Build the lazy sweeps the walk reads each of a family's choices from.
+
+    Shared by the other "Skip if closing within" choices (_with_close) and
+    the other weightings (_with_weight), whose families have the same
+    sweep(). One WARNING names each choice whose sweeps cannot be built or
+    whose entry events cannot be read; it is left out, its events with it.
+
+    Args:
+        source (_GridSource): The grid the family fits.
+        family (CloseSweep | WeightSweep): The family.
+        choices (tuple): Its choices, in the order the walk reads them.
+        skip (frozenset): Keyword-only. Choices to leave out untried.
+        named (Callable): Keyword-only. A choice -> its name in the WARNING.
+
+    Returns:
+        tuple[tuple, dict, frozenset]: The choices that could be built, their
+            sweeps by (choice, tier floors off), and the grid's events with
+            each of those choices' own.
+    """
+    has_off = source.tier_binds is not None
+    sweeps: dict = {}
+    events = set(source.events)
+    attached = []
+    for choice in choices:
+        if choice in skip:
+            continue
+        try:
+            # The choice's lazy sweeps at exactly the grid's caps: nothing is
+            # simulated until the walk reads a cell
+            built = {(choice, False): family.sweep(choice, caps=source.caps)}
+            if has_off:
+                built[(choice, True)] = family.sweep(choice, tier_floors=False,
+                                                     caps=source.caps)
+            # Every entry's event, as the simulations file their trades, so
+            # the bar lists a category only this choice could trade
+            found = {event for capped in built.values() for event in capped.entry_events()}
+        except Exception:
+            logging.warning("The %s results could not be read; the page has none for that "
+                            "choice", named(choice), exc_info=True)
+            continue
+        sweeps |= built
+        events |= found
+        attached.append(choice)
+    return tuple(attached), sweeps, frozenset(events)
 
 
 def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
@@ -10990,10 +11089,7 @@ def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
     family = getattr(sweep, "close_sweep", None) if sweep is not None else None
     if family is None or source.bands == (None,):
         return source
-    # The bands the tiers bind at, where each choice's tier-off cells are read
-    binding = (None if source.tier_binds is None else
-               {band for band, own in zip(source.bands, source.tier_binds, strict=True)
-                if own})
+    binding = _binding_bands(source)
     try:
         days = tuple(sorted(family.days))
         own_days = family.own_days
@@ -11016,39 +11112,85 @@ def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
                         "grid of scenarios (its bands, ks or caps, or the bands the tier "
                         "floors bind at); that grid has no results for them")
         return source
-    sweeps: dict = {}
-    events = set(source.events)
-    attached = []
-    for choice in days:
-        if choice in skip:
-            continue
-        try:
-            # The choice's lazy sweeps at exactly the grid's caps: nothing is
-            # simulated until the walk reads a cell
-            on = family.sweep(choice, caps=source.caps)
-            # Every entry's event, as the simulations file their trades, so
-            # the bar lists a category only this choice could trade
-            found = set(on.entry_events())
-            off = None
-            if binding is not None:
-                off = family.sweep(choice, tier_floors=False, caps=source.caps)
-                found |= set(off.entry_events())
-        except Exception:
-            logging.warning("The %s results could not be read; the page has none for that "
-                            "choice", _close_choice_text(choice), exc_info=True)
-            continue
-        sweeps[(choice, False)] = on
-        if off is not None:
-            sweeps[(choice, True)] = off
-        events |= found
-        attached.append(choice)
-    fields = {"close_days": days, "close_own": own_days, "close_attached": tuple(attached),
-              "close_sweeps": sweeps, "close_family": family, "events": frozenset(events)}
+    attached, sweeps, events = _choice_sweeps(source, family, days, skip=skip,
+                                              named=_close_choice_text)
+    fields = {"close_days": days, "close_own": own_days, "close_attached": attached,
+              "close_sweeps": sweeps, "close_family": family, "events": events}
     attached_grid = dataclasses.replace(source, **fields)
     if source.off_fallback is None:
         return attached_grid
     # The walk swaps in off_fallback() when a tier-floors-off cell fails: it
     # keeps the choices (and the events, so the bar's lists never move)
+    return dataclasses.replace(attached_grid, off_fallback=lambda: dataclasses.replace(
+        source.off_fallback(), **fields))
+
+
+def _with_weight(source: "_GridSource", sweep: BacktestSweep | None, *,
+                 skip: frozenset = frozenset()) -> "_GridSource":
+    """
+    Attach the run's other weightings to a grid, when they fit.
+
+    A weighting is the rule for how much of the account a pair gets before
+    the size cap. The family (BacktestSweep.weight_sweep, a
+    backtester.WeightSweep) sizes the run's own pairs by each one besides
+    Kelly, equal risk and maximum Sharpe. The walk reads a weighting exactly
+    as it reads another "Skip if closing within" choice, right after them, so
+    this follows _with_close: the same test of fit, two lazy sweeps per
+    weighting (tier floors on and, with that view, off) beside the closing
+    choices' in close_sweeps, under the weighting's word, their entries'
+    events added to the grid's, one WARNING for a family that does not fit or
+    a weighting that cannot be read, and the grid's off_fallback re-wrapped
+    to keep them.
+
+    Args:
+        source (_GridSource): The grid, its tier-floors-off family and its
+            "Skip if closing within" choices already attached.
+        sweep (BacktestSweep | None): The run's sweep, or None.
+        skip (frozenset): Keyword-only. Weightings to leave out without
+            trying them (or warning again), as in _with_close. Empty
+            (default) tries every one.
+
+    Returns:
+        _GridSource: The source itself when there is no family, no band or no
+            fit (with one WARNING when a family existed but holds no
+            weighting, does not fit or cannot be read); else a copy carrying
+            weight_names, weight_attached, weight_family, and the attached
+            weightings' sweeps and events.
+    """
+    family = getattr(sweep, "weight_sweep", None) if sweep is not None else None
+    if family is None or source.bands == (None,):
+        return source
+    binding = _binding_bands(source)
+    try:
+        names = tuple(family.weightings)
+        usable = (tuple(family.bands) == tuple(source.bands)
+                  and tuple(family.ks) == tuple(source.ks)
+                  and set(source.caps) <= set(family.caps)
+                  and (binding is None or binding <= set(family.off_bands)))
+    except Exception:
+        logging.warning("The other weightings could not be read; the page has no results for "
+                        "them", exc_info=True)
+        return source
+    if not names:
+        logging.warning("The run carries no weighting besides its own; the page has no other "
+                        "weighting to show")
+        return source
+    if not usable:
+        logging.warning("The other weightings do not match the page's grid of scenarios (its "
+                        "bands, ks or caps, or the bands the tier floors bind at); that grid "
+                        "has no results for them")
+        return source
+    attached, sweeps, events = _choice_sweeps(
+        source, family, names, skip=skip,
+        # config's own words for a weighting, as every report names it
+        named=lambda weighting: f"{WEIGHTING_LABELS[weighting]} weighting")
+    fields = {"weight_names": names, "weight_attached": attached, "weight_family": family,
+              "close_sweeps": source.close_sweeps | sweeps, "events": events}
+    attached_grid = dataclasses.replace(source, **fields)
+    if source.off_fallback is None:
+        return attached_grid
+    # The walk swaps in off_fallback() when a tier-floors-off cell fails: it
+    # keeps the weightings (and the events, so the bar's lists never move)
     return dataclasses.replace(attached_grid, off_fallback=lambda: dataclasses.replace(
         source.off_fallback(), **fields))
 
@@ -11331,18 +11473,19 @@ def _grid_source(
     when its bands and ks are the grid's and its caps include the grid's,
     and so, when with_close is True, the other "Skip if closing within"
     choices (_with_close, attached after the tier-floors-off family, whose
-    binding bands it reads): the size-cap grid at every cap, the eager grid
-    at the run's own. The size-cap grid's fallback (the eager grid the walk
-    falls back to) is built with close_skip naming the choices the size-cap
-    grid could not attach, so it neither tries them again nor warns about
-    them a second time. Every banded shape, the walk's fallbacks and the
-    scenario explorer's own rebuild included, carries per-category k's four
+    binding bands it reads) and the other weightings after them
+    (_with_weight): the size-cap grid at every cap, the eager grid at the
+    run's own. The size-cap grid's fallback (the eager grid the walk
+    falls back to) is built with close_skip naming the choices and
+    weightings the size-cap grid could not attach, so it neither tries them
+    again nor warns about them a second time. Every banded shape, the walk's
+    fallbacks and the scenario explorer's own rebuild included, carries per-category k's four
     runs last when the sweep holds them (_with_category_k: their trades'
     events and the results, which the chunk visitor packs after the walk;
     the explorer's visitor never reads them). The grid without a recorded
     band carries none of them, with a WARNING when the run carried a
     size-cap sweep, the Rebalance family, other "Skip if closing within"
-    choices or per-category k's four runs.
+    choices, other weightings or per-category k's four runs.
 
     The k axis is the sweep's own: its primary entry is sweep.primary.k,
     never k_used, which names the one k only without a sweep. An
@@ -11359,32 +11502,37 @@ def _grid_source(
         use_cap_sweep (bool): Keyword-only. False ignores sweep.cap_sweep
             and the Rebalance family — the walk's fallback.
         with_close (bool): Keyword-only. False attaches no "Skip if closing
-            within" choice: the scenario explorer's own rebuild
+            within" choice and no weighting: the scenario explorer's own rebuild
             (_explorer_from_sweep), whose visitor reads none of their cells.
             True (default).
         close_skip (frozenset): Keyword-only. "Skip if closing within"
-            choices to leave out without trying them (_with_close's skip):
+            choices, and weightings, to leave out without trying them
+            (_with_close's and _with_weight's skip):
             the size-cap grid's fallback passes those that grid could not
             attach. Empty (default).
 
     Returns:
         _GridSource: The grid (with its tier-floors-off family, its
             Rebalance family, its other "Skip if closing within" choices, its
-            Sell family and per-category k's four runs, when the page can
-            show them or, for the four runs, pack them).
+            other weightings, its Sell family and per-category k's four runs,
+            when the page can show them or, for the weightings and the four
+            runs, pack them).
     """
     def close(source: _GridSource, skip: frozenset = close_skip) -> _GridSource:
         """
-        Attach the other "Skip if closing within" choices, unless this grid takes none.
+        Attach the other "Skip if closing within" choices and weightings, unless this grid takes none.
 
         Args:
             source (_GridSource): The grid, its tier-floors-off family attached.
-            skip (frozenset): The choices to leave out untried.
+            skip (frozenset): The choices and weightings to leave out untried.
 
         Returns:
-            _GridSource: _with_close's grid, or the source when with_close is False.
+            _GridSource: _with_close's grid with _with_weight's weightings, or
+                the source when with_close is False.
         """
-        return _with_close(source, sweep, skip=skip) if with_close else source
+        if not with_close:
+            return source
+        return _with_weight(_with_close(source, sweep, skip=skip), sweep, skip=skip)
 
     if sweep is None or sweep.primary.spread_band is None:
         if use_cap_sweep and sweep is not None and sweep.cap_sweep is not None:
@@ -11398,6 +11546,9 @@ def _grid_source(
             logging.warning('The other "Skip if closing within" choices cannot be placed on a '
                             "run whose primary records no spread band; the page has no "
                             "results for them")
+        if with_close and getattr(sweep, "weight_sweep", None) is not None:
+            logging.warning("The other weightings cannot be placed on a run whose primary "
+                            "records no spread band; the page has no results for them")
         # Only the page's own call says so (the scenario explorer's rebuild
         # passes use_cap_sweep False), as for the size-cap sweep above
         if use_cap_sweep and getattr(getattr(sweep, "category_k", None), "runs", None):
@@ -11407,17 +11558,18 @@ def _grid_source(
     capped = sweep.cap_sweep
     if use_cap_sweep and capped is not None:
         primary = sweep.primary
-        # The "Skip if closing within" choices the size-cap grid could not
-        # attach, filled in once it is built: its fallback (called only after
-        # this function has returned) leaves them out without trying them, or
+        # The "Skip if closing within" choices and weightings the size-cap grid
+        # could not attach, filled in once it is built: its fallback (called
+        # only after this function has returned) leaves them out without trying them, or
         # warning about them, again
         refused: set = set()
         try:
             bands, ks, caps = tuple(capped.bands), tuple(capped.ks), tuple(capped.caps)
             if primary.spread_band in bands and primary.k in ks and capped.primary_cap in caps:
                 # The tier-floors-off family rides along (_with_tier_off), and
-                # so do the Rebalance family (_with_rebalance) and the other
-                # "Skip if closing within" choices (_with_close)
+                # so do the Rebalance family (_with_rebalance), the other
+                # "Skip if closing within" choices (_with_close) and the
+                # other weightings (_with_weight)
                 grid = close(_with_rebalance(_with_tier_off(_GridSource(
                     bands=bands, ks=ks, caps=caps,
                     primary=(bands.index(primary.spread_band), ks.index(primary.k),
@@ -11434,7 +11586,8 @@ def _grid_source(
                         sweep, trades, equity_df, k_used, use_cap_sweep=False,
                         with_close=with_close,
                         close_skip=close_skip | frozenset(refused))), sweep), sweep))
-                refused.update(set(grid.close_days) - set(grid.close_attached))
+                refused.update({*grid.close_days, *grid.weight_names}
+                               - {*grid.close_attached, *grid.weight_attached})
                 # Then the Sell family and, last, per-category k's four runs
                 # and the models' replays (_with_own_k_runs), as on every
                 # shape below
@@ -11461,8 +11614,8 @@ def _grid_source(
     # The walk's cap-axis fallback (use_cap_sweep False) never carries the
     # Rebalance view: that family's caps are the size-cap grid's, and the walk
     # logs both the lost cap axis and the lost view. The other "Skip if closing
-    # within" choices and the Sell family fit the eager grid's one cap, so
-    # every shape keeps them, and per-category k's four runs, all simulated
+    # within" choices, the other weightings and the Sell family fit the eager
+    # grid's one cap, so every shape keeps them, and per-category k's four runs, all simulated
     # at one cap of their own, and the models' replays, simulated at every cap
     # the menu could offer, are kept by every shape
     return _with_own_k_runs(_with_sell(
@@ -12115,9 +12268,9 @@ def _walk_wait_cells(source: _GridSource, takers: list,
 
 
 def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp | None,
-                      days: int) -> Exception | None:
+                      days: int | str) -> Exception | None:
     """
-    Hand every scenario of one other "Skip if closing within" choice to the visitors that take it.
+    Hand every scenario of one other "Skip if closing within" choice, or one other weighting, to the visitors that take it.
 
     Two passes over that choice's lazy size-cap sweeps
     (source.close_sweeps): every (band, k) with the tier floors on, then,
@@ -12127,13 +12280,16 @@ def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp 
     band index, k index, cap index, {population: point}, off=...), one cell
     alive at a time, the primary cap first. The page's own trades are never
     substituted: each of these cells is a simulation of its own, over the
-    entries that choice lets in.
+    entries that choice lets in, or over the run's own entries sized by that
+    weighting.
 
     Args:
-        source (_GridSource): The grid (days is one of its close_attached).
+        source (_GridSource): The grid (days is one of its close_attached or
+            weight_attached).
         takers (list): The visitors with a `close` method.
         axis_end (pd.Timestamp | None): The page's last date.
-        days (int): The choice, in whole days (0 for off).
+        days (int | str): The choice, in whole days (0 for off), or the
+            weighting's word.
 
     Returns:
         Exception | None: The exception a cell raised, which stops this
@@ -12179,7 +12335,7 @@ def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp 
 def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | None,
                views: "_ViewWorkers | None" = None) -> tuple[Exception | None, _GridSource]:
     """
-    Hand every scenario of a grid to each visitor: tier-on, tier-off, rebalancing, price movements, "Rebalance until", other "Skip if closing within" choices.
+    Hand every scenario of a grid to each visitor: tier-on, tier-off, rebalancing, price movements, "Rebalance until", other "Skip if closing within" choices, other weightings.
 
     First the tier-on cells (_walk_cells: the primary cell and cap first, so
     the primary scenario's chunk is always chunk 0, one cell alive at a
@@ -12235,7 +12391,9 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     chunks and grids; a grid whose waits were not read to the end, for any
     reason, is returned without them. A failure that costs the minimums or
     the choices costs the waits too. Last, each other "Skip if closing within" choice the
-    grid carries (source.close_attached), one at a time, ascending, for the
+    grid carries (source.close_attached), one at a time, ascending, then
+    each other weighting (source.weight_attached: the run's own pairs sized
+    by another rule), read in every way as one more such choice, for the
     visitors with a `close` method (_walk_close_cells: its tier-on cells,
     then its binding bands' tier-off cells). These are the last cells to
     pack a chunk (per-category k's runs and the Sell grid are packed only
@@ -12272,13 +12430,15 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             reset_wait(grid) method dropping what wait() built — and
             a close(choice, band index, k index, cap index, {population:
             SweepPoint}, off=bool) method taking each cell of the other
-            "Skip if closing within" choices, with a reset_close(grid,
-            choice) method dropping what close() built for that choice.
+            "Skip if closing within" choices and weightings, with a
+            reset_close(grid, choice) method dropping what close() built for
+            that choice.
         axis_end (pd.Timestamp | None): The page's last date.
         views (_ViewWorkers | None): The worker processes that simulate the
-            Rebalance and "Skip if closing within" cells, started on this
-            grid: each of those steps is then read from what they left, in
-            place of its walk here, and an error it returns costs the same.
+            Rebalance, "Skip if closing within" and weighting cells, started
+            on this grid: each of those steps is then read from what they
+            left, in place of its walk here, and an error it returns costs
+            the same.
             None (default) walks every cell here.
 
     Returns:
@@ -12289,8 +12449,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             and without the Rebalance family, or that family's minimum price
             movements, "Rebalance until" choices or other waits after a
             trade, when it could not be simulated, and without each other
-            "Skip if closing within"
-            choice that could not be read to the end.
+            "Skip if closing within" choice or weighting that could not be
+            read to the end.
     """
     with log_step("the size caps with the tier floors on"):
         error = _walk_cells(source, visitors, axis_end)
@@ -12429,13 +12589,14 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             if reset_wait is not None:
                 reset_wait(source)
     # Last, the other "Skip if closing within" choices, one at a time and
-    # ascending: the last cells to pack a chunk (whatever is packed once the
-    # walk has returned comes after them), each choice after the one before
-    # it, so dropping one choice's chunks cuts into nothing else
+    # ascending, then the other weightings, each one more choice: the last
+    # cells to pack a chunk (whatever is packed once the walk has returned
+    # comes after them), each choice after the one before it, so dropping one
+    # choice's chunks cuts into nothing else
     if views is not None:
         # All the choices' cells at once, now that the workers are free
         views.start_close(source)
-    for days in source.close_attached:
+    for days in (*source.close_attached, *source.weight_attached):
         # A visitor that has failed keeps nothing more, so no cell is
         # simulated for it
         close_takers = [visit for visit in visitors
@@ -12458,6 +12619,7 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             source = dataclasses.replace(
                 source,
                 close_attached=tuple(d for d in source.close_attached if d != days),
+                weight_attached=tuple(w for w in source.weight_attached if w != days),
                 close_sweeps={key: capped for key, capped in source.close_sweeps.items()
                               if key[0] != days})
             for visit in visitors:
@@ -12484,14 +12646,15 @@ def _walk_grid(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     with the tier-on cap axis kept. One walk reads, in order, the tier-on
     cells, the tier-floors-off ones, the Rebalance ones, each Rebalance
     cell's minimum price movements, its "Rebalance until" choices, then
-    each other "Skip if closing within" choice in turn (_walk_once); a
+    each other "Skip if closing within" choice and each other weighting in
+    turn (_walk_once); a
     Rebalance, price-movement or "Rebalance until" cell that raises costs
     its own view alone (and the views read after it from its runs), and a
-    "Skip if closing within" cell that raises costs its own choice alone,
-    inside the walk. The fallback grid carries the same tier-floors-off
-    family and the same "Skip if closing within" choices, at the run's own
-    cap (_grid_source attaches them to every banded shape), so the second
-    walk keeps the Tier floors choice and those choices' results.
+    "Skip if closing within" or weighting cell that raises costs its own
+    choice or weighting alone, inside the walk. The fallback grid carries the
+    same tier-floors-off family and the same choices and weightings, at the
+    run's own cap (_grid_source attaches them to every banded shape), so the
+    second walk keeps the Tier floors choice and their results.
     The other layer is each visitor's own: it catches its own failure and
     marks itself failed, costing only what it builds.
 
@@ -12500,7 +12663,7 @@ def _walk_grid(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
         visitors (list): The page's visitors; each has a reset(source).
         axis_end (pd.Timestamp | None): The page's last date.
         views (_ViewWorkers | None): The worker processes that simulate the
-            Rebalance and "Skip if closing within" cells: started here
+            Rebalance, "Skip if closing within" and weighting cells: started here
             before each walk, and stopped on every way out. None (default)
             simulates them in the walk.
 
@@ -13382,10 +13545,10 @@ class _ChunkVisitor:
     earlier choice. maturity_grid() and maturity_off_grid() read those grids
     for the page, a cell null where every choice at every minimum shows the
     movement view's chunk. Within the walk, only the other waits after a
-    trade and the other "Skip if closing within" choices are packed after
-    these cells (per-category k's runs and the Sell grid are packed once it
-    has returned, after every reset), and the walk reaches them only after
-    its "Rebalance until" reset point, so
+    trade, the other "Skip if closing within" choices and the other
+    weightings are packed after these cells (per-category k's runs and the
+    Sell grid are packed once it has returned, after every reset), and the
+    walk reaches them only after its "Rebalance until" reset point, so
     reset_maturity() drops what these cells packed and leaves everything
     else, the Rebalance and movement grids included, as it was.
 
@@ -13410,7 +13573,11 @@ class _ChunkVisitor:
     k. These are the last cells the walk packs, one choice after another,
     so reset_close() drops what one choice packed and leaves everything
     else, every earlier choice included, as it was. close_grids() and
-    close_off_grids() read the grids for the page.
+    close_off_grids() read the grids for the page. Each other weighting (the
+    run's own pairs sized by equal risk or by maximum Sharpe instead of
+    Kelly) is one more such choice, after the last of them, filed under its
+    word in the same two dictionaries; weight_grids() and weight_off_grids()
+    read those.
 
     Per-category k's four runs (source.category_k: each time-series pair
     sized, added to and trimmed at the k of its own Kalshi category and
@@ -13475,10 +13642,10 @@ class _ChunkVisitor:
             and the minimum places as in grids_maturity; empty when the grid
             carries no other wait.
         grids_close (dict): "Skip if closing within" choice (whole days, 0
-            for off) -> [band][k][cap] -> chunk id or None, for that
-            choice's tier-on cells; one per choice of source.close_attached,
-            a choice's grid dropped when the walk drops the choice
-            (reset_close).
+            for off), or weighting (its word) -> [band][k][cap] -> chunk id
+            or None, for that choice's tier-on cells; one per choice of
+            source.close_attached and of source.weight_attached, a choice's
+            grid dropped when the walk drops the choice (reset_close).
         grids_close_off (dict): The same for each choice's tier-off cells
             at the bands the tiers bind at (other rows stay None until
             close_off_grids() aliases them); empty when the grid has no
@@ -13542,8 +13709,9 @@ class _ChunkVisitor:
 
         Every grid starts empty (all None) on the grid's axes: the tier-on
         grid, the tier-off one, the Rebalance, movement, "Rebalance until"
-        and wait-after-a-trade ones, and, per other "Skip if closing within" choice in
-        source.close_attached, grids_close[choice] for its tier-on cells and,
+        and wait-after-a-trade ones, and, per other "Skip if closing within"
+        choice in source.close_attached and other weighting in
+        source.weight_attached, grids_close[choice] for its tier-on cells and,
         on a grid with the tier-floors-off view, grids_close_off[choice] for
         its binding bands' tier-off cells.
 
@@ -13587,16 +13755,17 @@ class _ChunkVisitor:
             {} if source.wait_cell is None else
             {key: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
              for key in self.grids_rebalance})
-        # Each other "Skip if closing within" choice's grids: one per choice
-        # the walk will read, tier on, and the tier-off ones only on a grid
-        # with the tier-floors-off view
-        self.grids_close: dict[int, list] = {
+        # Each other "Skip if closing within" choice's and weighting's grids:
+        # one per choice the walk will read, tier on, and the tier-off ones
+        # only on a grid with the tier-floors-off view
+        choices = (*source.close_attached, *source.weight_attached)
+        self.grids_close: dict[int | str, list] = {
             days: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
-            for days in source.close_attached}
-        self.grids_close_off: dict[int, list] = (
+            for days in choices}
+        self.grids_close_off: dict[int | str, list] = (
             {} if source.tier_binds is None else
             {days: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
-             for days in source.close_attached if (days, True) in source.close_sweeps})
+             for days in choices if (days, True) in source.close_sweeps})
         self.primary_views: dict | None = None
         self.failed = False
         # (phase, band, k) of the cell whose list keys are memoised: a cell's
@@ -13610,8 +13779,8 @@ class _ChunkVisitor:
         # choice at each minimum ("maturity<days>_<place>", or with "_off"),
         # each other wait at each choice and minimum ("wait<days>_<choice
         # place>_<minimum place>", or with "_off"), and each other "Skip if
-        # closing within" choice under each Tier
-        # floors setting ("close<days>", or "close<days>_off")
+        # closing within" choice and weighting under each Tier floors setting
+        # ("close<days or word>", or with "_off")
         self._cell: tuple[str, int, int] | None = None
         self._keys: dict[tuple[int, float | None], str] = {}
         # (chunks, row heads) held when the first off cell was packed, so
@@ -13625,9 +13794,9 @@ class _ChunkVisitor:
         self._maturity_mark: tuple[int, int] | None = None
         # ... and for the first other wait after a trade packed, for reset_wait
         self._wait_mark: tuple[int, int] | None = None
-        # ... and, per other "Skip if closing within" choice, its first chunk
-        # packed, for reset_close
-        self._close_marks: dict[int, tuple[int, int]] = {}
+        # ... and, per other "Skip if closing within" choice and weighting, its
+        # first chunk packed, for reset_close
+        self._close_marks: dict[int | str, tuple[int, int]] = {}
         # One item per packed list whose tags the page cannot combine into a
         # mix (_list_payload's mix_gaps): generate_dashboard says so once
         self.mix_gaps: list = []
@@ -13676,7 +13845,8 @@ class _ChunkVisitor:
                 wait after a trade, choice and minimum ("wait<days>_<choice
                 place>_<minimum place>", or with "_off"), or a cell of
                 another "Skip if closing within" choice ("close<days>", or
-                "close<days>_off" with the tier floors off), or one of
+                "close<days>_off" with the tier floors off) or of another
+                weighting (its word in place of the days), or one of
                 per-category k's runs ("catk_<run key>", at band and k
                 index 0, pack_category_k); each is a separate memo from the
                 others' cell of the same band and k. "on" (default).
@@ -14374,19 +14544,20 @@ class _ChunkVisitor:
         return [self._wait_rows(True, bi) if binds else on[bi]
                 for bi, binds in enumerate(self.source.tier_binds)]
 
-    def close(self, days: int, bi: int, ki: int, ci: int, pops: dict, *,
+    def close(self, days: int | str, bi: int, ki: int, ci: int, pops: dict, *,
               off: bool = False) -> None:
         """
-        Build (or share) the chunk of one scenario's "all" point at another "Skip if closing within" choice.
+        Build (or share) the chunk of one scenario's "all" point at another "Skip if closing within" choice or weighting.
 
-        Its own run, over the entries that choice lets in, priced at the
-        cell's k (never the page's trades); it shares a chunk with any
-        scenario, of any phase or choice, that traded an equal list at an
-        equal k. The choice's mark is set at its first chunk, so
+        Its own run, over the entries that choice lets in (or the run's own,
+        sized by that weighting), priced at the cell's k (never the page's
+        trades); it shares a chunk with any scenario, of any phase or
+        choice, that traded an equal list at an equal k. The choice's mark is set at its first chunk, so
         reset_close() can drop exactly what it packed.
 
         Args:
-            days (int): The choice, in whole days (0 for off).
+            days (int | str): The choice, in whole days (0 for off), or the
+                weighting's word.
             bi (int): Band index.
             ki (int): k index.
             ci (int): Cap index.
@@ -14411,9 +14582,9 @@ class _ChunkVisitor:
         except Exception:
             self._fail()
 
-    def reset_close(self, source: _GridSource, days: int) -> None:
+    def reset_close(self, source: _GridSource, days: int | str) -> None:
         """
-        Drop one "Skip if closing within" choice's chunks and grids.
+        Drop one "Skip if closing within" choice's, or one weighting's, chunks and grids.
 
         Every chunk and row head packed since the choice's first chunk is
         dropped (with its dedup key). The walk reads the choices one after
@@ -14427,19 +14598,21 @@ class _ChunkVisitor:
         Args:
             source (_GridSource): The grid walked from here on (without the
                 choice).
-            days (int): The choice, in whole days (0 for off).
+            days (int | str): The choice, in whole days (0 for off), or the
+                weighting's word.
         """
         self.source = source
         self._drop_since(self._close_marks.pop(days, None))
         self.grids_close.pop(days, None)
         self.grids_close_off.pop(days, None)
 
-    def _close_grid(self, days: int) -> list | None:
+    def _close_grid(self, days: int | str) -> list | None:
         """
-        One "Skip if closing within" choice's tier-on grid, when the page has a view of it.
+        One "Skip if closing within" choice's or weighting's tier-on grid, when the page has a view of it.
 
         Args:
-            days (int): The choice, in whole days (0 for off).
+            days (int | str): The choice, in whole days (0 for off), or the
+                weighting's word.
 
         Returns:
             list | None: [band][k][cap] -> chunk id or None; None when the
@@ -14469,6 +14642,16 @@ class _ChunkVisitor:
         """
         return [self._close_grid(days) for days in self.source.close_days]
 
+    def weight_grids(self) -> list:
+        """
+        Every other weighting's tier-on grid, in the grid's order.
+
+        Returns:
+            list: As close_grids(), one entry per weighting of
+                source.weight_names. Empty when the grid carries none.
+        """
+        return [self._close_grid(name) for name in self.source.weight_names]
+
     def close_off_grids(self) -> list | None:
         """
         Every other "Skip if closing within" choice's grid with the tier floors off.
@@ -14482,11 +14665,35 @@ class _ChunkVisitor:
                 a choice with no tier-on view, else [band][k][cap] -> chunk
                 id or None. None when the grid has no tier-floors-off view.
         """
+        return self._choice_off_grids(self.source.close_days)
+
+    def weight_off_grids(self) -> list | None:
+        """
+        Every other weighting's grid with the tier floors off.
+
+        Returns:
+            list | None: As close_off_grids(), one entry per weighting of
+                source.weight_names. None when the grid has no
+                tier-floors-off view.
+        """
+        return self._choice_off_grids(self.source.weight_names)
+
+    def _choice_off_grids(self, choices: tuple) -> list | None:
+        """
+        Some choices' grids with the tier floors off, for close_off_grids and weight_off_grids.
+
+        Args:
+            choices (tuple): The "Skip if closing within" choices, or the
+                weightings.
+
+        Returns:
+            list | None: One entry per choice, as close_off_grids() says.
+        """
         if self.source.tier_binds is None:
             return None
         blank = [[None] * len(self.source.caps) for _ in self.source.ks]
         out = []
-        for days in self.source.close_days:
+        for days in choices:
             on = self._close_grid(days)
             if on is None:
                 out.append(None)
@@ -14827,8 +15034,9 @@ def _build_filter_grid(
             memory.
         slots (WorkerSlots | None): Keyword-only. The page's worker
             processes. With more than one, and a parking folder for what they
-            write, they simulate the Rebalance and "Skip if closing within"
-            cells (_ViewWorkers). None (default) simulates every cell here.
+            write, they simulate the Rebalance, "Skip if closing within" and
+            weighting cells (_ViewWorkers). None (default) simulates every
+            cell here.
         kept (KeptWork | None): Keyword-only. Where those cells are kept as
             they finish, in case the build stops. None (default) keeps none.
 
@@ -14854,14 +15062,14 @@ def _build_filter_grid(
     return walked, chunks, kd
 
 
-# ─── Rebalance and "Skip if closing within" in worker processes ───────────────
+# ─── Rebalance, "Skip if closing within" and weightings in worker processes ───
 #
 # With more than one worker process, the Rebalance cells (each with its
 # minimum price movements, "Rebalance until" choices and other waits after a
-# trade) and the cells of the other "Skip if closing within" choices are
-# simulated outside the main process. A cell is one Tier floors setting, one
-# spread band and one k; one worker does all of it. A worker writes each new
-# trade list as a chunk file named by the list's key, and after each step
+# trade) and the cells of the other "Skip if closing within" choices and of the
+# other weightings are simulated outside the main process. A cell is one Tier
+# floors setting, one spread band and one k; one worker does all of it. A worker
+# writes each new trade list as a chunk file named by the list's key, and after each step
 # (_VIEW_STEPS) a small record of which list each scenario shows. The main
 # process then reads the records in the order the walk visits the cells and
 # gives each list its chunk number, so the page and its files are the same
@@ -14870,7 +15078,7 @@ def _build_filter_grid(
 # A Rebalance cell's steps, in the order the walk builds their views: each
 # needs what the ones before it simulated
 _VIEW_STEPS = ("rebalance", "move", "maturity", "wait")
-# A "Skip if closing within" cell's one step
+# A "Skip if closing within" or weighting cell's one step
 _CLOSE_STEP = "close"
 # The folder, inside the parking or build folder, for what workers read and write
 _WORK_DIRNAME = "work"
@@ -14943,6 +15151,8 @@ class _ViewSetup:
             same way.
         confirmed_fee_multipliers (frozenset):
             config.CONFIRMED_FEE_MULTIPLIERS, the same way.
+        equal_risk_per_pair (float): config.EQUAL_RISK_PER_PAIR, the same way:
+            the swing the equal risk weighting gives every pair.
     """
     axis: pd.DatetimeIndex
     start_date: date
@@ -14958,6 +15168,7 @@ class _ViewSetup:
     hold_days: int
     rebalance_wait: int
     confirmed_fee_multipliers: frozenset
+    equal_risk_per_pair: float
 
     def install(self) -> None:
         """Simulate as the main process would: a worker imported these settings afresh."""
@@ -14965,23 +15176,24 @@ class _ViewSetup:
         _backtester.TAKE_PROFIT_HOLD_DAYS = self.hold_days
         _backtester.REBALANCE_MIN_DAYS_SINCE_TRADE = self.rebalance_wait
         _config.CONFIRMED_FEE_MULTIPLIERS = self.confirmed_fee_multipliers
+        _config.EQUAL_RISK_PER_PAIR = self.equal_risk_per_pair
 
 
 @dataclass(frozen=True)
 class _ViewTask:
     """
-    One cell of the Rebalance view, or of one "Skip if closing within" choice, for a worker.
+    One cell of the Rebalance view, or of one "Skip if closing within" choice or weighting, for a worker.
 
     Attributes:
         name (str): Names the cell's record files (_step_file).
-        days (int | None): The "Skip if closing within" choice (0 for off),
-            or None for a Rebalance cell.
+        days (int | str | None): The "Skip if closing within" choice (0 for
+            off) or the weighting's word, or None for a Rebalance cell.
         off (bool): Whether the tier floors are off.
         band_index (int), k_index (int): Its place on the page's grid.
         band: Its spread band.
         k: Its k.
         family (_OnDisk): The run's data for this cell's band alone
-            (_rebalance_band, _close_band).
+            (_rebalance_band, _close_band, _weight_band).
         setup (_OnDisk): The job's _ViewSetup.
         folder (Path): Where the worker writes.
         stop_at (str | None): A step the main process must not run, nor
@@ -14989,7 +15201,7 @@ class _ViewTask:
             (_spare_view_task). None (default) runs every step.
     """
     name: str
-    days: int | None
+    days: int | str | None
     off: bool
     band_index: int
     k_index: int
@@ -15038,20 +15250,20 @@ class _ViewResult:
 
 def _rebalance_band(family, band, *, tier_floors: bool):
     """
-    Narrow the Rebalance family to one band under one Tier floors setting.
+    Narrow the Rebalance family, or the other weightings', to one band under one Tier floors setting.
 
     Kept here, not in backtester.py: a change there makes --dashboard-only
     refuse the last saved run.
 
     Args:
-        family (RebalanceSweep): The whole family.
+        family (RebalanceSweep | WeightSweep): The whole family.
         band: The band.
         tier_floors (bool): Keyword-only. The runs as simulated (True) or
             with the tier floors off.
 
     Returns:
-        RebalanceSweep: The same family holding that band's entries and end
-            days alone.
+        RebalanceSweep | WeightSweep: The same family holding that band's
+            entries and end days alone.
     """
     days = family.end_dates if tier_floors else family.off_end_dates
     kept = {key: day for key, day in days.items() if key[0] == band}
@@ -15091,6 +15303,26 @@ def _close_band(family, days: int, band, *, tier_floors: bool):
         family, days=(days,), bands=(), off_bands=(band,), entries_by_days={days: {}},
         off_entries_by_days={days: {band: family.off_entries_by_days[days][band]}},
         end_dates={}, off_end_dates=kept)
+
+
+def _weight_band(family, weighting: str, band, *, tier_floors: bool):
+    """
+    Narrow the other weightings' family to one weighting and one band under one Tier floors setting.
+
+    The family names its entries and end days as the Rebalance family does.
+
+    Args:
+        family (WeightSweep): The whole family.
+        weighting (str): The weighting.
+        band: The band.
+        tier_floors (bool): Keyword-only. As for _rebalance_band.
+
+    Returns:
+        WeightSweep: The same family holding that weighting alone, and that
+            band's entries and end days alone.
+    """
+    return dataclasses.replace(_rebalance_band(family, band, tier_floors=tier_floors),
+                               weightings=(weighting,))
 
 
 def _step_file(task: _ViewTask, step: str) -> Path:
@@ -15212,7 +15444,7 @@ def _view_source(task: _ViewTask, setup: _ViewSetup, family) -> _GridSource:
     Args:
         task (_ViewTask): The cell.
         setup (_ViewSetup): What the job's cells share.
-        family (RebalanceSweep | CloseSweep): Its band's data.
+        family (RebalanceSweep | CloseSweep | WeightSweep): Its band's data.
 
     Returns:
         _GridSource: One band, one k and every cap, carrying the one view.
@@ -15225,6 +15457,9 @@ def _view_source(task: _ViewTask, setup: _ViewSetup, family) -> _GridSource:
                                                       caps=setup.caps)}
         if task.off:
             sweeps[(task.days, False)] = _NoCells()
+        if isinstance(task.days, str):
+            return dataclasses.replace(base, weight_names=(task.days,),
+                                       weight_attached=(task.days,), close_sweeps=sweeps)
         return dataclasses.replace(base, close_days=(task.days,), close_attached=(task.days,),
                                    close_sweeps=sweeps)
     runs = family.sweep(tier_floors=not task.off)
@@ -15381,17 +15616,19 @@ def _kept_inputs(page, rank_by: str) -> list:
                                              page.risk_free.source],
         list(page.caps), sorted(known), repr(page.scheduled_run), page.hold_days,
         getattr(page, "rebalance_wait", None), sorted(page.confirmed_fee_multipliers),
-        rank_by]
+        # A Sell run sizes by Kelly alone, so a _SellTask has no such setting
+        getattr(page, "equal_risk_per_pair", None), rank_by]
 
 
 class _ViewWorkers:
     """
-    The main process's side of the Rebalance and "Skip if closing within" cells simulated by workers.
+    The main process's side of the Rebalance, "Skip if closing within" and weighting cells simulated by workers.
 
     start() hands out the Rebalance cells before the walk reads its first
     cell, so they run beside the size caps, which the main process walks
     itself; read() then files one Rebalance step at a time, and
-    start_close() and read_close() do the same for the other choices. A step
+    start_close() and read_close() do the same for the other "Skip if closing
+    within" choices and the other weightings, one choice at a time. A step
     is filed only when every cell finished it: first all are checked, then
     their lists are numbered, since a list's file is moved to its chunk's
     name as it is numbered and could not be found again by a later view.
@@ -15399,7 +15636,8 @@ class _ViewWorkers:
     Attributes:
         has_rebalance (bool): Whether the Rebalance steps are to be read here
             (else the walk simulates them itself).
-        has_close (bool): The same for the other "Skip if closing within" choices.
+        has_close (bool): The same for the other "Skip if closing within"
+            choices and the other weightings, which share one job.
     """
 
     def __init__(self, slots: WorkerSlots, chunker: _ChunkVisitor,
@@ -15451,7 +15689,10 @@ class _ViewWorkers:
 
     def start_close(self, source: _GridSource) -> None:
         """
-        Hand every other "Skip if closing within" choice's cells to the workers, one choice after another.
+        Hand every other "Skip if closing within" choice's and weighting's cells to the workers, one choice after another.
+
+        Both kinds go out as one job, in the order the walk reads them, so
+        the workers are started once and are busy until the last is done.
 
         Args:
             source (_GridSource): The grid being walked.
@@ -15460,19 +15701,40 @@ class _ViewWorkers:
             _ChunkParkError: If what the workers need cannot be written.
         """
         self.stop()
-        family = source.close_family
-        if not source.close_attached or family is None or self.chunker.failed:
+        choices = (*source.close_attached, *source.weight_attached)
+        # Both families rank as the run did, so either one's ranking serves
+        family = source.close_family or source.weight_family
+        if not choices or family is None or self.chunker.failed:
             return
         cells = []
-        for days in source.close_attached:
+        for days in choices:
             cells += [(days, False, bi, ki) for bi in range(len(source.bands))
                       for ki in range(len(source.ks))]
             if source.tier_binds is not None and (days, True) in source.close_sweeps:
                 cells += [(days, True, bi, ki) for bi, binds in enumerate(source.tier_binds)
                           if binds for ki in range(len(source.ks))]
-        self.has_close = self._hand_out(
-            '"Skip if closing within"', source, cells, (_CLOSE_STEP,), [], family.rank_by,
-            lambda days, off, band: _close_band(family, days, band, tier_floors=not off))
+
+        def narrow(days: int | str, off: bool, band):
+            """
+            One choice's data at one band, from the family it belongs to.
+
+            Args:
+                days (int | str): The choice in whole days, or the weighting's word.
+                off (bool): Whether the tier floors are off.
+                band: The band.
+
+            Returns:
+                CloseSweep | WeightSweep: _close_band's or _weight_band's.
+            """
+            if isinstance(days, str):
+                return _weight_band(source.weight_family, days, band, tier_floors=not off)
+            return _close_band(source.close_family, days, band, tier_floors=not off)
+
+        name = " and ".join(kind for kind, there in (
+            ('"Skip if closing within"', source.close_attached),
+            ("weighting", source.weight_attached)) if there)
+        self.has_close = self._hand_out(name, source, cells, (_CLOSE_STEP,), [], family.rank_by,
+                                        narrow)
 
     def _hand_out(self, name: str, source: _GridSource, cells: list, steps: tuple[str, ...],
                   choices: list, rank_by: str, narrow: Callable) -> bool:
@@ -15513,7 +15775,8 @@ class _ViewWorkers:
                 known=frozenset(chunker.seen), scheduled_run=_backtester.SCHEDULED_RUN,
                 hold_days=_backtester.TAKE_PROFIT_HOLD_DAYS,
                 rebalance_wait=_backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
-                confirmed_fee_multipliers=_config.CONFIRMED_FEE_MULTIPLIERS)
+                confirmed_fee_multipliers=_config.CONFIRMED_FEE_MULTIPLIERS,
+                equal_risk_per_pair=_config.EQUAL_RISK_PER_PAIR)
             if self.kept is None:
                 self._folder = folder = parked / f"{_WORK_DIRNAME}-{self._jobs}"
                 folder.mkdir()
@@ -15601,12 +15864,12 @@ class _ViewWorkers:
             lambda: setattr(chunker, mark, (len(chunker.chunks), len(chunker.heads.items))),
             lambda task: grids[task.off])
 
-    def read_close(self, days: int) -> Exception | None:
+    def read_close(self, days: int | str) -> Exception | None:
         """
-        File one "Skip if closing within" choice, as the walk would have.
+        File one "Skip if closing within" choice or weighting, as the walk would have.
 
         Args:
-            days (int): The choice (0 for off).
+            days (int | str): The choice (0 for off), or the weighting's word.
 
         Returns:
             Exception | None: As read().
@@ -15694,7 +15957,8 @@ def _spare_view_task(task: _ViewTask, died: list) -> _ViewTask | None:
 
     Returns:
         _ViewTask | None: The cell, cut short at the first step that ended
-            a worker; None for a "Skip if closing within" choice that did.
+            a worker; None for a "Skip if closing within" choice or a
+            weighting that did.
     """
     if task.days is not None:
         return None if any(cell.days == task.days for cell in died) else task
@@ -15714,7 +15978,7 @@ def _view_task_label(task: _ViewTask) -> str:
 
     Returns:
         str: Its band, k, Tier floors setting and, for a "Skip if closing
-            within" cell, its choice.
+            within" or weighting cell, its choice.
     """
     return (f"spread band {_band_label(task.band)} at k = {task.k:g}"
             + (" with the tier floors off" if task.off else "")
@@ -17539,8 +17803,8 @@ def _explorer_from_sweep(sweep: BacktestSweep, *,
     size-cap sweep: every band x k the run simulated, at the run's own cap,
     with the tier-floors-off family attached when the page can show it —
     _with_tier_off — so the rebuilt section keeps its Tier floors view, and
-    without the other "Skip if closing within" choices, which the explorer
-    never shows) walked with an explorer visitor alone, which takes the off
+    without the other "Skip if closing within" choices and weightings, which
+    the explorer never shows) walked with an explorer visitor alone, which takes the off
     cells through its `off` method, curves ending on the primary curve's
     last date.
 
@@ -17558,7 +17822,8 @@ def _explorer_from_sweep(sweep: BacktestSweep, *,
     """
     primary = sweep.primary
     # The eager points alone: nothing here simulates. The explorer shows the
-    # run's own "Skip if closing within" choice only, so no other is attached
+    # run's own "Skip if closing within" choice and Kelly only, so no other
+    # choice or weighting is attached
     source = _grid_source(sweep, primary.trades, primary.equity_df, primary.k,
                           use_cap_sweep=False, with_close=False)
     visitor = _ExplorerVisitor(source, sweep, risk_free=risk_free)
@@ -24259,8 +24524,8 @@ def generate_dashboard(
     before anything is written (_build_filter_grid), because the header
     needs its result: a
     size-cap sweep's cells are simulated during that walk (the
-    tier-floors-off size-cap sweep's, the Rebalance family's and the other
-    "Skip if closing within" choices' too),
+    tier-floors-off size-cap sweep's, the Rebalance family's, the other
+    "Skip if closing within" choices' and the other weightings' too),
     a size-cap sweep the walk could
     not use is named on the run-settings line (_run_settings_html's
     cap_sweep_unused, and tier_off_cap_sweep_unused for the tier-floors-off
@@ -24373,8 +24638,8 @@ def generate_dashboard(
             bands' cells the walk reads at the run's own cap — and, from its
             lazy tier-floors-off size-cap sweep (tier_off_cap_sweep), at
             every other cap — and the other "Skip if closing within" choices
-            (close_sweep), whose cells the walk simulates at every cap the
-            grid offers, and per-category k's four runs (category_k), packed
+            (close_sweep) and the other weightings (weight_sweep), whose
+            cells the walk simulates at every cap the grid offers, and per-category k's four runs (category_k), packed
             after the walk — via _grid_source).
             Passed whole rather than unpacked — it already carries the
             calibration, every swept point, the primary k, the band x k x
@@ -24429,7 +24694,8 @@ def generate_dashboard(
             row in full — and the header names (_risk_free_html). None
             (default) subtracts 0% and the header says none was supplied.
         workers (int): The most worker processes the Rebalance, "Skip if
-            closing within" and Sell menus' simulations run in at once
+            closing within" and Sell menus' and the other weightings'
+            simulations run in at once
             (parallel.WorkerSlots). The page and its files are the same at
             any count; 1 (default) runs every simulation in this process.
         balance_source (str | None): Where initial_balance came from, printed
@@ -24591,8 +24857,8 @@ def generate_dashboard(
     # page is written (made at the first such chunk); removed on every way
     # out from here on
     parking = _ChunkParking(out_path)
-    # The worker processes of the Rebalance, "Skip if closing within" and Sell
-    # simulations, one after another; none starts before it has work
+    # The worker processes of the Rebalance, "Skip if closing within",
+    # weighting and Sell simulations, one after another; none starts before it has work
     slots = WorkerSlots(workers)
     if not slots.usable:
         # The main process walks its cells one after another and keeps none
