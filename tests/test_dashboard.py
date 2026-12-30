@@ -5642,76 +5642,6 @@ class TestFilterSummary:
             "k = 0.75, 20% cap per trade: nothing is left after the exclusions. "
             f"{dashboard._BAR_REACH}")
 
-    def test_the_ticks_of_both_menus_are_named_by_what_they_leave_out_or_keep(self):
-        name = dashboard._selection_name
-        # Kept ones named while no more are kept than excluded: a category
-        # whole, or less the tags ticked in it (joined by "; " then, so a tag
-        # never reads as a category)
-        assert name([("Sports", [])], ["Commodities", "Other", "Science"]) == "only Sports"
-        assert name([("Sports", ["Hockey"])], ["Commodities", "Other", "Science"]) == \
-            "only Sports except Hockey"
-        assert name([("Science", []), ("Sports", ["Basketball", "Hockey"])],
-                    ["Commodities", "Other"]) == \
-            "only Science; Sports except Basketball, Hockey"
-        assert name([("E", [])], ["A", "B", "C", "D", "F"]) == "only E"
-        assert name([("E", []), ("F", [])], ["A", "B", "C", "D"]) == "only E, F"
-        # Otherwise what is left out, then each kept category less its ticked tags
-        assert name([("Other", []), ("Science", []), ("Sports", [])], ["Commodities"]) == \
-            "Commodities excluded"
-        assert name([("Commodities", []), ("Other", []), ("Sports", ["Hockey"])],
-                    ["Science"]) == "Science excluded; Sports except Hockey"
-        assert name([("Commodities", []), ("Other", []), ("Science", []),
-                     ("Sports", ["Basketball", "Hockey"])], []) == \
-            "Sports except Basketball, Hockey"
-        assert name([], ["Commodities", "Other", "Science", "Sports"]) == \
-            "every category excluded"
-        # Past three names, the first three and how many more; past three
-        # parts, the first three and how many more categories lose tags
-        assert name([("A", ["1", "2", "3", "4"])], ["B", "C"]) == \
-            "only A except 1, 2, 3 and 1 more tag"
-        assert name([("F", []), ("G", []), ("H", []), ("I", []), ("J", [])],
-                    ["A", "B", "C", "D"]) == "A, B, C, +1 more excluded"
-        assert name([(c, ["t"]) for c in "ABCDE"], []) == (
-            "A except t; B except t; C except t; and 2 more with tags excluded")
-        assert name([(c, ["t"]) for c in "ABCD"], ["Q"]) == (
-            "Q excluded; A except t; B except t; and 2 more with tags excluded")
-        # A tag ticked counts in its own category only: categories whose
-        # names differ only in letter case are named apart, each less its own
-        # ticks (a twin's tag of the same name is ticked with it, so it is in
-        # both lists)
-        assert name([("Health", ["Flu"]), ("Sports", []), ("health", ["flu"])], []) == \
-            "Health except Flu; health except flu"
-        assert name([("Health", ["Flu"]), ("Sports", []), ("health", ["Polio"])],
-                    ["Arts"]) == "Arts excluded; Health except Flu; health except Polio"
-        assert name([("Health", ["Flu"]), ("health", [])], ["Arts", "Crypto", "Sports"]) == \
-            "only Health except Flu; health"
-        assert name([("Health", []), ("health", [])], ["Arts", "Crypto", "Sports"]) == \
-            "only Health, health"
-
-    def test_a_category_with_every_tag_ticked_is_named_as_excluded(self):
-        # Told how many tags the Exclude tags menu lists for each category, a kept
-        # category with every one ticked has nothing left: it is named with
-        # the categories left out, after those ticked in the Exclude
-        # categories menu, and counts as left out for the short form
-        name = dashboard._selection_name
-        counts = {"Science": 1, "Sports": 2, "Other": 1, "Commodities": 1, "Health": 1}
-        assert name([("Health", []), ("Other", []), ("Science", []),
-                     ("Sports", ["Basketball", "Hockey"])],
-                    ["Commodities"], tag_counts=counts) == "Commodities, Sports excluded"
-        # Two kept, and two left out with Sports: the ones kept are named
-        assert name([("Other", []), ("Science", []), ("Sports", ["Basketball", "Hockey"])],
-                    ["Commodities"], tag_counts=counts) == "only Other, Science"
-        assert name([("Science", []), ("Sports", ["Basketball", "Hockey"])],
-                    ["Commodities", "Other"], tag_counts=counts) == "only Science"
-        assert name([("Sports", ["Basketball", "Hockey"])], [], tag_counts=counts) == \
-            "every category excluded"
-        # Part of a category ticked is not all of it; without the counts no
-        # category reads as wholly ticked
-        assert name([("Other", []), ("Sports", ["Hockey"])], ["Commodities"],
-                    tag_counts=counts) == "Commodities excluded; Sports except Hockey"
-        assert name([("Other", []), ("Sports", ["Basketball", "Hockey"])],
-                    ["Commodities"]) == "Commodities excluded; Sports except Basketball, Hockey"
-
     def test_every_reach_says_the_interval_discount_ignores_the_tier_choice(self):
         # An explorer with no Tier floors axis while the bar offers a
         # tier-floors-off view (explorer_tiers False): the explorer's clause
@@ -6179,12 +6109,140 @@ def _keep_categories(*indexes) -> list:
     return [_tick_category(""), *(_tick_category(i) for i in indexes)]
 
 
+def _selection_name(kept: list[tuple[str, list[str]]], excluded: list[str],
+                    text: dict | None = None, *,
+                    tag_counts: dict[str, int] | None = None) -> str:
+    """
+    Name the filter bar's ticks, as the page's summary line does.
+
+    The known-right answer for the page script's own selectionName: both fill
+    the same templates (D.text), and the tests that run the script compare
+    what it writes with this.
+
+    A kept category every one of whose tags is ticked has nothing left, so
+    it is named as left out, after the categories ticked in the Exclude
+    categories menu (in the order kept lists them). Every category left out
+    reads as "sel_none". While no more categories remain than are left out,
+    the categories remaining are named ("sel_only"): a category's own name
+    ("Economics") where no tag of it is ticked, else the category except
+    its ticked tags ("sel_less"), the names joined by "sel_join" when one of
+    them names tags (cut by "only_more"), else by "names_join" (cut by
+    "names_more"). Otherwise the categories left out ("sel_excluded"), then
+    each remaining category with ticked tags except them ("sel_less"), the
+    parts joined by "sel_join" (cut by "sel_more"). A tag ticked counts only
+    in its own category (a case twin's tag of the same name is ticked with
+    it, and named under its own category). Up to
+    dashboard._SELECTION_NAMES_SHOWN names of a list are spelled out, past
+    that the first few and how many more: "names_more" for categories,
+    "tag_more" or "tags_more" for tags.
+
+    Args:
+        kept (list[tuple[str, list[str]]]): Each category not ticked in the
+            Exclude categories menu, in menu order, with the names of the
+            tags ticked in it (empty when none is).
+        excluded (list[str]): The categories ticked in the Exclude
+            categories menu, in menu order. At least one category is left
+            out or one tag ticked.
+        text (dict | None): The templates (the payload's "text"); None
+            (default) reads dashboard._SUMMARY_TEMPLATES.
+        tag_counts (dict[str, int] | None): Keyword-only. How many tags the
+            Exclude tags menu lists for each kept category, so a category
+            with every one ticked is named as left out, as the script names
+            it. None (default) treats no category as fully ticked.
+
+    Returns:
+        str: e.g. "Economics excluded", "only Health; Sports except
+            Basketball", "Economics excluded; Sports except Basketball,
+            Hockey" or "every category excluded".
+    """
+    text = dashboard._SUMMARY_TEMPLATES if text is None else text
+    counts = tag_counts or {}
+
+    def capped(entries: list[str], join: str, more: str) -> str:
+        """
+        A list joined, cut to dashboard._SELECTION_NAMES_SHOWN entries and how many more.
+
+        Args:
+            entries (list[str]): The entries, at least one.
+            join (str): What joins two entries.
+            more (str): The template naming the first few and how many more.
+
+        Returns:
+            str: The entries as the summary line spells them.
+        """
+        shown = join.join(entries[:dashboard._SELECTION_NAMES_SHOWN])
+        extra = len(entries) - dashboard._SELECTION_NAMES_SHOWN
+        return shown if extra <= 0 else more.format(names=shown, n=extra)
+
+    def listed(names: list[str]) -> str:
+        """
+        A list of category names as the summary line spells it.
+
+        Args:
+            names (list[str]): The names, at least one.
+
+        Returns:
+            str: The names joined by "names_join", cut by "names_more".
+        """
+        return capped(names, text["names_join"], text["names_more"])
+
+    def tag_list(names: list[str]) -> str:
+        """
+        A list of tag names as the summary line spells it.
+
+        Args:
+            names (list[str]): The names, at least one.
+
+        Returns:
+            str: The names joined by "names_join", cut by "tag_more" (one
+                more) or "tags_more".
+        """
+        extra = len(names) - dashboard._SELECTION_NAMES_SHOWN
+        more = text["tag_more"] if extra == 1 else text["tags_more"]
+        return capped(names, text["names_join"], more)
+
+    # A kept category with every one of its tags ticked has nothing left: it
+    # is named with the categories left out
+    remaining = [(category, tags) for category, tags in kept
+                 if not tags or len(tags) != counts.get(category)]
+    left_out = list(excluded) + [category for category, tags in kept
+                                 if tags and len(tags) == counts.get(category)]
+    if not remaining:
+        return text["sel_none"]
+
+    def except_tags(category: str, tags: list[str]) -> str:
+        """
+        A remaining category named except its ticked tags.
+
+        Args:
+            category (str): The category's name.
+            tags (list[str]): The names of the tags ticked in it, at least one.
+
+        Returns:
+            str: "sel_less" filled.
+        """
+        return text["sel_less"].format(category=category, tags=tag_list(tags))
+
+    if left_out and len(remaining) <= len(left_out):
+        labels = [except_tags(category, tags) if tags else category
+                  for category, tags in remaining]
+        if any(tags for _, tags in remaining):
+            return text["sel_only"].format(
+                names=capped(labels, text["sel_join"], text["only_more"]))
+        return text["sel_only"].format(names=listed(labels))
+    parts = []
+    if left_out:
+        parts.append(text["sel_excluded"].format(names=listed(left_out)))
+    parts.extend(except_tags(category, tags) for category, tags in remaining if tags)
+    return capped(parts, text["sel_join"], text["sel_more"])
+
+
 def _excluded_name(page: str, *names: str) -> str:
     """The summary's name for these categories left out of a page (no tag
-    ticked), as Python words it (_selection_name)."""
+    ticked), as _selection_name words it."""
     categories = TestFilterPage._data(page)["categories"]
-    return dashboard._selection_name([(c, []) for c in categories if c not in names],
-                                     [c for c in categories if c in names])
+    return _selection_name([(c, []) for c in categories if c not in names],
+                           [c for c in categories if c in names])
 
 
 def _clear_menus() -> list:
@@ -21361,13 +21419,13 @@ def _mix_names(kept_cats: list[int], tags: list[int], series: dict = _MIX_SERIES
 
 def _mix_selection(kept_cats: list[int], tags: list[int], series: dict = _MIX_SERIES,
                    text: dict | None = None) -> str:
-    """A set of ticks named as Python names it (_selection_name), told how
-    many tags the Exclude tags menu lists for each category, so a category with every
-    one ticked is named as left out."""
+    """A set of ticks as _selection_name names it, told how many tags the
+    Exclude tags menu lists for each category, so a category with every one
+    ticked is named as left out."""
     _, subcats = _mix_axes(series)
     kept, excluded, _ = _mix_names(kept_cats, tags, series)
     counts = collections.Counter(name for name, _ in subcats)
-    return dashboard._selection_name(kept, excluded, text, tag_counts=dict(counts))
+    return _selection_name(kept, excluded, text, tag_counts=dict(counts))
 
 
 def _uri_component(text: str) -> str:
@@ -22165,7 +22223,7 @@ class TestMixedSelection:
             assert (len(kept) <= len(excluded)) == names_the_kept, name
             assert words.startswith("only ") == names_the_kept, name
             # Python's twin, at the same boundary
-            assert dashboard._selection_name(kept, excluded, data["text"]) == words, name
+            assert _selection_name(kept, excluded, data["text"]) == words, name
             snap = snaps[name]
             keeps = _mix_kept(kept_cats, tags, series)
             n = sum(2 ** si for si, pair in enumerate(pairs) if keeps(*pair))
@@ -22190,7 +22248,7 @@ class TestMixedSelection:
                            strict=True)["s"]
         kept, excluded, _ = _mix_names(kept_cats, [], series)
         assert excluded == ["Cat0", "Cat1", "Cat2", "Cat3"]
-        assert dashboard._selection_name(kept, excluded, data["text"]) == \
+        assert _selection_name(kept, excluded, data["text"]) == \
             "Cat0, Cat1, Cat2, +1 more excluded"
         ref = _mix_reference(data, trades, kept_cats, [], series=series)
         n_all = TestFilterPage._chunks(page)[0]["list"]["views"]["all"]["n"]
