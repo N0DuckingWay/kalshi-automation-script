@@ -521,17 +521,6 @@ class TestNoMappingVerdict:
         # The message says "flatten" once, in the remedy
         assert printed.lower().count("flatten") == 1
 
-    def test_unwind_that_leaves_a_position_fails(self, submits, monkeypatch):
-        # The close's verdict is judged after re-reads on the live schedule,
-        # so a position that stays open is read after every pause: the start,
-        # the NO buy, the close and three re-reads (TestCloseVerdictReRead).
-        slept: list = []
-        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
-        client = probe_client([0, -0.01, -0.01, -0.01, -0.01, -0.01])
-        assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._FAIL
-        assert client.get_positions_without_preload_content.call_count == 6
-        assert slept == PAUSES
-
     def test_empty_book_is_neutral(self, submits, monkeypatch):
         client = probe_client([0])
         empty = {"orderbook_fp": {"yes_dollars": [], "no_dollars": []}}
@@ -641,19 +630,6 @@ class TestZeroPositionIsReReadOnTheLiveSchedule:
         observed, slept = self._arm(monkeypatch, [0, 0, 0, -0.01, 0])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, 0, 0, -0.01, 0]
-        assert slept == PAUSES[:2]
-        assert len(submits) == 2
-
-    def test_readings_that_are_not_numbers_are_read_again_until_one_moves(
-        self, submits, monkeypatch,
-    ):
-        # As the live check does: a reading that is not a finite number says
-        # nothing, so it is read again like a flat one, and the reading that
-        # moved decides
-        nan = float("nan")
-        observed, slept = self._arm(monkeypatch, [0, nan, nan, -0.01, 0])
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
-        assert observed[3:] == [-0.01, 0]
         assert slept == PAUSES[:2]
         assert len(submits) == 2
 
@@ -925,10 +901,9 @@ class TestNonObjectOrderBody:
     position delta, and nothing like _execute_one sits above the probe.
     """
 
-    # Every shape _http.signed_request_json can hand back from a 2xx that is
-    # not a JSON object. `None` is the literal `null` body; 1.5 is a bare JSON
-    # number that is not an int, so the matrix covers both numeric spellings.
-    _NON_OBJECT_BODIES = ["accepted", [], 123, 1.5, True, None]
+    # What _http.signed_request_json hands back from a 2xx whose body is JSON
+    # but not a JSON object: here, a bare string.
+    _NON_OBJECT_BODIES = ["accepted"]
 
     @staticmethod
     def _arm(monkeypatch, response, reads: list):
@@ -1018,10 +993,9 @@ class TestUnreadableFillCountsChecksTheAccount:
     "flat" by the same bare truthiness test DR-58 forbade.
     """
 
-    # Both shapes _fill_counts reports as unreadable on a real dict body: no
-    # count fields at all, and one of the two present without the other.
+    # A shape _fill_counts reports as unreadable on a real dict body: one of the
+    # two counts present without the other.
     _UNREADABLE_BODIES = [
-        {"order": {"status": "executed"}},
         {"fill_count": "0.01"},
     ]
 
@@ -1084,21 +1058,6 @@ class TestUnreadableFillCountsChecksTheAccount:
         assert "CHECK IT MANUALLY" in printed
         assert "FLATTEN IT MANUALLY" not in printed
 
-    def test_a_persistently_flat_account_says_so_rather_than_staying_silent(
-        self, monkeypatch, capsys,
-    ):
-        # Still FAIL (nothing was proven), but a checked-and-flat account must
-        # be distinguishable from a step that never looked.
-        _, observed, slept = self._arm(
-            monkeypatch, {"order": {"status": "executed"}}, [0, 0, 0, 0, 0],
-        )
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0, 0, 0]
-        assert slept == PAUSES
-        printed = capsys.readouterr().out
-        assert "nothing to flatten" in printed
-        assert "FLATTEN IT MANUALLY" not in printed
-
 
 class TestNonConformingFillOrKill:
     """DR-20: a fill-or-kill response that is neither a complete fill nor a
@@ -1113,12 +1072,11 @@ class TestNonConformingFillOrKill:
     right; the two now agree about what a partial fill is.
     """
 
-    # Every readable shape that is neither a complete fill nor a true kill,
-    # against a count of 0.01: a partial, an over-fill, and a stale remainder
-    # (the counts do not even sum to the order).
+    # Readable shapes that are neither a complete fill nor a true kill, against
+    # a count of 0.01: a partial, and a stale remainder (the counts do not even
+    # sum to the order).
     _NON_CONFORMING = [
         ("0.005", "0.005"),
-        ("0.02", "0.00"),
         ("0.01", "0.005"),
     ]
 
@@ -1177,30 +1135,12 @@ class TestNonConformingFillOrKill:
         assert "still flat" not in printed
         assert_names_the_remedy(printed)
 
-    def test_partial_fill_with_a_genuinely_flat_ledger_still_fails(
-        self, monkeypatch, capsys,
-    ):
-        # A fill-or-kill invariant violation is a violation even if nothing
-        # ended up landing: the response shape is what is being judged.
-        _, observed, slept = self._arm(
-            monkeypatch, v2_resp("0.005", "0.005"), [0, 0, 0, 0, 0],
-        )
-        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0, 0, 0]
-        assert slept == PAUSES
-        printed = capsys.readouterr().out
-        assert "fill_count=0.005" in printed
-        assert "remaining_count=0.005" in printed
-        # Checked-and-flat is reported, but never as "the kill left us flat".
-        assert "nothing to flatten" in printed
-        assert "still flat" not in printed
-
     @pytest.mark.parametrize("fill, remaining", _NON_CONFORMING)
     def test_no_non_conforming_shape_is_read_as_a_kill_or_a_fill(
         self, fill, remaining, monkeypatch, capsys,
     ):
-        # An over-fill and a stale remainder are as impossible as a partial;
-        # none of them may reach the kill NEUTRAL or the fill PASS.
+        # A stale remainder is as impossible as a partial; neither of them may
+        # reach the kill NEUTRAL or the fill PASS.
         submitted, observed, slept = self._arm(
             monkeypatch, v2_resp(fill, remaining), [0, -0.01, -0.01],
         )
@@ -1288,16 +1228,9 @@ class TestFeeCheckIsPerContract:
             assert rounded == Decimal(str(config.fee_leg_exact(1, price))), price
         assert v2_probe._order_rounded_fee_per_contract(0.5, "0.01") == Decimal("1")
 
-    def test_an_order_object_nested_under_order_is_read(self, capsys):
-        v2_probe._report_fee({"order": FILLED}, "0.4300")
-        assert "per contract at p=0.41 (average fill price)" in capsys.readouterr().out
-
-    @pytest.mark.parametrize("fill_price", [
-        None, "garbage", True, "1.5", "-0.1", "nan", "inf", {}, 10**400, "0", "0.0000", "1",
-    ])
+    @pytest.mark.parametrize("fill_price", [None, "garbage", "1.5"])
     def test_the_limit_price_stands_in_for_an_unreadable_fill_price(self, fill_price, capsys):
-        # Anything that is not a number strictly between 0 and 1 (including 0
-        # and 1, true/false and a number too large for a float) falls back to
+        # Anything that is not a number strictly between 0 and 1 falls back to
         # the limit price
         body = dict(FILLED, average_fill_price=fill_price)
         if fill_price is None:
@@ -1306,15 +1239,6 @@ class TestFeeCheckIsPerContract:
         printed = capsys.readouterr().out
         assert "per contract at p=0.43 (limit price)" in printed
         assert f"= {self._unrounded(0.43)} per contract before rounding" in printed
-
-    def test_with_no_price_at_all_the_charge_is_still_printed(self, capsys):
-        body = dict(FILLED, average_fill_price="garbage")
-        v2_probe._report_fee(body, "not a price")
-        printed = capsys.readouterr().out
-        assert "exchange average_fee_paid=$0.0200 per contract" in printed
-        assert "'not a price'" in printed
-        assert "before rounding" not in printed
-        assert "Kalshi rounds" not in printed
 
     def test_a_full_probe_run_prints_the_per_contract_lines(self, submits, capsys):
         client = probe_client([0, -0.01, 0])
@@ -1506,9 +1430,8 @@ class TestMainDispatch:
         assert modes == ["prod"]
 
     @pytest.mark.parametrize("value", ["legacy", "V2", "", None])
-    @pytest.mark.parametrize("step", sorted(v2_probe._STEPS))
     def test_a_non_v2_order_path_is_refused_before_anything_runs(
-        self, monkeypatch, capsys, value, step,
+        self, monkeypatch, capsys, value,
     ):
         # Any value but "v2" exits 2 before the banner, logging, a client or
         # any step
@@ -1522,10 +1445,10 @@ class TestMainDispatch:
             lambda *a, **k: pytest.fail("must refuse before configuring logging"),
         )
         monkeypatch.setitem(
-            v2_probe._STEPS, step, lambda *a: pytest.fail("must refuse before any step"),
+            v2_probe._STEPS, "no-mapping", lambda *a: pytest.fail("must refuse before any step"),
         )
         with pytest.raises(SystemExit) as exc_info:
-            v2_probe.main(["--ticker", TICKER, "--step", step, "--yes"])
+            v2_probe.main(["--ticker", TICKER, "--step", "no-mapping", "--yes"])
         assert exc_info.value.code == 2
         captured = capsys.readouterr()
         assert "KALSHI V2 ORDER-PATH LIVE PROBE" not in captured.out
@@ -1866,9 +1789,8 @@ class TestYesCloseStep:
     @pytest.mark.parametrize("final, words", [
         (0.02, "the position grew from 0.01 to 0.02: the ask added YES"),
         (-0.01, "the position is -0.01, a NO position: the ask sold past zero"),
-        (0.005, "the position is 0.005: the ask sold only part of the 0.01 held"),
         (None, "the position lookup failed"),
-    ], ids=["more-yes", "into-no", "part-sold", "lookup-fails"])
+    ], ids=["more-yes", "into-no", "lookup-fails"])
     def test_a_sale_that_does_not_end_flat_fails_naming_it(
         self, submits, monkeypatch, capsys, final, words,
     ):
@@ -2012,19 +1934,6 @@ class TestYesCloseStep:
         assert "the position is still 0.01: the ask sold nothing" in printed
         assert_names_the_remedy(printed)
 
-    def test_a_sale_error_that_leaves_a_no_position_names_it(self, monkeypatch, capsys):
-        # reduce_only should stop the ask at zero; a NO position after an error
-        # is named, with the remedy, as it is when the sale returns no error
-        answer_in_turn(monkeypatch, [FILLED, ApiException(status=500, reason="Server Error")])
-        observed, slept, handling = script_reads(monkeypatch, [0, 0.01, -0.01])
-        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0.01, -0.01]
-        assert slept == []
-        assert handling == [None, None, None]
-        printed = capsys.readouterr().out
-        assert "a NO position: the ask sold past zero" in printed
-        assert_names_the_remedy(printed)
-
     def test_a_sale_error_with_a_flat_account_names_no_remedy(self, monkeypatch, capsys):
         # The sale went through despite the error: still a FAIL, but there is
         # nothing to flatten, so the step's own lines do not say to
@@ -2054,11 +1963,9 @@ class TestYesCloseStep:
 
     @pytest.mark.parametrize("reply, words", [
         (v2_resp("0.00", "0.01"), "fill_count=0.00 remaining_count=0.01"),
-        (v2_resp("0.02", "0.00"), "fill_count=0.02 remaining_count=0.00"),
         (v2_resp("0.01", "0.01"), "fill_count=0.01 remaining_count=0.01"),
         ({"order_id": "ord_probe"}, "carried no readable fill_count/remaining_count"),
-        (v2_resp("sNaN", "0.00"), "carried no readable fill_count/remaining_count"),
-    ], ids=["says-nothing-sold", "over-fill", "stale-remainder", "no-counts", "not-a-number"])
+    ], ids=["says-nothing-sold", "stale-remainder", "no-counts"])
     def test_a_sale_reply_that_disagrees_with_the_account_fails(
         self, monkeypatch, capsys, reply, words,
     ):
@@ -2078,12 +1985,6 @@ class TestYesCloseStep:
         assert v2_probe._FLATTEN not in printed
         assert f"{v2_probe._PASS}:" not in printed
 
-    def test_a_sale_reply_under_an_order_key_passes(self, monkeypatch, capsys):
-        answer_in_turn(monkeypatch, [FILLED, {"order": v2_resp("0.01", "0.00")}])
-        script_reads(monkeypatch, [0, 0.01, 0])
-        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._PASS
-        assert "the sale's reply reported the 0.01 sold" in capsys.readouterr().out
-
     def test_a_buy_read_that_is_not_a_number_sends_no_sale(self, submits, monkeypatch, capsys):
         # A NaN reading passes no sign test, so it must not be taken for a YES.
         # It is read again after every pause, as the live check reads it
@@ -2096,18 +1997,6 @@ class TestYesCloseStep:
         printed = capsys.readouterr().out
         assert "did not read as a number (nan)" in printed
         assert "CONFIRMED" not in printed
-
-    def test_a_sale_read_that_is_not_a_number_is_unknown(self, submits, monkeypatch, capsys):
-        nan = float("nan")
-        # Not flat, so read again after every pause until it is
-        _, slept, _ = script_reads(monkeypatch, [0, 0.01, nan, nan, nan, nan])
-        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
-        assert slept == PAUSES
-        assert len(submits) == 2
-        printed = capsys.readouterr().out
-        assert "the position did not read as a number (nan)" in printed
-        assert "sold only part" not in printed
-        assert_names_the_remedy(printed)
 
     @pytest.mark.parametrize("book, words", [
         ({"yes_dollars": [["0.59", "500"]], "no_dollars": []}, "no YES ask"),

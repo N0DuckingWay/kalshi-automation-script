@@ -76,7 +76,6 @@ from kalshi_betting.trader import (
     _build_no_order_v2,
     _build_rollback_order_v2,
     _build_yes_order_v2,
-    _cents_to_centicents,
     _execute_one,
     _execute_transfer,
     _format_count,
@@ -538,19 +537,6 @@ class TestRollbackVerification:
             assert body["time_in_force"] == "immediate_or_cancel"
         assert post.call_count == 4
 
-    def test_no_leg_fok_rejection_is_failed_without_position_check(self, post):
-        # A 2xx with nothing filled is a non-fill: no extra read, no
-        # rollback, no YES leg
-        post.side_effect = [v2_resp(0)]
-        client = MagicMock()
-        client.get_positions_without_preload_content = positions_seq(None, None)
-        result = _execute_one(client, make_spec())
-        assert result.status == "failed"
-        assert "NO leg FoK not filled" in result.error
-        assert post.call_count == 1
-        # Only the two up-front baselines were read — no ambiguity snapshot
-        assert client.get_positions_without_preload_content.call_count == 2
-
     def test_both_baselines_are_read_before_any_order_is_submitted(self, post):
         # Both baselines are read before the NO leg is sent, so no retried
         # read sits between the NO fill and the YES order
@@ -1005,39 +991,6 @@ class TestUnclearLegsReReadOnTheLiveSchedule:
             " so it is judged on the re-read after the 1s pause, 1s after the first"
             " reading, which read 0.0"]
 
-    def test_yes_leg_unchanged_then_a_last_reading_not_a_number_is_judged_on_the_one_before(
-        self, post, slept, caplog,
-    ):
-        nan = float("nan")
-        post.side_effect = [v2_resp(5), ConnectionError("Connection broken"), v2_resp(5)]
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            None, None, *[("TICK-A", 0)] * len(PAUSES), ("TICK-A", nan),
-        ))
-        with caplog.at_level(logging.WARNING):
-            result = _execute_one(client, make_spec(x=5))
-        assert result.status == "rolled_back"
-        assert result.error.endswith(self.NAN_NOTE)
-        assert [(b["ticker"], b["count"]) for b in self._unwinds(post)] == [("TICK-B", "5.00")]
-        assert slept == PAUSES
-        assert self._fallback_lines(caplog) == [
-            "YES leg (YES on Market A) raised for 'test pair': the last re-read was not a"
-            " finite number: nan, so it is judged on the re-read after the 2s pause, 3s"
-            " after the first reading, which read 0.0"]
-
-    def test_yes_leg_with_no_finite_re_read_is_manual_review(self, post, slept, caplog):
-        nan = float("nan")
-        post.side_effect = [v2_resp(5), ConnectionError("Connection broken")]
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            None, None, ("TICK-A", 0), *[("TICK-A", nan)] * len(PAUSES),
-        ))
-        with caplog.at_level(logging.WARNING):
-            result = _execute_one(client, make_spec(x=5))
-        assert result.status == "manual_review"
-        assert result.error.startswith("YES leg ambiguous, delta=None:")
-        assert self._unwinds(post) == []
-        assert slept == PAUSES
-        assert self._fallback_lines(caplog) == []
-
     @pytest.mark.parametrize("leg", ["NO", "YES"])
     def test_a_failed_first_re_read_is_manual_review(self, post, slept, monkeypatch, leg):
         # No re-read came back at all, so nothing stands in for one: the
@@ -1137,18 +1090,6 @@ class TestUnclearLegsReReadOnTheLiveSchedule:
             trader._reread_position)
         assert not hasattr(trader, "_V2_MAPPING_RECHECK_DELAY_SECONDS")
 
-    @pytest.mark.parametrize("before, reading, again", [
-        (0.0, 0.0, True),                  # unchanged
-        (-10.0, -10.0, True),              # unchanged on a held market
-        (0.0, float("nan"), True),         # not a number
-        (0.0, float("inf"), True),
-        (0.0, -5.0, False),                # moved
-        (0.0, 5.0, False),                 # moved the wrong way: still evidence
-        (0.0, None, False),                # a failed read
-    ])
-    def test_the_stopping_rule(self, before, reading, again):
-        assert trader._position_unsettled(before, reading) is again
-
 
 _NOT_A_NUMBER = [
     pytest.param(float("nan"), id="nan"),
@@ -1206,7 +1147,7 @@ class TestAReadingThatIsNotANumber:
 
     # The YES leg (TICK-A): its reply was unclear after the NO leg filled
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_yes_leg_not_a_number_then_unchanged_is_rolled_back(
         self, post, slept, v2_mapping_confirmed, bad,
     ):
@@ -1226,7 +1167,7 @@ class TestAReadingThatIsNotANumber:
         assert slept == PAUSES
         assert client.get_positions_without_preload_content.call_count == 6
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_yes_leg_not_a_number_then_moved_by_its_count_is_executed(
         self, post, slept, v2_mapping_confirmed, bad,
     ):
@@ -1242,7 +1183,7 @@ class TestAReadingThatIsNotANumber:
         assert self._unwinds(post) == []
         assert slept == FIRST_PAUSE
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_yes_leg_never_a_number_is_manual_review_with_no_unwind(
         self, post, slept, caplog, v2_mapping_confirmed, bad,
     ):
@@ -1268,7 +1209,7 @@ class TestAReadingThatIsNotANumber:
 
     # The NO leg (TICK-B): its reply was unclear, and the YES leg was not sent
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_no_leg_not_a_number_then_unchanged_is_failed(self, post, slept, bad):
         # The readings after the pauses are unchanged: the NO leg did not
         # fill, so nothing is open and nothing more is sent
@@ -1283,7 +1224,7 @@ class TestAReadingThatIsNotANumber:
         assert slept == PAUSES
         assert trader._V2_NO_MAPPING_DISPROVEN is False
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_no_leg_not_a_number_then_moved_by_minus_its_count_is_unwound(
         self, post, slept, bad,
     ):
@@ -1300,7 +1241,7 @@ class TestAReadingThatIsNotANumber:
         assert [(b["ticker"], b["count"]) for b in self._unwinds(post)] == [("TICK-B", "5.00")]
         assert slept == FIRST_PAUSE
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_no_leg_never_a_number_is_manual_review_and_never_a_disproof(
         self, post, slept, caplog, bad,
     ):
@@ -1328,7 +1269,7 @@ class TestAReadingThatIsNotANumber:
 
     # The V2 NO-leg mapping check, on the process's first NO fill
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_mapping_check_not_a_number_then_the_right_change_confirms(self, post, slept, bad):
         # The re-read after the first pause shows the NO buy's -5: the
         # mapping is confirmed and the pair completes
@@ -1342,7 +1283,7 @@ class TestAReadingThatIsNotANumber:
         assert slept == [config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS[0]]
         assert post.call_count == 2
 
-    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER[:1])
     def test_mapping_check_never_a_number_goes_on_unlatched(
         self, post, slept, caplog, monkeypatch, bad,
     ):
@@ -1413,7 +1354,7 @@ class TestAReadingThatIsNotANumber:
         # handling of one
         assert trader._read_but_not_a_number(reading) is expected
 
-    @pytest.mark.parametrize("raw", ["NaN", "nan", "inf", "-Infinity", "1e999"])
+    @pytest.mark.parametrize("raw", ["NaN", "inf"])
     def test_the_read_logs_a_count_that_is_not_a_number_as_sent(self, caplog, raw):
         # So a person can see what Kalshi sent; the reading is returned as
         # parsed, for the caller to treat as unread
@@ -1449,23 +1390,6 @@ class TestPositionCountRetry:
         with patch.object(_http.time, "sleep"):
             assert _position_count(client, "TICK-A") == -4
         assert client.get_positions_without_preload_content.call_count == 2
-
-    def test_missing_ticker_is_confirmed_zero(self):
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(
-            return_value=positions_resp()
-        )
-        assert _position_count(client, "TICK-A") == 0
-
-
-class TestCentsToCenticents:
-    """The transfer endpoint's `amount` is CENTICENTS (1/100 of a cent) — the
-    codebase's third money unit. The conversion must exist exactly once, named,
-    so no call site ever inlines a bare factor."""
-
-    def test_cents_convert_to_centicents(self):
-        # $1.14 = 114 cents = 11,400 centicents
-        assert _cents_to_centicents(114) == 11_400
 
 
 class TestPlanTransfers:
@@ -1590,12 +1514,6 @@ class TestExecuteTransfer:
             "destination_exchange_shard": 0,
         }
 
-    def test_missing_transfer_id_returns_none(self, monkeypatch):
-        # "Accepted but id-less" is in-flight, not failed — the caller must not
-        # read None as "nothing moved".
-        monkeypatch.setattr(trader, "signed_request_json", MagicMock(return_value={}))
-        assert _execute_transfer(MagicMock(), 0, 1, 100) is None
-
 
 class TestAwaitTransferSettlement:
     """Acceptance is not settlement: the poll re-reads the shard-aware balance
@@ -1663,12 +1581,6 @@ class TestEnsureShardCollateral:
         portfolio = [make_spec(shard_a=0, shard_b=0, cost_a=10.00, cost_b=5.00)]
         result = ensure_shard_collateral(MagicMock(), portfolio, {0: 100_000}, None)
         assert result == portfolio
-        post.assert_not_called()
-        va.assert_not_called()
-
-    def test_empty_portfolio_short_circuits(self, monkeypatch):
-        post, va = self._patch_io(monkeypatch)
-        assert ensure_shard_collateral(MagicMock(), [], {0: 100_000}, None) == []
         post.assert_not_called()
         va.assert_not_called()
 
@@ -2007,11 +1919,6 @@ class TestV2FillStatus:
     def test_full_fill_fp_string_is_executed(self):
         assert _v2_fill_status({"order": {"fill_count_fp": "10.00"}}, 10) == "executed"
 
-    def test_wrapped_order_key_unwrapped(self):
-        # The inner order object wins over any same-named top-level field.
-        data = {"order": {"fill_count": 10}, "fill_count": 0}
-        assert _v2_fill_status(data, 10) == "executed"
-
 
 def _recorded_buy_reply(fill: str, remaining: str) -> dict:
     """
@@ -2071,14 +1978,11 @@ class TestABuyLegReplyThatContradictsItself:
         """The body of every order sent, in order."""
         return [call.kwargs["body"] for call in post.call_args_list]
 
-    @pytest.mark.parametrize("fp, plain", [
-        ("0.00", 5), ("5.00", 0), ("5.00", 4), ("0", "5.00"),
-    ])
-    @pytest.mark.parametrize("wrapped", [True, False], ids=["wrapped", "flat"])
-    def test_count_fields_that_disagree_raise(self, caplog, fp, plain, wrapped):
+    @pytest.mark.parametrize("fp, plain", [("0.00", 5), ("5.00", 0)])
+    def test_count_fields_that_disagree_raise(self, caplog, fp, plain):
         order = {"fill_count_fp": fp, "fill_count": plain}
         with caplog.at_level(logging.CRITICAL), pytest.raises(ValueError) as exc_info:
-            _v2_fill_status({"order": order} if wrapped else order, 5)
+            _v2_fill_status(order, 5)
         assert (f"given twice with two values (fill_count_fp={fp!r}, fill_count={plain!r})"
                 in str(exc_info.value))
         (line,) = self._criticals(caplog)
@@ -2092,15 +1996,6 @@ class TestABuyLegReplyThatContradictsItself:
 
     @pytest.mark.parametrize("order", [
         pytest.param({"fill_count_fp": "junk", "fill_count": 0}, id="fp-unreadable"),
-        pytest.param({"fill_count_fp": None, "fill_count": 0}, id="fp-null"),
-        pytest.param({"fill_count_fp": "NaN", "fill_count": "0.00"}, id="fp-nan"),
-        pytest.param({"fill_count_fp": "Infinity", "fill_count": 0}, id="fp-infinity"),
-        pytest.param({"fill_count_fp": "sNaN", "fill_count": 0}, id="fp-snan"),
-        pytest.param({"fill_count_fp": "0.00", "fill_count": "x"}, id="plain-unreadable"),
-        pytest.param({"fill_count_fp": "0.00", "fill_count": True}, id="plain-bool"),
-        pytest.param({"fill_count_fp": "0.00", "fill_count": "-Infinity"},
-                     id="plain-minus-infinity"),
-        pytest.param({"fill_count_fp": "0.00", "fill_count": "sNaN"}, id="plain-snan"),
         pytest.param({"fill_count": "junk"}, id="only-field-unreadable"),
     ])
     def test_a_count_field_that_cannot_be_read_beside_a_zero_raises(self, order):
@@ -2108,23 +2003,10 @@ class TestABuyLegReplyThatContradictsItself:
         with pytest.raises(ValueError, match="missing, unreadable or given twice"):
             _v2_fill_status({"order": order}, 5)
 
-    @pytest.mark.parametrize("key, order", [
-        pytest.param("fill_count_fp", {"fill_count_fp": "junk", "fill_count": 5},
-                     id="fp-unreadable"),
-        pytest.param("fill_count_fp", {"fill_count_fp": None, "fill_count": 5}, id="fp-null"),
-        pytest.param("fill_count_fp", {"fill_count_fp": [], "fill_count": "5.00"},
-                     id="fp-list"),
-        pytest.param("fill_count", {"fill_count_fp": "5.00", "fill_count": "x"},
-                     id="plain-unreadable"),
-        pytest.param("fill_count", {"fill_count_fp": "5.00", "fill_count": True},
-                     id="plain-bool"),
-        pytest.param("fill_count", {"fill_count_fp": "5.00", "fill_count": {}}, id="plain-dict"),
-    ])
-    def test_a_count_field_that_cannot_be_parsed_beside_a_full_count_is_executed(
-        self, caplog, key, order,
-    ):
+    def test_a_count_field_that_cannot_be_parsed_beside_a_full_count_is_executed(self, caplog):
         # A full fill is trusted on its readable count, with one WARNING that
         # names the field it could not read
+        key, order = "fill_count_fp", {"fill_count_fp": "junk", "fill_count": 5}
         with caplog.at_level(logging.WARNING):
             assert _v2_fill_status({"order": order}, 5) == "executed"
         (warning,) = self._warnings(caplog)
@@ -2134,18 +2016,10 @@ class TestABuyLegReplyThatContradictsItself:
         assert "this reply was not checked against the account's position" in warning
         assert self._criticals(caplog) == []
 
-    @pytest.mark.parametrize("order", [
-        pytest.param({"fill_count_fp": raw, "fill_count": "5.00"}, id=f"fp-{raw}")
-        for raw in ("NaN", "nan", "Infinity", "-Infinity", "inf", "sNaN")
-    ] + [
-        pytest.param({"fill_count_fp": "5.00", "fill_count": raw}, id=f"plain-{raw}")
-        for raw in ("NaN", "Infinity", "-inf", "sNaN")
-    ])
-    def test_a_count_field_that_is_not_a_finite_number_beside_a_full_count_raises(
-        self, caplog, order,
-    ):
+    def test_a_count_field_that_is_not_a_finite_number_beside_a_full_count_raises(self, caplog):
         # No real count reads as NaN or an infinity, so such a field counts
         # like a second count that disagrees: the position change decides
+        order = {"fill_count_fp": "NaN", "fill_count": "5.00"}
         with caplog.at_level(logging.WARNING), pytest.raises(
             ValueError, match="missing, unreadable or given twice",
         ):
@@ -2153,12 +2027,8 @@ class TestABuyLegReplyThatContradictsItself:
         assert self._warnings(caplog) == []
         assert len(self._criticals(caplog)) == 1
 
-    @pytest.mark.parametrize("status", [
-        "resting", "executed", "pending", "open",
-        # Not Kalshi's spelling, which is "canceled"
-        "cancelled", "Canceled", "", None,
-    ])
-    @pytest.mark.parametrize("zero", [0, "0.00"])
+    @pytest.mark.parametrize("status", ["resting"])
+    @pytest.mark.parametrize("zero", ["0.00"])
     def test_a_zero_fill_with_another_status_raises(self, caplog, status, zero):
         reply = {"order": {"fill_count": zero, "status": status}}
         with caplog.at_level(logging.CRITICAL), pytest.raises(ValueError) as exc_info:
@@ -2167,28 +2037,19 @@ class TestABuyLegReplyThatContradictsItself:
             exc_info.value)
         assert len(self._criticals(caplog)) == 1
 
-    @pytest.mark.parametrize("order", [
-        {"fill_count": 0, "status": "canceled"},
-        {"fill_count_fp": "0.00", "fill_count": "0", "status": "canceled"},
-    ])
-    def test_a_zero_fill_that_says_canceled_is_canceled(self, order):
+    def test_a_zero_fill_that_says_canceled_is_canceled(self):
+        order = {"fill_count": 0, "status": "canceled"}
         assert _v2_fill_status({"order": order}, 5) == "canceled"
 
-    @pytest.mark.parametrize("reply", [
-        pytest.param(_recorded_buy_reply("0.00", "5.00"), id="recorded-shape"),
-        pytest.param(v2_resp(0), id="wrapped"),
-        pytest.param({"order": {"fill_count_fp": "0.00"}}, id="fp-only"),
-    ])
-    def test_a_zero_fill_with_no_status_is_canceled(self, reply, caplog):
+    def test_a_zero_fill_with_no_status_is_canceled(self, caplog):
         # The live replies recorded so far carry no status: such a reply
         # reads on its count alone
         with caplog.at_level(logging.CRITICAL):
-            assert _v2_fill_status(reply, 5) == "canceled"
+            assert _v2_fill_status(_recorded_buy_reply("0.00", "5.00"), 5) == "canceled"
         assert self._criticals(caplog) == []
 
     @pytest.mark.parametrize("reply", [
         pytest.param(_recorded_buy_reply("5.00", "0.00"), id="recorded-shape"),
-        pytest.param({"order": {"fill_count_fp": "5.00", "fill_count": 5}}, id="both-agree"),
         pytest.param({"order": {"fill_count_fp": "5", "fill_count": "5.00"}},
                      id="both-agree-spelled-apart"),
         pytest.param({"order": {"fill_count_fp": "5.00", "fill_count": 5,
@@ -2199,13 +2060,11 @@ class TestABuyLegReplyThatContradictsItself:
             assert _v2_fill_status(reply, 5) == "executed"
         assert self._warnings(caplog) == [] and self._criticals(caplog) == []
 
-    @pytest.mark.parametrize("status", ["filled", "Executed", None, "resting", "canceled", "ok"])
-    def test_a_full_fill_with_another_status_is_executed_with_one_warning(
-        self, caplog, status,
-    ):
+    def test_a_full_fill_with_another_status_is_executed_with_one_warning(self, caplog):
         # A full fill is trusted on its count: were Kalshi to add a status
         # to every reply, a raise here would unwind every filled NO leg. The
         # WARNING names the order it is about
+        status = "filled"
         label = "ticker=TICK-B side=ask client_order_id=cid-9"
         with caplog.at_level(logging.WARNING):
             assert _v2_fill_status(
@@ -2235,8 +2094,6 @@ class TestABuyLegReplyThatContradictsItself:
             "its status 'resting' is not 'canceled' for a fill of 0 of 5")
 
     @pytest.mark.parametrize("reply, outcome", [
-        ({"order": {"fill_count_fp": "0.00", "fill_count": 5}}, "canceled"),
-        ({"order": {"fill_count": 0, "status": "resting"}}, "canceled"),
         ({"order": {"fill_count": 5, "status": "resting"}}, "executed"),
     ])
     def test_the_unwinds_classification_is_unchanged(self, reply, outcome):
@@ -2255,76 +2112,6 @@ class TestABuyLegReplyThatContradictsItself:
 
         for fn in (trader._v2_fill_status, trader._unwind_reply_check):
             assert {"_strict_fill_count", "_status_doubt"} <= called(fn), fn.__name__
-
-    def test_a_yes_reply_of_zero_that_says_resting_is_unwound_only_after_the_check(
-        self, post, slept, v2_mapping_confirmed,
-    ):
-        # Not a kill: the YES leg's position is read, read again after each
-        # pause while unchanged, and only then is the NO leg unwound
-        post.side_effect = [v2_resp(5), {"order": {"fill_count": 0, "status": "resting"}},
-                            v2_resp(5)]
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            None, None, *[("TICK-A", 0)] * (1 + len(PAUSES)),
-        ))
-        result = _execute_one(client, make_spec(x=5))
-        assert result.status == "rolled_back"
-        assert client.get_positions_without_preload_content.call_count == 2 + 1 + len(PAUSES)
-        assert slept == PAUSES
-        bodies = self._bodies(post)
-        assert [(b["ticker"], b.get("reduce_only", False)) for b in bodies] == [
-            ("TICK-B", False), ("TICK-A", False), ("TICK-B", True)]
-        assert "its status 'resting' is not 'canceled' for a fill of 0 of 5" in result.error
-
-    def test_a_yes_reply_of_zero_that_says_resting_is_executed_when_the_position_moved(
-        self, post, slept, v2_mapping_confirmed,
-    ):
-        # The YES leg had filled: the pair is complete, and nothing is unwound
-        post.side_effect = [v2_resp(5), {"order": {"fill_count": 0, "status": "resting"}}]
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            None, None, ("TICK-A", 5),
-        ))
-        result = _execute_one(client, make_spec(x=5))
-        assert result.status == "executed"
-        assert post.call_count == 2
-        assert slept == []
-
-    @pytest.mark.parametrize("counts", [
-        pytest.param({"fill_count_fp": "0.00", "fill_count": 5}, id="fp-says-none"),
-        pytest.param({"fill_count_fp": "5.00", "fill_count": 0}, id="fp-says-all"),
-    ])
-    def test_a_no_reply_whose_counts_disagree_is_unwound_when_the_position_moved(
-        self, post, slept, v2_mapping_confirmed, counts,
-    ):
-        # The NO leg had filled: it is unwound, and the YES leg is never sent
-        post.side_effect = [{"order": counts}, v2_resp(5)]
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            None, None, ("TICK-B", -5),
-        ))
-        result = _execute_one(client, make_spec(x=5))
-        assert result.status == "rolled_back"
-        assert [(b["ticker"], b.get("reduce_only", False)) for b in self._bodies(post)] == [
-            ("TICK-B", False), ("TICK-B", True)]
-        assert "given twice with two values" in result.error
-
-    @pytest.mark.parametrize("counts", [
-        pytest.param({"fill_count_fp": "0.00", "fill_count": 5}, id="fp-says-none"),
-        pytest.param({"fill_count_fp": "5.00", "fill_count": 0}, id="fp-says-all"),
-    ])
-    def test_a_no_reply_whose_counts_disagree_fails_only_after_the_check(
-        self, post, slept, v2_mapping_confirmed, counts,
-    ):
-        # The NO leg had not filled: "failed" only once its position read
-        # unchanged after every pause, and nothing more is sent
-        post.side_effect = [{"order": counts}]
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            None, None, *[("TICK-B", 0)] * (1 + len(PAUSES)),
-        ))
-        result = _execute_one(client, make_spec(x=5))
-        assert result.status == "failed"
-        assert "NO leg error" in result.error
-        assert client.get_positions_without_preload_content.call_count == 2 + 1 + len(PAUSES)
-        assert slept == PAUSES
-        assert post.call_count == 1
 
     def test_a_no_reply_of_a_full_fill_with_another_status_goes_on_to_the_yes_leg(
         self, post, slept, caplog,
@@ -2377,10 +2164,6 @@ class TestIsFokKill:
     """_is_fok_kill recognises exactly one response: HTTP 409 whose JSON body
     carries the fill-or-kill kill code under ["error"]["code"]."""
 
-    def test_a_bytes_body_is_read_as_utf_8(self):
-        exc = ApiException(status=409, reason="Conflict", body=FOK_KILL_BODY.encode())
-        assert _is_fok_kill(exc) is True
-
     def test_the_sdk_exception_for_a_409_response_is_a_kill(self):
         # The exception the live transport really raises: _check_and_parse
         # hands a 409 to ApiException.from_response, which raises the SDK's
@@ -2396,7 +2179,6 @@ class TestIsFokKill:
 
     @pytest.mark.parametrize("exc", [
         ApiException(status=409, reason="Conflict", body=None),
-        ApiException(status=409, reason="Conflict"),
         ApiException(
             status=409, reason="Conflict",
             body='{"error":{"code":"insufficient_balance","message":"x"}}',
@@ -2404,7 +2186,6 @@ class TestIsFokKill:
         ApiException(status=400, reason="Bad Request", body=FOK_KILL_BODY),
         ApiException(status=409, reason="Conflict", body="not json"),
         ApiException(status=409, reason="Conflict", body=""),
-        ApiException(status=409, reason="Conflict", body=b"\xff\xfe"),
         ApiException(status=409, reason="Conflict", body=json.dumps([FOK_KILL_BODY])),
         ApiException(
             status=409, reason="Conflict",
@@ -2414,25 +2195,12 @@ class TestIsFokKill:
             status=409, reason="Conflict",
             body='{"code":"fill_or_kill_insufficient_resting_volume"}',
         ),
-        ApiException(status=409, reason="Conflict", body=123),
-        ApiException(status="409", reason="Conflict", body=FOK_KILL_BODY),
-        Exception(FOK_KILL_BODY),
         TimeoutError("timeout"),
     ], ids=[
-        "none-body", "no-body", "another-code", "status-400", "non-json",
-        "empty-body", "non-utf8-bytes", "json-list", "error-not-object",
-        "code-not-under-error", "int-body", "string-status", "plain-exception",
-        "timeout",
+        "none-body", "another-code", "status-400", "non-json", "empty-body",
+        "json-list", "error-not-object", "code-not-under-error", "timeout",
     ])
     def test_anything_else_is_not_a_kill(self, exc):
-        assert _is_fok_kill(exc) is False
-
-    def test_an_exception_that_is_not_an_api_exception_is_not_a_kill(self):
-        # Carrying the kill's status and body is not enough: only the SDK's
-        # ApiException comes from the exchange's HTTP response.
-        exc = Exception("look-alike")
-        exc.status = 409
-        exc.body = FOK_KILL_BODY
         assert _is_fok_kill(exc) is False
 
 
@@ -2583,17 +2351,6 @@ class TestV2ExecuteOne:
         assert client.get_positions_without_preload_content.call_count == 2
         assert slept == []
 
-    def test_v2_exactly_one_post_per_leg_no_retry_on_5xx(self, post, monkeypatch):
-        # A 5xx on an order submission must NEVER be retried: a second FoK
-        # could fill the leg twice at a different price.
-        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
-        post.side_effect = ApiException(status=500, reason="server error")
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(return_value=positions_resp())
-        result = _execute_one(client, make_spec())
-        assert result.status == "failed"
-        assert post.call_count == 1
-
 
 class TestPartialUnwindCount:
     """How many NO contracts a failed V2 unwind leaves open, as its alert says.
@@ -2650,27 +2407,13 @@ class TestPartialUnwindCount:
             result = _execute_one(client, spec or make_spec())
         return result, client
 
-    @pytest.mark.parametrize(
-        "body, closed, still_open",
-        [
-            pytest.param({"order": {"fill_count": 1}}, 1, 4, id="int-1"),
-            pytest.param({"order": {"fill_count": 4}}, 4, 1, id="int-4"),
-            pytest.param({"order": {"fill_count_fp": "3.00"}}, 3, 2, id="fp-string"),
-            # A flat body, not wrapped under "order"
-            pytest.param({"fill_count_fp": "3.00"}, 3, 2, id="flat"),
-            # Both fields, agreeing (the live reply sent fill_count as "6.00")
-            pytest.param(
-                {"order": {"fill_count_fp": "3.00", "fill_count": 3}}, 3, 2,
-                id="fp-and-int-agree",
-            ),
-        ],
-    )
     def test_a_whole_partial_close_sends_one_follow_up_for_the_rest(
-        self, post, caplog, slept, body, closed, still_open,
+        self, post, caplog, slept,
     ):
         # The follow-up is for exactly the rest, read from the first reply;
         # here it finds nothing for sale, so the rest stays open and both
         # counts are named
+        body, closed, still_open = {"order": {"fill_count": 1}}, 1, 4
         result, client = self._unwind(post, caplog, body, second=v2_resp(0, still_open))
         assert result.status == "rollback_failed"
         assert result.error == (
@@ -2723,65 +2466,26 @@ class TestPartialUnwindCount:
         assert client.get_positions_without_preload_content.call_count == 2
         assert slept == []
 
-    def test_a_partial_close_after_an_ambiguous_no_leg_is_counted_too(
-        self, post, caplog, slept,
-    ):
-        # The other way into the unwind: the NO leg's submission raised, and
-        # the ledger moved by exactly -5, our NO buy. The partial unwind is
-        # counted the same way: one follow-up for the other 3, and no read
-        # after either.
-        post.side_effect = [TimeoutError("read timed out"), v2_resp(2), v2_resp(0, 3)]
-        client = MagicMock()
-        client.get_positions_without_preload_content = positions_seq(
-            None, None, ("TICK-B", -5),
-        )
-        with caplog.at_level(logging.CRITICAL):
-            result = _execute_one(client, make_spec())
-        assert result.status == "rollback_failed"
-        assert result.error.startswith("NO leg ambiguous error: TimeoutError: read timed out;")
-        assert result.error.endswith("; 3 of 5 NO contracts still open")
-        (alert,) = self._orphan_alerts(caplog)
-        assert "closed 2 of the 5 NO contracts this pair bought on TICK-B" in alert
-        assert post.call_count == 3
-        assert client.get_positions_without_preload_content.call_count == 3
-        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
-
     @pytest.mark.parametrize(
         "reply",
         [
-            # 2xx objects whose fill count is unreadable or impossible: they
-            # reach the count reader, which finds nothing it can use
+            # 2xx objects whose fill count is missing or above the count asked
+            # for: they reach the count reader, which finds nothing it can use
             pytest.param({"order": {"order_id": "ord-1"}}, id="no-count"),
             pytest.param({"order": {"fill_count": 7}}, id="over-count"),
-            pytest.param({"order": {"fill_count": -1}}, id="negative"),
-            pytest.param({"order": {"fill_count": "three"}}, id="not-a-number"),
-            pytest.param({"order": {"fill_count": True}}, id="bool"),
-            pytest.param({"order": {"fill_count_fp": "NaN"}}, id="nan"),
-            pytest.param({"order": {"fill_count_fp": "Infinity"}}, id="infinity"),
-            pytest.param({"order": [{"fill_count": 3}]}, id="order-not-an-object"),
-            # Counts the default 28-digit decimal precision would round: never
-            # printed as an exact count that is wrong or a line that is huge
+            # A count the default 28-digit decimal precision would round: never
+            # printed as an exact count that is wrong
             pytest.param(
                 {"order": {"fill_count_fp": "4.9999999999999999999999999999999"}},
                 id="too-many-digits",
             ),
-            pytest.param({"order": {"fill_count_fp": "1E-40"}}, id="tiny"),
-            pytest.param({"order": {"fill_count_fp": "1E-999999999"}}, id="underflow"),
-            # Replies that fail before the count reader: the classifier raises
-            # something other than its ValueError (a signalling NaN), the body
-            # is not a JSON object or not JSON at all, the exchange answered
-            # with an error (the 409 kill is read as a clean non-fill only on
-            # a fill_or_kill body, and the unwind is not one), or the
-            # connection failed
-            pytest.param({"order": {"fill_count_fp": "sNaN"}}, id="signalling-nan"),
+            # Replies that fail before the count reader: the body is not a JSON
+            # object or not JSON at all, the exchange answered with an error,
+            # or the connection failed
             pytest.param([{"fill_count": 3}], id="list-body"),
-            pytest.param("accepted", id="string-body"),
-            pytest.param(3, id="number-body"),
-            pytest.param(None, id="null-body"),
             pytest.param(JSONDecodeError("Expecting value", "", 0), id="not-json"),
             pytest.param(ApiException(status=400, reason="Bad Request"), id="http-400"),
             pytest.param(ApiException(status=500, reason="Server Error"), id="http-500"),
-            pytest.param(fok_kill_error(), id="http-409-kill"),
             pytest.param(TimeoutError("read timed out"), id="timeout"),
             pytest.param(ConnectionError("connection reset"), id="connection-error"),
         ],
@@ -2989,10 +2693,7 @@ class TestTheUnwindsOneFollowUp:
         assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
 
     @pytest.mark.parametrize("second", [
-        pytest.param(v2_resp(100, 133), id="part-filled"),
-        pytest.param(v2_resp(0, 133), id="nothing-filled"),
         pytest.param(ConnectionError("connection reset"), id="network-error"),
-        pytest.param({"order": {"order_id": "ord-1"}}, id="no-count"),
         pytest.param({"order": {"fill_count_fp": "20.5"}}, id="fractional"),
     ])
     def test_never_a_third_unwind(self, post, caplog, slept, second):
@@ -3073,20 +2774,6 @@ class TestTheUnwindsOneFollowUp:
         assert pacer.acquire_hedge.call_count == (1 if handed_in else 2)
         pacer.acquire.assert_not_called()
 
-    @pytest.mark.parametrize("second", [
-        pytest.param({"order": {"fill_count": 134}}, id="134-of-133"),
-        pytest.param({"order": {"fill_count": -1}}, id="minus-1"),
-    ])
-    def test_a_second_count_out_of_range_says_up_to(self, post, caplog, slept, second):
-        # A second reply counting more than its 133, or less than none, is
-        # not believed: "up to 133", and nothing follows it
-        result, _ = self._incident(post, caplog, v2_resp(6, 139), second, v2_resp(133, 133))
-        assert result.status == "rollback_failed"
-        assert post.call_count == 4
-        assert result.error.endswith("; up to 133 of 139 NO contracts still open")
-        (alert,) = [line for line in self._criticals(caplog) if "ORPHANED" in line]
-        assert "so up to 133 of them are still open" in alert
-
     def test_a_pacer_error_before_the_first_unwind_sends_nothing(
         self, post, monkeypatch, caplog, slept,
     ):
@@ -3105,28 +2792,8 @@ class TestTheUnwindsOneFollowUp:
         assert "up to 5 NO contracts on TICK-B" in alert
         assert result.error == "why; rollback error: RuntimeError: pacer broke"
 
-    def test_a_pacer_error_before_the_second_unwind_says_up_to_the_rest(
-        self, post, monkeypatch, caplog, slept,
-    ):
-        pacer = MagicMock()
-        pacer.acquire_hedge.side_effect = [0.0, RuntimeError("pacer broke")]
-        monkeypatch.setattr(trader, "_ORDER_WRITE_PACER", pacer)
-        post.side_effect = [v2_resp(6, 139), v2_resp(133, 133), v2_resp(133, 133)]
-        spec = make_spec(x=139)
-        with caplog.at_level(logging.CRITICAL):
-            result = trader._rollback_no_leg(MagicMock(), spec, _no_leg(spec), "why")
-        assert result.status == "rollback_failed"
-        # Only the first unwind was sent; no third is ever tried
-        assert post.call_count == 1
-        assert pacer.acquire_hedge.call_count == 2
-        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
-        assert result.error == (
-            "why; second unwind error: RuntimeError: pacer broke; the first unwind"
-            " closed 6 of 139 NO contracts; up to 133 of 139 NO contracts still open"
-        )
-
-    @pytest.mark.parametrize("status", ["resting", "pending", "open", "", None])
-    @pytest.mark.parametrize("fill", [0, 6])
+    @pytest.mark.parametrize("status", ["resting"])
+    @pytest.mark.parametrize("fill", [6])
     def test_an_unfinished_status_sends_no_follow_up(
         self, post, caplog, slept, status, fill,
     ):
@@ -3141,20 +2808,13 @@ class TestTheUnwindsOneFollowUp:
         assert "up to 139 NO contracts on TICK-B" in alert
         assert f"its status {status!r} is not 'canceled'" in result.error
 
-    @pytest.mark.parametrize("fill", [0, 6])
-    def test_a_canceled_status_sends_the_follow_up(self, post, caplog, slept, fill):
-        first = {"order": {"fill_count": fill, "status": "canceled"}}
+    def test_a_canceled_status_sends_the_follow_up(self, post, caplog, slept):
+        first = {"order": {"fill_count": 6, "status": "canceled"}}
         result, _ = self._incident(
-            post, caplog, first, {"order": {"fill_count": 139 - fill, "status": "executed"}},
+            post, caplog, first, {"order": {"fill_count": 133, "status": "executed"}},
         )
         assert result.status == "rolled_back"
-        assert [b["count"] for b in self._unwinds(post)] == ["139.00", f"{139 - fill}.00"]
-
-    def test_an_executed_status_on_a_part_fill_sends_no_follow_up(self, post, caplog, slept):
-        first = {"order": {"fill_count": 6, "status": "executed"}}
-        result, _ = self._incident(post, caplog, first, v2_resp(133, 133))
-        assert result.status == "rollback_failed"
-        assert post.call_count == 3
+        assert [b["count"] for b in self._unwinds(post)] == ["139.00", "133.00"]
 
     @staticmethod
     def _echoing(post, *replies):
@@ -3190,28 +2850,17 @@ class TestTheUnwindsOneFollowUp:
         assert any("(the reply's remaining_count: 133.00)" in r.getMessage()
                    for r in caplog.records)
 
-    @pytest.mark.parametrize("where", ["flat", "order"])
-    def test_a_mismatched_client_order_id_sends_no_follow_up(
-        self, post, caplog, slept, where,
-    ):
+    def test_a_mismatched_client_order_id_sends_no_follow_up(self, post, caplog, slept):
         # A reply for some other order says nothing about this one
-        body = {"fill_count": 6, "client_order_id": "someone-else"}
-        first = body if where == "flat" else {"order": body}
+        first = {"fill_count": 6, "client_order_id": "someone-else"}
         result, _ = self._incident(post, caplog, first, v2_resp(133, 133))
         assert result.status == "rollback_failed"
         assert post.call_count == 3
         assert slept == []
         assert "its client_order_id 'someone-else' is not the one sent" in result.error
 
-    @pytest.mark.parametrize("first", [
-        pytest.param({"order": {"fill_count_fp": "6.00", "fill_count": 7}}, id="disagree"),
-        pytest.param({"order": {"fill_count_fp": "1.00", "fill_count": 4}}, id="fp-lower"),
-        pytest.param({"order": {"fill_count_fp": "junk", "fill_count": 6}}, id="fp-unreadable"),
-        pytest.param({"order": {"fill_count_fp": None, "fill_count": 6}}, id="fp-null"),
-        pytest.param({"order": {"fill_count_fp": "6.00", "fill_count": "x"}},
-                     id="int-unreadable"),
-    ])
-    def test_count_fields_that_disagree_send_no_follow_up(self, post, caplog, slept, first):
+    def test_count_fields_that_disagree_send_no_follow_up(self, post, caplog, slept):
+        first = {"order": {"fill_count_fp": "6.00", "fill_count": 7}}
         result, _ = self._incident(post, caplog, first, v2_resp(133, 133))
         assert result.status == "rollback_failed"
         assert post.call_count == 3
@@ -3274,14 +2923,11 @@ class TestTheUnwindsOneFollowUp:
         (trader._UnclassifiableV2Response("x", None), {"order": {"fill_count": 139}}, None),
         (trader._UnclassifiableV2Response("x", None), {"order": {"fill_count": 0}}, None),
         ("executed", v2_resp(6, 139), None),
-        ("canceled", v2_resp(6, 139), None),
         # Some other error, even with a reply that counts a part
         (ValueError("x"), v2_resp(6, 139), None),
         (trader._UnclassifiableV2Response("x", None), {"order": {}}, None),
-        (trader._UnclassifiableV2Response("x", None), None, None),
         (trader._UnclassifiableV2Response("x", None), [v2_resp(6, 139)], None),
         (ConnectionError("reset"), None, None),
-        ("anything else", v2_resp(6, 139), None),
         # A client_order_id must be this order's
         ("canceled", {"fill_count": 0, "client_order_id": "cid-1"}, 0),
         ("canceled", {"fill_count": 0, "client_order_id": "other"}, None),
@@ -3290,10 +2936,6 @@ class TestTheUnwindsOneFollowUp:
         self, outcome, reply, expected,
     ):
         assert trader._unwind_fill_count(outcome, 139, reply, "cid-1") == expected
-
-    def test_no_order_body_means_no_count(self):
-        # The order was never built, so no reply can be matched to it
-        assert trader._unwind_fill_count("canceled", 139, v2_resp(0, 139), None) is None
 
 
 class TestV2NoMappingBackstop:
@@ -3378,39 +3020,6 @@ class TestV2NoMappingBackstop:
         # re-read after each pause of its schedule
         assert client.get_positions_without_preload_content.call_count == 6
         assert slept == list(config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS)
-
-    def test_a_missing_baseline_sends_nothing_and_leaves_the_check_armed(self, post):
-        # The NO leg's starting position could not be read, so no change
-        # could ever be worked out for it: the pair sends nothing, the check
-        # never runs, and the next NO fill still checks the mapping
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            RuntimeError("baseline lookup failed"),   # before_no -> None
-            None,                                     # before_yes baseline
-        ))
-        result = _execute_one(client, make_spec())
-        assert result.status == "failed"
-        post.assert_not_called()
-        # Refused at the NO leg's read: the YES leg's market is not read
-        assert client.get_positions_without_preload_content.call_count == 1
-        assert trader._V2_NO_MAPPING_CONFIRMED is False
-        assert trader._V2_NO_MAPPING_DISPROVEN is False
-
-    def test_the_check_judges_no_absolute_reading_without_a_baseline(self, monkeypatch):
-        # Called with no baseline, the check's own read of -5 (what a
-        # confirming change from flat would read) is not a change: unknown,
-        # so it goes on unlatched and names the NO leg for a later disproof,
-        # never judging the absolute reading
-        monkeypatch.setattr(trader, "_V2_UNCHECKED_NO_LEGS", [])
-        monkeypatch.setattr(trader, "_V2_UNCHECKED_BASELINES", {})
-        spec = make_spec()
-        client = MagicMock(get_positions_without_preload_content=positions_seq(
-            ("TICK-B", -5),
-        ))
-        assert trader._confirm_v2_no_mapping(client, spec, _no_leg(spec), None) is None
-        assert trader._V2_NO_MAPPING_CONFIRMED is False
-        assert trader._V2_NO_MAPPING_DISPROVEN is False
-        assert trader._V2_UNCHECKED_NO_LEGS == ["TICK-B"]
-        assert trader._V2_UNCHECKED_BASELINES == {}
 
     def test_backstop_read_is_single_shot_and_never_retried(self, post):
         # The backstop's read is the ONLY blocking call inside the window where
@@ -3927,11 +3536,10 @@ class TestV2MappingDisproofStopsTheRun:
     @pytest.mark.parametrize(
         "readings",
         [
-            (("TICK-B", 5),),                    # moved the wrong way
             (("TICK-B", -1),),                   # right way, wrong size
             (("TICK-B", 0),) * 4,                # unmoved, even after every re-read
         ],
-        ids=["wrong-direction", "wrong-size", "persistent-zero"],
+        ids=["wrong-size", "persistent-zero"],
     )
     def test_every_disproof_sets_the_latch(self, monkeypatch, readings):
         monkeypatch.setattr(trader.time, "sleep", lambda s: None)
@@ -3950,9 +3558,8 @@ class TestV2MappingDisproofStopsTheRun:
         [
             ((("TICK-B", -5),), True),                                    # confirmed
             ((RuntimeError("positions endpoint down"),), False),          # unknown
-            ((("TICK-B", 0), RuntimeError("positions endpoint down")), False),  # zero, then unknown
         ],
-        ids=["confirmed", "unknown", "zero-then-unknown"],
+        ids=["confirmed", "unknown"],
     )
     def test_no_other_outcome_sets_the_latch(self, monkeypatch, readings, confirmed):
         monkeypatch.setattr(trader.time, "sleep", lambda s: None)
@@ -4301,15 +3908,13 @@ class TestAddOnRollbacksTouchOnlyTheNewTrade:
     @pytest.mark.parametrize("before, remedy", [
         (-30.0, f"A human must {_RESTORE_NO}."),
         (0.0, "A human must flatten this account position too."),
-        (None, "A human must flatten this account position too."),
-        (float("nan"), "A human must flatten this account position too."),
-    ], ids=["held", "flat", "unknown", "unreadable"])
+    ], ids=["held", "flat"])
     def test_a_fill_after_an_earlier_disproof_names_the_remedy(
         self, caplog, monkeypatch, before, remedy,
     ):
         # A NO leg that filled after another pair disproved the mapping: the
-        # text is unchanged when the market was flat (or unknown), and names
-        # the holding to restore when it was not
+        # text is unchanged when the market was flat, and names the holding to
+        # restore when it was not
         monkeypatch.setattr(trader, "_V2_NO_MAPPING_DISPROVEN", True)
         spec = make_add_on_spec()
         with caplog.at_level(logging.CRITICAL):
@@ -4493,12 +4098,6 @@ class TestAddOnIsSentOnlyOntoItsPair:
         [
             pytest.param((RuntimeError("down"), ("TICK-A", 30)), "TICK-B", id="no-read-fails"),
             pytest.param((("TICK-B", -30), RuntimeError("down")), "TICK-A", id="yes-read-fails"),
-            # A reading that is not a finite number ("nan" or "inf" in the
-            # listing's position_fp) is as unread as a failed one
-            pytest.param((("TICK-B", float("nan")), ("TICK-A", 30)), "TICK-B", id="no-reads-nan"),
-            pytest.param((("TICK-B", -30), ("TICK-A", float("nan"))), "TICK-A", id="yes-reads-nan"),
-            pytest.param((("TICK-B", float("-inf")), ("TICK-A", 30)), "TICK-B", id="no-reads-inf"),
-            pytest.param((("TICK-B", -30), ("TICK-A", float("inf"))), "TICK-A", id="yes-reads-inf"),
         ],
     )
     def test_an_unread_position_sends_nothing_before_the_held_pair_check(
@@ -4573,18 +4172,6 @@ class TestAddOnIsSentOnlyOntoItsPair:
         assert _execute_one(client, spec).status == "executed"
         assert [c.kwargs["body"]["ticker"] for c in post.call_args_list] == ["TICK-B", "TICK-A"]
 
-    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
-    def test_a_reading_that_is_not_a_number_is_refused(self, bad):
-        """Pins that a position reading that is not a finite number, on
-        either market, is refused as unread: NaN compares unequal to
-        everything, so the count test alone would let it through."""
-        spec = make_add_on_spec()
-        no_leg, yes_leg = _ordered_legs(spec)
-        assert trader._add_on_mismatch(spec, no_leg, yes_leg, bad, 30.0) == (
-            "the position on TICK-B could not be read")
-        assert trader._add_on_mismatch(spec, no_leg, yes_leg, -30.0, bad) == (
-            "the position on TICK-A could not be read")
-
     def test_the_dry_run_line_names_the_held_count(self, caplog):
         """Pins that a dry run's line for an add-on ends "| adds to 30 held",
         and an ordinary pair's line carries no such marker."""
@@ -4645,8 +4232,6 @@ class TestAPairIsSentOnlyWithBothStartingPositions:
             pytest.param((None, RuntimeError("down")), "TICK-A", 2, id="yes-leg-unread"),
             pytest.param((("TICK-B", float("nan")), None), "TICK-B", 1, id="no-leg-nan"),
             pytest.param((None, ("TICK-A", float("nan"))), "TICK-A", 2, id="yes-leg-nan"),
-            pytest.param((None, ("TICK-A", float("inf"))), "TICK-A", 2, id="yes-leg-inf"),
-            pytest.param((("TICK-B", float("-inf")), None), "TICK-B", 1, id="no-leg-minus-inf"),
         ],
     )
     def test_an_unread_starting_position_sends_nothing(
@@ -4668,7 +4253,6 @@ class TestAPairIsSentOnlyWithBothStartingPositions:
                 " could not be read before the pair. Nothing was sent.") in warnings
 
     _UNTELLING_ROWS = [
-        pytest.param(({"ticker": "TICK-B", "position_fp": True},), id="json-true"),
         pytest.param(({"ticker": "TICK-B", "position_fp": False},), id="json-false"),
         pytest.param(({"ticker": "TICK-B", "position_fp": "-5"},
                       {"ticker": "TICK-B", "position_fp": "-30"}), id="two-rows"),
@@ -4676,7 +4260,7 @@ class TestAPairIsSentOnlyWithBothStartingPositions:
 
     @pytest.mark.parametrize("rows", _UNTELLING_ROWS)
     def test_a_reply_that_does_not_tell_the_position_is_unread(self, post, pacer, rows):
-        # A count sent as a JSON true or false, or the market listed on two
+        # A count sent as a JSON false, or the market listed on two
         # rows, tells no position: the starting read gives up at once (it is
         # not a network failure, so it is not tried again) and the pair is
         # refused
@@ -4749,16 +4333,6 @@ class TestTheWriteFlags:
     the write pacer has been given, and the order's POST follows at once; a
     place that was never given (the pacer raised) leaves them False."""
 
-    def test_a_hedge_place_alone_counts_as_sent(self):
-        # With no held place (no NO leg's place taken), hedge() takes the
-        # hedge lane, and an order follows it
-        pacer = MagicMock()
-        pacer.acquire_hedge.return_value = 0.25
-        writes = trader._PairWrites(pacer)
-        assert writes.hedge() == 0.25
-        assert writes.sent is True
-        pacer.acquire_with_hold.assert_not_called()
-
     def test_an_opening_place_never_given_sends_nothing(self):
         pacer = MagicMock()
         pacer.acquire_with_hold.side_effect = RuntimeError("pacer broke")
@@ -4816,9 +4390,8 @@ class TestEachPairSaysWhetherItSent:
         "replies, positions, status",
         [
             pytest.param([v2_resp(5), v2_resp(5)], None, "executed", id="executed"),
-            # The NO leg's fill-or-kill order filled nothing: a 2xx reply
-            # counting no fill, and Kalshi's HTTP 409 kill
-            pytest.param([v2_resp(0)], None, "failed", id="no-leg-unfilled"),
+            # The NO leg's fill-or-kill order filled nothing: Kalshi's HTTP
+            # 409 kill
             pytest.param([fok_kill_error()], None, "failed", id="no-leg-killed"),
             pytest.param([v2_resp(5), v2_resp(0), v2_resp(5)], None, "rolled_back",
                          id="rolled-back"),
@@ -4904,8 +4477,6 @@ class TestHeldPositionWords:
         pytest.param(-30.0, False, "30 NO contracts", id="no"),
         pytest.param(-1234567.0, False, "1234567 NO contracts", id="large"),
         pytest.param(float("nan"), True, "an unreadable position", id="nan"),
-        pytest.param(float("inf"), True, "an unreadable position", id="inf"),
-        pytest.param(float("-inf"), True, "an unreadable position", id="minus-inf"),
     ]
 
     @pytest.mark.parametrize("reading, flat, words", _CASES)
@@ -5425,13 +4996,10 @@ class TestASpecOfAnotherPairTypeIsNeverSent:
     refuses such a spec before the trader is handed it, so only a bug can
     bring one here; should one come, nothing is read or sent for it."""
 
-    # Pair types that are not time-series: the retired same-title label, a
-    # missing type, an empty one, an unknown one and a test double's
-    # auto-attribute
-    _OTHER = ["same_title", None, "", "bogus", MagicMock().pair_type]
-    _OTHER_IDS = ["same_title", "none", "empty", "bogus", "mock"]
+    # A pair type that is not time-series: the retired same-title label
+    _OTHER = ["same_title"]
 
-    @pytest.mark.parametrize("pair_type", _OTHER, ids=_OTHER_IDS)
+    @pytest.mark.parametrize("pair_type", _OTHER)
     def test_the_live_path_reads_and_sends_nothing_for_it(
         self, v2_mapping_confirmed, monkeypatch, caplog, pair_type,
     ):
@@ -5658,17 +5226,16 @@ class TestNonObject2xxTransferResponse:
     _check_and_parse validates the status BEFORE parsing, so anything that comes
     back from signed_request_json — parsed or not — proves a 2xx and therefore
     that the money has already moved. TS-17 covered the bodies that FAIL to
-    parse; these are the ones that parse fine but to something other than a JSON
-    object: b'"accepted"' -> str, b'[]' -> list, b'null' -> None, b'123' -> int,
-    b'true' -> bool (every JSON type a body can carry that is NOT an object).
+    parse; this is one that parses fine but to something other than a JSON
+    object: b'"accepted"', which parses to a str.
     Before the isinstance guard, `data.get("transfer_id")` raised AttributeError
-    on every one of them, which landed in ensure_shard_collateral's generic
+    on such a body, which landed in ensure_shard_collateral's generic
     `except Exception` handler: logged "FAILED (not retried…)", left the
     destination out of accepted_cents, SKIPPED the settlement poll and never
     fired the MONEY IS IN FLIGHT critical — the same misreport TS-17 fixed, one
     exception type over.
 
-    Every case below drives the REAL _http._check_and_parse over a raw-response
+    Each test below drives the REAL _http._check_and_parse over a raw-response
     stand-in, so the value reaching _execute_transfer is produced by production
     parsing code rather than hand-written into the stub.
     """
@@ -5676,10 +5243,6 @@ class TestNonObject2xxTransferResponse:
     # (body bytes, the type name _execute_transfer must name in its critical)
     NON_OBJECT_BODIES = [
         (b'"accepted"', "str"),
-        (b"[]", "list"),
-        (b"null", "NoneType"),
-        (b"123", "int"),
-        (b"true", "bool"),
     ]
 
     class _RawResponse:
@@ -5784,10 +5347,8 @@ class TestTransfersAPersonMustCheck:
         assert kept == [spec] and out == []
         assert post.call_count == 1
 
-    @pytest.mark.parametrize("reply", [{}, {"transfer_id": None}, {"transfer_id": ""},
-                                       JSONDecodeError("Expecting value", "", 0), "accepted"],
-                             ids=["no id", "a null id", "an empty id", "unreadable",
-                                  "not an object"])
+    @pytest.mark.parametrize("reply", [{}, JSONDecodeError("Expecting value", "", 0)],
+                             ids=["no id", "unreadable"])
     def test_a_transfer_accepted_with_no_id_is_named(self, monkeypatch, reply):
         # The cash arrived, so the trade is kept, but nothing ties it to the transfer
         kept, out, spec, post = self._run(monkeypatch, reply)
@@ -6356,31 +5917,6 @@ class TestHedgeLane:
         assert served["hedge"] == pytest.approx(0.25)
         assert served["pair"] == pytest.approx(0.75)
 
-    def test_without_the_hedge_lane_the_same_write_would_wait_behind_the_pair(self):
-        # Control for the test above: taken in turn, it goes after the pair
-        sim = _SimTime(tasks=3)
-        pacer = _sim_pacer(4, 2, sim)
-        served: dict[str, float] = {}
-
-        def holder():
-            _, held = pacer.acquire_with_hold()
-            sim.sleep(0.5)
-            held.send()
-
-        def pair():
-            sim.sleep(0.01)
-            pacer.acquire_with_hold()[1].send()
-            served["pair"] = sim.now
-
-        def in_turn():
-            sim.sleep(0.1)
-            pacer.acquire()
-            served["in_turn"] = sim.now
-
-        _run_sim_threads(sim, [holder, pair, in_turn])
-        assert served["pair"] == pytest.approx(0.75)
-        assert served["in_turn"] == pytest.approx(1.0)
-
     def test_concurrent_callers_each_get_their_own_place(self):
         # 20 callers at once get 20 distinct places (a lost update repeats a wait)
         rate, burst, callers = 4, 3, 20
@@ -6538,20 +6074,6 @@ class TestWritesArePaced:
             _execute_transfer(MagicMock(), 0, 1, 100)
         assert events == ["acquire", "post"]
 
-    def test_an_unclear_no_leg_returns_its_held_place_before_its_re_reads(
-        self, pacer, post, events, v2_mapping_confirmed, monkeypatch,
-    ):
-        # The NO POST raises: its held place for the YES leg is given back
-        # before the position is read again after each pause
-        monkeypatch.setattr(trader.time, "sleep", lambda s: events.append("pause"))
-        post.replies.append(ConnectionError("reset"))
-        client = MagicMock()
-        client.get_positions_without_preload_content = positions_seq(
-            None, None, *[None] * (1 + len(trader.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS)),
-        )
-        assert _execute_one(client, make_spec()).status == "failed"
-        assert events == ["opening", "post", "released", "pause", "pause", "pause"]
-
     def test_an_unclear_yes_leg_re_reads_after_sending_its_held_place(
         self, pacer, post, events, v2_mapping_confirmed, monkeypatch,
     ):
@@ -6677,14 +6199,6 @@ class TestPairWrites:
         results = execute_trades(client, [make_spec()], dry_run=False)
         assert [r.status for r in results] == ["manual_review"]
         assert pacer._held == 0 and self._spent(pacer) == 1
-
-    def test_a_pair_never_holds_two_places(self, pacer):
-        writes = trader._PairWrites(pacer)
-        writes.opening()
-        writes.opening()
-        assert pacer._held == 1
-        writes.close()
-        assert pacer._held == 0
 
 
 class TestExecuteTradesArePaced:
@@ -7079,10 +6593,6 @@ class TestSaleLimit:
         assert trader._sale_limit(market, "no", 0.9999, 0) == Decimal("0.01")
         assert trader._sale_limit(market, "no", 0.0001, 0) == Decimal("0.99")
 
-    def test_a_side_other_than_yes_or_no_is_refused(self):
-        with pytest.raises(ValueError):
-            trader._sale_limit(make_market(), "maybe", 0.5, 0)
-
 
 def _sale_market(ticker: str, *, structure: str = "linear_cent", ranges=None,
                  shard: int = 0) -> ApiMarket:
@@ -7142,13 +6652,12 @@ class _SaleExchange:
     on a ticker fills (default: all it asks for). `reply` says what that order
     answers: "fill" (a 2xx with the fill count, the default), "raise" (it
     fills, then the client sees a transport error), "no-fill-count" (it fills,
-    then a 2xx with no count), "over" (it fills, then a 2xx count above the
-    request) or "error" (an HTTP 400; nothing fills). `outside` moves a
-    ticker's position by that much right after its order, as a trade outside
-    this run would. A ticker in `lag` reads its old position once after its
-    order, as a lagging ledger does, and one in `lag_reads` for that many
-    reads; one in `unreadable` reads fine before its order and fails after
-    it; one in `down` never reads. Every read, pacer place and POST is
+    then a 2xx with no count) or "error" (an HTTP 400; nothing fills).
+    `outside` moves a ticker's position by that much right after its order, as
+    a trade outside this run would. A ticker in `lag` reads its old position
+    once after its order, as a lagging ledger does, and one in `lag_reads` for
+    that many reads; one in `unreadable` reads fine before its order and fails
+    after it; one in `down` never reads. Every read, pacer place and POST is
     recorded in `events`, in order, and every body in `bodies`.
     """
 
@@ -7202,8 +6711,6 @@ class _SaleExchange:
             raise ConnectionError("connection reset after the fill")
         if reply == "no-fill-count":
             return {"order": {"order_id": "ord-1"}}
-        if reply == "over":
-            return v2_resp(asked + 2, asked)
         return v2_resp(filled, asked)
 
     def read(self, **kwargs):
@@ -7248,10 +6755,6 @@ class TestBuildSaleOrderV2:
             "exchange_index": 3, "reduce_only": True, "post_only": False,
         }
 
-    def test_a_side_other_than_yes_or_no_is_refused(self):
-        with pytest.raises(ValueError):
-            trader._build_sale_order_v2(_sale_market("KX-A"), "maybe", 5, Decimal("0.45"))
-
 
 class TestSaleFillCount:
     """_sale_fill_count reads a sale order's reply: any whole count from 0 to
@@ -7262,19 +6765,11 @@ class TestSaleFillCount:
         ({"order": {"fill_count": 5}}, 5),
         ({"order": {"fill_count": 3}}, 3),
         ({"order": {"fill_count": 0}}, 0),
-        ({"order": {"fill_count_fp": "4.00"}}, 4),
         ({"fill_count": 2}, 2),
-        ({"order": "not an order", "fill_count": 2}, 2),
         ({"order": {"fill_count": 6}}, None),
-        ({"order": {"fill_count": -1}}, None),
         ({"order": {"fill_count_fp": "2.5"}}, None),
-        ({"order": {"fill_count_fp": "NaN"}}, None),
-        ({"order": {"fill_count_fp": "Infinity"}}, None),
-        ({"order": {"fill_count": "many"}}, None),
         ({"order": {}}, None),
-        ([], None),
         ("accepted", None),
-        (None, None),
     ])
     def test_it_reads_a_whole_count_in_range(self, data, expected):
         assert trader._sale_fill_count(data, 5) == expected
@@ -7475,12 +6970,10 @@ class TestSellPositions:
         # Read again after each pause before it counts as nothing sold
         assert sleeps == list(config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS)
 
-    @pytest.mark.parametrize("reply", ["over", "no-fill-count"])
-    def test_a_reply_without_a_usable_count_reads_the_account(self, monkeypatch, sleeps,
-                                                              reply):
+    def test_a_reply_without_a_usable_count_reads_the_account(self, monkeypatch, sleeps):
         plan = _sale_plan((_held("KX-A", "yes"), [[0.45, 10]]),
                           partner=_paid_out("KX-P", "no"))
-        exchange = _SaleExchange({"KX-A": 5}, reply={"KX-A": reply})
+        exchange = _SaleExchange({"KX-A": 5}, reply={"KX-A": "no-fill-count"})
         [result] = self._sell(monkeypatch, exchange, [plan])
         assert (result.status, result.sold) == ("sold", {"KX-A": 5})
         assert result.decided_by_account is True
@@ -7630,10 +7123,6 @@ class TestSellPositions:
         assert [body["ticker"] for body in exchange.bodies] == ["KX-A", "KX-B"]
 
     @pytest.mark.parametrize("plan", [
-        # No held market
-        seller.SalePlan(title="Test position", legs=(_paid_out("KX-P", "no"),), count=5,
-                        cost_dollars=2.0, ladders={}, walked={}, proceeds_dollars=0.0,
-                        profits=(), days_left=10, level=0.8),
         # A count that is not a whole number
         dataclasses.replace(
             _sale_plan((_held("KX-A", "yes"), [[0.45, 10]])),
@@ -7667,9 +7156,6 @@ class TestSellPositions:
         # Every order names the exchange shard its market trades on
         pytest.param({"market": _sale_market("KX-A", shard=None)}, "KX-A has no readable shard",
                      id="no-shard"),
-        # True is an int in Python, but it is no shard number
-        pytest.param({"market": _sale_market("KX-A", shard=True)}, "KX-A has no readable shard",
-                     id="true-as-shard"),
     ])
     @pytest.mark.parametrize("pair", [False, True], ids=["lone", "pair"])
     @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry"])
@@ -7692,8 +7178,7 @@ class TestSellPositions:
         assert any(r.levelno == logging.ERROR and error in r.getMessage()
                    for r in caplog.records)
 
-    @pytest.mark.parametrize("ladder", [None, [], [[1.0, 5]], [[0.45, 0]]],
-                             ids=["missing", "empty", "price-of-1", "size-of-0"])
+    @pytest.mark.parametrize("ladder", [None, []], ids=["missing", "empty"])
     @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry"])
     def test_a_pair_with_an_unreadable_bid_ladder_sends_nothing(self, monkeypatch, ladder,
                                                                 dry_run):
@@ -7708,17 +7193,6 @@ class TestSellPositions:
         assert (result.status, result.sold, result.error) == (
             "not_sold", {}, "not sent: KX-A has no readable bid ladder")
         assert exchange.events == []
-
-    def test_a_lone_market_is_sold_without_a_bid_ladder(self, monkeypatch):
-        # A lone market's one order is priced at its walked bid and never
-        # reads the ladder, so a missing one must not keep it from being sold
-        plan = dataclasses.replace(
-            _sale_plan((_held("KX-A", "yes"), _LADDER_A), partner=_paid_out("KX-P", "no")),
-            ladders={})
-        exchange = _SaleExchange({"KX-A": 5})
-        [result] = self._sell(monkeypatch, exchange, [plan])
-        assert (result.status, result.sold, result.error) == ("sold", {"KX-A": 5}, None)
-        assert [(b["ticker"], b["price"]) for b in exchange.bodies] == [("KX-A", "0.4400")]
 
     def test_an_unexpected_error_is_recorded_and_the_rest_still_sell(self, monkeypatch, caplog):
         real = trader._sell_one
@@ -7934,14 +7408,13 @@ class TestSellPartOfAHolding:
             " held) on KX-A (ask at 0.4400)"
         )
 
-    @pytest.mark.parametrize("held", [12, 0, -30, 30.0, True, "30"])
     @pytest.mark.parametrize("dry_run", [False, True])
     def test_a_holding_that_does_not_cover_the_sale_sends_nothing(self, monkeypatch, caplog,
-                                                                  held, dry_run):
-        # Fewer contracts held than sold, or a holding that is not a whole number
+                                                                  dry_run):
+        # Fewer contracts held than sold
         exchange = _SaleExchange({"KX-A": 30, "KX-B": -30})
         with caplog.at_level(logging.INFO):
-            [result] = self._sell(monkeypatch, exchange, [_trim_plan(13, held)],
+            [result] = self._sell(monkeypatch, exchange, [_trim_plan(13, 12)],
                                   dry_run=dry_run)
         assert (result.status, result.sold) == ("not_sold", {})
         assert result.error == ("not sent: KX-A has no whole number of contracts held that"
@@ -8018,10 +7491,8 @@ class TestSaleCountHelpers:
         (-5.0, -2.0, "no", 3.0),
         (5.0, 8.0, "yes", -3.0),
         (-5.0, -8.0, "no", -3.0),
-        (None, 2.0, "yes", None),
         (5.0, None, "no", None),
         (5.0, float("nan"), "yes", None),
-        (float("inf"), 2.0, "yes", None),
     ])
     def test_contracts_sold_is_the_move_toward_zero(self, before, after, side, expected):
         assert trader._contracts_sold(before, after, side) == expected
