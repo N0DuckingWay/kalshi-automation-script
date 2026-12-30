@@ -2367,6 +2367,8 @@ def _empty_list(**provenance) -> backtester.PotentialPairList:
     """
     return backtester.PotentialPairList(pairs=(), candles_for=lambda ticker: None,
                                         trades_for=lambda ticker: None,
+                                        minutes_for=lambda ticker: None,
+                                        minutes_missing_share=0.0,
                                         provenance=provenance, data_through=date(2026, 3, 6))
 
 
@@ -2464,11 +2466,11 @@ class TestRefreshPairData:
         # The first line says what a --no-cache rebuild reads
         [before] = [m for m in caplog.messages if m.startswith("Pair database: rebuilding")]
         assert ("the settled markets (put together again in full: --no-cache), their hourly "
-                "candles (fetched again into the candle cache) and their trades (from the "
-                "trades cache, filled first), then the file") in before
+                "candles and one-minute prices (fetched again into their caches) and their "
+                "trades (from the trades cache, filled first), then the file") in before
         assert "from the cache when it holds them" not in before
 
-    def test_the_writer_is_handed_exactly_the_list_s_five_fields(self, monkeypatch):
+    def test_the_writer_is_handed_exactly_the_list_s_fields(self, monkeypatch):
         # A list whose date and provenance no default could give: the writer
         # must receive these very objects, never a date or counts of its own
         leg = SimpleNamespace(ticker="A")
@@ -2493,8 +2495,18 @@ class TestRefreshPairData:
                 ticker (str): A contract's ticker.
             """
 
+        def minutes_for(ticker):
+            """
+            Stand in for the list's one-minute candle reader (never called here).
+
+            Args:
+                ticker (str): A contract's ticker.
+            """
+
         listed = backtester.PotentialPairList(pairs=pairs, candles_for=candles_for,
                                               trades_for=trades_for,
+                                              minutes_for=minutes_for,
+                                              minutes_missing_share=0.0,
                                               provenance=provenance,
                                               data_through=date(2025, 3, 10))
         monkeypatch.setattr(backtest, "potential_pairs", lambda *a, **k: listed)
@@ -2513,14 +2525,15 @@ class TestRefreshPairData:
         [(args, kwargs)] = handed
         assert args[0] is listed.pairs and args[1] is listed.candles_for
         assert kwargs["trades_for"] is listed.trades_for
+        assert kwargs["minutes_for"] is listed.minutes_for
         assert kwargs["data_through"] is listed.data_through
         assert kwargs["provenance"] is listed.provenance
         assert kwargs["series_categories"] is _RAIN_SERIES
         assert kwargs["out"] == config.PAIR_DATA_FILE
         # With no old file there is no floor on the pairs the new one keeps
         assert kwargs["min_pairs"] is None
-        assert set(kwargs) == {"trades_for", "series_categories", "data_through", "out",
-                               "provenance", "min_pairs"}
+        assert set(kwargs) == {"trades_for", "minutes_for", "series_categories",
+                               "data_through", "out", "provenance", "min_pairs"}
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
                              ids=["interrupt", "exit"])
@@ -2584,13 +2597,15 @@ class TestRefreshPairData:
         assert warning.exc_info is not None
 
     @staticmethod
-    def _listed(markets: int, failures: int) -> backtester.PotentialPairList:
+    def _listed(markets: int, failures: int, minutes_missing: float = 0.0
+                ) -> backtester.PotentialPairList:
         """
         A list of potential pairs on a number of markets, two to a pair, with its fill's failures.
 
         Args:
             markets (int): How many distinct markets its pairs name (even).
             failures (int): Its provenance's candle_fill_failures.
+            minutes_missing (float): Its minutes_missing_share.
 
         Returns:
             backtester.PotentialPairList: The list (never handed to the real writer).
@@ -2602,6 +2617,8 @@ class TestRefreshPairData:
         provenance["candle_fill_failures"] = failures
         return backtester.PotentialPairList(pairs=pairs, candles_for=lambda ticker: None,
                                             trades_for=lambda ticker: None,
+                                            minutes_for=lambda ticker: None,
+                                            minutes_missing_share=minutes_missing,
                                             provenance=provenance,
                                             data_through=date(2026, 3, 6))
 
@@ -2645,6 +2662,28 @@ class TestRefreshPairData:
             "requests, which the next run asks again, or markets that miss on every run (no "
             "close time, none served, or no candle in the window) may have passed the share, "
             "which only raising it lets through; the old database, if any, is unchanged"]
+
+    @pytest.mark.parametrize(("missing", "refused"), [
+        (0.0, False), (0.05, False), (0.0501, True), (1.0, True)])
+    def test_one_minute_prices_missing_for_too_much_of_the_time_keep_the_old_database(
+            self, monkeypatch, old_database, caplog, missing, refused):
+        # More than 5% of the time the contracts were open: the models would learn
+        # from volatilities that are empty only because Kalshi did not answer
+        monkeypatch.setattr(backtest, "potential_pairs",
+                            lambda *a, **k: self._listed(40, 0, missing))
+        handed = self._writer(monkeypatch)
+        result = self._refresh()
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+        assert (result is None) is refused and len(handed) == (0 if refused else 1)
+        warnings = [r.getMessage() for r in _rebuild_warnings(caplog)]
+        if not refused:
+            assert warnings == []
+            return
+        assert warnings == [
+            f"Pair database not rebuilt: the one-minute prices are missing for {missing:.1%} of "
+            "the time the list's markets were open, more than the 5% that may be missing "
+            "(config.PAIR_DATA_MAX_FAILED_SHARE): what was downloaded is kept, and the next run "
+            "asks again only for the rest; the old database, if any, is unchanged"]
 
     @pytest.mark.parametrize(("share", "markets", "failures", "refused"), [
         (0.5, 2, 1, False), (0.49, 2, 1, True), (0.29, 100, 29, False), (0.29, 100, 30, True)],

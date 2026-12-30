@@ -93,10 +93,10 @@ python3 -m kalshi_betting.backtest --no-cache      # assemble the market list an
 | `--start-date YYYY-MM-DD` | 2024-01-01 | First day of the backtest. It always runs through today |
 | `--balance DOLLARS` | The account's value | Starting balance, above 0 |
 | `--latest-data` | Off | Brings a market list put together earlier today up to the minute. Not with `--no-cache` |
-| `--no-cache` | Off | Puts the market list together again and fetches every hourly price again |
+| `--no-cache` | Off | Puts the market list together again and fetches every price again |
 
 - `--latest-data` replaces the saved list, which can stop another program that is still reading it.
-- `--no-cache` applies to the pair database too, which has a market list of its own. Prices that both use are then downloaded twice. Finished days already on disk are still reused, because a finished day does not change.
+- `--no-cache` applies to the pair database too, which has a market list of its own. Prices that both use are then downloaded twice, and its one-minute prices again, which can take up to 3 hours. Finished days already on disk are still reused, because a finished day does not change.
 
 ### Trading rules for this run
 
@@ -261,11 +261,14 @@ To repair it, delete `backtest_cache/archive_days/` and `backtest_cache/live_day
 
 ### The pair database
 
-Every full run rebuilds `pair_data.sqlite`: every potential pair that settled since 2024-01-01, with one row for each pair and hour. The [Pairs page](#pairs-page) reports on it and [the models](#models) learn from it. No live run reads it, and it does not affect the backtest's own trades. The first rebuild takes longest, because it reads every trade of every market in it.
+Every full run rebuilds `pair_data.sqlite`: every potential pair that settled since 2024-01-01, with one row for each pair and hour. The [Pairs page](#pairs-page) reports on it and [the models](#models) learn from it. No live run reads it, and it does not affect the backtest's own trades. The first rebuild takes longest, because it downloads every trade and every one-minute price of every market in it. Expect from half an hour to 3 hours for the one-minute prices alone. You can stop it with Ctrl-C: it first finishes the few markets it is reading, which can take some minutes. What was downloaded is kept, and the next run carries on.
+
+**Best done with the scheduler stopped.** The download uses much of the account's allowance of price requests for a long time, and hourly live runs share it. A live run repeats nearly every read that Kalshi refuses. It cannot repeat the one it makes when an order's own answer was unclear, and a refusal there leaves that trade for you to sort out by hand. Stop the scheduler, run `python3 -m kalshi_betting.backtest --pair-data-only`, then start it again. Later backtests download only new markets.
 
 The new file replaces the old one only when it is complete. A rebuild that fails or is refused is one WARNING; the old file stays, and the backtest goes on with the same exit code. It is refused when:
 
 - more than 5% of its markets got no prices, most likely because Kalshi was failing or limiting requests. Run it again later.
+- one-minute prices are missing for more than 5% of the time its markets were open. Run it again: it asks only for what is missing.
 - it would keep fewer than 90% of the old file's pairs. If you changed the pairing rules on purpose, move the old file aside and run again.
 
 ## Reading the Backtest page
@@ -441,7 +444,7 @@ python3 -m kalshi_betting.backtest --pair-data-only
 It has nine sections: Overview, Who pays, Spreads, Movement, Volume and open interest, Categories and tags, Over time, Columns, and Correlations. Terms comes last.
 
 - **Overview** says how the database was built, and which pairs were left out and why.
-- **Movement** shows how far prices and spreads moved, and how much they jumped from hour to hour on the way (volatility), for pairs that paid beside pairs that lost.
+- **Movement** shows how far prices and spreads moved, and how much they jumped on the way (volatility), for pairs that paid beside pairs that lost.
 - **The forecast line** on "Who pays" uses the run's own k, or the default k after `--pair-data-only`.
 - **Some charts use a sample** of about 200,000 hourly rows. Each section says how many rows it read.
 - All times are in UTC.
@@ -636,14 +639,15 @@ These are settings in `config.py`. Changing any of them but the average trains e
 
 ### Columns that are always on
 
-Every model also reads 32 columns that no setting turns off. No accuracy test has been run on them.
+Every model also reads 44 columns that no setting turns off. No accuracy test has been run on them.
 
 - **Net buying:** whether each contract's trades in the last 7 days were mostly bought on the YES or the NO side, and the difference between the two. Empty with fewer than 5 trades.
 - **The other deadlines:** how the pair's price gap compares with the pace that the neighbouring deadlines' prices suggest. Empty when Kalshi listed no later deadline within 31 days.
-- **Volatility:** how much contract A's price, contract B's price and the gap between them jumped from one hour to the next, over the last day, 7 days and 30 days, in dollars. 0.02 means a usual hour's move was about 2 cents away from the average one. An offer that comes or goes can count as a jump, so a high figure does not prove that people were trading. Empty when fewer than half of the window's hourly moves are known.
+- **Volatility:** how much contract A's price, contract B's price and the gap between them jumped from one minute to the next, in dollars, over the last hour, day, 7 days and 30 days. 0.002 means a usual minute's move was about 0.2 cents away from the average one. An offer that comes or goes can count as a jump, so a high figure does not prove that people were trading. Empty when fewer than half of the window's moves are known. An hour whose one-minute prices are all missing, or do not end on its hourly price, is incomplete, so its moves count as not known.
+- **Recent against usual volatility:** the last hour's volatility as a percent of the last day's and of the last 7 days', and the last day's as a percent of the last 7 days', for each price and the gap. Above 100 means it has been jumpier than usual lately. Empty when the price never moved in the longer time.
 - **The kind of event:** sixteen kinds, such as an IPO or a bill becoming law, and who decides when it happens: one person or company, a group, or no one. Fixed rules read these from the titles, so a few are wrong and some questions get none. A kind found on fewer than 5 events is left out.
 
-A live run whose model reads these columns also reads each scored contract's trades and the later deadlines' prices.
+A live run whose model reads these columns also reads each scored contract's trades, its one-minute prices of the last 30 days and the later deadlines' prices. The one-minute prices take up to 9 requests a contract, so such a run takes longer.
 
 ### Two tests of the training choices
 

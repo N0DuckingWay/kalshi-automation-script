@@ -266,8 +266,7 @@ A candle is one hour of a market's prices. `historical.fetch_candlesticks` gets 
 ### Always hourly
 
 - **Never ask for daily candles.** Kalshi makes a daily candle only for a market that is open across a midnight UTC. Most markets are not, so they would have no prices at all, and the backtest no trades.
-- **Hourly is the finest there is.** `period_interval=1` (minutes) gives HTTP 400.
-- **One request covers at most 5,000 candles,** about 208 days (`config.CANDLESTICK_MAX_CANDLES_PER_REQUEST`). A longer one gives HTTP 400, so long windows are split. If one part fails, the whole market has no candles and nothing is saved.
+- **One request covers at most 5,000 candles,** about 208 days of hours or 3.5 days of minutes (`config.CANDLESTICK_MAX_CANDLES_PER_REQUEST`). A longer one gives HTTP 400, so long windows are split. If one part fails, the whole market has no candles and nothing is saved.
 - **The dollar price is in `yes_ask.close`.** The reader prefers the older `close_dollars` when it is there.
 
 ### Two endpoints, so prices run through today
@@ -278,9 +277,19 @@ A candle is one hour of a market's prices. `historical.fetch_candlesticks` gets 
 - **Any other failure, or 404 from both, gives no candles and saves nothing.** The market is asked again on every run. Saving the empty answer would hide the market for 24 hours at a time, even once its data arrives.
 - **Not measured:** the live endpoint's limit per request (5,000 is assumed), and whether it serves a settled market's whole history.
 
+### One-minute prices
+
+Kalshi also serves one price a minute (`period_interval=1`), on both endpoints and back to the pair database's first contracts. Only [the volatilities](pair-data-and-models.md#volatility-from-one-minute-prices) are made from them: the pair database's step downloads them, and a live run whose model reads those columns asks for the last 30 days'.
+
+- **A record exists only for a minute in which something changed,** about 9 for each hour that has an hourly record. Never read a missing minute as a missing price.
+- **They have a folder of their own,** `backtest_cache/candlesticks_1m_v1/`, one file per market with six fields a record (`config.MINUTE_CANDLE_CACHE_FIELDS_VERSION`). No hourly file is read or changed.
+- **The download follows the hourly one** (`backtester._fill_minute_candles`), for every market that got hourly prices and over its whole life. A market is saved whole or not at all, and each that failed gets one more try. A stopped run carries on where it left off.
+- **It is a large first download:** about 43,000 requests, since a market open for a year takes about 106. Later runs ask only for new markets.
+- **Live selling and trimming never ask for them.** They read hourly prices only.
+
 ### When a saved candle file is reused
 
-- **`--no-cache` reads no saved candle file.** It downloads the candles of every market in a pair again, for the backtest and for the pair database, and saves them for the next run.
+- **`--no-cache` reads no saved candle file.** It downloads the candles of every market in a pair again, for the backtest and for the pair database (its one-minute prices too), and saves them for the next run.
 - **Its window must cover the request,** and its candle length and `config.CANDLESTICK_CACHE_FIELDS_VERSION` must match. Otherwise it is fetched again.
 - **An unreadable file is fetched again.** An empty one is trusted for 24 hours.
 - **A request starts at the market's own opening hour** when that is later than the start date (`backtester._candle_window_open`), so different start dates can share a file.

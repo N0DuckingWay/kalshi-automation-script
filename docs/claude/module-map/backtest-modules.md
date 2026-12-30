@@ -102,7 +102,7 @@ Reads settled markets, hourly candles, event titles and the series listing from 
 
 - `fetch_all_settled_markets`: the market list, from the cache where it can. It returns a `SettledCorpus`, which streams the markets
 - `CorpusProvenance`: where the list came from and how old it is, for the log and the page
-- `fetch_candlesticks`: one settled market's saved hourly prices
+- `fetch_candlesticks`: one settled market's saved hourly prices, or its one-minute ones for the pair database
 - `recent_candles` and `recent_trades`: the same kind of data for a live run, never saved. They give `None` when a request fails
 - `load_series_categories`: Kalshi's series listing
 - `series_labels` and `listed_category`: how a pair is filed under a category
@@ -204,6 +204,7 @@ The one definition of every column of the pair database. The database's writer, 
 - `SNAPSHOT_COLUMNS` and `COLUMN_MEANINGS`: the hourly columns, in table order, and what each means
 - `snapshot_columns`: works out the hourly columns for all of a pair's hours at once
 - `leg_history`, `trade_history`, `LaterContract`: what that function reads
+- `minutes_complete`: whether an hour's one-minute prices are all there. The database's writer and live scoring both ask it
 - `pair_hours`, `pair_columns`, `pair_paid`: which hours a pair has, the facts about it, and whether it paid
 - `model_input_columns`: the columns a model may read
 
@@ -289,6 +290,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 
 - `run_backtest_sweep`: the whole replay, as `backtest.py` calls it. It gives a `BacktestSweep`
 - `run_backtest`: one run at one setting
+- `potential_pairs`: the pair database's list of pairs, and its downloads (hourly prices, one-minute prices, trades)
 - `_prepare_candidates`: downloads the data and finds the pairs, once for every setting
 - `_search_settled_pairs` and `_extract_pairs`: the pair search. `potential_pairs` shares it for the pair database
 - `_entries_for_band` and `_find_entry`: the Mondays each pair may be bought on

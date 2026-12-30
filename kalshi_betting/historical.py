@@ -35,7 +35,7 @@ Dependencies:
     EVENT_TITLE_FALLBACK_MAX_LOOKUPS, EVENT_TITLE_FALLBACK_MAX_WORKERS,
     EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS,
     EVENT_TITLE_LISTING_MAX_BARREN_PAGES, MVE_SERIES_FAMILY_PREFIX,
-    CANDLESTICK_PERIOD_INTERVAL_MINUTES,
+    CANDLESTICK_PERIOD_INTERVAL_MINUTES, MINUTE_CANDLE_PERIOD_MINUTES,
     CANDLESTICK_MAX_CANDLES_PER_REQUEST, CANDLE_NO_ASK_CEILING,
     RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS, MARKET_DETAILS_PAGE_SIZE,
     SCANNER_MAX_PAGES, INCLUDE_MVE_MARKETS, PROD_URL, PRICE_EPSILON) from config.py. Exports
@@ -100,6 +100,9 @@ Notes:
     CANDLESTICK_MAX_CANDLES_PER_REQUEST candles per request and refuses a
     longer one with HTTP 400, so fetch_candlesticks pages any longer window
     into consecutive requests and merges them in timestamp order.
+    The pair database's contracts have their one-minute candles cached too, in
+    backtest_cache/candlesticks_1m_v1/ (MINUTE_CANDLE_PERIOD_MINUTES), for its
+    volatilities.
 
     The pinned SDK (kalshi-python-sync==3.2.0) ships no historical_api module,
     and 2026-07 API drift broke its Market response model anyway (legacy
@@ -228,6 +231,8 @@ from .config import (
     INCLUDE_MVE_MARKETS,
     MARKET_DETAILS_PAGE_SIZE,
     MARKET_PAGE_SIZE,
+    MINUTE_CANDLE_CACHE_FIELDS_VERSION,
+    MINUTE_CANDLE_PERIOD_MINUTES,
     MVE_SERIES_FAMILY_PREFIX,
     MVE_TITLE_LOOKUP_MAX_PAGES,
     PRICE_EPSILON,
@@ -265,6 +270,10 @@ CACHE_DIR = PROJECT_ROOT / "backtest_cache"
 # the plain-JSON "candlesticks" folder an older checkout still reads and writes, so
 # the two never refetch over each other; nothing here ever reads or writes that one.
 _CANDLES_DIR = CACHE_DIR / "candlesticks_v3"
+# The same markets' one-minute candles, one file per ticker, for the pair database's
+# volatilities (MINUTE_CANDLE_CACHE_FIELDS_VERSION). Apart from the hourly
+# files, so neither is ever read as the other
+_MINUTE_CANDLES_DIR = CACHE_DIR / "candlesticks_1m_v1"
 # A candle file's name is "<ticker>" plus this (eda.py lists the folder by it)
 _CANDLE_FILE_SUFFIX = ".json.gz"
 # The folders under CACHE_DIR that hold settled markets one file per UTC day
@@ -1376,16 +1385,16 @@ def remove_old_temporary_files(*, candles: bool = True) -> int:
     checked or deleted is left alone.
 
     Args:
-        candles (bool): Whether to look in the candle folder too. The data
-            pull passes False: it writes no candles, and that folder holds
-            over 100,000 files.
+        candles (bool): Whether to look in the two candle folders (hourly and
+            one-minute) too. The data pull passes False: it writes no candles,
+            and the hourly folder holds over 100,000 files.
 
     Returns:
         int: How many files were deleted.
     """
     folders = [CACHE_DIR, *(CACHE_DIR / name for name in _SETTLED_DAY_FOLDERS)]
     if candles:
-        folders.append(_CANDLES_DIR)
+        folders += [_CANDLES_DIR, _MINUTE_CANDLES_DIR]
     newest_removed = time.time() - CACHE_TEMP_FILE_MAX_AGE_SECONDS
     removed = 0
     for folder in folders:
@@ -6942,7 +6951,9 @@ def _candle_price(price: Any) -> tuple[float | None, ...] | None:
     return None if all(v is None for v in values) else values
 
 
-def _candle_request_windows(open_ts: int, close_ts: int) -> list[tuple[int, int]]:
+def _candle_request_windows(open_ts: int, close_ts: int,
+                            period_minutes: int = CANDLESTICK_PERIOD_INTERVAL_MINUTES
+                            ) -> list[tuple[int, int]]:
     """
     Split one candlestick window into requests the endpoint will serve.
 
@@ -6969,6 +6980,9 @@ def _candle_request_windows(open_ts: int, close_ts: int) -> list[tuple[int, int]
     Args:
         open_ts (int): Unix timestamp the window starts at.
         close_ts (int): Unix timestamp the window ends at.
+        period_minutes (int): Minutes per candle. The cap counts candles, so
+            a request for one-minute candles spans at most about 3.5 days
+            where an hourly one spans about 208.
 
     Returns:
         list[tuple[int, int]]: (start_ts, end_ts) per request, in time order.
@@ -6977,7 +6991,7 @@ def _candle_request_windows(open_ts: int, close_ts: int) -> list[tuple[int, int]
             close_ts <= open_ts, which is passed through unchanged for the
             endpoint to judge, as it always was.
     """
-    period_seconds = CANDLESTICK_PERIOD_INTERVAL_MINUTES * 60
+    period_seconds = period_minutes * 60
     page_seconds = (CANDLESTICK_MAX_CANDLES_PER_REQUEST - 1) * period_seconds
     if close_ts - open_ts <= page_seconds:
         return [(open_ts, close_ts)]
@@ -7056,7 +7070,9 @@ def _candle_endpoints(ticker: str, series: str | None,
 
 
 def _fetch_candle_pages(client: Any, path: str, windows: list[tuple[int, int]],
-                        rate_limit_sleep: float, progress: dict) -> tuple[list[dict], int, int]:
+                        rate_limit_sleep: float, progress: dict,
+                        period_minutes: int = CANDLESTICK_PERIOD_INTERVAL_MINUTES
+                        ) -> tuple[list[dict], int, int]:
     """
     Fetch every request of one window from one candlestick endpoint and parse it.
 
@@ -7072,6 +7088,7 @@ def _fetch_candle_pages(client: Any, path: str, windows: list[tuple[int, int]],
         rate_limit_sleep (float): Seconds to sleep after each request.
         progress (dict): Its "request" key is set to the 1-based number of the
             request in flight, for the caller's failure line.
+        period_minutes (int): Minutes per candle, as the windows were built for.
 
     Returns:
         tuple[list[dict], int, int]: The parsed candles (the keys
@@ -7095,7 +7112,7 @@ def _fetch_candle_pages(client: Any, path: str, windows: list[tuple[int, int]],
             client, path,
             start_ts=request_open,
             end_ts=request_close,
-            period_interval=CANDLESTICK_PERIOD_INTERVAL_MINUTES,
+            period_interval=period_minutes,
         )
         raw_candlesticks = data.get("candlesticks") or []
         raw_count += len(raw_candlesticks)
@@ -7130,10 +7147,10 @@ def _fetch_candle_pages(client: Any, path: str, windows: list[tuple[int, int]],
                     "ts": c["end_period_ts"],
                     "yes_ask_close": yes_ask,
                     "no_ask_close": no_ask,
-                    # Contracts traded in this hour; None when not readable
+                    # Contracts traded in the candle; None when not readable
                     "volume": _candle_count(c),
-                    # The rest of the hour's record, from either endpoint's
-                    # spelling. Each is None when the hour lacks it or it cannot
+                    # The rest of the candle's record, from either endpoint's
+                    # spelling. Each is None when the candle lacks it or it cannot
                     # be read, and a bad one never drops the candle: only an
                     # unreadable ask or bid close does (above).
                     "yes_ask_ohl": _candle_ohl(ya),
@@ -7155,7 +7172,8 @@ def _fetch_candle_pages(client: Any, path: str, windows: list[tuple[int, int]],
 
 def _fetch_candles_from_endpoints(client: Any, endpoints: list[tuple[str, str]],
                                   windows: list[tuple[int, int]], rate_limit_sleep: float,
-                                  progress: dict, tried: list[str]
+                                  progress: dict, tried: list[str],
+                                  period_minutes: int = CANDLESTICK_PERIOD_INTERVAL_MINUTES
                                   ) -> tuple[list[dict], int, int]:
     """
     Fetch one market's candle window from the first endpoint that holds it.
@@ -7170,6 +7188,7 @@ def _fetch_candles_from_endpoints(client: Any, endpoints: list[tuple[str, str]],
         rate_limit_sleep (float): Seconds to sleep after each request.
         progress (dict): Holds the 1-based number of the request in flight, under "request".
         tried (list[str]): Each endpoint's name is appended as it is asked.
+        period_minutes (int): Minutes per candle, as the windows were built for.
 
     Returns:
         tuple[list[dict], int, int]: _fetch_candle_pages' result.
@@ -7181,7 +7200,8 @@ def _fetch_candles_from_endpoints(client: Any, endpoints: list[tuple[str, str]],
     for attempt, (name, path) in enumerate(endpoints):
         tried.append(name)
         try:
-            return _fetch_candle_pages(client, path, windows, rate_limit_sleep, progress)
+            return _fetch_candle_pages(client, path, windows, rate_limit_sleep, progress,
+                                       period_minutes)
         except Exception as e:
             if getattr(e, "status", None) != 404 or attempt + 1 == len(endpoints):
                 raise
@@ -7225,11 +7245,12 @@ def fetch_candlesticks(
     *,
     series: str | None = None,
     live_first: bool = False,
+    period_minutes: int = CANDLESTICK_PERIOD_INTERVAL_MINUTES,
 ) -> list[dict]:
     """
     Fetch OHLC candlesticks for one market over its active lifetime.
 
-    Returns one candle per CANDLESTICK_PERIOD_INTERVAL_MINUTES (hourly) with
+    Returns one candle per period_minutes (hourly by default) with
     the YES ask close price and an approximated NO ask close price. The NO ask
     is computed as the complement of the YES bid close (1 − yes_bid_close),
     which is exact in a binary market with no bid-ask spread and a close
@@ -7265,6 +7286,18 @@ def fetch_candlesticks(
     series cached as complete would silently drop the missing span on every
     later run.
 
+    With period_minutes=MINUTE_CANDLE_PERIOD_MINUTES it fetches the market's
+    one-minute candles instead, by the same requests and the same
+    all-or-nothing rule, and there a record that cannot be read counts as a
+    failure too: hourly, it is left out with one WARNING, but a lost minute
+    would read as one in which nothing changed. They are the pair database's alone
+    (backtester.potential_pairs), so each keeps only the six fields
+    pair_features.leg_history reads (_RECENT_CANDLE_KEYS), and they are cached
+    in a folder and under a fields version of their own
+    (backtest_cache/candlesticks_1m_v1/, MINUTE_CANDLE_CACHE_FIELDS_VERSION).
+    Kalshi makes a one-minute candle only for a minute in which something
+    happened, so a missing minute means nothing changed.
+
     Results are cached per ticker, gzipped, in
     backtest_cache/candlesticks_v3/<ticker>.json.gz (a file that cannot be
     read is a miss; the older plain-JSON backtest_cache/candlesticks/ folder is
@@ -7272,8 +7305,8 @@ def fetch_candlesticks(
     fields version (CANDLESTICK_CACHE_FIELDS_VERSION) that were actually
     fetched — the whole window as one entry, however many requests it took. A
     cache hit requires the cached window to COVER the
-    requested window AND the cached period_interval to match the current
-    CANDLESTICK_PERIOD_INTERVAL_MINUTES — open_ts varies between backtest runs
+    requested window AND the cached period_interval to match
+    period_minutes — open_ts varies between backtest runs
     with different --start-date values, so a cache built for a later start_date
     must not be reused for an earlier one (it would be silently missing the
     earlier candles), and a cache built under a different granularity (e.g. an
@@ -7303,9 +7336,13 @@ def fetch_candlesticks(
         live_first (bool): Keyword-only. Ask the live endpoint before the
             archive — the market settled at or after the archive cutoff. Read
             only with a series. False (default).
+        period_minutes (int): Keyword-only. Minutes per candle:
+            CANDLESTICK_PERIOD_INTERVAL_MINUTES (hourly, the default) or
+            MINUTE_CANDLE_PERIOD_MINUTES.
 
     Returns:
-        list[dict]: List of candlestick dicts with keys:
+        list[dict]: List of candlestick dicts with keys (a one-minute candle
+            has only the six of _RECENT_CANDLE_KEYS):
             - "ts" (int): Unix timestamp of the candle's end period.
             - "yes_ask_close" (float): YES ask price at close. Range: [0.01, 0.99].
             - "no_ask_close" (float): Approximated NO ask price at close (1 − yes_bid_close).
@@ -7324,10 +7361,14 @@ def fetch_candlesticks(
             - "open_interest" (float | None): Open interest at the hour's end;
               None when not readable.
             Returns an empty list on API failure, including a failure of any
-            one request of a paged window.
+            one request of a paged window, and when a one-minute record cannot
+            be read.
     """
-    _CANDLES_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path = _CANDLES_DIR / f"{ticker}{_CANDLE_FILE_SUFFIX}"
+    minutes = period_minutes == MINUTE_CANDLE_PERIOD_MINUTES
+    folder = _MINUTE_CANDLES_DIR if minutes else _CANDLES_DIR
+    fields = MINUTE_CANDLE_CACHE_FIELDS_VERSION if minutes else CANDLESTICK_CACHE_FIELDS_VERSION
+    folder.mkdir(parents=True, exist_ok=True)
+    cache_path = folder / f"{ticker}{_CANDLE_FILE_SUFFIX}"
     if use_cache:
         # Guarded loader: absent OR corrupt (a truncated file from an
         # interrupted run) both read back as None, so a damaged cache falls
@@ -7338,8 +7379,8 @@ def fetch_candlesticks(
         if isinstance(cached, dict) and cached.get("open_ts", None) is not None:
             covers_window = (
                 cached["open_ts"] <= open_ts and cached["close_ts"] >= close_ts
-                and cached.get("period_interval") == CANDLESTICK_PERIOD_INTERVAL_MINUTES
-                and cached.get("fields") == CANDLESTICK_CACHE_FIELDS_VERSION
+                and cached.get("period_interval") == period_minutes
+                and cached.get("fields") == fields
             )
             candles = cached.get("candles", [])
             if covers_window:
@@ -7355,7 +7396,7 @@ def fetch_candlesticks(
 
     # One request unless the window is longer than the endpoint serves in one
     # (CANDLESTICK_MAX_CANDLES_PER_REQUEST), in which case it is paged.
-    windows = _candle_request_windows(open_ts, close_ts)
+    windows = _candle_request_windows(open_ts, close_ts, period_minutes)
     # The archive, the live API, or both, in the order to ask them
     endpoints = _candle_endpoints(ticker, series, live_first)
     # "request": the 1-based number of the request in flight, read only by the
@@ -7366,13 +7407,22 @@ def fetch_candlesticks(
     tried: list[str] = []
     try:
         candles, raw_count, dropped = _fetch_candles_from_endpoints(
-            hist_client, endpoints, windows, rate_limit_sleep, progress, tried)
+            hist_client, endpoints, windows, rate_limit_sleep, progress, tried,
+            period_minutes)
         progress["request"] = 0
         if dropped:
             # The drop happens before the cache write, so a thinned series is
             # otherwise cached as if it were complete with no visible signal.
-            logging.warning("%s: dropped %d/%d malformed candles",
-                            ticker, dropped, raw_count)
+            logging.warning("%s: dropped %d/%d malformed %s", ticker, dropped, raw_count,
+                            "one-minute candles" if minutes else "candles")
+        if minutes and dropped:
+            # A lost minute would read as one in which nothing changed, so the
+            # market counts as not downloaded, as after a failed request
+            return []
+        if minutes:
+            # The pair database reads these six fields; a market can have
+            # tens of thousands of minutes, and the rest would only fill the disk
+            candles = [{key: c[key] for key in _RECENT_CANDLE_KEYS} for c in candles]
         # Only successful fetches are cached (tagged with the window,
         # granularity and fields version just fetched); failures fall
         # through the except branch and return [] without persisting so the
@@ -7384,8 +7434,8 @@ def fetch_candlesticks(
         # recorded: the candles are the same market's either way.
         _save_gz_json_cache(cache_path, {
             "open_ts": open_ts, "close_ts": close_ts,
-            "period_interval": CANDLESTICK_PERIOD_INTERVAL_MINUTES,
-            "fields": CANDLESTICK_CACHE_FIELDS_VERSION,
+            "period_interval": period_minutes,
+            "fields": fields,
             "candles": candles,
         })
         return candles
@@ -7401,8 +7451,8 @@ def fetch_candlesticks(
                  if len(windows) > 1 and progress["request"] else "")
         via = f" ({' then '.join(tried)} endpoint)" if tried != ["historical"] else ""
         logging.warning(
-            "Candlestick fetch failed for %s: HTTP %s %s%s%s",
-            ticker, getattr(e, "status", "?"), _exception_summary(e), where, via,
+            "%s fetch failed for %s: HTTP %s %s%s%s",
+            "One-minute candlestick" if minutes else "Candlestick", ticker, getattr(e, "status", "?"), _exception_summary(e), where, via,
         )
         time.sleep(rate_limit_sleep)
         # Deliberately DO NOT cache — a poisoned empty file would silence this
@@ -7412,8 +7462,9 @@ def fetch_candlesticks(
         return []
 
 
-# The keys recent_candles keeps from each hourly candle: its end time, the YES
-# and NO asks, the contracts traded in the hour, the YES bid close (as parsed,
+# The keys recent_candles keeps from each candle, and fetch_candlesticks from
+# each one-minute candle: its end time, the YES
+# and NO asks, the contracts traded in the candle, the YES bid close (as parsed,
 # not always a price) and the open interest. pair_features.leg_history reads
 # every one of them, for the pair database and for a live pair's model row
 # (model_live); live selling (seller.py) reads the end time and the two asks.
@@ -7422,9 +7473,14 @@ _RECENT_CANDLE_KEYS = ("ts", "yes_ask_close", "no_ask_close", "volume",
 
 
 def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
-                   end_ts: int) -> list[dict] | None:
+                   end_ts: int, *,
+                   period_minutes: int = CANDLESTICK_PERIOD_INTERVAL_MINUTES
+                   ) -> list[dict] | None:
     """
-    Fetch one market's hourly candles over [start_ts, end_ts] for a live run, never cached.
+    Fetch one market's candles over [start_ts, end_ts] for a live run, never cached.
+
+    Hourly, unless period_minutes says otherwise: live selling and rebalancing
+    always read hourly ones.
 
     Read by seller.plan_sales (through bid_before, for the days before a sale), and by
     seller.plan_trims and seller.plan_add_ons (through ask_before, for a held market's
@@ -7443,29 +7499,33 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
         event_ticker (str): Its event ticker; its series is part of the live endpoint's path.
         start_ts (int): Window start, Unix seconds.
         end_ts (int): Window end, Unix seconds.
+        period_minutes (int): Keyword-only. Minutes per candle:
+            CANDLESTICK_PERIOD_INTERVAL_MINUTES (hourly, the default) or
+            MINUTE_CANDLE_PERIOD_MINUTES.
 
     Returns:
         list[dict] | None: The candles with the six keys ts, yes_ask_close, no_ask_close,
             volume, yes_bid_close and open_interest, as fetch_candlesticks returns them
-            (volume and open_interest are None when the hour's count cannot be read;
+            (volume and open_interest are None when the candle's count cannot be read;
             yes_bid_close is the parsed close as it came, which may not be a price at
             all: not finite, below $0, or $1 or more, so read it only through
             pair_features.leg_history, which keeps only a bid above $0 and below $1;
-            [] if no candles: a quiet market has hours with no candle). None, with one
+            [] if no candles: a quiet market has hours, and minutes, with no candle). None, with one
             WARNING, when any request fails or an end time is not an integer: the earlier
-            days are then unknown.
+            days are then unknown. None too when a one-minute candle cannot be read; an
+            hourly one is left out, with one WARNING.
     """
     series = series_ticker(event_ticker if isinstance(event_ticker, str) else "")
     progress = {"request": 0}
     tried: list[str] = []
     windows: list[tuple[int, int]] = []
     try:
-        windows = _candle_request_windows(start_ts, end_ts)
+        windows = _candle_request_windows(start_ts, end_ts, period_minutes)
         # Live first: a held market's candles are on the live endpoint
         endpoints = _candle_endpoints(ticker, series, live_first=True)
         candles, raw_count, dropped = _fetch_candles_from_endpoints(
             client, endpoints, windows, RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS,
-            progress, tried)
+            progress, tried, period_minutes)
     except Exception as e:
         # One line, never the SDK's multi-line text with every header
         where = (f" (request {progress['request']} of {len(windows)})"
@@ -7476,6 +7536,9 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
         return None
     if dropped:
         logging.warning("%s: dropped %d/%d malformed candles", ticker, dropped, raw_count)
+        if period_minutes == MINUTE_CANDLE_PERIOD_MINUTES:
+            # A lost minute would read as one in which nothing changed
+            return None
     # Keep the six keys the pair database reads (live selling reads three of
     # them: the end time and the two asks; live model scoring reads all six
     # through pair_features.leg_history); the rest of the hourly record

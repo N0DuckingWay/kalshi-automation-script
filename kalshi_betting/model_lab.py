@@ -163,8 +163,8 @@ Notes:
       model's first step, model_wrappers.ReshapedInputs, turns the columns
       above into config.MODEL_RESHAPED_COLUMNS and hands on those
       pair_features.KEPT_AS_STORED_COLUMNS lists (net buying, the pace of the
-      question's other deadlines, how much the prices jump from hour to hour,
-      the kind of event and who decides it) as they are stored. It learns its category and tag scores from the rows
+      question's other deadlines, how much the prices jump, the kind of event
+      and who decides it) as they are stored. It learns its category and tag scores from the rows
       its model learns from, never from those kept back to calibrate it. The training rows, the columns a model file lists
       and the outcome are the same as without it.
     - The average (config.MODEL_EQUAL_AVERAGE, off as shipped). It learns
@@ -276,7 +276,7 @@ _ONE_VOTE_EACH = "pair_planned"
 _SIZED_VERSION = "sized-to-events-1"
 # Its part of a model's key when config.MODEL_RESHAPED_INPUTS is on: change it
 # whenever model_wrappers.ReshapedInputs would make other values from the same rows
-_RESHAPED_VERSION = "reshaped-inputs-2"
+_RESHAPED_VERSION = "reshaped-inputs-3"
 # The first part of an average's key: change it whenever the same four models
 # would give another average
 _AVERAGE_VERSION = "equal-average-1"
