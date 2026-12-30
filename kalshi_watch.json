@@ -1,44 +1,44 @@
 {
  "last_complete_check_utc": null,
  "window_start_until_first_complete_check": "2026-12-14",
- "last_run_utc": "2026-12-29T22:34:02Z",
- "main_commit_checked": "92d5ee4dfef7fb022468f9dacc91477e96ca4c19",
+ "last_run_utc": "2026-12-30T04:44:57Z",
+ "main_commit_checked": "8b37ad9657de4d616da161e13329e47a0cb8096f",
  "newest_sdk_version_seen": "3.42.0",
  "sdk_3_42_0_wheel_sha256": "fa29d17d314a602cea762f27cf81dfa5251895729d348ffdea188a5735869d55",
  "document_fingerprints": {
   "changelog.md": "1f58b60d3777cac02d1b4eba982b36b5bcaa80840031e6e4c9391cb9cd6fc747",
-  "changelog/rss.xml": "58f460acb1c41c89b56f6ce314f6f03213cb6fcc834ff06ebd5f86179375c3eb",
+  "changelog/rss.xml": "b6de427084fdc32cdd8bdd1da8cd62ff533a4b220646e347c31dc474c8aafff3",
   "llms.txt": "12c257ffafdc1554d564472fe490ebe4544517f3c05e7647ba1ff4bb15edeabf",
-  "openapi.yaml": "8b7e3fe8d9a9f16581430f7380a165e29d99f3a291cac423a8d5fa86107f3047",
+  "openapi.yaml": "4563b2d12741fd2df95b4ebd847c6bc6e769f3aca8aec7d849f26642c0a559b6",
   "developer_agreement.pdf": "9d3e33685c0f0a88d23895685107975b0745283aac96f8bf7d202f5ae4dc1fa6",
   "member_agreement.pdf (assets.kalshi.com copy)": "fba2210faf1902a6dca63a152fe97dfa32a6528ba06487b1dbe0406cbe4b23ca",
-  "docs/api-reference_events_get-event.md": "cc9d588efcca4f6a204a59a81540482d525bd5edd5373f860d861c2d1d7508bd",
-  "docs/api-reference_events_get-events.md": "d231bd52a6c67e62cd8270b89b561fa308ab9cf8c375c7cf9566d26dd7849191",
-  "docs/api-reference_events_get-multivariate-events.md": "00d960976b1f06446b8d4ee904e8419c8d03ee677b09847099cac3164bcc3183",
-  "docs/api-reference_exchange_get-exchange-status.md": "1120673e9b7dfbae0150c59884e6dbf0b04c09ec04b9ea8cca55da1a51a6f9f4",
-  "docs/api-reference_historical_get-historical-cutoff-timestamps.md": "a73b015ea95419a7ee73eee9e199ff3213aa83b5dcd5df51a3773ace9bd8e40b",
-  "docs/api-reference_historical_get-historical-fills.md": "b859d5a1f4601bb86900ffaf17f1a2f52260b565cd56b3302a4711c01dfd1c8e",
-  "docs/api-reference_historical_get-historical-market-candlesticks.md": "183be12947be8009a7ca312a2e3f3578d4788b13b770a2583b70a50a8e6c292c",
-  "docs/api-reference_historical_get-historical-market.md": "50d6bf6b471268b260375dcf8be31c6a07d246dce1d25108c886179ff471c763",
-  "docs/api-reference_historical_get-historical-markets.md": "77f8608bf30c5a41117aeaaa4e6d452ef0df4a5b5dad283b3d9ed80640c3ec1f",
-  "docs/api-reference_historical_get-historical-trades.md": "225e5f170ca91c67f1aca6e5b76109bac08f1ed9ef8b9eb9865ad75a44397627",
-  "docs/api-reference_market_batch-get-market-candlesticks.md": "a8033b6c695cfeccc8907526ecf93437187d55ea3f28f07901d40106f6a19bdd",
-  "docs/api-reference_market_get-market-candlesticks.md": "385705b6ff111f1cc726fedb9d5c7d443f1a55b106d464663ede8ca952988f04",
-  "docs/api-reference_market_get-market-orderbook.md": "3c313d3b6916f75cbf77c5f4a622201acf0f8314900453c3f8c0acd537b91590",
-  "docs/api-reference_market_get-market.md": "51145a0b7433765c25986748164e17bd9466b2fc24deb9005c99a198d212449e",
-  "docs/api-reference_market_get-markets.md": "78177cca44edefdf84b39e34140cb793f1391cb1bb41d5e83b8b6873a06184ec",
-  "docs/api-reference_market_get-series-list.md": "a7c684757ddcbe124038af1e206180ddd44e8e5fe24ba38d05dc92bc8e4032e8",
-  "docs/api-reference_market_get-trades.md": "da0a7af6062f82dd9db8feeb5656e40cc3d7ef85ee215909f6f1c135372d7d83",
-  "docs/api-reference_orders_create-order-v2.md": "1adbe565ec11b278ef2302aa7dff6b45911610c1b5f67e5f6e5f5ef2a8cc9df4",
-  "docs/api-reference_orders_get-orders.md": "ecdd684857a4f71ee3cf0f17bf816a4c5d63fbf124e3f82522840489ab78192c",
-  "docs/api-reference_portfolio_get-balance.md": "7ece1da49c0364962b8bc16b8333db060edcd59b63feafb035f67300a719a826",
-  "docs/api-reference_portfolio_get-credit-history.md": "f323216eeda1aea5e7e1b9363af12e632907f99545d26222dbd8e34fe1554cbb",
-  "docs/api-reference_portfolio_get-deposits.md": "66113f0e292c22a8832628ea519d348c7ceacb63ffa762dd0a018c4fc76ec71e",
-  "docs/api-reference_portfolio_get-fills.md": "e3072c056b4c01b09e2b9ca893a47f65d2c3e2d0f3069e86b2e819d3ef6795c1",
-  "docs/api-reference_portfolio_get-positions.md": "ffe98ecebb1e43b9f42252f5d9adc64c0e15387825784ff7658086a49ef6b929",
-  "docs/api-reference_portfolio_get-settlements.md": "a2fdddcd62ed0b7c58bd59046f828549320b3d8dee5cb1cbade8c51356d0748f",
-  "docs/api-reference_portfolio_get-withdrawals.md": "7ae43399505fda04b798cc40de7287a8c01dca74d765da41cbcd4a220c67c90f",
-  "docs/api-reference_portfolio_intra-account-transfer.md": "5916e920a1d94d9c3c9171bf84d2d27db0eb9f683d50c51c430dade88d6656a0",
+  "docs/api-reference_events_get-event.md": "d71c6e94f9225b3aeb455c1e184dfe1650a62a24bc1918a22e2b41baeabb99e1",
+  "docs/api-reference_events_get-events.md": "e8e67fa384346038098c2e07b83e64de6ac2ed20bf7d1d880ef21cc86843c97b",
+  "docs/api-reference_events_get-multivariate-events.md": "ccb9352027ed6fd840e344af54671cb7077bed4f6a9786c6814a0a7201209bbc",
+  "docs/api-reference_exchange_get-exchange-status.md": "526996c47d4c7ca271507120eadc3fe924628f180ae82ed0047c767fda024abd",
+  "docs/api-reference_historical_get-historical-cutoff-timestamps.md": "cf6766769e3080a497cf952b5a89713d16fc134d7050376e079a712b69ceb9e1",
+  "docs/api-reference_historical_get-historical-fills.md": "4d7cf88615292994ce67e55df59a3869e1b494962eb25c2b3fd608abd3b7d0c4",
+  "docs/api-reference_historical_get-historical-market-candlesticks.md": "853bf08fc91815dc6ff4340b4a88bbaac883ced5e3751af0e9868a3d5be52171",
+  "docs/api-reference_historical_get-historical-market.md": "85142b01159f3e31103afe89c07a04a5fc0729496ffa09fbc699e930006a3962",
+  "docs/api-reference_historical_get-historical-markets.md": "1a3a4dc48f1908a86c4bf424acb5922e7f4c54efbe862c039ba6e36a2df6badb",
+  "docs/api-reference_historical_get-historical-trades.md": "7887ab7a1aa53e8bbd070b7a57ae77ff3a60ebd57aaa3b58f0897b0885ef543f",
+  "docs/api-reference_market_batch-get-market-candlesticks.md": "47e0ce86d34cf91469b1a418fadbff89156d247c90ff9ed7fa9113482b38ff09",
+  "docs/api-reference_market_get-market-candlesticks.md": "235f0a4838a8cb37a1cd4baa48577b8ab3035a1fd162b4808fd9a34ba0d71465",
+  "docs/api-reference_market_get-market-orderbook.md": "688a12ae551b41e9368df1e37b9c7868453baef4d2ab4e8a1da5eac4c195e791",
+  "docs/api-reference_market_get-market.md": "c69969baac2aada4e3f282f813ecceb11c9e8e035ed4fc9893ff262baa18caf0",
+  "docs/api-reference_market_get-markets.md": "93c0e7ed4af8cb33f2495db20ec436352b0c5e6fc3fe59d8be2ae00743443f94",
+  "docs/api-reference_market_get-series-list.md": "d976ff92acc47a08cfbacf24be48626bc31cb86ed5d87986ec38e4e0bd9a1c76",
+  "docs/api-reference_market_get-trades.md": "1ec434be9db53b05857faccd9b218855d6c18e56b1e56bacfb5e818ec8a8efaa",
+  "docs/api-reference_orders_create-order-v2.md": "a1386d13fa0d6b9c3f3138e2dafb3c8bafa361ab73a3f90712256ddb1849498f",
+  "docs/api-reference_orders_get-orders.md": "add3a98a5166b0862f8e4bcc7c82aaf8d85027bb21e84110fe87f18b244f6fc4",
+  "docs/api-reference_portfolio_get-balance.md": "9da617a83319df982e47f526a2ddfeee1c412532cca5d68939c103d516783a82",
+  "docs/api-reference_portfolio_get-credit-history.md": "a9c57f2fdefb2d9cd15f52490cb741d1911442039211d0d62cbe9cf70791df6d",
+  "docs/api-reference_portfolio_get-deposits.md": "93c493e7b04c8cdf208545454f3ed7b4c6941da4bc5e86beb9376e2bb3773a33",
+  "docs/api-reference_portfolio_get-fills.md": "15bce26eac21efddebfc4e0003b616d688772f90ca1d681efd96c50502dd46ca",
+  "docs/api-reference_portfolio_get-positions.md": "aa13c46dd6f6c176431a5755e3504438c9a81f9f5d3f63edb7a1c4bd26bd3fa5",
+  "docs/api-reference_portfolio_get-settlements.md": "fcc4a0c5f3c918865024830daafb9bb0f9773df67ea3d9d27fe849c4c5e79b0b",
+  "docs/api-reference_portfolio_get-withdrawals.md": "78bce648a2e35491758bc3472caaae6a86df9a66e9c2f872820574e3a7563e38",
+  "docs/api-reference_portfolio_intra-account-transfer.md": "70142b670defe1e02e26811ee9f2be86559b883d2f126b0af6e6700331df91d8",
   "docs/getting_started_api_environments.md": "e64927277e71a0c4ef126de36a25140a4f7f81d16e61c33185c0e46a55f2d795",
   "docs/getting_started_api_keys.md": "e64f6bb5c5345c7309fbaba29ced77b10c10416940156fb1985ec1476846d5c6",
   "docs/getting_started_balances.md": "f698b0fe8d5569a3538850f05bbd4d122c1815500a23ed55c020fd11d62c51b0",
@@ -60,7 +60,7 @@
   "docs/getting_started_terms.md": "fd6fa5ada3f647eec1ea5d7a174ce44d4211f8998cb65fcd28ade0a1a4c213a4"
  },
  "spec_endpoints_and_fields": {
-  "version": "3.42.0",
+  "version": "3.43.0",
   "endpoints": [
    "DELETE /api_keys/{api_key}",
    "DELETE /communications/block-trade-proposals/{block_trade_proposal_id}",
@@ -213,69 +213,66 @@
    "PUT /portfolio/subaccounts/netting"
   ],
   "fields": {
-   "AcceptBlockTradeProposalRequest": [
-    "subaccount",
-    "subtrader_id"
+   "EventContractExitSlippage": [
+    "unit",
+    "value"
    ],
-   "AcceptQuoteRequest": [
-    "accepted_side"
+   "SetEventContractExitTriggerRequest": [
+    "kind",
+    "slippage",
+    "stop_loss_price",
+    "stop_loss_slippage",
+    "take_profit_price",
+    "take_profit_slippage"
    ],
-   "AcceptRFQBatchRequest": [
-    "accepted_side",
-    "client_order_id",
-    "min_bids"
-   ],
-   "AcceptRFQBatchResponse": [
-    "accepted_side",
-    "quotes"
-   ],
-   "AccountApiUsageLevelVolumeGoal": [
-    "earn_volume_goal_fp",
-    "keep_volume_goal_fp",
-    "level"
-   ],
-   "AccountApiUsageLevelVolumeProgress": [
-    "computed_ts",
-    "goals",
-    "trailing_30d_volume_fp"
-   ],
-   "AmendOrderRequest": [
-    "action",
-    "client_order_id",
-    "count",
-    "count_fp",
-    "exchange_index",
-    "no_price",
-    "no_price_dollars",
+   "EventContractExitTrigger": [
+    "created_time",
+    "id",
+    "kind",
     "side",
-    "subaccount",
+    "slippage",
+    "status",
+    "status_reason",
+    "stop_loss_price",
+    "stop_loss_slippage",
+    "subaccount_number",
+    "take_profit_price",
+    "take_profit_slippage",
     "ticker",
-    "updated_client_order_id",
-    "yes_price",
-    "yes_price_dollars"
+    "triggered_leg",
+    "triggered_order_id",
+    "updated_time"
    ],
-   "AmendOrderResponse": [
-    "old_order",
-    "order"
+   "GetMarketCandlesticksHistoricalResponse": [
+    "candlesticks",
+    "ticker"
    ],
-   "AmendOrderV2Request": [
-    "client_order_id",
-    "count",
-    "exchange_index",
-    "expiration_time",
+   "MarketCandlestickHistorical": [
+    "end_period_ts",
+    "open_interest",
     "price",
-    "side",
-    "ticker",
-    "updated_client_order_id"
+    "volume",
+    "yes_ask",
+    "yes_bid"
    ],
-   "AmendOrderV2Response": [
-    "average_fee_paid",
-    "average_fill_price",
-    "client_order_id",
-    "fill_count",
-    "order_id",
-    "remaining_count",
-    "ts_ms"
+   "BidAskDistributionHistorical": [
+    "close",
+    "high",
+    "low",
+    "open"
+   ],
+   "PriceDistributionHistorical": [
+    "close",
+    "high",
+    "low",
+    "mean",
+    "open",
+    "previous"
+   ],
+   "ErrorResponse": [
+    "code",
+    "details",
+    "message"
    ],
    "ApiKey": [
     "api_key_id",
@@ -285,11 +282,316 @@
     "scopes",
     "subaccount"
    ],
+   "GetApiKeysResponse": [
+    "api_key_region_expiration_ts",
+    "api_keys"
+   ],
+   "CreateApiKeyRequest": [
+    "fcm_subtrader_id",
+    "name",
+    "public_key",
+    "scopes",
+    "subaccount"
+   ],
+   "CreateApiKeyResponse": [
+    "api_key_id",
+    "warning"
+   ],
+   "GenerateApiKeyRequest": [
+    "fcm_subtrader_id",
+    "key_type",
+    "name",
+    "scopes",
+    "subaccount"
+   ],
+   "GenerateApiKeyResponse": [
+    "api_key_id",
+    "key_type",
+    "private_key",
+    "warning"
+   ],
+   "GetTagsForSeriesCategoriesResponse": [
+    "tags_by_categories"
+   ],
+   "ScopeList": [
+    "scopes"
+   ],
+   "SportFilterDetails": [
+    "competitions",
+    "scopes"
+   ],
+   "GetFiltersBySportsResponse": [
+    "filters_by_sports",
+    "sport_ordering"
+   ],
+   "BucketLimit": [
+    "bucket_capacity",
+    "refill_rate"
+   ],
+   "GetAccountApiLimitsResponse": [
+    "grants",
+    "read",
+    "usage_tier",
+    "write"
+   ],
    "ApiUsageLevelGrant": [
     "exchange_instance",
     "expires_ts",
     "level",
     "source"
+   ],
+   "GetAccountApiUsageLevelVolumeProgressResponse": [
+    "volume_progress"
+   ],
+   "AccountApiUsageLevelVolumeProgress": [
+    "computed_ts",
+    "goals",
+    "trailing_30d_volume_fp"
+   ],
+   "AccountApiUsageLevelVolumeGoal": [
+    "earn_volume_goal_fp",
+    "keep_volume_goal_fp",
+    "level"
+   ],
+   "EndpointTokenCost": [
+    "cost",
+    "method",
+    "path"
+   ],
+   "GetAccountEndpointCostsResponse": [
+    "default_cost",
+    "endpoint_costs"
+   ],
+   "ExchangeStatus": [
+    "exchange_active",
+    "exchange_estimated_resume_time",
+    "exchange_index_statuses",
+    "intra_exchange_transfers_active",
+    "trading_active"
+   ],
+   "ExchangeIndexStatus": [
+    "description",
+    "exchange_active",
+    "exchange_index",
+    "intra_exchange_transfers_active",
+    "trading_active"
+   ],
+   "GetExchangeScheduleResponse": [
+    "schedule"
+   ],
+   "Schedule": [
+    "maintenance_windows",
+    "standard_hours"
+   ],
+   "WeeklySchedule": [
+    "end_time",
+    "friday",
+    "monday",
+    "saturday",
+    "start_time",
+    "sunday",
+    "thursday",
+    "tuesday",
+    "wednesday"
+   ],
+   "DailySchedule": [
+    "close_time",
+    "open_time"
+   ],
+   "MaintenanceWindow": [
+    "end_datetime",
+    "start_datetime"
+   ],
+   "GetHistoricalCutoffResponse": [
+    "market_positions_last_updated_ts",
+    "market_settled_ts",
+    "orders_updated_ts",
+    "trades_created_ts"
+   ],
+   "GetUserDataTimestampResponse": [
+    "as_of_time"
+   ],
+   "GetMarketCandlesticksResponse": [
+    "candlesticks",
+    "ticker"
+   ],
+   "GetEventCandlesticksResponse": [
+    "adjusted_end_ts",
+    "market_candlesticks",
+    "market_tickers"
+   ],
+   "BatchGetMarketCandlesticksResponse": [
+    "markets"
+   ],
+   "MarketCandlesticksResponse": [
+    "candlesticks",
+    "market_ticker"
+   ],
+   "MarketCandlestick": [
+    "end_period_ts",
+    "open_interest_fp",
+    "price",
+    "volume_fp",
+    "yes_ask",
+    "yes_bid"
+   ],
+   "BidAskDistribution": [
+    "close_dollars",
+    "high_dollars",
+    "low_dollars",
+    "open_dollars"
+   ],
+   "PriceDistribution": [
+    "close_dollars",
+    "high_dollars",
+    "low_dollars",
+    "max_dollars",
+    "mean_dollars",
+    "min_dollars",
+    "open_dollars",
+    "previous_dollars"
+   ],
+   "LiveData": [
+    "details",
+    "milestone_id",
+    "type"
+   ],
+   "GetLiveDataResponse": [
+    "live_data"
+   ],
+   "GetLiveDatasResponse": [
+    "live_datas"
+   ],
+   "EventLiveData": [
+    "default_range",
+    "details",
+    "is_historical",
+    "range_options",
+    "type"
+   ],
+   "GetEventLiveDataResponse": [
+    "live_data"
+   ],
+   "GetMarketIndexesResponse": [
+    "indexes"
+   ],
+   "MarketIndex": [
+    "available",
+    "currency",
+    "family",
+    "gics_code",
+    "id",
+    "latest",
+    "name",
+    "sector",
+    "session",
+    "units"
+   ],
+   "MarketIndexSession": [
+    "calendar",
+    "close",
+    "days",
+    "open",
+    "timezone"
+   ],
+   "MarketIndexLatest": [
+    "last_tick_ms",
+    "source",
+    "status",
+    "value"
+   ],
+   "MarketIndexTimeseriesPoint": [
+    "t",
+    "v"
+   ],
+   "GetMarketIndexResponse": [
+    "end_ms",
+    "index",
+    "interval",
+    "last_tick_ms",
+    "source",
+    "start_ms",
+    "status",
+    "timeseries",
+    "value"
+   ],
+   "GetMarketIndexHistoryResponse": [
+    "end_ms",
+    "id",
+    "interval",
+    "last_tick_ms",
+    "source",
+    "start_ms",
+    "status",
+    "timeseries"
+   ],
+   "GetWeatherIndexResponse": [
+    "city",
+    "config_version",
+    "timeseries",
+    "units"
+   ],
+   "WeatherIndexPoint": [
+    "contributors",
+    "receipt_basis",
+    "stations",
+    "status",
+    "t",
+    "v"
+   ],
+   "WeatherIndexStationReading": [
+    "code",
+    "obs_time_ms",
+    "primary_code",
+    "received_at_ms",
+    "source",
+    "station_id",
+    "temp_f"
+   ],
+   "GetWeatherIndexCalibrationsResponse": [
+    "calibrations",
+    "city",
+    "units"
+   ],
+   "WeatherIndexCalibration": [
+    "calibration_window_end_ms",
+    "calibration_window_start_ms",
+    "change_reason",
+    "city_reference_c",
+    "config_version",
+    "effective_at_ms",
+    "published_at_ms",
+    "stations"
+   ],
+   "WeatherIndexCalibrationStation": [
+    "offset_c",
+    "station_id",
+    "update_note",
+    "weight"
+   ],
+   "GetGameStatsResponse": [
+    "pbp"
+   ],
+   "PlayByPlay": [
+    "periods"
+   ],
+   "IndexedBalance": [
+    "balance",
+    "exchange_index"
+   ],
+   "GetBalanceResponse": [
+    "balance",
+    "balance_breakdown",
+    "balance_dollars",
+    "portfolio_value",
+    "portfolio_value_dollars",
+    "updated_ts"
+   ],
+   "CreateSubaccountRequest": [
+    "exchange_index"
+   ],
+   "CreateSubaccountResponse": [
+    "subaccount_number"
    ],
    "ApplySubaccountTransferRequest": [
     "amount_cents",
@@ -298,76 +600,473 @@
     "from_subaccount",
     "to_subaccount"
    ],
-   "AssociatedEvent": [
-    "active_quoters",
-    "is_yes_only",
-    "size_max",
-    "size_min",
-    "ticker"
+   "GetSubaccountBalancesResponse": [
+    "subaccount_balances"
    ],
-   "AttachedEventContractExitTrigger": [
-    "slippage",
-    "stop_loss_price",
-    "stop_loss_slippage",
-    "take_profit_price",
-    "take_profit_slippage"
+   "SubaccountBalance": [
+    "balance",
+    "exchange_index",
+    "subaccount_number",
+    "updated_ts"
    ],
-   "BatchCancelOrdersIndividualResponse": [
-    "error",
-    "order",
+   "GetSubaccountTransfersResponse": [
+    "cursor",
+    "transfers"
+   ],
+   "SubaccountTransfer": [
+    "amount_cents",
+    "created_ts",
+    "exchange_index",
+    "from_subaccount",
+    "to_subaccount",
+    "transfer_id"
+   ],
+   "UpdateSubaccountNettingRequest": [
+    "enabled",
+    "subaccount_number"
+   ],
+   "GetSubaccountNettingResponse": [
+    "netting_configs"
+   ],
+   "SubaccountNettingConfig": [
+    "enabled",
+    "exchange_index",
+    "subaccount_number"
+   ],
+   "GetCreditHistoryResponse": [
+    "credits",
+    "cursor"
+   ],
+   "CreditHistory": [
+    "amount_dollars",
+    "created_time",
+    "credit_id",
+    "reason",
+    "status",
+    "type"
+   ],
+   "GetSettlementsResponse": [
+    "cursor",
+    "settlements"
+   ],
+   "Settlement": [
+    "event_ticker",
+    "exchange_index",
+    "fee_cost",
+    "market_result",
+    "no_count_fp",
+    "no_total_cost_dollars",
+    "revenue",
+    "revenue_dollars",
+    "settled_time",
+    "ticker",
+    "value",
+    "value_dollars",
+    "yes_count_fp",
+    "yes_total_cost_dollars"
+   ],
+   "GetPortfolioRestingOrderTotalValueResponse": [
+    "resting_order_value_breakdown",
+    "total_resting_order_value",
+    "total_resting_order_value_dollars"
+   ],
+   "GetDepositsResponse": [
+    "cursor",
+    "deposits"
+   ],
+   "Deposit": [
+    "amount_cents",
+    "created_ts",
+    "fee_cents",
+    "finalized_ts",
+    "id",
+    "status",
+    "type"
+   ],
+   "GetWithdrawalsResponse": [
+    "cursor",
+    "withdrawals"
+   ],
+   "Withdrawal": [
+    "amount_cents",
+    "created_ts",
+    "fee_cents",
+    "finalized_ts",
+    "id",
+    "status",
+    "type"
+   ],
+   "Order": [
+    "action",
+    "book_side",
+    "cancel_order_on_pause",
+    "client_order_id",
+    "created_time",
+    "exchange_index",
+    "expiration_time",
+    "fill_count_fp",
+    "initial_count_fp",
+    "last_update_time",
+    "maker_fees_dollars",
+    "maker_fill_cost_dollars",
+    "no_price_dollars",
+    "order_group_id",
     "order_id",
-    "reduced_by_fp"
+    "outcome_side",
+    "remaining_count_fp",
+    "self_trade_prevention_type",
+    "side",
+    "status",
+    "subaccount_number",
+    "taker_fees_dollars",
+    "taker_fill_cost_dollars",
+    "ticker",
+    "type",
+    "user_id",
+    "yes_price_dollars"
    ],
-   "BatchCancelOrdersRequest": [
-    "ids",
+   "Milestone": [
+    "category",
+    "details",
+    "end_date",
+    "id",
+    "last_updated_ts",
+    "notification_message",
+    "primary_event_tickers",
+    "related_event_tickers",
+    "source_id",
+    "source_ids",
+    "start_date",
+    "title",
+    "type"
+   ],
+   "GetMilestoneResponse": [
+    "milestone"
+   ],
+   "GetMilestonesResponse": [
+    "cursor",
+    "milestones"
+   ],
+   "GetOrdersResponse": [
+    "cursor",
     "orders"
    ],
-   "BatchCancelOrdersRequestOrder": [
-    "exchange_index",
+   "GetOrderQueuePositionResponse": [
+    "queue_position_fp"
+   ],
+   "OrderQueuePosition": [
     "market_ticker",
     "order_id",
+    "queue_position_fp"
+   ],
+   "GetOrderQueuePositionsResponse": [
+    "queue_positions"
+   ],
+   "MarketPosition": [
+    "exchange_index",
+    "fees_paid_dollars",
+    "last_updated_ts",
+    "market_exposure_dollars",
+    "netting_enabled",
+    "position_fp",
+    "realized_pnl_dollars",
+    "ticker",
+    "total_traded_dollars"
+   ],
+   "EventPosition": [
+    "event_exposure_dollars",
+    "event_ticker",
+    "fees_paid_dollars",
+    "realized_pnl_dollars",
+    "total_cost_dollars",
+    "total_cost_shares_fp"
+   ],
+   "GetPositionsResponse": [
+    "cursor",
+    "event_positions",
+    "market_positions"
+   ],
+   "Trade": [
+    "count_fp",
+    "created_time",
+    "is_block_trade",
+    "no_price_dollars",
+    "taker_book_side",
+    "taker_outcome_side",
+    "taker_side",
+    "ticker",
+    "trade_id",
+    "yes_price_dollars"
+   ],
+   "GetIncentiveProgramsResponse": [
+    "incentive_programs",
+    "next_cursor"
+   ],
+   "IncentiveProgram": [
+    "discount_factor_bps",
+    "end_date",
+    "event_ticker",
+    "id",
+    "incentive_description",
+    "incentive_type",
+    "market_id",
+    "market_ticker",
+    "max_reward_per_account",
+    "paid_out",
+    "period_reward",
+    "series_ticker",
+    "start_date",
+    "target_size_fp"
+   ],
+   "GetIncentiveSchedulesResponse": [
+    "schedules"
+   ],
+   "GetDlpProgramsResponse": [
+    "bidding_periods",
+    "incentivized_series"
+   ],
+   "DlpBiddingProgram": [
+    "category",
+    "closes_ts",
+    "id",
+    "period_end",
+    "period_start",
+    "series_tickers",
+    "target_dlps",
+    "title"
+   ],
+   "DlpIncentivizedProgram": [
+    "category",
+    "id",
+    "period_end",
+    "period_start",
+    "selected_dlps",
+    "series_tickers",
+    "title"
+   ],
+   "IncentiveSchedule": [
+    "all_markets",
+    "description",
+    "discount_factor_bps",
+    "ends",
+    "event_ticker",
+    "event_title",
+    "incentive_type",
+    "posted_ts",
+    "reward",
+    "series_category",
+    "series_ticker",
+    "series_title",
+    "source",
+    "target_size_fp",
+    "updated_ts",
+    "window_days"
+   ],
+   "GetTradesResponse": [
+    "cursor",
+    "trades"
+   ],
+   "Fill": [
+    "action",
+    "book_side",
+    "count_fp",
+    "created_time",
+    "exchange_index",
+    "fee_cost",
+    "fill_id",
+    "is_taker",
+    "market_ticker",
+    "no_price_dollars",
+    "order_id",
+    "outcome_side",
+    "side",
+    "subaccount_number",
+    "ticker",
+    "trade_id",
+    "ts",
+    "yes_price_dollars"
+   ],
+   "FcmFill": [
+    "count_fp",
+    "created_time",
+    "exchange_index",
+    "fill_id",
+    "maker_fee_cost",
+    "maker_order_id",
+    "maker_subtrader_id",
+    "taker_fee_cost",
+    "taker_order_id",
+    "taker_outcome_side",
+    "taker_subtrader_id",
+    "ticker",
+    "yes_price_dollars"
+   ],
+   "GetFillsResponse": [
+    "cursor",
+    "fills"
+   ],
+   "GetFcmFillsResponse": [
+    "cursor",
+    "fills"
+   ],
+   "StructuredTarget": [
+    "details",
+    "id",
+    "last_updated_ts",
+    "name",
+    "source_id",
+    "source_ids",
+    "type"
+   ],
+   "GetStructuredTargetsResponse": [
+    "cursor",
+    "structured_targets"
+   ],
+   "GetStructuredTargetResponse": [
+    "structured_target"
+   ],
+   "FCMSubtrader": [
+    "exchange_indices",
+    "fcm_trading_blocked",
+    "propagation_pending",
+    "subtrader_id",
+    "trading_blocked"
+   ],
+   "ListFCMSubtradersResponse": [
+    "subtraders"
+   ],
+   "CreateFCMSubtraderRequest": [
+    "subtrader_suffix"
+   ],
+   "CreateFCMSubtraderResponse": [
+    "subtrader_id"
+   ],
+   "CreateFCMPositionTransferRequest": [
+    "market_ticker",
+    "position_centicount",
+    "price_centicents",
+    "source_subtrader_id",
+    "target_subtrader_id"
+   ],
+   "CreateFCMPositionTransferResponse": [
+    "position_transfer_id"
+   ],
+   "GetFCMEventContractDailyCapResponse": [
+    "cap_date",
+    "executed_utilization",
+    "limit",
+    "pending_order_utilization",
+    "resting_order_utilization",
+    "subtrader_id"
+   ],
+   "UpdateFCMEventContractDailyCapRequest": [
+    "limit",
+    "subtrader_id"
+   ],
+   "GetFCMSubtraderBlockedCategoriesResponse": [
+    "categories"
+   ],
+   "UpdateFCMSubtraderBlockedCategoriesRequest": [
+    "blocked",
+    "category",
+    "subtrader_id"
+   ],
+   "UpdateFCMSubtraderBlockedCategoriesResponse": [
+    "categories"
+   ],
+   "TargetBalanceAllocation": [
+    "exchange_index",
+    "percent"
+   ],
+   "TargetBalanceAllocationInput": [
+    "exchange_index",
+    "percent"
+   ],
+   "GetTargetBalanceAllocationResponse": [
+    "allocations",
+    "resting_margin_reservation"
+   ],
+   "SetTargetBalanceAllocationRequest": [
+    "allocations",
+    "resting_margin_reservation"
+   ],
+   "IntraExchangeInstanceTransferRequest": [
+    "amount",
+    "client_transfer_id",
+    "destination",
+    "destination_exchange_shard",
+    "destination_subaccount",
+    "source",
+    "source_exchange_shard",
+    "source_subaccount"
+   ],
+   "IntraExchangeInstanceTransferResponse": [
+    "transfer_id"
+   ],
+   "IntraExchangeInstanceTransfer": [
+    "amount",
+    "client_transfer_id",
+    "created_ts",
+    "destination",
+    "destination_exchange_shard",
+    "source",
+    "source_exchange_shard",
+    "status",
+    "transfer_id"
+   ],
+   "GetIntraExchangeInstanceTransfersResponse": [
+    "cursor",
+    "transfers"
+   ],
+   "GetIntraExchangeInstanceTransferResponse": [
+    "transfer"
+   ],
+   "OrderGroup": [
+    "contracts_limit_fp",
+    "exchange_index",
+    "id",
+    "is_auto_cancel_enabled"
+   ],
+   "GetOrderGroupsResponse": [
+    "order_groups"
+   ],
+   "GetOrderGroupResponse": [
+    "contracts_limit_fp",
+    "exchange_index",
+    "is_auto_cancel_enabled",
+    "orders"
+   ],
+   "CreateOrderGroupRequest": [
+    "contracts_limit",
+    "contracts_limit_fp",
+    "exchange_index",
     "subaccount"
    ],
-   "BatchCancelOrdersResponse": [
-    "orders"
+   "UpdateOrderGroupLimitRequest": [
+    "contracts_limit",
+    "contracts_limit_fp"
    ],
-   "BatchCancelOrdersV2Request": [
-    "orders"
+   "OrderGroupMultiplier": [
+    "exchange_index",
+    "last_updated_ts",
+    "market_ticker",
+    "multiplier",
+    "subaccount_number"
    ],
-   "BatchCancelOrdersV2Response": [
-    "orders"
+   "GetOrderGroupMultipliersResponse": [
+    "order_group_multipliers"
    ],
-   "BatchCreateOrdersIndividualResponse": [
-    "client_order_id",
-    "error",
-    "order"
+   "UpdateOrderGroupMultiplierRequest": [
+    "market_ticker",
+    "multiplier"
    ],
-   "BatchCreateOrdersRequest": [
-    "orders"
+   "CreateOrderGroupResponse": [
+    "exchange_index",
+    "order_group_id",
+    "subaccount"
    ],
-   "BatchCreateOrdersResponse": [
-    "orders"
-   ],
-   "BatchCreateOrdersV2Request": [
-    "orders"
-   ],
-   "BatchCreateOrdersV2Response": [
-    "orders"
-   ],
-   "BatchGetMarketCandlesticksResponse": [
-    "markets"
-   ],
-   "BidAskDistribution": [
-    "close_dollars",
-    "high_dollars",
-    "low_dollars",
-    "open_dollars"
-   ],
-   "BidAskDistributionHistorical": [
-    "close",
-    "high",
-    "low",
-    "open"
+   "GetCommunicationsIDResponse": [
+    "communications_id"
    ],
    "BlockTradeProposal": [
     "buyer_accepted",
@@ -392,120 +1091,258 @@
     "status",
     "updated_ts"
    ],
-   "BucketLimit": [
-    "bucket_capacity",
-    "refill_rate"
+   "GetBlockTradeProposalsResponse": [
+    "block_trade_proposals",
+    "cursor"
    ],
-   "CancelOrderV2Response": [
-    "client_order_id",
-    "order_id",
-    "reduced_by",
-    "ts_ms"
-   ],
-   "Concert": [
-    "city",
-    "country",
-    "headliner",
-    "jambase_event_id",
-    "latitude",
-    "lineup",
-    "longitude",
-    "markets",
-    "name",
-    "region",
-    "scheduled_date",
-    "start_time",
-    "timezone",
-    "url",
-    "venue_name"
-   ],
-   "ConcertMarket": [
-    "cover",
-    "event_ticker",
-    "market_ticker"
-   ],
-   "ConcertMetro": [
-    "id",
-    "latitude",
-    "longitude",
-    "name",
-    "upcoming_shows"
-   ],
-   "CreateApiKeyRequest": [
-    "fcm_subtrader_id",
-    "name",
-    "public_key",
-    "scopes",
-    "subaccount"
-   ],
-   "CreateApiKeyResponse": [
-    "api_key_id",
-    "warning"
-   ],
-   "CreateConcertCancellationMarketRequest": [
-    "cover",
-    "jambase_event_id",
-    "scheduled_date"
-   ],
-   "CreateConcertCancellationMarketResponse": [
-    "cover",
-    "created",
-    "event_ticker",
-    "market_ticker"
-   ],
-   "CreateFCMPositionTransferRequest": [
+   "ProposeBlockTradeRequest": [
+    "buyer_subaccount",
+    "buyer_subtrader_id",
+    "buyer_user_id",
+    "centicount",
+    "expiration_ts",
+    "maker_side",
     "market_ticker",
-    "position_centicount",
-    "price_centicents",
-    "source_subtrader_id",
-    "target_subtrader_id"
+    "price_centi_cents",
+    "seller_subaccount",
+    "seller_subtrader_id",
+    "seller_user_id"
    ],
-   "CreateFCMPositionTransferResponse": [
-    "position_transfer_id"
+   "ProposeBlockTradeResponse": [
+    "block_trade_proposal_id"
    ],
-   "CreateFCMSubtraderRequest": [
-    "subtrader_suffix"
-   ],
-   "CreateFCMSubtraderResponse": [
+   "AcceptBlockTradeProposalRequest": [
+    "subaccount",
     "subtrader_id"
    ],
-   "CreateFlightDisruptionMarketRequest": [
-    "arrival_airport",
-    "carrier",
-    "cover",
-    "delay_basis",
-    "delay_minutes",
-    "departure_airport",
-    "flight_number",
-    "scheduled_date"
+   "RFQ": [
+    "allowed_leg_misses",
+    "cancellation_reason",
+    "cancelled_ts",
+    "contracts_fp",
+    "created_ts",
+    "creator_id",
+    "creator_subaccount",
+    "creator_user_id",
+    "id",
+    "market_ticker",
+    "mve_collection_ticker",
+    "mve_selected_legs",
+    "rest_remainder",
+    "rfq_batch_id",
+    "status",
+    "target_cost_dollars",
+    "target_cost_excludes_fees",
+    "updated_ts"
    ],
-   "CreateFlightDisruptionMarketResponse": [
-    "cover",
-    "created",
-    "delay_basis",
-    "delay_minutes",
-    "event_ticker",
-    "market_ticker"
+   "GetRFQsResponse": [
+    "cursor",
+    "rfqs"
    ],
-   "CreateMarketInMultivariateEventCollectionRequest": [
+   "GetRFQResponse": [
+    "rfq"
+   ],
+   "CreateRFQRequest": [
+    "contracts",
+    "contracts_fp",
+    "market_ticker",
+    "obscure_creator_id",
+    "replace_existing",
+    "rest_remainder",
+    "subaccount",
+    "subtrader_id",
+    "target_cost_centi_cents",
+    "target_cost_dollars",
+    "target_cost_excludes_fees"
+   ],
+   "CreateRFQResponse": [
+    "id"
+   ],
+   "Quote": [
+    "accepted_side",
+    "accepted_ts",
+    "cancellation_reason",
+    "cancelled_ts",
+    "confirmed_ts",
+    "contracts_fp",
+    "created_ts",
+    "creator_id",
+    "creator_order_id",
+    "creator_subaccount",
+    "creator_user_id",
+    "executed_ts",
+    "id",
+    "market_ticker",
+    "no_bid_dollars",
+    "no_contracts_fp",
+    "post_only",
+    "rest_remainder",
+    "rfq_creator_id",
+    "rfq_creator_order_id",
+    "rfq_creator_subaccount",
+    "rfq_creator_user_id",
+    "rfq_id",
+    "rfq_target_cost_dollars",
+    "status",
+    "target_cost_excludes_fees",
+    "updated_ts",
+    "yes_bid_dollars",
+    "yes_contracts_fp"
+   ],
+   "GetQuotesResponse": [
+    "cursor",
+    "quotes"
+   ],
+   "GetQuoteResponse": [
+    "quote"
+   ],
+   "GetQuoteStatsResponse": [
+    "batch",
+    "last_burst_started_ts",
+    "single"
+   ],
+   "QuoteCounts": [
+    "accepted_count",
+    "confirmed_count",
+    "penalized_count"
+   ],
+   "CreateQuoteRequest": [
+    "allowed_leg_misses",
+    "no_bid",
+    "post_only",
+    "rest_remainder",
+    "rfq_id",
+    "subaccount",
+    "yes_bid"
+   ],
+   "CreateQuoteResponse": [
+    "id"
+   ],
+   "AcceptQuoteRequest": [
+    "accepted_side"
+   ],
+   "RFQBatch": [
+    "accepted_ts",
+    "client_batch_id",
+    "close_reason",
+    "closed_ts",
+    "created_ts",
+    "creator_id",
+    "creator_subaccount",
+    "creator_user_id",
+    "id",
+    "rfqs",
+    "status",
+    "updated_ts"
+   ],
+   "GetRFQBatchResponse": [
+    "rfq_batch"
+   ],
+   "GetRFQBatchesResponse": [
+    "cursor",
+    "rfq_batches"
+   ],
+   "CreateRFQBatchChild": [
+    "contracts_fp",
+    "market_ticker",
     "selected_markets",
-    "with_market_payload"
+    "target_cost_dollars"
    ],
-   "CreateMarketInMultivariateEventCollectionResponse": [
-    "event_ticker",
-    "market",
-    "market_ticker"
+   "CreateRFQBatchRequest": [
+    "children",
+    "client_batch_id",
+    "contracts_fp",
+    "mve_collection_ticker",
+    "obscure_creator_id",
+    "replace_existing",
+    "rest_remainder",
+    "subaccount",
+    "subtrader_id",
+    "target_cost_dollars",
+    "target_cost_excludes_fees"
    ],
-   "CreateOrderGroupRequest": [
-    "contracts_limit",
-    "contracts_limit_fp",
-    "exchange_index",
+   "CreateRFQBatchResponse": [
+    "rfq_batch"
+   ],
+   "RFQBatchQuote": [
+    "accepted_side",
+    "accepted_ts",
+    "confirmed_ts",
+    "created_ts",
+    "creator_id",
+    "creator_subaccount",
+    "creator_user_id",
+    "id",
+    "post_only",
+    "quotes",
+    "rest_remainder",
+    "rfq_batch_id",
+    "rfq_creator_id",
+    "rfq_creator_subaccount",
+    "rfq_creator_user_id",
+    "status",
+    "updated_ts"
+   ],
+   "GetRFQBatchQuotesResponse": [
+    "batch_quotes"
+   ],
+   "RFQBatchQuoteEntry": [
+    "no_bid",
+    "rfq_id",
+    "yes_bid"
+   ],
+   "CreateRFQBatchQuoteRequest": [
+    "allowed_leg_misses",
+    "post_only",
+    "quotes",
+    "rest_remainder",
     "subaccount"
    ],
-   "CreateOrderGroupResponse": [
-    "exchange_index",
-    "order_group_id",
-    "subaccount"
+   "CreateRFQBatchQuoteResponse": [
+    "id"
+   ],
+   "RFQBatchBestQuote": [
+    "market_ticker",
+    "no_bid_dollars",
+    "no_contracts_offered_fp",
+    "rfq_id",
+    "yes_bid_dollars",
+    "yes_contracts_offered_fp"
+   ],
+   "RFQBatchBestQuotes": [
+    "no_complete",
+    "rfq_batch_id",
+    "rfqs",
+    "status",
+    "updated_ts",
+    "version",
+    "yes_complete"
+   ],
+   "GetRFQBatchBestQuotesResponse": [
+    "best_quotes"
+   ],
+   "RFQBatchAcceptLimit": [
+    "bid_dollars",
+    "rfq_id"
+   ],
+   "AcceptRFQBatchRequest": [
+    "accepted_side",
+    "client_order_id",
+    "min_bids"
+   ],
+   "AcceptRFQBatchResponse": [
+    "accepted_side",
+    "quotes"
+   ],
+   "GetOrderResponse": [
+    "order"
+   ],
+   "AttachedEventContractExitTrigger": [
+    "slippage",
+    "stop_loss_price",
+    "stop_loss_slippage",
+    "take_profit_price",
+    "take_profit_slippage"
    ],
    "CreateOrderRequest": [
     "action",
@@ -533,6 +1370,55 @@
    "CreateOrderResponse": [
     "order"
    ],
+   "BatchCreateOrdersRequest": [
+    "orders"
+   ],
+   "BatchCreateOrdersResponse": [
+    "orders"
+   ],
+   "BatchCreateOrdersIndividualResponse": [
+    "client_order_id",
+    "error",
+    "order"
+   ],
+   "BatchCancelOrdersRequest": [
+    "ids",
+    "orders"
+   ],
+   "BatchCancelOrdersRequestOrder": [
+    "exchange_index",
+    "market_ticker",
+    "order_id",
+    "subaccount"
+   ],
+   "BatchCancelOrdersResponse": [
+    "orders"
+   ],
+   "BatchCancelOrdersIndividualResponse": [
+    "error",
+    "order",
+    "order_id",
+    "reduced_by_fp"
+   ],
+   "AmendOrderRequest": [
+    "action",
+    "client_order_id",
+    "count",
+    "count_fp",
+    "exchange_index",
+    "no_price",
+    "no_price_dollars",
+    "side",
+    "subaccount",
+    "ticker",
+    "updated_client_order_id",
+    "yes_price",
+    "yes_price_dollars"
+   ],
+   "AmendOrderResponse": [
+    "old_order",
+    "order"
+   ],
    "CreateOrderV2Request": [
     "cancel_order_on_pause",
     "client_order_id",
@@ -558,71 +1444,102 @@
     "remaining_count",
     "ts_ms"
    ],
-   "CreateQuoteRequest": [
-    "allowed_leg_misses",
-    "no_bid",
-    "post_only",
-    "rest_remainder",
-    "rfq_id",
-    "subaccount",
-    "yes_bid"
+   "CancelOrderV2Response": [
+    "client_order_id",
+    "order_id",
+    "reduced_by",
+    "ts_ms"
    ],
-   "CreateQuoteResponse": [
-    "id"
-   ],
-   "CreateRFQBatchChild": [
-    "contracts_fp",
+   "DecreaseOrderV2Request": [
+    "exchange_index",
     "market_ticker",
+    "reduce_by",
+    "reduce_to"
+   ],
+   "DecreaseOrderV2Response": [
+    "client_order_id",
+    "order_id",
+    "remaining_count",
+    "ts_ms"
+   ],
+   "AmendOrderV2Request": [
+    "client_order_id",
+    "count",
+    "exchange_index",
+    "expiration_time",
+    "price",
+    "side",
+    "ticker",
+    "updated_client_order_id"
+   ],
+   "AmendOrderV2Response": [
+    "average_fee_paid",
+    "average_fill_price",
+    "client_order_id",
+    "fill_count",
+    "order_id",
+    "remaining_count",
+    "ts_ms"
+   ],
+   "BatchCreateOrdersV2Request": [
+    "orders"
+   ],
+   "BatchCreateOrdersV2Response": [
+    "orders"
+   ],
+   "BatchCancelOrdersV2Request": [
+    "orders"
+   ],
+   "BatchCancelOrdersV2Response": [
+    "orders"
+   ],
+   "AssociatedEvent": [
+    "active_quoters",
+    "is_yes_only",
+    "size_max",
+    "size_min",
+    "ticker"
+   ],
+   "MultivariateEventCollection": [
+    "allowed_leg_misses",
+    "associated_event_tickers",
+    "associated_events",
+    "close_date",
+    "collection_ticker",
+    "description",
+    "exchange_index",
+    "functional_description",
+    "is_all_yes",
+    "is_ordered",
+    "is_single_market_per_event",
+    "open_date",
+    "price_level_structure",
+    "price_ranges",
+    "series_ticker",
+    "size_max",
+    "size_min",
+    "title"
+   ],
+   "GetMultivariateEventCollectionResponse": [
+    "multivariate_contract"
+   ],
+   "GetMultivariateEventCollectionsResponse": [
+    "cursor",
+    "multivariate_contracts"
+   ],
+   "TickerPair": [
+    "event_ticker",
+    "market_ticker",
+    "side"
+   ],
+   "CreateMarketInMultivariateEventCollectionRequest": [
     "selected_markets",
-    "target_cost_dollars"
+    "with_market_payload"
    ],
-   "CreateRFQBatchQuoteRequest": [
-    "allowed_leg_misses",
-    "post_only",
-    "quotes",
-    "rest_remainder",
-    "subaccount"
-   ],
-   "CreateRFQBatchQuoteResponse": [
-    "id"
-   ],
-   "CreateRFQBatchRequest": [
-    "children",
-    "client_batch_id",
-    "contracts_fp",
-    "mve_collection_ticker",
-    "obscure_creator_id",
-    "replace_existing",
-    "rest_remainder",
-    "subaccount",
-    "subtrader_id",
-    "target_cost_dollars",
-    "target_cost_excludes_fees"
-   ],
-   "CreateRFQBatchResponse": [
-    "rfq_batch"
-   ],
-   "CreateRFQRequest": [
-    "contracts",
-    "contracts_fp",
-    "market_ticker",
-    "obscure_creator_id",
-    "replace_existing",
-    "rest_remainder",
-    "subaccount",
-    "subtrader_id",
-    "target_cost_centi_cents",
-    "target_cost_dollars",
-    "target_cost_excludes_fees"
-   ],
-   "CreateRFQResponse": [
-    "id"
-   ],
-   "CreateSubaccountRequest": [
-    "exchange_index"
-   ],
-   "CreateSubaccountResponse": [
-    "subaccount_number"
+   "CreateMarketInMultivariateEventCollectionResponse": [
+    "event_ticker",
+    "market",
+    "market_ticker"
    ],
    "CreateWeatherPointMarketRequest": [
     "cap_value",
@@ -644,186 +1561,111 @@
     "longitude",
     "market_ticker"
    ],
-   "CreditHistory": [
-    "amount_dollars",
-    "created_time",
-    "credit_id",
-    "reason",
-    "status",
-    "type"
+   "WeatherPointDomain": [
+    "east",
+    "name",
+    "north",
+    "south",
+    "west"
    ],
-   "DailySchedule": [
-    "close_time",
-    "open_time"
+   "WeatherPointVariableAvailability": [
+    "domains",
+    "variable"
    ],
-   "DecreaseOrderV2Request": [
-    "exchange_index",
-    "market_ticker",
-    "reduce_by",
-    "reduce_to"
+   "GetWeatherPointAvailabilityResponse": [
+    "domains",
+    "enabled",
+    "max_window_days",
+    "max_window_hours",
+    "variables"
    ],
-   "DecreaseOrderV2Response": [
-    "client_order_id",
-    "order_id",
-    "remaining_count",
-    "ts_ms"
+   "CreateConcertCancellationMarketRequest": [
+    "cover",
+    "jambase_event_id",
+    "scheduled_date"
    ],
-   "Deposit": [
-    "amount_cents",
-    "created_ts",
-    "fee_cents",
-    "finalized_ts",
-    "id",
-    "status",
-    "type"
-   ],
-   "DlpBiddingProgram": [
-    "category",
-    "closes_ts",
-    "id",
-    "period_end",
-    "period_start",
-    "series_tickers",
-    "target_dlps",
-    "title"
-   ],
-   "DlpIncentivizedProgram": [
-    "category",
-    "id",
-    "period_end",
-    "period_start",
-    "selected_dlps",
-    "series_tickers",
-    "title"
-   ],
-   "EndpointTokenCost": [
-    "cost",
-    "method",
-    "path"
-   ],
-   "ErrorResponse": [
-    "code",
-    "details",
-    "message"
-   ],
-   "EventContractExitSlippage": [
-    "unit",
-    "value"
-   ],
-   "EventContractExitTrigger": [
-    "created_time",
-    "id",
-    "kind",
-    "side",
-    "slippage",
-    "status",
-    "status_reason",
-    "stop_loss_price",
-    "stop_loss_slippage",
-    "subaccount_number",
-    "take_profit_price",
-    "take_profit_slippage",
-    "ticker",
-    "triggered_leg",
-    "triggered_order_id",
-    "updated_time"
-   ],
-   "EventData": [
-    "category",
-    "collateral_return_type",
+   "CreateConcertCancellationMarketResponse": [
+    "cover",
+    "created",
     "event_ticker",
-    "exchange_index",
-    "fee_multiplier_override",
-    "fee_type_override",
-    "last_updated_ts",
+    "market_ticker"
+   ],
+   "ConcertMetro": [
+    "id",
+    "latitude",
+    "longitude",
+    "name",
+    "upcoming_shows"
+   ],
+   "GetConcertCancellationAvailabilityResponse": [
+    "covers",
+    "enabled",
+    "max_days_ahead",
+    "metros"
+   ],
+   "ConcertMarket": [
+    "cover",
+    "event_ticker",
+    "market_ticker"
+   ],
+   "Concert": [
+    "city",
+    "country",
+    "headliner",
+    "jambase_event_id",
+    "latitude",
+    "lineup",
+    "longitude",
     "markets",
-    "mutually_exclusive",
-    "product_metadata",
-    "series_ticker",
-    "settlement_sources",
-    "strike_date",
-    "strike_period",
-    "sub_title",
-    "title"
+    "name",
+    "region",
+    "scheduled_date",
+    "start_time",
+    "timezone",
+    "url",
+    "venue_name"
    ],
-   "EventFeeChange": [
+   "GetConcertsResponse": [
+    "concerts",
+    "page",
+    "total_pages"
+   ],
+   "SearchConcertsResponse": [
+    "concerts"
+   ],
+   "CreateFlightDisruptionMarketRequest": [
+    "arrival_airport",
+    "carrier",
+    "cover",
+    "delay_basis",
+    "delay_minutes",
+    "departure_airport",
+    "flight_number",
+    "scheduled_date"
+   ],
+   "CreateFlightDisruptionMarketResponse": [
+    "cover",
+    "created",
+    "delay_basis",
+    "delay_minutes",
     "event_ticker",
-    "fee_multiplier_override",
-    "fee_type_override",
-    "id",
-    "scheduled_ts",
-    "series_ticker"
+    "market_ticker"
    ],
-   "EventLiveData": [
-    "default_range",
-    "details",
-    "is_historical",
-    "range_options",
-    "type"
+   "GetFlightDisruptionAvailabilityResponse": [
+    "covers",
+    "delay_bases",
+    "delay_step_minutes",
+    "departure_countries",
+    "enabled",
+    "max_days_ahead",
+    "max_delay_minutes",
+    "min_lead_minutes"
    ],
-   "EventPosition": [
-    "event_exposure_dollars",
+   "FlightCoverEvent": [
+    "cover",
     "event_ticker",
-    "fees_paid_dollars",
-    "realized_pnl_dollars",
-    "total_cost_dollars",
-    "total_cost_shares_fp"
-   ],
-   "ExchangeIndexStatus": [
-    "description",
-    "exchange_active",
-    "exchange_index",
-    "intra_exchange_transfers_active",
-    "trading_active"
-   ],
-   "ExchangeStatus": [
-    "exchange_active",
-    "exchange_estimated_resume_time",
-    "exchange_index_statuses",
-    "intra_exchange_transfers_active",
-    "trading_active"
-   ],
-   "FCMSubtrader": [
-    "exchange_indices",
-    "fcm_trading_blocked",
-    "propagation_pending",
-    "subtrader_id",
-    "trading_blocked"
-   ],
-   "FcmFill": [
-    "count_fp",
-    "created_time",
-    "exchange_index",
-    "fill_id",
-    "maker_fee_cost",
-    "maker_order_id",
-    "maker_subtrader_id",
-    "taker_fee_cost",
-    "taker_order_id",
-    "taker_outcome_side",
-    "taker_subtrader_id",
-    "ticker",
-    "yes_price_dollars"
-   ],
-   "Fill": [
-    "action",
-    "book_side",
-    "count_fp",
-    "created_time",
-    "exchange_index",
-    "fee_cost",
-    "fill_id",
-    "is_taker",
     "market_ticker",
-    "no_price_dollars",
-    "order_id",
-    "outcome_side",
-    "side",
-    "subaccount_number",
-    "ticker",
-    "trade_id",
-    "ts",
-    "yes_price_dollars"
+    "series_ticker"
    ],
    "Flight": [
     "airline_name",
@@ -848,100 +1690,52 @@
     "scheduled_departure",
     "settle_after"
    ],
-   "FlightCoverEvent": [
-    "cover",
-    "event_ticker",
-    "market_ticker",
-    "series_ticker"
+   "GetFlightsResponse": [
+    "flights"
    ],
-   "ForecastPercentilesPoint": [
-    "end_period_ts",
-    "event_ticker",
-    "percentile_points",
-    "period_interval"
+   "OrderbookCountFp": [
+    "no_dollars",
+    "yes_dollars"
    ],
-   "GenerateApiKeyRequest": [
-    "fcm_subtrader_id",
-    "key_type",
-    "name",
-    "scopes",
-    "subaccount"
+   "GetMarketOrderbooksResponse": [
+    "orderbooks"
    ],
-   "GenerateApiKeyResponse": [
-    "api_key_id",
-    "key_type",
-    "private_key",
-    "warning"
+   "MarketOrderbookFp": [
+    "orderbook_fp",
+    "ticker"
    ],
-   "GetAccountApiLimitsResponse": [
-    "grants",
-    "read",
-    "usage_tier",
-    "write"
+   "GetMarketOrderbookResponse": [
+    "orderbook_fp"
    ],
-   "GetAccountApiUsageLevelVolumeProgressResponse": [
-    "volume_progress"
-   ],
-   "GetAccountEndpointCostsResponse": [
-    "default_cost",
-    "endpoint_costs"
-   ],
-   "GetApiKeysResponse": [
-    "api_key_region_expiration_ts",
-    "api_keys"
-   ],
-   "GetBalanceResponse": [
-    "balance",
-    "balance_breakdown",
-    "balance_dollars",
-    "portfolio_value",
-    "portfolio_value_dollars",
-    "updated_ts"
-   ],
-   "GetBlockTradeProposalsResponse": [
-    "block_trade_proposals",
-    "cursor"
-   ],
-   "GetCommunicationsIDResponse": [
-    "communications_id"
-   ],
-   "GetConcertCancellationAvailabilityResponse": [
-    "covers",
-    "enabled",
-    "max_days_ahead",
-    "metros"
-   ],
-   "GetConcertsResponse": [
-    "concerts",
-    "page",
-    "total_pages"
-   ],
-   "GetCreditHistoryResponse": [
-    "credits",
-    "cursor"
-   ],
-   "GetDepositsResponse": [
+   "GetEventsResponse": [
     "cursor",
-    "deposits"
+    "events",
+    "milestones"
    ],
-   "GetDlpProgramsResponse": [
-    "bidding_periods",
-    "incentivized_series"
+   "GetMultivariateEventsResponse": [
+    "cursor",
+    "events"
    ],
-   "GetEventCandlesticksResponse": [
-    "adjusted_end_ts",
-    "market_candlesticks",
-    "market_tickers"
+   "EventFeeChange": [
+    "event_ticker",
+    "fee_multiplier_override",
+    "fee_type_override",
+    "id",
+    "scheduled_ts",
+    "series_ticker"
    ],
    "GetEventFeeChangesResponse": [
     "cursor",
     "event_fee_changes"
    ],
-   "GetEventForecastPercentilesHistoryResponse": [
-    "forecast_history"
+   "GetEventResponse": [
+    "event",
+    "markets"
    ],
-   "GetEventLiveDataResponse": [
-    "live_data"
+   "MarketMetadata": [
+    "color_code",
+    "image_url",
+    "market_ticker"
    ],
    "GetEventMetadataResponse": [
     "competition",
@@ -951,352 +1745,94 @@
     "market_details",
     "settlement_sources"
    ],
-   "GetEventResponse": [
-    "event",
-    "markets"
+   "GetEventForecastPercentilesHistoryResponse": [
+    "forecast_history"
    ],
-   "GetEventsResponse": [
-    "cursor",
-    "events",
-    "milestones"
+   "ForecastPercentilesPoint": [
+    "end_period_ts",
+    "event_ticker",
+    "percentile_points",
+    "period_interval"
    ],
-   "GetExchangeScheduleResponse": [
-    "schedule"
+   "PercentilePoint": [
+    "formatted_forecast",
+    "numerical_forecast",
+    "percentile",
+    "raw_numerical_forecast"
    ],
-   "GetFCMEventContractDailyCapResponse": [
-    "cap_date",
-    "executed_utilization",
-    "limit",
-    "pending_order_utilization",
-    "resting_order_utilization",
-    "subtrader_id"
+   "EventData": [
+    "category",
+    "collateral_return_type",
+    "event_ticker",
+    "exchange_index",
+    "fee_multiplier_override",
+    "fee_type_override",
+    "last_updated_ts",
+    "markets",
+    "mutually_exclusive",
+    "product_metadata",
+    "series_ticker",
+    "settlement_sources",
+    "strike_date",
+    "strike_period",
+    "sub_title",
+    "title"
    ],
-   "GetFCMSubtraderBlockedCategoriesResponse": [
-    "categories"
+   "Series": [
+    "additional_prohibitions",
+    "categories",
+    "category",
+    "contract_terms_url",
+    "contract_url",
+    "exchange_index",
+    "fee_multiplier",
+    "fee_type",
+    "frequency",
+    "last_updated_ts",
+    "product_metadata",
+    "settlement_sources",
+    "tags",
+    "ticker",
+    "title",
+    "volume_fp"
    ],
-   "GetFcmFillsResponse": [
-    "cursor",
-    "fills"
-   ],
-   "GetFillsResponse": [
-    "cursor",
-    "fills"
-   ],
-   "GetFiltersBySportsResponse": [
-    "filters_by_sports",
-    "sport_ordering"
-   ],
-   "GetFlightDisruptionAvailabilityResponse": [
-    "covers",
-    "delay_bases",
-    "delay_step_minutes",
-    "departure_countries",
-    "enabled",
-    "max_days_ahead",
-    "max_delay_minutes",
-    "min_lead_minutes"
-   ],
-   "GetFlightsResponse": [
-    "flights"
-   ],
-   "GetGameStatsResponse": [
-    "pbp"
-   ],
-   "GetHistoricalCutoffResponse": [
-    "market_positions_last_updated_ts",
-    "market_settled_ts",
-    "orders_updated_ts",
-    "trades_created_ts"
-   ],
-   "GetIncentiveProgramsResponse": [
-    "incentive_programs",
-    "next_cursor"
-   ],
-   "GetIncentiveSchedulesResponse": [
-    "schedules"
-   ],
-   "GetIntraExchangeInstanceTransferResponse": [
-    "transfer"
-   ],
-   "GetIntraExchangeInstanceTransfersResponse": [
-    "cursor",
-    "transfers"
-   ],
-   "GetLiveDataResponse": [
-    "live_data"
-   ],
-   "GetLiveDatasResponse": [
-    "live_datas"
-   ],
-   "GetMarketCandlesticksHistoricalResponse": [
-    "candlesticks",
-    "ticker"
-   ],
-   "GetMarketCandlesticksResponse": [
-    "candlesticks",
-    "ticker"
-   ],
-   "GetMarketIndexHistoryResponse": [
-    "end_ms",
+   "SeriesFeeChange": [
+    "fee_multiplier",
+    "fee_type",
     "id",
-    "interval",
-    "last_tick_ms",
-    "source",
-    "start_ms",
-    "status",
-    "timeseries"
+    "scheduled_ts",
+    "series_ticker"
    ],
-   "GetMarketIndexResponse": [
-    "end_ms",
-    "index",
-    "interval",
-    "last_tick_ms",
-    "source",
-    "start_ms",
-    "status",
-    "timeseries",
-    "value"
+   "GetSeriesResponse": [
+    "series"
    ],
-   "GetMarketIndexesResponse": [
-    "indexes"
+   "GetSeriesListResponse": [
+    "series"
    ],
-   "GetMarketOrderbookResponse": [
-    "orderbook_fp"
+   "GetSeriesFeeChangesResponse": [
+    "series_fee_change_arr"
    ],
-   "GetMarketOrderbooksResponse": [
-    "orderbooks"
-   ],
-   "GetMarketResponse": [
-    "market"
+   "SettlementSource": [
+    "name",
+    "url"
    ],
    "GetMarketsResponse": [
     "cursor",
     "markets"
    ],
-   "GetMilestoneResponse": [
-    "milestone"
+   "GetMarketResponse": [
+    "market"
    ],
-   "GetMilestonesResponse": [
-    "cursor",
-    "milestones"
-   ],
-   "GetMultivariateEventCollectionResponse": [
-    "multivariate_contract"
-   ],
-   "GetMultivariateEventCollectionsResponse": [
-    "cursor",
-    "multivariate_contracts"
-   ],
-   "GetMultivariateEventsResponse": [
-    "cursor",
-    "events"
-   ],
-   "GetOrderGroupMultipliersResponse": [
-    "order_group_multipliers"
-   ],
-   "GetOrderGroupResponse": [
-    "contracts_limit_fp",
-    "exchange_index",
-    "is_auto_cancel_enabled",
-    "orders"
-   ],
-   "GetOrderGroupsResponse": [
-    "order_groups"
-   ],
-   "GetOrderQueuePositionResponse": [
-    "queue_position_fp"
-   ],
-   "GetOrderQueuePositionsResponse": [
-    "queue_positions"
-   ],
-   "GetOrderResponse": [
-    "order"
-   ],
-   "GetOrdersResponse": [
-    "cursor",
-    "orders"
-   ],
-   "GetPortfolioRestingOrderTotalValueResponse": [
-    "resting_order_value_breakdown",
-    "total_resting_order_value",
-    "total_resting_order_value_dollars"
-   ],
-   "GetPositionsResponse": [
-    "cursor",
-    "event_positions",
-    "market_positions"
-   ],
-   "GetQuoteResponse": [
-    "quote"
-   ],
-   "GetQuoteStatsResponse": [
-    "batch",
-    "last_burst_started_ts",
-    "single"
-   ],
-   "GetQuotesResponse": [
-    "cursor",
-    "quotes"
-   ],
-   "GetRFQBatchBestQuotesResponse": [
-    "best_quotes"
-   ],
-   "GetRFQBatchQuotesResponse": [
-    "batch_quotes"
-   ],
-   "GetRFQBatchResponse": [
-    "rfq_batch"
-   ],
-   "GetRFQBatchesResponse": [
-    "cursor",
-    "rfq_batches"
-   ],
-   "GetRFQResponse": [
-    "rfq"
-   ],
-   "GetRFQsResponse": [
-    "cursor",
-    "rfqs"
-   ],
-   "GetSeriesFeeChangesResponse": [
-    "series_fee_change_arr"
-   ],
-   "GetSeriesListResponse": [
-    "series"
-   ],
-   "GetSeriesResponse": [
-    "series"
-   ],
-   "GetSettlementsResponse": [
-    "cursor",
-    "settlements"
-   ],
-   "GetStructuredTargetResponse": [
-    "structured_target"
-   ],
-   "GetStructuredTargetsResponse": [
-    "cursor",
-    "structured_targets"
-   ],
-   "GetSubaccountBalancesResponse": [
-    "subaccount_balances"
-   ],
-   "GetSubaccountNettingResponse": [
-    "netting_configs"
-   ],
-   "GetSubaccountTransfersResponse": [
-    "cursor",
-    "transfers"
-   ],
-   "GetTagsForSeriesCategoriesResponse": [
-    "tags_by_categories"
-   ],
-   "GetTargetBalanceAllocationResponse": [
-    "allocations",
-    "resting_margin_reservation"
-   ],
-   "GetTradesResponse": [
-    "cursor",
-    "trades"
-   ],
-   "GetUserDataTimestampResponse": [
-    "as_of_time"
-   ],
-   "GetWeatherIndexCalibrationsResponse": [
-    "calibrations",
-    "city",
-    "units"
-   ],
-   "GetWeatherIndexResponse": [
-    "city",
-    "config_version",
-    "timeseries",
-    "units"
-   ],
-   "GetWeatherPointAvailabilityResponse": [
-    "domains",
-    "enabled",
-    "max_window_days",
-    "max_window_hours",
-    "variables"
-   ],
-   "GetWithdrawalsResponse": [
-    "cursor",
-    "withdrawals"
-   ],
-   "IncentiveProgram": [
-    "discount_factor_bps",
-    "end_date",
+   "MveSelectedLeg": [
     "event_ticker",
-    "id",
-    "incentive_description",
-    "incentive_type",
-    "market_id",
     "market_ticker",
-    "max_reward_per_account",
-    "paid_out",
-    "period_reward",
-    "series_ticker",
-    "start_date",
-    "target_size_fp"
+    "side",
+    "yes_settlement_value_dollars"
    ],
-   "IncentiveSchedule": [
-    "all_markets",
-    "description",
-    "discount_factor_bps",
-    "ends",
-    "event_ticker",
-    "event_title",
-    "incentive_type",
-    "posted_ts",
-    "reward",
-    "series_category",
-    "series_ticker",
-    "series_title",
-    "source",
-    "target_size_fp",
-    "updated_ts",
-    "window_days"
-   ],
-   "IndexedBalance": [
-    "balance",
-    "exchange_index"
-   ],
-   "IntraExchangeInstanceTransfer": [
-    "amount",
-    "client_transfer_id",
-    "created_ts",
-    "destination",
-    "destination_exchange_shard",
-    "source",
-    "source_exchange_shard",
-    "status",
-    "transfer_id"
-   ],
-   "IntraExchangeInstanceTransferRequest": [
-    "amount",
-    "client_transfer_id",
-    "destination",
-    "destination_exchange_shard",
-    "destination_subaccount",
-    "source",
-    "source_exchange_shard",
-    "source_subaccount"
-   ],
-   "IntraExchangeInstanceTransferResponse": [
-    "transfer_id"
-   ],
-   "ListFCMSubtradersResponse": [
-    "subtraders"
-   ],
-   "LiveData": [
-    "details",
-    "milestone_id",
-    "type"
-   ],
-   "MaintenanceWindow": [
-    "end_datetime",
-    "start_datetime"
+   "PriceRange": [
+    "end",
+    "start",
+    "step"
    ],
    "Market": [
     "allowed_leg_misses",
@@ -1352,542 +1888,6 @@
     "yes_bid_dollars",
     "yes_bid_size_fp",
     "yes_sub_title"
-   ],
-   "MarketCandlestick": [
-    "end_period_ts",
-    "open_interest_fp",
-    "price",
-    "volume_fp",
-    "yes_ask",
-    "yes_bid"
-   ],
-   "MarketCandlestickHistorical": [
-    "end_period_ts",
-    "open_interest",
-    "price",
-    "volume",
-    "yes_ask",
-    "yes_bid"
-   ],
-   "MarketCandlesticksResponse": [
-    "candlesticks",
-    "market_ticker"
-   ],
-   "MarketIndex": [
-    "available",
-    "currency",
-    "family",
-    "gics_code",
-    "id",
-    "latest",
-    "name",
-    "sector",
-    "session",
-    "units"
-   ],
-   "MarketIndexLatest": [
-    "last_tick_ms",
-    "source",
-    "status",
-    "value"
-   ],
-   "MarketIndexSession": [
-    "calendar",
-    "close",
-    "days",
-    "open",
-    "timezone"
-   ],
-   "MarketIndexTimeseriesPoint": [
-    "t",
-    "v"
-   ],
-   "MarketMetadata": [
-    "color_code",
-    "image_url",
-    "market_ticker"
-   ],
-   "MarketOrderbookFp": [
-    "orderbook_fp",
-    "ticker"
-   ],
-   "MarketPosition": [
-    "exchange_index",
-    "fees_paid_dollars",
-    "last_updated_ts",
-    "market_exposure_dollars",
-    "netting_enabled",
-    "position_fp",
-    "realized_pnl_dollars",
-    "ticker",
-    "total_traded_dollars"
-   ],
-   "Milestone": [
-    "category",
-    "details",
-    "end_date",
-    "id",
-    "last_updated_ts",
-    "notification_message",
-    "primary_event_tickers",
-    "related_event_tickers",
-    "source_id",
-    "source_ids",
-    "start_date",
-    "title",
-    "type"
-   ],
-   "MultivariateEventCollection": [
-    "allowed_leg_misses",
-    "associated_event_tickers",
-    "associated_events",
-    "close_date",
-    "collection_ticker",
-    "description",
-    "exchange_index",
-    "functional_description",
-    "is_all_yes",
-    "is_ordered",
-    "is_single_market_per_event",
-    "open_date",
-    "price_level_structure",
-    "price_ranges",
-    "series_ticker",
-    "size_max",
-    "size_min",
-    "title"
-   ],
-   "MveSelectedLeg": [
-    "event_ticker",
-    "market_ticker",
-    "side",
-    "yes_settlement_value_dollars"
-   ],
-   "Order": [
-    "action",
-    "book_side",
-    "cancel_order_on_pause",
-    "client_order_id",
-    "created_time",
-    "exchange_index",
-    "expiration_time",
-    "fill_count_fp",
-    "initial_count_fp",
-    "last_update_time",
-    "maker_fees_dollars",
-    "maker_fill_cost_dollars",
-    "no_price_dollars",
-    "order_group_id",
-    "order_id",
-    "outcome_side",
-    "remaining_count_fp",
-    "self_trade_prevention_type",
-    "side",
-    "status",
-    "subaccount_number",
-    "taker_fees_dollars",
-    "taker_fill_cost_dollars",
-    "ticker",
-    "type",
-    "user_id",
-    "yes_price_dollars"
-   ],
-   "OrderGroup": [
-    "contracts_limit_fp",
-    "exchange_index",
-    "id",
-    "is_auto_cancel_enabled"
-   ],
-   "OrderGroupMultiplier": [
-    "exchange_index",
-    "last_updated_ts",
-    "market_ticker",
-    "multiplier",
-    "subaccount_number"
-   ],
-   "OrderQueuePosition": [
-    "market_ticker",
-    "order_id",
-    "queue_position_fp"
-   ],
-   "OrderbookCountFp": [
-    "no_dollars",
-    "yes_dollars"
-   ],
-   "PercentilePoint": [
-    "formatted_forecast",
-    "numerical_forecast",
-    "percentile",
-    "raw_numerical_forecast"
-   ],
-   "PlayByPlay": [
-    "periods"
-   ],
-   "PriceDistribution": [
-    "close_dollars",
-    "high_dollars",
-    "low_dollars",
-    "max_dollars",
-    "mean_dollars",
-    "min_dollars",
-    "open_dollars",
-    "previous_dollars"
-   ],
-   "PriceDistributionHistorical": [
-    "close",
-    "high",
-    "low",
-    "mean",
-    "open",
-    "previous"
-   ],
-   "PriceRange": [
-    "end",
-    "start",
-    "step"
-   ],
-   "ProposeBlockTradeRequest": [
-    "buyer_subaccount",
-    "buyer_subtrader_id",
-    "buyer_user_id",
-    "centicount",
-    "expiration_ts",
-    "maker_side",
-    "market_ticker",
-    "price_centi_cents",
-    "seller_subaccount",
-    "seller_subtrader_id",
-    "seller_user_id"
-   ],
-   "ProposeBlockTradeResponse": [
-    "block_trade_proposal_id"
-   ],
-   "Quote": [
-    "accepted_side",
-    "accepted_ts",
-    "cancellation_reason",
-    "cancelled_ts",
-    "confirmed_ts",
-    "contracts_fp",
-    "created_ts",
-    "creator_id",
-    "creator_order_id",
-    "creator_subaccount",
-    "creator_user_id",
-    "executed_ts",
-    "id",
-    "market_ticker",
-    "no_bid_dollars",
-    "no_contracts_fp",
-    "post_only",
-    "rest_remainder",
-    "rfq_creator_id",
-    "rfq_creator_order_id",
-    "rfq_creator_subaccount",
-    "rfq_creator_user_id",
-    "rfq_id",
-    "rfq_target_cost_dollars",
-    "status",
-    "target_cost_excludes_fees",
-    "updated_ts",
-    "yes_bid_dollars",
-    "yes_contracts_fp"
-   ],
-   "QuoteCounts": [
-    "accepted_count",
-    "confirmed_count",
-    "penalized_count"
-   ],
-   "RFQ": [
-    "allowed_leg_misses",
-    "cancellation_reason",
-    "cancelled_ts",
-    "contracts_fp",
-    "created_ts",
-    "creator_id",
-    "creator_subaccount",
-    "creator_user_id",
-    "id",
-    "market_ticker",
-    "mve_collection_ticker",
-    "mve_selected_legs",
-    "rest_remainder",
-    "rfq_batch_id",
-    "status",
-    "target_cost_dollars",
-    "target_cost_excludes_fees",
-    "updated_ts"
-   ],
-   "RFQBatch": [
-    "accepted_ts",
-    "client_batch_id",
-    "close_reason",
-    "closed_ts",
-    "created_ts",
-    "creator_id",
-    "creator_subaccount",
-    "creator_user_id",
-    "id",
-    "rfqs",
-    "status",
-    "updated_ts"
-   ],
-   "RFQBatchAcceptLimit": [
-    "bid_dollars",
-    "rfq_id"
-   ],
-   "RFQBatchBestQuote": [
-    "market_ticker",
-    "no_bid_dollars",
-    "no_contracts_offered_fp",
-    "rfq_id",
-    "yes_bid_dollars",
-    "yes_contracts_offered_fp"
-   ],
-   "RFQBatchBestQuotes": [
-    "no_complete",
-    "rfq_batch_id",
-    "rfqs",
-    "status",
-    "updated_ts",
-    "version",
-    "yes_complete"
-   ],
-   "RFQBatchQuote": [
-    "accepted_side",
-    "accepted_ts",
-    "confirmed_ts",
-    "created_ts",
-    "creator_id",
-    "creator_subaccount",
-    "creator_user_id",
-    "id",
-    "post_only",
-    "quotes",
-    "rest_remainder",
-    "rfq_batch_id",
-    "rfq_creator_id",
-    "rfq_creator_subaccount",
-    "rfq_creator_user_id",
-    "status",
-    "updated_ts"
-   ],
-   "RFQBatchQuoteEntry": [
-    "no_bid",
-    "rfq_id",
-    "yes_bid"
-   ],
-   "Schedule": [
-    "maintenance_windows",
-    "standard_hours"
-   ],
-   "ScopeList": [
-    "scopes"
-   ],
-   "SearchConcertsResponse": [
-    "concerts"
-   ],
-   "Series": [
-    "additional_prohibitions",
-    "categories",
-    "category",
-    "contract_terms_url",
-    "contract_url",
-    "exchange_index",
-    "fee_multiplier",
-    "fee_type",
-    "frequency",
-    "last_updated_ts",
-    "product_metadata",
-    "settlement_sources",
-    "tags",
-    "ticker",
-    "title",
-    "volume_fp"
-   ],
-   "SeriesFeeChange": [
-    "fee_multiplier",
-    "fee_type",
-    "id",
-    "scheduled_ts",
-    "series_ticker"
-   ],
-   "SetEventContractExitTriggerRequest": [
-    "kind",
-    "slippage",
-    "stop_loss_price",
-    "stop_loss_slippage",
-    "take_profit_price",
-    "take_profit_slippage"
-   ],
-   "SetTargetBalanceAllocationRequest": [
-    "allocations",
-    "resting_margin_reservation"
-   ],
-   "Settlement": [
-    "event_ticker",
-    "exchange_index",
-    "fee_cost",
-    "market_result",
-    "no_count_fp",
-    "no_total_cost_dollars",
-    "revenue",
-    "revenue_dollars",
-    "settled_time",
-    "ticker",
-    "value",
-    "value_dollars",
-    "yes_count_fp",
-    "yes_total_cost_dollars"
-   ],
-   "SettlementSource": [
-    "name",
-    "url"
-   ],
-   "SportFilterDetails": [
-    "competitions",
-    "scopes"
-   ],
-   "StructuredTarget": [
-    "details",
-    "id",
-    "last_updated_ts",
-    "name",
-    "source_id",
-    "source_ids",
-    "type"
-   ],
-   "SubaccountBalance": [
-    "balance",
-    "exchange_index",
-    "subaccount_number",
-    "updated_ts"
-   ],
-   "SubaccountNettingConfig": [
-    "enabled",
-    "exchange_index",
-    "subaccount_number"
-   ],
-   "SubaccountTransfer": [
-    "amount_cents",
-    "created_ts",
-    "exchange_index",
-    "from_subaccount",
-    "to_subaccount",
-    "transfer_id"
-   ],
-   "TargetBalanceAllocation": [
-    "exchange_index",
-    "percent"
-   ],
-   "TargetBalanceAllocationInput": [
-    "exchange_index",
-    "percent"
-   ],
-   "TickerPair": [
-    "event_ticker",
-    "market_ticker",
-    "side"
-   ],
-   "Trade": [
-    "count_fp",
-    "created_time",
-    "is_block_trade",
-    "no_price_dollars",
-    "taker_book_side",
-    "taker_outcome_side",
-    "taker_side",
-    "ticker",
-    "trade_id",
-    "yes_price_dollars"
-   ],
-   "UpdateFCMEventContractDailyCapRequest": [
-    "limit",
-    "subtrader_id"
-   ],
-   "UpdateFCMSubtraderBlockedCategoriesRequest": [
-    "blocked",
-    "category",
-    "subtrader_id"
-   ],
-   "UpdateFCMSubtraderBlockedCategoriesResponse": [
-    "categories"
-   ],
-   "UpdateOrderGroupLimitRequest": [
-    "contracts_limit",
-    "contracts_limit_fp"
-   ],
-   "UpdateOrderGroupMultiplierRequest": [
-    "market_ticker",
-    "multiplier"
-   ],
-   "UpdateSubaccountNettingRequest": [
-    "enabled",
-    "subaccount_number"
-   ],
-   "WeatherIndexCalibration": [
-    "calibration_window_end_ms",
-    "calibration_window_start_ms",
-    "change_reason",
-    "city_reference_c",
-    "config_version",
-    "effective_at_ms",
-    "published_at_ms",
-    "stations"
-   ],
-   "WeatherIndexCalibrationStation": [
-    "offset_c",
-    "station_id",
-    "update_note",
-    "weight"
-   ],
-   "WeatherIndexPoint": [
-    "contributors",
-    "receipt_basis",
-    "stations",
-    "status",
-    "t",
-    "v"
-   ],
-   "WeatherIndexStationReading": [
-    "code",
-    "obs_time_ms",
-    "primary_code",
-    "received_at_ms",
-    "source",
-    "station_id",
-    "temp_f"
-   ],
-   "WeatherPointDomain": [
-    "east",
-    "name",
-    "north",
-    "south",
-    "west"
-   ],
-   "WeatherPointVariableAvailability": [
-    "domains",
-    "variable"
-   ],
-   "WeeklySchedule": [
-    "end_time",
-    "friday",
-    "monday",
-    "saturday",
-    "start_time",
-    "sunday",
-    "thursday",
-    "tuesday",
-    "wednesday"
-   ],
-   "Withdrawal": [
-    "amount_cents",
-    "created_ts",
-    "fee_cents",
-    "finalized_ts",
-    "id",
-    "status",
-    "type"
    ]
   }
  },
@@ -1901,11 +1901,12 @@
   "2026-12-15 decimal order entry: margin markets only",
   "SDK 3.40.0 to 3.42.0: no order, fill, market or balance field changes used by the code",
   "2026-12-24 409 order_in_progress: the bot never re-sends an order",
-  "2026-12-24/31 RFQ, post-only, corporate actions, funding: unused"
+  "2026-12-24/31 RFQ, post-only, corporate actions, funding: unused",
+  "2026-12-29 evening run: OpenAPI 3.43.0; same endpoints and schema field names as the earlier record; api-reference page fingerprints changed; changelog.md and llms.txt unchanged"
  ],
  "open_note": "GET /portfolio/deposits may return type points (2026-12-24); the Portfolio tab counts every applied deposit as money put in",
  "source_status": {
-  "docs.kalshi.com, assets.kalshi.com, pypi": "fetched live",
+  "docs.kalshi.com, assets.kalshi.com (developer agreement, member agreement copy at /regulatory/agreement/), pypi": "fetched live",
   "kalshi.com (fee schedule page and PDF, rulebook, member agreement URL)": "NOT CHECKED: Vercel bot check, HTTP 429"
  },
  "standing_risks": [
