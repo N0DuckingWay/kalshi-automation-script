@@ -1357,10 +1357,12 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v20 changes no field: it marks pairs of up to 31 days between their deadlines
+# v21 adds ModelResults.conditional_shap, the SHAP values that change each
+# input column together with those that move with it; a v20 file lacks it.
+# (v20 changed no field: it marks pairs of up to 31 days between their deadlines
 # (MAX_DEADLINE_GAP_DAYS). A v19 file was measured on up to 30, and a page
 # rebuilt from it would show its last K by days value as one for 16-31 days.
-# (v19 added ModelResults.input_effects and ModelResults.shap, what each input
+# v19 added ModelResults.input_effects and ModelResults.shap, what each input
 # column does to each final model's forecast; a v18 file lacks them.
 # v18 added ModelResults.month_scores, every column's and Kalshi's price's
 # forecast scores on each tested month's own hours. v17 added a third view to
@@ -1409,7 +1411,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v20"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v21"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -2449,6 +2451,27 @@ MODEL_SHAP_ROWS = 400
 # both ways, to share out its forecast: 32. More make a dot steadier and take
 # longer in proportion
 MODEL_SHAP_WALKS = 32
+# The charts' other type of SHAP value, the conditional one, changes a column
+# together with the columns that usually move with it. It fills the columns not
+# shown yet from the hours of other events most like the one explained, looked
+# for among this many of the average effects' rows: 5,000, since searching twice
+# as many ranks the columns the same and takes longer
+MODEL_CONDITIONAL_HOURS = 5_000
+# How many of those look-alike hours the forecast is averaged over at each step:
+# 10. Fewer make a dot jumpier, and more take in hours that are less alike
+MODEL_CONDITIONAL_ALIKE = 10
+# How many random orders the columns are shown in, each walked both ways: 16,
+# half of MODEL_SHAP_WALKS, since each step asks for ten forecasts in place of one
+MODEL_CONDITIONAL_WALKS = 16
+# How many of the explained hours share those random orders; each group of this
+# many draws orders of its own: 50. With one set of orders for every hour, the
+# luck of those few orders would move a column's whole row of dots together,
+# and the ranking of the columns with it
+MODEL_CONDITIONAL_GROUP = 50
+# Added to each column's link with itself when working out what the columns shown
+# say about the rest (1 is a column's whole link with itself). 0.01 is enough to
+# keep the sums solvable when two columns say the same thing, and changes little
+MODEL_CONDITIONAL_RIDGE = 0.01
 # Each forecast score's range: the middle 90% of the score over 200
 # resamples, each drawing whole event groups (pairs on one event resolve
 # together, so a group is one draw). For speed a resample reads each group's

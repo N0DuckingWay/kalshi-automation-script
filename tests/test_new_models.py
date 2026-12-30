@@ -753,7 +753,9 @@ def test_what_each_input_column_does_is_not_compared(full_run):
     # other result depends on it, so a difference there must not refuse an update
     changed = _models(full_run)
     assert changed.input_effects["logit"] and changed.shap["logit"]
+    assert changed.conditional_shap["logit"]
     changed.input_effects["logit"] = changed.shap["logit"] = ()
+    changed.conditional_shap["logit"] = ()
     assert nm.results_difference(full_run.inputs["sweep"].models, changed, ("logit",)) is None
 
 

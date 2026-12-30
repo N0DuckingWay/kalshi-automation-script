@@ -477,7 +477,7 @@ A full backtest compares the trained models with your saved live settings and ke
 ### Rules for changing the layout
 
 - **Name no class of `config.py` in the results.** Use plain tuples, dicts, strings, numbers and dates, or a class of `backtester.py`, so a saved backtest loads without other classes. Guard test: `tests/test_model_results.py`.
-- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v20`). Older saved backtests are then refused.
+- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v21`). Older saved backtests are then refused.
 - **Changing these classes, their check or the `MODEL_*` constants the backtester reads makes `--dashboard-only` refuse the last saved backtest,** a model's name on the page included. They are part of the simulator's fingerprint. Run a full backtest, or add `--accept-changed-simulator` when the change cannot alter a result.
 - **In a test, patch the backtester's own name** (`backtester.MODEL_KINDS`, say), not config's. The backtester copies these constants when it is imported.
 
@@ -701,12 +701,16 @@ After each final model is trained, `model_lab._keep_effects` measures what each 
 |---|---|---|
 | Average effect | How far the forecast moves when one column goes up by one standard deviation | `config.MODEL_EFFECT_ROWS` (20,000) training rows |
 | Combined average effect | The same step, with every other column moved by its correlation with that column times its own standard deviation | The same rows |
-| SHAP value | How much each column pushed one hour's forecast up or down | `config.MODEL_SHAP_ROWS` (400) of those rows |
+| SHAP value (interventional) | How much each column pushed one hour's forecast up or down, each column changed on its own | `config.MODEL_SHAP_ROWS` (400) of those rows |
+| Conditional SHAP value | The same push, with each column changed together with the columns that usually move with it. Columns not shown yet are filled from the `config.MODEL_CONDITIONAL_ALIKE` (10) most similar hours | The same 400 rows, compared with `config.MODEL_CONDITIONAL_HOURS` (5,000) of the average effects' rows |
 
 - **They say how the model answers, not what the market would do.**
 - **A yes-or-no column's average effect is always 0.0 in the random forest and XGBoost.** One standard deviation is at most 0.5, and both models read anything up to half-way as a no. Its SHAP values do show what it does.
 - **The columns are the ones the model reads after reshaping.** The reshaping step is done once, before anything is moved. A model that starts from Kalshi's price reads that price from the moved `price_odds` column too. Guard test: `tests/test_input_effects.py::test_the_effects_ask_the_same_model_the_file_holds`.
-- **One hour's SHAP values add up to its forecast less the average one,** over all the columns. The page keeps only the `config.MODEL_IMPORTANCE_TOP` columns with the largest average push, so the ones it shows need not add up.
+- **One hour's SHAP values add up to its forecast less the average one,** over all the columns. For conditional values, that is the average over the hours of other events that were searched. The page keeps only the `config.MODEL_IMPORTANCE_TOP` columns with the largest average push, so the ones it shows need not add up.
+- **Conditional values never use an hour of the same event.** Two hours of one event are so alike that they would nearly give the answer away. With fewer hours of other events than look-alikes, measuring fails for that kind. Guard test: `tests/test_input_effects.py::test_hours_of_the_same_event_are_never_used`.
+- **A conditional value can credit a column the model ignores,** because it moves with one the model uses. It says what the column's value tells you, not what the model reads.
+- **The look-alike hours are found once for all four kinds** (`model_lab._conditional_pushes`). The kinds read the same rows, and the search is the slow part. Each group of `config.MODEL_CONDITIONAL_GROUP` (50) explained hours gets random orders of its own, or the luck of a few orders would move a column's whole row of dots. Each order also searches the hours in a new random order (`input_effects.look_alikes`): many hours can be equally alike, as when only a yes-or-no column is shown, and always taking the same few would shift that column's dots one way. Guard test: `tests/test_input_effects.py::test_hours_that_are_equally_alike_take_turns`.
 - **They are measured again only when the model, `_INPUT_EFFECTS_VERSION` or a setting they use changes.** A model kept from an earlier run gets its figures from its file, without being trained again.
 - **If measuring fails, the model is kept.** One WARNING says so and the page has no figures for that kind. An older model's figures can stay in the forecasts file; `run_from_file` leaves out any that are not the final model's.
 
@@ -1132,8 +1136,9 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
-- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, and places a definition beside the pointer.
-- **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone.
+- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of a SHAP chart.
+- **A new dot chart needs three of the browser's graphics slots,** and browsers commonly allow about 16 on a page, so too many leave the first ones blank. Switch the dots inside a chart, as the SHAP type menu does, and never add a second set of charts.
+- **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone. A chart has a row for each column of the longer of its two lists, so both menu choices need one definition entry a row, empty where the list has ended.
 - **Give a name in the input columns' tables its definition through `_TipBoxes.attribute`,** never a `title`: the dot charts, the table and the pop-up share one box a name. The script moves a box into the pop-up when it is shown there, because an open pop-up covers everything outside it.
 - **Change a column's definition in `input_definitions.py`.** A new wording there needs no new backtest.
 - **Import no module that places orders, serves the dashboard or trains a model.** Guard test: `tests/test_model_page.py::TestIsolation`.

@@ -6,9 +6,9 @@
 // opens on (__VALUES), whether the chart library loaded (__NO_PLOTLY), the
 // script itself and a list of steps.
 // It checks the script's own logic, which view it shows for each choice,
-// which charts it asks Plotly to resize, how it opens and sorts a pop-up and
-// which definition it shows for the pointer's place, not a browser's rendering
-// or layout.
+// which charts it asks Plotly to resize, which dots and row names it asks
+// Plotly to show, how it opens and sorts a pop-up and which definition it shows
+// for the pointer's place, not a browser's rendering or layout.
 //
 // getElementById returns null for an id the page does not hold, as a
 // browser's does, so a script that reaches a missing element fails the run.
@@ -17,8 +17,8 @@
 // does, and a ["click", id] step calls an element's click listeners. A pop-up's
 // rows (__TABLES) are made of cells that hold only the figure they are sorted
 // by, and a row added again moves to the end, as in a browser. Plotly's
-// Plots.resize is recorded, in order, and does nothing; with __NO_PLOTLY the
-// global Plotly is not defined at all, as when the chart library did not load,
+// Plots.resize and update are recorded, in order, and do nothing; with
+// __NO_PLOTLY the global Plotly is not defined at all, as when the chart library did not load,
 // and no chart has a plot. Every other chart's plot sits at __PLOT in a window
 // of __WINDOW's size, and every box beside the pointer is __BOX's size, all in
 // pixels. A ["move", id, y] step moves the pointer over a chart to that height
@@ -27,10 +27,11 @@
 // ["point", n] step rests the pointer on the nth one, at __CELL, and
 // ["unpoint", n] takes it off. Closing a pop-up calls its close listeners.
 // A ["snap", name] step records, for every element the page holds, whether it
-// is hidden, the charts asked to resize since the snapshot before, the pop-ups
-// that are open, each header's sort direction, each pop-up's rows in order and
-// where each box the script has placed sits, as [left, top], and the id of the
-// pop-up it was put in, or "body".
+// is hidden, the charts asked to resize and the updates asked for (the chart,
+// which of its traces show and its row names) since the snapshot before, the
+// pop-ups that are open, each header's sort direction, each pop-up's rows in
+// order and where each box the script has placed sits, as [left, top], and the
+// id of the pop-up it was put in, or "body".
 // ES5, which both runtimes have.
 
 var __emit = (typeof print === 'function') ? print : function(s) { console.log(s); };
@@ -47,6 +48,7 @@ var __cells = [];
 var __BOX = { width: 330, height: 120 };
 var __elements = {};
 var __resized = [];
+var __updates = [];
 var __snaps = {};
 var __global = (function() { return this; })();
 
@@ -122,7 +124,10 @@ function __install() {
   __global.window = __WINDOW;
   if (!__NO_PLOTLY) {
     __global.Plotly = {
-      Plots: { resize: function(el) { __resized.push(el.id); } }
+      Plots: { resize: function(el) { __resized.push(el.id); } },
+      update: function(el, data, layout) {
+        __updates.push([el.id, data.visible, layout['yaxis.ticktext']]);
+      }
     };
   }
 }
@@ -165,10 +170,11 @@ function __step(steps) {
         }
       });
       __snaps[step[1]] = {
-        hidden: hidden, resized: __resized.slice(), open: open, sorted: sorted, rows: rows,
-        placed: placed, host: host
+        hidden: hidden, resized: __resized.slice(), updates: __updates.slice(), open: open,
+        sorted: sorted, rows: rows, placed: placed, host: host
       };
       __resized = [];
+      __updates = [];
     }
   });
   __emit(JSON.stringify(__snaps));

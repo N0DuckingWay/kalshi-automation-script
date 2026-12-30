@@ -274,7 +274,7 @@ Rules on other pages: [the models folder and which files are trusted](../known-g
 
 ## `input_effects.py`: what each column does to a forecast
 
-Three calculations for the Models page: `spreads_and_correlations`, `average_effects` and `shap_values`. Each is handed rows of input columns, and the last two a function that forecasts. `model_lab.py` calls them for each final model.
+Five calculations for the Models page: `spreads_and_correlations`, `average_effects`, `shap_values`, `look_alikes` and `conditional_shap_values`. Each is handed rows of input columns, and all but the first and `look_alikes` a function that forecasts. `look_alikes` finds the similar hours that `conditional_shap_values` fills hidden columns from. `model_lab.py` calls them for each final model.
 
 - **It knows nothing about the bot's own models,** so one method serves all four kinds. It imports numpy alone.
 - **An empty value stays empty** when its column is moved.

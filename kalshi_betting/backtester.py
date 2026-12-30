@@ -6001,6 +6001,10 @@ class ModelResults:
             A dot is one sampled hour, the same hours in each column: (the
             column's value or None when it had none, how far the column
             pushed that hour's forecast up or down, a share of 1).
+        conditional_shap (dict[str, tuple]): As shap, for the same kinds and
+            the same sampled hours, with columns of its own: each column's
+            push when it is changed together with the columns that usually
+            move with it. shap changes each column on its own.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -6028,6 +6032,7 @@ class ModelResults:
     month_scores: dict[date, ModelMonthScores] = field(default_factory=dict)
     input_effects: dict[str, tuple] = field(default_factory=dict)
     shap: dict[str, tuple] = field(default_factory=dict)
+    conditional_shap: dict[str, tuple] = field(default_factory=dict)
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6204,7 +6209,8 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     for name, check in (("entry_check", _entry_check_problems),
                         ("calibration", _calibration_problems),
                         ("importance", _importance_problems),
-                        ("input_effects", _input_effects_problems), ("shap", _shap_problems)):
+                        ("input_effects", _input_effects_problems), ("shap", _shap_problems),
+                        ("conditional_shap", _shap_problems)):
         table = getattr(results, name)
         if not isinstance(table, dict):
             problems.append(f"{name} is a {type(table).__name__}, not a dict")
@@ -6214,6 +6220,10 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
                 problems.append(f"{name} names {kind!r}, which is not a trained kind")
             else:
                 check(f"{name}[{kind!r}]", value, problems)
+    # The page switches a chart between the two, so a kind has both or neither
+    if (isinstance(results.shap, dict) and isinstance(results.conditional_shap, dict)
+            and set(results.shap) != set(results.conditional_shap)):
+        problems.append("conditional_shap and shap name different kinds")
     _history_problems(results.history, trained, starts, problems)
     _month_checks_problems(results.month_checks, trained, starts, problems)
     if not (isinstance(results.changes, tuple)
@@ -6969,7 +6979,7 @@ def _shap_problems(where: str, columns: Any, problems: list[str]) -> None:
 
     Args:
         where (str): The kind's entry, in words.
-        columns (Any): ModelResults.shap[kind].
+        columns (Any): ModelResults.shap[kind], or its conditional_shap.
         problems (list[str]): Where each problem is added.
     """
     sound = _named_once(where, columns, 2, "(column, dots)", problems)
@@ -24199,6 +24209,7 @@ def _model_results(
             entry_check=dict(model_run.entry_check), calibration=dict(model_run.calibration),
             importance=dict(model_run.importance), history=dict(model_run.history),
             input_effects=dict(model_run.input_effects), shap=dict(model_run.shap),
+            conditional_shap=dict(model_run.conditional_shap),
             settle_dropped=dict(model_run.settle_dropped), first_month=model_run.first_month,
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
