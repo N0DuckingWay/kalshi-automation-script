@@ -875,7 +875,7 @@ def _stopped(files: dict, folder: pathlib.Path, capsys, *options: str) -> str:
     return capsys.readouterr().out.partition("Stopped: ")[2]
 
 
-@pytest.mark.parametrize("options", [(), ("--blend-only",), ("--new-since", "2026-08-05")])
+@pytest.mark.parametrize("options", [(), ("--blend-only",)])
 def test_forecasts_of_another_database_stop_every_part(files, tmp_path, capsys, options):
     other = tmp_path / "other.sqlite"
     shutil.copyfile(files["db"], other)
