@@ -8934,10 +8934,10 @@ _CATK_TITLE = (
     "at the k measured for its own Kalshi category and mid-spread band, read each day from "
     f"a table built only from candidates settled before it. Those runs used spread band "
     f"{_CATK_BAND} with the tier floors off, Skip if closing within off, no selling, any "
-    "price movement, nothing excluded, one size cap and one wait after a trade, so Yes holds "
-    "those menus at those values and the k select where it stands; Rebalance and Rebalance until pick among the "
-    "runs. No sizes every pair at the one k the k select chooses. From the live dashboard, "
-    "the Trading tab follows the choice: Yes proposes this backtest's table.")
+    "price movement, nothing excluded, Weighting at Kelly, one size cap and one wait after a "
+    "trade, so Yes holds those menus at those values and the k select where it stands; "
+    "Rebalance and Rebalance until pick among the runs. No sizes every pair at the one k the "
+    "k select chooses. From the live dashboard, the Trading tab follows the choice: Yes proposes this backtest's table.")
 # Why a page does not offer "Yes", by _catk_why's key: the grey note beside the
 # menu (_CATK_NOT_OFFERED) names the first that applies
 _CATK_WHY = {
@@ -8978,9 +8978,9 @@ _MODEL_TITLE = (
     "Yes shows a trained model's replay: each pair is bought, added to and sold down at the "
     "model's forecast that it pays, in place of k. The Model menu picks the model. The "
     f"replays cover all pairs: spread band {_MODEL_BAND} with the tier floors off, Skip if "
-    "closing within off and no selling, whatever Model rules says on the Trading tab. They "
-    "kept your saved minimum price movement and wait after a trade, so Yes holds those menus "
-    "at those values and shuts k and "
+    "closing within off, no selling and Weighting at Kelly, whatever Model rules says on the "
+    "Trading tab. They kept your saved minimum price movement and wait after a trade, so Yes "
+    "holds those menus at those values and shuts k and "
     "Per-category k; the size cap, Rebalance, Rebalance until and the exclusions stay "
     "yours to pick. No shows the scenarios the other menus pick.")
 _MODEL_SELECT_TITLE = (
@@ -9618,8 +9618,9 @@ def _close_own_option(value) -> tuple[str, str]:
 # the run worked them out at all ("unavailable") or not ("not simulated");
 # the grey note the page's script shows there at a weighting other than
 # Kelly, and the one it shows at another "Skip if closing within" choice,
-# which shuts the select; and the red note that says why the Trading tab does
-# not follow a weighting other than Kelly
+# which shuts the select; the red note that says why the Trading tab does
+# not follow a weighting other than Kelly, and the one there after a proposal
+# of that tab's that could not be drawn
 _WEIGHT_OPTION_UNAVAILABLE = " (no results)"
 _WEIGHT_NOTES = {
     "not simulated": "(the other weightings were not simulated in this backtest)",
@@ -9633,6 +9634,8 @@ _WEIGHT_OTHER_NOTE = (
 _WEIGHT_SHUT_NOTE = ("Weighting is shut at this closing choice, whose results are all sized by "
                      "Kelly.")
 _WEIGHT_SYNC = "Live runs always size by Kelly, so the Trading tab keeps the settings it had."
+_WEIGHT_UNSHOWN = ("The bar could not show the Trading tab's proposal, so it still shows the "
+                   f"scenario before it. {_WEIGHT_SYNC}")
 
 
 def _weight_text(weightings: list[str]) -> dict:
@@ -9650,11 +9653,13 @@ def _weight_text(weightings: list[str]) -> dict:
         dict: "note" (_WEIGHT_OTHER_NOTE, the grey note at a weighting other
             than Kelly), "sync" (_WEIGHT_SYNC, the red note there), "shut"
             (_WEIGHT_SHUT_NOTE, the grey note at another "Skip if closing
-            within" choice) and "phrases" (what a scenario's summary phrase
-            gains at each weighting, e.g. ", weighted by Equal risk", in
-            "weight" order).
+            within" choice), "unshown" (_WEIGHT_UNSHOWN, the red note after
+            a proposal that could not be drawn) and "phrases" (what a
+            scenario's summary phrase gains at each weighting, e.g.
+            ", weighted by Equal risk", in "weight" order).
     """
     return {"note": _WEIGHT_OTHER_NOTE, "sync": _WEIGHT_SYNC, "shut": _WEIGHT_SHUT_NOTE,
+            "unshown": _WEIGHT_UNSHOWN,
             "phrases": [f", weighted by {WEIGHTING_LABELS[name]}" for name in weightings]}
 
 # What the filter bar reaches beyond the seven sections it re-scopes whole,
@@ -10032,7 +10037,8 @@ _SYNC_BLOCKED_TEXT = {
 # it keeps these. "sync_unshown" goes first when the proposal could not be
 # drawn (a chunk file that cannot be loaded): the bar still shows the
 # scenario before it, and the reader's next choice proposes the settings
-# the bar shows
+# the bar shows (at a weighting other than Kelly no choice proposes any, so
+# _WEIGHT_UNSHOWN is shown in its place)
 _SYNC_APPLY_TEXT = {
     "sync_not_here": ("The bar cannot show all of the Trading tab's proposal: {items}. A "
                       "choice on the bar changes only the settings chosen, so the Trading "
@@ -11871,13 +11877,14 @@ def _cap_option(cap: float | None) -> str:
             None when not recorded.
 
     Returns:
-        str: "20%", "off (full Kelly)" for 1.0 (Kelly's f* never exceeds 1,
-            so a 100% cap is no per-trade cap), or "not recorded".
+        str: "20%", "off (no cap)" for 1.0 (no weighting's share of the
+            account exceeds 1, so a 100% cap is no per-trade cap; the menu
+            shows the same words at every weighting), or "not recorded".
     """
     if cap is None:
         return "not recorded"
     if cap >= 1.0:
-        return "off (full Kelly)"
+        return "off (no cap)"
     # backtester's exact decimal shift of the cap, never a float product
     return f"{_cap_percent(cap)}%"
 
@@ -21119,10 +21126,14 @@ _FILTER_JS = r"""
   // tab has it (syncPairs), so the Trading tab changes only what the reader
   // changed, never a setting the bar cannot show. UNSHOWN: the last proposal
   // could not be drawn, so the bar still shows the scenario before it (the
-  // note says so, and every setting counts as picked: applyFailed)
+  // note says so, and every setting counts as picked: applyFailed).
+  // CHOSEN: the reader has chosen a live setting since the last proposal or
+  // the last choice told, which PICKED cannot say after such a failure. A
+  // change of Weighting is no such choice (refreshSync).
   // DAYSOFF: the last choice told switched K by days off on the Trading tab
   // (refreshSync), which the red note says until another choice or proposal
   var TRADING = null, PICKED = {}, PENDING = {}, UNSHOWN = false, DAYSOFF = false;
+  var CHOSEN = false;
   // TOLD: how many choices the bar has told the tab page (kalshi-bar's seq).
   // The tab page sends each proposal back with the number of the last choice
   // it had heard (kalshi-apply's seq), so one with a lower number was sent
@@ -21967,18 +21978,21 @@ _FILTER_JS = r"""
   // (TRADING, with nothing picked since), or, when it cannot follow it, told
   // nothing; the red note says why (syncBlocked), or else names what the bar
   // cannot show of what the Trading tab now shows (proposalNote, empty when
-  // nothing). Told at a "Skip if closing within" choice other than the run's
-  // own, the shut Rebalance and Sell selects are set to what the Trading tab
+  // nothing). Weighting back at Kelly with no live setting chosen (CHOSEN)
+  // has nothing to tell either: the Trading tab keeps its settings, and the
+  // note on its proposal is shown again. Told at a "Skip if closing within"
+  // choice other than the run's own, the shut Rebalance and Sell selects are set to what the Trading tab
   // now has (keepShut). Then a proposal kept while the choice loaded is shown
   // (settled). Nothing is told for a choice put back or for a proposal shown
   // (reader false), and nothing on a page opened on its own.
   function refreshSync(reader) {
     if (!reader) { return; }
-    Object.keys(PENDING).forEach(function(s) { PICKED[s] = true; });
+    Object.keys(PENDING).forEach(function(s) { PICKED[s] = true; CHOSEN = true; });
     PENDING = {};
     if (!FRAMED || !D || !D.sync) { return; }
     var why = syncBlocked(), told = null;
-    if (why === null) {
+    DAYSOFF = false;
+    if (why === null && CHOSEN) {
       told = syncQuery();
       TOLD += 1;
       tell({type: 'kalshi-bar', query: told, seq: TOLD});
@@ -21986,10 +22000,12 @@ _FILTER_JS = r"""
       TRADING = parseQuery(told);
       DAYSOFF = had && !daysOn(TRADING);
       PICKED = {};
+      CHOSEN = false;
       UNSHOWN = false;
       if (closeAt(SHOWN[11], SHOWN[13], SHOWN[14]) !== null) { keepShut(); }
     }
-    setText('flt-sync-note', why === null ? proposalNote(wanted(TRADING).missing) : why);
+    setText('flt-sync-note', why !== null ? why
+      : TRADING === null ? '' : proposalNote(wanted(TRADING).missing));
     settled(told);
   }
   // At a "Skip if closing within" choice other than the run's own, the shut
@@ -22044,13 +22060,16 @@ _FILTER_JS = r"""
   // that cannot be loaded, or ticks whose mix its list cannot give): the bar
   // still shows the scenario before it, which the red note says, so the
   // reader's next choice tells every setting as the bar shows it (each
-  // counts as picked), but those of a view the page lacks
+  // counts as picked), but those of a view the page lacks. At a weighting
+  // other than Kelly, where no choice is told, the note says that instead
+  // (D.weight_text.unshown)
   function applyFailed() {
     UNSHOWN = true;
     PICKED = {};
     SETTINGS.forEach(function(s) { PICKED[s] = true; });
     if (FRAMED && TRADING !== null) {
-      setText('flt-sync-note', proposalNote(wanted(TRADING).missing));
+      setText('flt-sync-note', weightOther() ? D.weight_text.unshown
+        : proposalNote(wanted(TRADING).missing));
     }
   }
   function isPrimaryCell() {
@@ -24120,8 +24139,8 @@ _FILTER_JS = r"""
   // closing within" selects shut, keeping their values, and open again at
   // Kelly (refreshClose). It is no live setting, so it counts as no pick:
   // the Trading tab is told nothing there (syncBlocked), and at Kelly again
-  // what the reader picked meanwhile. Nothing to switch to on a page that
-  // shows no other weighting, nor while the select is shut (another closing
+  // what the reader picked meanwhile, if anything (CHOSEN). Nothing to
+  // switch to on a page that shows no other weighting, nor while the select is shut (another closing
   // choice, Per-category k "Yes" or Model based trading "Yes")
   if (weightSel) {
     weightSel.addEventListener('change', function() {
@@ -24813,6 +24832,7 @@ _FILTER_JS = r"""
     TRADING = q;
     PICKED = {};
     PENDING = {};
+    CHOSEN = false;
     UNSHOWN = false;
     setText('flt-sync-note', proposalNote(w.missing));
     if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.wt, w.catk,

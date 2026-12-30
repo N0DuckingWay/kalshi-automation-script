@@ -349,7 +349,7 @@ The Weighting menu keeps the same pairs and the same rules for buying, and chang
 - **It never decides whether to buy.** All three buy a pair only when its chance of paying beats its cost with fees. Bigger bets can still leave too little cash for a later pair.
 - **At Equal risk or Maximum Sharpe** there is no rebalancing and no selling, and the run's own "Skip if closing within" applies. Those menus are shut and keep their values. A grey note says so.
 - **Some sections stay on Kelly:** the Scenario Explorer, the measured k and the Interval Discount (k) section. In the Kelly chart the dots leave the line, because Kelly did not size those trades.
-- **It is for the backtest only.** The Trading tab keeps the settings it had, and a red note says so. What you pick on the other menus meanwhile is sent once you go back to Kelly, also by "Yes" on Per-category k or Model based trading. Opening the Trading tab puts the menu back on Kelly.
+- **It is for the backtest only.** The Trading tab keeps the settings it had, and a red note says so. What you pick on the other menus meanwhile is sent once you go back to Kelly, also by "Yes" on Per-category k or Model based trading. If you picked nothing, nothing is sent. Opening the Trading tab first puts the whole bar back on Kelly and on that tab's settings, so those picks are dropped.
 - **Per-category k and Model based trading** size by Kelly too. "Yes" on either puts the menu on Kelly and shuts it.
 
 **The graph "Returns by contract weighting"** shows all three at once, whatever the Weighting menu says. Contracts are grouped by the return on what the pair cost: Loss, 0–50%, 50–100%, 100–200% and Over 200%. A return on an edge, such as exactly 50%, counts in the higher group.
