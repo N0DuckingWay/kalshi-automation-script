@@ -234,7 +234,7 @@ def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path
 def test_a_change_to_every_model_on_top_of_reshaped_columns_gives_a_full_run(tmp_path,
                                                                              monkeypatch):
     """
-    The settings as config.py has them, and the next change to them.
+    Reshaped inputs alone, then the price start as well.
 
     The saved run's models read the reshaped columns. Then they start from
     Kalshi's price as well.

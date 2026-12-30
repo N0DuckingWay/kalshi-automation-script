@@ -4,11 +4,13 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests whether three of the switched-off changes to model training
-    (CHANGES) make a model that forecasts better than Kalshi's own price. A
-    pair here is YES on contract A, whose wording states the earlier
-    deadline, and NO on contract B; it pays $1 unless the event happens
-    between the two deadlines.
+    Tests whether three changes to model training (CHANGES) make a model that
+    forecasts better than Kalshi's own price. config.py has two of them on
+    (starting from the price and calibrating on every event), so each change
+    is added to a plain version with both of those turned off. A pair here is
+    YES on contract A, whose wording states the earlier deadline, and NO on
+    contract B; it pays $1 unless the event happens between the two
+    deadlines.
 
     Run it from the top of the repository, after a training run or a full
     backtest has written the forecasts file, and only when no backtest is
@@ -19,10 +21,10 @@ Purpose:
             --forecasts models/predictions.sqlite
 
     It does one of four things:
-    - The main try (no option): trains today's models and the changed ones on
-      the same past months, and scores both on the same purchases, those the
-      saved settings would have made with their single k. It says whether the
-      changed random forest passes.
+    - The main try (no option): trains today's models, the plain ones and the
+      changed ones on the same past months, and scores them all on the same
+      purchases, those the saved settings would have made with their single k.
+      It says whether the changed random forest passes.
     - --average: only after the main try passed. Averages the four changed
       models, scores the average on the same purchases, and says whether to use
       it or keep the random forest.
@@ -143,6 +145,10 @@ class Version:
 
 TODAY = "today"
 TOGETHER = "together"
+PLAIN = "plain"
+# What the plain version trains with: the two of CHANGES that config.py has on, turned
+# off. config.py's other settings, its reshaped inputs included, stay as they are
+PLAIN_SETTINGS = {"price_start": False, "calibration": "newest_events"}
 # Each change to training that a try can hold, by its number in the report
 CHANGES = {
     "price": Version(
@@ -192,7 +198,11 @@ class AccuracyTestError(RuntimeError):
 
 def versions() -> dict[str, Version]:
     """
-    List every version the main try trains: today's, all of CHANGES together, then each alone.
+    List every version the main try trains, today's first.
+
+    "Today" is config.py as it is. Every other version is built on the plain
+    one (PLAIN_SETTINGS), so that each change is one difference from it: all of
+    CHANGES together, the plain one itself, then each change alone.
 
     Returns:
         dict[str, Version]: By name, in the report's order.
@@ -200,8 +210,14 @@ def versions() -> dict[str, Version]:
     together = {name: value for change in CHANGES.values()
                 for name, value in change.settings.items()}
     return {TODAY: Version("Today", "The models as the bot trains them now", {}),
-            TOGETHER: Version("Changes 1, 2 and 4 together", "The version that can win", together),
-            **CHANGES}
+            TOGETHER: Version("Changes 1, 2 and 4 together", "The version that can win",
+                              {**PLAIN_SETTINGS, **together}),
+            PLAIN: Version("Plain", "Changes 1 and 2 turned off: each model does not start "
+                           "from Kalshi's price and is calibrated on its newest events only. "
+                           "Every other version but Today adds changes to this one",
+                           PLAIN_SETTINGS),
+            **{name: replace(change, settings={**PLAIN_SETTINGS, **change.settings})
+               for name, change in CHANGES.items()}}
 
 
 def seeds_of(version: str, kind: str) -> int:
@@ -912,8 +928,8 @@ def check_main_try(folder: Path, facts: dict, digest: str) -> None:
             "command without --average first")
     if answer.get("passed") is not True:
         raise AccuracyTestError(
-            "the main try did not pass, so the average is not tried. Keep the simple rule, and "
-            "leave the switches off")
+            "the main try did not pass, so the average is not tried. Keep the simple rule: "
+            "trade with your k, not with a model")
 
 
 def count_tries(folder: Path, facts: dict) -> int:
@@ -1065,7 +1081,7 @@ def main_report(*, scores: Mapping[object, Scores], rest: Mapping[object, Scores
     passed = not against
     lines = ["# Do the changed models beat Kalshi's price?", "",
              "**Yes: the random forest with changes 1, 2 and 4 passes.**" if passed else
-             "**No. Keep the simple rule, and leave the switches off.**", "",
+             "**No. Keep the simple rule: trade with your k, not with a model.**", "",
              *(f"- {reason}" for reason in against), *([""] if against else [])]
     if passed:
         lines += ["It covers only pairs your saved rules would buy, so trade it only with Model "
@@ -1456,10 +1472,10 @@ def run_blend(inputs: Inputs, folder: Path, first: date, last: date) -> str:
              "For information only: this is not a try and decides nothing. Nothing was trained. "
              "For each month, a blend of the monthly k and each kept model was fitted on earlier "
              "test months, using only results known before that month.", "",
-             "It tests the models as they are today, which learn their old events by heart, and "
-             "includes the months whose ranking was reversed. So it understates what "
-             "better-trained models could add. On made-up data, a model that really knew something "
-             "still beat the price only about half the time.", "",
+             "It tests the models that were kept, which may have learnt their old events by "
+             "heart, and includes any month whose ranking was reversed. So it can understate what "
+             "better-trained models could add. On made-up data, a model that really knew "
+             "something still beat the price only about half the time.", "",
              *([f"Left out, with fewer than {MIN_BLEND_EVENTS} known events before them: "
                 f"{', '.join(f'{month:%B %Y}' for month in skipped)}.", ""] if skipped else [])]
     for title, places in (("Every test hour", np.flatnonzero(used)),

@@ -314,11 +314,11 @@ Both scripts are heavy, up to about 1.6 GB for each month trained at once. Run t
 ```bash
 # Do the models forecast better when long-lived pairs count for less?
 caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.sqlite --settings live_defaults.json
-# Do the switched-off training changes beat Kalshi's own price? The main try:
+# Do three training changes beat Kalshi's own price? The main try:
 caffeinate -ims nice -n 10 python3 -m scripts.model_accuracy_test --db pair_data.sqlite --settings live_defaults.json --forecasts models/predictions.sqlite
 ```
 
-- **`scripts/model_weight_test.py`:** `--db` and `--settings` are required, `--workers` sets how many months train at once (2). It writes `report.md` and its data to `model_weight_test/` (about 1 GB). It took 27 minutes on the database of 2026-12-19. Keep `settings.json`, `purchases.csv` and `events.csv` out of anything public: they show your settings, purchases or exclusions.
+- **`scripts/model_weight_test.py`:** `--db` and `--settings` are required, `--workers` sets how many months train at once (2). It writes `report.md` and its data to `model_weight_test/` (about 1 GB). It took 27 minutes on the database of 2026-12-19, with each model calibrated on its newest events only. Calibrating on every event, as shipped, fits each model six times in place of once, so expect several times as long. Keep `settings.json`, `purchases.csv` and `events.csv` out of anything public: they show your settings, purchases or exclusions.
 - **`scripts/model_accuracy_test.py`:** `--db`, `--settings` and `--forecasts` are required. The forecasts must come from the same pair database. `--first-month` and `--last-month` (`YYYY-MM`) default to January and November 2026. `--workers` sets how many months train at once (2). It writes to `model_accuracy_test/` (about 1 GB). Keep `settings.json`, `tries.json`, `main_try.json`, `purchases.csv` and `purchases_average.csv` out of anything public.
 - **Order of the accuracy test:** `--blend-only` is for information and is not a try (`blend.md`). Then the main try, with no extra flag (`main_try.md`). Then `--average`, which stops unless the main try passed (`average.md`). Then, about 150 settled events after a pass, `--new-since YYYY-MM-DD` with the day of the try, plus `--average` if the average was the one to use (`new_events.md`).
 - **A stopped run carries on** with what it had not finished. Both exit 0 when finished, whatever the answer, and 1 when they could not. Both exit 130 after Ctrl-C.

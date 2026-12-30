@@ -2149,9 +2149,10 @@ MODEL_ROW_WEIGHT_NOTES: dict[str, str] = {
 # log-odds, the forecast is the price + a level + a share of the model's
 # difference from the price. The level and the share (0 to 1) are fitted on
 # events the model did not learn from and pulled toward 0, so a model that adds
-# nothing gives the price back (model_wrappers.fit_last_step). It gives every
-# model a new key. False, as shipped, changes nothing
-MODEL_PRICE_START = False
+# nothing gives the price back (model_wrappers.fit_last_step). True, as shipped;
+# with False each model forecasts on its own and is calibrated
+# (MODEL_CALIBRATION). Each way gives every model its own key
+MODEL_PRICE_START = True
 # How hard the last step's level and share are pulled towards 0, where a forecast
 # is the price itself: 8 x each one squared is added to the misses it is fitted
 # on, one miss per event. Fixed, never chosen from the data
@@ -2353,26 +2354,31 @@ MODEL_MIN_TRAIN_EVENTS = 100
 # 5 event groups: a column found on one event's pairs alone would let the
 # model learn that event's outcome
 MODEL_MIN_ONEHOT_EVENTS = 5
-# Calibration: each month's model learns from its older event groups and is
-# then calibrated (its forecasts mapped to how often pairs really paid) on
-# its newest ones, which it never learned from. The newest groups are kept
-# back until they hold at least 20% of the month's pairs and at least 30
-# groups; with too few groups the month's model learns from them all and is
-# not calibrated. MODEL_CALIBRATION picks the events:
-#   newest_events: as above, the shipped choice
-#   all_events: every one of them. The month's events are dealt into
-#     MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a model that
-#     learned from the other four, and the month's model is calibrated on all
-#     those forecasts and then learns from every event. It trains six models
-#     in place of one, and gives every model a new key. A month whose events
-#     cannot be dealt out so does as newest_events
-MODEL_CALIBRATION = "newest_events"
+# Calibration: a model's forecasts are mapped to how often pairs really paid,
+# on events it did not learn from. With MODEL_PRICE_START on, its last step
+# takes this mapping's place, fitted on the same events. MODEL_CALIBRATION picks
+# them:
+#   newest_events: each month's model learns from its older event groups and
+#     is calibrated on its newest ones. The newest groups are kept back until
+#     they hold at least 20% of the month's pairs and at least 30 groups; with
+#     too few groups the month's model learns from them all and is not
+#     calibrated
+#   all_events, the shipped choice: every one of them. The month's events are
+#     dealt into MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a
+#     model that learned from the other four, and the month's model is
+#     calibrated on all those forecasts and then learns from every event. It
+#     trains six models in place of one. A month whose events cannot be dealt
+#     out so does as newest_events
+# Each choice gives every model its own key
+MODEL_CALIBRATION = "all_events"
 MODEL_CALIBRATION_CHOICES: tuple[str, ...] = ("newest_events", "all_events")
 MODEL_CALIBRATION_FOLDS = 5
 MODEL_CALIBRATION_SHARE = 0.20
 MODEL_MIN_CALIBRATION_EVENTS = 30
 # The least slope a calibration on every event may have. Above 0, so it keeps the
-# order the model ranks pairs in
+# order the model ranks pairs in. With MODEL_PRICE_START on, as shipped, the last
+# step takes calibration's place and this number has no effect; while every event
+# calibrates, a change to it still gives every model a new key
 MODEL_LEAST_SLOPE = 0.1
 # The seed every model and every random choice of training starts from (any
 # fixed number: changing it gives every month's model a new key)
@@ -2434,6 +2440,36 @@ MODEL_SIZED_PARAMS: dict[str, dict] = {
         "penalty": 2_000, "held_share": 0.15, "batch_rows": 200, "look_every": 50,
         "patience": 10, "least_gain": 0.0001, "most_passes": 20},
 }
+# The share of a model's known pairs (or single contracts) whose events are held back,
+# newest first, to pick its settings on, and the fewest event groups that part may hold
+MODEL_VALIDATION_SHARE = 0.20
+MODEL_MIN_VALIDATION_EVENTS = 30
+# The parts the held-back events are dealt into, so each candidate's last step is fitted
+# on held-back events other than the ones it is scored on
+MODEL_TUNING_FOLDS = 5
+# "best": the candidate with the lowest log loss on the held-back events; an exact tie
+# goes to the one whose own forecasts stay closest to Kalshi's price there.
+# "one_standard_error", the cautious choice: of the candidates that are not worse than
+# the best by more than one standard error of their event-by-event difference, the one
+# closest to the price. Each pick records what the other rule would have taken
+MODEL_TUNING_RULE = "best"
+MODEL_TUNING_RULES = ("best", "one_standard_error")
+# The network's choice that keeps its own stop on held-back events
+MODEL_TUNING_EVENT_STOP = "event_stop"
+# What is tried for each kind: setting -> values. A kind's candidates are every
+# combination, the first setting changing slowest. The order decides only between
+# candidates that tie on the score and on how close they stay to the price.
+# min_child_weight is in XGBoost's own unit, the summed hessian of a branch's rows: at
+# these prices 1,500 is roughly 6,000 to 17,000 hours, so in a month of fewer than about
+# 30,000 rows a candidate with 1,500 splits nothing and gives the price plus one number.
+# An empty dict tunes nothing
+MODEL_TUNING_GRIDS: dict[str, dict[str, tuple]] = {
+    "logit": {"C": (0.00001, 0.0001, 0.001, 1.0)},
+    "random_forest": {},
+    "xgboost": {"n_estimators": (5, 25, 100, 300), "max_depth": (1, 2, 5),
+                "min_child_weight": (1_500, 1)},
+    "neural_network": {"passes": (1, 3, 10, MODEL_TUNING_EVENT_STOP)},
+}
 # Each kind's training version: how many times the code that trains it has
 # changed what it learns. A trained model is used again for as long as its rows,
 # settings and libraries are the same, and nothing in those says that the code
@@ -2478,8 +2514,10 @@ MODEL_SPREAD_BAND_COUNT = 10
 MODEL_IMPORTANCE_TOP = 20
 # The neural network has no weights per column to read, so its importance is
 # measured by shuffling one column at a time and seeing how much its log loss
-# worsens (scikit-learn's permutation importance), on at most this many of
-# its calibration rows, each column shuffled this many times
+# worsens (scikit-learn's permutation importance), on at most this many of the
+# rows kept back to calibrate it, each column shuffled this many times. With no
+# row kept back (every event calibrates it, as shipped, or it is not
+# calibrated), those are rows it learned from
 MODEL_PERMUTATION_ROWS = 10_000
 MODEL_PERMUTATION_REPEATS = 5
 # What each input column does to a final model's forecast (input_effects.py),

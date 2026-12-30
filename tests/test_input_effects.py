@@ -212,7 +212,7 @@ def test_too_few_hours_of_other_events_is_an_error():
 
 @pytest.fixture(scope="module", autouse=True)
 def _small_constants():
-    """Patch the training constants small, as shipped otherwise: inputs are reshaped."""
+    """Patch the training constants small, with reshaped inputs on."""
     small = _SMALL | {"MODEL_RESHAPED_INPUTS": True}
     with pytest.MonkeyPatch.context() as patcher:
         for name, value in small.items():
@@ -228,11 +228,14 @@ def base_db(tmp_path_factory):
 
 @pytest.mark.parametrize("kind, changes", [
     *((kind, changes) for changes in (
-        {}, {"price_start": True}, {"calibration": "all_events"}, {"sized_to_events": True})
+        {}, {"price_start": True}, {"calibration": "all_events"}, {"sized_to_events": True},
+        # Both switches on, which is what config.py ships
+        {"price_start": True, "calibration": "all_events"})
       for kind in config.MODEL_KINDS),
     # With no column reshaped, both sides are the same call for every kind
     ("logit", {"reshaped_inputs": False})],
-    ids=lambda value: value if isinstance(value, str) else "+".join(value) or "as shipped")
+    ids=lambda value: (value if isinstance(value, str)
+                       else "+".join(value) or "reshaped inputs alone"))
 def test_the_effects_ask_the_same_model_the_file_holds(base_db, kind, changes):
     constants = replace(model_lab._constants_now(), **changes)
     conn = pair_db.open_read_only(base_db)

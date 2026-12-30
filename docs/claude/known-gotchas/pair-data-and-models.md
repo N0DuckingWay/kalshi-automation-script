@@ -568,15 +568,15 @@ Each month's model reads the database's model input columns, and its file holds 
 
 ### Calibration
 
-Calibration moves a model's forecasts to match how often such pairs really paid. As shipped (`config.MODEL_CALIBRATION = "newest_events"`), a month's model learns from its older event groups and is calibrated on its newest.
+Calibration moves a model's forecasts to match how often such pairs really paid. With the price start on, as shipped, its last step takes calibration's place. `config.MODEL_CALIBRATION` picks the events either one is fitted on: every event group (`"all_events"`, as shipped), or only the newest (`"newest_events"`), which the month's model then never learns from.
 
-- **What is kept back:** the newest groups, until they hold at least 20% of the training pairs (`config.MODEL_CALIBRATION_SHARE`) and at least 30 groups (`config.MODEL_MIN_CALIBRATION_EVENTS`). No group kept back has an hour the model learned from.
+- **What is kept back** under `"newest_events"`, and in a month whose events cannot be dealt into parts: the newest groups, until they hold at least 20% of the training pairs (`config.MODEL_CALIBRATION_SHARE`) and at least 30 groups (`config.MODEL_MIN_CALIBRATION_EVENTS`). No group kept back has an hour the model learned from.
 - **When a month runs uncalibrated:** when fewer groups would be left to learn from than were kept back, or when either part holds only pairs that paid or only pairs that did not. The model then learns from every group, and the results say it was not calibrated.
-- **Known limit: calibration can reverse a model's ranking.** If the model was wrong on the events kept back, the pairs it liked best get its lowest chances. The Models page names such months under its By month table.
+- **Known limit, with the price start off: calibration can reverse a model's ranking.** If the model was wrong on the events kept back, the pairs it liked best get its lowest chances. The Models page names such months under its By month table.
 
 ### The switches that change training
 
-The guide lists [the switches and what each does](../../guide/backtest.md#switches-that-change-how-the-models-learn). The comments in `config.py` give the numbers behind them. As shipped, only reshaped inputs is on.
+The guide lists [the switches and what each does](../../guide/backtest.md#switches-that-change-how-the-models-learn). The comments in `config.py` give the numbers behind them. As shipped, the price start, calibrating on every event and reshaped inputs are on.
 
 - **Switching back uses the earlier models again.** Each switch adds its name, its version word and its numbers to a model's key.
 - **A live run follows the model file it pins, never these switches.** A file trained either way loads and scores.
@@ -585,9 +585,9 @@ The guide lists [the switches and what each does](../../guide/backtest.md#switch
 
 What to know about each switch:
 
-- **Starting from Kalshi's price (`MODEL_PRICE_START`):** the price here is 1 − [the monthly k](#the-monthly-k) × the pair's gap. A last step, fitted on the event groups kept back, decides how much of the model's difference from it to keep, from none to all. It cannot reverse a ranking. With nothing kept back, the forecast is the price. A month whose pairs have no price gap at all stops the training: every kind is then listed as not trained. It starts from this one k even when K by days is saved.
+- **Starting from Kalshi's price (`MODEL_PRICE_START`):** the price here is 1 − [the monthly k](#the-monthly-k) × the pair's gap. A last step, fitted on events the model did not learn from (every group when every event calibrates, as shipped; otherwise the groups kept back), decides how much of the model's difference from it to keep, from none to all. It cannot reverse a ranking. With nothing to fit it on, the forecast is the price. A month whose pairs have no price gap at all stops the training: every kind is then listed as not trained. It starts from this one k even when K by days is saved.
 - **XGBoost needs that starting price at every forecast too.** Without it, it silently starts from its own value.
-- **Calibrating on every event (`MODEL_CALIBRATION = "all_events"`):** the event groups are dealt into 5 parts, and each part is forecast by a model that learned from the other four. That is six trainings a month in place of one. A month that cannot be split that way (too few groups, or a part whose other four hold one outcome or no price gap) falls back to `"newest_events"`, and the log says so. Its slope is held at 0.1 or more, so it cannot reverse a ranking either.
+- **Calibrating on every event (`MODEL_CALIBRATION = "all_events"`, as shipped):** the event groups are dealt into 5 parts, and each part is forecast by a model that learned from the other four. That is six trainings a month in place of one. A month that cannot be split that way (too few groups, or a part whose other four hold one outcome or no price gap) falls back to `"newest_events"`, and the log says so. With the price start off, its slope is held at 0.1 or more, so it cannot reverse a ranking either.
 - **Models sized to events (`MODEL_SIZED_TO_EVENTS`):** simpler models, each trained as if `MODEL_ROW_WEIGHTS` were `"pair_planned"`, whatever that setting says. An event's hours all share its result, so a model that counts hours takes a few hundred events for tens of thousands of facts.
 - **Its limit on XGBoost** says that a wider gap never raises the forecast, everything else the same. The fee has no limit, so where the fee moves with the gap a forecast can still rise a little.
 - **The average of the four (`MODEL_EQUAL_AVERAGE`):** a fifth forecast that learns nothing itself. It is missing for a month, or as a final file, whenever one of the four is. Switching it on trains nothing. A saved choice of it keeps trading with the switch off, as long as its file is there: refusing it would stop every live run.
@@ -604,7 +604,7 @@ With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored column
 - **Do not score a training hour from a table that leaves out only its own event.** The difference would give its result away. Whole parts of events are left out instead.
 - **A new stored column must be placed on purpose.** `tests/test_model_wrappers.py::test_every_stored_column_is_read_or_left_out_on_purpose` fails until it is read or named as left out.
 - **With "sized to events" on too,** a wider gap can still raise XGBoost's forecast a little, because the move columns have no limit.
-- **On the Models page** the neural network's two category scores can look somewhat heavier than they are for a model that was not calibrated.
+- **On the Models page** the neural network's two category scores can look somewhat heavier than they are for a model with no rows kept back to calibrate it (every event calibrates it, as shipped, or it is not calibrated).
 
 ### The monthly k
 
@@ -951,6 +951,7 @@ The commands and what each option does are in [the guide](../../guide/backtest.m
 4. No more than six tries have used the same months.
 
 - **Why six tries and 98.33%:** each try is another chance to be lucky, so a 10% allowance for luck is shared by six. The weight test and K by days already used two. `tries.json` counts the rest.
+- **The versions it trains:** today's (config.py as it is), a plain one with the price start and calibrating on every event turned off, and that plain one with each change and with all three.
 - **What counts as another try:** other months, another last day of data, another way of training (the switches and the columns read are part of it) or other saved buying rules. Running the same try again does not count.
 - **It does not compare reshaped inputs with stored ones.** Every version in one try reads its inputs the same way.
 - **Expect a no.** On made-up data with about 150 purchases, a model with a modest real edge passed about 6 times in 100.

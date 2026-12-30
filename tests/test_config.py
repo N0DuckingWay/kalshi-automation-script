@@ -487,6 +487,31 @@ class TestModelRowWeights:
         assert f"/{config.MODEL_WEIGHT_TEST_DIRNAME}/" in ignored
 
 
+class TestModelTuning:
+    """What each kind of model tries when it picks its settings, and how one is picked."""
+
+    def test_the_values_to_try_are_the_owner_s_table(self):
+        assert config.MODEL_TUNING_GRIDS == {
+            "logit": {"C": (0.00001, 0.0001, 0.001, 1.0)},
+            "random_forest": {},
+            "xgboost": {"n_estimators": (5, 25, 100, 300), "max_depth": (1, 2, 5),
+                        "min_child_weight": (1_500, 1)},
+            "neural_network": {"passes": (1, 3, 10, "event_stop")}}
+        # One entry for each kind. A kind's first setting changes slowest, and the order
+        # decides between two candidates that tie on the score and on how close they stay
+        assert list(config.MODEL_TUNING_GRIDS) == list(config.MODEL_KINDS)
+        assert list(config.MODEL_TUNING_GRIDS["xgboost"]) == [
+            "n_estimators", "max_depth", "min_child_weight"]
+        assert config.MODEL_TUNING_EVENT_STOP == "event_stop"
+
+    def test_the_held_back_events_and_the_rule_that_picks(self):
+        assert config.MODEL_VALIDATION_SHARE == 0.20
+        assert config.MODEL_MIN_VALIDATION_EVENTS == 30
+        assert config.MODEL_TUNING_FOLDS == 5
+        assert config.MODEL_TUNING_RULES == ("best", "one_standard_error")
+        assert config.MODEL_TUNING_RULE == "best"
+
+
 class TestPairDataFile:
     """
     The pair database's file, its windows and quote age limit, and what git

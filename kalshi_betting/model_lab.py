@@ -125,7 +125,9 @@ Notes:
       planned hours (_row_weights), keeps the rows that count more with a
       higher chance (_choose_rows, by the same draw), and passes the weights
       to the model, to its calibration and to the neural network's column
-      importance. Filling empty values and scaling columns stay unweighted.
+      importance. A last step in calibration's place (below) gives each pair
+      about one vote instead, whatever the choice. Filling empty values and
+      scaling columns stay unweighted.
       The neural network takes weights only from scikit-learn 1.7 on.
     - Columns. Each month's model reads the database's model input columns
       (its meta table's list, every value from candles at or before the
@@ -140,7 +142,8 @@ Notes:
       above and with the calibration pairs in, and weights each hour 1 / the
       pair's planned hours. It is a yardstick, and the price a model starts
       from when config.MODEL_PRICE_START is on (below).
-    - Calibration. The month's training groups are put in order of their
+    - Calibration on the newest events (config.MODEL_CALIBRATION at
+      "newest_events"). The month's training groups are put in order of their
       newest later deadline, and the newest are kept back until they hold
       config.MODEL_CALIBRATION_SHARE of the pairs and
       config.MODEL_MIN_CALIBRATION_EVENTS groups. The model learns from the
@@ -149,16 +152,19 @@ Notes:
       group has a row the model learned from. With too few groups, or one
       outcome only on either side, the model learns from every group and is
       not calibrated.
-    - Calibrating on every event (config.MODEL_CALIBRATION at "all_events";
-      "newest_events" as shipped). No group is kept back: five models, each
-      learning from four fifths of the groups, forecast the fifth they did not
-      see, the last step of model_wrappers.EveryEvent is fitted on all of
-      those forecasts, and the month's model learns from every group.
-    - Starting from the price (config.MODEL_PRICE_START, off as shipped).
+    - Calibrating on every event (config.MODEL_CALIBRATION at "all_events",
+      as shipped). No group is kept back: five models, each learning from
+      four fifths of the groups, forecast the fifth they did not see, a last
+      step (model_wrappers.EveryEvent, or PriceStart when models start from
+      the price) is fitted on all of those forecasts, and the month's model
+      learns from every group. A month whose groups cannot be dealt out so
+      does as above.
+    - Starting from the price (config.MODEL_PRICE_START, on as shipped).
       Each model is kept close to the chance the month's k gives a pair: a
       last step, model_wrappers.PriceStart, takes calibration's place and
       moves a forecast from that price toward the model's own only as far as
-      the kept-back groups support.
+      events it did not learn from support (the kept-back groups, or every
+      group when every event calibrates).
     - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, on as shipped). Each
       model's first step, model_wrappers.ReshapedInputs, turns the columns
       above into config.MODEL_RESHAPED_COLUMNS and hands on those
@@ -323,8 +329,9 @@ _PREDICTIONS_TABLES = (
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     # One row per kind and tested month: the month model's key and file,
     # when it was trained, what it learned from (pairs, event groups and
-    # hourly rows), how many groups were kept back to calibrate it and
-    # whether it was calibrated, and its input columns (a JSON list)
+    # hourly rows), how many of those groups calibrated it (the ones kept
+    # back, or all of them when every event calibrates; 0 when it was not
+    # calibrated), whether it was, and its input columns (a JSON list)
     """CREATE TABLE months (
   kind TEXT NOT NULL,
   month TEXT NOT NULL,
@@ -1921,10 +1928,15 @@ class _Plan:
             places in the database's input columns.
         columns (tuple[str, ...]): Their names, in order.
         held_groups (np.ndarray): bool by group: the groups kept back to
-            calibrate the model (none when it cannot be calibrated).
-        calibration_events (int): How many groups that is.
-        why_uncalibrated (str | None): Why no groups were kept back, in plain
-            words; None when some were.
+            calibrate the model. _plan marks the newest ones, whatever
+            config.MODEL_CALIBRATION says (none when the model cannot be
+            calibrated); _training_set clears the marks in the copy it keeps
+            when every group calibrates the model.
+        calibration_events (int): How many groups calibrate it: the marked
+            ones, or every group in the copy _training_set keeps when they
+            all do.
+        why_uncalibrated (str | None): Why no group calibrates it, in plain
+            words; None when some do.
     """
     cutoff: date
     pairs: np.ndarray
@@ -2080,7 +2092,8 @@ class _TrainingSet:
         rate (float): The share of buyable hours kept: with every row
             counting the same, the one rate each row's draw is below;
             otherwise the rows kept over the buyable hours.
-        calibrated (bool): Whether the model is calibrated on the held rows.
+        calibrated (bool): Whether the model is calibrated: on the held rows,
+            or on every row when there are folds.
         why_uncalibrated (str | None): Why not, in plain words; None when it is.
         digest (str): SHA-256 hex of the column list, the rows' values and
             outcomes and the held flags, in row order.
@@ -2702,7 +2715,8 @@ def _weighting_text(training: _TrainingSet, constants: _Constants) -> str:
         str: e.g. "row weights hour", "row weights pair_leaf (keep
             multiplier 812.5, smallest leaf 140)", or "row weights
             pair_capped (rows learned from kept with a chance of 16 /
-            planned hours, rows calibrated on: keep multiplier 812.5)".
+            planned hours, rows calibrated on: keep multiplier 812.5)",
+            which stops after "hours" when no row is kept back to calibrate.
     """
     text = f"row weights {constants.row_weights}"
     if training.weights is None:
@@ -2710,8 +2724,10 @@ def _weighting_text(training: _TrainingSet, constants: _Constants) -> str:
     parts = ["every row kept" if math.isinf(training.multiplier)
              else f"keep multiplier {training.multiplier:.6g}"]
     if constants.row_weights == "pair_capped":
-        # The cap alone decides the rows learned from; the multiplier the others
-        calibrated_on = [f"rows calibrated on: {parts[0]}"] if training.calibrated else []
+        # The cap alone decides the rows learned from; the multiplier those kept
+        # back to calibrate, and none is when every event calibrates
+        kept_back = training.calibrated and training.folds is None
+        calibrated_on = [f"rows calibrated on: {parts[0]}"] if kept_back else []
         parts = [f"rows learned from kept with a chance of {constants.pair_row_cap} / planned "
                  "hours", *calibrated_on]
     if training.leaf_size is not None:
@@ -3214,7 +3230,7 @@ def _fit_on_every_event(kind: str, training: _TrainingSet, constants: _Constants
 
 def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any, int]:
     """
-    Fit one kind's model on a training set, and calibrate it on the groups kept back.
+    Fit one kind's model on a training set, and calibrate it.
 
     With calibration, the model learns from the rows of the groups not kept
     back, and scikit-learn's CalibratedClassifierCV then fits a sigmoid from
@@ -3355,9 +3371,9 @@ def _ranking(model: Any) -> str | None:
         model (Any): A fitted model of _fit.
 
     Returns:
-        str | None: "reversed", "kept" or, for a last step fitted on held-back
-            events, "fixed" (config.MODEL_RANKINGS). Returns None for a model
-            that was not calibrated.
+        str | None: "reversed", "kept" or, for a last step fitted on at least
+            one event, "fixed" (config.MODEL_RANKINGS). Returns None for a
+            model that was not calibrated.
     """
     from sklearn.calibration import CalibratedClassifierCV
 
@@ -4729,8 +4745,8 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
                 raise ModelLabError(f"{path} holds no {config.MODEL_NAMES[kind]} model")
             # What each month's model learned from, as the month's record holds it
             records = {datetime.strptime(month, _MONTH_FORMAT).date():
-                       (int(pairs), int(events), int(held_back), bool(calibrated))
-                       for month, pairs, events, held_back, calibrated in conn.execute(
+                       (int(pairs), int(events), int(calibration_events), bool(calibrated))
+                       for month, pairs, events, calibration_events, calibrated in conn.execute(
                            "SELECT month, training_pairs, training_events, calibration_events, "
                            "calibrated FROM months WHERE kind = ? ORDER BY month", (kind,))}
             tested = tuple(records)

@@ -580,6 +580,8 @@ Use this after you change how the models are trained, and nothing else. It keeps
 |---|---|
 | Nothing | Nothing; it says so and changes nothing |
 | One kind's settings in `MODEL_PARAMS` (or `MODEL_SIZED_PARAMS` while `MODEL_SIZED_TO_EVENTS` is on) | That kind, and the average when it is on |
+| One kind's grid in `MODEL_TUNING_GRIDS` | That kind, and the average when it is on |
+| `MODEL_VALIDATION_SHARE`, `MODEL_MIN_VALIDATION_EVENTS`, `MODEL_TUNING_FOLDS` or `MODEL_TUNING_RULE` | Every kind that has a grid (all but the random forest), and the average when it is on |
 | `MODEL_PRICE_START`, `MODEL_CALIBRATION`, `MODEL_SIZED_TO_EVENTS`, `MODEL_RESHAPED_INPUTS` or `MODEL_MIN_ONEHOT_EVENTS` | Every kind |
 | `MODEL_ROW_WEIGHTS` | Every kind. While `MODEL_SIZED_TO_EVENTS` is on, nothing, because that switch sets the row weights itself |
 | `MODEL_TRAIN_MAX_ROWS` | Every kind. With `MODEL_ROW_WEIGHTS` at "pair_capped" it limits only the hours a model is calibrated on, so with `MODEL_CALIBRATION` at "all_events" as well it usually changes nothing |
@@ -649,7 +651,7 @@ Four kinds of model forecast the chance that a pair pays, from one hour's prices
 
 Every full backtest trains the models after it rebuilds the pair database, so the first command is only for training without a backtest. It asks Kalshi for nothing. `--db PATH` reads another database, and `--out DIR` writes to another folder than `models/`.
 
-- **Time and memory:** about 8 minutes and 1.3 GB for the first training, on about 3,200 pairs, and about 1 minute when nothing changed. Later runs train only what changed, and the final models whenever there are new days of data.
+- **Time and memory:** calibrating on every event (`MODEL_CALIBRATION` at "all_events", as shipped) fits each model six times in place of once, so the first training takes longer than one calibrated on the newest events only, which takes about 8 minutes and 1.3 GB on about 3,200 pairs. A run with nothing changed takes about 1 minute. Later runs train only what changed, and the final models whenever there are new days of data.
 - **What it writes:** each kind's final model file, `manifest.json` (the list of them), `predictions.sqlite` (the forecasts), `predictions.sha256` (their checksum) and each month's models. Progress goes to `kalshi_model_lab.log`.
 - **If the forecasts no longer match their checksum,** because the file was damaged or another program changed it, the next training says so and makes every forecast and every final model again, which adds only minutes. The same happens once in a folder that has no checksum yet. In such a folder run a full backtest or `--new-models-only` first, not this command: it replaces what `--new-models-only` compares with, which then needs a full backtest.
 - **Exit codes:** 0 when at least one kind has a final model, 1 when none has or the training failed.
@@ -663,8 +665,8 @@ These are settings in `config.py`. Changing any of them but the average trains e
 
 | Setting | As shipped | What the other choice does |
 |---|---|---|
-| `MODEL_PRICE_START` | `False` | Each forecast starts from Kalshi's price and moves away only as far as other events support. A model that adds nothing gives the price back |
-| `MODEL_CALIBRATION` | `"newest_events"` | `"all_events"` calibrates on every event, not only the newest. It trains six models in place of one |
+| `MODEL_PRICE_START` | `True` | `False` uses the model's own forecast, calibrated. With `True` each forecast starts from Kalshi's price and moves away only as far as other events support, so a model that adds nothing gives the price back |
+| `MODEL_CALIBRATION` | `"all_events"` | `"newest_events"` calibrates each model on its newest events only, which it never learns from, and trains one model in place of six |
 | `MODEL_SIZED_TO_EVENTS` | `False` | Simpler models, sized to the number of events, where each pair counts about once |
 | `MODEL_ROW_WEIGHTS` | `"hour"` | Every hour counts the same, so long-lived pairs weigh more. The other choices give each pair about one vote |
 | `MODEL_EQUAL_AVERAGE` | `False` | Adds a fifth forecast, "Equal average", the plain average of the four. It is missing when any of the four is |

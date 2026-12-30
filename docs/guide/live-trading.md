@@ -53,7 +53,7 @@ A few values that only a hand edit can produce can be traded but not shown on th
 Older code refuses a file that holds a setting it does not know, and then every live run, scheduled or not, exits `2` until defaults are saved again there. Even with everything optional off, this version's file holds `rebalance_wait_days` and `buy_min_days_to_close`, which old enough code refuses.
 
 - **Turn off and save first** whatever the older code lacks: Rebalance, Sell, Per-category k, K by days, Pair choice, Model rules or Model based trading.
-- **A model saved for older code** must be one it knows: a logit, random forest, XGBoost or neural network trained with every training switch off ([Models](backtest.md#models) describes the switches; `MODEL_RESHAPED_INPUTS` is on as shipped). Older code refuses the equal average of the four, and may fail to load a model trained with a switch on.
+- **A model saved for older code** must be one it knows: a logit, random forest, XGBoost or neural network trained with every training switch off ([Models](backtest.md#models) describes the switches; `MODEL_PRICE_START`, `MODEL_CALIBRATION` at "all_events" and `MODEL_RESHAPED_INPUTS` are on as shipped). Older code refuses the equal average of the four, and may fail to load a model trained with a switch on.
 - **Move every checkout that trades together,** and restart the scheduler and `./start_dashboard.sh`.
 - **Run one full backtest afterwards** before using `--dashboard-only`: older code does not read results saved by newer code.
 

@@ -4,11 +4,11 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests the changes to training that are off as shipped
-    (config.MODEL_CHANGES), each switched on: what the model learns from,
-    what it can never do, what its files hold, and that a live run can load
-    them. test_model_lab.py checks that with every change off training is as
-    it always was.
+    Tests the switched changes to model training (config.MODEL_CHANGES),
+    each turned on over settings with every change off, whatever config.py
+    ships: what the model learns from, what it can never do, what its files
+    hold, and that a live run can load them. test_model_lab.py checks that
+    with every change off training is as it always was.
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live, model_wrappers and
@@ -105,10 +105,10 @@ def price_models(price_rows, price_constants) -> dict[str, model_wrappers.PriceS
 
 # ── As shipped ────────────────────────────────────────────────────────────────
 
-def test_only_reshaped_inputs_is_on_as_shipped():
+def test_the_price_start_every_event_and_reshaped_inputs_are_on_as_shipped():
     source = Path(config.__file__).read_text(encoding="utf-8")
-    assert "\nMODEL_PRICE_START = False\n" in source
-    assert '\nMODEL_CALIBRATION = "newest_events"\n' in source
+    assert "\nMODEL_PRICE_START = True\n" in source
+    assert '\nMODEL_CALIBRATION = "all_events"\n' in source
     assert "\nMODEL_SIZED_TO_EVENTS = False\n" in source
     assert "\nMODEL_EQUAL_AVERAGE = False\n" in source
     assert "\nMODEL_RESHAPED_INPUTS = True\n" in source
@@ -662,6 +662,19 @@ def test_weights_average_1_over_the_rows_each_model_learns_from(base_db, facts, 
         *(int((training.folds != part).sum()) for part in range(5)), len(training.paid)]
     for weights in seen:
         assert weights.mean() == pytest.approx(1.0) and weights.std() > 0.1
+
+
+def test_the_log_names_no_rows_kept_back_when_every_event_calibrates(base_db, facts,
+                                                                     every_constants):
+    """With "pair_capped" the keep multiplier decides only the rows kept back, and here none is."""
+    def told(calibration: str) -> str:
+        """The log's words for the month's rows, its model calibrated this way."""
+        constants = replace(every_constants, row_weights="pair_capped", calibration=calibration)
+        return model_lab._weighting_text(_rows_with(base_db, facts, constants), constants)
+
+    capped = "row weights pair_capped (rows learned from kept with a chance of 16 / planned hours"
+    assert told("newest_events").startswith(f"{capped}, rows calibrated on: keep multiplier ")
+    assert told("all_events") == f"{capped})"
 
 
 # ── Sized to events ───────────────────────────────────────────────────────────

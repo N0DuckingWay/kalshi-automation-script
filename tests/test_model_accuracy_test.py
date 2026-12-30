@@ -68,6 +68,9 @@ shared_code = script.weight_test
 # How far two forecasts of one model may differ through rounding alone, with room to spare
 _ROUNDING = 1e-5
 _FOREST = "random_forest"
+# The switches to training as config.py ships them, read before any test patches them
+_SHIPPED = {"price_start": config.MODEL_PRICE_START, "calibration": config.MODEL_CALIBRATION,
+            "sized_to_events": config.MODEL_SIZED_TO_EVENTS}
 
 
 def _range(value: float, low: float | None, high: float | None):
@@ -91,20 +94,26 @@ def test_the_code_of_another_folder_is_refused_before_anything_is_made(monkeypat
 
 def test_the_versions_are_today_all_together_and_each_alone():
     versions = script.versions()
-    assert list(versions) == ["today", "together", "price", "events", "sized"]
+    assert list(versions) == ["today", "together", "plain", "price", "events", "sized"]
     assert versions["today"].settings == {}
-    assert versions["together"].settings == {
-        "price_start": True, "calibration": "all_events", "sized_to_events": True}
-    # Each is exactly one of the bot's own switches, turned on
-    base = replace(model_lab._constants_now(), reshaped_inputs=False)
-    on = [replace(base, **version.settings).changes for version in versions.values()]
+    # Each version's switches over config.py's, as training reads them. "today" is config.py
+    # as it is, "plain" turns off the two of the script's changes that it has on, and each
+    # change is one step from plain, so no two rows are alike
+    shipped = replace(model_lab._constants_now(), **_SHIPPED)
+    trained = {name: replace(shipped, **version.settings) for name, version in versions.items()}
+    switches = {name: (made.price_start, made.calibration, made.sized_to_events)
+                for name, made in trained.items()}
+    assert switches == {
+        "today": (True, "all_events", False),
+        "together": (True, "all_events", True),
+        "plain": (False, "newest_events", False),
+        "price": (True, "newest_events", False),
+        "events": (False, "all_events", False),
+        "sized": (False, "newest_events", True)}
     # The average trains nothing: it has a try of its own. No version changes how the
     # inputs are read: each reads them as config.py says
-    names = tuple(name for name in config.MODEL_CHANGES
-                  if name not in ("equal_average", "reshaped_inputs"))
-    assert on == [(), names, *((name,) for name in names)]
-    assert all(replace(base, reshaped_inputs=True, **version.settings).reshaped_inputs
-               for version in versions.values())
+    assert not {"equal_average", "reshaped_inputs"} & {
+        name for version in versions.values() for name in version.settings}
 
 
 def test_only_the_deciding_model_has_more_than_one_seed():
@@ -489,7 +498,7 @@ def test_the_scores_can_be_worked_out_again_from_the_purchases(main_run):
 def test_the_report_gives_the_answer_the_tries_and_every_version(main_run):
     report = (main_run / "main_try.md").read_text()
     # So few purchases can never pass
-    assert "**No. Keep the simple rule, and leave the switches off.**" in report
+    assert "**No. Keep the simple rule: trade with your k, not with a model.**" in report
     assert f"it needs {script.MIN_PURCHASES}." in report
     assert "Tries used so far on these months: 3 of 6" in report
     for version in script.versions().values():
@@ -665,7 +674,9 @@ def test_the_average_waits_for_a_main_try_that_passed(files, main_run, tmp_path,
     assert "has not been run. Run this command without --average first" in told
     lost = tmp_path / "lost"
     shutil.copytree(main_run, lost)
-    assert "the main try did not pass" in _stopped(files, lost, capsys, "--average")
+    told = _stopped(files, lost, capsys, "--average")
+    assert ("the main try did not pass, so the average is not tried. Keep the simple rule: "
+            "trade with your k, not with a model") in told
     # A main try on other months, or on other data, is another one
     passed = _passed(main_run, tmp_path / "passed")
     months = ("--first-month", "2026-08", "--last-month", "2026-08")
@@ -816,7 +827,7 @@ def test_the_blend_trains_nothing_and_says_what_it_can_t_show(files, tmp_path, m
     assert {path.name for path in tmp_path.iterdir()} == {"blend.md", "settings.json", "test.log"}
     report = (tmp_path / "blend.md").read_text()
     assert "For information only: this is not a try and decides nothing" in report
-    assert "whose ranking was reversed. So it understates" in report
+    assert "whose ranking was reversed. So it can understate" in report
     # March to June have too few events with a known result before them
     assert "Left out, with fewer than 30 known events before them: March 2026" in report
     for kind in config.MODEL_KINDS:
