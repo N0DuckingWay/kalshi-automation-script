@@ -2782,6 +2782,9 @@ class TestTimeSeriesKellyParity:
             ("backtester", "yardstick_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # ... and Kalshi's own price in the Models page's table of months
             ("backtester", "_price_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
+            # ... and the band of mid spread each scored hour counts in, in the
+            # Models page's table of bands
+            ("backtester", "_model_views"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # Training scores Kalshi's own price on each month's test hours
             ("model_lab", "_check_new_months"): [["yes_a", "no_a", "yes_b", "no_b"]],
             ("backtester", "_calibration_observation"): [["entry['pA']", "entry['nA']",

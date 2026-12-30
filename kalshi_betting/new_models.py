@@ -1013,13 +1013,15 @@ def _part_of(results: backtester.ModelResults, kinds: Iterable[str]) -> dict[str
             "trades_excluded": {column: view.trades_excluded.get(column) for column in columns},
             "not_measured": [column for column in view.not_measured if column in columns]}
         for (start, row_set), view in results.views.items()}
-    # Each month alone is also scored for Kalshi's own price, which no model changes
-    part["month_scores"] = {
-        str(start): {"rows": scores.rows, "events": scores.events,
-                     "metrics": {metric: {column: cells.get(column) for column in
-                                          (*columns, config.MODEL_YARDSTICK_NAMES["price"])}
-                                 for metric, cells in scores.metrics.items()}}
-        for start, scores in results.month_scores.items()}
+    # Each month, and each band of mid spread, is also scored for Kalshi's own
+    # price, which no model changes
+    for name in ("month_scores", "band_scores"):
+        part[name] = {
+            str(key): {"rows": scores.rows, "events": scores.events,
+                       "metrics": {metric: {column: cells.get(column) for column in
+                                            (*columns, config.MODEL_YARDSTICK_NAMES["price"])}
+                                   for metric, cells in scores.metrics.items()}}
+            for key, scores in getattr(results, name).items()}
     part["cap_replays"] = {" ".join(map(str, key)): point
                            for key, point in (results.cap_replays or {}).items()
                            if key[0] in kinds}

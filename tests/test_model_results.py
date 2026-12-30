@@ -733,13 +733,20 @@ _RULES = [
     ({}, lambda r: setattr(r, "month_scores", []), "month_scores is a list, not a dict"),
     ({}, lambda r: r.month_scores.pop(date(2026, 10, 1)),
      "month_scores: its months are not the tested months in order"),
-    ({}, lambda r: r.month_scores.update({date(2026, 9, 1): 3}), "is a int, not a ModelMonthScores"),
+    ({}, lambda r: r.month_scores.update({date(2026, 9, 1): 3}), "is a int, not a ModelPartScores"),
     ({}, lambda r: r.month_scores.update({date(2026, 9, 1): replace(
         r.month_scores[date(2026, 9, 1)], events=10**9)}), "no more events than rows"),
     ({}, lambda r: r.month_scores[date(2026, 9, 1)].metrics["log_loss"].pop("Kalshi's price"),
      "its log_loss row has the columns"),
     ({}, lambda r: r.month_scores[date(2026, 9, 1)].metrics["brier_score"].update(
         Logit=(1.5, None, None)), "brier_score of 'Logit'"),
+    # The scores in each band of mid spread
+    ({}, lambda r: setattr(r, "band_scores", []), "band_scores is a list, not a dict"),
+    ({}, lambda r: r.band_scores.pop(9), "band_scores: its bands are not every band in order"),
+    ({}, lambda r: setattr(r, "band_scores", {}), "band_scores: its bands are not every band"),
+    ({}, lambda r: r.band_scores.update({3: 3}), "band_scores[3] is a int, not a ModelPartScores"),
+    ({}, lambda r: r.band_scores[4].metrics["log_loss"].pop("Kalshi's price"),
+     "its log_loss row has the columns"),
     # The changes to training that were switched on
     # The average of the four: beside all of them, or left out
     ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),

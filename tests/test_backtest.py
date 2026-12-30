@@ -3333,6 +3333,7 @@ class TestDashboardOnly:
                                         "before the input effects",
                                         "before the 31-day limit",
                                         "before the conditional values",
+                                        "before the mid-spread bands",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
@@ -3427,6 +3428,10 @@ class TestDashboardOnly:
             # The format a run saved before ModelResults held the second type
             # of SHAP value (conditional_shap)
             _rewrite_header(path, format="backtest-sweep-v20")
+        elif damage == "before the mid-spread bands":
+            # The format a run saved before ModelResults held the scores in
+            # each band of mid spread (band_scores)
+            _rewrite_header(path, format="backtest-sweep-v21")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3444,7 +3449,7 @@ class TestDashboardOnly:
                       "before the F scores", "before the my-rules rows",
                       "before the month scores", "before the input effects",
                       "before the 31-day limit",
-                      "before the conditional values"):
+                      "before the conditional values", "before the mid-spread bands"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3461,10 +3466,11 @@ class TestDashboardOnly:
                    "before the month scores": "v17",
                    "before the input effects": "v18",
                    "before the 31-day limit": "v19",
-                   "before the conditional values": "v20"}[damage]
+                   "before the conditional values": "v20",
+                   "before the mid-spread bands": "v21"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v21"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v22"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

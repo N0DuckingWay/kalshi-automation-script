@@ -892,15 +892,15 @@ class TestCharts:
             page = pages[name]
             cfg = _script_config(page)
             assert [panel["selects"] for panel in cfg["panels"]] == [
-                ["sel-from", "sel-rows"], ["sel-shap"], ["sel-months"]]
+                ["sel-from", "sel-rows"], ["sel-shap"], ["sel-months"], ["sel-bands"]]
             # The SHAP menu shows the note that says what its choice means
             assert [(v["div"], v["key"], v["use"], v["charts"])
                     for v in cfg["panels"][1]["views"]] == [
                 (f"shap-note-{name}", [name], [0], []) for name in model_page.SHAP_KINDS]
-            # The By month menu shows one figure's table at a time
-            assert [(v["div"], v["key"], v["use"], v["charts"])
-                    for v in cfg["panels"][2]["views"]] == [
-                (f"months-{key}", [key], [0], []) for key in _month_views(page)]
+            # The By month and By mid spread menus each show one figure's table at a time
+            for panel, name_of in zip(cfg["panels"][2:], ("months", "bands"), strict=True):
+                assert [(v["div"], v["key"], v["use"], v["charts"]) for v in panel["views"]] == [
+                    (f"{name_of}-{key}", [key], [0], []) for key in _figure_views(page, name_of)]
             panel = cfg["panels"][0]
             assert all(f'<select id="{sid}"' in page for sid in panel["selects"])
             blocks = _blocks(page)
@@ -967,7 +967,7 @@ class TestCharts:
 # ─── The lower sections ───────────────────────────────────────────────────────
 
 _SECTION_IDS = ["compare", "choices", "price", "tests", "learned", "entry", "calibration",
-                "inputs", "months", "notes"]
+                "inputs", "months", "bands", "notes"]
 _ENTRY_SETS = [("all", "All pairs"), ("monday_eligible", "Open at a Monday 9am checkpoint"),
                ("short_lived", "Open only between checkpoints")]
 _MONTH_TEXT = {date(2026, 9, 1): "Sep 2026", date(2026, 10, 1): "Oct 2026",
@@ -999,12 +999,23 @@ MONTH_MONEY = {"total_return": "Return", "trades": "Trades", "win_rate": "Win ra
 MONTH_ROWS = ["Sep 2026", "Oct 2026", "Nov 2026", "Dec 2026 (to Dec 17)"]
 
 
+# The By mid spread table's own figures and its rows
+BAND_MONEY = {"return_on_cost": "Return on cost", "profit": "Profit", "trades": "Trades",
+              "win_rate": "Win rate"}
+BAND_ROWS = [f"{low}–{low + 10}%" for low in range(0, 100, 10)]
+
+
 def _month_views(page: str) -> dict[str, Block]:
     """Each figure's block of the "By month" section, by the figure's key."""
-    section = _section(page, "months").split("<h3>")[0]
-    marks = list(re.finditer(r'<div id="months-([a-z0-5_]+)"( hidden)?>', section))
+    return _figure_views(page, "months")
+
+
+def _figure_views(page: str, name: str) -> dict[str, Block]:
+    """Each figure's block of the section named, "months" or "bands", by the figure's key."""
+    section = _section(page, name)
+    marks = list(re.finditer(rf'<div id="{name}-([a-z0-5_]+)"( hidden)?>', section))
     ends = [mark.start() for mark in marks[1:]] + [len(section)]
-    return {mark.group(1): Block("months", "", mark.group(1), bool(mark.group(2)),
+    return {mark.group(1): Block(name, "", mark.group(1), bool(mark.group(2)),
                                  section[mark.end():end])
             for mark, end in zip(marks, ends, strict=True)}
 
@@ -1575,7 +1586,7 @@ class TestLowerSections:
         # One table shows at a time, the first figure's until the menu is used
         assert [key for key, block in views.items() if not block.hidden] == ["accuracy_ratio"]
         section = _section(page, "months")
-        assert _headings(section) == ["Pairs left out of training"]
+        assert _headings(section) == []
         menu = re.search(r'<select id="sel-months"[^>]*>(.*?)</select>', section, re.S).group(1)
         assert re.findall(r'<optgroup label="([^"]+)">', menu) == [
             "Accuracy", "Loss", "Return, under your rules"]
@@ -1731,35 +1742,110 @@ class TestLowerSections:
         assert "Calibration reversed" not in _section(_build(tmp_path / "x.html", results),
                                                       "months")
 
-    def test_the_pairs_left_out_of_training_are_counted_by_how_they_settled(self, pages):
-        results = fx.model_results(saved="band")
-        section = _section(pages["band"], "months")
-        rows = _tables(section)[-1]
-        assert [c.text for c in rows[0]] == ["Month", "Both YES", "Both NO", "A NO and B YES"]
-        assert all(c.title for c in rows[0][1:])
-        assert "pays $0" in rows[0][3].title and "pays $1" in rows[0][1].title
-        expected = [[_MONTH_TEXT[month], *(f"{results.settle_dropped[month][o]:,}"
-                                           for o in config.MODEL_OUTCOMES)]
-                    for month in sorted(results.settle_dropped)]
-        assert [[c.text for c in row] for row in rows[1:]] == expected
-        assert [c.css for c in rows[0]] == [""] + ["num"] * 3
-        note = _notes(section)[-1]
-        assert (f"later deadline passed at least {config.MODEL_LABEL_SETTLE_DAYS} days "
-                "before the month began") in note
-        assert "had not settled by then" in note and "counted by how it settled" in note
+    # ── By mid spread ──
 
-    def test_an_outcome_a_month_does_not_list_counts_zero(self, tmp_path):
+    def test_by_mid_spread_has_a_row_for_every_ten_percent_and_a_menu_of_figures(self, pages):
+        page = pages["band"]
+        views = _figure_views(page, "bands")
+        assert list(views) == [*MONTH_FORECASTS, *BAND_MONEY]
+        assert [key for key, block in views.items() if not block.hidden] == ["accuracy_ratio"]
+        section = _section(page, "bands")
+        assert re.findall(r'<optgroup label="([^"]+)">', section) == [
+            "Accuracy", "Loss", "Money, buying any pair"]
+        assert dict(re.findall(r'<option value="([^"]+)"(?: selected)?>([^<]+)<', section)) == {
+            **MONTH_FORECASTS, **BAND_MONEY}
+        columns = ["Kalshi's price", fx.BAND_NAME, *list(config.MODEL_NAMES.values())[:4]]
+        for key, block in views.items():
+            table, = _tables(block.html)
+            before = ["Mid spread"] + ["Events", "Share paid"] * (key in MONTH_FORECASTS)
+            assert [cell.parts[0] for cell in table[0]] == before + columns, key
+            assert [row[0].text for row in table[1:]] == BAND_ROWS, key
+
+    def test_by_mid_spread_shows_each_band_s_own_scores(self, pages):
         results = fx.model_results(saved="band")
-        results.settle_dropped[fx.MONTHS[1]] = {"no/no": 4}
+        views = _figure_views(pages["band"], "bands")
+        for key in MONTH_FORECASTS:
+            table, = _tables(views[key].html)
+            write = (lambda v: f"{v:.2f}") if key == "accuracy_ratio" else (
+                (lambda v: f"{v:.3f}") if key in ("brier_score", "log_loss")
+                else (lambda v: f"{v:.1%}"))
+            for band, row in enumerate(table[1:]):
+                scored = results.band_scores[band]
+                assert row[0].title == f"{scored.rows:,} hours"
+                assert row[1].text == str(scored.events)
+                assert row[2].text == f"{scored.metrics['share_paid']['Logit'][0]:.1%}"
+                for cell, name in zip(row[3:], table[0][3:], strict=True):
+                    value = scored.metrics[key][name.parts[0]][0]
+                    assert cell.text == ("n/a" if value is None else write(value)), (key, band)
+
+    def test_by_mid_spread_money_counts_each_trade_in_the_band_it_was_bought_in(self, pages):
+        results = fx.model_results(saved="band")
+        views = {key: _tables(block.html)[0]
+                 for key, block in _figure_views(pages["band"], "bands").items()
+                 if key in BAND_MONEY}
+        replays = results.views[(fx.MONTHS[0], "all")].replays
+        names = [cell.parts[0] for cell in views["trades"][0]]
+        filled = set()
+        for name, point in replays.items():
+            place = names.index(name)
+            for band in range(10):
+                trades = [t for t in point.trades if band / 10 <= round(
+                    dashboard._entry_mid_spread(t), 6) < (band + 1) / 10]
+                shown = [views[key][band + 1][place].text for key in BAND_MONEY]
+                profit = sum(t.profit for t in trades)
+                if not trades:
+                    assert shown == ["n/a", "$0", "0", "n/a"]
+                    continue
+                filled.add(band)
+                assert shown[0] == (
+                    f"{profit / sum(t.total_cost + t.fees for t in trades):+.1%}")
+                assert shown[1].replace("$", "").replace(",", "") == f"{round(profit)}"
+                assert shown[2] == str(len(trades))
+                assert shown[3] == f"{sum(t.profit > 0 for t in trades) / len(trades):.1%}"
+        assert len(filled) > 1, "every trade was in one band, so this tests little"
+        price = names.index("Kalshi's price")
+        assert {views["trades"][row][price].text for row in range(1, 11)} == {"0"}
+
+    def test_a_mid_spread_with_no_hour_shows_no_scores(self, tmp_path):
+        results = fx.model_results(saved="band")
+        columns = results.band_scores[9].metrics["log_loss"]
+        results.band_scores[9] = backtester.ModelPartScores(rows=0, events=0, metrics={
+            metric: dict.fromkeys(columns, (None, None, None)) for metric in config.MODEL_METRICS})
         assert not backtester.model_results_problems(results)
-        rows = _tables(_section(_build(tmp_path / "x.html", results), "months"))[-1]
-        assert [c.text for c in rows[2]] == ["Oct 2026", "0", "4", "0"]
+        views = _figure_views(_build(tmp_path / "x.html", results), "bands")
+        table, = _tables(views["log_loss"].html)
+        assert [cell.text for cell in table[10]] == ["90–100%", "0"] + ["n/a"] * 7
 
-    def test_by_month_says_so_when_no_pair_was_left_out(self, tmp_path):
+    def test_by_mid_spread_with_a_saved_model_or_nothing_saved(self, pages):
+        for name in ("model", "none"):
+            for block in _figure_views(pages[name], "bands").values():
+                head = [cell.parts[0] for cell in _tables(block.html)[0][0]]
+                assert ("XGBoost (saved)" in head) == (name == "model")
+            assert "your saved rules allow" not in _section(pages[name], "bands")
+        assert f"{fx.BAND_NAME} bought only what" in unescape(_section(pages["band"], "bands"))
+
+    def test_a_saved_column_not_measured_from_the_first_month_has_no_bands(self, tmp_path):
         results = fx.model_results(saved="band")
-        results.settle_dropped = {}
-        section = _section(_build(tmp_path / "x.html", results), "months")
-        assert _notes(section)[-1] == "No pairs were left out of any month's training."
+        name, first = results.saved_name, fx.MONTHS[0]
+        for (month, _rows_of), view in results.views.items():
+            if month == first:
+                view.not_measured = (name,)
+                view.replays[name] = None
+                view.saved_trades_set_aside = None
+                for metric in set(config.MODEL_METRICS) - {"share_paid"}:
+                    view.metrics[metric][name] = (None, None, None)
+        for scored in (results.month_scores[first], *results.band_scores.values()):
+            for metric in set(config.MODEL_METRICS) - {"share_paid"}:
+                scored.metrics[metric][name] = (None, None, None)
+        assert not backtester.model_results_problems(results)
+        for block in _figure_views(_build(tmp_path / "x.html", results), "bands").values():
+            table, = _tables(block.html)
+            place = [cell.parts[0] for cell in table[0]].index(name)
+            assert {row[place].text for row in table[1:]} == {"not measured"}
+
+    def test_the_pairs_left_out_of_training_are_not_on_the_page(self, pages):
+        for name in ("band", "model", "none"):
+            assert "left out of training" not in pages[name]
 
     # ── How to read this page ──
 
@@ -1879,6 +1965,7 @@ class TestLowerSections:
         results.settle_dropped = {}
         results.month_checks = {}
         results.month_scores = {}
+        results.band_scores = {}
         # With no tested month nothing was replayed for the Backtest tab, or
         # compared with Kalshi's price, either
         results.cap_replays = results.held_rebalance = results.yardstick = None
@@ -1901,7 +1988,8 @@ class TestLowerSections:
 
     # ── A section that fails, a hostile string ──
 
-    @pytest.mark.parametrize("sec_id", ["entry", "calibration", "inputs", "months", "notes"])
+    @pytest.mark.parametrize("sec_id", ["entry", "calibration", "inputs", "months", "bands",
+                                        "notes"])
     def test_a_lower_section_that_fails_is_named_and_the_others_still_draw(
             self, tmp_path, monkeypatch, caplog, sec_id):
         def boom(ctx, reg):
@@ -1935,7 +2023,7 @@ class TestLowerSections:
         # The dot charts leave one line in their place, and the table and the pop-up still show
         assert _notes(_section(page, "inputs"))[0] == model_page.CHARTS_UNAVAILABLE
         assert len(_tables(_section(page, "inputs"))) == 2
-        assert len(_tables(_section(page, "months"))) == len(_month_views(page)) + 1
+        assert len(_tables(_section(page, "months"))) == len(_month_views(page))
         assert len(_tables(_section(page, "notes"))) == 1
 
     def test_hostile_strings_in_the_lower_sections_are_escaped(self, tmp_path, monkeypatch):
@@ -2411,7 +2499,7 @@ class TestNeverRaises:
                 table[hostile] = table.pop(old)
             view.replays[hostile] = view.replays.pop(old)
             view.trades_excluded[hostile] = view.trades_excluded.pop(old)
-        for scores in results.month_scores.values():
+        for scores in (*results.month_scores.values(), *results.band_scores.values()):
             for table in scores.metrics.values():
                 table[hostile] = table.pop(old)
         results.kept_settings["exclude_categories"] = (hostile,)

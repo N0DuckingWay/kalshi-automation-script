@@ -1357,9 +1357,11 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v21 adds ModelResults.conditional_shap, the SHAP values that change each
+# v22 adds ModelResults.band_scores, every column's and Kalshi's price's
+# forecast scores in each band of mid spread; a v21 file lacks it.
+# (v21 added ModelResults.conditional_shap, the SHAP values that change each
 # input column together with those that move with it; a v20 file lacks it.
-# (v20 changed no field: it marks pairs of up to 31 days between their deadlines
+# v20 changed no field: it marks pairs of up to 31 days between their deadlines
 # (MAX_DEADLINE_GAP_DAYS). A v19 file was measured on up to 30, and a page
 # rebuilt from it would show its last K by days value as one for 16-31 days.
 # v19 added ModelResults.input_effects and ModelResults.shap, what each input
@@ -1411,7 +1413,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v21"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v22"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -2427,6 +2429,12 @@ MODEL_TEST_SAMPLE_ROWS = 1_000_000
 # backtester's binding, and a change to it changes the backtest's code
 # fingerprint
 MODEL_CALIBRATION_BINS = 10
+# How many equal bands of mid spread, from $0 to $1, the Models page's "By mid
+# spread" table scores the models in: 10, so each band is 10 cents (10%) wide.
+# model_spread_band puts a pair in its band. Reporting only: per-category k has
+# wider bands of its own (CATEGORY_K_BAND_COUNT). The backtester binds it by
+# value, so a test patches backtester's binding too
+MODEL_SPREAD_BAND_COUNT = 10
 # How many of a final model's heaviest input columns the results list: 20.
 # The Models page lists that many and words its heading from this figure
 # (model_page.py reads it). The backtester binds it by value (its shape check
@@ -5226,6 +5234,30 @@ def category_k_band(mid_spread: float | None) -> int | None:
         return None
     return min(CATEGORY_K_BAND_COUNT - 1,
                int((mid_spread + PRICE_EPSILON) // CATEGORY_K_BAND_WIDTH))
+
+
+def model_spread_band(mid_spread: float) -> int:
+    """
+    Return which row of the Models page's "By mid spread" table a pair belongs in.
+
+    The bands split $0 to $1 into MODEL_SPREAD_BAND_COUNT equal parts, lowest
+    first. A mid spread on an edge counts in the band above it, and one less
+    than PRICE_EPSILON below an edge does too, so cent prices never fall below
+    an edge by float noise. $1 is in the last band, and a mid spread below $0
+    (the later contract priced under the earlier one) in the first. The
+    backtest groups the scored hours with it (backtester._model_views) and the
+    page the trades (model_page._band_money), so both mean the same bands.
+    Reporting only: no trade reads it.
+
+    Args:
+        mid_spread (float): The later market's mid price minus the earlier's,
+            in dollars (time_series_mid_spread).
+
+    Returns:
+        int: The band, 0 to MODEL_SPREAD_BAND_COUNT - 1.
+    """
+    band = math.floor((mid_spread + PRICE_EPSILON) * MODEL_SPREAD_BAND_COUNT)
+    return min(max(band, 0), MODEL_SPREAD_BAND_COUNT - 1)
 
 
 def k_band_label(band: int) -> str:

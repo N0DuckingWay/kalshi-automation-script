@@ -484,6 +484,7 @@ The sections after it:
 - **Calibration**: whether pairs given, say, a 90% chance really paid 90% of the time.
 - **Top 20 input columns**: what each model leaned on most, and what each column does to its forecast ([how to read it](#top-20-input-columns)).
 - **By month**: one row for each month. Its Show menu picks an accuracy, loss or return figure.
+- **By mid spread**: one row for each 10% of mid spread, over every tested month ([how to read it](#the-by-mid-spread-table)).
 - **How to read this page**, then **Terms**.
 
 A model that was not trained is listed with the reason.
@@ -529,6 +530,14 @@ A last table, **Monthly k**, lists the k that each month's training pairs give.
 - Return figures follow your saved rules. Each column is one account that carries on from month to month. With no saved live settings there are none, and a line says so.
 - Kalshi's price never beats a pair's cost plus its fee, so its column makes no trades.
 - A line below the table names months whose ranking the calibration reversed: the model was wrong on the events used to calibrate it, so the pairs it liked best got its lowest chances.
+
+### The By mid spread table
+
+The mid spread is the gap between the two contracts' middle prices. It is Kalshi's own chance that the event happens between the two deadlines, which is when the pair loses. The columns are Kalshi's price, your saved settings and each model.
+
+- **Compare across a row, not down a column.** Few pairs pay at a wide spread and most pay at a narrow one, and that alone moves most scores from row to row. **Share paid** shows how many did.
+- **Check Events first.** Pairs on one event settle together, so a row with few events says little.
+- **The money figures** (return on cost, profit, trades and win rate) count each trade in the row of its mid spread on the day it was bought. Each model could buy any pair. Your saved settings bought only what your rules allow.
 
 ## Updating only the models
 
