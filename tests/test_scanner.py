@@ -7740,7 +7740,7 @@ class TestHeldPairKind:
 
     # ── two rungs of one event ──────────────────────────────────────────────
 
-    def test_a_ladder_reads_as_time_series_whatever_the_ladder_switch(self, monkeypatch):
+    def test_a_ladder_reads_as_time_series(self, monkeypatch):
         early, late = self._rungs()
         _assert_one_ladder_group(early, late)
         [pair] = self._ts([early, late], monkeypatch)
@@ -8350,16 +8350,16 @@ class TestCrossEventStatedDeadlines:
         assert [m for m in caplog.messages
                 if m.startswith("Time-series candidates skipped as two instances")]
 
-    @pytest.mark.parametrize("ladders", [True])
+    @pytest.mark.parametrize("ladders", [False, True])
     def test_a_same_event_ladder_is_never_checked_here(self, caplog, monkeypatch, ladders):
         # Two rungs of one event closing together: the ladder rule (on its
-        # stated days) decides, never this check
+        # stated days) or the ladder switch decides, never this check
         close = datetime(2027, 1, 20, tzinfo=UTC)
         a = _cross("R-A", "KXAA-1", "by January 1, 2027", close)
         b = _cross("R-B", "KXAA-1", "by January 20, 2027", close, yes_ask=0.60)
         pairs, lines = self._find([a, b], caplog, monkeypatch, ladders=ladders)
         assert lines == []
-        assert len(pairs) == 1
+        assert len(pairs) == (1 if ladders else 0)
 
     def test_each_market_s_stated_day_is_read_once(self, caplog, monkeypatch):
         # DR-70's rule: one read per market, never one per candidate pair.

@@ -2829,6 +2829,10 @@ class TestPlanTrims:
             case.live(monkeypatch, 10_000, cap=0.10)
         assert case.world.calls == _NO_READS and case.world.fill_reads == 0
 
+    def test_now_must_carry_a_time_zone(self, monkeypatch):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            _TrimCase().live(monkeypatch, 10_000, now=_NOW.replace(tzinfo=None))
+
     def test_cash_that_is_not_an_amount_is_refused(self, monkeypatch):
         with pytest.raises(ValueError, match="cash_cents must be a finite number"):
             _TrimCase().world.trims(monkeypatch, cash_cents=-1)
@@ -4168,6 +4172,10 @@ class TestPlanAddOns:
         with pytest.raises(ValueError, match="rebalance_wait_days must be"):
             _add_ons(case, monkeypatch, pairs={})
         assert case.world.fill_reads == 0
+
+    def test_now_must_carry_a_time_zone(self, monkeypatch):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            _add_ons(_add_on_case(), monkeypatch, now=datetime(2026, 1, 12, 9))
 
     def test_pairs_are_judged_in_ticker_order_each_on_its_own(self, monkeypatch, caplog):
         # A second held pair (HAIL) traded two days ago waits; the standard pair
