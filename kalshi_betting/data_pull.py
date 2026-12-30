@@ -37,8 +37,8 @@ Notes:
     written under a temporary name and put in place once complete.
 
     Exit codes: 0 when it is done, or had a normal reason to do nothing or
-    stop early (turned off, combo markets on, another pull running, a live
-    run going, out of time), which the log names; 1 for an error. Its log is
+    stop early (turned off, another pull running, a live run going, out of
+    time), which the log names; 1 for an error. Its log is
     kalshi_data_pull.log.
 
     By hand: python3 -m kalshi_betting.data_pull --ignore-setting
@@ -339,11 +339,6 @@ def main(argv: list[str] | None = None) -> int:
     if not config.HOURLY_DATA_PULL_ENABLED and not args.ignore_setting:
         logging.info("Data pulls are turned off (config.HOURLY_DATA_PULL_ENABLED): nothing "
                      "done. --ignore-setting runs one anyway")
-        return 0
-    # With combo markets a day is many times larger than a pull has time for
-    if historical.INCLUDE_MVE_MARKETS:
-        logging.info("No data pull: combo markets are on (config.INCLUDE_MVE_MARKETS), and a "
-                     "day of them is too much for one")
         return 0
     try:
         # So two pulls never save the same files at once

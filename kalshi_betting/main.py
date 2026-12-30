@@ -1685,10 +1685,10 @@ def _log_shard_coverage(shard_statuses, market_shards: set, balance_shards: set)
     does NOT, because scanner.fetch_shard_statuses normalises it to a real
     False first (TS-04b).
 
-    While config.INCLUDE_MVE_MARKETS is off the run reads no combo markets,
-    so the shard the exchange keeps for them yields none. That shard
-    (scanner.unread_combo_shards) gets one INFO line saying it was not read,
-    and is neither reported as a gap nor named among the scanned shards.
+    The run reads no combo markets, so the shard the exchange keeps for them
+    yields none. That shard (scanner.unread_combo_shards) gets one INFO line
+    saying it was not read, and is neither reported as a gap nor named among
+    the scanned shards.
 
     Args:
         shard_statuses (dict | None): Return value of scanner.fetch_shard_statuses().
@@ -1702,13 +1702,13 @@ def _log_shard_coverage(shard_statuses, market_shards: set, balance_shards: set)
     if shard_statuses is None:
         logging.info("Per-shard exchange status unavailable — coverage not assessable.")
         return
-    # The combo shard yields nothing while combo markets are not read
-    # (config.INCLUDE_MVE_MARKETS off); that is the bot's choice, not a gap
+    # The combo shard yields nothing, since combo markets are not read; that is
+    # the bot's choice, not a gap
     unread = unread_combo_shards(shard_statuses, market_shards)
     for idx in sorted(unread):
         logging.info(
             "Shard %d (%s) not read: it holds only combo markets, which this "
-            "bot does not read (config.INCLUDE_MVE_MARKETS is off)",
+            "bot does not read",
             idx, shard_statuses[idx].get("description") or "",
         )
     # Pure comparison of advertised vs. observed shards; this function only

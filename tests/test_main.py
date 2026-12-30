@@ -3125,10 +3125,9 @@ class TestRunProdDryRunLiveShapeReplay:
 
 
 class TestCombosShardCoverageLog:
-    """While combo markets are not read (config.INCLUDE_MVE_MARKETS off), the
-    shard the exchange keeps for them yields nothing: _log_shard_coverage
-    names it on one INFO line and neither reports it as a gap nor claims it
-    was scanned."""
+    """Combo markets are not read, so the shard the exchange keeps for them
+    yields nothing: _log_shard_coverage names it on one INFO line and neither
+    reports it as a gap nor claims it was scanned."""
 
     _STATUSES = {
         0: {"trading_active": True, "description": "Default"},
@@ -3142,7 +3141,7 @@ class TestCombosShardCoverageLog:
         with caplog.at_level(logging.INFO):
             main._log_shard_coverage(self._STATUSES, {0, 2}, {0, 1})
         assert ("Shard 1 (Combos) not read: it holds only combo markets, which "
-                "this bot does not read (config.INCLUDE_MVE_MARKETS is off)") in caplog.messages
+                "this bot does not read") in caplog.messages
         assert "Full shard coverage: shards [0, 2] scanned" in caplog.messages
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 

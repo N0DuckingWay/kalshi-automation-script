@@ -14649,7 +14649,7 @@ class _PairSearch:
             about itself (when it was put together, the archive cutoff then);
             None for a corpus handed over as a plain list (a test).
         corpus_file (str): The name of the corpus's cache file
-            (settled_markets_<start date>_<tag>[_nomve].jsonl.gz); empty for
+            (settled_markets_<start date>_<tag>_nomve.jsonl.gz); empty for
             a plain list.
         label_coverage (OutcomeLabelCoverage): The outcome-label census over
             the eligible records.

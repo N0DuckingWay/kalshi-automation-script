@@ -72,9 +72,9 @@ A same-title pair is one question listed twice, by two different series. The bot
 
 ## Combo (MVE) markets
 
-- **Not read, live or in the backtest:** `config.INCLUDE_MVE_MARKETS` is `False`. Reading them took 36 of a 37-minute live run, and none formed a pair, because their wording names no deadline.
+- **Not read, live or in the backtest:** no code reads them. Reading them took 36 of a 37-minute live run, and none formed a pair, because their wording names no deadline.
 - **What was measured (2026-11-10):** of about 7.1 million open combos, 6,457 had a YES ask from 1 to 99 cents. Every one of those was a parlay of sports games or races. The live finder returned the same 26 pairs with and without them.
 - **Shard check:** the exchange shard labelled "Combos" (`config.COMBO_SHARD_DESCRIPTION`) yields no markets on purpose, so `scanner.unread_combo_shards` leaves it out of the coverage check, with one INFO line.
-- **Backtest cache:** the saved market list has `_nomve` in its name, so a list built with combos is not mistaken for it (DR-57).
-- **If turned back on:** two identically worded combos never pair, because every `KXMVE*` series counts as one series (`config.MVE_SERIES_FAMILY_PREFIX`, DR-54/55). One with a "by \<date\>" deadline in its label or event title can pair; one with no date is refused (DR-67).
-- **Grouping does not change:** the switch decides which markets are fetched, never how they are grouped. Event titles are read either way, so an option label such as "Trump" cannot pair across unrelated events.
+- **Backtest:** every market request leaves them out (`mve_filter="exclude"`), and the saved market list has `_nomve` in its name, so a list built with combos is not mistaken for it (DR-57).
+- **If one were ever read:** two identically worded combos would never pair, because every `KXMVE*` series counts as one series (`config.MVE_SERIES_FAMILY_PREFIX`, DR-54/55). That rule stays, and so does the event title in the group key, so an option label such as "Trump" cannot pair across unrelated events.
+- **To read them again:** the reader is in git history, at commit `8683fab`. [The combo listing](known-gotchas/kalshi-api-and-shards.md#the-combo-listing) says what it needs.

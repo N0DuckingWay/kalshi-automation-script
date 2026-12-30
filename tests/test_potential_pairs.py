@@ -961,7 +961,7 @@ class TestCacheFilesAndTheFill:
         backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
         backtest_tag, database_tag = (f["tag"] for f in served.fetches)
         # The fetch names its cache file after the tag
-        # (settled_markets_<start>_<tag>[_nomve].jsonl.gz), so two tags are
+        # (settled_markets_<start>_<tag>_nomve.jsonl.gz), so two tags are
         # two files
         assert database_tag == config.PAIR_DATA_PREFILTER_TAG == "pair-data-v1"
         assert backtest_tag == backtester._prefilter_cache_tag()

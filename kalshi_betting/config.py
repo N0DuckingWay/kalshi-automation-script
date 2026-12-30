@@ -1648,7 +1648,7 @@ PAIR_DATA_START_DATE = date(2024, 1, 1)
 # outcome label already rules out every pair). The settled markets the
 # database's list of potential pairs is built from are cached under this
 # name, in the file's name and in its meta block:
-#   backtest_cache/settled_markets_<start date>_pair-data-v1[_nomve].jsonl.gz
+#   backtest_cache/settled_markets_<start date>_pair-data-v1_nomve.jsonl.gz
 # so that list has a cache file of its own and never replaces the backtest's,
 # which is named by SETTLED_PREFILTER_CACHE_TAG. Give it a new name whenever
 # _could_ever_pair changes, or the wording rules it reads a market through
@@ -2608,36 +2608,6 @@ CONTRACT_PAYOUT_DOLLARS       = 1.0
 # keeping group sizes tractable at current Kalshi market volumes.
 LARGE_GROUP_WARN_THRESHOLD    = 1000
 
-# Whether live runs and the backtest read combo markets (Kalshi's multivariate,
-# "MVE", markets: parlays that bundle several other markets into one contract
-# paying $1 only if every pick hits). Off: neither reads them.
-#
-# Off because reading combos is most of a live run's time and no combo forms
-# a pair. Their listing runs to millions of markets and tens of minutes of
-# paging. Almost none passes the bot's first filter, a YES ask between 1c
-# and 99c: combos trade by request for quote, so most list $0.00 / $1.00.
-# Those that pass are parlays of sports games or races whose
-# wording names no deadline, which the cumulative-deadline rule refuses, so
-# none can be a time-series leg. Two identically worded combos are refused
-# even before that rule: the one-series rule, checked first, refuses
-# identical wording on two events of one series, and it counts every combo
-# series (KXMVE*) as one series (DR-54/55). The measurements are in
-# docs/claude/overview.md's MVE paragraph.
-#
-# When off: the live fetch (scanner.fetch_open_events_with_markets) skips the
-# combo events listing, and the shard coverage check leaves out a shard the
-# exchange labels COMBO_SHARD_DESCRIPTION (it holds only combos) when it
-# yields no markets; the backtest passes mve_filter="exclude" to every market
-# fetch, skips its combo event-title listing, and names its assembled cache
-# with a trailing "_nomve" (DR-57: the setting changes WHAT IS FETCHED, so a
-# cache built under one setting is never served to a run under the other).
-# Each per-day slice's meta records the setting too, so the first backtest
-# after a change fetches its data again. When on, combos are read and grouped
-# by event_title + market_title, so an option label shared by two unrelated
-# events (e.g. "Trump") cannot pair. Event titles are resolved for ordinary
-# events either way, so live and backtest grouping keys match.
-INCLUDE_MVE_MARKETS           = False
-
 # Whether a live run (production or dev) leaves out, as it reads the market
 # list, the markets it could never buy this run: a YES ask that is not a price
 # from 1 to 99 cents, or (with the saved "Skip if closing within" setting on)
@@ -2655,9 +2625,15 @@ LEAVE_OUT_UNBUYABLE_MARKETS   = True
 
 # The description /exchange/status gives the exchange shard that holds only
 # combo markets (other shards read, for example, "Default" or "Crypto &
-# Commodities"). While INCLUDE_MVE_MARKETS is off, a trading-active shard
-# with this description that produced no markets is not a coverage gap: the
-# bot chose not to read it (scanner.unread_combo_shards). Compared ignoring
+# Commodities"). Combo markets (Kalshi's multivariate, "MVE", markets) are
+# parlays that bundle several other markets into one contract paying $1 only
+# if every pick hits. Neither the live bot nor the backtest reads them: their
+# listing is most of a run's time and none forms a pair
+# (docs/claude/overview.md has the measurements). The live fetch reads only
+# Kalshi's ordinary events listing, which leaves them out, and every market
+# request of the backtest asks for them to be left out (mve_filter="exclude").
+# So a trading-active shard with this description that produced no markets is
+# not a coverage gap (scanner.unread_combo_shards). Compared ignoring
 # case and surrounding spaces. If Kalshi renames it, that shard is reported
 # as an empty shard again, as every other one is.
 COMBO_SHARD_DESCRIPTION       = "Combos"
@@ -3419,13 +3395,12 @@ SCHEDULER_RUN_TIMES = DailyRuns(
 # the wall clock a run can last longer. The kill is a hard stop wherever the
 # run has got to, even in the middle of sending orders, where it can leave a
 # bought leg without its partner, so the limit must cover a slow but healthy
-# run: with INCLUDE_MVE_MARKETS on, reading up to SCANNER_MAX_PAGES (20,000)
-# pages of the combo events listing can take about 2 hours 30 minutes (with it
-# off, the default, a run reads its markets in about a minute), and trading 30
-# pairs takes about 15 minutes more when every position read fails
-# (V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS). The scheduler and the dashboard's
-# pages also call a run that has held the live-run lock for longer than this
-# possibly hung.
+# run: a run reads its markets in about a minute, and trading 30 pairs takes
+# about 15 minutes more when every position read fails
+# (V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS). It also covers a market listing that
+# reaches its page limit (SCANNER_MAX_PAGES), over two hours of reading. The
+# scheduler and the dashboard's pages also call a run that has held the live-run
+# lock for longer than this possibly hung.
 SCHEDULER_JOB_TIMEOUT_SECONDS = 4 * 60 * 60
 
 # The scheduler's record of its latest claimed run slot (scheduler.py), under
@@ -3692,28 +3667,19 @@ ORDERS_PAGE_SIZE = 200
 FILLS_EARLIEST_YEAR = 2021
 
 # The most pages one cursor-paged listing walk reads: scanner.py's loops (open
-# events, combo (MVE, multivariate) events, positions, settlements, fills,
-# resting orders), live_portfolio.py's account listings and market_details.py's
-# walks (one market's trades, the open markets' close times). Each walk also
-# remembers every cursor it has used, which catches a stuck or cycling cursor
-# (A, B, A, B, ...); this cap bounds the walk regardless (TS-05), and a walk it
-# stops says so in a WARNING or an error. Same bound-the-work-then-say-so idiom
-# as EVENT_TITLE_FALLBACK_MAX_LOOKUPS.
+# events, positions, settlements, fills, resting orders), live_portfolio.py's
+# account listings and market_details.py's walks (one market's trades, the open
+# markets' close times). Each walk also remembers every cursor it has used,
+# which catches a stuck or cycling cursor (A, B, A, B, ...); this cap bounds the
+# walk regardless (TS-05), and a walk it stops says so in a WARNING or an error.
+# Same bound-the-work-then-say-so idiom as EVENT_TITLE_FALLBACK_MAX_LOOKUPS.
 #
-# The combo events listing (200 events a page, MARKET_PAGE_SIZE), read only
-# while INCLUDE_MVE_MARKETS is on, is the one walk long enough to reach this
-# cap, and reading 20,000 of its pages can take about 2 hours 30 minutes;
-# docs/claude/known-gotchas/kalshi-api-and-shards.md has the measurements. A run the scheduler starts is killed after
-# SCHEDULER_JOB_TIMEOUT_SECONDS (4 hours), even in the middle of sending
-# orders, so that limit must stay well above this walk's time. A run started
-# from the dashboard or by hand has no time limit.
+# At about 2.25 to 2.6 pages a second, 20,000 pages take over two hours. A run
+# the scheduler starts is killed after SCHEDULER_JOB_TIMEOUT_SECONDS (4 hours),
+# even in the middle of sending orders, so that limit must stay well above the
+# longest walk's time. A run started from the dashboard or by hand has no time
+# limit.
 SCANNER_MAX_PAGES  = 20000
-
-# Cap on the number of multivariate-events pages the backtester's event-title
-# lookup will scan (historical._load_or_build_event_titles). The MVE listing is
-# effectively unbounded, so titles not found within this many pages fall back
-# to bounded per-ticker /events/{ticker} lookups instead of paging for hours.
-MVE_TITLE_LOOKUP_MAX_PAGES = 500
 
 # Number of worker threads used by historical.fetch_all_settled_markets to
 # fetch archive day-slices and live settled-day windows in parallel. Currently
@@ -4041,7 +4007,7 @@ ORDER_WRITE_BURST = 8
 # PREFILTER (a per-market test that drops settled markets no simulated trade
 # could use). The backtest's market list is cached on disk under this name
 # plus SCHEDULED_RUN.cache_slug() (backtester._prefilter_cache_tag), in the
-# file name (settled_markets_<start_date>_<tag>[_nomve].jsonl.gz) and meta
+# file name (settled_markets_<start_date>_<tag>_nomve.jsonl.gz) and meta
 # block, so a list filtered one way is never served to another. MUST get a
 # new version name whenever _can_ever_enter's logic or
 # CANDLESTICK_PERIOD_INTERVAL_MINUTES changes, or a stale cache is served
@@ -4130,27 +4096,18 @@ EVENT_TITLE_FALLBACK_RATE_LIMIT_SLEEP_SECONDS = 0.15
 EVENT_COMPETITION_MAX_LOOKUPS = 2_000
 
 # Abandon a bulk event listing after this many CONSECUTIVE pages that resolve
-# no new titles. Same "productivity bail-out" idiom as MVE_MAX_EMPTY_PAGES.
+# no new titles.
 #
 # The bulk listings are an O(all events) scan looking for a specific ticker
 # set, so they only pay off while they keep hitting wanted tickers. Live-
 # measured 2026-08-03 on a 21-day window: the `settled` listing resolved 8,696
 # of 289,235 tickers in its first ~500 pages, then just 9 more over the next
-# 400 pages — because the overwhelming majority of those tickers are
-# auto-generated MVE collection events, which get_events EXCLUDES by API
-# design and therefore can never return. Without this bail-out the phase keeps
+# 400 pages — because the overwhelming majority of those tickers were
+# auto-generated combo (MVE) events, still read by the backtest then, which
+# get_events EXCLUDES by API design and therefore can never return. Without this bail-out the phase keeps
 # paging a listing that structurally cannot contain what it is looking for,
-# for all three statuses, before the MVE listing is even reached.
+# for all three statuses.
 EVENT_TITLE_LISTING_MAX_BARREN_PAGES = 50
-
-# Stop the multivariate-events pull after this many CONSECUTIVE pages that
-# contain no nested markets. The MVE listing is effectively unbounded (Kalshi
-# auto-generates hundreds of thousands of collection events) and as of 2026-07
-# the API returns zero nested markets on it regardless of with_nested_markets —
-# without this cap the scan pages forever (observed: 75+ minutes, no end).
-# Pages that DO contain markets reset the counter, so real MVE coverage
-# resumes automatically if the API starts sending nested markets again.
-MVE_MAX_EMPTY_PAGES = 25
 
 # Stop the sequential archive walk (historical._fetch_archive_sequential, the
 # fallback used only when cursor synthesis fails) after this many CONSECUTIVE
@@ -4164,10 +4121,9 @@ MVE_MAX_EMPTY_PAGES = 25
 # hold nothing: it silently dropped long-lived in-window settlers, and because
 # most Kalshi markets are short-lived it typically fired after one or two
 # pages. Since correctness can't be proven, bound the walk by productivity
-# instead — the same idiom as EVENT_TITLE_LISTING_MAX_BARREN_PAGES and
-# MVE_MAX_EMPTY_PAGES. At the archive's 1000-record page cap, 50 consecutive
-# barren pages is ~50k records of created-time depth searched past the last
-# page that produced anything. It is still not complete: on 2026-10-01 the same
+# instead — the same idiom as EVENT_TITLE_LISTING_MAX_BARREN_PAGES. At the
+# archive's 1000-record page cap, 50 consecutive barren pages is ~50k records of
+# created-time depth searched past the last page that produced anything. It is still not complete: on 2026-10-01 the same
 # rule, applied below a 2025-10-01 start, stopped at page 2,813 and missed 60
 # in-window markets created in 2023-2024, beyond two stretches of 56 and 59
 # empty pages. The sharded path does not use it; it reads every created-day
@@ -4193,10 +4149,9 @@ ARCHIVE_MAX_BARREN_PAGES = 50
 # ARCHIVE_MAX_BARREN_PAGES above).
 ARCHIVE_FIRST_CREATED_DATE = date(2021, 6, 1)
 
-# Emit a progress log line every this many pages in scanner.py's three
-# pagination loops (fetch_open_events_with_markets's standard-events and MVE
-# loops, get_held_positions). A live dev-mode run paged 125,538 sandbox markets
-# in 13m27s with zero log lines in kalshi_arb.log — indistinguishable from a
+# Emit a progress log line every this many pages in scanner.py's two longest
+# pagination loops (fetch_open_events_with_markets and get_held_positions). A
+# live dev-mode run paged 125,538 sandbox markets in 13m27s with zero log lines in kalshi_arb.log — indistinguishable from a
 # hang, the exact misdiagnosis class the sharded historical fetcher's
 # "[sharded]"/"[windowed]" progress labels exist to prevent (see the
 # sharded-fetch gotcha in CLAUDE.md). Purely a logging cadence, not a bound.

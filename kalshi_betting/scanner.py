@@ -228,12 +228,10 @@ from .config import (
     FILLS_PAGE_SIZE,
     HELD_PAIR_CLOSE_GAP_SECONDS,
     HISTORICAL_FILLS_PATH,
-    INCLUDE_MVE_MARKETS,
     MARKET_PAGE_SIZE,
     MAX_ACTIVE_PRICE_DOLLARS,
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
-    MVE_MAX_EMPTY_PAGES,
     MVE_SERIES_FAMILY_PREFIX,
     ORDERS_PAGE_SIZE,
     PAID_OUT_CLOSE_MAX_DAYS,
@@ -3602,8 +3600,7 @@ def get_held_positions(client: Any, *, complete_out: dict | None = None) -> dict
         # cursor already used": the cursor is a keyset position, so a repeat of
         # one we already requested is proof the server isn't advancing — but a
         # keyset that CYCLES with period > 1 never repeats consecutively and
-        # used to page forever (TS-05). Same bounded-scan idiom as the
-        # MVE_MAX_EMPTY_PAGES bail-out in fetch_open_events_with_markets.
+        # used to page forever (TS-05).
         if new_cursor and (new_cursor == cursor or new_cursor in seen_cursors):
             logging.warning(
                 "Positions fetch: cursor did not advance (repeated) on page %d — "
@@ -5283,17 +5280,16 @@ def unread_combo_shards(shard_statuses: dict | None, market_shards: set) -> set:
     """
     Name the shards this run left unread on purpose because they hold only combos.
 
-    While INCLUDE_MVE_MARKETS is off, the live fetch does not read combo
-    markets, so the shard the exchange keeps for them (its description is
-    COMBO_SHARD_DESCRIPTION, "Combos") yields no markets, and that is the
-    bot's own choice rather than a blind spot. main._log_shard_coverage hands
-    the result to check_shard_coverage, which leaves these shards out of its
-    check. A combo shard that did yield markets (Kalshi moved ordinary markets
+    The live fetch does not read combo markets, so the shard the exchange
+    keeps for them (its description is COMBO_SHARD_DESCRIPTION, "Combos")
+    yields no markets, and that is the bot's own choice rather than a blind
+    spot. main._log_shard_coverage hands the result to check_shard_coverage,
+    which leaves these shards out of its check. A combo shard that did yield markets (Kalshi moved ordinary markets
     onto it) was read, so it is checked as usual; a trading-inactive one is
     left to the check's own handling of halted shards, so a halt is still
-    reported as one; with INCLUDE_MVE_MARKETS on, nothing is left out. A
-    shard is never left out on a guess: any other description, a missing
-    one, or a status list that could not be read leaves it checked.
+    reported as one. A shard is never left out on a guess: any other
+    description, a missing one, or a status list that could not be read
+    leaves it checked.
 
     Args:
         shard_statuses (dict | None): Return value of fetch_shard_statuses().
@@ -5303,10 +5299,8 @@ def unread_combo_shards(shard_statuses: dict | None, market_shards: set) -> set:
 
     Returns:
         set: exchange_index values of the combo shards that produced no
-            markets, empty while INCLUDE_MVE_MARKETS is on.
+            markets.
     """
-    if INCLUDE_MVE_MARKETS:
-        return set()
     wanted = COMBO_SHARD_DESCRIPTION.strip().casefold()
     return {
         idx for idx, st in (shard_statuses or {}).items()
@@ -5374,9 +5368,9 @@ def check_shard_coverage(
             function only checks set membership; it has no concept of an
             amount.
         unread_shards (set | frozenset): Keyword-only. Shards the run chose
-            not to read, from unread_combo_shards (the combo shard while
-            INCLUDE_MVE_MARKETS is off). Left out of the check like a
-            trading-inactive shard, whether or not they hold funds: no pair
+            not to read, from unread_combo_shards (the combo shard). Left out
+            of the check like a trading-inactive shard, whether or not they
+            hold funds: no pair
             the bot can form is on them, their cash still counts toward the
             portfolio value, and a collateral transfer can move it while the
             exchange allows transfers on that shard. Empty (the default)
@@ -5447,8 +5441,7 @@ def fetch_open_events_with_markets(
 
     Iterates the /events endpoint with `with_nested_markets=True` so each event
     response contains its constituent markets. Each market gets the parent event's
-    title attached as a `_event_title` attribute — this is the key change that
-    allows MVE (multivariate) markets to be safely scanned: pair-grouping uses
+    title attached as a `_event_title` attribute: pair-grouping uses
     `event_title + market_title`, so an option label two unrelated events
     share (e.g. "Trump") does not put their markets in one time-series group.
 
@@ -5457,19 +5450,16 @@ def fetch_open_events_with_markets(
     deserialize live responses (see ApiMarket docstring). Page size must be
     <= 200 (MARKET_PAGE_SIZE): the API returns HTTP 400 for larger limits.
 
-    Combo (MVE) markets are left out by default: `get_events` excludes them by
-    API design, and the dedicated multivariate events endpoint is read only
-    when `INCLUDE_MVE_MARKETS` is True (it is off; config.py says why: that
-    listing is most of a run's time and none of its markets forms a pair).
-    The shard holding them then yields no markets, which
-    `unread_combo_shards` tells the shard coverage check.
+    Combo (MVE) markets are never read: `get_events` excludes them by API
+    design, and their own listing would be most of a run's time while none of
+    its markets forms a pair. The shard holding them then yields no markets,
+    which `unread_combo_shards` tells the shard coverage check.
 
-    Both cursor loops are BOUNDED twice over (TS-05): each remembers every
-    cursor it has requested, so a keyset that cycles (A, B, A, B, ...) rather
-    than repeating consecutively still stops with a warning; and each stops
+    The cursor loop is BOUNDED twice over (TS-05): it remembers every cursor
+    it has requested, so a keyset that cycles (A, B, A, B, ...) rather than
+    repeating consecutively still stops with a warning; and it stops
     unconditionally at SCANNER_MAX_PAGES, which bounds the walk against any
-    cursor pathology whether or not it was anticipated. The MVE loop keeps its
-    independent MVE_MAX_EMPTY_PAGES productivity bail-out unchanged.
+    cursor pathology whether or not it was anticipated.
 
     Markets are TAGGED with their exchange shard, not filtered by it. The
     market-data endpoints are cross-shard, so every shard's bids and asks
@@ -5529,7 +5519,7 @@ def fetch_open_events_with_markets(
         raise ValueError("fetch_open_events_with_markets needs a tz-aware now "
                          "when min_days_to_close is set")
     markets: list = []
-    # Normalize once so both loops below do a plain set membership test
+    # Normalize once so the loop below does a plain set membership test
     inactive = inactive_shards or set()
     # Every market read on a trading shard, by shard, before anything is left
     # out: the shard coverage clue logged below, and ingest_out's counts
@@ -5552,11 +5542,8 @@ def fetch_open_events_with_markets(
             if drop_never_paired:
                 return
         markets.append(market)
-    # Counts markets dropped for living on a trading-inactive shard — shared
-    # across both the standard and MVE loops below so the summary warning
-    # reflects the whole fetch.
+    # Counts markets dropped for living on a trading-inactive shard
     skipped_shard = 0
-    # Standard (non-MVE) events with nested markets
     cursor: str | None = None
     # Every cursor already requested, so a keyset that CYCLES (A, B, A, B, ...)
     # rather than repeating consecutively is still caught — see the guard below.
@@ -5584,10 +5571,10 @@ def fetch_open_events_with_markets(
                 # An "open" event can still nest closed/settled/determined markets
                 # (e.g. one option in a multi-choice event already resolved while
                 # the event stays open) — status="open" on get_events() filters
-                # events, not their nested markets. Same "active" check as the
-                # MVE branch below; the 1%-99% price filter downstream catches
-                # most stale markets too, but this stops them from being paired
-                # (and shown as tradeable candidates) in the first place.
+                # events, not their nested markets. The 1%-99% price filter
+                # downstream catches most stale markets too, but this stops
+                # them from being paired (and shown as tradeable candidates)
+                # in the first place.
                 if (m.get("status") or "") != "active":
                     continue
                 # A shard the exchange reports as not trading-active has no
@@ -5606,8 +5593,7 @@ def fetch_open_events_with_markets(
         # cursor already used": the cursor is a keyset position, so a repeat of
         # one we already requested already proves the server isn't advancing —
         # but a keyset that CYCLES with period > 1 never repeats consecutively
-        # and used to page forever (TS-05). Same bounded-scan idiom as the
-        # MVE_MAX_EMPTY_PAGES bail-out below.
+        # and used to page forever (TS-05).
         if new_cursor and (new_cursor == cursor or new_cursor in seen_cursors):
             logging.warning(
                 "Open-events fetch: cursor did not advance (repeated) on page %d — "
@@ -5633,105 +5619,6 @@ def fetch_open_events_with_markets(
         if not cursor:
             break
 
-    # Multivariate events — fetched only when MVE inclusion is enabled.
-    # The /events endpoint excludes these by API design, so they need their own pull.
-    if INCLUDE_MVE_MARKETS:
-        cursor = None
-        # The MVE listing is effectively unbounded (hundreds of thousands of
-        # auto-generated collection events), so the pull bails out after
-        # MVE_MAX_EMPTY_PAGES consecutive unproductive pages instead of paging
-        # for hours. A page is "productive" only if it contributes at least one
-        # ACTIVE nested market — a page can be full of nested markets that are
-        # all closed/settled/determined (observed live in sandbox: thousands of
-        # such pages in a row), and those must NOT reset the counter, or the
-        # bail-out never fires. Pages that contribute active markets reset it.
-        empty_pages = 0
-        mve_pages = 0
-        mve_market_count = 0
-        # Independent of empty_pages above: that counter bails on unproductive
-        # pages, this set catches a keyset that CYCLES (A, B, A, B, ...) while
-        # every page stays productive — see the guard below.
-        seen_cursors = set()
-        while True:
-            kwargs = {"limit": MARKET_PAGE_SIZE, "with_nested_markets": True}
-            if cursor:
-                kwargs["cursor"] = cursor
-            data = api_call_with_retry(
-                fetch_json_page,
-                client.get_multivariate_events_without_preload_content,
-                **kwargs,
-            )
-            mve_pages += 1
-            events = data.get("events") or []
-            page_active_count = 0
-            for ev in events:
-                ev_title = ev.get("title") or ""
-                ev_fee_override = event_fee_override(ev)
-                for m in ev.get("markets") or []:
-                    # Only include markets that are still open — MVE response may
-                    # include closed/settled options inside an otherwise-open event.
-                    # The API status string for an open market is "active"
-                    # (allowed values: initialized/active/closed/settled/determined
-                    # — there is no "open" status).
-                    if (m.get("status") or "") == "active":
-                        # Same trading-inactive shard drop as the standard loop
-                        # above — the two share one skip counter
-                        if _shard_index(m) in inactive:
-                            skipped_shard += 1
-                            continue
-                        _take(_market_from_dict(
-                            m, ev_title, event_fee_override=ev_fee_override))
-                        mve_market_count += 1
-                        page_active_count += 1
-            if mve_pages % SCANNER_PROGRESS_LOG_EVERY_PAGES == 0:
-                logging.info(
-                    "MVE events fetch: %d pages, %d markets so far", mve_pages, mve_market_count
-                )
-            if page_active_count == 0:
-                empty_pages += 1
-                if empty_pages >= MVE_MAX_EMPTY_PAGES:
-                    logging.warning(
-                        "MVE fetch: %d consecutive pages with no active nested "
-                        "markets — stopping the MVE pull early (nested markets "
-                        "may still be present but none are active/usable; the "
-                        "listing itself is effectively unbounded)",
-                        empty_pages,
-                    )
-                    break
-            else:
-                empty_pages = 0
-            new_cursor = data.get("cursor")
-            # Stuck-cursor guard, widened from "same as the last cursor" to
-            # "any cursor already used": the cursor is a keyset position, so a
-            # repeat of one we already requested proves the server isn't
-            # advancing — but a keyset that CYCLES with period > 1 never
-            # repeats consecutively and used to page forever (TS-05). Same
-            # bounded-scan idiom as the empty-pages bail-out just above, which
-            # keeps its own independent counter and reset semantics.
-            if new_cursor and (new_cursor == cursor or new_cursor in seen_cursors):
-                logging.warning(
-                    "MVE events fetch: cursor did not advance (repeated) on page %d — "
-                    "stopping pagination to avoid an infinite loop",
-                    mve_pages,
-                )
-                break
-            # Hard page cap: bounds the walk against any cursor pathology,
-            # named or not, independently of the productivity bail-out above.
-            # Guarded on new_cursor: a stream that ENDS on page
-            # SCANNER_MAX_PAGES was not truncated, and must not claim it was.
-            if new_cursor and mve_pages >= SCANNER_MAX_PAGES:
-                logging.warning(
-                    "MVE events fetch: reached SCANNER_MAX_PAGES (%d) — stopping "
-                    "pagination; raise the constant if the exchange genuinely lists more",
-                    SCANNER_MAX_PAGES,
-                )
-                break
-            if new_cursor:
-                seen_cursors.add(new_cursor)
-            cursor = new_cursor
-            if not cursor:
-                break
-
     if skipped_shard:
         logging.warning(
             "Skipped %d markets on trading-inactive exchange shards %s",
@@ -5746,8 +5633,7 @@ def fetch_open_events_with_markets(
     read = sum(read_by_shard.values())
     logging.info("Markets no pair could use: %d of %d read (%s)", unpairable, read,
                  "left out" if drop_never_paired else "kept this run")
-    logging.info("Fetched %d open markets, kept %d (MVE included: %s)",
-                 read, len(markets), INCLUDE_MVE_MARKETS)
+    logging.info("Fetched %d open markets, kept %d", read, len(markets))
     if ingest_out is not None:
         ingest_out["read"] = read
         ingest_out["read_shards"] = set(read_by_shard)

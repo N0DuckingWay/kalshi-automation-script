@@ -5469,14 +5469,13 @@ class TestFetchOrderbookFailureIsOneLine:
         ]
 
 
-class TestFetchOpenEventsMveStatusFilter:
+class TestFetchOpenEvents:
     def test_standard_events_also_filter_nested_market_status(self):
         # Regression: an "open" event can still nest a market that has already
         # resolved (e.g. one option in a multi-choice event settles while the
         # event itself stays open). status="open" on get_events() filters
-        # EVENTS, not their nested markets — the standard (non-MVE) path must
-        # apply the same "active" filter the MVE path already had, or a
-        # stale settled market slips into pair detection.
+        # EVENTS, not their nested markets, so the fetch must apply an "active"
+        # filter of its own, or a stale settled market slips into pair detection.
         event = {"title": "Weather Event", "markets": [
             _raw_market("STD-ACT", "Rain tomorrow", status="active"),
             _raw_market("STD-SET", "Snow tomorrow", status="settled"),
@@ -5484,9 +5483,6 @@ class TestFetchOpenEventsMveStatusFilter:
 
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         markets = fetch_open_events_with_markets(client)
         tickers = {m.ticker for m in markets}
@@ -5504,9 +5500,6 @@ class TestFetchOpenEventsMveStatusFilter:
         ]}
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         [m] = fetch_open_events_with_markets(client)
         assert float(m.yes_ask_dollars) == pytest.approx(0.35)
@@ -5515,14 +5508,12 @@ class TestFetchOpenEventsMveStatusFilter:
         assert m.close_time == datetime(2026, 6, 1, 12, 30, tzinfo=UTC)
         assert m.event_ticker == "EVT-STD-1"
 
-    def test_each_market_carries_its_own_events_title_in_both_loops(self, monkeypatch,
-                                                                     caplog):
-        # Both event loops put each event's title on every market of that
-        # event, the title its ladder labels are read from; an event with no
+    def test_each_market_carries_its_own_events_title(self, caplog):
+        # The fetch puts each event's title on every market of that event,
+        # the title its ladder labels are read from; an event with no
         # title gives "", as it does for a looked-up held market. An event
         # that names a competition gives its markets nothing more: no market
         # carries the label and no line mentions it
-        monkeypatch.setattr(scanner, "INCLUDE_MVE_MARKETS", True)
         league = {"competition": "NBA"}
         standard = [
             {"title": "Weather Event", "markets": [_raw_market("STD-RAIN", "Rain tomorrow"),
@@ -5531,17 +5522,13 @@ class TestFetchOpenEventsMveStatusFilter:
              "markets": [_raw_market("STD-HAIL", "Hail tomorrow")]},
             {"markets": [_raw_market("STD-NONE", "Fog tomorrow")]},
         ]
-        mve = [{"title": "Parlay", "product_metadata": league,
-                "markets": [_raw_market("MVE-1", "All legs hit")]}]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page(standard))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page(mve))
         with caplog.at_level(logging.INFO):
             by_ticker = {m.ticker: m for m in fetch_open_events_with_markets(client)}
         assert {t: m._event_title for t, m in by_ticker.items()} == {
             "STD-RAIN": "Weather Event", "STD-SNOW": "Weather Event",
-            "STD-HAIL": "Other Event", "STD-NONE": "", "MVE-1": "Parlay"}
+            "STD-HAIL": "Other Event", "STD-NONE": ""}
         assert not any(hasattr(m, "_event_competition") for m in by_ticker.values())
         assert caplog.messages
         assert not any("competition" in message.lower() for message in caplog.messages)
@@ -5557,9 +5544,6 @@ class TestFetchOpenEventsMveStatusFilter:
         )
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=[page1, page2])
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         markets = fetch_open_events_with_markets(client)
         assert {m.ticker for m in markets} == {"PAGE1", "PAGE2"}
@@ -5607,9 +5591,6 @@ class TestFetchOpenEventsMveStatusFilter:
 
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=paged_events)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.INFO):
             markets = fetch_open_events_with_markets(client)
@@ -5635,7 +5616,7 @@ def _positions_page(ticker: str, cursor: str | None) -> SimpleNamespace:
 
 
 class TestCursorLoopBounds:
-    """TS-05: scanner.py's three cursor loops were the only unbounded scans
+    """TS-05: scanner.py's cursor loops were the only unbounded scans
     left in the ingest path. The stuck-cursor guard proved only ONE failure
     shape (a cursor repeating consecutively); a keyset cycling with period > 1
     (A, B, A, B, ...) never repeats consecutively and paged forever. Each loop
@@ -5653,9 +5634,6 @@ class TestCursorLoopBounds:
         ]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=pages)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.WARNING):
             markets = fetch_open_events_with_markets(client)
@@ -5684,9 +5662,6 @@ class TestCursorLoopBounds:
 
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=endless)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.WARNING):
             markets = fetch_open_events_with_markets(client)
@@ -5713,9 +5688,6 @@ class TestCursorLoopBounds:
         ]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(side_effect=pages)
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
 
         with caplog.at_level(logging.WARNING):
             markets = fetch_open_events_with_markets(client)
@@ -8741,9 +8713,6 @@ class TestFetchOpenEventsShardTagging:
         client.get_events_without_preload_content = MagicMock(
             return_value=_raw_page(list(std_events))
         )
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
         return client
 
     def test_standard_loop_keeps_and_tags_every_shard(self):
@@ -8895,9 +8864,6 @@ class TestSubtitleFallback:
         ]}
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
         [m] = fetch_open_events_with_markets(client)
         return m
 
@@ -9116,9 +9082,6 @@ class TestTickStructureIngest:
         ]}
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
         [m] = fetch_open_events_with_markets(client)
         return m
 
@@ -9226,13 +9189,10 @@ class TestTickSizeForPrice:
         assert "KXTEST-1" in caplog.text
 
 
-class TestCombosNotReadByDefault:
-    """Combo (MVE) markets are not read by default, live or in the backtest.
-
-    config.INCLUDE_MVE_MARKETS is off: the live fetch skips the combo events
-    listing (most of a run's time, and none of those markets forms a pair),
-    and the shard the exchange keeps for combos is then left out of the
-    coverage check instead of being reported as empty every run."""
+class TestUnreadComboShards:
+    """The live fetch never reads combo (MVE) markets, so the shard the
+    exchange keeps for them is left out of the coverage check instead of being
+    reported as empty every run."""
 
     @staticmethod
     def _status(description, trading_active=True):
@@ -9242,25 +9202,6 @@ class TestCombosNotReadByDefault:
             "intra_exchange_transfers_active": True,
             "description": description,
         }
-
-    def test_the_default_is_off_in_config_and_in_every_binding(self):
-        # scanner (the live fetch) and historical (the backtest's fetches)
-        # each bind the constant by value, so all three must read off
-        from kalshi_betting import historical
-        assert config.INCLUDE_MVE_MARKETS is False
-        assert scanner.INCLUDE_MVE_MARKETS is False
-        assert historical.INCLUDE_MVE_MARKETS is False
-
-    def test_a_default_fetch_never_reads_the_combo_listing(self, caplog):
-        client = MagicMock()
-        client.get_events_without_preload_content = MagicMock(return_value=_raw_page([
-            {"title": "Weather Event", "markets": [_raw_market("STD-1", "Rain tomorrow")]},
-        ]))
-        with caplog.at_level(logging.INFO):
-            markets = fetch_open_events_with_markets(client)
-        assert [m.ticker for m in markets] == ["STD-1"]
-        client.get_multivariate_events_without_preload_content.assert_not_called()
-        assert "Fetched 1 open markets, kept 1 (MVE included: False)" in caplog.messages
 
     def test_the_empty_combo_shard_is_named_as_unread(self):
         statuses = {0: self._status("Default"), 1: self._status("Combos"),
@@ -9290,11 +9231,6 @@ class TestCombosNotReadByDefault:
         # Trading-inactive: the check already skips it, and the run reports
         # it as halted rather than as unread
         statuses = {0: self._status("Default"), 1: self._status("Combos", trading_active=False)}
-        assert unread_combo_shards(statuses, {0}) == set()
-
-    def test_nothing_is_left_out_while_combos_are_read(self, monkeypatch):
-        monkeypatch.setattr(scanner, "INCLUDE_MVE_MARKETS", True)
-        statuses = {0: self._status("Default"), 1: self._status("Combos")}
         assert unread_combo_shards(statuses, {0}) == set()
 
     def test_an_unread_shard_is_never_a_coverage_gap(self):
@@ -10377,25 +10313,22 @@ class TestEventFeeOverrides:
         assert scanner.ApiMarket(ticker="T", event_ticker="E", title="", subtitle="",
                                  status="active", close_time=None)._event_fee_override == unknown
 
-    def test_ingest_attaches_each_events_override_in_both_loops(self, monkeypatch):
-        monkeypatch.setattr(scanner, "INCLUDE_MVE_MARKETS", True)
+    def test_ingest_attaches_each_events_override(self):
         standard = [
             {"title": "Full fee event", "fee_multiplier_override": 1.0,
              "markets": [_raw_market("STD-OVR", "Rain tomorrow")]},
             {"title": "Plain", "markets": [_raw_market("STD-NONE", "Snow tomorrow")]},
             {"title": "Odd", "fee_multiplier_override": "half",
              "markets": [_raw_market("STD-ODD", "Hail tomorrow")]},
+            {"title": "Free", "fee_multiplier_override": 0.0,
+             "markets": [_raw_market("STD-FREE", "Fog tomorrow")]},
         ]
-        mve = [{"title": "Parlay", "fee_multiplier_override": 0.0,
-                "markets": [_raw_market("MVE-OVR", "All legs hit")]}]
         client = MagicMock()
         client.get_events_without_preload_content = MagicMock(return_value=_raw_page(standard))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page(mve))
         by_ticker = {m.ticker: m for m in fetch_open_events_with_markets(client)}
         assert {t: m._event_fee_override for t, m in by_ticker.items()} == {
             "STD-OVR": 1.0, "STD-NONE": None,
-            "STD-ODD": scanner.EVENT_FEE_OVERRIDE_UNKNOWN, "MVE-OVR": 0.0}
+            "STD-ODD": scanner.EVENT_FEE_OVERRIDE_UNKNOWN, "STD-FREE": 0.0}
 
 
 class TestActivelyPricedAndNeverPaired:
@@ -10486,7 +10419,7 @@ class TestFetchCountsMarketsNoPairCouldUse:
         assert ingest == {"read": 5, "read_shards": {0, 1}, "never_paired": 2}
         assert "Ingested markets by shard: {0: 4, 1: 1}" in caplog.messages
         assert "Markets no pair could use: 2 of 5 read (left out)" in caplog.messages
-        assert "Fetched 5 open markets, kept 3 (MVE included: False)" in caplog.messages
+        assert "Fetched 5 open markets, kept 3" in caplog.messages
 
 
 class TestLeavingOutUnpairableMarketsChangesNoPair:

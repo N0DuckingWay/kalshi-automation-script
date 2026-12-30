@@ -207,8 +207,7 @@ META_KEYS: dict[str, str] = {
     "corpus_records": ("How many settled contracts the pairs were looked for in (that "
                        "file's, or a list's when no file was read): every contract with "
                        "a yes or no result that settled from the start date on, one "
-                       "record per ticker, combo markets left out while "
-                       "config.INCLUDE_MVE_MARKETS is off, less those whose own title "
+                       "record per ticker, combo markets left out, less those whose own title "
                        "or outcome label already rules out every pair."),
     "eligible_records": ("How many of those contracts are worded as a cumulative "
                          "deadline that names a date ('by <date>'), the wording test: "

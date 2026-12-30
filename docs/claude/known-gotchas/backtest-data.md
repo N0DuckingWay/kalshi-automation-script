@@ -30,7 +30,7 @@ How the backtest gets Kalshi's settled markets and hourly prices, what it keeps 
 - **Day file (also "slice"):** one UTC day of settled markets on disk, in `archive_days/` or `live_days/`.
 - **Frontier day:** today in UTC, the day that is not over.
 - **Assembled list:** every settled market a run can use, in one file named `settled_markets_*.jsonl.gz`.
-- **Combo markets:** markets on several events at once, which Kalshi calls MVE. They are not read (`config.INCLUDE_MVE_MARKETS` is off).
+- **Combo markets:** markets on several events at once, which Kalshi calls MVE. They are not read: every market request asks for them to be left out (`mve_filter="exclude"`).
 
 ## How Kalshi's archive behaves
 
@@ -96,7 +96,7 @@ This is the `min_settled_ts` gotcha. The live endpoint is asked for settlements 
 - **`--no-cache` reuses day files too.** That is on purpose, and makes rebuilding the market list cheap. The candles are all downloaded again. An interrupted fetch goes on from the days already saved.
 - **To download the days again, delete `archive_days/` and `live_days/` by hand, then run with `--no-cache`.** This is the only repair for files with missing outcome labels. See [subtitle drift](time-series-pairing.md#subtitle-drift-outcome-labels-missing-from-old-caches).
 - **The log warns when under half of the eligible markets have an outcome label** (`config.BACKTEST_OUTCOME_LABEL_WARN_FRACTION`). A list made before the August 2026 fix had labels on 1.86% of its markets. Two made after it had them on 100% (measured 2026-09-17).
-- **Changing `INCLUDE_MVE_MARKETS` downloads every day again and overwrites it.** The setting is stamped inside each file but not in its path. Changing it back costs the same again.
+- **Each file says it holds no combo markets** (`include_mve: false` in its first line, not in its path). Do not change or drop that mark: every day would be downloaded again.
 - **A damaged day file found at the start is downloaded again.**
 - **A day file holds one record per line (`jsonl-v1`), after a first line of facts about the file.** A day with no markets is that first line alone. `historical._DayStreamWriter` writes the files and `_day_store_iter` reads them.
 - **A first line that also holds the markets is refused, and the day is downloaded again.** Read as an ordinary first line, it would pass for a day with no markets.
@@ -105,7 +105,7 @@ This is the `min_settled_ts` gotcha. The live endpoint is asked for settlements 
 
 Past runs ran out of memory again and again, each time in another step (TS-07, BS-15, SS-1). If a run stalls with no retry warnings, look at its memory before suspecting Kalshi: slow pages were caused by a full memory, not by throttling.
 
-- **The scale:** with combo markets on, a 7-day window had 7.26 million eligible records of about 3,926 bytes each. That is about 28 GB on a computer with 16 GB.
+- **The scale:** when combo markets were still read, a 7-day window had 7.26 million eligible records of about 3,926 bytes each. That is about 28 GB on a computer with 16 GB.
 - **Shorten each record as it arrives** (`historical._market_to_dict`). Never collect raw replies.
 - **A worker writes its own day to disk every `config.SETTLED_FETCH_CHUNK_RECORDS` (50,000) records and returns only a count (BS-15).** One day can hold over 4 million markets. Never have workers return their records.
 - **Today's markets are filtered as each page arrives and go into a temporary file** (`_FrontierSpool`). The file has no name, so a crash leaves nothing a later run could take for a full day. Never filter after the download, and never make it a list.
@@ -126,11 +126,11 @@ Past runs ran out of memory again and again, each time in another step (TS-07, B
 
 ## The assembled market list and its file name
 
-The name is `settled_markets_<start date>[_<prefilter tag>][_nomve].jsonl.gz`. Each part guards against serving the wrong list, and the first line of the file repeats them, so a renamed or copied file is refused.
+The name is `settled_markets_<start date>[_<prefilter tag>]_nomve.jsonl.gz`. Each part guards against serving the wrong list, and the first line of the file repeats them, so a renamed or copied file is refused.
 
 - **Start date:** a list from a later start lacks earlier markets.
 - **Prefilter tag:** a list already filtered one way must never serve another filter. The backtest's is `checkpoint-v3-mon0900-America-Los_Angeles`: `config.SETTLED_PREFILTER_CACHE_TAG`, then the entry schedule.
-- **`_nomve` (DR-57):** combo markets were left out. Without this mark, a run that excludes combos would be served a list that is almost all combos, with nothing odd in its output. Only "left out" is marked, so lists made with combos keep their names. Do not make it a pair of marks.
+- **`_nomve` (DR-57):** combo markets were left out. A list without this mark was made while they were read and is almost all combos, so it is never read. Do not drop the mark: a run would be served such a list with nothing odd in its output.
 
 **A filter and its tag are passed together.** `fetch_all_settled_markets` raises `ValueError` for one without the other.
 
@@ -148,9 +148,10 @@ These are never read and never deleted. Delete them by hand to free disk:
 
 - `settled_markets_*.json`, the older single-document form;
 - lists under the old tags `monday-eligibility-v1` and `monday-checkpoint-v2`, but only once no checkout or branch still uses that tag;
+- lists without `_nomve` in their name, which hold combo markets, but only once no checkout or branch is on a version from before 2026-11-10;
 - `event_titles.json` and the folder `candlesticks/`.
 
-**Lists assembled before 2026-10-01 can lack long-lived markets,** and are still served. Every `_nomve` list is newer, so this matters only if combo markets are turned back on. `--no-cache` rebuilds one.
+**Lists assembled before 2026-10-01 can lack long-lived markets.** No run reads one: every list a run reads has `_nomve` in its name, and all of those are newer.
 
 ## Cache semantics: when a saved list is served, extended or rebuilt
 
@@ -220,7 +221,7 @@ Most eligible markets share their question with no other market, so they can for
 
 - **The download overlaps the file by one hour** (`config.DATA_PULL_OVERLAP_SECONDS`), because Kalshi can list a market some minutes after it settled. It asks from 5 minutes earlier still (`DATA_PULL_SEARCH_MARGIN_SECONDS`).
 - **The download must agree with the file.** It must come newest settlement first, hold every market the file has from the overlap on, and hold none that the file has from before it. No market in the file may have lost its yes or no result since (Kalshi voided it).
-- **A file that does not fit is not used:** also one that is damaged, out of order, for another day or saved with the other combo setting. One WARNING ends with `downloading the whole day`.
+- **A file that does not fit is not used:** also one that is damaged, out of order, for another day or saved with combo markets. One WARNING ends with `downloading the whole day`.
 - **A clearly short reply never replaces a good file.** A pull whose whole-day download holds under 90% of the file's markets (`DATA_PULL_MIN_KEPT_SHARE`) fails with exit 1, and the old file stays. Only a pull checks this. A backtest uses what it downloaded.
 - **Nothing settled yet, no file.** That is normal just after midnight UTC.
 - **It does not matter who saved it or whether pulls are still on.** `historical.py` never reads `HOURLY_DATA_PULL_ENABLED`.
@@ -246,7 +247,6 @@ With the file, a backtest's list is the same as without it, except in these case
 - **A finished day that keeps failing also holds up today's file,** since finished days come first, until it is more than 3 days old.
 - **A gap over 3 days is left to the next backtest.**
 - **A backtest has no such guards.** It saves a finished day as Kalshi sent it, even one that ended a minute ago.
-- **With combo markets on, it does nothing.**
 - **It has no fallback.** A reply that ignores the requested time window is an error.
 - **Its log compares the newest settlement with the moment the download began,** which shows how far behind Kalshi's list runs.
 
@@ -306,7 +306,7 @@ Kalshi also serves one price a minute (`period_interval=1`), on both endpoints a
 
 ## Event titles (DR-51)
 
-`historical._load_or_build_event_titles` finds the event title of every market, which is part of [how markets are grouped](time-series-pairing.md#the-outcome-label-keeps-strikes-apart-dr-01). It asks the bulk listings first, then the combo listing (only with combos on, at most 500 pages), then one request per event left over.
+`historical._load_or_build_event_titles` finds the event title of every market, which is part of [how markets are grouped](time-series-pairing.md#the-outcome-label-keeps-strikes-apart-dr-01). It asks the bulk listings first, then makes one request per event left over.
 
 ### The work is bounded and logged
 
