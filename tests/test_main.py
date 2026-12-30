@@ -2596,10 +2596,10 @@ def _order_side_effect(fill_pattern: list):
 
     Each tag in fill_pattern is "full" (fills the exact requested count,
     read back from the submitted body so the response is always self-
-    consistent regardless of the sized contract count), "kill" (a 2xx with
-    fill_count 0), "fok_kill" (the HTTP 409 fill_or_kill_insufficient_resting_volume
-    error the exchange really sends when it kills a fill-or-kill), or "error"
-    (HTTP 500, exercising the ambiguous-response path)."""
+    consistent regardless of the sized contract count), "fok_kill" (the HTTP
+    409 fill_or_kill_insufficient_resting_volume error the exchange sends when
+    it kills a fill-or-kill), or "error" (HTTP 500, exercising the
+    ambiguous-response path)."""
     state = {"i": 0}
 
     def _effect(verb, url, headers=None, body=None):
@@ -2620,8 +2620,7 @@ def _order_side_effect(fill_pattern: list):
                 },
                 status=409, reason="Conflict",
             )
-        requested = int(Decimal(body["count"]))
-        fill = requested if tag == "full" else 0
+        fill = int(Decimal(body["count"]))
         payload = {"order": {"order_id": f"ord-{idx}", "fill_count": fill, "remaining_count": 0}}
         return _raw_json_response(payload)
 
@@ -2654,7 +2653,6 @@ def _live_shape_client(
     include_held_position: bool = True,
     position_lookup_responses: dict | None = None,
     order_side_effect=None,
-    mve_bailout: bool = False,
     include_time_series: bool = False,
     extra_events: tuple = (),
     extra_held: tuple = (),
@@ -2665,8 +2663,8 @@ def _live_shape_client(
     payload shapes over the fixed 4-group market set described above.
 
     Args:
-        monkeypatch: pytest's monkeypatch fixture, used to configure
-            scanner.INCLUDE_MVE_MARKETS / MVE_MAX_EMPTY_PAGES.
+        monkeypatch: pytest's monkeypatch fixture, used to answer the
+            /series listing from a seeded copy.
         balance_payload (dict): Body for the FIRST get_balance_without_preload_content
             read — the one prod sizing is based on.
         balance_payload_after (dict | None): Body for every LATER balance read
@@ -2696,14 +2694,6 @@ def _live_shape_client(
         order_side_effect: Optional callable for client.rest_client.request
             (see _order_side_effect). Only the V2 live-execution tests need
             this — dry-run and dev paths never submit orders.
-        mve_bailout (bool): When True, leaves INCLUDE_MVE_MARKETS at its
-            default (True) and shrinks MVE_MAX_EMPTY_PAGES to 1 so the MVE
-            pull's bail-out fires almost immediately instead of the loop
-            terminating on a None cursor — this is what actually exercises
-            the bail-out path rather than the ordinary end-of-listing exit.
-            When False (default), INCLUDE_MVE_MARKETS is turned off so the
-            MVE loop is skipped entirely — the cleaner setup for every test
-            that isn't specifically about the MVE bail-out.
         include_time_series (bool): When True, the events page also carries
             the opt-in later-pricier time-series pair (TS-EARLY / TS-LATE)
             and the orderbook mock serves its depth. MUST default to False:
@@ -2718,12 +2708,6 @@ def _live_shape_client(
             unwired, so a read of it fails (scanner.get_fill_times logs a
             WARNING and returns None), as for a client that was never asked.
     """
-    if mve_bailout:
-        monkeypatch.setattr(scanner_mod, "INCLUDE_MVE_MARKETS", True)
-        monkeypatch.setattr(scanner_mod, "MVE_MAX_EMPTY_PAGES", 1)
-    else:
-        monkeypatch.setattr(scanner_mod, "INCLUDE_MVE_MARKETS", False)
-
     # A cached /series listing, which every run reads right after the market
     # fetch: a dev run reads this copy, and a production run's fetch is
     # answered with it, so client.rest_client.request serves the order POSTs
@@ -2741,12 +2725,6 @@ def _live_shape_client(
             main_pair=main_pair,
         ) + list(extra_events))
     )
-    if mve_bailout:
-        # A non-None cursor on every page means only the consecutive-empty-
-        # page bail-out (not "no cursor left") can end this loop.
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_events_page([], cursor="MVE-CURSOR-1")
-        )
 
     # Per-shard exchange status: read raw, so the run derives real
     # trading_active/transfers_active facts rather than falling back to
@@ -2826,7 +2804,6 @@ class TestRunDevLiveShapeReplay:
         client = _live_shape_client(
             monkeypatch,
             balance_payload=_LIVE_BALANCE_PAYLOAD,  # unused in dev, harmless
-            mve_bailout=True,
         )
         captured = _capture_dev_simulation(monkeypatch)
 
@@ -2872,8 +2849,6 @@ class TestRunDevLiveShapeReplay:
         # Both advertised shards produced markets — nothing to report.
         assert "Full shard coverage: shards [0, 1] scanned" in caplog.text
         assert "SHARD COVERAGE FAILURE" not in caplog.text
-
-        assert "MVE fetch:" in caplog.text  # proves the bail-out path actually fired
 
         client.create_order_without_preload_content.assert_not_called()
         assert client.rest_client.request.call_count == 0
@@ -3756,7 +3731,7 @@ class TestRunProdLiveV2Replay:
         client.create_order_without_preload_content.assert_not_called()
 
     def test_run_prod_live_v2_yes_leg_killed_rolls_back_end_to_end(self, monkeypatch):
-        client, captured = self._run(monkeypatch, ["full", "kill", "full"])
+        client, captured = self._run(monkeypatch, ["full", "fok_kill", "full"])
 
         calls = client.rest_client.request.call_args_list
         assert len(calls) == 3

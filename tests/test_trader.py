@@ -4154,6 +4154,8 @@ class TestAddOnRollbacksTouchOnlyTheNewTrade:
             result = _execute_one(client, make_add_on_spec())
         assert result.status == "rollback_failed"
         assert result.error.endswith(error_tail)
+        if site == "ambiguous-no":
+            assert result.error.startswith("NO leg ambiguous error: TimeoutError: timeout;")
         (alert,) = [line for line in self._criticals(caplog) if "ORPHANED POSITION" in line]
         assert alert.startswith(head)
         # The earlier holding is named just before "Manual review required"

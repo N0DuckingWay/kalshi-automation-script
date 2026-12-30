@@ -1314,9 +1314,9 @@ class TestLedger:
 
     def test_an_unreadable_result_warns_and_keeps_the_contracts(self):
         ledger = _ledger([_fill("y", "Y", T0, True, 10)],
-                         payouts=[Payout("Y", T0 + timedelta(days=1), "void", None, D(0))])
+                         payouts=[Payout("Y", T0 + timedelta(days=1), "", None, D(0))])
         assert ledger.held_now == {"Y": D(10)}
-        assert ledger.warnings == ("Y settled as 'void' with no payout this page can read",)
+        assert ledger.warnings == ("Y settled as '' with no payout this page can read",)
 
     def test_a_fill_and_a_payout_at_one_moment_take_the_fill_first(self):
         ledger = _ledger([_fill("y", "Y", T0, True, 10)],

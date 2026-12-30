@@ -293,6 +293,8 @@ def test_every_helper_of_the_training_code_is_recorded_or_excused():
     assert _helpers(_trees()) == set(_NOT_RECORDED), (
         "add each new helper to _TRAINING_CODE, or to _NOT_RECORDED with the reason a change to "
         "it needs no version")
+    # Every version word the table names is one a model's key can hold
+    assert {w for words in _TRAINING_CODE.values() for w in words} <= set(_versions())
 
 
 @pytest.mark.parametrize("moved", ["def _moved():\n    return 0.0", "_moved = 0.0",

@@ -2549,7 +2549,7 @@ class TestNeverRaises:
                                                risk_free_rates=None, out_path=out) is None
         assert out.read_text(encoding="utf-8") == before
         assert sorted(p.name for p in tmp_path.iterdir()) == ["model.html"]
-        assert len(_warnings(caplog)) == 1
+        assert len(_warnings(caplog)) == 1 and "could not be written" in _warnings(caplog)[0]
 
     def test_a_good_write_leaves_no_temporary_file_and_a_second_build_overwrites(self, tmp_path):
         out = tmp_path / "model.html"

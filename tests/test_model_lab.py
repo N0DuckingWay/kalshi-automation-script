@@ -1264,6 +1264,9 @@ def test_a_second_run_with_nothing_changed_trains_and_scores_nothing(base_db, ba
     for name in ("entry_check", "calibration", "importance", "history", "settle_dropped",
                  "first_month", "data_through", "not_trained"):
         assert getattr(again, name) == getattr(base_run, name), name
+    for table in ("month_k", "pair_facts"):
+        assert _rows(again.predictions_file, f"SELECT * FROM {table}") == _rows(
+            base_run.predictions_file, f"SELECT * FROM {table}")
 
 
 def test_changing_one_setting_rekeys_every_month_of_its_kind(base_db, base_run, tmp_path,

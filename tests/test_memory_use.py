@@ -144,7 +144,9 @@ class TestFailSoft:
         assert peak_rss_mib() is None
         with caplog.at_level("INFO"):
             assert log_peak_rss("after pair finding") is None
-        # Only the one "not available" line, which never starts with "Peak RSS",
+            assert log_peak_rss("at the end of the run") is None
+        # Only one "not available" line for both reads, since it is written once
+        # in a process. It never starts with "Peak RSS",
         # so code that picks memory lines by that start never mistakes it for one
         assert [r.getMessage() for r in caplog.records] == [_UNAVAILABLE]
         assert not _rss_records(caplog)

@@ -1951,23 +1951,24 @@ class TestRunBacktestPnL:
         # _MONDAY_TS (2026-01-05). The scan window ends the day before the
         # earlier close (Jan 31), where the later close is 14 days away, and
         # the first Monday it is 40 days away. A 3-day horizon excludes every
-        # checkpoint in the window, so run_backtest must report zero trades
-        # even though the same fixture produces exactly one trade with
-        # max_horizon_days=None.
-        markets = _time_series_markets()
+        # checkpoint in the window, so the run must make no trade even though
+        # the same fixture makes exactly one with no limit.
         candles = _parity_candles()
         monkeypatch.setattr(backtester, "fetch_all_settled_markets",
-                            lambda *a, **k: markets)
+                            lambda *a, **k: _time_series_markets())
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])
 
-        trades, _ = run_backtest(
-            hist_client=MagicMock(), live_client=MagicMock(),
-            start_date=date(2026, 1, 1), initial_balance=1000.0,
-            max_horizon_days=3,
-        )
+        def trades(**limit):
+            return run_backtest_sweep(
+                hist_client=MagicMock(), live_client=MagicMock(),
+                start_date=date(2026, 1, 1), initial_balance=1000.0,
+                sweep=False, **limit,
+            ).primary.trades
 
-        assert trades == []
+        # Control: with no limit the same run makes its one trade
+        assert len(trades()) == 1
+        assert trades(max_horizon_days=3) == []
 
 
 class TestKellyShrinkParity:
