@@ -406,7 +406,7 @@ def test_the_t_bill_rates_come_from_the_page(full_run):
     block = nm.open_page(full_run.folder / config.DASHBOARD_FILENAME).block
     rates = nm._page_rates(block)
     days = [date.fromisoformat(day) for day in block["dates"]]
-    change = days.index(date(2026, 6, 1))
+    change = days.index(fixture.RATES.auctions[1][0])
     assert rates.auctions == ((days[0], 0.04), (days[change], 0.035))
     unknown = nm._page_rates({**block, "mix": {**block["mix"], "rf": [[0, 0.0]]}})
     assert (unknown.auctions, unknown.source) == ((), SOURCE_UNAVAILABLE)
@@ -631,7 +631,7 @@ def _models(full_run) -> backtester.ModelResults:
 
 def _view(models: backtester.ModelResults) -> backtester.ModelView:
     """One of its views."""
-    return models.views[date(2026, 3, 1), "all"]
+    return models.views[fixture.START, "all"]
 
 
 def _set(target, name, value):
@@ -654,16 +654,16 @@ def _first_quote(models):
                    .assign(portfolio_value=lambda days: days["portfolio_value"] + 1e-9)),
     lambda m: _view(m).metrics["brier_score"].__setitem__("Logit", 0.123),
     lambda m: _set(_view(m), "rows", _view(m).rows + 1),
-    lambda m: _set(m.views[date(2026, 3, 1), "my_rules"], "events", 1),
+    lambda m: _set(m.views[fixture.START, "my_rules"], "events", 1),
     lambda m: _view(m).metrics["brier_score"].__setitem__(m.saved_name, 0.5),
     lambda m: m.cap_replays["logit", 0.1, "7"].trades.pop(),
     lambda m: m.month_checks.__setitem__("logit", ()),
-    lambda m: m.month_scores[date(2026, 3, 1)].metrics["log_loss"].__setitem__("Logit", 0.5),
-    lambda m: m.month_scores[date(2026, 3, 1)].metrics["log_loss"].__setitem__(
+    lambda m: m.month_scores[fixture.START].metrics["log_loss"].__setitem__("Logit", 0.5),
+    lambda m: m.month_scores[fixture.START].metrics["log_loss"].__setitem__(
         "Kalshi's price", 0.5),
     lambda m: m.band_scores[1].metrics["log_loss"].__setitem__("Logit", 0.5),
     lambda m: m.calibration.__setitem__("logit", ()),
-    lambda m: m.rules_replays.replays[date(2026, 3, 1)]["Logit"].trades.pop(),
+    lambda m: m.rules_replays.replays[fixture.START]["Logit"].trades.pop(),
     lambda m: _set(m, "settle_dropped", -1),
     lambda m: m.yardstick.hours.scores["logit"].__setitem__(
         next(iter(m.yardstick.hours.scores["logit"])), 0.5),
@@ -681,7 +681,7 @@ def _first_quote(models):
     lambda m: m.history.__setitem__("logit", ()),
     lambda m: m.entry_check.__setitem__("logit", ()),
     lambda m: _view(m).trades_excluded.__setitem__("Logit", 99),
-    lambda m: m.rules_replays.trades_excluded[date(2026, 3, 1)].__setitem__("Logit", 99)],
+    lambda m: m.rules_replays.trades_excluded[fixture.START].__setitem__("Logit", 99)],
     ids=["a profit", "a trade's prices while open", "a balance", "a score", "hours scored",
          "events under My rules", "the saved settings' score", "a trade at another cap",
          "a month's check", "a month's own score", "the price's score in a month",
@@ -714,7 +714,7 @@ def test_what_each_input_column_does_is_not_compared(full_run):
                             "kept_settings settle_dropped first_month data_through "
                             "held_rebalance rank_by"),
     (_view, "start end row_set rows events set_aside_pairs saved_trades_set_aside"),
-    (lambda models: models.month_scores[date(2026, 3, 1)], "rows events"),
+    (lambda models: models.month_scores[fixture.START], "rows events"),
     (lambda models: models.band_scores[1], "rows events"),
     (lambda models: models.rules_replays,
      "spread_band buy_min_days_to_close tier_floors_dropped"),
@@ -1241,7 +1241,8 @@ def test_a_database_built_again_while_training_is_refused(folder, monkeypatch):
 
 
 @pytest.mark.parametrize("part, other", [
-    ("data_through", lambda day: date(2026, 11, 21)), ("first_month", lambda day: date(2026, 4, 1)),
+    ("data_through", lambda day: date(2026, 11, 21)),
+    ("first_month", lambda day: day.replace(month=day.month + 1)),
     ("tested_months", lambda months: months[:-1])])
 def test_a_training_on_other_days_is_refused(folder, full_run, monkeypatch, part, other):
     """Each alone is enough: a new day of data, another first month, or one month fewer."""

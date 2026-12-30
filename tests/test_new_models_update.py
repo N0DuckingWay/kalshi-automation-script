@@ -30,7 +30,7 @@ import socket
 import sqlite3
 import sys
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -449,10 +449,13 @@ def test_a_number_that_changed_in_the_pair_database_stops_the_whole_command(fold
     """The saved run's forecasts, which show it, are by then under their second name alone."""
     conn = sqlite3.connect(folder / config.PAIR_DATA_FILENAME)
     with conn:
-        # A number no check before the training reads, and no fault SQLite could see
-        conn.execute("UPDATE snapshots SET a_volume_1w = 9e9 WHERE (pair_id, ts) = "
-                     "(SELECT pair_id, ts FROM snapshots WHERE buyable = 1 LIMIT 1 OFFSET "
-                     "(SELECT count(*) / 2 FROM snapshots WHERE buyable = 1))")
+        # A number no check before the training reads, and no fault SQLite could see, in an hour
+        # the models forecast: the forecasts file says nothing of the months before
+        since = int(datetime(*fixture.START.timetuple()[:3], tzinfo=UTC).timestamp())
+        assert conn.execute(
+            "UPDATE snapshots SET a_volume_1w = 9e9 WHERE (pair_id, ts) = (SELECT pair_id, ts "
+            "FROM snapshots WHERE buyable = 1 AND ts >= ?1 LIMIT 1 OFFSET (SELECT count(*) / 2 "
+            "FROM snapshots WHERE buyable = 1 AND ts >= ?1))", (since,)).rowcount == 1
     conn.close()
     # With every model changed, no unchanged one is left to come out differently
     fixture.give(monkeypatch, *config.MODEL_KINDS)
