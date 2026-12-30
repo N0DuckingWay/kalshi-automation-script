@@ -373,8 +373,9 @@ def _scanner_wordings() -> tuple[set[str], set[tuple[str, str, str]]]:
     line left out). That takes in every wording its tests write out whole,
     whether they hand it to the deadline classifier itself or to the pair
     finder; a wording an f-string builds comes in only as its written
-    pieces. Plus each call of deadline_profile or deadline_phrasing with
-    three written strings, as one (event title, title, subtitle) case.
+    pieces. Plus each call of deadline_profile, or of that file's own short
+    form of it (_verdict), with three written strings, as one (event title,
+    title, subtitle) case.
 
     Returns:
         tuple[set[str], set[tuple[str, str, str]]]: The strings, and the
@@ -405,7 +406,7 @@ def _scanner_wordings() -> tuple[set[str], set[tuple[str, str, str]]]:
         if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and "\n" not in node.value):
             strings.add(node.value)
-        if (called(node) in ("deadline_profile", "deadline_phrasing")
+        if (called(node) in ("deadline_profile", "_verdict")
                 and len(node.args) == 3
                 and all(isinstance(a, ast.Constant) and isinstance(a.value, str)
                         for a in node.args)):

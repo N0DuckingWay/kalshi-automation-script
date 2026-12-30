@@ -1633,7 +1633,7 @@ def _kelly_fraction(pA: float, nA: float, pB: float, nB: float, pair_type: str,
     deadlines). The two win cells are event by A (A=YES, hence B=YES) and never
     by B (A=NO, B=NO); A=YES/B=NO is impossible for a cumulative-deadline pair,
     a premise both pair-finders screen for in the legs' wording
-    (scanner.deadline_phrasing). Returns 0.0 when there is no edge.
+    (scanner.deadline_profile). Returns 0.0 when there is no edge.
 
     A pair of any other type gets 0.0 too, no edge: the page shows
     time-series trades only (the backtest simulates no other kind), and this

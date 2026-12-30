@@ -2866,13 +2866,9 @@ class TestTimeSeriesKellyParity:
         # eligible. Same shape as the series-prefix pin below.
         assert _function_calls(scanner, "_market_deadline_profile", "deadline_profile")
         assert _function_calls(backtester, "_deadline_profile_dict", "deadline_profile")
-        # DR-69: the field walk is _deciding_field, and BOTH the verdict
-        # (deadline_phrasing) and the verdict-plus-spans (deadline_profile)
-        # read it, so the spans can never come from a different field than
-        # the verdict. A second copy of the walk in either would re-open
-        # exactly that divergence.
+        # DR-69: the field walk is _deciding_field, and the verdict and the
+        # deadline it names both come from the one field it returns
         assert _function_calls(scanner, "deadline_profile", "_deciding_field")
-        assert _function_calls(scanner, "deadline_phrasing", "_deciding_field")
         # The pair database's two filters read a market's wording through
         # the pair finder's own field extraction, so the exact test agrees
         # with the pair finder and the download filter drops only a market
@@ -5597,7 +5593,6 @@ class TestTimeSeriesKellyParity:
         # renamed keyword would silently add to nothing, since it defaults to none
         assert _function_calls(main, "_run_prod", "get_held_positions")
         assert _function_calls(main, "_run_prod", "held_pairs")
-        assert not _function_calls(main, "_run_prod", "get_held_tickers")
         [value] = _keyword_values(main, "_run_prod", "find_time_series_pairs", "add_on_pairs")
         assert isinstance(value, ast.Name) and value.id == "add_on_pairs"
         # ... and the finder reads the pairs it is handed

@@ -22,7 +22,7 @@ Code comments and tests cite recorded findings by a short tag, such as DR-74 or 
 
 ## Order books and market reads
 
-- **BS-12 and TS-28:** an order book in whole cents is converted to dollars before it is read (`scanner._cents_bids_to_dollar_bids`). A price that is not a whole cent is dropped with a warning, so a change of unit never looks like an empty book.
+- **BS-12 and TS-28:** an order book whose prices came in whole cents could be read as an empty book, with nothing in the log. Any reply but the current one is now refused with a warning that names its keys (`scanner._fetch_orderbook`), so a change of form never looks like an empty book.
 - **BS-13:** a long market read logs its progress every `config.SCANNER_PROGRESS_LOG_EVERY_PAGES` pages, so it cannot be mistaken for a hang.
 - **BS-28:** a book whose side is present but null has no resting orders. It is not a reply with unknown keys.
 - **TS-24:** `--max-horizon-days` logs how many markets it kept, so a change in the number of pairs can be traced to it.

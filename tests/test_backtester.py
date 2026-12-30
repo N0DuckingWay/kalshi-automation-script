@@ -4870,12 +4870,12 @@ class TestOutcomeLabelCoverageIsCarried:
         assert any("30.00%" in r.getMessage() for r in caplog.records)
 
         # DR-71: the three phrasing fields equal the per-record
-        # scanner.deadline_phrasing tally...
+        # scanner.deadline_profile tally...
         tally = {"cumulative": 0, "snapshot": 0, "unknown": 0}
         for m in markets:
-            verdict = scanner.deadline_phrasing(
+            verdict = scanner.deadline_profile(
                 m.get("event_title", ""), m.get("title", ""),
-                m.get("subtitle", ""))
+                m.get("subtitle", ""))[0]
             tally[verdict] += 1
         assert coverage.cumulative_markets == tally["cumulative"] == 3
         assert coverage.snapshot_markets == tally["snapshot"] == 2

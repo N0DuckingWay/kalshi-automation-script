@@ -11,7 +11,7 @@ Purpose:
     outcome label (time_series_group_key), traded as a directional bet (YES
     on the earlier contract, NO on the later) when the later contract is
     priced well above the earlier AND both legs' wording states a CUMULATIVE
-    deadline ("by <date>") — deadline_phrasing refuses a snapshot family
+    deadline ("by <date>") — deadline_profile refuses a snapshot family
     ("price ON <date>"), whose probabilities do not nest and which the date
     stripping would otherwise collapse into one group. It then checks the
     live order book to replace best-ask prices with depth-weighted fill
@@ -63,7 +63,7 @@ Dependencies:
     of the markets the account holds, and find_time_series_pairs refuses any
     candidate with a market on one of them, except one that adds to what it
     is told to add to. get_held_positions() reads each held market's side and
-    cost (get_held_tickers() is its tickers), and held_pairs() finds what a
+    cost, and held_pairs() finds what a
     run may add to (HeldPosition, HeldPair, pair_held): exact held pairs, and
     lone legs whose partner has paid out. main._run_prod passes them as
     find_time_series_pairs' keyword-only add_on_pairs when the run's
@@ -128,7 +128,7 @@ Notes:
     one-series gotcha (docs/claude/known-gotchas/time-series-pairing.md).
 
     The time-series finder additionally requires both legs to be CUMULATIVE-
-    deadline markets stating two DIFFERENT deadlines (deadline_phrasing,
+    deadline markets stating two DIFFERENT deadlines (deadline_profile,
     cumulative_deadline_pair) — compared as normalized strings, not parsed
     calendar dates, so one deadline spelled two ways reads as two there (the
     stated-deadline checks below refuse it wherever both days can be read)
@@ -414,7 +414,7 @@ _SNAPSHOT_MONTH = rf"{_DEADLINE_MONTH}(?![a-z])"
 #
 # A bare CLOCK TIME is deliberately ABSENT. "$82,750 or above by 5pm" must not
 # read as a cumulative deadline: the subtitle has top precedence in
-# deadline_phrasing, so an intraday snapshot family would otherwise fail OPEN
+# _deciding_field, so an intraday snapshot family would otherwise fail OPEN
 # through its own sub-contract label instead of falling through to the
 # "price on <date>" title where its real shape is spelled.
 _DEADLINE_DATE_TOKEN = (
@@ -512,7 +512,6 @@ _SNAPSHOT_PATTERNS = [
 ]
 
 _COMPILED_CUMULATIVE = [re.compile(p, re.IGNORECASE) for p in _CUMULATIVE_DEADLINE_PATTERNS]
-_COMPILED_SNAPSHOT = [re.compile(p, re.IGNORECASE) for p in _SNAPSHOT_PATTERNS]
 # One alternation per table for _field_phrasing's existence tests (DR-70).
 # "Some pattern matches somewhere" equals "the alternation matches somewhere"
 # as long as every entry compiles with zero capturing groups and no inline
@@ -535,7 +534,7 @@ _ANY_SNAPSHOT = re.compile(
     "|".join(f"(?:{p})" for p in _SNAPSHOT_PATTERNS), re.IGNORECASE,
 )
 
-# deadline_phrasing()'s three verdicts. Bare module-level strings, like the
+# _deciding_field()'s three verdicts. Bare module-level strings, like the
 # pair_type and TradeResult.status vocabularies — config.py owns the tunable
 # constants, not the internal enumerations.
 #
@@ -688,7 +687,6 @@ def tick_size_for_price(market: Any, price_dollars: float) -> Decimal:
         getattr(market, "ticker", "<unknown>"), price_dollars, structure, DEFAULT_TICK_SIZE_DOLLARS,
     )
     return default
-
 
 
 # Lowest valid V2 limit price, in dollars. Kalshi prices live in the open unit
@@ -933,7 +931,7 @@ def v2_limit_price(leg_kind: str, scanned_price_dollars: float, market: Any) -> 
     """
     # Every scanned level is 1.0 - float(bid) (scanner._bids_to_ask_levels),
     # and 20 of the 99 whole-cent complements land one ULP ABOVE the exact
-    # cent (0.43 -> 0.5700000000000001). Un-quantized, _ceil_to_tick steps a
+    # cent (0.43 -> 0.5700000000000001). Un-quantized, ceil_to_tick steps a
     # whole extra tick and the FoK limit carries 2 x BUY_SLIPPAGE_TICKS of
     # tolerance instead of 1 (TS-03).
     scanned = Decimal(str(scanned_price_dollars)).quantize(_SCANNED_PRICE_QUANTUM)
@@ -999,7 +997,7 @@ class HeldPosition:
         count (float | None): Signed contracts (position_fp): positive YES,
             negative NO. None when the listing's value cannot be read, or the
             ticker is listed on more than one row: the market is still held
-            (get_held_tickers' conservative rule) but is never part of a pair
+            (get_held_positions' conservative rule) but is never part of a pair
             the bot adds to.
         exposure_dollars (float | None): market_exposure_dollars ("Cost of the
             aggregate market position in dollars", Kalshi's API reference), or
@@ -1209,7 +1207,7 @@ class CandidatePair:
                    cell). A=YES with B=NO is impossible for a
                    cumulative-deadline pair, and find_time_series_pairs now
                    screens both legs' WORDING for that premise (a heuristic,
-                   scanner.deadline_phrasing) instead of assuming it. This is
+                   scanner.deadline_profile) instead of assuming it. This is
                    a directional bet, not an arbitrage: it profits only if the
                    market overstates the in-between probability (see
                    config.time_series_profit_prob).
@@ -2093,7 +2091,7 @@ def _field_phrasing(text: Any) -> str | None:
     Within a single field a SNAPSHOT marker beats a cumulative one, because the
     snapshot markers name what the contract RESOLVES on while a stray "by" may
     only be describing the route to it. Across fields the precedence is
-    different and deliberately so — see deadline_phrasing.
+    different and deliberately so — see _deciding_field.
 
     Args:
         text (Any): One of a market's wording fields (event title, market
@@ -2122,13 +2120,15 @@ def _field_phrasing(text: Any) -> str | None:
     return None
 
 
-def deadline_phrasing(event_title: Any, title: Any, subtitle: Any) -> str:
+def _deciding_field(event_title: Any, title: Any, subtitle: Any) -> tuple:
     """
-    Classify a market's wording as a cumulative deadline, a snapshot, or unknown.
+    Classify a market's wording as a cumulative deadline, a snapshot, or unknown,
+    with the one field that decided it.
 
-    The single definition of "is this a 'by <date>' market?", shared by the live
-    finder and the backtester's mirror (pinned by AST in tests/test_strategy.py)
-    so the two paths can never disagree about which pairs are eligible.
+    The single definition of "is this a 'by <date>' market?", reached through
+    deadline_profile by the live finder and by the backtester's mirror (pinned
+    by AST in tests/test_strategy.py), so the two paths can never disagree
+    about which pairs are eligible.
 
     The three fields are scanned SEPARATELY and combined by MOST-SPECIFIC FIELD
     WINS: subtitle, then title, then event title; the first field to yield a
@@ -2140,44 +2140,23 @@ def deadline_phrasing(event_title: Any, title: Any, subtitle: Any) -> str:
     The subtitle leads because it is the SUB-CONTRACT — the thing that actually
     resolves — so its own wording is the most authoritative statement of what
     this contract settles on, and it must be able to override a parent event
-    title. That is what keeps an MVE market whose sub-contract is a
+    title. That is what keeps a market whose sub-contract is a
     "by <date>" label eligible even when its parent event is titled in the
     snapshot style. It does not weaken the snapshot refusals this exists for:
     in the KXBTCD/KXSOLD daily families the subtitle is a bare strike
     ("$82,750 or above") carrying no marker, so the verdict falls straight
     through to the title, which is where "price ON Sep 15, 2026" lives.
 
-    Returns DEADLINE_UNKNOWN when no field names a deadline shape — the
+    The verdict is DEADLINE_UNKNOWN when no field names a deadline shape — the
     deadline may still live in the event ticker or the close time, but nothing
     the pair-finders read can prove it, and cumulative_deadline_pair fails
     closed on that.
 
-    Args:
-        event_title (Any): The market's parent event title. Non-str reads as absent.
-        title (Any): The market's own question text. Non-str reads as absent.
-        subtitle (Any): The market's outcome label / sub-contract, ingested from
-            `subtitle` with a fallback to `yes_sub_title`. Non-str reads as absent.
-
-    Returns:
-        str: DEADLINE_CUMULATIVE, DEADLINE_SNAPSHOT, or DEADLINE_UNKNOWN.
-    """
-    # The field walk lives in _deciding_field, the one definition shared with
-    # deadline_profile, so the verdict and the spans can never be read off
-    # different fields (DR-69).
-    return _deciding_field(event_title, title, subtitle)[0]
-
-
-def _deciding_field(event_title: Any, title: Any, subtitle: Any) -> tuple:
-    """
-    The verdict and the one field that produced it: the classifier's single definition.
-
-    Most specific field first (subtitle, then title, then event title); the
-    first field carrying a marker decides. deadline_phrasing returns the
-    verdict. deadline_profile also takes the deadline spans from the SAME
-    field, so a field that did not decide the verdict cannot lend a leg a span
-    (DR-69). Before this change, a spanless subtitle marker could decide
-    "cumulative" while the event titles' different "by <date>" phrases made the
-    two legs look like two deadlines.
+    deadline_profile takes the deadline spans from the field returned here, so
+    a field that did not decide the verdict cannot lend a leg a span (DR-69):
+    a spanless subtitle marker cannot decide "cumulative" while the event
+    titles' different "by <date>" phrases make the two legs look like two
+    deadlines.
 
     A field identical to the one scanned just before it is skipped (DR-70):
     the walk only reaches a field when every earlier one carried no marker,
@@ -2268,8 +2247,8 @@ def deadline_profile(event_title: Any, title: Any, subtitle: Any) -> tuple:
             field). The spans are () when the verdict is unknown, and also when
             the deciding field established the KIND of question without naming
             a comparable date ("within 30 days", "at any time"), even if a less
-            specific field names one — see deadline_phrasing, _deciding_field
-            and _deadline_spans.
+            specific field names one — see _deciding_field and
+            _deadline_spans.
     """
     verdict, text = _deciding_field(event_title, title, subtitle)
     return verdict, _deadline_spans(text)
@@ -3517,8 +3496,7 @@ def get_held_positions(client: Any, *, complete_out: dict | None = None) -> dict
     api_call_with_retry so a transient 429/5xx doesn't abort the run) and
     keeps each market with a non-zero position (signed contract count:
     negative = NO side, positive = YES side), with its exposure and fees
-    paid. get_held_tickers() is this function's tickers; held_pairs() reads
-    the counts and costs.
+    paid. held_pairs() reads the counts and costs.
 
     Uses the raw-response variant + JSON parsing because the pinned SDK's
     MarketPosition model requires legacy integer-cent fields the API stopped
@@ -3548,8 +3526,8 @@ def get_held_positions(client: Any, *, complete_out: dict | None = None) -> dict
             JSON-true count is kept with count None under any ticker; a zero
             count is not held.
             A ticker listed on two rows is kept with count, exposure and fees
-            None. The keys are exactly the tickers get_held_tickers returns.
-            Empty if no positions exist.
+            None. The keys are the held set: every market the run treats as
+            held. Empty if no positions exist.
     """
     if complete_out is not None:
         # False until the walk finishes, so a caller that catches an error
@@ -3658,30 +3636,6 @@ def get_held_positions(client: Any, *, complete_out: dict | None = None) -> dict
     return held
 
 
-def get_held_tickers(client: Any) -> set:
-    """
-    Fetch all tickers where the account currently holds a non-zero position.
-
-    A view of get_held_positions' keys: that function is the one reader of
-    the positions listing (see it for the paging, the cursor bounds and the
-    parsing rules), and an unreadable count is treated as held there. Nothing
-    in the live run calls this: the production run (main._run_prod) reads
-    get_held_positions itself, since it needs each held market's count and
-    costs as well as its ticker. This is kept for callers that need only the
-    held set.
-
-    Args:
-        client (Any): An authenticated KalshiClient produced by auth.build_client().
-
-    Returns:
-        set: Set of ticker strings (e.g. {"KXBTC-23DEC-T40000", ...}) where the
-            user currently holds a non-zero position: the keys
-            get_held_positions returns. Empty set if no positions exist.
-    """
-    # One reader of the positions listing; the tickers are its keys
-    return set(get_held_positions(client))
-
-
 @dataclass(frozen=True)
 class Settlement:
     """
@@ -3716,34 +3670,32 @@ class Settlement:
     settled_at: datetime
 
 
-def _settlement_amount(record: dict, key: str, legacy_key: str | None, *,
-                       legacy_cents: bool) -> float | None:
+def _settlement_amount(record: dict, key: str, cents_key: str | None = None) -> float | None:
     """
-    Read one count or dollar amount of a settlement, preferring the newer field name.
+    Read one count or dollar amount of a settlement.
 
-    The newer fixed-point field (yes_count_fp, yes_total_cost_dollars) is used
-    whenever present, even at 0 or unreadable; the older integer (yes_count,
-    or yes_total_cost in CENTS) only when the newer is absent. A cents field must be
-    a JSON integer: a dollar amount read as cents would be 100 times too small.
+    `key` is used whenever present, even at 0 or unreadable; the field in
+    cents only when `key` is absent. A cents field must be a JSON integer: a
+    dollar amount read as cents would be 100 times too small.
 
     Args:
         record (dict): One settlement as the reply sent it.
-        key (str): The newer field name.
-        legacy_key (str | None): The older field name, or None.
-        legacy_cents (bool): Keyword-only. Whether the older field is in cents.
+        key (str): The field to read, in contracts or dollars.
+        cents_key (str | None): A field that holds the same amount in whole
+            cents, read when `key` is absent; None when there is none.
 
     Returns:
-        float | None: Contracts or dollars; None when neither field is present
+        float | None: Contracts or dollars; None when no field is present
             or the one used is not a finite, non-negative number.
     """
     if key in record:
         value = _nonnegative_decimal(record[key])
-    elif legacy_key is not None and legacy_key in record:
-        raw = record[legacy_key]
-        if legacy_cents and (not isinstance(raw, int) or isinstance(raw, bool)):
+    elif cents_key is not None and cents_key in record:
+        raw = record[cents_key]
+        if not isinstance(raw, int) or isinstance(raw, bool):
             return None
         value = _nonnegative_decimal(raw)
-        if value is not None and legacy_cents:
+        if value is not None:
             try:
                 value = value / 100
             except ArithmeticError:
@@ -3798,15 +3750,13 @@ def _settlement_from_dict(record: Any) -> Settlement | None:
     if not all(isinstance(v, str) and v for v in (ticker, event_ticker, result)):
         return None
     amounts = (
-        _settlement_amount(record, "yes_count_fp", "yes_count", legacy_cents=False),
-        _settlement_amount(record, "no_count_fp", "no_count", legacy_cents=False),
-        _settlement_amount(record, "yes_total_cost_dollars", "yes_total_cost",
-                           legacy_cents=True),
-        _settlement_amount(record, "no_total_cost_dollars", "no_total_cost",
-                           legacy_cents=True),
-        # fee_cost has only ever been a dollar string
-        _settlement_amount(record, "fee_cost", None, legacy_cents=False),
-        _settlement_amount(record, "revenue_dollars", "revenue", legacy_cents=True),
+        _settlement_amount(record, "yes_count_fp"),
+        _settlement_amount(record, "no_count_fp"),
+        _settlement_amount(record, "yes_total_cost_dollars"),
+        _settlement_amount(record, "no_total_cost_dollars"),
+        _settlement_amount(record, "fee_cost"),
+        # Kalshi sends the payout in whole cents, under "revenue"
+        _settlement_amount(record, "revenue_dollars", "revenue"),
     )
     settled_at = _settled_at(record.get("settled_time"))
     if any(a is None for a in amounts) or settled_at is None:
@@ -5871,7 +5821,7 @@ def find_time_series_pairs(
          that differs only in its parenthesis.
       4. Both legs are CUMULATIVE-deadline markets ("will X happen BY
          <date>") stating two DIFFERENT deadlines — cumulative_deadline_pair
-         over deadline_phrasing. Kalshi also lists SNAPSHOT markets ("Bitcoin
+         over deadline_profile. Kalshi also lists SNAPSHOT markets ("Bitcoin
          price ON Sep 15, 2026?"), whose probabilities do not nest: SOL >= $180
          on Sep 14 does not imply SOL >= $180 on Sep 18, so there is no
          in-between mass to dispute and nesting is what would make the fair
@@ -7253,157 +7203,28 @@ def _no_leg_yes_asks(pair: Any, ob_a: dict, ob_b: dict) -> list[tuple[float, flo
     return _bids_to_ask_levels(ob_no_leg["no"], no_leg_ticker)
 
 
-# Unit tags for an orderbook side-key candidate set. Dollar sets carry bid prices
-# as 0-1 dollar strings (parsed straight by _bids_to_ask_levels); cents sets carry
-# integer cents and MUST be converted to dollars before that parser sees them.
-_UNIT_DOLLARS = "dollars"
-_UNIT_CENTS = "cents"
-
-# Valid inclusive bounds for an integer-cent bid price on the legacy arrays. A
-# level outside this range is not a price Kalshi can quote (0 and 100 are the
-# settled extremes), so it signals a unit/shape drift rather than a real bid.
-_MIN_BID_CENTS = 1
-_MAX_BID_CENTS = 99
-
-# Matched wire-format generations for the orderbook response: each container key
-# owns an ordered tuple of candidate (yes_key, no_key, unit) side-key sets, and a
-# container is NEVER read with another container's sets. Verified against the
-# pinned SDK's models/orderbook.py:
-#   * `orderbook_fp` — live-observed only (absent from the SDK entirely); serves
-#     `yes_dollars`/`no_dollars` dollar-string bid arrays. This is what production
-#     receives today, so its handling must stay behaviour-identical.
-#   * `orderbook` — the SDK-modeled container. Its model REQUIRES
-#     `yes_dollars`/`no_dollars` (dollar strings) and aliases the legacy integer-cent
-#     arrays as `"true"`/`"false"` — never `"yes"`/`"no"`, which this table wrongly
-#     assumed before. Both shapes are accepted, dollars first, cents second.
-# Resolving container and side keys independently (a plain `or` across both
-# generations) risked cross-reading a cents array through the dollars parser, so
-# the pairing is enforced explicitly in _fetch_orderbook. Order matters within a
-# container too: the first candidate set whose BOTH keys are present wins.
-#
-# CONTEXT: Kalshi removed the legacy integer price fields from its REST/WS
-# payloads on 2026-03-12, and production serves `orderbook_fp` only — so the
-# `orderbook` container and its cents arrays are not expected on the wire today.
-# They are kept as SDK-shape-derived DEFENSE, not as a live code path: the pinned
-# SDK still models exactly those shapes, sandbox and future replays may serve
-# them, and the alternative to parsing them correctly is not "no code" but a
-# silently empty book (BS-12). Nothing here weakens the fail-closed rule — an
-# unknown container, or a known container matching none of its own candidate
-# sets, still returns None with a mismatch warning.
-_ORDERBOOK_SIDE_KEYS: dict[str, tuple[tuple[str, str, str], ...]] = {
-    "orderbook_fp": (
-        ("yes_dollars", "no_dollars", _UNIT_DOLLARS),
-    ),
-    "orderbook": (
-        ("yes_dollars", "no_dollars", _UNIT_DOLLARS),
-        ("true", "false", _UNIT_CENTS),
-    ),
-}
-
-
-def _coerce_int_cents(value: Any) -> int | None:
-    """
-    Coerce one raw legacy-array bid price to an integer number of cents.
-
-    Accepts a genuine int, an integral float (45.0), or a string spelling either
-    ("45", "45.0"). Anything fractional, non-numeric, or boolean is rejected —
-    a fractional "cent" means the array is really carrying dollars and must not
-    be multiplied through the cents path.
-
-    Args:
-        value (Any): Raw price element from a legacy `true`/`false` bid level.
-
-    Returns:
-        int | None: The value as whole cents, or None if it is not an integral
-            number (which the caller treats as a malformed level).
-    """
-    # bool is an int subclass; True would silently become 1 cent
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    if isinstance(value, str):
-        try:
-            num = float(value.strip())
-        except ValueError:
-            return None
-        return int(num) if num.is_integer() else None
-    return None
-
-
-def _cents_bids_to_dollar_bids(ticker: str, side_key: str, bids_raw: list) -> list:
-    """
-    Convert one legacy integer-cent bid array to the dollar form the parser expects.
-
-    _bids_to_ask_levels is dollars-only by contract: it computes 1 - price, so a
-    cents value fed to it straight yields a wildly negative ask that its own
-    range check silently discards — a full cents book would parse as an empty
-    book with no warning at all. This converts cents to dollars first and drops
-    (loudly) any level whose price is not a whole cent in [1, 99], so a unit
-    drift surfaces as a warning naming the offending value instead of silence.
-
-    Args:
-        ticker (str): Market ticker, for the drop warning.
-        side_key (str): The side key being converted ("true"/"false"), for the
-            drop warning.
-        bids_raw (list): Raw bid levels, each expected as [price_cents, qty].
-
-    Returns:
-        list: [[price_dollars, qty], ...] in the original order, with malformed
-            levels omitted. Returns [] when every level was malformed.
-    """
-    converted: list = []
-    for entry in bids_raw:
-        try:
-            raw_price = entry[0]
-            qty = entry[1]
-        except (TypeError, IndexError, KeyError):
-            logging.warning(
-                "Dropping malformed legacy cents array level for %s side '%s': %r "
-                "(level is not a [price, qty] pair)",
-                ticker,
-                side_key,
-                entry,
-            )
-            continue
-        cents = _coerce_int_cents(raw_price)
-        if cents is None or not (_MIN_BID_CENTS <= cents <= _MAX_BID_CENTS):
-            logging.warning(
-                "Dropping malformed legacy cents array level for %s side '%s': price %r "
-                "is not a whole cent in [%d, %d]",
-                ticker,
-                side_key,
-                raw_price,
-                _MIN_BID_CENTS,
-                _MAX_BID_CENTS,
-            )
-            continue
-        converted.append([cents / 100.0, qty])
-    return converted
+# Where Kalshi's order book reply keeps the book, and the book's two lists of
+# bids, whose prices are dollar text ("0.4500"). A reply without them is an
+# unknown shape: _fetch_orderbook logs the keys it did get and gives no book,
+# so the pair is left out rather than read as a market with no bids (BS-12).
+_ORDERBOOK_KEY = "orderbook_fp"
+_ORDERBOOK_YES_KEY = "yes_dollars"
+_ORDERBOOK_NO_KEY = "no_dollars"
 
 
 def _fetch_orderbook(client: Any, ticker: str) -> dict | None:
     """
     Fetch the order book for a market.
 
-    The book arrives under one of two matched key generations (see
-    _ORDERBOOK_SIDE_KEYS). The container key strictly selects which side-key sets
-    are eligible — generations are never mixed:
+    The reply keeps the book under _ORDERBOOK_KEY, as two lists of bids
+    (_ORDERBOOK_YES_KEY, _ORDERBOOK_NO_KEY) whose prices are dollar text.
 
-      * `orderbook_fp` (what production receives today) → `yes_dollars`/`no_dollars`
-        dollar-string bid arrays.
-      * `orderbook` (the SDK-modeled container) → `yes_dollars`/`no_dollars` dollar
-        strings if present, else the legacy `true`/`false` INTEGER-CENT arrays,
-        which are converted to dollars here before any parsing.
-
-    A container present but null or empty (`{}`) is an empty book — a market with
-    no resting bids, not a shape change. A container that is a non-empty dict but
-    matches none of its own candidate side-key sets (or is some other non-dict
-    value) signals a Kalshi API shape change and fails closed with a "potential
-    orderbook key mismatch" warning, rather than cross-reading another
-    generation's keys (which could feed a cents array through the dollars parser).
+    A book present but null or empty (`{}`) is an empty book — a market with
+    no resting bids, not a shape change. A reply without the book's key, or a
+    book that lacks either list (or is some other non-dict value), signals a
+    Kalshi API shape change and fails closed, with a warning that names the
+    keys the reply did carry. Read as an empty book instead, it would leave
+    every pair out with nothing in the log to say why.
 
     Args:
         client (Any): Authenticated KalshiClient exposing the raw-response
@@ -7412,11 +7233,10 @@ def _fetch_orderbook(client: Any, ticker: str) -> dict | None:
 
     Returns:
         dict | None: {'yes': [[price, qty], ...], 'no': [...]} where 'yes' is YES
-            bids and 'no' is NO bids and every price is in DOLLARS (dollar-string
-            levels pass through untouched; cents levels are converted). Returns
-            None when no recognized container key is present, or when the selected
-            container matches none of its candidate side-key sets (a potential key
-            mismatch — logged as such).
+            bids and 'no' is NO bids and every price is in dollars, as the
+            reply sent it. Returns None when the fetch fails, when the reply
+            has no book, or when the book lacks either list of bids (a
+            potential key mismatch — logged as such).
     """
     try:
         # Raw-response call: the live API returns only the orderbook_fp key,
@@ -7424,73 +7244,41 @@ def _fetch_orderbook(client: Any, ticker: str) -> dict | None:
         data = api_call_with_retry(
             fetch_json_page, client.get_market_orderbook_without_preload_content, ticker=ticker
         )
-        # Select the container by key PRESENCE (not truthiness) so its matched
-        # side keys can be enforced below — an empty book still selects its own
-        # container instead of falling through to the other generation.
-        container_key = next((k for k in _ORDERBOOK_SIDE_KEYS if k in data), None)
-        if container_key is None:
-            # No recognized container key at all. Log the keys that WERE present:
-            # if the API renames the orderbook key again (as it did when
-            # orderbook -> orderbook_fp), every book resolves to None and every
-            # pair is silently marked non-tradeable — a 0-trade run with nothing
-            # but generic "unavailable" warnings. Naming the actual keys makes
-            # that drift diagnosable instead of looking like an empty book.
+        # Presence, not truthiness: an empty book is a market with no bids
+        if _ORDERBOOK_KEY not in data:
+            # No book at all. Log the keys that WERE present: if the API
+            # renames the key, every book resolves to None and every pair is
+            # marked non-tradeable — a 0-trade run with nothing but generic
+            # "unavailable" warnings. Naming the actual keys makes that drift
+            # diagnosable instead of looking like an empty book.
             logging.warning(
                 "No usable orderbook for %s (response keys: %s) — treating as unavailable",
                 ticker,
                 sorted(data.keys()),
             )
             return None
-        ob = data[container_key]
-        # The container->side-key mapping below is validated against the pinned
-        # SDK's documented Orderbook shapes (models/orderbook.py) by
-        # TestFetchOrderbookKeyMapping in tests/test_scanner.py, which exercises
-        # every generation, unit, and degenerate container this branch handles.
+        ob = data[_ORDERBOOK_KEY]
         if ob is None or ob == {}:
-            # Container present but carries no book at all. That is a market with
+            # The key is present but carries no book at all. That is a market with
             # no resting bids on either side, NOT a shape change — return an empty
             # book so the mismatch warning stays reserved for genuine drift.
             return {"yes": [], "no": []}
-        selected = None
-        if isinstance(ob, dict):
-            # First candidate set whose BOTH keys are present wins; a set is only
-            # ever taken whole, so units can never be inferred from the wrong keys.
-            selected = next(
-                (
-                    keys
-                    for keys in _ORDERBOOK_SIDE_KEYS[container_key]
-                    if keys[0] in ob and keys[1] in ob
-                ),
-                None,
-            )
-        if selected is None:
-            # Container present and non-empty but matches none of ITS OWN candidate
-            # side-key sets (or is not even a dict). This is a potential key
-            # mismatch — the container and side keys have drifted out of sync, or
-            # Kalshi changed the response shape. Fail closed instead of
-            # cross-reading another generation's keys (which could feed a cents
-            # array through the dollars parser).
+        if not (isinstance(ob, dict) and _ORDERBOOK_YES_KEY in ob and _ORDERBOOK_NO_KEY in ob):
+            # A non-empty book without both lists of bids (or not even a dict):
+            # Kalshi changed the response shape. Fail closed.
             logging.warning(
                 "Potential orderbook key mismatch for %s: container '%s' present but matches "
                 "none of its expected side-key sets %s (got %s) — check for bugs or changes "
                 "to Kalshi's API",
                 ticker,
-                container_key,
-                [(y, n) for y, n, _ in _ORDERBOOK_SIDE_KEYS[container_key]],
+                _ORDERBOOK_KEY,
+                [(_ORDERBOOK_YES_KEY, _ORDERBOOK_NO_KEY)],
                 sorted(ob.keys()) if isinstance(ob, dict) else type(ob).__name__,
             )
             return None
-        yes_key, no_key, unit = selected
-        # Matched side keys are always present; a side with no resting bids
-        # arrives as null or [] and must read as an empty (not missing) side.
-        yes_raw = list(ob[yes_key] or [])
-        no_raw  = list(ob[no_key] or [])
-        if unit == _UNIT_CENTS:
-            # Convert to dollars HERE — _bids_to_ask_levels is dollars-only, and
-            # cents fed through it parse as an empty book with no warning at all
-            yes_raw = _cents_bids_to_dollar_bids(ticker, yes_key, yes_raw)
-            no_raw  = _cents_bids_to_dollar_bids(ticker, no_key, no_raw)
-        return {"yes": yes_raw, "no": no_raw}
+        # Both lists are always present; a side with no resting bids arrives
+        # as null or [] and must read as an empty (not missing) side.
+        return {"yes": list(ob[_ORDERBOOK_YES_KEY] or []), "no": list(ob[_ORDERBOOK_NO_KEY] or [])}
     except Exception as exc:
         # One-line description of the error
         logging.warning(

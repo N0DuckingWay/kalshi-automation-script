@@ -178,7 +178,7 @@ The live finder is `scanner.find_time_series_pairs`. The backtest's finder is `b
 
 ### Do not let a snapshot pair through on either path
 
-- **The rule:** `scanner.cumulative_deadline_pair` (over `scanner.deadline_phrasing`) must gate both finders. A snapshot pair asks about a price ON a date, not BY a date. The two paths share one helper and differ only in how they read a market's fields. If only the live path had the gate, the backtest would replay the defect instead of detecting it, as happened with cross-strike pairs (DR-01) before the paths shared one grouping key.
+- **The rule:** `scanner.cumulative_deadline_pair` (over `scanner.deadline_profile`) must gate both finders. A snapshot pair asks about a price ON a date, not BY a date. The two paths share one helper and differ only in how they read a market's fields. If only the live path had the gate, the backtest would replay the defect instead of detecting it, as happened with cross-strike pairs (DR-01) before the paths shared one grouping key.
 - **Fail closed:** wording that names no deadline is refused. Buying YES on the earlier contract and NO on the later has no premise unless the earlier deadline lies inside the later one.
 - **Do not move it into `backtester._can_ever_enter` for speed:** that function decides which markets the settled-market cache keeps and is named by `config.SETTLED_PREFILTER_CACHE_TAG`. The rule there would silently corrupt every assembled cache.
 - **Do not merge its phrasing tables into `_DATE_PATTERNS`:** one erases dates, the other reads the preposition around them.

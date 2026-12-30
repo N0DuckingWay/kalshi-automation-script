@@ -541,7 +541,7 @@ TIME_SERIES_SAME_EVENT_LADDERS = True
 # deadline for a same-event ladder (DR-73) — when the later contract's YES ask exceeds the
 # earlier's by at least the run's entry floor and by no more than its spread
 # band's ceiling (the live toggles below), and when BOTH legs are worded as
-# cumulative "by <date>" deadlines (scanner.deadline_phrasing) — only then does
+# cumulative "by <date>" deadlines (scanner.deadline_profile) — only then does
 # the earlier deadline's event nest inside the later one's, which is what makes
 # the model below meaningful at all. That entry rule screens the YES-ask gap
 # (pB - pA). The forecast reads the midpoints instead (DR-78): a market's

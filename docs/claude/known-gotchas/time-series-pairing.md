@@ -65,7 +65,7 @@ Code comments call this the cumulative-deadline gotcha. A pair forms only when b
 - **Why:** Kalshi also lists snapshot markets, such as "Bitcoin price on Sep 15, 2026?". Their windows do not nest: a price above $80,000 on September 14 says nothing sure about September 18. The bet has no premise there, and the impossible settlement becomes possible.
 - **Why grouping alone cannot catch it:** the group key removes dates, so it groups dated snapshots as readily as dated deadlines.
 - **It fails closed:** wording the rule cannot read is `unknown`, and the pair is refused. That can miss a trade, and never makes a wrong one.
-- **The two tests:** `scanner.deadline_phrasing` gives each market a verdict (`cumulative`, `snapshot` or `unknown`), and `scanner.cumulative_deadline_pair` compares the two markets' deadlines. When a pair is refused, `deadline_pair_refusal` gives one reason: snapshot wording first, then no stated deadline, then the same deadline.
+- **The two tests:** `scanner.deadline_profile` gives each market a verdict (`cumulative`, `snapshot` or `unknown`), and `scanner.cumulative_deadline_pair` compares the two markets' deadlines. When a pair is refused, `deadline_pair_refusal` gives one reason: snapshot wording first, then no stated deadline, then the same deadline.
 - **It reads wording, not market type:** a combo market labelled "by \<date\>" is judged like any other.
 
 ### How one market's wording is read (DR-68, DR-69)

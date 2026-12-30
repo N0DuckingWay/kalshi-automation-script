@@ -1146,8 +1146,8 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
         f"price_ranges={market.price_ranges}"
     )
 
-    # Same order-book reader the live scanner uses, including its strict
-    # container/side-key generation matching.
+    # The order-book reader live runs use, which refuses any reply that is not
+    # in Kalshi's current form.
     book = scanner._fetch_orderbook(client, ticker)
     if book is None:
         print(f"{_NEUTRAL}: order book unavailable for {ticker} — nothing to price against.")

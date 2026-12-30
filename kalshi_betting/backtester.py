@@ -2941,7 +2941,7 @@ class OutcomeLabelCoverage:
         event_title_fraction (float | None): with_event_title / total, or None
             when total is 0, for the same reason.
         cumulative_markets (int): Records worded as a cumulative "by <date>"
-            deadline (scanner.deadline_phrasing). Only a pair of these can be a
+            deadline (scanner.deadline_profile). Only a pair of these can be a
             time-series candidate, so a ZERO here on a non-empty corpus means
             this run can produce no time-series trade at all — the one reading
             of this census that is actionable on its own.
@@ -10822,7 +10822,7 @@ def _extract_pairs(
 
     Both legs must also be CUMULATIVE-deadline markets ("will X happen BY
     <date>") stating two DIFFERENT deadlines — scanner.cumulative_deadline_pair
-    over scanner.deadline_phrasing, the same helper find_time_series_pairs'
+    over scanner.deadline_profile, the same helper find_time_series_pairs'
     item 4 calls, applied here through _deadline_profile_dict (DR-67). A
     snapshot family ("price ON <date>") groups here exactly as it does live —
     the grouping key is untouched — and is refused here exactly as it is live,
