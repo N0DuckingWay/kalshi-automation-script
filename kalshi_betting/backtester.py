@@ -23669,8 +23669,9 @@ def _model_views(
         if row_set == MODEL_ROW_SETS[0]:
             forecasts[price] = _price_forecasts(base)
             # The band of mid spread each hour's pair was in, by the one rule for both
-            bands = np.array([model_spread_band(time_series_mid_spread(*asks))
-                              for asks in base.asks.tolist()], dtype=np.int64)
+            bands = np.array([
+                model_spread_band(time_series_mid_spread(yes_a, no_a, yes_b, no_b))
+                for yes_a, no_a, yes_b, no_b in base.asks.tolist()], dtype=np.int64)
         group = _group_ranks(base.groups, base.group)
         # The hours each view counts: the row set's own, and beside "all" the
         # ones of them the saved rules allow, when there are rules to keep
