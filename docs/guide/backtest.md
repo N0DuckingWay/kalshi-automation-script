@@ -144,6 +144,7 @@ python3 -m kalshi_betting.backtest --no-sell-sweep --no-rebalance-sweep
 | `--no-maturity-sweep` | The "Rebalance until" menu; Rebalance stays |
 | `--no-wait-sweep` | Every "Wait after a trade" but 7 days; Rebalance stays |
 | `--no-close-sweep` | Every "Skip if closing within" but the run's own |
+| `--no-weight-sweep` | Every Weighting but Kelly |
 | `--no-category-k-sweep` | The Per-category k menu and table. A full run then also removes an earlier run's `k_table.json` |
 
 `--no-sell-sweep` and `--no-rebalance-sweep` save the most time. A menu that was left out is shown shut or with only the run's own value.
@@ -195,7 +196,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalan
 
 Use this after a change to the page's own code, or to finish a page build that stopped. It loads the saved run and builds every page again. It asks Kalshi for nothing and trains no model, but it downloads the Treasury bill yields again (unless a stopped build kept them) and the S&P 500's prices.
 
-The menus that are simulated while the page is built are simulated again, so a full rebuild takes as long as that step of the full run. The `--no-...-sweep` flags for the size caps, Sell, Rebalance, its three menus, "Skip if closing within" and per-category k leave those out, and the page flags (`--no-eda`, `--no-pair-page`, `--no-model-page`), `--workers` and `--no-resume` work too. A rebuild keeps an earlier `k_table.json` when the saved run has no per-category k runs, and writes the file again when it has them.
+The menus that are simulated while the page is built are simulated again, so a full rebuild takes as long as that step of the full run. The `--no-...-sweep` flags for the size caps, Sell, Rebalance, its three menus, "Skip if closing within", the other weightings and per-category k leave those out, and the page flags (`--no-eda`, `--no-pair-page`, `--no-model-page`), `--workers` and `--no-resume` work too. A rebuild keeps an earlier `k_table.json` when the saved run has no per-category k runs, and writes the file again when it has them.
 
 The flags that shape a run (`--start-date`, `--balance`, `--no-cache`, `--latest-data`, `--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`, `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing within" flags, `--no-pair-data`, `--pair-data-only`, `--no-models` and `--new-models-only`) are refused with it, because the saved run already has its own values.
 
@@ -293,22 +294,23 @@ The new file replaces the old one only when it is complete. A rebuild that fails
 ### The sections
 
 1. **Portfolio Performance**: the headline figures and the value of the account over time, with open trades valued at market.
-2. **Returns Decomposition**: where the profit and loss came from.
-3. **Calibration Analysis**: how often the event fell between the two deadlines, against the price gap that said how likely that was.
-4. **Interval Discount (k) Calibration**: how the run did at each k, and the measured k. It follows only the filter bar's k and size cap.
-5. **Empirical k̂ by Category, Tag and Spread Band**: the measured k for each group (see [The measured k](strategy.md#the-measured-k)).
-6. **Per-category k Table**: the table of k for each category and band of price gap (DR-81), when the run built one.
-7. **Your Live Settings Under Each Pair Ranking**: your saved live settings, replayed with each of the two ways to rank pairs.
-8. **K by Days Between Deadlines**: the k measured for pairs whose deadlines are about as far apart, and how your saved settings would have done with it.
-9. **Scenario Explorer**: every spread band and k in one heatmap.
-10. **Trade-Level Diagnostics**, **Risk Metrics** and **Benchmark Comparison** (against the S&P 500). The last shows the strategy alone when the S&P 500's prices cannot be downloaded.
-11. **Terms**: what the page's words mean.
+2. **Returns by contract weighting**: how contracts turned out under Kelly, Equal risk and Maximum Sharpe, side by side (see [Three ways to size a pair](#three-ways-to-size-a-pair)). It is there when the run worked out the other weightings.
+3. **Returns Decomposition**: where the profit and loss came from.
+4. **Calibration Analysis**: how often the event fell between the two deadlines, against the price gap that said how likely that was.
+5. **Interval Discount (k) Calibration**: how the run did at each k, and the measured k. It follows only the filter bar's k and size cap.
+6. **Empirical k̂ by Category, Tag and Spread Band**: the measured k for each group (see [The measured k](strategy.md#the-measured-k)).
+7. **Per-category k Table**: the table of k for each category and band of price gap (DR-81), when the run built one.
+8. **Your Live Settings Under Each Pair Ranking**: your saved live settings, replayed with each of the two ways to rank pairs.
+9. **K by Days Between Deadlines**: the k measured for pairs whose deadlines are about as far apart, and how your saved settings would have done with it.
+10. **Scenario Explorer**: every spread band and k in one heatmap.
+11. **Trade-Level Diagnostics**, **Risk Metrics** and **Benchmark Comparison** (against the S&P 500). The last shows the strategy alone when the S&P 500's prices cannot be downloaded.
+12. **Terms**: what the page's words mean.
 
-Sections 7 and 8 use the live settings that were saved when the backtest ran. The filter bar does not change them.
+Sections 8 and 9 use the live settings that were saved when the backtest ran. The filter bar does not change them.
 
 ### The filter bar
 
-Every combination the bar offers is a real simulation, except the last two menus. The Trading tab follows what you choose. When it would replace a saved setting, a grey note says what it will propose. Opened as a file outside the dashboard, the page sends nothing.
+Every combination the bar offers is a real simulation, except the last two menus. The Trading tab follows what you choose, except Weighting, which is for the backtest only. When it would replace a saved setting, a grey note says what it will propose. Opened as a file outside the dashboard, the page sends nothing.
 
 | Menu | What it chooses |
 |---|---|
@@ -318,6 +320,7 @@ Every combination the bar offers is a real simulation, except the last two menus
 | Tier floors | Whether the least gap also depends on the days between deadlines |
 | k | The k that sets the chance of profit |
 | Size cap | The largest share of the account one trade may take: 5% to 95% in steps of 5%, or no cap |
+| Weighting | How much of the account each pair gets: Kelly, Equal risk or Maximum Sharpe (see [Three ways to size a pair](#three-ways-to-size-a-pair)) |
 | Skip if closing within | Off, 3, 7 or 14 days |
 | Rebalance, Min. price movement, Rebalance until, Wait after a trade | See [Rebalancing held pairs](#rebalancing-held-pairs) |
 | Sell, Min. days to maturity | See [Selling at a share of potential profit](#selling-at-a-share-of-potential-profit) |
@@ -327,11 +330,35 @@ What to know before you compare results:
 
 - **Excluding a category or tag** shows what the remaining trades added to the run. It is not a run without the others, which would have had more money for the rest.
 - **Rebalancing and selling are never shown together.** With Rebalance at "yes", Sell is shut.
-- **At another "Skip if closing within"** than the run's own, there is no rebalancing and no selling, and those menus are shut.
+- **At another "Skip if closing within"** than the run's own, there is no rebalancing and no selling, and those menus are shut. Weighting is shut there too.
 - **Per-category k "Yes"** shows four runs made at your saved size cap and wait, over every spread band, with the tier floors and "Skip if closing within" off, and no selling. Only Rebalance and Rebalance until can still be changed. It needs at least 100 potential purchases that settled before the last Monday. Each Monday uses a table built only from what had settled by then. Until 100 have settled, it uses the table of the whole run instead, so the earliest Mondays are sized with results a live run could not have known.
 - **Model based trading "Yes"** shows a model's replays over every spread band, with the tier floors and "Skip if closing within" off, no selling, and your saved price movement and wait. The size cap, Rebalance, Rebalance until and the exclusions stay free. When there are no replays, a grey note says why.
 - **"Tier floors: off"** leaves the band's own lowest gap as the only floor. It changes 18 of the 36 bands, those whose floor is below $0.30.
 - **If the page says a file is missing**, reload it. If that does not help, check that the folder `backtest_dashboard_files` is beside the page.
+
+### Three ways to size a pair
+
+The Weighting menu keeps the same pairs and the same rules for buying, and changes only how much each pair gets. The size cap still applies.
+
+| Weighting | How much a pair gets | In practice |
+|---|---|---|
+| Kelly | More where the edge is bigger | What live runs do. The page opens on it |
+| Equal risk | The same expected swing in every pair | Nearly the same number of contracts in every pair |
+| Maximum Sharpe | The pair's expected return divided by its risk | Very close to Kelly |
+
+- **It never decides whether to buy.** All three buy a pair only when its chance of paying beats its cost with fees. Bigger bets can still leave too little cash for a later pair.
+- **At Equal risk or Maximum Sharpe** there is no rebalancing and no selling, and the run's own "Skip if closing within" applies. Those menus are shut and keep their values. A grey note says so.
+- **Some sections stay on Kelly:** the Scenario Explorer, the measured k and the Interval Discount (k) section. In the Kelly chart the dots leave the line, because Kelly did not size those trades.
+- **It is for the backtest only.** The Trading tab keeps the settings it had, and a red note says so. What you pick on the other menus meanwhile is sent once you go back to Kelly, also by "Yes" on Per-category k or Model based trading. If you picked nothing, nothing is sent. Opening the Trading tab first puts the whole bar back on Kelly and on that tab's settings, so those picks are dropped.
+- **Per-category k and Model based trading** size by Kelly too. "Yes" on either puts the menu on Kelly and shuts it.
+
+**The graph "Returns by contract weighting"** shows all three at once, whatever the Weighting menu says. Contracts are grouped by the return on what the pair cost: Loss, 0–50%, 50–100%, 100–200% and Over 200%. A return on an edge, such as exactly 50%, counts in the higher group.
+
+- **Each bar is a share of that weighting's contracts,** so the bars of one weighting add up to 100%. Point at a bar to see its share of the money, its number of trades and its number of contract pairs.
+- **It counts contracts, not trades,** because the size of a pair does not change its percentage return. Counting trades would give nearly the same three bars.
+- **It follows** the spread band, tier floors, k, size cap and the two Exclude menus. A line above the bars says what is shown.
+- **It leaves out** rebalancing, selling, the other "Skip if closing within" choices, Per-category k and Model based trading. While one of them is on, the graph still shows the plain runs at the bar's band, k and size cap.
+- **A weighting with no bars** has no result at that setting, or no trades to count. The line below the bars says which.
 
 ### The Scenario Explorer
 
@@ -381,7 +408,7 @@ Checking every day makes these menus slow to build: by an estimate, never measur
 
 ## Worker processes
 
-Most of a page build goes into the Rebalance, "Skip if closing within" and Sell menus. Several worker processes simulate them at once, at low priority, so the Mac stays usable. The page is the same whatever the number.
+Most of a page build goes into the Rebalance, "Skip if closing within" and Sell menus. Several worker processes simulate them, and the same pairs sized by equal risk and by maximum Sharpe, at once, at low priority, so the Mac stays usable. The page is the same whatever the number.
 
 - **The default** is the smallest of three figures: the processor's cores less 2, 8, and how many 1 GB workers fit in the memory left after 4 GB for the system and 3.5 GB for the backtest. The log says which one set it.
 - **`--workers N`** sets another number, also with `--dashboard-only`. `--workers 1` uses no worker and keeps nothing for a build that stops.

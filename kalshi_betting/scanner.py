@@ -7275,6 +7275,7 @@ ENRICH_UNPROFITABLE = "unprofitable"
 def _enrich_pair(
     pair: CandidatePair, ob_a: dict, ob_b: dict, portfolio_value_cents: int, *,
     settings: LiveSettings, cash_cents: int | None, log: Callable[..., Any] = logging.log,
+    bound: float | None = None,
 ) -> tuple[CandidatePair, str | None]:
     """
     Price one pair off its two order books, as live enrichment does.
@@ -7321,6 +7322,13 @@ def _enrich_pair(
             log(level, msg, *args); logging.log by default. The book reader's
             WARNING about unusable bid levels (_bids_to_ask_levels) still goes
             to the logging module.
+        bound (float | None): Keyword-only. For the backtest alone: a live
+            run never passes one. The largest share of the portfolio value
+            the pair could get under a rule other than Kelly's, after the size
+            cap: above 0, at most 1. It decides how many contracts the book is
+            read for, and must be no smaller than any share the sizer is then
+            asked for. None uses the largest Kelly share
+            (config.max_kelly_fraction).
 
     Returns:
         tuple[CandidatePair, str | None]: The re-priced pair, and why it was
@@ -7391,9 +7399,10 @@ def _enrich_pair(
     # pair of the run could be sized at (config.max_kelly_fraction reads the
     # table's smallest k), so a pair whose own k is higher can be averaged
     # over more contracts than it could buy (max_kelly_fraction's docstring
-    # says what that changes)
+    # says what that changes). A bound handed in takes that share's place
     best_a, best_b, _ = depth_levels[0]
-    bound = max_kelly_fraction(pair.pair_type, settings)
+    if bound is None:
+        bound = max_kelly_fraction(pair.pair_type, settings)
     affordable = max_affordable_pairs(portfolio_value_cents, best_a + best_b, bound,
                                       cash_cents=cash_cents)
     # The smaller of the two first, so a total too large for a whole number

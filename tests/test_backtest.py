@@ -147,6 +147,7 @@ from kalshi_betting.backtester import (
     RebalanceSweep,
     SellSweep,
     SweepPoint,
+    WeightSweep,
 )
 from kalshi_betting.config import (
     MAX_DEADLINE_GAP_DAYS,
@@ -1062,6 +1063,36 @@ class TestCloseSweepArgument:
         assert TestMoveSweepArgument._echo(caplog) == default_echo
 
 
+class TestWeightSweepArgument:
+    """--no-weight-sweep: the results at the two weightings besides Kelly
+    (BacktestSweep.weight_sweep) are ON by default, like the other lazy
+    families, and the flag threads weight_sweep=False into run_backtest_sweep
+    and moves nothing else."""
+
+    def test_the_weightings_are_on_by_default(self, cli, monkeypatch):
+        _run(monkeypatch)
+        assert cli["sweep_kwargs"]["weight_sweep"] is True
+
+    def test_no_weight_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        default_kwargs = cli["sweep_kwargs"]
+        default_echo = TestMoveSweepArgument._echo(caplog)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-weight-sweep")
+        kwargs = cli["sweep_kwargs"]
+        assert kwargs["weight_sweep"] is False
+        # No other keyword moves (each run builds a client of its own), and
+        # the run's settings line is the same
+        skipped = {"weight_sweep", "hist_client"}
+        assert set(kwargs) == set(default_kwargs)
+        assert ({key: value for key, value in kwargs.items() if key not in skipped}
+                == {key: value for key, value in default_kwargs.items()
+                    if key not in skipped})
+        assert TestMoveSweepArgument._echo(caplog) == default_echo
+
+
 class TestCategoryKSweepArgument:
     """--no-category-k-sweep: per-category k's table, four runs and forecast
     scores (BacktestSweep.category_k) are ON by default, like the families,
@@ -1100,10 +1131,10 @@ class TestCategoryKSweepArgument:
 
 class TestWorkersArgument:
     """--workers: how many worker processes the dashboard simulates its
-    Rebalance, "Skip if closing within" and Sell menus in. By default what the
-    machine's cores and memory allow (parallel.worker_count); handed to
-    generate_dashboard, and logged with what limited it. --sell-workers is
-    its old name."""
+    Rebalance, "Skip if closing within" and Sell menus and the other
+    weightings in. By default what the machine's cores and memory allow
+    (parallel.worker_count); handed to generate_dashboard, and logged with
+    what limited it. --sell-workers is its old name."""
 
     def test_the_default_fits_the_machine(self, cli, monkeypatch):
         # 12 cores, but in 10 GB of memory only 2 workers fit beside the system and
@@ -3269,7 +3300,7 @@ class TestDashboardOnly:
         if damage == "before the 31-day limit":
             assert "'backtest-sweep-v19'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v22"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v23"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])
@@ -3354,8 +3385,8 @@ class TestDashboardOnly:
         run_only = {dest for dest, _ in backtest._RUN_ONLY_FLAGS}
         rebuild = {"dashboard_only", "accept_changed_simulator", "workers", "no_resume",
                    "no_cap_sweep", "no_sell_sweep", "no_rebalance_sweep", "no_move_sweep",
-                   "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_category_k_sweep",
-                   "no_eda", "no_pair_page", "no_model_page"}
+                   "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_weight_sweep",
+                   "no_category_k_sweep", "no_eda", "no_pair_page", "no_model_page"}
         assert run_only | rebuild == dests
         assert not run_only & rebuild
 
@@ -3368,18 +3399,20 @@ class TestDashboardOnly:
         # The saved sweep carries a stand-in for every family each flag drops
         cli["result"] = dataclasses.replace(
             _sweep(), sell_sweep=SimpleNamespace(), rebalance_sweep=SimpleNamespace(),
-            close_sweep=SimpleNamespace(), category_k=SimpleNamespace())
+            close_sweep=SimpleNamespace(), weight_sweep=SimpleNamespace(),
+            category_k=SimpleNamespace())
         _run(monkeypatch)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--dashboard-only", "--no-sell-sweep", "--no-rebalance-sweep",
-                 "--no-close-sweep", "--no-category-k-sweep")
+                 "--no-close-sweep", "--no-weight-sweep", "--no-category-k-sweep")
         sweep = cli["dashboard"][1]["sweep"]
         assert (sweep.sell_sweep, sweep.rebalance_sweep, sweep.close_sweep,
-                sweep.category_k) == (None,) * 4
+                sweep.weight_sweep, sweep.category_k) == (None,) * 5
         assert any(r.getMessage() == (
             "Dashboard rebuilt without: Sell (--no-sell-sweep); "
             "Rebalance (--no-rebalance-sweep); "
             "the other \"Skip if closing within\" choices (--no-close-sweep); "
+            "the other weightings (--no-weight-sweep); "
             "per-category k (--no-category-k-sweep)")
             for r in caplog.records)
 
@@ -3403,6 +3436,9 @@ def _families() -> dict:
                                   off_bands=(), entries_by_days={0: {}, 3: {}, 14: {}},
                                   off_entries_by_days={}, end_dates={}, off_end_dates={},
                                   **common),
+        "weight_sweep": WeightSweep(weightings=("equal-risk", "max-sharpe"),
+                                    own_weighting="kelly", caps=(0.1, 0.2), bands=band, **lists,
+                                    **common),
     }
 
 
@@ -3450,7 +3486,7 @@ class TestWithoutFamilies:
     def _call(sweep, **off):
         flags = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
                  "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
-                 "wait_sweep": True, "category_k_sweep": True}
+                 "weight_sweep": True, "wait_sweep": True, "category_k_sweep": True}
         flags.update(dict.fromkeys(off, False))
         return backtest._without_families(sweep, **flags)
 
@@ -3463,7 +3499,7 @@ class TestWithoutFamilies:
         sweep = self._sweep()
         out, notes = self._call(sweep, cap_sweep=False)
         assert out.cap_sweep is None and out.tier_off_cap_sweep is None
-        for name in ("sell_sweep", "rebalance_sweep", "close_sweep"):
+        for name in ("sell_sweep", "rebalance_sweep", "close_sweep", "weight_sweep"):
             assert getattr(out, name) == dataclasses.replace(getattr(sweep, name), caps=(0.2,))
         # Per-category k's runs were simulated at one cap during the run,
         # whatever the size-cap sweep, so they stay as saved
@@ -3471,13 +3507,14 @@ class TestWithoutFamilies:
         assert notes == ["the size caps (--no-cap-sweep)"]
         # The loaded sweep is left as it was
         assert sweep.cap_sweep.caps == (0.1, 0.2) and sweep.sell_sweep.caps == (0.1, 0.2)
-        assert sweep.close_sweep.caps == (0.1, 0.2)
+        assert sweep.close_sweep.caps == sweep.weight_sweep.caps == (0.1, 0.2)
 
     @pytest.mark.parametrize("flag, names, note", [
         ("sell_sweep", ("sell_sweep",), "Sell (--no-sell-sweep)"),
         ("rebalance_sweep", ("rebalance_sweep",), "Rebalance (--no-rebalance-sweep)"),
         ("close_sweep", ("close_sweep",),
          "the other \"Skip if closing within\" choices (--no-close-sweep)"),
+        ("weight_sweep", ("weight_sweep",), "the other weightings (--no-weight-sweep)"),
         ("category_k_sweep", ("category_k",), "per-category k (--no-category-k-sweep)"),
     ])
     def test_each_flag_drops_its_family(self, flag, names, note):
@@ -3486,7 +3523,8 @@ class TestWithoutFamilies:
         assert all(getattr(out, name) is None for name in names)
         assert notes == [note]
         # ... and only its family: every other stays as saved
-        for name in ("cap_sweep", "sell_sweep", "rebalance_sweep", "close_sweep", "category_k"):
+        for name in ("cap_sweep", "sell_sweep", "rebalance_sweep", "close_sweep", "weight_sweep",
+                     "category_k"):
             if name not in names:
                 assert getattr(out, name) is getattr(sweep, name), name
 
@@ -3550,7 +3588,7 @@ class TestWithoutFamilies:
     def test_a_family_the_run_did_not_build_is_not_named(self):
         out, notes = self._call(_sweep(), cap_sweep=False, sell_sweep=False,
                                 rebalance_sweep=False, close_sweep=False,
-                                category_k_sweep=False)
+                                weight_sweep=False, category_k_sweep=False)
         assert notes == []
 
 
@@ -3717,7 +3755,7 @@ def saved_golden_run(tmp_path_factory):
             options = {"band_sweep": True, "tier_off_sweep": True, "cap_sweep": True,
                        "sell_sweep": True, "rebalance_sweep": True, "move_sweep": True,
                        "maturity_sweep": True, "close_sweep": True,
-                       "category_k_sweep": True}
+                       "weight_sweep": True, "category_k_sweep": True}
             options.update(flags)
             # As backtest.py sets them: the minimum price movements and the
             # "Rebalance until" choices go with their family
@@ -3775,7 +3813,7 @@ class TestRebuildFromTheSavedSweep:
     def test_every_lazy_family_is_saved(self, saved_golden_run):
         swept, loaded = saved_golden_run.swept, saved_golden_run.loaded["sweep"]
         for name in ("cap_sweep", "tier_off_cap_sweep", "sell_sweep", "rebalance_sweep",
-                     "close_sweep"):
+                     "close_sweep", "weight_sweep"):
             assert getattr(swept, name) is not None, name
             assert type(getattr(loaded, name)) is type(getattr(swept, name)), name
         assert (loaded.rebalance_sweep.min_moves == swept.rebalance_sweep.min_moves
@@ -3792,6 +3830,22 @@ class TestRebuildFromTheSavedSweep:
             theirs = loaded.close_sweep.sweep(days).cell(band, k)
             assert list(mine) == list(theirs) == list(swept.close_sweep.caps)
             for cap, by_pop in mine.items():
+                assert ([dataclasses.astuple(t) for t in by_pop["all"].trades]
+                        == [dataclasses.astuple(t) for t in theirs[cap]["all"].trades])
+        # The other weightings, with the run's own entries and not copies of
+        # them, read back into the same cells
+        assert loaded.weight_sweep.weightings == swept.weight_sweep.weightings == (
+            "equal-risk", "max-sharpe")
+        for run in (swept, loaded):
+            assert run.weight_sweep.entries_by_band is run.cap_sweep.entries_by_band
+            assert (run.weight_sweep.off_entries_by_band
+                    is run.tier_off_cap_sweep.entries_by_band)
+        for weighting in swept.weight_sweep.weightings:
+            mine, theirs = (run.weight_sweep.sweep(weighting).cell(band, k)
+                            for run in (swept, loaded))
+            assert list(mine) == list(theirs) == list(swept.weight_sweep.caps)
+            for cap, by_pop in mine.items():
+                assert by_pop["all"].trades
                 assert ([dataclasses.astuple(t) for t in by_pop["all"].trades]
                         == [dataclasses.astuple(t) for t in theirs[cap]["all"].trades])
         # Per-category k's four runs and its table, read back whole
@@ -3822,6 +3876,7 @@ class TestRebuildFromTheSavedSweep:
         ("cap_sweep", "move_sweep", "maturity_sweep"),
         ("sell_sweep", "rebalance_sweep"),
         ("close_sweep",),
+        ("weight_sweep",),
         ("category_k_sweep",),
     ])
     def test_the_skip_flags_build_the_page_a_run_with_them_builds(self, saved_golden_run, off):
@@ -3831,7 +3886,7 @@ class TestRebuildFromTheSavedSweep:
         expected = _page_and_sidecars(expected_page)
         kept = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
-                "category_k_sweep": True}
+                "weight_sweep": True, "category_k_sweep": True}
         kept.update(flags)
         loaded = saved_golden_run.loaded
         sweep, dropped = backtest._without_families(loaded["sweep"], **kept)

@@ -296,7 +296,7 @@ Finds the pairs in the market history, decides which Mondays each could be bough
 - `_simulate_at_discount`: one simulation, day by day, with its purchases, sales, trims and payouts
 - `_size_trade`: sizes one trade over a modeled book, through `scanner._enrich_pair` and `strategy.compute_trade`
 - `_build_equity_curve` and `_open_value`: what the account is worth on each day
-- `CapSweep`, `SellSweep`, `RebalanceSweep`, `CloseSweep`: runs made only when the page asks for them
+- `CapSweep`, `SellSweep`, `RebalanceSweep`, `CloseSweep`: runs made only when the page asks for them. `WeightSweep` is the same kind, for the other weightings
 - `_category_k_results`, `_ranking_replays`, `_k_by_days_results`, `_model_results`: the comparisons made during a run
 
 **It must never:**
@@ -380,6 +380,7 @@ Turns a `BacktestSweep` into `backtest_dashboard.html` and the folder of files b
 
 - **Write the saved live defaults, or start a run.** The page only tells the dashboard's Trading tab what was chosen. See [The filter bar and the Trading tab](../known-gotchas/backtest-sweeps.md#the-filter-bar-and-the-trading-tab).
 - **Let the script and Python show different figures.** For a mix of categories and tags, `_FILTER_JS` adds up the figures itself. Change a figure in both, and keep `tests/test_dashboard.py::TestMixedSelection` passing. See [The filter bar](../known-gotchas/backtest-sweeps.md#the-filter-bar).
+- **Change a chunk's profit, stake or slippage without `weightRows`.** The page's script works out each trade's contract pairs from those three for the "Returns by contract weighting" graph, which Python only draws empty (`_section_weight_returns`). `tests/test_dashboard.py::TestWeightGraph` checks the counts against the simulator's own.
 - **Add up a group with pandas.** Use `_compensated_sum` or `_group_sums`, which the script repeats step for step. pandas 3.1 adds some groups in another order, and the last digit can differ. `tests/test_dashboard.py::TestGroupSumsAreThePagesOwn`
 - **Hold every chunk in memory.** See [Chunks wait on disk](../known-gotchas/backtest-sweeps.md#chunks-wait-on-disk-while-the-page-is-built).
 - **Replace a page without its folder.** The two are swapped together under a lock, and a failed build leaves the earlier page and folder. See [The files beside the page](../known-gotchas/backtest-selling-and-rebalancing.md#the-files-beside-the-page).
@@ -407,7 +408,7 @@ Rules on other pages: [label coverage](../known-gotchas/backtest-sweeps.md#label
 
 ## `parallel.py`: worker processes
 
-Runs the page's simulations in several processes at once. It knows nothing of what a task does. `dashboard.py` uses it for the Rebalance, "Skip if closing within" and Sell menus.
+Runs the page's simulations in several processes at once. It knows nothing of what a task does. `dashboard.py` uses it for the Rebalance, "Skip if closing within" and Sell menus and the other weightings.
 
 **Look first at:** `WorkerSlots`, which holds the workers, `worker_count`, which says how many fit this machine, and `code_hashes`, which finds a file changed since the run began.
 

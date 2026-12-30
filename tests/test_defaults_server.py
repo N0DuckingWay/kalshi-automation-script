@@ -2226,8 +2226,8 @@ _NO_MODEL_NOTE = ("Model based trading: Yes is not offered: the models folder's 
 
 
 class TestTradingBar:
-    """The trading page's dropdown bar: the backtest page's sixteen controls
-    (model mode's two dropdowns first), Pair choice and K by days, its choices, the names
+    """The trading page's dropdown bar: the backtest page's seventeen controls but
+    Weighting (model mode's two dropdowns first), Pair choice and K by days, its choices, the names
     its menus list, and a form of its own that only asks for the page again."""
 
     @staticmethod
@@ -2283,13 +2283,18 @@ class TestTradingBar:
         page = self._page()
         labels = [label.strip().removesuffix(":") for label in page.bar_labels]
         # The backtest page's bar, read from its own source: its dropdowns'
-        # labels in order, then its two menus' labels. Both bars have the
-        # same sixteen controls in the same order and words, model mode's two
-        # first. This bar alone has Model rules, after them (a backtest
-        # page's model figures cover all pairs), and Pair choice and K by
-        # days, after "Skip if closing within": its runs are at neither
+        # labels in order, then its two menus' labels. That bar alone has
+        # Weighting, after Size cap: live runs always size by Kelly, so this
+        # page never names it. Both bars have the other sixteen controls in
+        # the same order and words, model mode's two first. This bar alone has
+        # Model rules, after them (a backtest page's model figures cover all
+        # pairs), and Pair choice and K by days, after "Skip if closing
+        # within": its runs are at neither
         source = inspect.getsource(dashboard._filter_bar_html)
         expected = re.findall(r"<label>([^<:]+): <select id=\"flt-", source)
+        assert expected[expected.index("Size cap") + 1] == "Weighting"
+        assert "Weighting" not in labels
+        expected.remove("Weighting")
         expected += [dashboard._MENU_CAT_LABEL, dashboard._MENU_TAG_LABEL]
         assert labels[:2] == [defaults_server._BAR_MODEL_ON_LABEL,
                               defaults_server._BAR_MODEL_LABEL]

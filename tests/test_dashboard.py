@@ -1649,7 +1649,7 @@ class TestRunSettingsHeader:
         # No census: this may be the infeasible window, which carries no cap
         # sweep either — so it is not called "off"
         (0.2, False, False, "per-trade cap: 20% (size-cap sweep not recorded)"),
-        (1.0, False, True, "per-trade cap: off (full Kelly) (size-cap sweep off, "
+        (1.0, False, True, "per-trade cap: off (no cap) (size-cap sweep off, "
                            "--no-cap-sweep)"),
     ])
     def test_the_cap_clause(self, cap, cap_sweep, coverage, clause):
@@ -4253,13 +4253,14 @@ def _flat_ids(value) -> set[int]:
 
 def _grid_chunk_ids(data: dict) -> set[int]:
     """Every chunk id the base block's scenario grids name, the other "Skip
-    if closing within" choices' and per-category k's four runs' ("grid_catk",
-    run -> id) included — the Sell select's ids are in its own blocks, not
-    here."""
+    if closing within" choices', the other weightings' and per-category k's
+    four runs' ("grid_catk", run -> id) included — the Sell select's ids are
+    in its own blocks, not here."""
     return set().union(*(_flat_ids(data.get(key)) for key in (
         "grid", "grid_off", "grid_rebalance", "grid_rebalance_off",
         "grid_move", "grid_move_off", "grid_maturity", "grid_maturity_off",
-        "grid_close", "grid_close_off")), _flat_ids(list((data.get("grid_catk") or {}).values())))
+        "grid_close", "grid_close_off", "grid_weight", "grid_weight_off")),
+        _flat_ids(list((data.get("grid_catk") or {}).values())))
 
 
 def _chunk_src(page: str, chunk_id: int) -> str:
@@ -5482,6 +5483,10 @@ class TestFilterPage:
         literal = {i for i in re.findall(r"(?:byId|getElementById|setText|traceOf|markerOf|"
                                          r"redraw|bars)\('([a-z][a-z0-9_-]*)'", js)
                    if not i.endswith("-")}          # 'kpi-' + key is checked below
+        # On a page whose run worked out no other weighting, that graph is not
+        # there (TestWeightGraph checks a page that has it)
+        assert set(_WG_GRAPH_IDS) <= literal
+        literal -= set(_WG_GRAPH_IDS)
         dynamic = {f"kpi-{key}" for key, *_ in dashboard._performance_kpis(
             _flt_sweep().primary.equity_df, _flt_trades(), 1000.0)}
         dynamic |= {f"{p}-{part}" for p in ("dec", "cal", "diag", "risk", "khat")
@@ -5716,7 +5721,7 @@ class TestFilterSummary:
 
     def test_every_cap_is_named_for_the_select_and_the_summary(self):
         assert [dashboard._cap_option(c) for c in (0.05, 0.2, 0.55, 1.0, None)] == [
-            "5%", "20%", "55%", "off (full Kelly)", "not recorded"]
+            "5%", "20%", "55%", "off (no cap)", "not recorded"]
         assert [dashboard._cap_text(c) for c in (0.05, 0.2, 1.0, None)] == [
             "5% cap per trade", "20% cap per trade", "no per-trade cap", "cap not recorded"]
         # Injective, like the completion lines' labels: a double beside 0.2 is
@@ -6082,9 +6087,11 @@ def _last_react(snap: dict, chart: str) -> dict:
 
 
 def _charts_redrawn() -> set[str]:
-    """The charts _FILTER_JS captures on load, which are those it redraws."""
+    """The charts _FILTER_JS captures on load, which are those it redraws, but the
+    "Returns by contract weighting" graph: only a page whose run worked out the
+    other weightings has it (TestWeightGraph)."""
     listed = re.search(r"var CHARTS = \[(.*?)\];", dashboard._FILTER_JS, re.S).group(1)
-    return set(re.findall(r"'([a-z-]+)'", listed))
+    return set(re.findall(r"'([a-z-]+)'", listed)) - {"weight-fig"}
 
 
 # The bar's selects and its two check-box menus, which a snapshot also reads
@@ -6255,6 +6262,10 @@ def _tick_tag(index) -> list:
     """The step of a reader clicking one box of the Exclude tags menu: that tag's (its
     index in the base block's subcats), or with "" its "All tags" box."""
     return ["tick", "flt-tag-all" if index == "" else f"flt-tag-{index}"]
+
+
+# The elements of the "Returns by contract weighting" graph the page script fills
+_WG_GRAPH_IDS = ("weight-where", "weight-fig", "weight-note")
 
 
 class TestFilterScript:
@@ -6951,7 +6962,7 @@ class TestFilterKAndCap:
                                            ("1", " selected", "k = 0.75 (primary)")]
         caps = re.search(r'<select id="flt-cap"[^>]*>(.*?)</select>', page).group(1)
         assert re.findall(options, caps) == [
-            ("0", "", "5%"), ("1", " selected", "20% (primary)"), ("2", "", "off (full Kelly)")]
+            ("0", "", "5%"), ("1", " selected", "20% (primary)"), ("2", "", "off (no cap)")]
         assert ("Showing every trade of the run at the primary spread band max(tier,0)-1, "
                 "k = 0.75, 20% cap per trade: 3 trades.") in page
         assert "| per-trade cap: 20% (size-cap sweep on)</p>" in page
@@ -7740,7 +7751,7 @@ class TestTradingSync:
                                    ("band", (1, 1, 2))):
             [query] = _told(snaps[name])
             self._assert_sends(data, self._query(query), bi, ki, ci)
-        # The size cap sent is the cap on screen: "off (full Kelly)" is 1.0
+        # The size cap sent is the cap on screen: "off (no cap)" is 1.0
         [query] = _told(snaps["cap"])
         assert float(self._query(query)["size_cap"]) == 1.0
 
@@ -10541,7 +10552,7 @@ class TestExplorerCapAndMetrics:
         assert data["k_labels"] == [k["label"] for k in bar["ks"]]
         assert data["cap_labels"] == [c["label"] for c in bar["caps"]]
         assert _options(section, "scn-cap-select") == [
-            ("0", False, "5%"), ("1", True, "20% (primary)"), ("2", False, "off (full Kelly)")]
+            ("0", False, "5%"), ("1", True, "20% (primary)"), ("2", False, "off (no cap)")]
         # Each cap's own simulation: the primary cell trades 2 contracts' worth
         # of losers at 5%, the full list at 20% and no cap
         ts = data["populations"].index("time_series")
@@ -10665,7 +10676,7 @@ class TestExplorerCapAndMetrics:
         caps = [blocks[f"scn-cap-{ci}"] for ci in range(3)]
         # 5%: the primary band lost at both ks, 0.3-0.6 traded nothing at
         # 0.60 and won at 0.75 — 1 of 4 positive; 20% and no cap: 3 of 4
-        for cap, label, share in zip(caps, ("5%", "20%", "off (full Kelly)"),
+        for cap, label, share in zip(caps, ("5%", "20%", "off (no cap)"),
                                      ("25.0%", "75.0%", "75.0%"), strict=True):
             assert f"at size cap {label}" in cap["banner"]
             assert "<b>4 band x k cells computed</b>" in cap["banner"]
@@ -13162,8 +13173,8 @@ class TestUntilFailures:
 
 
 class TestRebalanceSelect:
-    """The bar's "Rebalance" select as Python renders it: after Size cap and
-    Skip if closing within and before Min. price movement, Rebalance until
+    """The bar's "Rebalance" select as Python renders it: after Size cap,
+    Weighting and Skip if closing within and before Min. price movement, Rebalance until
     and Sell, shut, with its two options, its rule
     in the hover text and, on a page without the view, the reason beside it."""
 
@@ -13171,8 +13182,8 @@ class TestRebalanceSelect:
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
         ids = re.findall(r'<select id="(flt-[a-z]+)"', page)
         assert ids == ["flt-modelon", "flt-model", "flt-catk", "flt-band", "flt-tier", "flt-k",
-                       "flt-cap", "flt-close", "flt-rebalance", "flt-move", "flt-until",
-                       "flt-wait", "flt-sell", "flt-days"]
+                       "flt-cap", "flt-weight", "flt-close", "flt-rebalance", "flt-move",
+                       "flt-until", "flt-wait", "flt-sell", "flt-days"]
         # ... and before the Exclude categories and Exclude tags menus
         bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
         assert (bar.index('id="flt-cap"') < bar.index('id="flt-rebalance"')
@@ -16922,7 +16933,9 @@ class TestParkedChunks:
     Trading tab (its sync texts and the form budget the model file's name
     takes), and once for the live setting "Model rules" it passes on, and
     once, with the scenario chunk files', for each chunk carrying its
-    own row heads), each previous one in the fixture's "amended" notes), and
+    own row heads, once for the bar's "Weighting" menu with its glossary
+    term, and once for the script of the "Returns by contract weighting"
+    graph), each previous one in the fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
     take the parking folder stops the build with the mkdir's own error."""
@@ -17512,7 +17525,7 @@ _CL_ENTERS = {
 }
 
 
-def _cl_records() -> dict[str, dict]:
+def _cl_records(quotes: dict[str, tuple] | None = None) -> dict[str, dict]:
     """
     Four time-series pairs as the backtester's entry pass records them, quoted by its own writer.
 
@@ -17522,7 +17535,10 @@ def _cl_records() -> dict[str, dict]:
     past the 20% one at 0.60), and both its markets settle No. Each is on
     events of its own, filed by _FLT_SERIES_TIERS: "hockey" (Sports · Hockey,
     Monday 1), "basket" (Sports · Basketball, Monday 2), "rain" (Climate ·
-    Rain, Monday 2) and "oil" (Commodities · Oil & Gas, Monday 3).
+    Rain, Monday 2) and "oil" (Commodities · Oil & Gas, Monday 3). `quotes`
+    gives each pair prices of its own instead, by its name: (YES ask of the
+    earlier market, YES ask of the later one, the later one's result), each
+    market's NO ask 2 cents past what its YES ask leaves of the dollar.
     """
     pairs = {"hockey": ("KXNHLHART", 31, _tb._LADDER_M1, "2026-02-10", "2026-03-20"),
              "basket": ("KXNCAAMBGAME", 7, _tb._LADDER_M2, "2026-02-17", "2026-03-24"),
@@ -17531,11 +17547,17 @@ def _cl_records() -> dict[str, dict]:
     records, candles = {}, {}
     for name, (series, n, monday, close_a, close_b) in pairs.items():
         a, b = f"{name.upper()}-A", f"{name.upper()}-B"
+        result, entry = "no", monday
+        asks = ((0.20, 0.82), (0.60, 0.42))
+        if quotes is not None:
+            pA, pB, result = quotes[name]
+            asks = ((pA, round(1.02 - pA, 2)), (pB, round(1.02 - pB, 2)))
+            entry = (monday, pA, pB, asks[1][1])
         records[name] = _tb._ladder_record(
             _tb._ladder_market(a, f"{series}-{n}", close_a),
-            _tb._ladder_market(b, f"{series}-{n + 1}", close_b), name, (monday,))
-        candles[a] = [_tb._candle(_tb._ck(monday), 0.20, 0.82)]
-        candles[b] = [_tb._candle(_tb._ck(monday), 0.60, 0.42)]
+            _tb._ladder_market(b, f"{series}-{n + 1}", close_b, result=result), name, (entry,))
+        candles[a] = [_tb._candle(_tb._ck(monday), *asks[0])]
+        candles[b] = [_tb._candle(_tb._ck(monday), *asks[1])]
     _tb._quoted(list(records.values()), candles, _FLT_START)
     return records
 
@@ -17614,7 +17636,7 @@ def _cl_point(entries: list, band, k: float, *, tier_floors: bool = True) -> Swe
 
 
 def _cl_sweep(own_days: int = _CL_OWN, *, tiers: bool = True, family: bool = True,
-              cls: type | None = None) -> BacktestSweep:
+              cls: type | None = None, records: dict | None = None) -> BacktestSweep:
     """
     A sweep whose every result is a real simulation, at the run's own choice `own_days`.
 
@@ -17624,9 +17646,10 @@ def _cl_sweep(own_days: int = _CL_OWN, *, tiers: bool = True, family: bool = Tru
     band 0-1 the same way; with `family`, every other choice as a real
     CloseSweep (_cl_family, class `cls`). Every curve ends on _CL_END, so the
     pages of two of these share one date axis, and a cell's chunk can be
-    compared across them.
+    compared across them. `records` are the pairs (_cl_records' own unless
+    given).
     """
-    records = _cl_records()
+    records = records or _cl_records()
     on, off = _cl_entries(own_days, records)
     eager = {(band, k, "all"): _cl_point(on[band], band, k)
              for band in _CL_BANDS for k in _CL_KS}
@@ -18395,6 +18418,16 @@ def _cl_views_sweep() -> BacktestSweep:
     return _kc_sweep_sell(_kc_sweep_close(_kc_sweep_until(_kc_sweep_tiers())))
 
 
+def _cl_repacked(page: _Page, change) -> _Page:
+    """The page with its base block changed by `change(data)` (in place) and
+    packed again as the page packs it, its files read from the same folder."""
+    data = TestFilterPage._data(page)
+    change(data)
+    text = page.replace(_DASH_DATA.search(page).group(0),
+                        dashboard._packed_json_script("dash-data", data))
+    return _Page(text, page.root)
+
+
 def _cl_new_files(snaps: dict, names: list[str]) -> dict[str, list[str]]:
     """For snapshots taken in this order, the chunk files each window loaded
     (a snapshot's "files" lists every load since the run began)."""
@@ -18414,7 +18447,7 @@ def _cl_shown(page: str, cid: int) -> list[str]:
 @pytest.mark.usefixtures("_cl_stopped_clock")
 class TestCloseMenu:
     """The bar's "Skip if closing within" select as Python renders it: right
-    after Size cap, named as the Trading tab names the setting; on a page
+    after Weighting, named as the Trading tab names the setting; on a page
     whose run worked out the other choices, every choice config offers,
     ascending, each in the Trading tab's words, the run's own selected and
     marked primary, a choice the page has no results for shut and marked;
@@ -18433,9 +18466,9 @@ class TestCloseMenu:
         assert select["options"] == [
             {"value": str(days), "text": _cl_words(days) + (" (primary)" if days == 7 else ""),
              "selected": days == 7} for days in config.BUY_MIN_DAYS_TO_CLOSE_CHOICES]
-        # Right after Size cap, under the name every word of the page gives it
+        # Right after Weighting, under the name every word of the page gives it
         bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
-        assert bar.index('id="flt-cap"') < bar.index('id="flt-close"') \
+        assert bar.index('id="flt-weight"') < bar.index('id="flt-close"') \
             < bar.index('id="flt-rebalance"')
         assert f'<label>{dashboard._CLOSE_LABEL}: <select id="flt-close"' in bar
         # Its hover text: the rule, then what the other choices show and that
@@ -19072,6 +19105,1508 @@ class TestCloseScript:
         assert _note(failed["failed"]).startswith(data["text"]["sync_unshown"])
         [raw] = _told(failed["k"])
         assert TestTradingSync._query(raw)["buy_min_days_to_close"] == "14"
+
+
+# ─── The other weightings ─────────────────────────────────────────────────────
+
+# The two weightings besides Kelly, in the order the family names them
+_WG = (config.WEIGHTING_EQUAL_RISK, config.WEIGHTING_MAX_SHARPE)
+
+
+def _wg_sweep(*, tiers: bool = True, close: bool = False, weightings: tuple = _WG,
+              cls: type | None = None, own_days: int = _CL_OWN,
+              records: dict | None = None) -> BacktestSweep:
+    """
+    _cl_sweep's run of real simulations plus a real backtester.WeightSweep over its own entries.
+
+    The family sizes the run's own pairs by each of `weightings`, at the _kc
+    grid's axes, with a tier-floors-off half at the one band the tiers bind
+    at when `tiers`; every cell ends its curve on _CL_END, as the run's own
+    do. `close` adds the other "Skip if closing within" choices. `cls` builds
+    the family as a subclass (_wg_refusing), and `own_days` and `records` are
+    _cl_sweep's. Nothing of it is simulated until a cell is read.
+    """
+    sweep = _cl_sweep(own_days, tiers=tiers, family=close, records=records)
+    ends = {(band, k, "all"): _CL_END for band in _CL_BANDS for k in _CL_KS}
+    return dataclasses.replace(sweep, weight_sweep=(cls or backtester.WeightSweep)(
+        weightings=weightings, own_weighting=config.WEIGHTING_KELLY, caps=_CL_CAPS,
+        primary_cap=0.2, bands=_CL_BANDS, off_bands=(_KC_B0,) if tiers else (), ks=_CL_KS,
+        primary_k=0.75, start_date=_FLT_START, initial_balance=1000.0,
+        entries_by_band=sweep.cap_sweep.entries_by_band,
+        off_entries_by_band=sweep.tier_off_cap_sweep.entries_by_band if tiers else {},
+        end_dates=ends,
+        off_end_dates=({key: day for key, day in ends.items() if key[0] == _KC_B0}
+                       if tiers else {})))
+
+
+def _wg_refusing(refused: str) -> type:
+    """A WeightSweep class that refuses the weighting `refused`, as it refuses one with no end day."""
+    class Refusing(backtester.WeightSweep):
+        """The family, one of whose weightings cannot be read."""
+
+        def sweep(self, weighting, **kwargs):
+            """WeightSweep.sweep, which refuses `refused`."""
+            if weighting != refused:
+                return super().sweep(weighting, **kwargs)
+            gapped = {key: day for key, day in self.end_dates.items()
+                      if key != (_KC_B1, 0.75, "all")}
+            return backtester.WeightSweep.sweep(dataclasses.replace(self, end_dates=gapped),
+                                                weighting, **kwargs)
+    return Refusing
+
+
+def _wg_grid(sweep: BacktestSweep, **kwargs):
+    """The grid of scenarios the page of a sweep walks (dashboard._grid_source)."""
+    return dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df, 0.75,
+                                  **kwargs)
+
+
+def _wg_walk(sweep: BacktestSweep) -> tuple:
+    """(the grid walked, the chunk visitor) of a sweep's page walk, every chunk held in memory."""
+    walked, chunker, _kd = dashboard._build_filter_grid(
+        _wg_grid(sweep), sweep.primary.trades, sweep.primary.equity_df, 0.75, _FLT_START, 1000.0,
+        _FLT_SERIES_TIERS)
+    return walked, chunker
+
+
+def _wg_chunks(chunker) -> dict[int, dict]:
+    """{chunk id: chunk} of everything a chunk visitor packed."""
+    return {cid: _unpack(block) for cid, block in enumerate(chunker.chunks)}
+
+
+def _wg_check_runs(sweep: BacktestSweep, walked, chunker) -> int:
+    """
+    Assert every cell of every weighting's grids is a fresh simulation at that weighting.
+
+    Each cell is simulated here straight from the run's own entries
+    (_simulate_at_discount), never through the family, and its chunk must
+    hold that run's trades and figures. A band the tier floors never bind at
+    shows its tier-on row with them off. Returns how many were compared.
+    """
+    chunks, compared = _wg_chunks(chunker), 0
+    entries = {True: sweep.weight_sweep.entries_by_band,
+               False: sweep.weight_sweep.off_entries_by_band}
+    settings = [(True, chunker.weight_grids())]
+    if walked.tier_binds is not None:
+        settings.append((False, chunker.weight_off_grids()))
+    for tier_floors, grids in settings:
+        assert len(grids) == len(walked.weight_names)
+        for weighting, grid in zip(walked.weight_names, grids, strict=True):
+            if grid is None:
+                continue
+            for bi, ki, ci, cid in _cl_cells(grid):
+                band = walked.bands[bi]
+                own = tier_floors or not walked.tier_binds[bi]
+                _cl_same(chunks[cid], backtester._simulate_at_discount(
+                    entries[own][band], _FLT_START, 1000.0, k=walked.ks[ki], spread_band=band,
+                    size_cap=walked.caps[ci], quiet=True, end_date=_CL_END, weighting=weighting,
+                    **({} if own else {"tier_floors": False})))
+                compared += 1
+    return compared
+
+
+def _wg_warnings(caplog) -> list[str]:
+    """Every WARNING about a weighting."""
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and "weighting" in r.getMessage()]
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightData:
+    """What the page's walk works out for the two weightings besides Kelly
+    (equal risk and maximum Sharpe): every scenario of the bar's band, Tier
+    floors, k and size cap at each, one weighting at a time after every other
+    cell, each new trade list packed as a chunk."""
+
+    @pytest.mark.parametrize("close", [False, True])
+    def test_each_weighting_s_grid_is_a_fresh_simulation_at_every_cell(self, close):
+        sweep = _wg_sweep(close=close)
+        walked, chunker = _wg_walk(sweep)
+        assert walked.weight_names == walked.weight_attached == _WG
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * (12 + 12)
+        # Not vacuous: each weighting holds other trades than Kelly's and than
+        # the other's at some scenario, with the tier floors on and off
+        on, off = chunker.weight_grids(), chunker.weight_off_grids()
+        for grid, main in ((on, chunker.grid), (off, chunker.off_grid())):
+            assert grid[0] != main and grid[1] != main and grid[0] != grid[1]
+        assert on[0][0] != off[0][0] and on[0][1] == off[0][1]
+        # The closing choices keep their own grids beside them
+        assert walked.close_attached == ((0, 3, 14) if close else ())
+        assert len(chunker.close_grids()) == (3 if close else 0)
+
+    def test_a_page_without_the_tier_floors_view_has_no_grid_for_it(self):
+        sweep = _wg_sweep(tiers=False)
+        walked, chunker = _wg_walk(sweep)
+        assert walked.tier_binds is None and chunker.weight_off_grids() is None
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * 12
+
+    def test_a_run_without_the_family_has_no_grid(self):
+        walked, chunker = _wg_walk(_cl_sweep(family=False))
+        assert (walked.weight_names, walked.weight_attached, walked.weight_family) == ((), (), None)
+        assert chunker.weight_grids() == [] and chunker.weight_off_grids() == []
+
+    def test_the_walk_reads_the_weightings_last_one_at_a_time(self, monkeypatch):
+        order: list[tuple] = []
+        real = dashboard._ChunkVisitor.close
+
+        def close(self, days, bi, ki, ci, pops, *, off=False):
+            """_ChunkVisitor.close, noting each choice and setting as it starts."""
+            if not order or order[-1] != (days, off):
+                order.append((days, off))
+            return real(self, days, bi, ki, ci, pops, off=off)
+        monkeypatch.setattr(dashboard._ChunkVisitor, "close", close)
+        _wg_walk(_wg_sweep(close=True))
+        assert order == [(choice, off) for choice in (0, 3, 14, *_WG) for off in (False, True)]
+
+    def test_the_log_names_each_weighting(self, caplog):
+        with caplog.at_level(logging.INFO):
+            _wg_walk(_wg_sweep())
+        lines = [r.getMessage() for r in caplog.records if "read for" in r.getMessage()]
+        for label in ("Equal risk", "Maximum Sharpe"):
+            mine = [line for line in lines if f"read for the {label} weighting" in line]
+            # A line per cell: four with the tier floors on, two with them off
+            assert len(mine) == 4 + 2
+            assert sum("with the tier floors off" in line for line in mine) == 2
+
+    def test_the_bar_s_lists_hold_what_a_weighting_could_trade(self):
+        # A pair the size caps' runs do not hold, in the family's own entries
+        snow = _tb._ladder_record(_tb._ladder_market("SNOW-A", "KXSNOW-1", "2026-02-10"),
+                                  _tb._ladder_market("SNOW-B", "KXSNOW-2", "2026-03-20"),
+                                  "snow", (_tb._LADDER_M1,))
+        sweep = _wg_sweep()
+        bare = _wg_grid(sweep).events
+        family = sweep.weight_sweep
+        for side in ("entries_by_band", "off_entries_by_band"):
+            held = getattr(family, side)
+            wider = dataclasses.replace(family, **{
+                side: {**held, _KC_B0: [*held[_KC_B0], snow]}})
+            source = _wg_grid(dataclasses.replace(sweep, weight_sweep=wider))
+            added = {("KXSNOW-1", backtester.infer_category("KXSNOW-1"))}
+            assert source.events - bare == added
+            # The grid the walk swaps in when a tier-off cell fails keeps them
+            assert source.off_fallback().events - bare == added
+            assert source.off_fallback().weight_attached == _WG
+
+    def test_the_scenario_explorer_s_own_grid_has_no_weighting(self):
+        # It reads the run's own results alone, so none is attached for it
+        source = _wg_grid(_wg_sweep(close=True), use_cap_sweep=False, with_close=False)
+        assert (source.weight_names, source.weight_attached, source.close_sweeps) == ((), (), {})
+        # ... unlike the walk's own grid at the run's one size cap
+        source = _wg_grid(_wg_sweep(close=True), use_cap_sweep=False)
+        assert source.caps == (0.2,) and source.weight_attached == _WG
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightFailures:
+    """What a failure costs the other weightings. One that cannot be read or
+    simulated costs that weighting alone, with one WARNING naming it: every
+    other weighting, "Skip if closing within" choice and scenario keeps its
+    chunks. Every other path that drops chunks keeps each weighting's own."""
+
+    @staticmethod
+    def _same_but_for(sweep: BacktestSweep, lost: str) -> None:
+        """
+        Assert the walk that lost one weighting packed what a run without that weighting packs.
+
+        Every chunk is the same text under the same id, and every grid but
+        the lost weighting's names the same ids.
+        """
+        (kept,) = (name for name in _WG if name != lost)
+        walked, chunker = _wg_walk(sweep)
+        there, absent = _wg_walk(_wg_sweep(close=True, weightings=(kept,)))
+        assert walked.weight_names == _WG and walked.weight_attached == (kept,)
+        assert {key[0] for key in walked.close_sweeps} == {0, 3, 14, kept}
+        at = _WG.index(lost)
+        for mine, theirs in ((chunker.weight_grids(), absent.weight_grids()),
+                             (chunker.weight_off_grids(), absent.weight_off_grids())):
+            assert mine[at] is None and theirs[0] is not None
+            assert [grid for i, grid in enumerate(mine) if i != at] == theirs
+        assert (chunker.grid, chunker.off_grid()) == (absent.grid, absent.off_grid())
+        assert chunker.close_grids() == absent.close_grids()
+        assert chunker.close_off_grids() == absent.close_off_grids()
+        assert chunker.chunks == absent.chunks and not chunker.failed
+        assert there.close_attached == walked.close_attached == (0, 3, 14)
+
+    @pytest.mark.parametrize("lost", _WG)
+    def test_a_weighting_whose_cell_raises_costs_that_weighting_alone(self, monkeypatch, caplog,
+                                                                      lost):
+        packed: list[int] = []
+        real = dashboard._ChunkVisitor.close
+
+        def counted(self, days, *args, **kwargs):
+            """_ChunkVisitor.close, counting the chunks the lost weighting packs."""
+            before = len(self.chunks)
+            real(self, days, *args, **kwargs)
+            if days == lost:
+                packed.append(len(self.chunks) - before)
+        monkeypatch.setattr(dashboard._ChunkVisitor, "close", counted)
+        # Its last cell, with the tier floors off, after every other was packed
+        _cl_raise_at(monkeypatch, lambda capped: capped.weighting == lost
+                     and not capped.tier_floors, _KC_B0, 0.75)
+        with caplog.at_level(logging.WARNING):
+            self._same_but_for(_wg_sweep(close=True), lost)
+        assert _wg_warnings(caplog) == [
+            f"A simulation for the {config.WEIGHTING_LABELS[lost]} weighting failed; the page "
+            "has no results for that choice"]
+        # Not vacuous: it packed chunks of its own before it failed
+        assert sum(packed) > 0
+
+    @pytest.mark.parametrize("lost", _WG)
+    def test_a_weighting_the_family_refuses_costs_that_weighting_alone(self, caplog, lost):
+        with caplog.at_level(logging.WARNING):
+            self._same_but_for(_wg_sweep(close=True, cls=_wg_refusing(lost)), lost)
+        assert _wg_warnings(caplog) == [
+            f"The {config.WEIGHTING_LABELS[lost]} weighting results could not be read; the page "
+            "has none for that choice"]
+        # Its traceback is the family's own refusal
+        (record,) = [r for r in caplog.records if "could not be read" in r.getMessage()]
+        assert "no end day recorded" in str(record.exc_info[1])
+
+    def test_a_failed_closing_choice_keeps_every_weighting(self, monkeypatch, caplog):
+        sweep = _wg_sweep(close=True)
+        entries = sweep.close_sweep.entries_by_days[14]
+        _cl_raise_at(monkeypatch, lambda capped: capped.entries_by_band is entries, _KC_B1, 0.75)
+        with caplog.at_level(logging.WARNING):
+            walked, chunker = _wg_walk(sweep)
+        assert walked.close_attached == (0, 3) and walked.weight_attached == _WG
+        assert _wg_warnings(caplog) == [] and len(_cl_warnings(caplog)) == 1
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * (12 + 12)
+
+    def test_the_size_cap_fallback_keeps_the_weightings_it_can(self, monkeypatch, caplog):
+        # The size-cap sweep's last cell raises, so the whole grid is walked
+        # again at the run's own cap, without the weighting already refused
+        sweep = _wg_sweep(cls=_wg_refusing(_WG[0]))
+        _cl_raise_at(monkeypatch, lambda capped: capped is sweep.cap_sweep, _KC_B1, 0.75)
+        with caplog.at_level(logging.WARNING):
+            walked, chunker = _wg_walk(sweep)
+        assert walked.caps == (0.2,)
+        assert walked.weight_names == _WG and walked.weight_attached == (_WG[1],)
+        assert _wg_warnings(caplog) == [
+            "The Equal risk weighting results could not be read; the page has none for that "
+            "choice"]
+        assert _wg_check_runs(sweep, walked, chunker) == 4 + 4
+
+    def test_the_tier_floors_off_fallback_keeps_every_weighting_at_every_cap(self, monkeypatch,
+                                                                             caplog):
+        sweep = _wg_sweep()
+        _cl_raise_at(monkeypatch, lambda capped: capped is sweep.tier_off_cap_sweep, _KC_B0, 0.6)
+        with caplog.at_level(logging.WARNING):
+            walked, chunker = _wg_walk(sweep)
+        assert "The tier-floors-off size-cap sweep could not be simulated" in caplog.text
+        assert walked.off_cap_sweep is None and _wg_warnings(caplog) == []
+        assert _wg_check_runs(sweep, walked, chunker) == 2 * (12 + 12)
+
+    @pytest.mark.parametrize("axis, value", [
+        ("bands", (_KC_B0,)), ("ks", (0.75,)), ("caps", (0.05, 0.2)), ("off_bands", ())])
+    def test_a_family_of_another_grid_is_left_out(self, caplog, axis, value):
+        sweep = _wg_sweep()
+        family = dataclasses.replace(sweep.weight_sweep, **{axis: value})
+        with caplog.at_level(logging.WARNING):
+            source = _wg_grid(dataclasses.replace(sweep, weight_sweep=family))
+        assert (source.weight_names, source.weight_attached, source.close_sweeps) == ((), (), {})
+        (warning,) = _wg_warnings(caplog)
+        assert "do not match the page's grid of scenarios" in warning
+
+    def test_a_family_that_cannot_be_read_or_holds_none_is_left_out(self, caplog):
+        sweep = _wg_sweep()
+        broken = dataclasses.replace(sweep.weight_sweep)
+        object.__setattr__(broken, "bands", None)
+        for family, words in ((broken, "could not be read"),
+                              (dataclasses.replace(sweep.weight_sweep, weightings=()),
+                               "no weighting besides its own")):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                source = _wg_grid(dataclasses.replace(sweep, weight_sweep=family))
+            assert (source.weight_names, source.weight_family) == ((), None)
+            (warning,) = _wg_warnings(caplog)
+            assert words in warning
+
+    def test_a_run_that_recorded_no_spread_band_has_none(self, caplog):
+        sweep = _wg_sweep()
+        primary = dataclasses.replace(sweep.primary, spread_band=None)
+        with caplog.at_level(logging.WARNING):
+            source = _wg_grid(dataclasses.replace(sweep, primary=primary, points=[primary]))
+        assert source.bands == (None,) and source.weight_names == ()
+        (warning,) = _wg_warnings(caplog)
+        assert "records no spread band" in warning
+
+
+def _wg_onto(base: BacktestSweep, **family) -> BacktestSweep:
+    """A _kc sweep plus _wg_sweep's weighting family (its keywords pass through), whose
+    lists are real simulations, so none equals a list of the _kc grid's."""
+    tiers = bool(base.tier_off_scenarios)
+    return dataclasses.replace(
+        base, weight_sweep=_wg_sweep(tiers=tiers, **family).weight_sweep)
+
+
+def _wg_kelly_file(primary: list, grid: list, inline: int) -> tuple[int, int, int]:
+    """The first (band, k, cap) other than `primary` whose chunk in Kelly's `grid` is a file."""
+    return next((b, k, c) for b, rows in enumerate(grid) for k, row in enumerate(rows)
+                for c, cid in enumerate(row)
+                if [b, k, c] != primary and cid is not None and cid >= inline)
+
+
+_WG_KEYS = ("weight", "grid_weight", "grid_weight_off", "weight_shown", "weight_text",
+            "weight_edges", "weight_graph")
+
+
+@pytest.fixture
+def _wg_no_graph(monkeypatch):
+    """Pages without the "Returns by contract weighting" graph, whose own reading of all three
+    weightings' chunk files (TestWeightGraph) would mix with the files the menu loads."""
+    monkeypatch.setattr(dashboard, "_section_weight_returns", lambda filter_data: "")
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightMenu:
+    """The bar's Weighting menu as Python renders it: right after Size cap,
+    Kelly selected, then equal risk and maximum Sharpe on a page whose run
+    worked them out, one the page has no results for shut and marked. Any
+    other page offers Kelly alone, shut, with a grey note saying why, and its
+    base block gains nothing."""
+
+    @staticmethod
+    def _note_of(bar: str) -> str:
+        """The words of the grey note beside the menu ("" for none)."""
+        return html.unescape(re.search(
+            r'</select></label>&nbsp;<span id="flt-weight-note" '
+            r'style="color:#9E9E9E; font-size:13px;">([^<]*)</span>', bar).group(1))
+
+    def test_a_page_with_the_weightings_offers_each_after_kelly(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_sweep(close=True))
+        data, bar = TestFilterPage._data(page), _ck_bar(page)
+        # Rendered shut, as every select is until the script has its data
+        assert _page_elements(page)["selects"]["flt-weight"] == {"disabled": True, "options": [
+            {"value": "kelly", "text": "Kelly", "selected": True},
+            {"value": "equal-risk", "text": "Equal risk", "selected": False},
+            {"value": "max-sharpe", "text": "Maximum Sharpe", "selected": False}]}
+        assert '<label>Weighting: <select id="flt-weight" disabled autocomplete="off">' in bar
+        labels = re.findall(r'<label>([^<:]+): <select id="flt-', bar)
+        at = labels.index("Weighting")
+        assert labels[at - 1:at + 2] == ["Size cap", "Weighting", "Skip if closing within"]
+        # Empty until the script fills it at another weighting
+        assert self._note_of(bar) == ""
+        # Its data, right after the closing choices' own
+        assert data["weight"] == ["equal-risk", "max-sharpe"] and data["weight_shown"] is True
+        keys = list(data)
+        at = keys.index("close_text") + 1
+        assert tuple(keys[at:at + len(_WG_KEYS)]) == _WG_KEYS
+        # Each grid names a chunk at every scenario, tier floors on and off
+        for key in ("grid_weight", "grid_weight_off"):
+            assert len(data[key]) == 2
+            assert all(len(list(_cl_cells(grid))) == 12 for grid in data[key]), key
+        assert data["weight_text"] == {
+            "note": "The results at this weighting have no rebalancing and no selling, and use "
+                    "this run's own closing choice, so those menus are shut. The Scenario "
+                    "Explorer, the k̂ sections and the Interval Discount section stay on Kelly, "
+                    "and in the Kelly chart the dots leave the line because trades were not "
+                    "sized by Kelly.",
+            "sync": "Live runs always size by Kelly, so the Trading tab keeps the settings it "
+                    "had.",
+            "shut": "Weighting is shut at this closing choice, whose results are all sized by "
+                    "Kelly.",
+            "unshown": "The bar could not show the Trading tab's proposal, so it still shows "
+                       "the scenario before it. Nothing is sent at this weighting. Once "
+                       "Weighting is on Kelly, the next choice on the bar, made here or there, "
+                       "proposes the settings the bar shows.",
+            "phrases": [", weighted by Equal risk", ", weighted by Maximum Sharpe"]}
+
+    def test_a_weighting_the_page_has_no_results_for_is_shut(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_sweep(cls=_wg_refusing(_WG[0])))
+        data = TestFilterPage._data(page)
+        assert data["grid_weight"][0] is None and data["weight_shown"] is True
+        options = _page_elements(page)["selects"]["flt-weight"]["options"]
+        assert options[1] == {"value": "equal-risk", "text": "Equal risk (no results)",
+                              "selected": False, "disabled": True}
+        assert [o.get("disabled", False) for o in options] == [False, True, False]
+
+    def test_a_page_without_the_weightings_offers_kelly_alone(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _cl_sweep())
+        assert _page_elements(page)["selects"]["flt-weight"] == {"disabled": True, "options": [
+            {"value": "kelly", "text": "Kelly", "selected": True}]}
+        assert self._note_of(_ck_bar(page)) == dashboard._WEIGHT_NOTES["not simulated"]
+        assert not set(_WG_KEYS) & set(TestFilterPage._data(page))
+
+    def test_a_page_whose_weightings_could_not_be_read_offers_kelly_alone(
+            self, monkeypatch, tmp_path):
+        # A family of another grid than the page's, and one with no grid at all
+        sweep = _wg_sweep()
+        family = dataclasses.replace(sweep.weight_sweep, caps=(0.05, 0.2))
+        page = _cl_page(monkeypatch, tmp_path, dataclasses.replace(sweep, weight_sweep=family))
+        data = TestFilterPage._data(page)
+        assert (data["weight"], data["grid_weight"], data["weight_shown"]) == ([], [], False)
+        shown = TestFilterPage._data(_cl_page(monkeypatch, tmp_path / "all", _wg_sweep()))
+        lost = {**shown, "grid_weight": [None, None], "grid_weight_off": [None, None],
+                "weight_shown": False}
+        for bar in (_ck_bar(page), dashboard._filter_bar_html(lost, {}, own_close=7)):
+            assert ('<select id="flt-weight" disabled autocomplete="off">'
+                    '<option value="kelly" selected>Kelly</option></select>') in bar
+            assert self._note_of(bar) == dashboard._WEIGHT_NOTES["unavailable"]
+
+    def test_a_page_without_the_tier_floors_view_has_no_grid_for_it(self, monkeypatch, tmp_path):
+        data = TestFilterPage._data(_cl_page(monkeypatch, tmp_path, _wg_sweep(tiers=False)))
+        assert data["grid_weight_off"] is None and data["weight_shown"] is True
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightScript:
+    """The bar's Weighting menu under the page script (run outside a browser).
+    Each weighting draws its own chunk, from its own grid under the Tier
+    floors choice shown, and a scenario it has no chunk for reads as not
+    simulated, never as Kelly's. There the Rebalance and Sell menus and "Skip
+    if closing within" are shut and keep their values, and a grey note says
+    why; Weighting itself is shut at another closing choice (a grey note says
+    so), at Per-category k "Yes" and at Model based trading "Yes". A reload
+    sets it back to Kelly. Shown in the dashboard, nothing is told to the
+    Trading tab at another weighting, what was picked there is told back at
+    Kelly, by the Weighting menu or by either "Yes", and a proposal puts the
+    menu on Kelly. Going back to Kelly with nothing picked tells nothing.
+    After a proposal that could not be drawn, the next choice told sends the
+    settings the bar shows, "Yes" too, and the red note says so before."""
+
+    # The menus shut at another weighting besides "Skip if closing within"
+    _GREYED = ("flt-rebalance", "flt-move", "flt-until", "flt-wait", "flt-sell", "flt-days")
+
+    @staticmethod
+    def _run(tmp_path, page: str, steps: list, **kwargs) -> dict:
+        """_run_script with the page's timers fired at every "wait", strictly."""
+        return TestSellScript._run(tmp_path, page, steps, strict=True,
+                                   js=TestRebalanceScript.WAIT, **kwargs)
+
+    @pytest.mark.usefixtures("_wg_no_graph")
+    def test_each_weighting_draws_its_own_chunk(self, monkeypatch, tmp_path):
+        sweep = _wg_sweep()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
+        cells, steps = [], [["wait"], ["snap", "ready"]]
+        for tier, key in (("on", "grid_weight"), ("off", "grid_weight_off")):
+            for wi, name in enumerate(_WG):
+                for bi, ki, ci, cid in _cl_cells(data[key][wi]):
+                    label = f"{tier} {name} {bi} {ki} {ci}"
+                    steps += [["set", "flt-tier", tier], ["set", "flt-weight", name],
+                              ["set", "flt-band", str(bi)], ["set", "flt-k", str(ki)],
+                              ["set", "flt-cap", str(ci)], ["fire", "flt-cap"], ["settle"],
+                              ["snap", label]]
+                    cells.append((label, tier, wi, bi, ki, ci, cid))
+        snaps = _run_script(tmp_path, page, steps, strict=True, keep=0)
+        loaded = _cl_new_files(snaps, ["ready"] + [cell[0] for cell in cells])
+        ready = snaps["ready"]["selects"]["flt-weight"]
+        assert (ready["value"], ready["disabled"]) == ("kelly", False)
+        assert len(cells) == 2 * 2 * 12
+        for label, tier, wi, bi, ki, ci, cid in cells:
+            snap = snaps[label]
+            # The one file loaded is that weighting's chunk at that cell
+            assert loaded[label] == _cl_shown(page, cid), label
+            view = chunks[cid]["list"]["views"]["all"]
+            assert snap["text"]["hdr-trades"] == str(view["n"]), label
+            phrase = (_phrase(data, bi, ki, ci) if tier == "on"
+                      else _phrase_off(data, bi, ki, ci)) + data["weight_text"]["phrases"][wi]
+            assert snap["text"]["flt-summary"] == dashboard._filter_summary_text(
+                data["text"], phrase, False, None, view["n"], view["n"],
+                note="other_run" if [bi, ki, ci] == data["primary"] else None), label
+        # Not vacuous: at one cell the two weightings and Kelly draw three
+        # runs, and the figures shown are a fresh simulation's, with the tier
+        # floors on and off
+        pb, pk, pc = data["primary"]
+        ids = {name: data["grid_weight"][wi][pb][pk][pc] for wi, name in enumerate(_WG)}
+        assert len({*ids.values(), data["grid"][pb][pk][pc]}) == 3
+        family = sweep.weight_sweep
+        for tier, entries in (("on", family.entries_by_band), ("off", family.off_entries_by_band)):
+            for name in _WG:
+                fresh = backtester._simulate_at_discount(
+                    entries[_KC_B0], _FLT_START, 1000.0, k=0.75, spread_band=_KC_B0, size_cap=0.2,
+                    quiet=True, end_date=_CL_END, weighting=name,
+                    **({} if tier == "on" else {"tier_floors": False}))
+                kpis = dashboard._performance_kpis(fresh.equity_df, fresh.trades, 1000.0)
+                drawn = snaps[f"{tier} {name} {pb} {pk} {pc}"]["text"]
+                assert {key: drawn[f"kpi-{key}"] for key, *_ in kpis} == {
+                    key: value for key, _, value, _ in kpis}, (tier, name)
+
+    @pytest.mark.usefixtures("_wg_no_graph")
+    @pytest.mark.parametrize("lost", ["cell", "grid", "off grid"])
+    def test_a_missing_result_reads_not_simulated_never_kelly_s(self, monkeypatch, tmp_path,
+                                                                lost):
+        # A weighting with no chunk at one scenario, with no grid at all, or
+        # with none under Tier floors "off", at a scenario whose Kelly chunk is
+        # a file: nothing is loaded and the line says it was not simulated
+        page = _cl_page(monkeypatch, tmp_path, _wg_sweep())
+        data = TestFilterPage._data(page)
+        tier = "off" if lost == "off grid" else "on"
+        kelly = data["grid_off" if tier == "off" else "grid"]
+        bi, ki, ci = _wg_kelly_file(data["primary"], kelly, data["inline_chunks"])
+
+        def drop(changed: dict) -> None:
+            """Take the result away from the base block."""
+            if lost == "cell":
+                changed["grid_weight"][0][bi][ki][ci] = None
+            else:
+                changed["grid_weight_off" if tier == "off" else "grid_weight"][0] = None
+        page = _cl_repacked(page, drop)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["snap", "ready"], *choose("flt-tier", tier), ["snap", "tier"],
+            ["set", "flt-band", str(bi)], ["set", "flt-k", str(ki)], ["set", "flt-cap", str(ci)],
+            *choose("flt-weight", _WG[0]), ["snap", "lost"], *choose("flt-tier", "on"),
+            ["snap", "on"]], strict=True, keep=0)
+        assert _cl_new_files(snaps, ["ready", "tier", "lost"])["lost"] == []
+        phrase = _phrase_off if tier == "off" else _phrase
+        assert snaps["lost"]["text"]["flt-summary"] == data["text"]["missing"].format(
+            scenario=phrase(data, bi, ki, ci) + data["weight_text"]["phrases"][0]) \
+            + data["text"]["unfiltered"]
+        assert snaps["lost"]["text"]["hdr-trades"] == "0"
+        # An option is shut while its weighting has no grid under the tier
+        # floors shown, and only then
+        for name in ("ready", "tier", "on"):
+            shut = lost == "grid" or (lost == "off grid" and name == "tier")
+            assert snaps[name]["selects"]["flt-weight"].get("disabledOptions", []) == (
+                [_WG[0]] if shut else []), name
+
+    def test_the_menus_that_do_not_apply_shut_and_open_again_as_they_were(self, monkeypatch,
+                                                                          tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        choose = TestUntilScript._choose
+        names = ["moved", "rebalancing", "sized", "kelly", "level", "selling", "sharpe", "sold"]
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *TestRebalanceScript.ON, *choose("flt-move", 1), ["snap", "moved"],
+            *choose("flt-until", 2), ["snap", "rebalancing"],
+            *choose("flt-weight", _WG[0]), ["snap", "sized"],
+            *choose("flt-weight", "kelly"), ["snap", "kelly"],
+            *TestRebalanceScript.OFF, *choose("flt-sell", 0), ["snap", "level"],
+            *choose("flt-days", TestSellScript._di(3)), ["snap", "selling"],
+            *choose("flt-weight", _WG[1]), ["snap", "sharpe"],
+            *choose("flt-weight", "kelly"), ["snap", "sold"]], keep=0)
+        loaded = _cl_new_files(snaps, names)
+        for at, weighting, wi in (("sized", _WG[0], 0), ("sharpe", _WG[1], 1)):
+            before = snaps[names[names.index(at) - 1]]
+            after = snaps[names[names.index(at) + 1]]
+            here = snaps[at]
+            assert here["selects"]["flt-weight"] == {
+                **before["selects"]["flt-weight"], "value": weighting, "disabled": False}
+            # Every one shut on the value it had, and why
+            for menu in (*self._GREYED, "flt-close"):
+                assert here["selects"][menu]["disabled"] is True, (at, menu)
+                assert here["selects"][menu]["value"] == before["selects"][menu]["value"], menu
+            assert here["text"]["flt-weight-note"] == dashboard._WEIGHT_OTHER_NOTE
+            assert loaded[at] == _cl_shown(page, data["grid_weight"][wi][pb][pk][pc]) != []
+            # The line names no rebalancing and no selling
+            assert here["text"]["flt-summary"].startswith(
+                data["text"]["all"].split("{scenario}")[0] + _phrase(data, pb, pk, pc)
+                + data["weight_text"]["phrases"][wi])
+            for words in (data["text"]["rebalance"], data["text"]["rebalance_note"],
+                          data["text"]["sell_note"]):
+                assert words not in here["text"]["flt-summary"]
+            # Back at Kelly: the menus and the scenario drawn as before
+            assert after["selects"] == before["selects"]
+            assert after["text"].get("flt-weight-note", "") == ""
+            assert after["text"]["flt-summary"] == before["text"]["flt-summary"]
+            assert loaded[names[names.index(at) + 1]] == loaded[names[names.index(at) - 1]] != []
+        assert snaps["rebalancing"]["selects"]["flt-rebalance"]["value"] == "yes"
+        assert snaps["selling"]["selects"]["flt-sell"]["value"] == "0"
+
+    def test_a_change_on_a_shut_menu_does_nothing(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        choose = TestUntilScript._choose
+        for shut in (["flt-rebalance", "yes"], ["flt-close", 3], ["flt-sell", 0]):
+            snap = self._run(tmp_path, page, [
+                ["wait"], *choose("flt-weight", _WG[0]), ["snap", "sized"], *choose(*shut),
+                ["snap", "fired"]])["fired"]
+            assert snap["reacts"] == [], shut
+            assert snap["selects"][shut[0]]["disabled"] is True
+
+    def test_another_closing_choice_shuts_weighting_and_the_run_s_own_opens_it(
+            self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_sweep(close=True))
+        data = TestFilterPage._data(page)
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *choose("flt-close", 3), ["snap", "three"],
+            *choose("flt-weight", _WG[0]), ["snap", "fired"],
+            ["set", "flt-weight", "kelly"], *choose("flt-close", 7), ["snap", "own"],
+            *choose("flt-weight", _WG[0]), ["snap", "sized"]])
+        three = snaps["three"]["selects"]
+        assert (three["flt-weight"]["value"], three["flt-weight"]["disabled"]) == ("kelly", True)
+        assert three["flt-close"]["disabled"] is False
+        assert snaps["three"]["text"]["flt-weight-note"] == dashboard._WEIGHT_SHUT_NOTE
+        assert snaps["three"]["text"]["flt-close-note"] == dashboard._CLOSE_OTHER_NOTE
+        # A change event on the shut menu draws nothing
+        assert snaps["fired"]["reacts"] == []
+        own = snaps["own"]["selects"]
+        assert not own["flt-weight"]["disabled"] and not own["flt-close"]["disabled"]
+        assert snaps["own"]["text"].get("flt-weight-note", "") == ""
+        assert snaps["sized"]["selects"]["flt-close"]["disabled"] is True
+        assert data["weight_text"]["phrases"][0] in snaps["sized"]["text"]["flt-summary"]
+
+    @pytest.mark.parametrize("own", ["off", "close"])
+    @pytest.mark.parametrize("menu, yes, no", [("flt-catk", "yes", "off"),
+                                               ("flt-modelon", "yes", "no")])
+    def test_yes_on_the_menus_before_it_holds_weighting_at_kelly(self, monkeypatch, tmp_path,
+                                                                 menu, yes, no, own):
+        make = _ck_offering if menu == "flt-catk" else _md_offering
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(make(own)))
+        data = TestFilterPage._data(page)
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *choose("flt-weight", _WG[1]), ["snap", "sized"],
+            *choose(menu, yes), ["wait"], ["settle"], ["snap", "yes"],
+            *choose(menu, no), ["wait"], ["settle"], ["snap", "no"],
+            # At the run's own closing choice again, the menu picks as before
+            *choose("flt-close", data.get("close_own", 0)), *choose("flt-weight", _WG[1]),
+            ["snap", "again"]])
+        # The Yes stays open to pick at another weighting
+        assert snaps["sized"]["selects"][menu]["disabled"] is False
+        assert snaps["sized"]["selects"]["flt-close"]["disabled"] is True
+        held = snaps["yes"]["selects"]
+        assert (held["flt-weight"]["value"], held["flt-weight"]["disabled"]) == ("kelly", True)
+        assert not held["flt-rebalance"]["disabled"] and held["flt-close"]["disabled"]
+        assert snaps["yes"]["text"].get("flt-weight-note", "") == ""
+        assert "weighted by" not in snaps["yes"]["text"]["flt-summary"]
+        # The menu's hover text names Weighting among what "Yes" holds
+        [title] = re.findall(rf'<select id="{menu}"[^>]*title="([^"]*)"', _ck_bar(page))
+        assert "Weighting at Kelly" in title
+        back = snaps["no"]["selects"]
+        assert back["flt-weight"]["value"] == "kelly"
+        # "No" leaves "Skip if closing within" off, another choice than the
+        # run's own 7 days on the page that shows both
+        assert back["flt-weight"]["disabled"] is (own == "close")
+        assert back["flt-close"]["disabled"] is (own == "off")
+        # And the grey note says why Weighting is shut
+        assert snaps["no"]["text"].get("flt-weight-note", "") == (
+            dashboard._WEIGHT_SHUT_NOTE if own == "close" else "")
+        again = snaps["again"]
+        assert again["selects"]["flt-weight"]["value"] == _WG[1]
+        assert again["selects"]["flt-close"]["disabled"] is True
+        assert data["weight_text"]["phrases"][1] in again["text"]["flt-summary"]
+
+    def test_the_trading_tab_is_told_nothing_until_kelly_again(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        data = TestFilterPage._data(page)
+        _page, _data, proposal = TestCloseScript()._framed(monkeypatch, tmp_path / "other")
+        cap = next(i for i in range(len(data["caps"])) if i != data["primary"][2])
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            *choose("flt-weight", _WG[0]), ["snap", "sized"],
+            *choose("flt-cap", cap), ["snap", "cap"],
+            *choose("flt-weight", "kelly"), ["snap", "kelly"],
+            *_apply(defaults_server._settings_query(proposal)), ["snap", "end"]], framed=True)
+        for name in ("sized", "cap"):
+            assert _told(snaps[name]) == [], name
+            assert _note(snaps[name]) == dashboard._WEIGHT_SYNC, name
+        # The size cap picked meanwhile is told at Kelly, with every other
+        # setting, the shut menus' included, as the Trading tab had it
+        [raw] = _told(snaps["kelly"])
+        read, _ = defaults_server._proposal(defaults_server._params(raw), None)
+        assert read == dataclasses.replace(proposal, size_cap=data["caps"][cap]["value"])
+        assert "weight" not in raw.lower() and "kelly" not in raw.lower()
+        assert _note(snaps["kelly"]) == _note(snaps["applied"])
+
+    @staticmethod
+    def _undrawable(page: str, data: dict, band: int | None = None, k: int | None = None,
+                    cap: int | None = None, own_rules: bool = False) -> tuple[str, str]:
+        """
+        A Trading tab proposal the bar does not show, and the file it needs.
+
+        Args:
+            page (str): The page's HTML.
+            data (dict): Its base block.
+            band (int | None): The spread band it proposes, by its place on
+                the page; None for the first the page does not open on.
+            k (int | None): The k it proposes, likewise; None for the k the
+                page opens on.
+            cap (int | None): The size cap it proposes, as k.
+            own_rules (bool): Whether it trades a model this page does not
+                know, whose Model rules keep the reader's own spread band.
+
+        Returns:
+            tuple[str, str]: The proposal's query and its scenario's chunk
+                file, which a test takes away so it cannot be drawn.
+        """
+        pb, pk, pc = data["primary"]
+        pk, pc = pk if k is None else k, pc if cap is None else cap
+        if band is None:
+            band = next(i for i in range(len(data["bands"])) if i != pb)
+        assert data["grid"][band][pk][pc] is not None
+        proposal = _proposed(
+            tier_floors=True, spread_band=tuple(data["bands"][band]["value"]),
+            interval_discount=data["ks"][pk]["value"], size_cap=data["caps"][pc]["value"],
+            rebalance=False, min_price_move=None, rebalance_min_days_to_maturity=None,
+            sell_at=None, sell_min_days=None)
+        if own_rules:
+            proposal = dataclasses.replace(
+                proposal, **{**config.model_fixed_toggles("my_rules"),
+                             "spread_band": proposal.spread_band},
+                model=make_model_pin("logit", "abcdef01"), model_rules="my_rules")
+        return (defaults_server._settings_query(proposal),
+                _chunk_src(page, data["grid"][band][pk][pc]))
+
+    @pytest.mark.parametrize("proposed", [True, False])
+    def test_back_at_kelly_with_nothing_picked_the_trading_tab_is_told_nothing(
+            self, monkeypatch, tmp_path, proposed):
+        # After a proposal that could not be drawn, or before any came, a
+        # choice of a live setting tells every setting the bar shows. Going to
+        # another weighting and back is no such choice, so it tells nothing,
+        # and the note on the proposal is back; the next real choice tells
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        query, gone = self._undrawable(page, data)
+        cap = next(i for i in range(len(data["caps"])) if i != pc)
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *(_apply(query) if proposed else []), ["wait"], ["settle"],
+            ["snap", "before"], *choose("flt-weight", _WG[0]), ["snap", "sized"],
+            *choose("flt-weight", "kelly"), ["snap", "kelly"],
+            *choose("flt-cap", cap), ["snap", "picked"]], framed=True, files_missing=(gone,))
+        note = data["text"]["sync_unshown"] if proposed else ""
+        assert _note(snaps["before"]) == note
+        assert _note(snaps["sized"]) == (
+            dashboard._WEIGHT_UNSHOWN if proposed else dashboard._WEIGHT_SYNC)
+        assert snaps["kelly"]["selects"]["flt-weight"]["value"] == "kelly"
+        assert _told(snaps["sized"]) == [] and _told(snaps["kelly"]) == []
+        assert _note(snaps["kelly"]) == note
+        [raw] = _told(snaps["picked"])
+        sent = TestTradingSync._query(raw)
+        assert float(sent["size_cap"]) == data["caps"][cap]["value"]
+        assert [float(sent[f"spread_{end}"]) for end in ("min", "max")] == \
+            data["bands"][pb]["value"]
+
+    @pytest.mark.parametrize("failed_at", [_WG[0], "kelly"])
+    def test_after_a_proposal_that_cannot_be_drawn_the_note_says_what_will_be_sent(
+            self, monkeypatch, tmp_path, failed_at):
+        # Whether the proposal fails at the other weighting or before the
+        # reader goes there, one choice made there proposes the whole bar once
+        # Weighting is back on Kelly, and the note says so all the while
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        cap = next(i for i in range(len(data["caps"])) if i != pc)
+        query, gone = self._undrawable(page, data)
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *choose("flt-weight", failed_at), *_apply(query), ["wait"], ["settle"],
+            *choose("flt-weight", _WG[0]), ["snap", "failed"],
+            *choose("flt-cap", cap), ["snap", "picked"],
+            *choose("flt-weight", "kelly"), ["snap", "kelly"]],
+            framed=True, files_missing=(gone,))
+        for name in ("failed", "picked"):
+            assert snaps[name]["selects"]["flt-weight"]["value"] == _WG[0], name
+            assert _note(snaps[name]) == dashboard._WEIGHT_UNSHOWN, name
+            assert _told(snaps[name]) == [], name
+        [raw] = _told(snaps["kelly"])
+        sent = TestTradingSync._query(raw)
+        assert float(sent["size_cap"]) == data["caps"][cap]["value"]
+        assert [float(sent[f"spread_{end}"]) for end in ("min", "max")] == \
+            data["bands"][pb]["value"]
+        assert _note(snaps["kelly"]) == ""
+
+    @pytest.mark.parametrize("picks", ["none", "before", "after"])
+    @pytest.mark.parametrize("failed_at", [_WG[0], "kelly"])
+    @pytest.mark.parametrize("menu, no, own_rules", [
+        ("flt-catk", "off", False), ("flt-modelon", "no", False), ("flt-modelon", "no", True)])
+    def test_after_a_proposal_that_cannot_be_drawn_yes_sends_what_the_bar_shows(
+            self, monkeypatch, tmp_path, menu, no, own_rules, failed_at, picks):
+        # "Yes" at another weighting is such a next choice: as the red note
+        # said before it, it sends the k and size cap the bar shows, whether
+        # the reader picked them before the proposal failed, after it or never,
+        # and the bar's band where the Trading tab's model keeps the reader's
+        # own (own_rules). After "No" the bar still shows what was sent
+        make = _ck_offering if menu == "flt-catk" else _md_offering
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(make()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        others = [i for i in range(len(data["caps"])) if i != pc]
+        # The proposal differs from the bar in the size cap, and in k, or in
+        # the band where "Yes" can send one (own_rules)
+        band = next(i for i in range(len(data["bands"])) if i != pb) if own_rules else pb
+        k = pk if own_rules else next(i for i in range(len(data["ks"])) if i != pk)
+        query, gone = self._undrawable(page, data, band, k, others[0], own_rules)
+        choose = TestUntilScript._choose
+        cap = pc if picks == "none" else others[1]
+        pick = choose("flt-cap", cap)
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *choose("flt-weight", failed_at),
+            *(pick if picks == "before" else []), *_apply(query), ["wait"], ["settle"],
+            *choose("flt-weight", _WG[0]), *(pick if picks == "after" else []), ["snap", "there"],
+            *choose(menu, "yes"), ["wait"], ["settle"], ["snap", "yes"],
+            *choose(menu, no), ["wait"], ["settle"], ["snap", "no"]],
+            framed=True, files_missing=(gone,))
+        there = snaps["there"]["selects"]
+        assert [there[name]["value"] for name in
+                ("flt-weight", "flt-band", "flt-k", "flt-cap")] == [
+            _WG[0], str(pb), str(pk), str(cap)]
+        assert _note(snaps["there"]) == dashboard._WEIGHT_UNSHOWN
+        # At Kelly a pick made before the proposal is told at once
+        assert len(_told(snaps["there"])) == (picks == "before" and failed_at == "kelly")
+        for name in ("yes", "no"):
+            sent = TestTradingSync._query(_told(snaps[name])[-1])
+            assert float(sent["k"]) == data["ks"][pk]["value"], name
+            assert float(sent["size_cap"]) == data["caps"][cap]["value"], name
+            if own_rules:
+                assert [float(sent[f"spread_{end}"]) for end in ("min", "max")] == \
+                    data["bands"][pb]["value"], name
+        shown = snaps["no"]["selects"]
+        assert [shown[name]["value"] for name in ("flt-weight", "flt-k", "flt-cap")] == [
+            "kelly", str(pk), str(cap)]
+        assert data["text"]["sync_unshown"] not in _note(snaps["no"])
+
+    @pytest.mark.parametrize("menu, yes, no, own_rules", [
+        ("flt-catk", "yes", "off", False), ("flt-modelon", "yes", "no", False),
+        ("flt-modelon", "yes", "no", True)])
+    def test_picks_made_at_another_weighting_reach_the_trading_tab_through_yes(
+            self, monkeypatch, tmp_path, menu, yes, no, own_rules):
+        # "Yes" on either menu goes back to Kelly too: the k and size cap
+        # picked at another weighting are told there and after No, exactly as
+        # when they were picked at Kelly, and the bar shows them after No. So is
+        # the spread band while the Trading tab's model (own_rules: a file this
+        # page does not know, so the bar shows No) keeps the reader's own band,
+        # the one case in which "Yes" tells any band but the replays'
+        make = _ck_offering if menu == "flt-catk" else _md_offering
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(make()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        proposal = _proposed(
+            tier_floors=True, spread_band=tuple(data["bands"][pb]["value"]),
+            interval_discount=data["ks"][pk]["value"], size_cap=data["caps"][pc]["value"],
+            rebalance=False, min_price_move=None, rebalance_min_days_to_maturity=None,
+            sell_at=None, sell_min_days=None, buy_min_days_to_close=0)
+        band = pb
+        if own_rules:
+            band = next(i for i in range(len(data["bands"])) if i != pb)
+            proposal = dataclasses.replace(
+                proposal, **config.model_fixed_toggles("my_rules"), spread_band=(0.2, 0.8),
+                model=make_model_pin("logit", "abcdef01"), model_rules="my_rules")
+        k = next(i for i in range(len(data["ks"])) if i != pk)
+        cap = next(i for i in range(len(data["caps"])) if i != pc)
+        choose = TestUntilScript._choose
+        told = {}
+        for weighting in ("kelly", _WG[0]):
+            snaps = self._run(tmp_path, page, [
+                ["wait"], *_apply(defaults_server._settings_query(proposal)),
+                *choose("flt-weight", weighting), *choose("flt-k", k), *choose("flt-cap", cap),
+                *(choose("flt-band", band) if own_rules else []),
+                ["snap", "picked"],
+                *choose(menu, yes), ["wait"], ["settle"], ["snap", "yes"],
+                *choose(menu, no), ["wait"], ["settle"], ["snap", "no"]], framed=True)
+            if weighting != "kelly":
+                assert _told(snaps["picked"]) == []
+                assert _note(snaps["picked"]) == dashboard._WEIGHT_SYNC
+            for name in ("yes", "no"):
+                [raw] = _told(snaps[name])
+                query = TestTradingSync._query(raw)
+                assert float(query["k"]) == data["ks"][k]["value"], (weighting, name)
+                assert float(query["size_cap"]) == data["caps"][cap]["value"], (weighting, name)
+                if own_rules and name == "yes":
+                    assert [float(query[f"spread_{end}"]) for end in ("min", "max")] == \
+                        data["bands"][band]["value"], weighting
+                told.setdefault(name, []).append((raw, _note(snaps[name])))
+            shown = snaps["no"]["selects"]
+            assert (shown["flt-weight"]["value"], shown["flt-k"]["value"],
+                    shown["flt-cap"]["value"]) == ("kelly", str(k), str(cap)), weighting
+        for name, (kelly, other) in told.items():
+            assert other == kelly, name
+
+    @pytest.mark.parametrize("menu, yes, no", [("flt-catk", "yes", "off"),
+                                               ("flt-modelon", "yes", "no")])
+    def test_a_yes_that_cannot_be_drawn_leaves_k_by_days_to_the_band_picked(
+            self, monkeypatch, tmp_path, menu, yes, no):
+        # The Trading tab has K by days on, and a spread band its values were
+        # not measured with is picked at another weighting. A "Yes" whose
+        # results file is gone puts the bar back and tells nothing, so back at
+        # Kelly the band is told with K by days off, as if "Yes" had never been
+        # tried: the server refuses those values beside another band
+        saved = config.save_live_defaults(_proposed(), source="")
+        catk = menu == "flt-catk"
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto((_ck_offering if catk
+                                                         else _md_offering)()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        proposal = TestMixedSelection._days_proposal(
+            data, spread_band=tuple(data["bands"][pb]["value"]),
+            interval_discount=data["ks"][pk]["value"], size_cap=data["caps"][pc]["value"],
+            buy_min_days_to_close=None)
+        band = next(i for i in range(len(data["bands"])) if i != pb)
+        gone = (TestCategoryKScript._src(data, "no") if catk
+                else TestModelScript._src(data, data["model_kinds"][0], pc, "no"))
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            *choose("flt-weight", _WG[0]), *choose("flt-band", band),
+            *choose(menu, yes), ["wait"], ["settle"], ["snap", "failed"],
+            *choose("flt-weight", "kelly"), ["wait"], ["settle"], ["snap", "kelly"]],
+            framed=True, files_missing=(gone,))
+        back = snaps["failed"]["selects"]
+        assert (back[menu]["value"], back["flt-weight"]["value"], back["flt-band"]["value"]) == (
+            no, _WG[0], str(band))
+        assert snaps["failed"]["text"]["flt-summary"].startswith("The filter could not load")
+        assert _told(snaps["failed"]) == []
+        [raw] = _told(snaps["kelly"])
+        assert TestTradingSync._query(raw)["k_by_days"] == "off"
+        assert TestMixedSelection._days_read(raw, saved, proposal.k_by_days) == dataclasses.replace(
+            proposal, k_by_days=None, spread_band=tuple(data["bands"][band]["value"]))
+        assert data["text"]["sync_days_off"] in _note(snaps["kelly"])
+
+    def test_a_restored_weighting_is_set_back_to_kelly(self, monkeypatch, tmp_path):
+        # A browser restoring the reader's last choice on a reload: the menu
+        # opens on Kelly, whose figures the page shows, and nothing is drawn
+        # but the graph of every weighting, which the script always fills
+        page = _cl_page(monkeypatch, tmp_path, _wg_sweep())
+        ready = self._run(tmp_path, page, [["wait"], ["snap", "ready"]],
+                          pre=(("flt-weight", _WG[0]),))["ready"]
+        select = ready["selects"]["flt-weight"]
+        assert (select["value"], select["disabled"]) == ("kelly", False)
+        assert ready["text"].get("flt-weight-note", "") == ""
+        assert [r["id"] for r in ready["reacts"]] == ["weight-fig"]
+
+    def test_a_proposal_puts_the_menu_on_kelly(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        _page, data, proposal = TestCloseScript()._framed(monkeypatch, tmp_path / "other")
+        plain = dataclasses.replace(proposal, rebalance=False, min_price_move=None,
+                                    rebalance_min_days_to_maturity=None, sell_at=None,
+                                    sell_min_days=None)
+        query = defaults_server._settings_query(plain)
+        choose = TestUntilScript._choose
+        # The very scenario the bar shows but for the weighting
+        snaps = self._run(tmp_path, page, [
+            ["wait"], *_apply(query), *choose("flt-weight", _WG[0]),
+            ["snap", "sized"], *_apply(query), ["snap", "back"]], framed=True)
+        assert _note(snaps["sized"]) == dashboard._WEIGHT_SYNC
+        back = snaps["back"]
+        assert back["selects"]["flt-weight"]["value"] == "kelly"
+        assert not back["selects"]["flt-close"]["disabled"]
+        assert not back["selects"]["flt-rebalance"]["disabled"]
+        assert back["text"].get("flt-weight-note", "") == "" and _note(back) == ""
+        # Kelly's own scenario, drawn from its chunk, and nothing told back
+        pb, pk, pc = data["primary"]
+        count = TestFilterPage._chunks(page)[data["grid"][pb][pk][pc]]["list"]["views"]["all"]["n"]
+        assert back["text"]["flt-summary"] == dashboard._filter_summary_text(
+            data["text"], _phrase(data, pb, pk, pc), True, None, count, count)
+        assert back["text"]["hdr-trades"] == str(count)
+        assert _told(back) == []
+
+    def test_a_chunk_that_cannot_be_loaded_puts_the_menu_back(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(_cl_views_sweep()))
+        data = TestFilterPage._data(page)
+        pb, pk, pc = data["primary"]
+        gone = _chunk_src(page, data["grid_weight"][1][pb][pk][pc])
+        choose = TestUntilScript._choose
+        # From Kelly with rebalancing on, and from the other weighting
+        for first, value, shut in ((TestRebalanceScript.ON, "kelly", False),
+                                   (choose("flt-weight", _WG[0]), _WG[0], True)):
+            snaps = self._run(tmp_path, page, [
+                ["wait"], *first, ["snap", "before"], *choose("flt-weight", _WG[1]),
+                ["snap", "failed"]], files_missing=(gone,))
+            before, failed = snaps["before"], snaps["failed"]
+            assert failed["selects"] == before["selects"]
+            assert failed["selects"]["flt-weight"]["value"] == value
+            assert failed["selects"]["flt-rebalance"]["disabled"] is shut
+            assert failed["text"].get("flt-weight-note", "") == before["text"].get(
+                "flt-weight-note", "")
+            base = _phrase(data, pb, pk, pc)
+            assert failed["text"]["flt-summary"] == data["text"]["unavailable"].format(
+                failed=base + data["weight_text"]["phrases"][1],
+                reason=f"Error: {data['text']['sidecar_missing'].format(file=gone)}",
+                scenario=base + (data["weight_text"]["phrases"][0] if shut
+                                 else data["text"]["rebalance"]))
+
+    def test_a_page_without_the_weightings_keeps_the_menu_shut(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _cl_sweep())
+        choose = TestUntilScript._choose
+        snaps = self._run(tmp_path, page, [
+            ["wait"], ["snap", "ready"], *choose("flt-weight", "kelly"), ["snap", "fired"],
+            *choose("flt-close", 3), ["snap", "three"]])
+        for name in ("ready", "fired", "three"):
+            select = snaps[name]["selects"]["flt-weight"]
+            assert (select["value"], select["disabled"]) == ("kelly", True), name
+        assert snaps["fired"]["reacts"] == []
+        assert snaps["three"]["selects"]["flt-close"]["disabled"] is False
+
+
+# ─── The "Returns by contract weighting" graph ────────────────────────────────
+
+# Prices and results that spread the _cl pairs over the graph's ranges of
+# returns at every weighting (_cl_records' quotes): hockey pays over 200%,
+# basket loses its whole stake, oil pays under 50% and rain, which only the
+# runs with the tier floors off buy, 50 to 100%
+_WR_QUOTES = {"hockey": (0.05, 0.82, "no"), "basket": (0.20, 0.62, "yes"),
+              "oil": (0.25, 0.57, "no"), "rain": (0.15, 0.67, "no")}
+_WR_BARS = ["Loss", "0–50%", "50–100%", "100–200%", "Over 200%"]
+_WR_ALL = (config.WEIGHTING_KELLY, *_WG)
+
+
+def _wr_sweep(**kwargs) -> BacktestSweep:
+    """_wg_sweep's run over _WR_QUOTES' pairs, bought with "Skip if closing within" off, so all
+    of hockey, basket and oil (and rain with the tier floors off) are in it."""
+    return _wg_sweep(own_days=0, records=_cl_records(_WR_QUOTES), **kwargs)
+
+
+def _wr_fresh(sweep: BacktestSweep, weighting: str, bi: int, ki: int, ci: int,
+              tier: str = "on") -> list[BacktestTrade]:
+    """The trades of one scenario at a weighting, simulated here straight from the run's pairs."""
+    family, band = sweep.weight_sweep, _CL_BANDS[bi]
+    off = tier == "off" and band in family.off_entries_by_band
+    entries = (family.off_entries_by_band if off else family.entries_by_band)[band]
+    return backtester._simulate_at_discount(
+        entries, _FLT_START, 1000.0, k=_CL_KS[ki], spread_band=band, size_cap=_CL_CAPS[ci],
+        quiet=True, end_date=_CL_END, weighting=weighting,
+        **({"tier_floors": False} if off else {})).trades
+
+
+def _wr_count(trades: list[BacktestTrade]) -> dict:
+    """
+    What one weighting's trace should draw for these trades, counted from the trades themselves.
+
+    Returns "y" (each range's share of the contract pairs, in percent),
+    "text" (the same as a whole number) and "customdata" ([the range's share
+    of the money in percent, its trades, its contract pairs]), all of them
+    empty of numbers when there is no contract pair to count.
+    """
+    rows = [[0, 0.0, 0] for _ in _WR_BARS]
+    for t in trades:
+        percent = t.profit_ratio * 100
+        at = (0 if percent < 0 else 1 if percent < 50 else 2 if percent < 100
+              else 3 if percent < 200 else 4)
+        rows[at] = [rows[at][0] + t.n, rows[at][1] + t.total_cost + t.fees, rows[at][2] + 1]
+    pairs, money = sum(r[0] for r in rows), sum(r[1] for r in rows)
+    if not pairs:
+        return {"y": [None] * 5, "text": [""] * 5, "customdata": [None] * 5}
+    return {"y": [100 * r[0] / pairs for r in rows],
+            "text": [f"{math.floor(100 * r[0] / pairs + 0.5)}%" for r in rows],
+            "customdata": [[100 * r[1] / money, r[2], r[0]] for r in rows]}
+
+
+def _wr_drawn(snap: dict) -> list[dict]:
+    """The graph's three traces as last redrawn in a snapshot, Kelly's first."""
+    traces = _last_react(snap, "weight-fig")["data"]
+    assert [t["name"] for t in traces] == ["Kelly", "Equal risk", "Maximum Sharpe"]
+    assert all(t["x"] == _WR_BARS for t in traces)
+    return traces
+
+
+def _wr_assert(snap: dict, lists: list) -> None:
+    """Assert the graph draws exactly these trade lists, one per weighting, Kelly's first."""
+    for trace, trades in zip(_wr_drawn(snap), lists, strict=True):
+        want = _wr_count(trades)
+        assert trace["text"] == want["text"], trace["name"]
+        for got, share in zip(trace["y"], want["y"], strict=True):
+            assert got == (None if share is None else pytest.approx(share, abs=1e-9))
+        for got, row in zip(trace["customdata"], want["customdata"], strict=True):
+            assert got == (None if row is None else pytest.approx(row, abs=1e-9))
+
+
+def _wr_where(data: dict, bi: int, ki: int, ci: int, tier: str = "on",
+              selection: str | None = None) -> str:
+    """The graph's caption for a scenario, with `selection` for ticks that leave trades out."""
+    phrase = (_phrase if tier == "on" else _phrase_off)(data, bi, ki, ci)
+    if selection is None:
+        return f"Shown: {phrase}."
+    return f"Shown: {phrase}, with {selection}."
+
+
+def _wr_blank(snap: dict) -> None:
+    """Assert the graph draws no bar and no label at any weighting."""
+    for trace in _wr_drawn(snap):
+        assert (trace["y"], trace["text"], trace["customdata"]) == (
+            [None] * 5, [""] * 5, [None] * 5), trace["name"]
+
+
+def _wr_repacked(page: _Page, change) -> _Page:
+    """The page with its own chunk (Kelly's at the scenario it opens on) changed by
+    `change(chunk)` in place and packed again as the page packs it."""
+    chunk = TestFilterPage._chunks(page)[0]
+    change(chunk)
+    opening = '<script type="text/plain" id="dash-chunk-0" data-encoding="gzip+base64">'
+    start = page.index(opening)
+    end = page.index("</script>", start) + len("</script>")
+    return _Page(page[:start] + dashboard._packed_json_script("dash-chunk-0", chunk).strip()
+                 + page[end:], page.root)
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestWeightGraph:
+    """The "Returns by contract weighting" graph, right after the performance
+    section on a page whose run worked out the other weightings: three bars,
+    one per weighting, for each range of returns, each bar that range's share
+    of the weighting's contract pairs. The page script counts them from the
+    chunk of each weighting at the scenario on screen. Whatever the Weighting
+    menu says all three show; the bars, their caption and the line beneath
+    change together, for the latest choice alone."""
+
+    # The steps of a reader choosing one option
+    _choose = staticmethod(TestUntilScript._choose)
+
+    @staticmethod
+    def _run(tmp_path, page: str, steps: list, **kwargs) -> dict:
+        """_run_script, strictly, with every promise settled once the page is ready."""
+        return _run_script(tmp_path, page, [["wait"], ["settle"], *steps], strict=True, **kwargs)
+
+    def test_the_section_follows_the_performance_section(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        at = [page.index(words) for words in (
+            'id="perf-dd"', "\nReturns by contract weighting\n", 'id="weight-where"',
+            'id="weight-fig"', 'id="weight-note"', "\nReturns Decomposition\n")]
+        assert at == sorted(at)
+        assert ("Each bar is the share of that weighting's contracts. Rebalancing, selling "
+                "and the other closing choices are not in this graph. A losing pair loses "
+                "everything paid for it.") in page
+        # Empty until the script fills it: one trace per weighting, no bar
+        chart = _page_elements(page)["charts"]["weight-fig"]
+        assert [(t["name"], t["x"], t["y"], t["marker"]["color"]) for t in chart["data"]] == [
+            ("Kelly", _WR_BARS, [None] * 5, "#2196F3"),
+            ("Equal risk", _WR_BARS, [None] * 5, "#EF6C00"),
+            ("Maximum Sharpe", _WR_BARS, [None] * 5, "#8E24AA")]
+        assert chart["layout"]["barmode"] == "group"
+        assert TestFilterPage._data(page)["weight_edges"] == [0, 50, 100, 200]
+        assert set(_WG_GRAPH_IDS) <= set(_page_elements(page)["ids"])
+
+    def test_a_page_without_the_other_weightings_has_no_graph(self, monkeypatch, tmp_path):
+        # None worked out, and a family none of whose results can be read
+        sweep = _wr_sweep()
+        family = dataclasses.replace(sweep.weight_sweep, caps=(0.05, 0.2))
+        for name, other in (("none", dataclasses.replace(sweep, weight_sweep=None)),
+                            ("unread", dataclasses.replace(sweep, weight_sweep=family))):
+            page = _cl_page(monkeypatch, tmp_path / name, other)
+            assert "\nReturns by contract weighting\n" not in page, name
+            assert not set(_WG_GRAPH_IDS) & set(_page_elements(page)["ids"]), name
+            snap = self._run(tmp_path / name, page, [
+                *self._choose("flt-cap", 2), ["snap", "s"]])["s"]
+            drawn = {r["id"] for r in snap["reacts"]}
+            assert "perf-cum" in drawn and "weight-fig" not in drawn, name
+        assert dashboard._section_weight_returns(None) == ""
+
+    def test_on_opening_every_bar_is_a_count_of_a_fresh_simulation(self, monkeypatch, tmp_path):
+        sweep = _wr_sweep()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        snap = self._run(tmp_path, page, [["snap", "ready"]])["ready"]
+        # Only this graph is drawn: every other section is as Python drew it
+        assert {r["id"] for r in snap["reacts"]} == {"weight-fig"}
+        lists = [_wr_fresh(sweep, w, *data["primary"]) for w in _WR_ALL]
+        _wr_assert(snap, lists)
+        assert snap["text"]["weight-where"] == _wr_where(data, *data["primary"])
+        assert snap["text"].get("weight-note", "") == ""
+        # Not vacuous: three different sets of bars, with losses, wins and an
+        # empty range among them
+        drawn = [t["y"] for t in _wr_drawn(snap)]
+        assert len({tuple(y) for y in drawn}) == 3
+        assert all(y[0] > 0 and y[1] > 0 and y[4] > 0 and y[3] == 0 for y in drawn)
+        for y in drawn:
+            assert sum(y) == pytest.approx(100, abs=1e-9)
+        assert _last_react(snap, "weight-fig")["layout"] == \
+            _page_elements(page)["charts"]["weight-fig"]["layout"]
+
+    def test_the_counting_rule_is_the_simulation_s_own_count(self):
+        # profit plus stake less slippage is one dollar per contract pair,
+        # at every scenario of every weighting, fees and slippage included
+        sweep = _wr_sweep()
+        walked, chunker = _wg_walk(sweep)
+        chunks, compared = _wg_chunks(chunker), 0
+        for tier, grids in (("on", [chunker.grid, *chunker.weight_grids()]),
+                            ("off", [chunker.off_grid(), *chunker.weight_off_grids()])):
+            for weighting, grid in zip(_WR_ALL, grids, strict=True):
+                for bi, ki, ci, cid in _cl_cells(grid):
+                    trades = _wr_fresh(sweep, weighting, bi, ki, ci, tier)
+                    held = chunks[cid]["list"]
+                    counts = [round(pf + st - slip) for pf, st, slip in zip(
+                        held["pf"], held["st"], held["slip"], strict=True)]
+                    assert counts == [t.n for t in trades], (tier, weighting, bi, ki, ci)
+                    # The stake is shipped whole, never rounded to cents
+                    assert held["st"] == [t.total_cost + t.fees for t in trades]
+                    assert all(t.fees > 0 for t in trades)
+                    assert any(t.slippage < -1 for t in trades)
+                    compared += len(trades)
+        assert walked.weight_names == _WG and compared > 100
+
+    def test_a_large_position_is_counted_to_the_contract(self, monkeypatch, tmp_path):
+        # Each figure of a chunk is a double, so a count can only move by one
+        # once a position nears a quadrillion pairs; a billion is exact here
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        counts = [999_999, 10_000_019, 1_000_000_007]
+
+        def grow(chunk: dict) -> None:
+            """Give the three trades these counts, at prices and fees that are no whole cents."""
+            held = chunk["list"]
+            for i, (n, a, b) in enumerate(zip(counts, (0.0537, 0.2011, 0.2513),
+                                              (0.2003, 0.4007, 0.4519), strict=True)):
+                fees = config.fee_leg_exact(n, a) + config.fee_leg_exact(n, b)
+                cost = n * (a + b)
+                expected = n * (1.0 - a - b) - fees
+                profit = (0 if i == 1 else n) - cost - fees
+                held["pf"][i], held["st"][i], held["slip"][i] = (
+                    profit, cost + fees, profit - expected)
+        snap = self._run(tmp_path, _wr_repacked(page, grow), [["snap", "ready"]])["ready"]
+        kelly = _wr_drawn(snap)[0]
+        # hockey over 200%, basket the loss, oil under 50%
+        assert [row[2] for row in kelly["customdata"]] == [
+            counts[1], counts[2], 0, 0, counts[0]]
+
+    @pytest.mark.parametrize("returns, ranges", [
+        ((0.0, 50.0, 100.0), (1, 2, 3)),
+        ((200.0, -1e-3, 199.999), (4, 0, 3)),
+        # A hair of float noise under an edge is that edge
+        ((49.99999999999999, 99.99999999999999, 199.99999999999997), (2, 3, 4))])
+    def test_a_return_on_an_edge_falls_in_the_higher_range(self, monkeypatch, tmp_path, returns,
+                                                           ranges):
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+
+        def change(chunk: dict) -> None:
+            """Give the page's own chunk these returns."""
+            assert len(chunk["list"]["ret"]) == 3
+            chunk["list"]["ret"] = list(returns)
+        snap = self._run(tmp_path, _wr_repacked(page, change), [["snap", "ready"]])["ready"]
+        trades = [row[1] for row in _wr_drawn(snap)[0]["customdata"]]
+        assert trades == [ranges.count(i) for i in range(5)]
+
+    def test_the_weighting_menu_moves_no_bar_and_every_other_menu_does(self, monkeypatch,
+                                                                       tmp_path):
+        sweep = _wr_sweep()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data, choose = TestFilterPage._data(page), self._choose
+        pb, pk, pc = data["primary"]
+        sports = data["categories"].index("Sports")
+        hockey = data["subcats"].index([sports, "Hockey"])
+        snaps = self._run(tmp_path, page, [
+            ["snap", "ready"], *choose("flt-weight", _WG[0]), ["snap", "equal"],
+            *choose("flt-weight", _WG[1]), ["snap", "sharpe"],
+            *choose("flt-cap", 2), ["snap", "cap"], *choose("flt-k", 0), ["snap", "k"],
+            *choose("flt-tier", "off"), ["snap", "tier"], _tick_tag(hockey), ["settle"],
+            ["snap", "tag"], _tick_tag(hockey), _tick_category(sports), ["settle"],
+            ["snap", "category"], _tick_category(sports), *choose("flt-band", 1),
+            ["snap", "band"]])
+        opened = _wr_drawn(snaps["ready"])
+        for name in ("equal", "sharpe"):
+            assert _wr_drawn(snaps[name]) == opened, name
+            assert snaps[name]["text"]["weight-where"] == snaps["ready"]["text"]["weight-where"]
+        assert (pb, pk, pc) == (0, 1, 1)
+        without = {"tag": ("KXNHLHART",), "category": ("KXNHLHART", "KXNCAAMBGAME")}
+        previous = opened
+        for name, cell, tier in (("cap", (0, 1, 2), "on"), ("k", (0, 0, 2), "on"),
+                                 ("tier", (0, 0, 2), "off"), ("tag", (0, 0, 2), "off"),
+                                 ("category", (0, 0, 2), "off"), ("band", (1, 0, 2), "off")):
+            out = without.get(name, ("nothing",))
+            _wr_assert(snaps[name], [
+                [t for t in _wr_fresh(sweep, w, *cell, tier) if not t.event_ticker.startswith(out)]
+                for w in _WR_ALL])
+            chosen = {"tag": "Sports except Hockey", "category": "Sports excluded"}.get(name)
+            assert snaps[name]["text"]["weight-where"] == _wr_where(data, *cell, tier, chosen)
+            assert _wr_drawn(snaps[name]) != previous, name
+            previous = _wr_drawn(snaps[name])
+
+    @pytest.mark.parametrize("menu", ["rebalance", "catk", "model"])
+    def test_what_the_other_menus_choose_is_not_in_the_graph(self, monkeypatch, tmp_path, menu):
+        # Rebalancing, Per-category k "Yes" and Model based trading "Yes": the
+        # graph keeps the plain runs at the bar's band, k and size cap, and
+        # its caption names that scenario
+        base = {"rebalance": _cl_views_sweep, "catk": lambda: _ck_offering("off"),
+                "model": lambda: _md_offering("off")}[menu]()
+        page = _cl_page(monkeypatch, tmp_path, _wg_onto(base))
+        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
+        steps = {"rebalance": TestRebalanceScript.ON, "catk": self._choose("flt-catk", "yes"),
+                 "model": self._choose("flt-modelon", "yes")}[menu]
+        snap = TestWeightScript._run(tmp_path, page, [
+            ["wait"], *steps, ["wait"], ["settle"], ["snap", "s"]])["s"]
+        assert "perf-cum" in {r["id"] for r in snap["reacts"]}
+        chosen = [int(snap["selects"][f"flt-{name}"]["value"]) for name in ("band", "k", "cap")]
+        tier = snap["selects"]["flt-tier"]["value"]
+        bi, ki, ci = chosen
+        grids = ([data["grid"], *data["grid_weight"]] if tier == "on"
+                 else [data["grid_off"], *data["grid_weight_off"]])
+        for trace, grid in zip(_wr_drawn(snap), grids, strict=True):
+            held = chunks[grid[bi][ki][ci]]["list"]
+            assert sum(row[1] for row in trace["customdata"]) == len(held["pf"]) > 0
+            assert sum(row[2] for row in trace["customdata"]) == round(
+                sum(held["pf"]) + sum(held["st"]) - sum(held["slip"]))
+        assert snap["text"]["weight-where"] == _wr_where(data, bi, ki, ci, tier)
+
+    def test_the_latest_choice_wins_whatever_order_the_files_arrive_in(self, monkeypatch,
+                                                                       tmp_path):
+        sweep = _wr_sweep()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        # With no size cap: k 0.60 and then the tier floors off, each
+        # weighting's file of either held back
+        before, cell = (0, 1, 2), (0, 0, 2)
+        held = [[_chunk_src(page, data[key][wi][0][0][2]) for wi in (0, 1)]
+                for key in ("grid_weight", "grid_weight_off")]
+        assert len({*held[0], *held[1]}) == 4
+        snaps = self._run(tmp_path, page, [
+            *self._choose("flt-cap", 2), ["snap", "before"], *self._choose("flt-k", 0),
+            *self._choose("flt-tier", "off"),
+            ["snap", "waiting"], ["resolve_file", held[1][0]], ["snap", "half"],
+            ["resolve_file", held[1][1]], ["snap", "second"],
+            ["resolve_file", held[0][0]], ["resolve_file", held[0][1]], ["snap", "late"]],
+            files_deferred=(*held[0], *held[1]))
+        # Until every file is in, the graph keeps the scenario its caption names
+        for name in ("waiting", "half"):
+            assert "weight-fig" not in {r["id"] for r in snaps[name]["reacts"]}, name
+            assert snaps[name]["text"]["weight-where"] == _wr_where(data, *before), name
+        _wr_assert(snaps["second"], [_wr_fresh(sweep, w, *cell, "off") for w in _WR_ALL])
+        assert _wr_drawn(snaps["second"]) != _wr_drawn(snaps["before"])
+        # The first choice's files, arriving after it, change nothing
+        assert snaps["late"]["reacts"] == []
+        for name in ("second", "late"):
+            assert snaps[name]["text"]["weight-where"] == _wr_where(
+                data, *cell, "off"), name
+
+    @pytest.mark.parametrize("late", [False, True])
+    def test_a_file_that_cannot_load_leaves_no_bar_and_says_why(self, monkeypatch, tmp_path,
+                                                                late):
+        # At once, and after a later choice was drawn (when it says nothing)
+        sweep = _wr_sweep()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        cell = (0, 0, 1)
+        gone = _chunk_src(page, data["grid_weight"][0][0][0][1])
+        steps = [["snap", "ready"], *self._choose("flt-k", 0)]
+        if late:
+            steps += self._choose("flt-tier", "off")
+        snaps = self._run(tmp_path, page, [
+            *steps, ["snap", "before"], ["reject_file", gone], ["snap", "failed"],
+            *self._choose("flt-tier", "on"), ["resolve_file", gone], ["snap", "again"]]
+            if late else [
+            *steps, ["reject_file", gone], ["snap", "failed"],
+            # The next redraw of that scenario tries the file again
+            _tick_category(0), _tick_category(0), ["resolve_file", gone], ["snap", "again"]],
+            files_deferred=(gone,))
+        failed = snaps["failed"]
+        if late:
+            assert failed["reacts"] == []
+            assert failed["text"].get("weight-note", "") == ""
+            assert failed["text"]["weight-where"] == _wr_where(data, *cell, "off")
+        else:
+            _wr_blank(failed)
+            assert failed["text"]["weight-note"] == (
+                "This graph could not be drawn: Error: "
+                + data["text"]["sidecar_missing"].format(file=gone))
+            assert failed["text"]["weight-where"] == _wr_where(data, *cell)
+        again = snaps["again"]
+        _wr_assert(again, [_wr_fresh(sweep, w, *cell) for w in _WR_ALL])
+        assert again["text"].get("weight-note", "") == ""
+
+    @pytest.mark.parametrize("width, angle", [(327, -90), (1152, 0)])
+    def test_the_labels_stand_upright_where_the_bars_are_narrow(self, monkeypatch, tmp_path,
+                                                                width, angle):
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        snap = self._run(tmp_path, page, [["snap", "ready"]], setup_js=(
+            f"document.getElementById('weight-fig').clientWidth = {width};"))["ready"]
+        for trace in _wr_drawn(snap):
+            assert (trace["textangle"], trace["constraintext"]) == (angle, "none")
+
+    @pytest.mark.parametrize("width, shown", [(327, True), (327, False), (1152, True)])
+    def test_upright_labels_have_room_under_the_legend(self, monkeypatch, tmp_path, width, shown):
+        # An upright label is longer than the gap Plotly leaves over the
+        # tallest bar, and the legend stands right above: the axis then ends a
+        # fifth over that bar, and stays as Python drew it everywhere else
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        steps = [] if shown else [_tick_category(""), ["settle"]]
+        # The axis as Plotly leaves it once it has drawn the empty chart
+        snap = self._run(tmp_path, page, [*steps, ["snap", "s"]], setup_js=(
+            "(function() { var gd = document.getElementById('weight-fig');"
+            f" gd.clientWidth = {width}; gd.layout.yaxis.autorange = true;"
+            " gd.layout.yaxis.range = [0, 4]; })();"))["s"]
+        axis = _last_react(snap, "weight-fig")["layout"]["yaxis"]
+        plain = {**_page_elements(page)["charts"]["weight-fig"]["layout"]["yaxis"],
+                 "autorange": True, "range": [0, 4]}
+        if width == 327 and shown:
+            tallest = max(max(trace["y"]) for trace in _wr_drawn(snap))
+            assert axis == {**plain, "autorange": False,
+                            "range": [0, pytest.approx(1.19 * tallest)]}
+        else:
+            assert axis == plain
+
+    def test_without_the_chart_library_the_caption_and_the_line_are_written(self, monkeypatch,
+                                                                            tmp_path):
+        # Plotly's script could not be downloaded: no chart of the page was
+        # drawn, so none has any data to read a weighting's name from
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        data = TestFilterPage._data(page)
+        snaps = self._run(tmp_path, page, [
+            ["snap", "ready"], _tick_category(""), ["settle"], ["snap", "none"]], setup_js=(
+            "delete window.Plotly; ['data', 'layout'].forEach(function(name) {"
+            " delete document.getElementById('weight-fig')[name]; });"))
+        for name, selection, note in (
+                ("ready", None, ""),
+                ("none", "every category excluded",
+                 "No trades to count at Kelly, Equal risk, Maximum Sharpe.")):
+            assert snaps[name]["reacts"] == [], name
+            assert snaps[name]["text"]["weight-where"] == _wr_where(
+                data, *data["primary"], selection=selection), name
+            assert snaps[name]["text"].get("weight-note", "") == note, name
+
+    def test_ticks_that_leave_no_trade_draw_no_bar_and_say_so(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        data = TestFilterPage._data(page)
+        snap = self._run(tmp_path, page, [_tick_category(""), ["settle"], ["snap", "s"]])["s"]
+        _wr_blank(snap)
+        assert "NaN" not in json.dumps(_last_react(snap, "weight-fig"))
+        assert snap["text"]["weight-note"] == (
+            "No trades to count at Kelly, Equal risk, Maximum Sharpe.")
+        assert snap["text"]["weight-where"] == _wr_where(
+            data, *data["primary"], selection="every category excluded")
+
+    def test_a_weighting_with_no_result_draws_no_bar_never_kelly_s(self, monkeypatch, tmp_path):
+        # Equal risk has no result at the scenario shown; Maximum Sharpe's
+        # bought nothing there. Each has a line of its own beneath the bars
+        sweep = _wr_sweep()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        cell = tuple(TestFilterPage._data(page)["primary"])
+
+        def drop(changed: dict) -> None:
+            """Take equal risk's result away from the base block."""
+            changed["grid_weight"][0][cell[0]][cell[1]][cell[2]] = None
+        page = _cl_repacked(page, drop)
+        data = TestFilterPage._data(page)
+        src = _chunk_src(page, data["grid_weight"][1][cell[0]][cell[1]][cell[2]])
+        empty = json.dumps({"list": {**{name: [] for name in ("pf", "st", "slip", "ret")},
+                                     "views": {}}})
+        snap = self._run(tmp_path, page, [["snap", "ready"]],
+                         setup_js=f"__SIDECARS[{json.dumps(src)}] = {empty};")["ready"]
+        _wr_assert(snap, [_wr_fresh(sweep, config.WEIGHTING_KELLY, *cell), [], []])
+        assert snap["text"]["weight-note"] == (
+            "Not simulated at this setting: Equal risk. No trades to count at Maximum Sharpe.")
+
+    def test_the_figures_of_the_last_24_chunks_used_are_kept(self, monkeypatch, tmp_path):
+        # Every scenario in turn, at Kelly with no drawn chunk kept, going back
+        # to the first one after each: more chunks than are kept, so those of
+        # the second scenario, not used since, are read again at the end and
+        # the first one's, loaded before them, never are
+        page = _cl_page(monkeypatch, tmp_path, _wr_sweep())
+        data = TestFilterPage._data(page)
+        cells = [cell[:3] for cell in _cl_cells(data["grid"])]
+        order = [(tier, *cell) for tier in ("on", "off") for cell in cells]
+        first, second = order[:2]
+        order = [scenario for other in order[1:] for scenario in (first, other)] + [first, second]
+
+        def ids(tier: str, b: int, k: int, c: int) -> list[int]:
+            """The chunks the graph reads at a scenario, one per weighting."""
+            grids = ([data["grid"], *data["grid_weight"]] if tier == "on"
+                     else [data["grid_off"], *data["grid_weight_off"]])
+            return [grid[b][k][c] for grid in grids]
+        steps = [["snap", "ready"]]
+        for i, (tier, b, k, c) in enumerate(order):
+            steps += [["set", "flt-tier", tier], ["set", "flt-band", str(b)],
+                      ["set", "flt-k", str(k)], ["set", "flt-cap", str(c)], ["fire", "flt-cap"],
+                      ["settle"], ["snap", str(i)]]
+        snaps = self._run(tmp_path, page, steps, keep=0)
+        loaded = _cl_new_files(snaps, ["ready", *(str(i) for i in range(len(order)))])
+        kept = [cid for cid in dict.fromkeys(ids("on", *data["primary"]))]
+        evicted = 0
+        for i, scenario in enumerate(order):
+            want = ids(*scenario)
+            new = [cid for cid in dict.fromkeys(want[1:]) if cid not in kept and cid != want[0]]
+            # Kelly's own chunk is read by the redraw of the sections, once
+            files = [src for cid in dict.fromkeys([want[0], *new]) for src in _cl_shown(page, cid)]
+            assert sorted(loaded[str(i)]) == sorted(files), (i, scenario)
+            for cid in want:
+                if cid in kept:
+                    kept.remove(cid)
+                kept.append(cid)
+            evicted += max(0, len(kept) - 24)
+            kept = kept[-24:]
+        assert evicted > 0
+        again = loaded[str(len(order) - 1)]
+        assert {src for cid in ids(*second) for src in _cl_shown(page, cid)} == set(again)
 
 
 class TestSoldTradeRow:

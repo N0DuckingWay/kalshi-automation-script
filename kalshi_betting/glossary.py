@@ -262,6 +262,13 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Sizes each bet for the fastest long-run growth if the chance of paying is "
      "right; the size cap can hold it smaller.",
      _BACKTEST),
+    ("Contract weighting",
+     "The rule that splits the account's money among the pairs. Kelly bets more where "
+     "the edge is bigger. Equal risk gives every pair the same expected swing. Maximum "
+     "Sharpe bets a pair's expected return divided by its risk.",
+     "Shows how the same pairs would have done with other bet sizes. Live runs always "
+     "size by Kelly.",
+     _BACKTEST),
     ("Size cap",
      "The most of the portfolio value one new trade may stake, whatever the Kelly "
      "fraction says.",
@@ -537,15 +544,16 @@ _KEY_SUFFIX = " (models)"
 
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
-# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's sixteen
-# controls (fourteen selects and two check-box menus) wrap onto rows of about
-# 35px, with a summary paragraph under them. On a test page in a browser,
-# with the red note empty, the bar stands about 175px tall in a window
-# 1280px wide and about 210px at 1024px, and 220px clears both; at 800px it
-# stands 254px to 278px, mostly its summary wrapping onto more lines, so in
-# a window that narrow the heading lands partly under the bar. A grey or red
-# note on the bar adds lines at any width. A page with no sticky bar just
-# scrolls the heading a little below the top
+# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's seventeen
+# controls (fifteen selects and two check-box menus) wrap onto rows of about
+# 35px, with a summary paragraph under them. On a test page in a browser, as
+# it opens and with the red note empty, the bar stands about 165px tall in a
+# window 1280px wide and about 200px at 1024px, and 220px clears both; at
+# 800px it stands about 250px, so in a window that narrow the heading lands
+# partly under the bar. A grey or red note on the bar adds lines at any
+# width: with the note at another weighting or closing choice it stands
+# about 200px to 220px at 1280px, and about 230px to 250px at 1024px. A page
+# with no sticky bar just scrolls the heading a little below the top
 _SCROLL_MARGIN = "scroll-margin-top:220px;"
 _HEAD_STYLE = ("margin:40px 0 0 0; padding:0 0 8px 0; border-bottom:2px solid #E0E0E0; "
                "font-size:22px; font-weight:700; color:#212121; font-family:sans-serif; "

@@ -7,10 +7,13 @@ Purpose:
     Generates an interactive HTML performance dashboard from the results of a
     backtest run: one page, plus the folder of chunk files beside it that the
     page's filter bar loads other scenarios from. Assembles nine sections,
-    and up to three more, as the run was asked for them (per-category k, the
-    pair rankings, K by days) — portfolio
+    and up to four more, as the run was asked for them (the returns by
+    contract weighting, per-category k, the pair rankings, K by days) —
+    portfolio
     performance (equity curve, Sharpe, drawdown, and the selection's
-    empirical k-hat and k-hat − k), returns decomposition (by month,
+    empirical k-hat and k-hat − k), how contracts turned out under each
+    weighting, side by side (when the run worked out the weightings besides
+    Kelly: _section_weight_returns), returns decomposition (by month,
     category, entry price), calibration analysis (the time-series entry mid spread —
     the later market's midpoint minus the earlier one's, a midpoint being
     halfway between a market's YES ask and its YES bid — against the rate
@@ -48,14 +51,15 @@ Purpose:
     the size cap and rebalancing chosen, below), Per-category k ("No":
     every scenario at the one k the k select chooses; "Yes", on a page that
     can show it: the run's per-category k runs, below), Spread band, Tier
-    floors, k, Size cap, Skip if closing
-    within, Rebalance, Min. price movement, Rebalance until, Sell, Min. days
-    to maturity, Exclude categories, Exclude tags — re-scopes every
+    floors, k, Size cap, Weighting, Skip if closing within, Rebalance, Min.
+    price movement, Rebalance until, Sell, Min. days to maturity, Exclude
+    categories, Exclude tags — re-scopes every
     trade-derived section (performance, decomposition, calibration,
     diagnostics, risk, the benchmark's strategy row) to the run at another
     spread band, with the deadline-gap tier floors on (the run as simulated)
     or off (the band sweep's tier-floors-off run of that band), interval
-    discount k and per-trade size cap, at another "Skip if closing within"
+    discount k and per-trade size cap, at another weighting (the rule for how
+    much of the account each pair gets), at another "Skip if closing within"
     choice, with or without rebalancing the pairs
     the run still holds, holding every position to its pay-out or selling it at
     a share of its potential profit (no nearer to maturity than a number of
@@ -199,7 +203,7 @@ Purpose:
     choices ("close", "close_own") and each choice's chunk ids per scenario
     ("grid_close" and its tier-floors-off twin, with "close_state" and the
     words the script needs, "close_text"). The bar's "Skip if closing
-    within" select, right after Size cap, picks one: the run's own choice
+    within" select, right after Weighting, picks one: the run's own choice
     (marked primary) or another, whose chunk at the scenario on screen is
     read from that choice's own grid, never from another choice's or the
     main grid (a choice that trades the very list another scenario does
@@ -216,6 +220,33 @@ Purpose:
     option is shut and says it is not available. A page whose run worked
     out no other choice (or none the page could read) offers the run's own
     alone, shut, with a grey note saying why.
+
+    The other weightings (BacktestSweep.weight_sweep, a lazy
+    backtester.WeightSweep: the run's own pairs sized by equal risk or by
+    maximum Sharpe instead of Kelly) are worked out in the same phase, after
+    the last of those choices. To the walk a weighting is one more such
+    choice, named by a word of config.WEIGHTING_CHOICES instead of a number
+    of days (_with_weight): it reaches the same scenarios, packs and shares
+    chunks the same way, and costs itself alone when it fails. The base
+    block carries the weightings ("weight"), each one's chunk ids per
+    scenario ("grid_weight" and its tier-floors-off twin), whether any has
+    results ("weight_shown") and the words the script needs ("weight_text").
+    The bar's Weighting select, right after Size cap, opens on Kelly (the
+    page as rendered) and picks one, whose chunk is read from that
+    weighting's own grid alone: a scenario it has none for reads as not
+    simulated, never as Kelly's. Those runs neither rebalance nor sell and
+    hold the run's own "Skip if closing within" choice, so at a weighting
+    other than Kelly those selects are shut, keeping their values, and a
+    grey note says so; the Scenario Explorer, the k-hat section and cards
+    and the Interval Discount section always show Kelly's. Live runs size by
+    Kelly alone, so the bar tells the Trading tab nothing there. A page
+    whose run worked out no other weighting (or none the page could read)
+    offers Kelly alone, shut, with a grey note saying why. A page that shows
+    one also has the "Returns by contract weighting" graph
+    (_section_weight_returns), right after the performance section: every
+    weighting at the scenario on screen, whichever the select names. The
+    script counts its bars itself, from the profit, stake and slippage each
+    weighting's chunk carries per trade, so no second count is shipped.
 
     Per-category k (BacktestSweep.category_k, a backtester.CategoryKResults)
     sizes, adds to and trims each time-series pair at the k measured on its
@@ -443,9 +474,10 @@ Purpose:
 Dependencies:
     Imports log_step (each step's time, peak memory and free disk space in
     the log) from step_log.py, and WorkerSlots (the worker processes the
-    Rebalance, "Skip if closing within" and Sell menus are simulated in)
-    from parallel.py. Imports KeptWork (the folder that keeps finished cells,
-    for a build that stops to be taken up again) from resume.py.
+    Rebalance, "Skip if closing within" and Sell menus and the other
+    weightings are simulated in) from parallel.py. Imports KeptWork (the
+    folder that keeps finished cells, for a build that stops to be taken up
+    again) from resume.py.
     Imports PAGE_BACKTEST, terms_link_html and terms_section_html from
     glossary.py (the Terms link and section), BacktestSweep, BacktestTrade, CorpusProvenance (historical.py's,
     re-exported by backtester.py), IntervalCalibration, OutcomeLabelCoverage
@@ -481,7 +513,8 @@ Dependencies:
     a backtester.SameMove for a minimum price movement that repeats another
     run, and whose maturity_grid a backtester.SameMaturity for a "Rebalance
     until" choice that does) and close_sweep (a backtester.CloseSweep, whose
-    sweep() builds one choice's lazy CapSweep) and category_k (a
+    sweep() builds one choice's lazy CapSweep), weight_sweep (a
+    backtester.WeightSweep, the same for one weighting) and category_k (a
     backtester.CategoryKResults: its runs, size_cap and the digest of its
     table for the runs' chunks; for the Per-category k Table section also
     the table itself, the candidate counts (candidates, table_candidates,
@@ -678,7 +711,8 @@ Notes:
     method), their "Rebalance until" choices (maturity_cell, to the
     visitors with a `maturity` method), their other waits after a trade
     (wait_cell, to the visitors with a `wait` method) and, last, each other
-    "Skip if closing within" choice in turn (_GridSource.close_sweeps, to the
+    "Skip if closing within" choice and then each other weighting in turn
+    (_GridSource.close_sweeps, to the
     visitors with a `close` method: the chunk visitor) — by
     visitors that keep only what they
     build (the Sell select's cells are not walked: _build_sell_grid simulates
@@ -716,8 +750,8 @@ Notes:
     WARNING, the header saying so, the tier-on cap axis kept); an Add to
     held pairs cell that cannot be simulated costs only that choice (one
     WARNING, the select shut with a note, every other chunk kept), and so
-    does a "Skip if closing within" choice whose results cannot be read or
-    simulated (one WARNING naming it, every other chunk kept), and a Sell
+    does a "Skip if closing within" choice or a weighting whose results
+    cannot be read or simulated (one WARNING naming it, every other chunk kept), and a Sell
     band whose simulations fail (one WARNING naming the band,
     its cells shown as never simulated) or a Sell build that cannot run at
     all (one WARNING, the select shut); a chunk that
@@ -937,6 +971,11 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TRADING_DAYS_PER_YEAR,
     TRADING_QUERY_MAX_BYTES,
+    WEIGHTING_DEFAULT,
+    WEIGHTING_EQUAL_RISK,
+    WEIGHTING_KELLY,
+    WEIGHTING_LABELS,
+    WEIGHTING_MAX_SHARPE,
     KByDays,
     KCell,
     KTable,
@@ -2150,6 +2189,91 @@ def _section_performance(
         + kpis
         + _fig_html(fig, div_id="perf-cum")
         + _fig_html(fig2, height=280, div_id="perf-dd")
+    )
+
+
+# ─── How contracts turned out under each weighting ──────────────────────────
+
+# The "Returns by contract weighting" graph. A trade's return is its profit
+# over what it paid (its contracts and their fees), in percent. _WEIGHT_EDGES
+# are the returns where one range ends and the next begins, a return on an
+# edge being in the higher range (the base block's "weight_edges", which the
+# page's script counts by), and _WEIGHT_BARS names the ranges in order.
+# "Loss" needs one bar: with no selling or rebalancing, a losing pair loses
+# its whole stake.
+_WEIGHT_EDGES = (0, 50, 100, 200)
+_WEIGHT_BARS = ("Loss", "0–50%", "50–100%", "100–200%", "Over 200%")
+# One colour per weighting, told apart by colour-blind readers too, and
+# neither green nor red, which mean profit and loss on this page
+_WEIGHT_COLORS = {WEIGHTING_KELLY: _COLORS["strategy"],
+                  WEIGHTING_EQUAL_RISK: "#EF6C00", WEIGHTING_MAX_SHARPE: "#8E24AA"}
+_WEIGHT_GRAPH_TITLE = "Returns by contract weighting"
+_WEIGHT_GRAPH_LINE = (
+    "Each bar is the share of that weighting's contracts. Rebalancing, selling and the other "
+    "closing choices are not in this graph. A losing pair loses everything paid for it.")
+_WEIGHT_GRAPH_HOVER = ("%{fullData.name}, %{x}<br>%{y:.1f}% of its contracts"
+                       "<br>%{customdata[0]:.1f}% of its money"
+                       "<br>Trades: %{customdata[1]:,}"
+                       "<br>Contract pairs: %{customdata[2]:,}<extra></extra>")
+# The graph's caption (with "where_kept" in its place while the Exclude menus
+# leave something out) and the line beneath it: the weightings with no result
+# at the scenario shown, those with no contract to count there, and why the
+# graph could not be drawn. In the base block's "weight_graph", with the
+# weightings' names, for the page's script to fill
+_WEIGHT_GRAPH_TEXT = {
+    "where": "Shown: {scenario}.",
+    "where_kept": "Shown: {scenario}, with {selection}.",
+    "missing": "Not simulated at this setting: {names}.",
+    "none": "No trades to count at {names}.",
+    "failed": "This graph could not be drawn: {reason}",
+}
+
+
+def _section_weight_returns(filter_data: dict | None) -> str:
+    """
+    Build the "Returns by contract weighting" section: how contracts turned out under each weighting.
+
+    Grouped bars: for each range of returns (_WEIGHT_BARS), one bar per
+    weighting, Kelly's first, as tall as the share of that weighting's
+    contract pairs whose return fell in the range. Shares of contracts, not
+    of trades: a pair's percentage return is the same at any size, so
+    counting trades would draw nearly the same bars three times.
+
+    The section is written empty. The page's script (_FILTER_JS's
+    renderWeights) counts the bars from the chunk of each weighting at the
+    scenario on screen, once the page is ready and again after every choice
+    on the filter bar, and writes the caption (id "weight-where") and the
+    line beneath the bars (id "weight-note") with them.
+
+    Args:
+        filter_data (dict | None): The filter bar's base block
+            (_filter_payload), or None for a page without the bar.
+
+    Returns:
+        str: The section's HTML, or "" on a page that shows no weighting
+            besides Kelly's (no "weight_shown" in the base block, or no bar).
+    """
+    if filter_data is None or not filter_data.get("weight_shown"):
+        return ""
+    blank = [None] * len(_WEIGHT_BARS)
+    fig = go.Figure([
+        go.Bar(x=list(_WEIGHT_BARS), y=blank, name=WEIGHTING_LABELS[name],
+               marker={"color": _WEIGHT_COLORS[name]}, textposition="outside",
+               # Labels at their full size, never shrunk to a narrow bar's
+               # width: the script turns them upright on a phone instead
+               constraintext="none", cliponaxis=False, hovertemplate=_WEIGHT_GRAPH_HOVER)
+        for name in (WEIGHTING_KELLY, *filter_data["weight"])])
+    fig.update_layout(barmode="group", bargap=0.2, bargroupgap=0.06,
+                      xaxis_title="Return on what the pair cost",
+                      yaxis={"title": "Share of contracts", "ticksuffix": "%",
+                             "rangemode": "tozero"})
+    line = '<p{id} style="font-family:sans-serif;font-size:13px;color:#616161;">{text}</p>'
+    return (
+        _SECTION_STYLE.format(title=_WEIGHT_GRAPH_TITLE)
+        + line.format(id="", text=html.escape(_WEIGHT_GRAPH_LINE, quote=False))
+        + line.format(id=' id="weight-where"', text="")
+        + _fig_html(fig, height=380, div_id="weight-fig")
+        + line.format(id=' id="weight-note"', text="")
     )
 
 
@@ -8810,10 +8934,10 @@ _CATK_TITLE = (
     "at the k measured for its own Kalshi category and mid-spread band, read each day from "
     f"a table built only from candidates settled before it. Those runs used spread band "
     f"{_CATK_BAND} with the tier floors off, Skip if closing within off, no selling, any "
-    "price movement, nothing excluded, one size cap and one wait after a trade, so Yes holds "
-    "those menus at those values and the k select where it stands; Rebalance and Rebalance until pick among the "
-    "runs. No sizes every pair at the one k the k select chooses. From the live dashboard, "
-    "the Trading tab follows the choice: Yes proposes this backtest's table.")
+    "price movement, nothing excluded, Weighting at Kelly, one size cap and one wait after a "
+    "trade, so Yes holds those menus at those values and the k select where it stands; "
+    "Rebalance and Rebalance until pick among the runs. No sizes every pair at the one k the "
+    "k select chooses. From the live dashboard, the Trading tab follows the choice: Yes proposes this backtest's table.")
 # Why a page does not offer "Yes", by _catk_why's key: the grey note beside the
 # menu (_CATK_NOT_OFFERED) names the first that applies
 _CATK_WHY = {
@@ -8854,9 +8978,9 @@ _MODEL_TITLE = (
     "Yes shows a trained model's replay: each pair is bought, added to and sold down at the "
     "model's forecast that it pays, in place of k. The Model menu picks the model. The "
     f"replays cover all pairs: spread band {_MODEL_BAND} with the tier floors off, Skip if "
-    "closing within off and no selling, whatever Model rules says on the Trading tab. They "
-    "kept your saved minimum price movement and wait after a trade, so Yes holds those menus "
-    "at those values and shuts k and "
+    "closing within off, no selling and Weighting at Kelly, whatever Model rules says on the "
+    "Trading tab. They kept your saved minimum price movement and wait after a trade, so Yes "
+    "holds those menus at those values and shuts k and "
     "Per-category k; the size cap, Rebalance, Rebalance until and the exclusions stay "
     "yours to pick. No shows the scenarios the other menus pick.")
 _MODEL_SELECT_TITLE = (
@@ -9349,7 +9473,7 @@ _SIDECAR_MISSING = ("its file {file} could not be loaded: reload the page, since
                     f"{DASHBOARD_FILES_DIRNAME} beside the page")
 _SIDECAR_EMPTY = "its file {file} held no data"
 
-# The filter bar's "Skip if closing within" select, right after Size cap: the
+# The filter bar's "Skip if closing within" select, right after Weighting: the
 # setting's name as the bar's label (written out in _filter_bar_html, where
 # the Trading tab's test reads the labels), the summary line and the red note
 # name it; its hover text, the rule on every page (_CLOSE_TITLE) and, on a
@@ -9483,6 +9607,63 @@ def _close_own_option(value) -> tuple[str, str]:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return str(value), _close_option(value)
     return "", "not recorded"
+
+
+# The filter bar's Weighting select, right after Size cap (its label is
+# written out in _filter_bar_html, where the Trading tab's test reads the
+# labels): the rule for how much of the account each pair gets, Kelly (the
+# page as rendered) or one of the other weightings the run worked out. The
+# words an option whose weighting the page has no results for adds; the grey
+# note beside the select when the page shows no other weighting, by whether
+# the run worked them out at all ("unavailable") or not ("not simulated");
+# the grey note the page's script shows there at a weighting other than
+# Kelly, and the one it shows at another "Skip if closing within" choice,
+# which shuts the select; the red note that says why the Trading tab does
+# not follow a weighting other than Kelly, and the one there after a proposal
+# of that tab's that could not be drawn, which says what a choice will send
+_WEIGHT_OPTION_UNAVAILABLE = " (no results)"
+_WEIGHT_NOTES = {
+    "not simulated": "(the other weightings were not simulated in this backtest)",
+    "unavailable": "(this page has no results for the other weightings; see the log)",
+}
+_WEIGHT_OTHER_NOTE = (
+    "The results at this weighting have no rebalancing and no selling, and use this run's own "
+    "closing choice, so those menus are shut. The Scenario Explorer, the k̂ sections and the "
+    "Interval Discount section stay on Kelly, and in the Kelly chart the dots leave the line "
+    "because trades were not sized by Kelly.")
+_WEIGHT_SHUT_NOTE = ("Weighting is shut at this closing choice, whose results are all sized by "
+                     "Kelly.")
+_WEIGHT_SYNC = "Live runs always size by Kelly, so the Trading tab keeps the settings it had."
+_WEIGHT_UNSHOWN = ("The bar could not show the Trading tab's proposal, so it still shows the "
+                   "scenario before it. Nothing is sent at this weighting. Once Weighting is on "
+                   "Kelly, the next choice on the bar, made here or there, proposes the settings "
+                   "the bar shows.")
+
+
+def _weight_text(weightings: list[str]) -> dict:
+    """
+    The words the page's script needs for the weightings besides Kelly.
+
+    _filter_payload ships them as the base block's "weight_text", and only
+    on a page whose run worked out the other weightings.
+
+    Args:
+        weightings (list[str]): The other weightings, words of
+            config.WEIGHTING_CHOICES, in the base block's "weight" order.
+
+    Returns:
+        dict: "note" (_WEIGHT_OTHER_NOTE, the grey note at a weighting other
+            than Kelly), "sync" (_WEIGHT_SYNC, the red note there), "shut"
+            (_WEIGHT_SHUT_NOTE, the grey note at another "Skip if closing
+            within" choice), "unshown" (_WEIGHT_UNSHOWN, the red note in
+            place of "sync" after a proposal that could not be drawn, until
+            another one or a choice told) and "phrases" (what a
+            scenario's summary phrase gains at each weighting, e.g.
+            ", weighted by Equal risk", in "weight" order).
+    """
+    return {"note": _WEIGHT_OTHER_NOTE, "sync": _WEIGHT_SYNC, "shut": _WEIGHT_SHUT_NOTE,
+            "unshown": _WEIGHT_UNSHOWN,
+            "phrases": [f", weighted by {WEIGHTING_LABELS[name]}" for name in weightings]}
 
 # What the filter bar reaches beyond the seven sections it re-scopes whole,
 # said once, for the bar's summary line and its tests: the interval-discount
@@ -9859,7 +10040,8 @@ _SYNC_BLOCKED_TEXT = {
 # it keeps these. "sync_unshown" goes first when the proposal could not be
 # drawn (a chunk file that cannot be loaded): the bar still shows the
 # scenario before it, and the reader's next choice proposes the settings
-# the bar shows
+# the bar shows (at a weighting other than Kelly only once Weighting is on
+# Kelly, so _WEIGHT_UNSHOWN, which says that, is shown in its place)
 _SYNC_APPLY_TEXT = {
     "sync_not_here": ("The bar cannot show all of the Trading tab's proposal: {items}. A "
                       "choice on the bar changes only the settings chosen, so the Trading "
@@ -10321,7 +10503,9 @@ class _GridSource:
             checkpoint), each listed even when its results could not be
             read, so the page can name it. Empty when the run carried no such
             family, or one that holds no choice, does not fit this grid or
-            cannot be read (_with_close).
+            cannot be read (_with_close). The walk reads the other
+            weightings beside these choices, so the word "choice" below and
+            in the walk means one of either kind.
         close_own (int | None): The run's own choice (CloseSweep.own_days, 0
             for off), whose results are the grid's main ones; None without
             close_days.
@@ -10330,7 +10514,8 @@ class _GridSource:
             could be built, less any the walk could not read to the end.
         close_sweeps (dict): (choice, tier floors off) -> the
             backtester.CapSweep that choice's cells come from at the grid's
-            caps (CloseSweep.sweep), simulated as the walk reads them: the
+            caps (CloseSweep.sweep, or WeightSweep.sweep for a weighting,
+            whose key is its word), simulated as the walk reads them: the
             tier-on one for every attached choice and, when the grid has the
             tier-floors-off view, the tier-off one too (read at the binding
             bands only). Empty without an attached choice.
@@ -10361,6 +10546,18 @@ class _GridSource:
             the view.
         close_family: The backtester.CloseSweep behind close_sweeps, the
             same way.
+        weight_names (tuple[str, ...]): The weightings besides Kelly the run
+            carries (backtester.WeightSweep.weightings, words of
+            config.WEIGHTING_CHOICES: the rule for how much of the account a
+            pair gets before the size cap), in the family's order, each
+            listed even when its results could not be read. The walk reads
+            each as one more choice after close_attached's. Empty when the
+            run carried no such family, or one that holds none, does not fit
+            this grid or cannot be read (_with_weight).
+        weight_attached (tuple[str, ...]): The weightings of weight_names
+            whose results the walk reads, as close_attached is of close_days.
+        weight_family: The backtester.WeightSweep behind their entries of
+            close_sweeps, for the worker processes.
     """
     bands: tuple
     ks: tuple
@@ -10400,6 +10597,9 @@ class _GridSource:
     models: object | None = None
     rebalance_family: object | None = None
     close_family: object | None = None
+    weight_names: tuple[str, ...] = ()
+    weight_attached: tuple[str, ...] = ()
+    weight_family: object | None = None
 
 
 def _primary_calibration(sweep: BacktestSweep | None) -> IntervalCalibration | None:
@@ -10917,18 +11117,86 @@ def _with_sell(source: "_GridSource", sweep: BacktestSweep | None) -> "_GridSour
         source.off_fallback(), **fields))
 
 
-def _close_choice_text(days: int) -> str:
+def _close_choice_text(days: int | str) -> str:
     """
-    Name one "Skip if closing within" choice in a log line.
+    Name one "Skip if closing within" choice, or one weighting, in a log line.
 
     Args:
-        days (int): The choice in whole days, 0 for off.
+        days (int | str): The choice in whole days, 0 for off; or a
+            weighting's word (config.WEIGHTING_CHOICES).
 
     Returns:
         str: '"Skip if closing within" off', or e.g. '"Skip if closing
-            within" 3 days' (backtester's wording of a choice).
+            within" 3 days' (backtester's wording of a choice), or "the
+            Equal risk weighting".
     """
+    if isinstance(days, str):
+        # config's own words for a weighting, as every report names it
+        return f"the {WEIGHTING_LABELS[days]} weighting"
     return f'"Skip if closing within" {_close_choice_label(days)}'
+
+
+def _binding_bands(source: "_GridSource") -> set | None:
+    """
+    The bands a tier floor binds at, where a choice's tier-floors-off cells are read.
+
+    Args:
+        source (_GridSource): The grid.
+
+    Returns:
+        set | None: Those bands; None when the grid has no tier-floors-off view.
+    """
+    return (None if source.tier_binds is None else
+            {band for band, own in zip(source.bands, source.tier_binds, strict=True) if own})
+
+
+def _choice_sweeps(source: "_GridSource", family, choices: tuple, *, skip: frozenset,
+                   named: Callable) -> tuple[tuple, dict, frozenset]:
+    """
+    Build the lazy sweeps the walk reads each of a family's choices from.
+
+    Shared by the other "Skip if closing within" choices (_with_close) and
+    the other weightings (_with_weight), whose families have the same
+    sweep(). One WARNING names each choice whose sweeps cannot be built or
+    whose entry events cannot be read; it is left out, its events with it.
+
+    Args:
+        source (_GridSource): The grid the family fits.
+        family (CloseSweep | WeightSweep): The family.
+        choices (tuple): Its choices, in the order the walk reads them.
+        skip (frozenset): Keyword-only. Choices to leave out untried.
+        named (Callable): Keyword-only. A choice -> its name in the WARNING.
+
+    Returns:
+        tuple[tuple, dict, frozenset]: The choices that could be built, their
+            sweeps by (choice, tier floors off), and the grid's events with
+            each of those choices' own.
+    """
+    has_off = source.tier_binds is not None
+    sweeps: dict = {}
+    events = set(source.events)
+    attached = []
+    for choice in choices:
+        if choice in skip:
+            continue
+        try:
+            # The choice's lazy sweeps at exactly the grid's caps: nothing is
+            # simulated until the walk reads a cell
+            built = {(choice, False): family.sweep(choice, caps=source.caps)}
+            if has_off:
+                built[(choice, True)] = family.sweep(choice, tier_floors=False,
+                                                     caps=source.caps)
+            # Every entry's event, as the simulations file their trades, so
+            # the bar lists a category only this choice could trade
+            found = {event for capped in built.values() for event in capped.entry_events()}
+        except Exception:
+            logging.warning("The %s results could not be read; the page has none for that "
+                            "choice", named(choice), exc_info=True)
+            continue
+        sweeps |= built
+        events |= found
+        attached.append(choice)
+    return tuple(attached), sweeps, frozenset(events)
 
 
 def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
@@ -10988,10 +11256,7 @@ def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
     family = getattr(sweep, "close_sweep", None) if sweep is not None else None
     if family is None or source.bands == (None,):
         return source
-    # The bands the tiers bind at, where each choice's tier-off cells are read
-    binding = (None if source.tier_binds is None else
-               {band for band, own in zip(source.bands, source.tier_binds, strict=True)
-                if own})
+    binding = _binding_bands(source)
     try:
         days = tuple(sorted(family.days))
         own_days = family.own_days
@@ -11014,39 +11279,85 @@ def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
                         "grid of scenarios (its bands, ks or caps, or the bands the tier "
                         "floors bind at); that grid has no results for them")
         return source
-    sweeps: dict = {}
-    events = set(source.events)
-    attached = []
-    for choice in days:
-        if choice in skip:
-            continue
-        try:
-            # The choice's lazy sweeps at exactly the grid's caps: nothing is
-            # simulated until the walk reads a cell
-            on = family.sweep(choice, caps=source.caps)
-            # Every entry's event, as the simulations file their trades, so
-            # the bar lists a category only this choice could trade
-            found = set(on.entry_events())
-            off = None
-            if binding is not None:
-                off = family.sweep(choice, tier_floors=False, caps=source.caps)
-                found |= set(off.entry_events())
-        except Exception:
-            logging.warning("The %s results could not be read; the page has none for that "
-                            "choice", _close_choice_text(choice), exc_info=True)
-            continue
-        sweeps[(choice, False)] = on
-        if off is not None:
-            sweeps[(choice, True)] = off
-        events |= found
-        attached.append(choice)
-    fields = {"close_days": days, "close_own": own_days, "close_attached": tuple(attached),
-              "close_sweeps": sweeps, "close_family": family, "events": frozenset(events)}
+    attached, sweeps, events = _choice_sweeps(source, family, days, skip=skip,
+                                              named=_close_choice_text)
+    fields = {"close_days": days, "close_own": own_days, "close_attached": attached,
+              "close_sweeps": sweeps, "close_family": family, "events": events}
     attached_grid = dataclasses.replace(source, **fields)
     if source.off_fallback is None:
         return attached_grid
     # The walk swaps in off_fallback() when a tier-floors-off cell fails: it
     # keeps the choices (and the events, so the bar's lists never move)
+    return dataclasses.replace(attached_grid, off_fallback=lambda: dataclasses.replace(
+        source.off_fallback(), **fields))
+
+
+def _with_weight(source: "_GridSource", sweep: BacktestSweep | None, *,
+                 skip: frozenset = frozenset()) -> "_GridSource":
+    """
+    Attach the run's other weightings to a grid, when they fit.
+
+    A weighting is the rule for how much of the account a pair gets before
+    the size cap. The family (BacktestSweep.weight_sweep, a
+    backtester.WeightSweep) sizes the run's own pairs by each one besides
+    Kelly, equal risk and maximum Sharpe. The walk reads a weighting exactly
+    as it reads another "Skip if closing within" choice, right after them, so
+    this follows _with_close: the same test of fit, two lazy sweeps per
+    weighting (tier floors on and, with that view, off) beside the closing
+    choices' in close_sweeps, under the weighting's word, their entries'
+    events added to the grid's, one WARNING for a family that does not fit or
+    a weighting that cannot be read, and the grid's off_fallback re-wrapped
+    to keep them.
+
+    Args:
+        source (_GridSource): The grid, its tier-floors-off family and its
+            "Skip if closing within" choices already attached.
+        sweep (BacktestSweep | None): The run's sweep, or None.
+        skip (frozenset): Keyword-only. Weightings to leave out without
+            trying them (or warning again), as in _with_close. Empty
+            (default) tries every one.
+
+    Returns:
+        _GridSource: The source itself when there is no family, no band or no
+            fit (with one WARNING when a family existed but holds no
+            weighting, does not fit or cannot be read); else a copy carrying
+            weight_names, weight_attached, weight_family, and the attached
+            weightings' sweeps and events.
+    """
+    family = getattr(sweep, "weight_sweep", None) if sweep is not None else None
+    if family is None or source.bands == (None,):
+        return source
+    binding = _binding_bands(source)
+    try:
+        names = tuple(family.weightings)
+        usable = (tuple(family.bands) == tuple(source.bands)
+                  and tuple(family.ks) == tuple(source.ks)
+                  and set(source.caps) <= set(family.caps)
+                  and (binding is None or binding <= set(family.off_bands)))
+    except Exception:
+        logging.warning("The other weightings could not be read; the page has no results for "
+                        "them", exc_info=True)
+        return source
+    if not names:
+        logging.warning("The run carries no weighting besides its own; the page has no other "
+                        "weighting to show")
+        return source
+    if not usable:
+        logging.warning("The other weightings do not match the page's grid of scenarios (its "
+                        "bands, ks or caps, or the bands the tier floors bind at); that grid "
+                        "has no results for them")
+        return source
+    attached, sweeps, events = _choice_sweeps(
+        source, family, names, skip=skip,
+        # config's own words for a weighting, as every report names it
+        named=lambda weighting: f"{WEIGHTING_LABELS[weighting]} weighting")
+    fields = {"weight_names": names, "weight_attached": attached, "weight_family": family,
+              "close_sweeps": source.close_sweeps | sweeps, "events": events}
+    attached_grid = dataclasses.replace(source, **fields)
+    if source.off_fallback is None:
+        return attached_grid
+    # The walk swaps in off_fallback() when a tier-floors-off cell fails: it
+    # keeps the weightings (and the events, so the bar's lists never move)
     return dataclasses.replace(attached_grid, off_fallback=lambda: dataclasses.replace(
         source.off_fallback(), **fields))
 
@@ -11329,18 +11640,19 @@ def _grid_source(
     when its bands and ks are the grid's and its caps include the grid's,
     and so, when with_close is True, the other "Skip if closing within"
     choices (_with_close, attached after the tier-floors-off family, whose
-    binding bands it reads): the size-cap grid at every cap, the eager grid
-    at the run's own. The size-cap grid's fallback (the eager grid the walk
-    falls back to) is built with close_skip naming the choices the size-cap
-    grid could not attach, so it neither tries them again nor warns about
-    them a second time. Every banded shape, the walk's fallbacks and the
-    scenario explorer's own rebuild included, carries per-category k's four
+    binding bands it reads) and the other weightings after them
+    (_with_weight): the size-cap grid at every cap, the eager grid at the
+    run's own. The size-cap grid's fallback (the eager grid the walk
+    falls back to) is built with close_skip naming the choices and
+    weightings the size-cap grid could not attach, so it neither tries them
+    again nor warns about them a second time. Every banded shape, the walk's
+    fallbacks and the scenario explorer's own rebuild included, carries per-category k's four
     runs last when the sweep holds them (_with_category_k: their trades'
     events and the results, which the chunk visitor packs after the walk;
     the explorer's visitor never reads them). The grid without a recorded
     band carries none of them, with a WARNING when the run carried a
     size-cap sweep, the Rebalance family, other "Skip if closing within"
-    choices or per-category k's four runs.
+    choices, other weightings or per-category k's four runs.
 
     The k axis is the sweep's own: its primary entry is sweep.primary.k,
     never k_used, which names the one k only without a sweep. An
@@ -11357,32 +11669,37 @@ def _grid_source(
         use_cap_sweep (bool): Keyword-only. False ignores sweep.cap_sweep
             and the Rebalance family — the walk's fallback.
         with_close (bool): Keyword-only. False attaches no "Skip if closing
-            within" choice: the scenario explorer's own rebuild
+            within" choice and no weighting: the scenario explorer's own rebuild
             (_explorer_from_sweep), whose visitor reads none of their cells.
             True (default).
         close_skip (frozenset): Keyword-only. "Skip if closing within"
-            choices to leave out without trying them (_with_close's skip):
+            choices, and weightings, to leave out without trying them
+            (_with_close's and _with_weight's skip):
             the size-cap grid's fallback passes those that grid could not
             attach. Empty (default).
 
     Returns:
         _GridSource: The grid (with its tier-floors-off family, its
             Rebalance family, its other "Skip if closing within" choices, its
-            Sell family and per-category k's four runs, when the page can
-            show them or, for the four runs, pack them).
+            other weightings, its Sell family and per-category k's four runs,
+            when the page can show them or, for the weightings and the four
+            runs, pack them).
     """
     def close(source: _GridSource, skip: frozenset = close_skip) -> _GridSource:
         """
-        Attach the other "Skip if closing within" choices, unless this grid takes none.
+        Attach the other "Skip if closing within" choices and weightings, unless this grid takes none.
 
         Args:
             source (_GridSource): The grid, its tier-floors-off family attached.
-            skip (frozenset): The choices to leave out untried.
+            skip (frozenset): The choices and weightings to leave out untried.
 
         Returns:
-            _GridSource: _with_close's grid, or the source when with_close is False.
+            _GridSource: _with_close's grid with _with_weight's weightings, or
+                the source when with_close is False.
         """
-        return _with_close(source, sweep, skip=skip) if with_close else source
+        if not with_close:
+            return source
+        return _with_weight(_with_close(source, sweep, skip=skip), sweep, skip=skip)
 
     if sweep is None or sweep.primary.spread_band is None:
         if use_cap_sweep and sweep is not None and sweep.cap_sweep is not None:
@@ -11396,6 +11713,9 @@ def _grid_source(
             logging.warning('The other "Skip if closing within" choices cannot be placed on a '
                             "run whose primary records no spread band; the page has no "
                             "results for them")
+        if with_close and getattr(sweep, "weight_sweep", None) is not None:
+            logging.warning("The other weightings cannot be placed on a run whose primary "
+                            "records no spread band; the page has no results for them")
         # Only the page's own call says so (the scenario explorer's rebuild
         # passes use_cap_sweep False), as for the size-cap sweep above
         if use_cap_sweep and getattr(getattr(sweep, "category_k", None), "runs", None):
@@ -11405,17 +11725,18 @@ def _grid_source(
     capped = sweep.cap_sweep
     if use_cap_sweep and capped is not None:
         primary = sweep.primary
-        # The "Skip if closing within" choices the size-cap grid could not
-        # attach, filled in once it is built: its fallback (called only after
-        # this function has returned) leaves them out without trying them, or
+        # The "Skip if closing within" choices and weightings the size-cap grid
+        # could not attach, filled in once it is built: its fallback (called
+        # only after this function has returned) leaves them out without trying them, or
         # warning about them, again
         refused: set = set()
         try:
             bands, ks, caps = tuple(capped.bands), tuple(capped.ks), tuple(capped.caps)
             if primary.spread_band in bands and primary.k in ks and capped.primary_cap in caps:
                 # The tier-floors-off family rides along (_with_tier_off), and
-                # so do the Rebalance family (_with_rebalance) and the other
-                # "Skip if closing within" choices (_with_close)
+                # so do the Rebalance family (_with_rebalance), the other
+                # "Skip if closing within" choices (_with_close) and the
+                # other weightings (_with_weight)
                 grid = close(_with_rebalance(_with_tier_off(_GridSource(
                     bands=bands, ks=ks, caps=caps,
                     primary=(bands.index(primary.spread_band), ks.index(primary.k),
@@ -11432,7 +11753,8 @@ def _grid_source(
                         sweep, trades, equity_df, k_used, use_cap_sweep=False,
                         with_close=with_close,
                         close_skip=close_skip | frozenset(refused))), sweep), sweep))
-                refused.update(set(grid.close_days) - set(grid.close_attached))
+                refused.update({*grid.close_days, *grid.weight_names}
+                               - {*grid.close_attached, *grid.weight_attached})
                 # Then the Sell family and, last, per-category k's four runs
                 # and the models' replays (_with_own_k_runs), as on every
                 # shape below
@@ -11459,8 +11781,8 @@ def _grid_source(
     # The walk's cap-axis fallback (use_cap_sweep False) never carries the
     # Rebalance view: that family's caps are the size-cap grid's, and the walk
     # logs both the lost cap axis and the lost view. The other "Skip if closing
-    # within" choices and the Sell family fit the eager grid's one cap, so
-    # every shape keeps them, and per-category k's four runs, all simulated
+    # within" choices, the other weightings and the Sell family fit the eager
+    # grid's one cap, so every shape keeps them, and per-category k's four runs, all simulated
     # at one cap of their own, and the models' replays, simulated at every cap
     # the menu could offer, are kept by every shape
     return _with_own_k_runs(_with_sell(
@@ -11558,13 +11880,14 @@ def _cap_option(cap: float | None) -> str:
             None when not recorded.
 
     Returns:
-        str: "20%", "off (full Kelly)" for 1.0 (Kelly's f* never exceeds 1,
-            so a 100% cap is no per-trade cap), or "not recorded".
+        str: "20%", "off (no cap)" for 1.0 (no weighting's share of the
+            account exceeds 1, so a 100% cap is no per-trade cap; the menu
+            shows the same words at every weighting), or "not recorded".
     """
     if cap is None:
         return "not recorded"
     if cap >= 1.0:
-        return "off (full Kelly)"
+        return "off (no cap)"
     # backtester's exact decimal shift of the cap, never a float product
     return f"{_cap_percent(cap)}%"
 
@@ -12113,9 +12436,9 @@ def _walk_wait_cells(source: _GridSource, takers: list,
 
 
 def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp | None,
-                      days: int) -> Exception | None:
+                      days: int | str) -> Exception | None:
     """
-    Hand every scenario of one other "Skip if closing within" choice to the visitors that take it.
+    Hand every scenario of one other "Skip if closing within" choice, or one other weighting, to the visitors that take it.
 
     Two passes over that choice's lazy size-cap sweeps
     (source.close_sweeps): every (band, k) with the tier floors on, then,
@@ -12125,13 +12448,16 @@ def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp 
     band index, k index, cap index, {population: point}, off=...), one cell
     alive at a time, the primary cap first. The page's own trades are never
     substituted: each of these cells is a simulation of its own, over the
-    entries that choice lets in.
+    entries that choice lets in, or over the run's own entries sized by that
+    weighting.
 
     Args:
-        source (_GridSource): The grid (days is one of its close_attached).
+        source (_GridSource): The grid (days is one of its close_attached or
+            weight_attached).
         takers (list): The visitors with a `close` method.
         axis_end (pd.Timestamp | None): The page's last date.
-        days (int): The choice, in whole days (0 for off).
+        days (int | str): The choice, in whole days (0 for off), or the
+            weighting's word.
 
     Returns:
         Exception | None: The exception a cell raised, which stops this
@@ -12177,7 +12503,7 @@ def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp 
 def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | None,
                views: "_ViewWorkers | None" = None) -> tuple[Exception | None, _GridSource]:
     """
-    Hand every scenario of a grid to each visitor: tier-on, tier-off, rebalancing, price movements, "Rebalance until", other "Skip if closing within" choices.
+    Hand every scenario of a grid to each visitor: tier-on, tier-off, rebalancing, price movements, "Rebalance until", other "Skip if closing within" choices, other weightings.
 
     First the tier-on cells (_walk_cells: the primary cell and cap first, so
     the primary scenario's chunk is always chunk 0, one cell alive at a
@@ -12233,7 +12559,9 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     chunks and grids; a grid whose waits were not read to the end, for any
     reason, is returned without them. A failure that costs the minimums or
     the choices costs the waits too. Last, each other "Skip if closing within" choice the
-    grid carries (source.close_attached), one at a time, ascending, for the
+    grid carries (source.close_attached), one at a time, ascending, then
+    each other weighting (source.weight_attached: the run's own pairs sized
+    by another rule), read in every way as one more such choice, for the
     visitors with a `close` method (_walk_close_cells: its tier-on cells,
     then its binding bands' tier-off cells). These are the last cells to
     pack a chunk (per-category k's runs and the Sell grid are packed only
@@ -12270,13 +12598,15 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             reset_wait(grid) method dropping what wait() built — and
             a close(choice, band index, k index, cap index, {population:
             SweepPoint}, off=bool) method taking each cell of the other
-            "Skip if closing within" choices, with a reset_close(grid,
-            choice) method dropping what close() built for that choice.
+            "Skip if closing within" choices and weightings, with a
+            reset_close(grid, choice) method dropping what close() built for
+            that choice.
         axis_end (pd.Timestamp | None): The page's last date.
         views (_ViewWorkers | None): The worker processes that simulate the
-            Rebalance and "Skip if closing within" cells, started on this
-            grid: each of those steps is then read from what they left, in
-            place of its walk here, and an error it returns costs the same.
+            Rebalance, "Skip if closing within" and weighting cells, started
+            on this grid: each of those steps is then read from what they
+            left, in place of its walk here, and an error it returns costs
+            the same.
             None (default) walks every cell here.
 
     Returns:
@@ -12287,8 +12617,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             and without the Rebalance family, or that family's minimum price
             movements, "Rebalance until" choices or other waits after a
             trade, when it could not be simulated, and without each other
-            "Skip if closing within"
-            choice that could not be read to the end.
+            "Skip if closing within" choice or weighting that could not be
+            read to the end.
     """
     with log_step("the size caps with the tier floors on"):
         error = _walk_cells(source, visitors, axis_end)
@@ -12427,13 +12757,14 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             if reset_wait is not None:
                 reset_wait(source)
     # Last, the other "Skip if closing within" choices, one at a time and
-    # ascending: the last cells to pack a chunk (whatever is packed once the
-    # walk has returned comes after them), each choice after the one before
-    # it, so dropping one choice's chunks cuts into nothing else
+    # ascending, then the other weightings, each one more choice: the last
+    # cells to pack a chunk (whatever is packed once the walk has returned
+    # comes after them), each choice after the one before it, so dropping one
+    # choice's chunks cuts into nothing else
     if views is not None:
         # All the choices' cells at once, now that the workers are free
         views.start_close(source)
-    for days in source.close_attached:
+    for days in (*source.close_attached, *source.weight_attached):
         # A visitor that has failed keeps nothing more, so no cell is
         # simulated for it
         close_takers = [visit for visit in visitors
@@ -12456,6 +12787,7 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             source = dataclasses.replace(
                 source,
                 close_attached=tuple(d for d in source.close_attached if d != days),
+                weight_attached=tuple(w for w in source.weight_attached if w != days),
                 close_sweeps={key: capped for key, capped in source.close_sweeps.items()
                               if key[0] != days})
             for visit in visitors:
@@ -12482,14 +12814,15 @@ def _walk_grid(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     with the tier-on cap axis kept. One walk reads, in order, the tier-on
     cells, the tier-floors-off ones, the Rebalance ones, each Rebalance
     cell's minimum price movements, its "Rebalance until" choices, then
-    each other "Skip if closing within" choice in turn (_walk_once); a
+    each other "Skip if closing within" choice and each other weighting in
+    turn (_walk_once); a
     Rebalance, price-movement or "Rebalance until" cell that raises costs
     its own view alone (and the views read after it from its runs), and a
-    "Skip if closing within" cell that raises costs its own choice alone,
-    inside the walk. The fallback grid carries the same tier-floors-off
-    family and the same "Skip if closing within" choices, at the run's own
-    cap (_grid_source attaches them to every banded shape), so the second
-    walk keeps the Tier floors choice and those choices' results.
+    "Skip if closing within" or weighting cell that raises costs its own
+    choice or weighting alone, inside the walk. The fallback grid carries the
+    same tier-floors-off family and the same choices and weightings, at the
+    run's own cap (_grid_source attaches them to every banded shape), so the
+    second walk keeps the Tier floors choice and their results.
     The other layer is each visitor's own: it catches its own failure and
     marks itself failed, costing only what it builds.
 
@@ -12498,7 +12831,7 @@ def _walk_grid(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
         visitors (list): The page's visitors; each has a reset(source).
         axis_end (pd.Timestamp | None): The page's last date.
         views (_ViewWorkers | None): The worker processes that simulate the
-            Rebalance and "Skip if closing within" cells: started here
+            Rebalance, "Skip if closing within" and weighting cells: started here
             before each walk, and stopped on every way out. None (default)
             simulates them in the walk.
 
@@ -13380,10 +13713,10 @@ class _ChunkVisitor:
     earlier choice. maturity_grid() and maturity_off_grid() read those grids
     for the page, a cell null where every choice at every minimum shows the
     movement view's chunk. Within the walk, only the other waits after a
-    trade and the other "Skip if closing within" choices are packed after
-    these cells (per-category k's runs and the Sell grid are packed once it
-    has returned, after every reset), and the walk reaches them only after
-    its "Rebalance until" reset point, so
+    trade, the other "Skip if closing within" choices and the other
+    weightings are packed after these cells (per-category k's runs and the
+    Sell grid are packed once it has returned, after every reset), and the
+    walk reaches them only after its "Rebalance until" reset point, so
     reset_maturity() drops what these cells packed and leaves everything
     else, the Rebalance and movement grids included, as it was.
 
@@ -13408,7 +13741,11 @@ class _ChunkVisitor:
     k. These are the last cells the walk packs, one choice after another,
     so reset_close() drops what one choice packed and leaves everything
     else, every earlier choice included, as it was. close_grids() and
-    close_off_grids() read the grids for the page.
+    close_off_grids() read the grids for the page. Each other weighting (the
+    run's own pairs sized by equal risk or by maximum Sharpe instead of
+    Kelly) is one more such choice, after the last of them, filed under its
+    word in the same two dictionaries; weight_grids() and weight_off_grids()
+    read those.
 
     Per-category k's four runs (source.category_k: each time-series pair
     sized, added to and trimmed at the k of its own Kalshi category and
@@ -13473,10 +13810,10 @@ class _ChunkVisitor:
             and the minimum places as in grids_maturity; empty when the grid
             carries no other wait.
         grids_close (dict): "Skip if closing within" choice (whole days, 0
-            for off) -> [band][k][cap] -> chunk id or None, for that
-            choice's tier-on cells; one per choice of source.close_attached,
-            a choice's grid dropped when the walk drops the choice
-            (reset_close).
+            for off), or weighting (its word) -> [band][k][cap] -> chunk id
+            or None, for that choice's tier-on cells; one per choice of
+            source.close_attached and of source.weight_attached, a choice's
+            grid dropped when the walk drops the choice (reset_close).
         grids_close_off (dict): The same for each choice's tier-off cells
             at the bands the tiers bind at (other rows stay None until
             close_off_grids() aliases them); empty when the grid has no
@@ -13540,8 +13877,9 @@ class _ChunkVisitor:
 
         Every grid starts empty (all None) on the grid's axes: the tier-on
         grid, the tier-off one, the Rebalance, movement, "Rebalance until"
-        and wait-after-a-trade ones, and, per other "Skip if closing within" choice in
-        source.close_attached, grids_close[choice] for its tier-on cells and,
+        and wait-after-a-trade ones, and, per other "Skip if closing within"
+        choice in source.close_attached and other weighting in
+        source.weight_attached, grids_close[choice] for its tier-on cells and,
         on a grid with the tier-floors-off view, grids_close_off[choice] for
         its binding bands' tier-off cells.
 
@@ -13585,16 +13923,17 @@ class _ChunkVisitor:
             {} if source.wait_cell is None else
             {key: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
              for key in self.grids_rebalance})
-        # Each other "Skip if closing within" choice's grids: one per choice
-        # the walk will read, tier on, and the tier-off ones only on a grid
-        # with the tier-floors-off view
-        self.grids_close: dict[int, list] = {
+        # Each other "Skip if closing within" choice's and weighting's grids:
+        # one per choice the walk will read, tier on, and the tier-off ones
+        # only on a grid with the tier-floors-off view
+        choices = (*source.close_attached, *source.weight_attached)
+        self.grids_close: dict[int | str, list] = {
             days: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
-            for days in source.close_attached}
-        self.grids_close_off: dict[int, list] = (
+            for days in choices}
+        self.grids_close_off: dict[int | str, list] = (
             {} if source.tier_binds is None else
             {days: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
-             for days in source.close_attached if (days, True) in source.close_sweeps})
+             for days in choices if (days, True) in source.close_sweeps})
         self.primary_views: dict | None = None
         self.failed = False
         # (phase, band, k) of the cell whose list keys are memoised: a cell's
@@ -13608,8 +13947,8 @@ class _ChunkVisitor:
         # choice at each minimum ("maturity<days>_<place>", or with "_off"),
         # each other wait at each choice and minimum ("wait<days>_<choice
         # place>_<minimum place>", or with "_off"), and each other "Skip if
-        # closing within" choice under each Tier
-        # floors setting ("close<days>", or "close<days>_off")
+        # closing within" choice and weighting under each Tier floors setting
+        # ("close<days or word>", or with "_off")
         self._cell: tuple[str, int, int] | None = None
         self._keys: dict[tuple[int, float | None], str] = {}
         # (chunks, row heads) held when the first off cell was packed, so
@@ -13623,9 +13962,9 @@ class _ChunkVisitor:
         self._maturity_mark: tuple[int, int] | None = None
         # ... and for the first other wait after a trade packed, for reset_wait
         self._wait_mark: tuple[int, int] | None = None
-        # ... and, per other "Skip if closing within" choice, its first chunk
-        # packed, for reset_close
-        self._close_marks: dict[int, tuple[int, int]] = {}
+        # ... and, per other "Skip if closing within" choice and weighting, its
+        # first chunk packed, for reset_close
+        self._close_marks: dict[int | str, tuple[int, int]] = {}
         # One item per packed list whose tags the page cannot combine into a
         # mix (_list_payload's mix_gaps): generate_dashboard says so once
         self.mix_gaps: list = []
@@ -13674,7 +14013,8 @@ class _ChunkVisitor:
                 wait after a trade, choice and minimum ("wait<days>_<choice
                 place>_<minimum place>", or with "_off"), or a cell of
                 another "Skip if closing within" choice ("close<days>", or
-                "close<days>_off" with the tier floors off), or one of
+                "close<days>_off" with the tier floors off) or of another
+                weighting (its word in place of the days), or one of
                 per-category k's runs ("catk_<run key>", at band and k
                 index 0, pack_category_k); each is a separate memo from the
                 others' cell of the same band and k. "on" (default).
@@ -14372,19 +14712,20 @@ class _ChunkVisitor:
         return [self._wait_rows(True, bi) if binds else on[bi]
                 for bi, binds in enumerate(self.source.tier_binds)]
 
-    def close(self, days: int, bi: int, ki: int, ci: int, pops: dict, *,
+    def close(self, days: int | str, bi: int, ki: int, ci: int, pops: dict, *,
               off: bool = False) -> None:
         """
-        Build (or share) the chunk of one scenario's "all" point at another "Skip if closing within" choice.
+        Build (or share) the chunk of one scenario's "all" point at another "Skip if closing within" choice or weighting.
 
-        Its own run, over the entries that choice lets in, priced at the
-        cell's k (never the page's trades); it shares a chunk with any
-        scenario, of any phase or choice, that traded an equal list at an
-        equal k. The choice's mark is set at its first chunk, so
+        Its own run, over the entries that choice lets in (or the run's own,
+        sized by that weighting), priced at the cell's k (never the page's
+        trades); it shares a chunk with any scenario, of any phase or
+        choice, that traded an equal list at an equal k. The choice's mark is set at its first chunk, so
         reset_close() can drop exactly what it packed.
 
         Args:
-            days (int): The choice, in whole days (0 for off).
+            days (int | str): The choice, in whole days (0 for off), or the
+                weighting's word.
             bi (int): Band index.
             ki (int): k index.
             ci (int): Cap index.
@@ -14409,9 +14750,9 @@ class _ChunkVisitor:
         except Exception:
             self._fail()
 
-    def reset_close(self, source: _GridSource, days: int) -> None:
+    def reset_close(self, source: _GridSource, days: int | str) -> None:
         """
-        Drop one "Skip if closing within" choice's chunks and grids.
+        Drop one "Skip if closing within" choice's, or one weighting's, chunks and grids.
 
         Every chunk and row head packed since the choice's first chunk is
         dropped (with its dedup key). The walk reads the choices one after
@@ -14425,19 +14766,21 @@ class _ChunkVisitor:
         Args:
             source (_GridSource): The grid walked from here on (without the
                 choice).
-            days (int): The choice, in whole days (0 for off).
+            days (int | str): The choice, in whole days (0 for off), or the
+                weighting's word.
         """
         self.source = source
         self._drop_since(self._close_marks.pop(days, None))
         self.grids_close.pop(days, None)
         self.grids_close_off.pop(days, None)
 
-    def _close_grid(self, days: int) -> list | None:
+    def _close_grid(self, days: int | str) -> list | None:
         """
-        One "Skip if closing within" choice's tier-on grid, when the page has a view of it.
+        One "Skip if closing within" choice's or weighting's tier-on grid, when the page has a view of it.
 
         Args:
-            days (int): The choice, in whole days (0 for off).
+            days (int | str): The choice, in whole days (0 for off), or the
+                weighting's word.
 
         Returns:
             list | None: [band][k][cap] -> chunk id or None; None when the
@@ -14467,6 +14810,16 @@ class _ChunkVisitor:
         """
         return [self._close_grid(days) for days in self.source.close_days]
 
+    def weight_grids(self) -> list:
+        """
+        Every other weighting's tier-on grid, in the grid's order.
+
+        Returns:
+            list: As close_grids(), one entry per weighting of
+                source.weight_names. Empty when the grid carries none.
+        """
+        return [self._close_grid(name) for name in self.source.weight_names]
+
     def close_off_grids(self) -> list | None:
         """
         Every other "Skip if closing within" choice's grid with the tier floors off.
@@ -14480,11 +14833,35 @@ class _ChunkVisitor:
                 a choice with no tier-on view, else [band][k][cap] -> chunk
                 id or None. None when the grid has no tier-floors-off view.
         """
+        return self._choice_off_grids(self.source.close_days)
+
+    def weight_off_grids(self) -> list | None:
+        """
+        Every other weighting's grid with the tier floors off.
+
+        Returns:
+            list | None: As close_off_grids(), one entry per weighting of
+                source.weight_names. None when the grid has no
+                tier-floors-off view.
+        """
+        return self._choice_off_grids(self.source.weight_names)
+
+    def _choice_off_grids(self, choices: tuple) -> list | None:
+        """
+        Some choices' grids with the tier floors off, for close_off_grids and weight_off_grids.
+
+        Args:
+            choices (tuple): The "Skip if closing within" choices, or the
+                weightings.
+
+        Returns:
+            list | None: One entry per choice, as close_off_grids() says.
+        """
         if self.source.tier_binds is None:
             return None
         blank = [[None] * len(self.source.caps) for _ in self.source.ks]
         out = []
-        for days in self.source.close_days:
+        for days in choices:
             on = self._close_grid(days)
             if on is None:
                 out.append(None)
@@ -14825,8 +15202,9 @@ def _build_filter_grid(
             memory.
         slots (WorkerSlots | None): Keyword-only. The page's worker
             processes. With more than one, and a parking folder for what they
-            write, they simulate the Rebalance and "Skip if closing within"
-            cells (_ViewWorkers). None (default) simulates every cell here.
+            write, they simulate the Rebalance, "Skip if closing within" and
+            weighting cells (_ViewWorkers). None (default) simulates every
+            cell here.
         kept (KeptWork | None): Keyword-only. Where those cells are kept as
             they finish, in case the build stops. None (default) keeps none.
 
@@ -14852,14 +15230,14 @@ def _build_filter_grid(
     return walked, chunks, kd
 
 
-# ─── Rebalance and "Skip if closing within" in worker processes ───────────────
+# ─── Rebalance, "Skip if closing within" and weightings in worker processes ───
 #
 # With more than one worker process, the Rebalance cells (each with its
 # minimum price movements, "Rebalance until" choices and other waits after a
-# trade) and the cells of the other "Skip if closing within" choices are
-# simulated outside the main process. A cell is one Tier floors setting, one
-# spread band and one k; one worker does all of it. A worker writes each new
-# trade list as a chunk file named by the list's key, and after each step
+# trade) and the cells of the other "Skip if closing within" choices and of the
+# other weightings are simulated outside the main process. A cell is one Tier
+# floors setting, one spread band and one k; one worker does all of it. A worker
+# writes each new trade list as a chunk file named by the list's key, and after each step
 # (_VIEW_STEPS) a small record of which list each scenario shows. The main
 # process then reads the records in the order the walk visits the cells and
 # gives each list its chunk number, so the page and its files are the same
@@ -14868,7 +15246,7 @@ def _build_filter_grid(
 # A Rebalance cell's steps, in the order the walk builds their views: each
 # needs what the ones before it simulated
 _VIEW_STEPS = ("rebalance", "move", "maturity", "wait")
-# A "Skip if closing within" cell's one step
+# A "Skip if closing within" or weighting cell's one step
 _CLOSE_STEP = "close"
 # The folder, inside the parking or build folder, for what workers read and write
 _WORK_DIRNAME = "work"
@@ -14941,6 +15319,8 @@ class _ViewSetup:
             same way.
         confirmed_fee_multipliers (frozenset):
             config.CONFIRMED_FEE_MULTIPLIERS, the same way.
+        equal_risk_per_pair (float): config.EQUAL_RISK_PER_PAIR, the same way:
+            the swing the equal risk weighting gives every pair.
     """
     axis: pd.DatetimeIndex
     start_date: date
@@ -14956,6 +15336,7 @@ class _ViewSetup:
     hold_days: int
     rebalance_wait: int
     confirmed_fee_multipliers: frozenset
+    equal_risk_per_pair: float
 
     def install(self) -> None:
         """Simulate as the main process would: a worker imported these settings afresh."""
@@ -14963,23 +15344,24 @@ class _ViewSetup:
         _backtester.TAKE_PROFIT_HOLD_DAYS = self.hold_days
         _backtester.REBALANCE_MIN_DAYS_SINCE_TRADE = self.rebalance_wait
         _config.CONFIRMED_FEE_MULTIPLIERS = self.confirmed_fee_multipliers
+        _config.EQUAL_RISK_PER_PAIR = self.equal_risk_per_pair
 
 
 @dataclass(frozen=True)
 class _ViewTask:
     """
-    One cell of the Rebalance view, or of one "Skip if closing within" choice, for a worker.
+    One cell of the Rebalance view, or of one "Skip if closing within" choice or weighting, for a worker.
 
     Attributes:
         name (str): Names the cell's record files (_step_file).
-        days (int | None): The "Skip if closing within" choice (0 for off),
-            or None for a Rebalance cell.
+        days (int | str | None): The "Skip if closing within" choice (0 for
+            off) or the weighting's word, or None for a Rebalance cell.
         off (bool): Whether the tier floors are off.
         band_index (int), k_index (int): Its place on the page's grid.
         band: Its spread band.
         k: Its k.
         family (_OnDisk): The run's data for this cell's band alone
-            (_rebalance_band, _close_band).
+            (_rebalance_band, _close_band, _weight_band).
         setup (_OnDisk): The job's _ViewSetup.
         folder (Path): Where the worker writes.
         stop_at (str | None): A step the main process must not run, nor
@@ -14987,7 +15369,7 @@ class _ViewTask:
             (_spare_view_task). None (default) runs every step.
     """
     name: str
-    days: int | None
+    days: int | str | None
     off: bool
     band_index: int
     k_index: int
@@ -15036,20 +15418,20 @@ class _ViewResult:
 
 def _rebalance_band(family, band, *, tier_floors: bool):
     """
-    Narrow the Rebalance family to one band under one Tier floors setting.
+    Narrow the Rebalance family, or the other weightings', to one band under one Tier floors setting.
 
     Kept here, not in backtester.py: a change there makes --dashboard-only
     refuse the last saved run.
 
     Args:
-        family (RebalanceSweep): The whole family.
+        family (RebalanceSweep | WeightSweep): The whole family.
         band: The band.
         tier_floors (bool): Keyword-only. The runs as simulated (True) or
             with the tier floors off.
 
     Returns:
-        RebalanceSweep: The same family holding that band's entries and end
-            days alone.
+        RebalanceSweep | WeightSweep: The same family holding that band's
+            entries and end days alone.
     """
     days = family.end_dates if tier_floors else family.off_end_dates
     kept = {key: day for key, day in days.items() if key[0] == band}
@@ -15089,6 +15471,26 @@ def _close_band(family, days: int, band, *, tier_floors: bool):
         family, days=(days,), bands=(), off_bands=(band,), entries_by_days={days: {}},
         off_entries_by_days={days: {band: family.off_entries_by_days[days][band]}},
         end_dates={}, off_end_dates=kept)
+
+
+def _weight_band(family, weighting: str, band, *, tier_floors: bool):
+    """
+    Narrow the other weightings' family to one weighting and one band under one Tier floors setting.
+
+    The family names its entries and end days as the Rebalance family does.
+
+    Args:
+        family (WeightSweep): The whole family.
+        weighting (str): The weighting.
+        band: The band.
+        tier_floors (bool): Keyword-only. As for _rebalance_band.
+
+    Returns:
+        WeightSweep: The same family holding that weighting alone, and that
+            band's entries and end days alone.
+    """
+    return dataclasses.replace(_rebalance_band(family, band, tier_floors=tier_floors),
+                               weightings=(weighting,))
 
 
 def _step_file(task: _ViewTask, step: str) -> Path:
@@ -15210,7 +15612,7 @@ def _view_source(task: _ViewTask, setup: _ViewSetup, family) -> _GridSource:
     Args:
         task (_ViewTask): The cell.
         setup (_ViewSetup): What the job's cells share.
-        family (RebalanceSweep | CloseSweep): Its band's data.
+        family (RebalanceSweep | CloseSweep | WeightSweep): Its band's data.
 
     Returns:
         _GridSource: One band, one k and every cap, carrying the one view.
@@ -15223,6 +15625,9 @@ def _view_source(task: _ViewTask, setup: _ViewSetup, family) -> _GridSource:
                                                       caps=setup.caps)}
         if task.off:
             sweeps[(task.days, False)] = _NoCells()
+        if isinstance(task.days, str):
+            return dataclasses.replace(base, weight_names=(task.days,),
+                                       weight_attached=(task.days,), close_sweeps=sweeps)
         return dataclasses.replace(base, close_days=(task.days,), close_attached=(task.days,),
                                    close_sweeps=sweeps)
     runs = family.sweep(tier_floors=not task.off)
@@ -15379,17 +15784,19 @@ def _kept_inputs(page, rank_by: str) -> list:
                                              page.risk_free.source],
         list(page.caps), sorted(known), repr(page.scheduled_run), page.hold_days,
         getattr(page, "rebalance_wait", None), sorted(page.confirmed_fee_multipliers),
-        rank_by]
+        # A Sell run sizes by Kelly alone, so a _SellTask has no such setting
+        getattr(page, "equal_risk_per_pair", None), rank_by]
 
 
 class _ViewWorkers:
     """
-    The main process's side of the Rebalance and "Skip if closing within" cells simulated by workers.
+    The main process's side of the Rebalance, "Skip if closing within" and weighting cells simulated by workers.
 
     start() hands out the Rebalance cells before the walk reads its first
     cell, so they run beside the size caps, which the main process walks
     itself; read() then files one Rebalance step at a time, and
-    start_close() and read_close() do the same for the other choices. A step
+    start_close() and read_close() do the same for the other "Skip if closing
+    within" choices and the other weightings, one choice at a time. A step
     is filed only when every cell finished it: first all are checked, then
     their lists are numbered, since a list's file is moved to its chunk's
     name as it is numbered and could not be found again by a later view.
@@ -15397,7 +15804,8 @@ class _ViewWorkers:
     Attributes:
         has_rebalance (bool): Whether the Rebalance steps are to be read here
             (else the walk simulates them itself).
-        has_close (bool): The same for the other "Skip if closing within" choices.
+        has_close (bool): The same for the other "Skip if closing within"
+            choices and the other weightings, which share one job.
     """
 
     def __init__(self, slots: WorkerSlots, chunker: _ChunkVisitor,
@@ -15449,7 +15857,10 @@ class _ViewWorkers:
 
     def start_close(self, source: _GridSource) -> None:
         """
-        Hand every other "Skip if closing within" choice's cells to the workers, one choice after another.
+        Hand every other "Skip if closing within" choice's and weighting's cells to the workers, one choice after another.
+
+        Both kinds go out as one job, in the order the walk reads them, so
+        the workers are started once and are busy until the last is done.
 
         Args:
             source (_GridSource): The grid being walked.
@@ -15458,19 +15869,40 @@ class _ViewWorkers:
             _ChunkParkError: If what the workers need cannot be written.
         """
         self.stop()
-        family = source.close_family
-        if not source.close_attached or family is None or self.chunker.failed:
+        choices = (*source.close_attached, *source.weight_attached)
+        # Both families rank as the run did, so either one's ranking serves
+        family = source.close_family or source.weight_family
+        if not choices or family is None or self.chunker.failed:
             return
         cells = []
-        for days in source.close_attached:
+        for days in choices:
             cells += [(days, False, bi, ki) for bi in range(len(source.bands))
                       for ki in range(len(source.ks))]
             if source.tier_binds is not None and (days, True) in source.close_sweeps:
                 cells += [(days, True, bi, ki) for bi, binds in enumerate(source.tier_binds)
                           if binds for ki in range(len(source.ks))]
-        self.has_close = self._hand_out(
-            '"Skip if closing within"', source, cells, (_CLOSE_STEP,), [], family.rank_by,
-            lambda days, off, band: _close_band(family, days, band, tier_floors=not off))
+
+        def narrow(days: int | str, off: bool, band):
+            """
+            One choice's data at one band, from the family it belongs to.
+
+            Args:
+                days (int | str): The choice in whole days, or the weighting's word.
+                off (bool): Whether the tier floors are off.
+                band: The band.
+
+            Returns:
+                CloseSweep | WeightSweep: _close_band's or _weight_band's.
+            """
+            if isinstance(days, str):
+                return _weight_band(source.weight_family, days, band, tier_floors=not off)
+            return _close_band(source.close_family, days, band, tier_floors=not off)
+
+        name = " and ".join(kind for kind, there in (
+            ('"Skip if closing within"', source.close_attached),
+            ("weighting", source.weight_attached)) if there)
+        self.has_close = self._hand_out(name, source, cells, (_CLOSE_STEP,), [], family.rank_by,
+                                        narrow)
 
     def _hand_out(self, name: str, source: _GridSource, cells: list, steps: tuple[str, ...],
                   choices: list, rank_by: str, narrow: Callable) -> bool:
@@ -15511,7 +15943,8 @@ class _ViewWorkers:
                 known=frozenset(chunker.seen), scheduled_run=_backtester.SCHEDULED_RUN,
                 hold_days=_backtester.TAKE_PROFIT_HOLD_DAYS,
                 rebalance_wait=_backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
-                confirmed_fee_multipliers=_config.CONFIRMED_FEE_MULTIPLIERS)
+                confirmed_fee_multipliers=_config.CONFIRMED_FEE_MULTIPLIERS,
+                equal_risk_per_pair=_config.EQUAL_RISK_PER_PAIR)
             if self.kept is None:
                 self._folder = folder = parked / f"{_WORK_DIRNAME}-{self._jobs}"
                 folder.mkdir()
@@ -15599,12 +16032,12 @@ class _ViewWorkers:
             lambda: setattr(chunker, mark, (len(chunker.chunks), len(chunker.heads.items))),
             lambda task: grids[task.off])
 
-    def read_close(self, days: int) -> Exception | None:
+    def read_close(self, days: int | str) -> Exception | None:
         """
-        File one "Skip if closing within" choice, as the walk would have.
+        File one "Skip if closing within" choice or weighting, as the walk would have.
 
         Args:
-            days (int): The choice (0 for off).
+            days (int | str): The choice (0 for off), or the weighting's word.
 
         Returns:
             Exception | None: As read().
@@ -15692,7 +16125,8 @@ def _spare_view_task(task: _ViewTask, died: list) -> _ViewTask | None:
 
     Returns:
         _ViewTask | None: The cell, cut short at the first step that ended
-            a worker; None for a "Skip if closing within" choice that did.
+            a worker; None for a "Skip if closing within" choice or a
+            weighting that did.
     """
     if task.days is not None:
         return None if any(cell.days == task.days for cell in died) else task
@@ -15712,7 +16146,7 @@ def _view_task_label(task: _ViewTask) -> str:
 
     Returns:
         str: Its band, k, Tier floors setting and, for a "Skip if closing
-            within" cell, its choice.
+            within" or weighting cell, its choice.
     """
     return (f"spread band {_band_label(task.band)} at k = {task.k:g}"
             + (" with the tier floors off" if task.off else "")
@@ -17537,8 +17971,8 @@ def _explorer_from_sweep(sweep: BacktestSweep, *,
     size-cap sweep: every band x k the run simulated, at the run's own cap,
     with the tier-floors-off family attached when the page can show it —
     _with_tier_off — so the rebuilt section keeps its Tier floors view, and
-    without the other "Skip if closing within" choices, which the explorer
-    never shows) walked with an explorer visitor alone, which takes the off
+    without the other "Skip if closing within" choices and weightings, which
+    the explorer never shows) walked with an explorer visitor alone, which takes the off
     cells through its `off` method, curves ending on the primary curve's
     last date.
 
@@ -17556,7 +17990,8 @@ def _explorer_from_sweep(sweep: BacktestSweep, *,
     """
     primary = sweep.primary
     # The eager points alone: nothing here simulates. The explorer shows the
-    # run's own "Skip if closing within" choice only, so no other is attached
+    # run's own "Skip if closing within" choice and Kelly only, so no other
+    # choice or weighting is attached
     source = _grid_source(sweep, primary.trades, primary.equity_df, primary.k,
                           use_cap_sweep=False, with_close=False)
     visitor = _ExplorerVisitor(source, sweep, risk_free=risk_free)
@@ -18805,6 +19240,7 @@ def _filter_payload(
     maturity_state: str = "not simulated",
     wait_state: str = "not simulated",
     close_state: str | None = None,
+    weighted: bool = False,
     category_k: dict | None = None,
     own_close=None,
     models: dict | None = None,
@@ -18832,7 +19268,10 @@ def _filter_payload(
     carried other "Skip if closing within" choices (close_state not None),
     each choice's grids too (chunks.close_grids(), close_off_grids()), which
     the bar's "Skip if closing within" select draws, and the words the
-    page's script needs for them (_close_text). When the chunk visitor
+    page's script needs for them (_close_text). When it carried the other
+    weightings (weighted), each one's grids too (chunks.weight_grids(),
+    weight_off_grids()), which the bar's Weighting select draws, and the
+    script's words for them (_weight_text). When the chunk visitor
     packed per-category k's four runs (category_k not None), which run is
     in which chunk, where the runs' size cap sits among the bar's caps and
     the digest of the all-time table, which each run's points name; the
@@ -18928,6 +19367,9 @@ def _filter_payload(
             key for them at all; else what the block says when no
             choice has a view, "unavailable" (the page could not use or read
             them; the log says why). Ignored when one has a view: "shown".
+        weighted (bool): Keyword-only. Whether the run carried the other
+            weightings (BacktestSweep.weight_sweep); False (default) gives
+            the block no key for them at all.
         category_k (dict | None): Keyword-only. Each of per-category k's
             four runs' key in source.category_k.runs -> its chunk id
             (_ChunkVisitor.pack_category_k); None (default) when the visitor
@@ -19060,7 +19502,19 @@ def _filter_payload(
             choice has a view, else close_state) and "close_text"
             (_close_text: the setting's name, each choice's words and
             summary phrase, the grey note at any choice but the run's own
-            and the red note's two templates); only when category_k is not
+            and the red note's two templates); only when weighted, the data
+            of the weightings besides Kelly, which the bar's Weighting
+            select draws: "weight" (each one's word, in the menu's order, one
+            whose results could not be read included; [] when they do not fit
+            the page's grid or cannot be read), "grid_weight" and
+            "grid_weight_off" (as "grid_close" and "grid_close_off", one entry
+            per weighting — chunks.weight_grids(), weight_off_grids()),
+            "weight_shown" (whether some weighting has a view),
+            "weight_text" (_weight_text), and what the script needs for the
+            "Returns by contract weighting" graph: "weight_edges"
+            (_WEIGHT_EDGES) and "weight_graph" (_WEIGHT_GRAPH_TEXT, and
+            "names", every weighting's name, Kelly's first); only when
+            category_k is not
             None, per-category k's four runs (each pair sized, added to and
             trimmed at the k of its own Kalshi category and mid-spread band;
             their chunks price each trade's Kelly point at its own k and
@@ -19155,6 +19609,10 @@ def _filter_payload(
     # ... and their tier-floors-off twins, which Per-category k "Yes" reads
     # too: it needs the choice off with the tier floors off
     close_off = chunks.close_off_grids() if (close_state is not None and off_view) else None
+    # The weightings besides Kelly: each one's grid, null for one the page has
+    # no view of, read only when the run carried them; the bar's Weighting
+    # select opens when one has a view
+    grid_weight = chunks.weight_grids() if weighted else []
     # Per-category k's runs' spread band and size cap among the bar's, each
     # matched by exact value, as the live defaults' are, and whether the
     # bar's Per-category k menu offers "Yes" (None) or why not
@@ -19353,6 +19811,21 @@ def _filter_payload(
             "grid_close_off": close_off,
             "close_state": "shown" if close_view else close_state,
             "close_text": _close_text(list(source.close_days)),
+        }),
+        # The weightings besides Kelly, only when the run carried them (no
+        # key at all otherwise): their words, each one's grid and its
+        # tier-floors-off twin (null without that view), whether any has a
+        # view, the words the page's script needs for them, and the ranges
+        # and words of the graph that shows them side by side
+        **({} if not weighted else {
+            "weight": list(source.weight_names),
+            "grid_weight": grid_weight,
+            "grid_weight_off": chunks.weight_off_grids() if off_view else None,
+            "weight_shown": any(grid is not None for grid in grid_weight),
+            "weight_text": _weight_text(list(source.weight_names)),
+            "weight_edges": list(_WEIGHT_EDGES),
+            "weight_graph": {**_WEIGHT_GRAPH_TEXT, "names": [
+                WEIGHTING_LABELS[name] for name in (WEIGHTING_KELLY, *source.weight_names)]},
         }),
         # Per-category k's four runs, only when the visitor packed them: each
         # run's chunk, the runs' cap among the bar's and their wait after a
@@ -19625,9 +20098,9 @@ def _model_files(results) -> dict:
 def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
                      model_saved: str | None = None) -> str:
     """
-    Render the sticky filter bar: fourteen <select>s, two check-box menus, its notes and a summary line.
+    Render the sticky filter bar: fifteen <select>s, two check-box menus, its notes and a summary line.
 
-    Sixteen controls in all. First, Model based trading: "No"
+    Seventeen controls in all. First, Model based trading: "No"
     (_MODEL_OPTION_NO, value "no", selected: every scenario as the other
     menus pick it) and, on a page whose payload offers it ("model_offer",
     _model_why), "Yes" (_MODEL_OPTION_YES, value "yes": a trained model's
@@ -19656,7 +20129,7 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
     "Yes" shows and holds (_CATK_TITLE). A page that does not offer "Yes"
     puts a grey note beside it (flt-catk-note) naming the first reason
     ("catk_why": _CATK_WHY's words in _CATK_NOT_OFFERED). Then
-    Spread band, Tier floors, k, Size cap, Skip if closing within,
+    Spread band, Tier floors, k, Size cap, Weighting, Skip if closing within,
     Rebalance, Min. price movement, Rebalance until, Wait after a trade, Sell
     and Min. days to maturity choose the scenario —
     each option one of the grid's axes, the run's own marked
@@ -19671,7 +20144,18 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
     ("off"), its title spelling out both rules (_TIER_SELECT_TITLE); a payload
     with no tier-floors-off view ("grid_off" null) puts a grey "(not
     simulated for this run)" note beside it, and the script never enables it.
-    The "Skip if closing within" select after Size cap offers, on a page
+    The Weighting select after Size cap offers Kelly (selected: the page as
+    rendered) and, on a page whose payload shows the other weightings
+    ("weight_shown"), each of them ("weight"), an option's value its word and
+    its text config.WEIGHTING_LABELS'; one whose grid is null
+    ("grid_weight") is rendered disabled, its text closed by
+    _WEIGHT_OPTION_UNAVAILABLE. The grey note beside it (flt-weight-note) is
+    then rendered empty: the script fills it at a weighting other than
+    Kelly, and at another "Skip if closing within" choice. Any other page
+    offers Kelly alone, shut, that note saying whether
+    the run worked out the others (_WEIGHT_NOTES: "unavailable" when the
+    payload carries "weight", "not simulated" when not).
+    The "Skip if closing within" select after it offers, on a page
     whose payload shows the other choices of that setting ("close_state"
     "shown"), the run's own choice ("close_own", selected and marked
     " (primary)": the page as rendered) and every other choice the run
@@ -19827,6 +20311,21 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
                  "(not simulated for this run)</span>")
     # Escaped whole, quotes included, so the attribute can never end early
     tier_title = html.escape(_TIER_SELECT_TITLE)
+    # Weighting: Kelly (the page as rendered) and, where the page shows them,
+    # each other weighting; one the page has no results for is shut and says
+    # so, never drawn from Kelly's files
+    weight_opts = (f'<option value="{WEIGHTING_DEFAULT}" selected>'
+                   f'{html.escape(WEIGHTING_LABELS[WEIGHTING_DEFAULT])}</option>')
+    # Filled by the script at a weighting other than Kelly
+    weight_why = ""
+    if payload.get("weight_shown") is True:
+        for name, grid in zip(payload["weight"], payload["grid_weight"], strict=True):
+            weight_opts += (f'<option value="{name}"{" disabled" if grid is None else ""}>'
+                            + html.escape(WEIGHTING_LABELS[name] + (
+                                _WEIGHT_OPTION_UNAVAILABLE if grid is None else ""))
+                            + "</option>")
+    else:
+        weight_why = _WEIGHT_NOTES["unavailable" if "weight" in payload else "not simulated"]
     # "Skip if closing within": the run's own choice (the page as rendered)
     # and, where the page shows them, every other choice the run worked out,
     # ascending, each option's value its days; a choice the page has no
@@ -20060,6 +20559,10 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
         f'{options(payload["ks"], pk)}</select></label>&nbsp;&nbsp;'
         f'<label>Size cap: <select id="flt-cap" disabled autocomplete="off">'
         f'{options(payload["caps"], pc)}</select></label>&nbsp;&nbsp;'
+        f'<label>Weighting: <select id="flt-weight" disabled autocomplete="off">'
+        f'{weight_opts}</select></label>'
+        '&nbsp;<span id="flt-weight-note" style="color:#9E9E9E; font-size:13px;">'
+        f'{html.escape(weight_why)}</span>&nbsp;&nbsp;'
         f'<label>Skip if closing within: <select id="flt-close" disabled autocomplete="off" '
         f'title="{close_title}">{close_opts}</select></label>{close_note}&nbsp;&nbsp;'
         f'<label>Rebalance: <select id="flt-rebalance" disabled autocomplete="off" '
@@ -20203,8 +20706,9 @@ def _pack_text(raw: str) -> str:
 # base block (id="dash-data", built by _filter_payload) and, on demand, one
 # chunk per scenario (id="dash-chunk-N", built by _ChunkVisitor), all packed by
 # _packed_json_script, and draws nothing of its own: every figure it shows was
-# computed in Python — with ONE exception, a mix of several categories and
-# tags (below) — every sentence about the data is a Python template it
+# computed in Python — with TWO exceptions, a mix of several categories and
+# tags and the bars of the "Returns by contract weighting" graph (both
+# below) — every sentence about the data is a Python template it
 # fills (D.text) — its only words of its own are the line it shows when the
 # base block cannot be loaded — every trace it draws copies the styling of a
 # trace Python drew (traceOf; the trade-type lines, which another scenario can
@@ -20301,7 +20805,7 @@ def _pack_text(raw: str) -> str:
 # trade and Sell selects say — those runs neither rebalance nor sell — and a choice or cell the
 # page has no chunk for is a scenario the run never simulated, never
 # another choice's chunk (chunkAt); an option whose choice has no grid
-# under the Tier floors choice shown is shut (markCloseOptions). There the
+# under the Tier floors choice shown is shut (markOptions). There the
 # Rebalance, Min. price movement, "Rebalance until", Wait after a trade, Sell
 # and Min. days selects are shut and keep their values (GREYED, refreshClose), so the
 # run's own choice shows them again as they were, and a grey note
@@ -20316,7 +20820,30 @@ def _pack_text(raw: str) -> str:
 # knows no proposal that names them), and once told the shut selects show
 # the values the bar knows (keepShut). Like Rebalance it reaches neither
 # the k-hat figures, the interval-discount section nor the scenario
-# explorer. The Per-category k select (flt-catk, SHOWN[13]) opens only on a
+# explorer. The Weighting select (flt-weight, SHOWN[16]) picks the rule for
+# how much of the account each pair gets: "kelly" (the page as rendered) or
+# another weighting the run worked out (a word of D.weight: weightAt); it is
+# open only on a page whose base block shows one (D.weight_shown). At another
+# weighting a scenario's chunk is that weighting's own, in D.grid_weight[i]
+# (D.grid_weight_off[i] with the tier floors off: weightGridAt), and a
+# weighting or cell the page has no chunk for is a scenario the run never
+# simulated, never Kelly's chunk (chunkAt); an option whose weighting has no
+# grid under the Tier floors choice shown is shut (markOptions). Those runs
+# neither rebalance nor sell and hold the run's own closing choice, so the
+# GREYED selects and "Skip if closing within" are shut there and keep their
+# values, a grey note (flt-weight-note, D.weight_text.note) says so, and the
+# scenario's phrase names the weighting (D.weight_text.phrases); Weighting
+# itself is shut at another closing choice (refreshClose, with a grey note of
+# its own, D.weight_text.shut) and on Kelly at
+# Per-category k "Yes" and Model based trading "Yes". Live runs size by
+# Kelly alone, so at another weighting the Trading tab is told nothing, the
+# red note says why (D.weight_text.sync, or D.weight_text.unshown after a
+# proposal that could not be drawn: syncBlocked), a setting picked
+# there is told once Kelly is back, by this select or by either "Yes"
+# (keepPicks), and a proposal puts the select on Kelly
+# (wanted, applyQuery). Like Rebalance it reaches neither the k-hat figures,
+# the interval-discount section nor the scenario explorer. The Per-category
+# k select (flt-catk, SHOWN[13]) opens only on a
 # page that offers "Yes" (D.catk_offer, with D.grid_catk). At "Yes" the
 # sections show per-category k's runs, each pair at the k of its own
 # category and mid-spread band: Rebalance and "Rebalance until" pick among
@@ -20379,6 +20906,18 @@ def _pack_text(raw: str) -> str:
 # remembers its last MIXES mixes, and a band its last MIXES pooled k-hat
 # figures (remember); an older one is worked out again when asked for. A
 # mix's category table is kept with the mix, never added to its chunk.
+# On a page that shows a weighting besides Kelly's, the script fills the
+# "Returns by contract weighting" graph (weight-fig), its caption
+# (weight-where) and the line beneath it (weight-note): once the page is
+# ready, and after every redraw (renderWeights). It reads the chunk of every
+# weighting at the band, Tier floors choice, k and size cap on screen — with
+# no rebalancing and no selling, at the run's own closing choice, whatever
+# the other menus say — and counts each one's contract pairs, money and
+# trades by range of returns (D.weight_edges) over the tags the ticks keep
+# (weightRows, weightSums). Bars, caption and line change together, and only
+# for the latest choice (WEIGH). A weighting with no result there, or with no
+# contract to count, draws no bar, and the line says which of the two it is
+# (D.weight_graph).
 # The script also rewrites the performance section's two k-hat cards
 # (renderKhatCards, from the k-hat breakdown's group for the selection) and the
 # interval-discount section at the bar's k and size cap (renderKd, from
@@ -20441,7 +20980,8 @@ def _pack_text(raw: str) -> str:
 # so the tab page answers with the proposal. Opened on its own, the page
 # tells and listens to nothing. On load it inflates the base block and the
 # primary scenario's chunk, sets the bar back to the view Python rendered and
-# enables it — it redraws nothing until a <select> changes. A chunk is
+# enables it — it redraws nothing until a <select> changes, but the
+# "Returns by contract weighting" graph, which Python leaves empty. A chunk is
 # inflated when a scenario needs it and kept while among the last KEEP drawn
 # (the primary's always); a choice made while a chunk is still inflating
 # supersedes it (SEQ), and a chunk that cannot be loaded puts every select
@@ -20495,6 +21035,11 @@ _FILTER_JS = r"""
   // (a value naming D.close[i]); open only on a page whose base block shows
   // some other choice (closeShown)
   var closeSel = document.getElementById('flt-close');
+  // "Weighting": each pair sized by Kelly ("kelly", the page as rendered) or
+  // by another weighting the run worked out (a word of D.weight); open only
+  // on a page whose base block shows one (weightShown). A page built without
+  // the menu has none, and reads as Kelly throughout
+  var weightSel = document.getElementById('flt-weight');
   // "Per-category k": the scenarios the other selects pick, every pair at
   // the one k the k select chooses ("off", No), or per-category k's runs,
   // each pair at the k of its own category and mid-spread band ("yes",
@@ -20520,7 +21065,7 @@ _FILTER_JS = r"""
   // opened on its own is its own parent, and tells and takes nothing
   var FRAMED = !!window.parent && window.parent !== window;
   var SELECTS = (modelOnSel ? [modelOnSel] : []).concat(
-    modelSel ? [modelSel] : [], catkSel ? [catkSel] : [],
+    modelSel ? [modelSel] : [], catkSel ? [catkSel] : [], weightSel ? [weightSel] : [],
     [bandSel, tierSel, kSel, capSel, closeSel, rebalanceSel, moveSel, untilSel, waitSel,
      sellSel, daysSel]);
   // The selects Per-category k "Yes" shuts on the values its runs held
@@ -20528,7 +21073,8 @@ _FILTER_JS = r"""
   // among the runs, and Per-category k itself
   var HELD = [bandSel, tierSel, kSel, capSel, closeSel, moveSel, waitSel, sellSel, daysSel];
   // The selects whose results exist for the run's own "Skip if closing
-  // within" choice only: shut, keeping their values, at any other (refreshClose)
+  // within" choice and for Kelly only: shut, keeping their values, at any
+  // other choice or weighting (refreshClose)
   var GREYED = [rebalanceSel, moveSel, untilSel, waitSel, sellSel, daysSel];
   // The k-hat chart's own "Group by" select follows the bar's rules
   var khatGroup = document.getElementById('khat-group');
@@ -20548,8 +21094,9 @@ _FILTER_JS = r"""
   // "Skip if closing within" choice (its days, as the select's value) and
   // the Wait after a trade choice ("0" for the run's own wait, or a wait's
   // place in D.waits plus one), the Per-category k choice ("off" / "yes"),
-  // the Model based trading choice ("no" / "yes") and the Model choice (a
-  // kind, or "" on a page with none).
+  // the Model based trading choice ("no" / "yes"), the Model choice (a
+  // kind, or "" on a page with none) and the Weighting choice ("kelly", or
+  // a word of D.weight).
   // SELL: every Sell block ("dash-sell-<i>")
   // inflated or inflating, by i — one band's chunk ids under one Tier floors
   // setting at every sell level and minimum of days, inflated the first time
@@ -20583,10 +21130,14 @@ _FILTER_JS = r"""
   // tab has it (syncPairs), so the Trading tab changes only what the reader
   // changed, never a setting the bar cannot show. UNSHOWN: the last proposal
   // could not be drawn, so the bar still shows the scenario before it (the
-  // note says so, and every setting counts as picked: applyFailed)
+  // note says so, and every setting counts as picked: applyFailed).
+  // CHOSEN: the reader has chosen a live setting since the last proposal or
+  // the last choice told, which PICKED cannot say after such a failure. A
+  // change of Weighting is no such choice (refreshSync).
   // DAYSOFF: the last choice told switched K by days off on the Trading tab
   // (refreshSync), which the red note says until another choice or proposal
   var TRADING = null, PICKED = {}, PENDING = {}, UNSHOWN = false, DAYSOFF = false;
+  var CHOSEN = false;
   // TOLD: how many choices the bar has told the tab page (kalshi-bar's seq).
   // The tab page sends each proposal back with the number of the last choice
   // it had heard (kalshi-apply's seq), so one with a lower number was sent
@@ -20739,6 +21290,11 @@ _FILTER_JS = r"""
   function closeKnown() {
     return !!(D && D.close && typeof D.close_own === 'number' && D.close_text);
   }
+  // Whether the page shows a weighting besides Kelly: its base block carries
+  // them and some one has a grid. On any other page the select stays shut on
+  // Kelly
+  function weightShown() { return !!(weightSel && D && D.weight_shown); }
+  function weightVal() { return weightSel ? weightSel.value : 'kelly'; }
   // The Per-category k choice c reads "yes" only on a page whose base block
   // offers it (D.catk_offer, with its runs' chunk ids, D.grid_catk); the
   // select stays shut on No on any other
@@ -20787,17 +21343,38 @@ _FILTER_JS = r"""
     var grids = offAt(t) ? D.grid_close_off : D.grid_close;
     return (grids && grids[i]) || null;
   }
+  // The Weighting choice w as its place in D.weight, or null for Kelly, for
+  // anything else, on a page that shows no other weighting, and at
+  // Per-category k choice c "Yes" or Model based trading choice mon "Yes",
+  // whose runs are Kelly's. A weighting is a word and a closing choice a
+  // number of days, so neither ever reads as the other
+  function weightAt(w, c, mon) {
+    if (catkAt(c) || modelAt(mon) || !weightShown()) { return null; }
+    var i = D.weight.indexOf(w);
+    return i >= 0 ? i : null;
+  }
+  // The grid of chunk ids of the weighting at place i of D.weight under a
+  // Tier floors choice t, or null when the page holds none for it
+  function weightGridAt(t, i) {
+    var grids = offAt(t) ? D.grid_weight_off : D.grid_weight;
+    return (grids && grids[i]) || null;
+  }
   // The chunk id of a scenario: band b, k, cap c, Tier floors choice t, Sell
   // choice s, Min. days choice d, Rebalance choice r, Min. price movement
   // choice m, "Rebalance until" choice u, "Skip if closing within" choice x,
   // Wait after a trade choice w, Per-category k choice catk, Model based
-  // trading choice mon and Model choice mk. At mon "Yes" the id is the
+  // trading choice mon, Model choice mk and Weighting choice wg (left out:
+  // Kelly). At mon "Yes" the id is the
   // replay of model mk at cap c that r and u pick (D.grid_model[mk][c],
   // modelKey), null where the page holds none; the other choices are not
   // read: the replays held them (the exclusions are a view of the chunk, as
   // for any). At catk "Yes"
   // the id is the run of per-category k that r and u pick (D.grid_catk,
-  // catkKey), the other choices not read: its runs held them. At a choice x
+  // catkKey), the other choices not read: its runs held them. At a weighting
+  // wg other than Kelly the id is that weighting's own, in its grid under t
+  // (weightGridAt), and x, r, m, u, w, s and d are not read: its runs hold
+  // the run's own closing choice and neither rebalance nor sell, and a
+  // missing grid or cell is null, never Kelly's chunk. At a choice x
   // other than the run's own the id is that choice's own, in its grid under t
   // (closeGridAt), and r, m, u, w, s and d are not read: its runs neither
   // rebalance nor sell, and a missing grid or cell is null — never another
@@ -20817,7 +21394,7 @@ _FILTER_JS = r"""
   // is that wait's, at the choice and minimum shown, in the scenario's cell
   // of waitGridAt's grid (null when the page holds no such grid); where that
   // cell is null it is the run's own wait's, as above.
-  function chunkAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk) {
+  function chunkAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk, wg) {
     if (modelAt(mon)) {
       var caps = D.grid_model[mk], held = caps ? caps[c] : null;
       var replay = held ? held[modelKey(r, u)] : null;
@@ -20826,6 +21403,12 @@ _FILTER_JS = r"""
     if (catkAt(catk)) {
       var run = D.grid_catk[catkKey(r, u)];
       return typeof run === 'number' ? run : null;
+    }
+    var gi = weightAt(wg, catk, mon);
+    if (gi !== null) {
+      var sg = weightGridAt(t, gi);
+      var sized = sg && sg[b] && sg[b][k] ? sg[b][k][c] : null;
+      return typeof sized === 'number' ? sized : null;
     }
     var xi = closeAt(x, catk, mon);
     if (xi !== null) {
@@ -20838,9 +21421,9 @@ _FILTER_JS = r"""
       if (!g) { return null; }
       var mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
       if (wi > 0) {
-        var wg = waitGridAt(t);
-        if (!wg) { return null; }
-        var waits = wg[b][k][c];
+        var waitGrid = waitGridAt(t);
+        if (!waitGrid) { return null; }
+        var waits = waitGrid[b][k][c];
         // A null cell: no wait changes this scenario's runs, so it shows
         // the run's own wait, below
         if (waits) {
@@ -20884,11 +21467,18 @@ _FILTER_JS = r"""
   function cellChunk() {
     return chunkAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                    daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                   closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind());
+                   closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind(),
+                   weightVal());
   }
   // The select names a "Skip if closing within" choice other than the run's
   // own, whose runs neither rebalance nor sell
   function closeOther() { return closeAt(closeSel.value, catkVal(), modelVal()) !== null; }
+  // The Weighting select names a weighting other than Kelly, whose runs
+  // neither rebalance nor sell and hold the run's own closing choice
+  function weightOther() { return weightAt(weightVal(), catkVal(), modelVal()) !== null; }
+  // The scenario chosen neither rebalances nor sells: another closing choice,
+  // or another weighting
+  function plainRuns() { return closeOther() || weightOther(); }
   // At Per-category k "Yes", the scenario its figures are compared with:
   // the same rules (spread band 0-1, no tier floors, "Skip if closing
   // within" off, no sell level, any price movement, the runs' size cap and
@@ -21168,6 +21758,33 @@ _FILTER_JS = r"""
     return ['tier_floors', 'spread_min', 'spread_max', 'buy_min_days_to_close'].some(moved)
       || folded(names) !== folded(theirs);
   }
+  // Per-category k or Model based trading "Yes" picked at a weighting other
+  // than Kelly: the k and size cap the reader picked there (PICKED, which
+  // names every setting after a proposal that could not be drawn, as the red
+  // note there says: applyFailed), which the
+  // Trading tab was never told, become what the bar keeps as the Trading
+  // tab's (TRADING). "Yes" puts Weighting on Kelly and moves the selects to
+  // the values its runs held, so what it tells, and where "No" puts the
+  // selects back, read those picks from TRADING, as they do for picks made at
+  // Kelly. The spread band joins them only while the Trading tab's model keeps
+  // the reader's own band (ownRules), since "Yes" tells the runs' own band in
+  // every other case. Written there too, it would stay when "Yes" cannot be
+  // drawn, and hide from breaksDays that K by days was measured at another
+  // band. Read from the scenario drawn (SHOWN), so called before "Yes" moves
+  // any select. With no proposal known there is nothing to write them into:
+  // "Yes" then tells k and the size cap as the bar shows them
+  function keepPicks() {
+    if (!SHOWN || TRADING === null || weightAt(SHOWN[16], SHOWN[13], SHOWN[14]) === null) {
+      return;
+    }
+    var band = D.bands[SHOWN[0]].value, k = D.ks[SHOWN[1]].value, cap = D.caps[SHOWN[2]].value;
+    if (PICKED.band && band && ownRules(TRADING)) {
+      TRADING.spread_min = [String(band[0])];
+      TRADING.spread_max = [String(band[1])];
+    }
+    if (PICKED.k && k > 0) { TRADING.k = [String(k)]; }
+    if (PICKED.cap && cap > 0) { TRADING.size_cap = [String(cap)]; }
+  }
   // The query's [field, value] pairs at Per-category k "Yes", whatever the
   // reader picked: category_k as the digest of the table this page's runs
   // read (D.catk_digest); model mode off (the server refuses a table beside
@@ -21329,9 +21946,13 @@ _FILTER_JS = r"""
     return null;
   }
   // Why the Trading tab cannot follow the scenario on screen, or null when
-  // it can: a scenario that cannot become live settings
+  // it can: a weighting other than Kelly, which no live run trades
+  // (D.weight_text.sync, or D.weight_text.unshown while the bar could not
+  // draw the Trading tab's last proposal: UNSHOWN), a scenario that cannot
+  // become live settings
   // (D.text.sync_unrecorded), or ticks that stop it (syncBlockedByTicks)
   function syncBlocked() {
+    if (weightOther()) { return UNSHOWN ? D.weight_text.unshown : D.weight_text.sync; }
     return syncPairs() === null ? D.text.sync_unrecorded : syncBlockedByTicks();
   }
   // A message for the dashboard's tab page, sent to each of its two
@@ -21365,18 +21986,21 @@ _FILTER_JS = r"""
   // (TRADING, with nothing picked since), or, when it cannot follow it, told
   // nothing; the red note says why (syncBlocked), or else names what the bar
   // cannot show of what the Trading tab now shows (proposalNote, empty when
-  // nothing). Told at a "Skip if closing within" choice other than the run's
-  // own, the shut Rebalance and Sell selects are set to what the Trading tab
+  // nothing). Weighting back at Kelly with no live setting chosen (CHOSEN)
+  // has nothing to tell either: the Trading tab keeps its settings, and the
+  // note on its proposal is shown again. Told at a "Skip if closing within"
+  // choice other than the run's own, the shut Rebalance and Sell selects are set to what the Trading tab
   // now has (keepShut). Then a proposal kept while the choice loaded is shown
   // (settled). Nothing is told for a choice put back or for a proposal shown
   // (reader false), and nothing on a page opened on its own.
   function refreshSync(reader) {
     if (!reader) { return; }
-    Object.keys(PENDING).forEach(function(s) { PICKED[s] = true; });
+    Object.keys(PENDING).forEach(function(s) { PICKED[s] = true; CHOSEN = true; });
     PENDING = {};
     if (!FRAMED || !D || !D.sync) { return; }
     var why = syncBlocked(), told = null;
-    if (why === null) {
+    DAYSOFF = false;
+    if (why === null && CHOSEN) {
       told = syncQuery();
       TOLD += 1;
       tell({type: 'kalshi-bar', query: told, seq: TOLD});
@@ -21384,10 +22008,12 @@ _FILTER_JS = r"""
       TRADING = parseQuery(told);
       DAYSOFF = had && !daysOn(TRADING);
       PICKED = {};
+      CHOSEN = false;
       UNSHOWN = false;
       if (closeAt(SHOWN[11], SHOWN[13], SHOWN[14]) !== null) { keepShut(); }
     }
-    setText('flt-sync-note', why === null ? proposalNote(wanted(TRADING).missing) : why);
+    setText('flt-sync-note', why !== null ? why
+      : TRADING === null ? '' : proposalNote(wanted(TRADING).missing));
     settled(told);
   }
   // At a "Skip if closing within" choice other than the run's own, the shut
@@ -21442,13 +22068,17 @@ _FILTER_JS = r"""
   // that cannot be loaded, or ticks whose mix its list cannot give): the bar
   // still shows the scenario before it, which the red note says, so the
   // reader's next choice tells every setting as the bar shows it (each
-  // counts as picked), but those of a view the page lacks
+  // counts as picked), but those of a view the page lacks. At a weighting
+  // other than Kelly that choice is told only once Weighting is on Kelly, by
+  // its own select or by "Yes" on Per-category k or Model based trading
+  // (keepPicks), and the note says so (syncBlocked)
   function applyFailed() {
     UNSHOWN = true;
     PICKED = {};
     SETTINGS.forEach(function(s) { PICKED[s] = true; });
     if (FRAMED && TRADING !== null) {
-      setText('flt-sync-note', proposalNote(wanted(TRADING).missing));
+      setText('flt-sync-note', weightOther() ? syncBlocked()
+        : proposalNote(wanted(TRADING).missing));
     }
   }
   function isPrimaryCell() {
@@ -21458,11 +22088,11 @@ _FILTER_JS = r"""
   // The run's own scenario: its cell, with the tiers on — or off at a band
   // the tiers do not reach (D.tier_binds false), whose off view IS that run —
   // Rebalance no, no sell level, the run's own "Skip if closing within"
-  // choice, Per-category k No and Model based trading No (a run that
-  // rebalances or sells, applies another choice, or sizes each pair at its
-  // own k, is never the run as rendered)
+  // choice, Kelly, Per-category k No and Model based trading No (a run that
+  // rebalances or sells, applies another choice, sizes by another weighting,
+  // or sizes each pair at its own k, is never the run as rendered)
   function isPrimary() {
-    return isPrimaryCell() && !catkOn() && !modelOn() && !closeOther()
+    return isPrimaryCell() && !catkOn() && !modelOn() && !plainRuns()
       && !rebalanceOn(rebalanceSel.value)
       && sellAt(sellSel.value) === null && (!tiersOff() || !D.tier_binds[bandIndex()]);
   }
@@ -22092,14 +22722,17 @@ _FILTER_JS = r"""
   // that level's phrase and the phrase of the Min. days choice d. At a "Skip
   // if closing within" choice x other than the run's own (left out: the
   // run's own), whose runs neither rebalance nor sell, it is closed by that
-  // choice's phrase instead (D.close_text.phrases). At Per-category k choice
+  // choice's phrase instead (D.close_text.phrases); at a Weighting choice wg
+  // other than Kelly (left out: Kelly), whose runs do neither at the run's
+  // own closing choice, by that weighting's (D.weight_text.phrases). At
+  // Per-category k choice
   // catk "Yes" it is Python's per-category k phrase (D.text.catk_scenario:
   // the band, no k, the cap), closed by the rebalancing phrases alone (the
   // days limit's and the wait's): its runs sell nothing and wait for no
   // price movement. At Model based trading choice mon "Yes" it is Python's
   // model phrase (D.text.model_scenario: the name of model mk, the cap and
   // the rebalancing choice's words, D.text.model_rebalance)
-  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk) {
+  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk, wg) {
     if (modelAt(mon)) {
       var named = modelSel ? Array.prototype.filter.call(modelSel.options, function(o) {
         return o.value === mk;
@@ -22114,11 +22747,12 @@ _FILTER_JS = r"""
         + (rebalanceOn(r) ? D.text.rebalance + (ri > 0 ? D.maturity[ri - 1].phrase : '')
                             + (rw > 0 ? D.waits[rw - 1].phrase : '') : '');
     }
-    var xi = closeAt(x, catk, mon);
-    if (xi !== null) { r = 'no'; s = 'none'; }
+    var gi = weightAt(wg, catk, mon), xi = gi === null ? closeAt(x, catk, mon) : null;
+    if (gi !== null || xi !== null) { r = 'no'; s = 'none'; }
     var level = sellAt(s), mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
     return fill(D.text.scenario, {where: bandsAt(t)[b].where, k: D.ks[k].text,
                                   cap: D.caps[c].text})
+      + (gi !== null ? D.weight_text.phrases[gi] : '')
       + (xi !== null ? D.close_text.phrases[xi] : '')
       + (rebalanceOn(r) ? D.text.rebalance + (mi > 0 ? D.moves[mi - 1].phrase : '')
                           + (ui > 0 ? D.maturity[ui - 1].phrase : '')
@@ -22129,7 +22763,8 @@ _FILTER_JS = r"""
   function scenario() {
     return scenarioAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                       daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                      closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind());
+                      closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind(),
+                      weightVal());
   }
   // The summary line: the templates _filter_summary_text fills for the view
   // Python rendered, filled here for every other one. With any tick it
@@ -22164,8 +22799,9 @@ _FILTER_JS = r"""
     // While Rebalance is yes, Python's note on what an added purchase and a
     // part sold count as; and while a sell level is chosen its note on what a
     // sale is — neither at a "Skip if closing within" choice other than the
-    // run's own, whose runs neither rebalance nor sell
-    var own = !closeOther();
+    // run's own or a weighting other than Kelly, whose runs neither
+    // rebalance nor sell
+    var own = !plainRuns();
     setText('flt-summary', text + (own && rebalanceOn(rebalanceSel.value) && shown
                                    ? T.rebalance_note : '')
             + (own && sellAt(sellSel.value) !== null && shown ? T.sell_note : '') + T.unfiltered);
@@ -22199,7 +22835,7 @@ _FILTER_JS = r"""
   // would clip the next selection's data.
   var CHARTS = ['perf-cum', 'perf-dd', 'dec-monthly', 'dec-cat', 'dec-sub', 'dec-price',
                 'dec-hold', 'cal-curve', 'diag-ret', 'diag-slip', 'risk-kelly', 'risk-dep',
-                'bench-fig', 'khat-fig', 'kd-equity'];
+                'bench-fig', 'khat-fig', 'kd-equity', 'weight-fig'];
   var drawn = {};
   CHARTS.forEach(function(id) {
     var gd = byId(id);
@@ -22311,6 +22947,127 @@ _FILTER_JS = r"""
     var gd = byId('bench-fig'), traces = [traceOf('bench-fig', 0, {x: D.dates, y: curveOf(v)})];
     for (var i = 1; gd && gd.data && i < gd.data.length; i++) { traces.push(traceOf('bench-fig', i, {})); }
     redraw('bench-fig', traces);
+  }
+
+  // The "Returns by contract weighting" graph. WEIGH numbers each fill, so
+  // chunks that arrive after a later choice draw nothing. WEIGHT_ROWS keeps
+  // what the graph needs of the last 24 chunks it used, by chunk id
+  // (WEIGHT_KEPT: those ids, the latest used last), since load() drops a
+  // chunk that is not the one drawn.
+  var WEIGH = 0, WEIGHT_ROWS = {}, WEIGHT_KEPT = [];
+  // One chunk's trades as the graph counts them: each one's contract pairs
+  // (n), stake with fees (st) and return in percent (ret), and the trades of
+  // each category · tag (tags), which between them hold every trade once. A
+  // pair that pays is worth one dollar, so a trade that pays earns its pairs
+  // less its stake, and slippage is what it earned less that: pairs = profit
+  // plus stake less slippage. Rounded to a millionth, a return on an edge of
+  // a range is never read as a hair below it.
+  function weightRows(id) {
+    var at = WEIGHT_KEPT.indexOf(id);
+    if (at >= 0) {
+      WEIGHT_KEPT.splice(at, 1);
+      WEIGHT_KEPT.push(id);
+      return Promise.resolve(WEIGHT_ROWS[id]);
+    }
+    return load(id).then(function(chunk) {
+      var L = chunk.list, rows = {st: L.st, tags: {}};
+      rows.n = L.pf.map(function(pf, i) { return Math.round(pf + L.st[i] - L.slip[i]); });
+      rows.ret = L.ret.map(function(ret) { return Math.round(ret * 1e6) / 1e6; });
+      tagKeysOf(L).forEach(function(key) { rows.tags[key] = L.views[key].idx; });
+      if (WEIGHT_KEPT.indexOf(id) < 0) { WEIGHT_KEPT.push(id); }
+      WEIGHT_ROWS[id] = rows;
+      while (WEIGHT_KEPT.length > 24) { delete WEIGHT_ROWS[WEIGHT_KEPT.shift()]; }
+      return rows;
+    });
+  }
+  // The contract pairs, money and trades in each range of returns (bins, a
+  // return on an edge in the higher range) and in all of them (all), over the
+  // tags kept (atomsOf's indexes, or null for every trade)
+  function weightSums(rows, atoms) {
+    var edges = D.weight_edges, all = {n: 0, st: 0, trades: 0};
+    var bins = edges.concat([null]).map(function() { return {n: 0, st: 0, trades: 0}; });
+    (atoms === null ? Object.keys(rows.tags) : atoms.map(function(i) { return 's' + i; }))
+      .forEach(function(key) {
+        (rows.tags[key] || []).forEach(function(i) {
+          var at = 0;
+          while (at < edges.length && rows.ret[i] >= edges[at]) { at += 1; }
+          [bins[at], all].forEach(function(sum) {
+            sum.n += rows.n[i];
+            sum.st += rows.st[i];
+            sum.trades += 1;
+          });
+        });
+      });
+    return {bins: bins, all: all};
+  }
+  // The graph, its caption and the line beneath, at once. found: per
+  // weighting, Kelly first, its weightRows, or null for one with no result;
+  // failed: why the chunks could not be loaded, when they could not (found is
+  // then all null). A weighting with nothing to count draws no bar and no
+  // label, and nothing is divided by its total. The names come from the base
+  // block, so the caption and the line are written even where the chart
+  // library could not be loaded and there is no chart to read. Below 600
+  // pixels a bar is narrower than its label, so the labels stand upright
+  // there, and the axis ends far enough over the tallest bar (tallest) that
+  // its label stays clear of the legend: 19% over it, so that a bar of 100%
+  // does not bring a 120% mark onto the axis
+  function drawWeights(found, atoms, where, failed) {
+    var W = D.weight_graph, missing = [], none = [], tallest = 0, patch = null;
+    var gd = byId('weight-fig'), upright = gd.clientWidth > 0 && gd.clientWidth < 600;
+    var traces = found.map(function(rows, i) {
+      var sums = rows ? weightSums(rows, atoms) : null, name = W.names[i];
+      if (!sums) { missing.push(name); } else if (!sums.all.n) { none.push(name); }
+      var bins = sums && sums.all.n ? sums.bins : null;
+      function each(make, blank) {
+        return (bins || D.weight_edges.concat([null])).map(function(bin) {
+          return bins ? make(bin) : blank;
+        });
+      }
+      function share(bin) { return 100 * bin.n / sums.all.n; }
+      if (bins) { tallest = Math.max.apply(null, [tallest].concat(bins.map(share))); }
+      return traceOf('weight-fig', i, {
+        y: each(share, null),
+        text: each(function(bin) { return Math.round(share(bin)) + '%'; }, ''),
+        textangle: upright ? -90 : 0,
+        customdata: each(function(bin) {
+          return [100 * bin.st / sums.all.st, bin.trades, bin.n];
+        }, null)});
+    });
+    if (upright && tallest > 0 && drawn['weight-fig']) {
+      patch = {yaxis: Object.assign({}, JSON.parse(drawn['weight-fig']).yaxis,
+                                    {autorange: false, range: [0, 1.19 * tallest]})};
+    }
+    redraw('weight-fig', traces, patch);
+    setText('weight-where', where);
+    setText('weight-note', failed ? fill(W.failed, {reason: failed})
+      : [[W.missing, missing], [W.none, none]].filter(function(part) {
+        return part[1].length > 0;
+      }).map(function(part) {
+        return fill(part[0], {names: part[1].join(D.text.names_join)});
+      }).join(' '));
+  }
+  // The scenario on screen (SHOWN: its band, k, size cap, Tier floors choice
+  // and ticks), under every weighting. Every other menu is left out: those
+  // runs hold the run's own closing choice and neither rebalance nor sell
+  // (chunkAt, scenarioAt at their plain choices)
+  function renderWeights() {
+    if (!weightShown() || !byId('weight-fig')) { return; }
+    var seq = ++WEIGH, b = SHOWN[0], k = SHOWN[1], c = SHOWN[2], t = SHOWN[5];
+    var atoms = atomsOf(SHOWN[3], SHOWN[4]);
+    var where = fill(atoms === null ? D.weight_graph.where : D.weight_graph.where_kept, {
+      scenario: scenarioAt(b, k, c, t, 'none', '0', 'no', '0', '0', '', '0', 'off', 'no', ''),
+      selection: atoms === null ? '' : selectionName(SHOWN[3], SHOWN[4])});
+    var names = ['kelly'].concat(D.weight);
+    Promise.all(names.map(function(w) {
+      var id = chunkAt(b, k, c, t, 'none', '0', 'no', '0', '0', '', '0', 'off', 'no', '', w);
+      return id === null ? null : weightRows(id);
+    })).then(function(found) {
+      if (seq === WEIGH) { drawWeights(found, atoms, where); }
+    }, function(err) {
+      if (seq === WEIGH) {
+        drawWeights(names.map(function() { return null; }), atoms, where, String(err));
+      }
+    });
   }
 
   // The k-hat chart describes what is ON SCREEN (SHOWN), never the selects:
@@ -22653,13 +23410,18 @@ _FILTER_JS = r"""
   }
   // Each "Skip if closing within" option but the run's own shut where its
   // choice has no grid under the Tier floors choice shown, as Python renders
-  // one that has none at all: such a choice is never drawn from another's file
-  function markCloseOptions() {
-    if (!closeShown()) { return; }
-    for (var i = 0; i < closeSel.options.length; i++) {
-      var at = closeAt(closeSel.options[i].value, 'off');
-      if (at !== null) { closeSel.options[i].disabled = !closeGridAt(tierSel.value, at); }
-    }
+  // one that has none at all: such a choice is never drawn from another's
+  // file; and each Weighting option but Kelly likewise
+  function markOptions() {
+    Array.prototype.forEach.call(closeSel.options, function(o) {
+      var at = closeAt(o.value, 'off');
+      if (at !== null) { o.disabled = !closeGridAt(tierSel.value, at); }
+    });
+    if (!weightSel) { return; }
+    Array.prototype.forEach.call(weightSel.options, function(o) {
+      var at = weightAt(o.value, 'off');
+      if (at !== null) { o.disabled = !weightGridAt(tierSel.value, at); }
+    });
   }
 
   function render(v, excluded, tags) {
@@ -22683,6 +23445,8 @@ _FILTER_JS = r"""
     renderKd();
     renderCatk();
     renderModel();
+    // Every weighting side by side, also where the scenario shown has no trade
+    renderWeights();
     // The Scenario Explorer's selects follow the scenario ON SCREEN (SHOWN),
     // named by its option labels (Python's _band_option, _k_option and
     // _cap_option name both grids — the band always by its tier-on label,
@@ -22934,12 +23698,13 @@ _FILTER_JS = r"""
     kSel.disabled = false;
     capSel.disabled = false;
     tierSel.disabled = !D.grid_off;
-    closeSel.disabled = !closeShown();
+    closeSel.disabled = !closeShown() || weightOther();
     menusDisabled(false);
   }
   // Per-category k "Yes" picked: every select its runs held is set to the
   // value they used — spread band 0-1 (D.catk_band) with the tier floors
-  // off, "Skip if closing within" off (its select's "0"), no sell level, any
+  // off, "Skip if closing within" off (its select's "0"), Kelly (whose
+  // runs they are), no sell level, any
   // price movement, the runs' size cap (D.catk_cap) and their wait after a
   // trade (D.catk_wait) — and both menus to nothing ticked. The k select keeps its value (the single-k figures read
   // it) and the Min. days select keeps its own (it counts only with a sell
@@ -22949,7 +23714,8 @@ _FILTER_JS = r"""
     tierSel.value = 'off';
     relabelBands();
     closeSel.value = '0';
-    markCloseOptions();
+    if (weightSel) { weightSel.value = 'kelly'; }
+    markOptions();
     capSel.value = String(D.catk_cap);
     sellSel.value = 'none';
     moveSel.value = '0';
@@ -22989,13 +23755,14 @@ _FILTER_JS = r"""
     kSel.disabled = false;
     capSel.disabled = false;
     tierSel.disabled = !D.grid_off;
-    closeSel.disabled = !closeShown();
+    closeSel.disabled = !closeShown() || weightOther();
     menusDisabled(false);
   }
   // Model based trading "Yes" picked: every select the replays held is set
   // to the value they used — Per-category k No, spread band 0-1
   // (D.model_band), Tier floors "off", "Skip if closing within" off
-  // (its select's "0"), no sell level, and the minimum price movement and
+  // (its select's "0"), Kelly (whose runs they are), no sell level, and the
+  // minimum price movement and
   // wait after a trade they kept (D.model_move, D.model_wait). k, the size
   // cap, Rebalance, "Rebalance until" and the menus' ticks keep theirs
   function setModelHeld() {
@@ -23004,7 +23771,8 @@ _FILTER_JS = r"""
     tierSel.value = 'off';
     relabelBands();
     closeSel.value = '0';
-    markCloseOptions();
+    if (weightSel) { weightSel.value = 'kelly'; }
+    markOptions();
     sellSel.value = 'none';
     moveSel.value = String(D.model_move);
     waitSel.value = String(D.model_wait);
@@ -23022,7 +23790,7 @@ _FILTER_JS = r"""
     relabelBands();
     kSel.value = String(w.k);
     closeSel.value = w.x;
-    markCloseOptions();
+    markOptions();
     moveSel.value = w.m;
     waitSel.value = w.wt;
   }
@@ -23033,18 +23801,27 @@ _FILTER_JS = r"""
   // note beside the select says what that choice's results leave out
   // (D.close_text.note). Back at the run's own choice the note is cleared
   // and they open as refreshSell leaves them: Rebalance whenever the page
-  // has its view, the others as its choice says. On a page that shows no
-  // other choice nothing changes
+  // has its view, the others as its choice says. The same at a weighting
+  // other than Kelly, which shuts "Skip if closing within" too
+  // (D.weight_text.note); the Weighting select itself is shut at another
+  // closing choice, as its own grey note then says (D.weight_text.shut), and
+  // at Per-category k "Yes" and Model based trading "Yes", whose runs are Kelly's. On a page that shows neither nothing
+  // changes
   function refreshClose() {
     if (!D) { return; }
-    var other = closeOther();
-    if (other) {
+    var other = closeOther(), sized = weightOther();
+    if (other || sized) {
       GREYED.forEach(function(s) { s.disabled = true; });
     } else {
       rebalanceSel.disabled = !D.grid_rebalance;
     }
     if (D.close_text && closeShown()) {
       setText('flt-close-note', other ? D.close_text.note : '');
+    }
+    if (weightShown()) {
+      weightSel.disabled = other || catkOn() || modelOn();
+      closeSel.disabled = !closeShown() || sized;
+      setText('flt-weight-note', sized ? D.weight_text.note : other ? D.weight_text.shut : '');
     }
   }
   // Draw the scenario the selects and the menus' ticks name, from a chunk
@@ -23059,7 +23836,7 @@ _FILTER_JS = r"""
     refreshMenus();
     SHOWN = [bandIndex(), kIndex(), capIndex(), excluded, tags, tierSel.value,
              rebalanceSel.value, sellSel.value, daysSel.value, moveSel.value, untilSel.value,
-             closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind()];
+             closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind(), weightVal()];
     render(v, excluded, tags);
     refreshSell();
     return true;
@@ -23082,12 +23859,13 @@ _FILTER_JS = r"""
   // every select but Rebalance and "Rebalance until" is shut again on the
   // values its runs held (holdCatk). So do the Model based trading and Model
   // choices, and at "Yes" the selects the replays held are shut again
-  // (holdModel)
+  // (holdModel); and the Weighting choice, with what it shuts (refreshClose)
   function putBack(err) {
     var tried = scenario(), ticks = selectionName(excludedCats(), tagTicks());
     if (catkSel) { catkSel.value = SHOWN[13]; }
     if (modelOnSel) { modelOnSel.value = SHOWN[14]; }
     if (modelSel) { modelSel.value = SHOWN[15]; }
+    if (weightSel) { weightSel.value = SHOWN[16]; }
     bandSel.value = String(SHOWN[0]);
     tierSel.value = SHOWN[5];
     closeSel.value = SHOWN[11];
@@ -23098,7 +23876,7 @@ _FILTER_JS = r"""
     sellSel.value = SHOWN[7];
     daysSel.value = SHOWN[8];
     relabelBands();
-    markCloseOptions();
+    markOptions();
     kSel.value = String(SHOWN[1]);
     capSel.value = String(SHOWN[2]);
     setTicks(SHOWN[3], SHOWN[4]);
@@ -23107,7 +23885,7 @@ _FILTER_JS = r"""
     refreshSell();
     var still = scenarioAt(SHOWN[0], SHOWN[1], SHOWN[2], SHOWN[5], SHOWN[7], SHOWN[8],
                            SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11], SHOWN[12],
-                           SHOWN[13], SHOWN[14], SHOWN[15]);
+                           SHOWN[13], SHOWN[14], SHOWN[15], SHOWN[16]);
     // A mix that could not be shown: the ticks tried and the scenario they
     // were tried at, then what is ticked again now — and at which scenario,
     // when the selects went back to another one too
@@ -23212,8 +23990,8 @@ _FILTER_JS = r"""
   }
   // A browser can restore a <select>'s last choice, or a box's tick, on a
   // reload, or on going back; the page as rendered is the primary scenario's
-  // unfiltered view with the tier floors on, the run's own "Skip if closing
-  // within" choice, Rebalance no, no minimum price movement, "Rebalance
+  // unfiltered view with the tier floors on, Kelly, the run's own "Skip if
+  // closing within" choice, Rebalance no, no minimum price movement, "Rebalance
   // until" at maturity, the run's own wait after a trade and no sell level,
   // so the bar is
   // set back to it: every select to its rendered
@@ -23254,12 +24032,13 @@ _FILTER_JS = r"""
       SHOWN = D.primary.concat([[], [], tierSel.value, rebalanceSel.value, sellSel.value,
                                 daysSel.value, moveSel.value, untilSel.value,
                                 closeSel.value, waitSel.value, catkVal(), modelVal(),
-                                modelKind()]);
+                                modelKind(), weightVal()]);
     }
     // A run with no tier-off (or Rebalance, or Sell) view keeps that select
     // disabled, and a page that shows no other "Skip if closing within"
-    // choice keeps that one shut; the Min. days select opens only while Sell
-    // names a level, the Min. price movement, "Rebalance until" and Wait
+    // choice, or no weighting besides Kelly, keeps that one shut; the Min.
+    // days select opens only while Sell names a level, the Min. price
+    // movement, "Rebalance until" and Wait
     // after a trade selects only while Rebalance is yes, and Sell is shut
     // while a rebalancing scenario is chosen (refreshSell, just below, shuts
     // what this loop opened); the Per-category k select opens only on a page
@@ -23270,15 +24049,17 @@ _FILTER_JS = r"""
       s.disabled = (s === tierSel && !D.grid_off) || (s === rebalanceSel && !D.grid_rebalance)
         || (s === sellSel && !D.sell_blocks) || (s === closeSel && !closeShown())
         || (s === catkSel && !catkAt('yes')) || (s === modelOnSel && !modelAt('yes'))
-        || (s === modelSel && !modelOn());
+        || (s === modelSel && !modelOn()) || (s === weightSel && !weightShown());
     });
     menusDisabled(false);
-    markCloseOptions();
+    markOptions();
     refreshSell();
     // Ready: the tab page, on a page shown in its frame, is told so once, and
     // answers with the Trading tab's proposal (applyQuery)
     READY = true;
     tell({type: 'kalshi-ready'});
+    // The one graph Python leaves empty for the page as opened
+    renderWeights();
   }, function(err) { unavailable(String(err)); });
 
   // A reader's choice: the settings it picks (PENDING, see TRADING), then
@@ -23299,6 +24080,7 @@ _FILTER_JS = r"""
     catkSel.addEventListener('change', function() {
       if (!D || !catkAt('yes')) { return; }
       if (catkOn()) {
+        keepPicks();
         setHeld();
       } else if (TRADING !== null) {
         var ci = TRADING.size_cap ? placeOf(D.caps, queryNumber(TRADING.size_cap[0])) : -1;
@@ -23319,7 +24101,12 @@ _FILTER_JS = r"""
   if (modelOnSel) {
     modelOnSel.addEventListener('change', function() {
       if (!D || !modelAt('yes')) { return; }
-      if (modelOn()) { setModelHeld(); } else { modelBack(); }
+      if (modelOn()) {
+        keepPicks();
+        setModelHeld();
+      } else {
+        modelBack();
+      }
       refreshSell();
       readerChose(['modelon']);
     });
@@ -23343,7 +24130,7 @@ _FILTER_JS = r"""
     // "Yes" (the select stays shut)
     if (!D || !D.grid_off || catkOn() || modelOn()) { return; }
     relabelBands();
-    markCloseOptions();
+    markOptions();
     readerChose(['tier']);
   });
   closeSel.addEventListener('change', function() {
@@ -23351,11 +24138,26 @@ _FILTER_JS = r"""
     // stays shut). At another choice the Rebalance and Sell selects shut,
     // keeping their values, and open again at the run's own (refreshClose);
     // only the choice itself counts as picked, so those go to the Trading
-    // tab as it has them. Shut at Per-category k "Yes" too
-    if (!closeShown() || catkOn() || modelOn()) { return; }
+    // tab as it has them. Shut at another weighting and at Per-category k
+    // "Yes" too
+    if (!closeShown() || weightOther() || catkOn() || modelOn()) { return; }
     refreshSell();
     readerChose(['close']);
   });
+  // Weighting: at another than Kelly the Rebalance, Sell and "Skip if
+  // closing within" selects shut, keeping their values, and open again at
+  // Kelly (refreshClose). It is no live setting, so it counts as no pick:
+  // the Trading tab is told nothing there (syncBlocked), and at Kelly again
+  // what the reader picked meanwhile, if anything (CHOSEN). Nothing to
+  // switch to on a page that shows no other weighting, nor while the select is shut (another closing
+  // choice, Per-category k "Yes" or Model based trading "Yes")
+  if (weightSel) {
+    weightSel.addEventListener('change', function() {
+      if (!weightShown() || closeOther() || catkOn() || modelOn()) { return; }
+      refreshSell();
+      readerChose([]);
+    });
+  }
   // Rebalance back to no on a page with the Sell view: Sell and Min. days
   // go to the Trading tab's sell level and minimum of days (TRADING), as the
   // bar shows them with rebalancing off (wanted), so a level the bar could
@@ -23373,9 +24175,9 @@ _FILTER_JS = r"""
   }
   rebalanceSel.addEventListener('change', function() {
     // Nothing to switch to without the Rebalance view, nor at a "Skip if
-    // closing within" choice other than the run's own (the select stays shut;
-    // so do the five after it)
-    if (!D || !D.grid_rebalance || closeOther()) { return; }
+    // closing within" choice other than the run's own or a weighting other
+    // than Kelly (the select stays shut; so do the five after it)
+    if (!D || !D.grid_rebalance || plainRuns()) { return; }
     // Sell goes to no level and shuts while Rebalance is yes, and opens again
     // on the Trading tab's sell level when it goes back to no (sellBack); the
     // Min. price movement, "Rebalance until" and Wait after a trade selects
@@ -23392,7 +24194,7 @@ _FILTER_JS = r"""
   moveSel.addEventListener('change', function() {
     // The minimum counts only while Rebalance is yes, on a page that carries
     // the minimums (the select is shut otherwise)
-    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()
+    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || plainRuns() || catkOn()
         || modelOn()) {
       return;
     }
@@ -23401,7 +24203,7 @@ _FILTER_JS = r"""
   untilSel.addEventListener('change', function() {
     // The days count only while Rebalance is yes, on a page that carries the
     // choices (the select is shut otherwise)
-    if (!D || !D.grid_maturity || !rebalanceOn(rebalanceSel.value) || closeOther()) {
+    if (!D || !D.grid_maturity || !rebalanceOn(rebalanceSel.value) || plainRuns()) {
       return;
     }
     readerChose(['until']);
@@ -23409,7 +24211,7 @@ _FILTER_JS = r"""
   waitSel.addEventListener('change', function() {
     // The wait counts only while Rebalance is yes, on a page that carries the
     // other waits (the select is shut otherwise)
-    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()
+    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || plainRuns() || catkOn()
         || modelOn()) {
       return;
     }
@@ -23417,7 +24219,7 @@ _FILTER_JS = r"""
   });
   sellSel.addEventListener('change', function() {
     // Nothing to switch to without the Sell view (the select stays shut)
-    if (!D || !D.sell_blocks || closeOther() || catkOn() || modelOn()) { return; }
+    if (!D || !D.sell_blocks || plainRuns() || catkOn() || modelOn()) { return; }
     // The Min. days select opens with a level and shuts when Sell names none.
     // It counts as picked only when the level opens it (the bar shows the
     // minimum the level opens it on); from one level to another it goes as
@@ -23429,7 +24231,7 @@ _FILTER_JS = r"""
   });
   daysSel.addEventListener('change', function() {
     // The days count only while Sell names a level (the select is shut otherwise)
-    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || closeOther() || catkOn()
+    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || plainRuns() || catkOn()
         || modelOn()) {
       return;
     }
@@ -23643,7 +24445,8 @@ _FILTER_JS = r"""
   // value for is named (T.model_proposal: the minimum price movement or the
   // wait after a trade live runs use, against the saved values the replays
   // held), and so is a per-category k table, which shows Per-category k No
-  // there
+  // there. The weighting is Kelly's always: every proposal is of settings
+  // that size by it
   function wanted(q) {
     var T = D.text, F = T.sync_fields, missing = [];
     function one(name) { var v = q[name]; return v && v.length ? v[0] : null; }
@@ -23712,7 +24515,7 @@ _FILTER_JS = r"""
     var w = {b: bandIndex(), k: kIndex(), c: capIndex(), t: tierSel.value,
              r: rebalanceSel.value, m: moveSel.value, u: untilSel.value,
              wt: waitSel.value, s: sellSel.value, d: daysSel.value, x: closeSel.value,
-             catk: catkVal(), mon: modelVal(), mk: modelKind(), ex: [], tags: [],
+             catk: catkVal(), mon: modelVal(), mk: modelKind(), wg: 'kelly', ex: [], tags: [],
              missing: missing};
     // K by days, which the bar has no control for, named whatever else it shows
     if (daysOn(q)) { missing.push(T.sync_days_on); }
@@ -23985,8 +24788,9 @@ _FILTER_JS = r"""
   // read), Rebalance and "Rebalance until" count: every other select is held.
   // At Model based trading choice mon "Yes" the Model choice mk, the size
   // cap, the ticks, Rebalance and "Rebalance until" count: the replays held
-  // every other select
-  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt, catk, mon, mk) {
+  // every other select. The Weighting choice wg counts as its place in
+  // D.weight ('' for Kelly)
+  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt, catk, mon, mk, wg) {
     if (modelAt(mon)) {
       var held = syncLists(ex, tags);
       return ['model', mk, c, held.cats.join(','), held.tags.join(','),
@@ -23997,10 +24801,11 @@ _FILTER_JS = r"""
       return ['catk', k, rebalanceOn(r) ? 'yes' : 'no', untilAt(r, u)].join('|');
     }
     var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x, catk, mon);
+    var gi = weightAt(wg, catk, mon);
     return [b, k, c, lists.cats.join(','), lists.tags.join(','), lists.split ? 'split' : '',
             offAt(t) ? 'off' : 'on', rebalanceOn(r) ? 'yes' : 'no', moveAt(r, m),
             untilAt(r, u), level === null ? '' : level, level === null ? '' : d,
-            xi === null ? '' : xi, waitAt(r, wt)].join('|');
+            xi === null ? '' : xi, waitAt(r, wt), gi === null ? '' : gi].join('|');
   }
   // The bar's selects and ticks as they stand: the scenario on screen, or
   // the one a proposal still loading will draw
@@ -24008,7 +24813,7 @@ _FILTER_JS = r"""
     return stateKey(bandIndex(), kIndex(), capIndex(), excludedCats(), tagTicks(),
                     tierSel.value, rebalanceSel.value, sellSel.value, daysSel.value,
                     moveSel.value, untilSel.value, closeSel.value, waitSel.value, catkVal(),
-                    modelVal(), modelKind());
+                    modelVal(), modelKind(), weightVal());
   }
   // Show the Trading tab's proposal on the bar: every setting the bar can
   // show is chosen, every category and tag it excludes ticked with its
@@ -24036,19 +24841,21 @@ _FILTER_JS = r"""
     TRADING = q;
     PICKED = {};
     PENDING = {};
+    CHOSEN = false;
     UNSHOWN = false;
     setText('flt-sync-note', proposalNote(w.missing));
     if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.wt, w.catk,
-                 w.mon, w.mk) === barKey()) {
+                 w.mon, w.mk, w.wg) === barKey()) {
       return;
     }
     if (catkSel) { catkSel.value = w.catk; }
     if (modelOnSel) { modelOnSel.value = w.mon; }
     if (modelSel) { modelSel.value = w.mk; }
+    if (weightSel) { weightSel.value = w.wg; }
     bandSel.value = String(w.b);
     tierSel.value = w.t;
     relabelBands();
-    markCloseOptions();
+    markOptions();
     kSel.value = String(w.k);
     capSel.value = String(w.c);
     closeSel.value = w.x;
@@ -24107,7 +24914,7 @@ def generate_dashboard(
     models_note: str = "",
 ) -> Path:
     """
-    Assemble the dashboard's sections (nine to twelve, as the run was asked for them) into an HTML file, with a folder of chunk files beside it.
+    Assemble the dashboard's sections (nine to thirteen, as the run was asked for them) into an HTML file, with a folder of chunk files beside it.
 
     Calls each _section_*() builder in order and streams the resulting HTML
     fragments into a full page with an embedded Plotly CDN script tag — plus
@@ -24131,8 +24938,8 @@ def generate_dashboard(
     before anything is written (_build_filter_grid), because the header
     needs its result: a
     size-cap sweep's cells are simulated during that walk (the
-    tier-floors-off size-cap sweep's, the Rebalance family's and the other
-    "Skip if closing within" choices' too),
+    tier-floors-off size-cap sweep's, the Rebalance family's, the other
+    "Skip if closing within" choices' and the other weightings' too),
     a size-cap sweep the walk could
     not use is named on the run-settings line (_run_settings_html's
     cap_sweep_unused, and tier_off_cap_sweep_unused for the tier-floors-off
@@ -24245,8 +25052,8 @@ def generate_dashboard(
             bands' cells the walk reads at the run's own cap — and, from its
             lazy tier-floors-off size-cap sweep (tier_off_cap_sweep), at
             every other cap — and the other "Skip if closing within" choices
-            (close_sweep), whose cells the walk simulates at every cap the
-            grid offers, and per-category k's four runs (category_k), packed
+            (close_sweep) and the other weightings (weight_sweep), whose
+            cells the walk simulates at every cap the grid offers, and per-category k's four runs (category_k), packed
             after the walk — via _grid_source).
             Passed whole rather than unpacked — it already carries the
             calibration, every swept point, the primary k, the band x k x
@@ -24301,7 +25108,8 @@ def generate_dashboard(
             row in full — and the header names (_risk_free_html). None
             (default) subtracts 0% and the header says none was supplied.
         workers (int): The most worker processes the Rebalance, "Skip if
-            closing within" and Sell menus' simulations run in at once
+            closing within" and Sell menus' and the other weightings'
+            simulations run in at once
             (parallel.WorkerSlots). The page and its files are the same at
             any count; 1 (default) runs every simulation in this process.
         balance_source (str | None): Where initial_balance came from, printed
@@ -24463,8 +25271,8 @@ def generate_dashboard(
     # page is written (made at the first such chunk); removed on every way
     # out from here on
     parking = _ChunkParking(out_path)
-    # The worker processes of the Rebalance, "Skip if closing within" and Sell
-    # simulations, one after another; none starts before it has work
+    # The worker processes of the Rebalance, "Skip if closing within",
+    # weighting and Sell simulations, one after another; none starts before it has work
     slots = WorkerSlots(workers)
     if not slots.usable:
         # The main process walks its cells one after another and keeps none
@@ -24623,6 +25431,8 @@ def generate_dashboard(
                 # within" choices: None ships no key for them at all
                 close_state=("unavailable" if getattr(sweep, "close_sweep", None) is not None
                              else None),
+                # ... and whether it carried the weightings besides Kelly
+                weighted=getattr(sweep, "weight_sweep", None) is not None,
                 # Per-category k's four runs' chunk ids: None (no run of
                 # them packed) ships no key for them at all
                 category_k=catk_ids,
@@ -24786,6 +25596,10 @@ def generate_dashboard(
                                      extra_kpis=khat_cards, kpi_notes=khat_notes,
                                      risk_free=risk_free, live_read=live_read,
                                      catk=filter_data is not None),
+        # How contracts turned out under each weighting, side by side; nothing
+        # at all when the page shows no weighting besides Kelly's. Written
+        # empty: the page script counts the bars for the scenario shown
+        lambda: _section_weight_returns(filter_data),
         lambda: _section_decomposition(trades, series_categories),
         lambda: _section_calibration(trades),
         # Takes the sweep whole (calibration + every point + the primary k),

@@ -68,8 +68,14 @@ Notes:
     today's prices plus the fees paid for it) is missing of its Kelly share of
     the portfolio value, and never more than a new pair would
     (config.held_pair_fraction).
+    compute_trade can be handed another rule for a pair's share of the
+    portfolio value (share_rule). It is for the backtest alone: live runs
+    never pass one and size by Kelly. A share rule changes only how much a
+    pair gets. Kelly still decides whether the pair is worth buying, and
+    every limit on size applies as it does to a Kelly trade.
 """
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
@@ -134,7 +140,8 @@ class TradeSpec:
         kelly_p (float): The model's chance the trade pays, in (0, 1].
         kelly_fraction (float): The share of the portfolio value Kelly calls for, after the
             size cap; for an add-on, reduced by config.held_pair_fraction to what the whole
-            position is missing. The trade may spend less when cash is short.
+            position is missing. The trade may spend less when cash is short. A trade sized
+            by compute_trade's share_rule holds that rule's share here instead of Kelly's.
         cost_with_fees_a (float): market_a's leg cost with its fee; trader funds that market's shard from it.
         cost_with_fees_b (float): market_b's leg cost with its fee. Both default to 0.0.
         cash_need_cents (int | None): Most cash the two orders can take, in whole cents; None if built by hand.
@@ -306,7 +313,8 @@ class _Sizing(NamedTuple):
         price_b (float): market_b's leg price at n, in dollars.
         p (float): The chance of profit (_kelly_p_at), the same at every n.
         profit_ratio (float): Win profit over contract cost; for ranking, not sizing.
-        kelly_fraction (float): Kelly fraction after the size cap; for an add-on, after
+        kelly_fraction (float): Kelly fraction, or the share rule's share when one was
+            handed over, after the size cap; for an add-on, after
             config.held_pair_fraction too.
         budget_dollars (float): What the trade may spend: its share of the portfolio value, at most the cash.
     """
@@ -356,6 +364,7 @@ def _evaluate_size(
     pair: CandidatePair, levels: tuple, n: int, portfolio_value_cents: int,
     settings: LiveSettings, *, k: float, cash_cents: int | None = None,
     refusal_out: dict | None = None,
+    share_rule: Callable[[float, float], float] | None = None,
 ) -> _Sizing | None:
     """
     Price n contract pairs off the book and return how many the budget then buys.
@@ -367,6 +376,11 @@ def _evaluate_size(
     capped fraction becomes config.held_pair_fraction's, what the held pair's
     stake (its worth at today's prices plus the fees paid for it,
     HeldPair.stake_dollars) is missing of that share of the portfolio value.
+
+    A share rule takes the place of Kelly's fraction only once that fraction
+    has come out above 0, so it never decides whether to buy. The size cap,
+    the held stake, the cash and the book's depth then limit its share as
+    they limit Kelly's.
 
     Args:
         pair (CandidatePair): The pair being sized.
@@ -383,6 +397,10 @@ def _evaluate_size(
         refusal_out (dict | None): Keyword-only. When given, its "holds_kelly_share" key is
             set True if an add-on's held pair already holds its Kelly share at this price
             (the refusal compute_trade's log line names); nothing else sets it.
+        share_rule (Callable[[float, float], float] | None): Keyword-only. Another rule
+            for the pair's share of the portfolio value, as compute_trade was handed it:
+            called with p and with what one contract pair costs at n's prices, its fee
+            included, in dollars. None keeps Kelly's fraction.
 
     Returns:
         _Sizing | None: The result, or None if any check fails (such as no edge after fees,
@@ -457,6 +475,12 @@ def _evaluate_size(
     if kelly_fraction <= 0:
         # No positive EV once fees are counted
         return None
+    if share_rule is not None:
+        # Another rule sets how much the pair gets (the backtest's alone: a
+        # live run passes none). It comes after the test above, so a pair with
+        # no edge is refused whatever the rule would give it. The cost it is
+        # handed counts the fee, which a losing pair loses too
+        kelly_fraction = share_rule(p, price_a + price_b + fee_approx)
 
     # The one cap definition, shared with the backtester and enrichment's bound
     # (compute_trade refuses a pair that is not time-series before it gets here)
@@ -540,6 +564,7 @@ def _largest_unwind_closable(
 def _halving_search(
     pair: CandidatePair, levels: tuple, lo: int, hi: int, portfolio_value_cents: int,
     settings: LiveSettings, *, k: float, cash_cents: int | None = None,
+    share_rule: Callable[[float, float], float] | None = None,
 ) -> _Sizing | None:
     """
     Halve the range lo..hi toward the largest count _evaluate_size passes and Kelly funds.
@@ -560,6 +585,9 @@ def _halving_search(
         k (float): Keyword-only, required. The k the pair is sized at
             (compute_trade's pair_k), handed to every count it checks.
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
+        share_rule (Callable[[float, float], float] | None): Keyword-only. Another rule
+            for the pair's share of the portfolio value, handed to every count it checks;
+            None keeps Kelly's.
 
     Returns:
         _Sizing | None: The largest checked count it found, or None if none passed.
@@ -570,7 +598,7 @@ def _halving_search(
             return best
         mid = (lo + hi) // 2
         sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, settings,
-                               k=k, cash_cents=cash_cents)
+                               k=k, cash_cents=cash_cents, share_rule=share_rule)
         if sized is None or sized.target < mid:
             # Too big: a gate fails at this price, or Kelly won't fund this many
             hi = mid - 1
@@ -589,6 +617,7 @@ def _halving_search(
 def _solve_marginal_size(
     pair: CandidatePair, levels: tuple, portfolio_value_cents: int, settings: LiveSettings,
     *, k: float, cash_cents: int | None = None,
+    share_rule: Callable[[float, float], float] | None = None,
 ) -> _Sizing | None:
     """
     Find the largest contract count whose own fill price still justifies buying it.
@@ -624,6 +653,9 @@ def _solve_marginal_size(
         k (float): Keyword-only, required. The k the pair is sized at
             (compute_trade's pair_k), handed to every count it checks.
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
+        share_rule (Callable[[float, float], float] | None): Keyword-only. Another rule
+            for the pair's share of the portfolio value, handed to every count it checks;
+            None keeps Kelly's.
 
     Returns:
         _Sizing | None: The largest checked count, or None if no count works.
@@ -631,19 +663,19 @@ def _solve_marginal_size(
     unwind = _unwind_levels(pair)
     if unwind is None:
         return _halving_search(pair, levels, 1, pair.max_contracts, portfolio_value_cents,
-                               settings, k=k, cash_cents=cash_cents)
+                               settings, k=k, cash_cents=cash_cents, share_rule=share_rule)
     # No count above what the unwind could buy back is allowed (DR-80)
     clamp = _largest_unwind_closable(pair, levels, unwind, pair.max_contracts)
     if clamp < 1:
         return None
     # The largest allowed count, priced first: if it passes, nothing larger can
     top = _evaluate_size(pair, levels, clamp, portfolio_value_cents, settings,
-                         k=k, cash_cents=cash_cents)
+                         k=k, cash_cents=cash_cents, share_rule=share_rule)
     if top is not None and top.target >= clamp:
         return top
     # Below it, the larger of the search under the clamp and the plain search
     found = [_halving_search(pair, levels, 1, hi, portfolio_value_cents, settings,
-                             k=k, cash_cents=cash_cents)
+                             k=k, cash_cents=cash_cents, share_rule=share_rule)
              for hi in (clamp - 1, pair.max_contracts)]
     found = [sized for sized in found if sized is not None]
     return max(found, key=lambda sized: sized.n) if found else None
@@ -937,6 +969,7 @@ def _priced_pair(pair: CandidatePair, n: int, price_a: float, price_b: float) ->
 def compute_trade(
     pair: CandidatePair, portfolio_value_cents: int, *, settings: LiveSettings | None = None,
     cash_cents: int | None = None, quiet: bool = False,
+    share_rule: Callable[[float, float], float] | None = None,
 ) -> TradeSpec | None:
     """
     Size a candidate pair into a TradeSpec, or return None if it is not worth trading.
@@ -1008,6 +1041,13 @@ def compute_trade(
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
         quiet (bool): Keyword-only. True logs the "Trade computed" and add-on lines at
             DEBUG instead of INFO (the backtest sizes many trades); warnings are unchanged.
+        share_rule (Callable[[float, float], float] | None): Keyword-only. For the backtest
+            alone: a live run never passes one. Another rule for the pair's share of the
+            portfolio value, called with its chance of paying and with what one contract
+            pair costs with its fee, in dollars, and returning the share before the size
+            cap. A pair Kelly gives nothing is still not bought. The spec's kelly_fraction
+            then holds this rule's share after the cap. An add-on's refusal line still
+            reads the pair's Kelly share. None sizes by Kelly.
 
     Returns:
         TradeSpec | None: The sized trade, or None if the pair is not a time-series pair, is
@@ -1076,7 +1116,7 @@ def compute_trade(
 
     if levels:
         sized = _solve_marginal_size(pair, levels, portfolio_value_cents, settings,
-                                     k=k, cash_cents=cash_cents)
+                                     k=k, cash_cents=cash_cents, share_rule=share_rule)
         if sized is None:
             # With per-category k, K by days or model mode on, a new pair's line
             # names the k no size fits at (in model mode, the model's chance too)
@@ -1091,7 +1131,7 @@ def compute_trade(
         n = sized.n
     else:
         sized = _evaluate_size(pair, levels, 0, portfolio_value_cents, settings,
-                               k=k, cash_cents=cash_cents)
+                               k=k, cash_cents=cash_cents, share_rule=share_rule)
         if sized is None:
             # With per-category k, K by days or model mode on, a new pair's line
             # names the k no size fits at (in model mode, the model's chance too)

@@ -107,7 +107,7 @@ The backtest builds a `LiveSettings`, so it needs what a live run needs: `k` abo
 
 ## Sharing one simulation between size caps
 
-**Two size caps may share one simulation only at or above both the peak Kelly share and `cap_free_from`** (`backtester._sharing_floor`). The peak is the largest share Kelly asks for on any candidate. Over a modeled book the cap also sets how deep the book is averaged, up to a cap of `1 − k` (the smallest k, with a table of them). So a cap between the peak and that point can still buy something different.
+**Two size caps may share one simulation only at or above both the peak Kelly share and `cap_free_from`** (`backtester._sharing_floor`). The peak is the largest share Kelly asks for on any candidate. Over a modeled book the cap also sets how deep the book is averaged, up to a cap of `1 − k` (the smallest k, with a table of them). So a cap between the peak and that point can still buy something different. A run at another weighting has [one limit for both](backtest-sweeps.md#a-run-at-another-weighting).
 
 - **A higher cap can give a smaller trade, or none.** The deeper average can fail a check that the shallower one passes.
 - **`cap_free_from` is worked out from the candidates, never from the trades made,** because which trades are made depends on the cap. A run that trims held pairs reads it from its own trims as well.

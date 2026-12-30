@@ -14,6 +14,7 @@ How one backtest measures `k`, simulates every setting the Backtest page offers,
 - [The split-half and top-event checks](#the-split-half-and-top-event-checks)
 - [The runs with the tier floors off](#the-runs-with-the-tier-floors-off)
 - [The size-cap sweep](#the-size-cap-sweep)
+- [A run at another weighting](#a-run-at-another-weighting)
 - [The other Skip if closing within choices](#the-other-skip-if-closing-within-choices)
 - [Per-category k's results in the sweep](#per-category-ks-results-in-the-sweep)
 - [The filter bar](#the-filter-bar)
@@ -217,6 +218,42 @@ At a cap above everything Kelly asks for, a higher cap changes nothing, so those
 
 **Log lines:** `Per-trade size cap (backtest): 100% (config.BUDGET_FRACTION); size-cap sweep on` (or `off`), then `Size-cap sweep: N caps (…) x B band(s) x K k, simulated on demand, …`, and the same line starting `Tier floors off: size-cap sweep:`.
 
+## A run at another weighting
+
+`_simulate_at_discount(weighting=...)` sizes each pair by equal risk or maximum Sharpe instead of Kelly. [The sizing notes](../key-patterns/sizing.md#two-other-share-rules-equal-risk-and-maximum-sharpe) give the formulas. `SweepPoint.weighting` and `CapSweep.weighting` record it, and the completion line adds `, weighted by Equal risk` after the size cap. No live run has this setting.
+
+- **It changes how much a pair gets, never which pairs may be bought.** Kelly still decides whether a pair passes on a Monday, and the ranking stays the same. Bigger stakes can still leave too little cash for a later pair.
+- **Size caps share a run only from the largest share any pair could get,** at any size of trade (`config.largest_weighted_share`). A bigger trade pays more for each contract pair, and an equal-risk share grows with that cost. Counting only the share at the best price would show a larger cap a smaller cap's trades, with no error.
+- **That largest share is both `peak_kelly_fraction` and `cap_free_from`.** Kelly's own limit of `1 − k` plays no part, because each book is read as deep as the pair's own largest share needs.
+- **The test for "no cash" must read the same share the book was read for** (`backtester._size_trade`). With Kelly's, a pair whose share is too small for one contract pair would be counted as a lack of cash.
+- **Such a run holds each pair until it pays out, at one k.** `_simulate_at_discount` refuses it beside adding, trimming, selling early, a model or a table of k values. Adding and trimming buy or sell toward Kelly's size, and a model or a table gives each pair a k of its own.
+- **A `CapSweep` at another weighting takes no ready-made points and runs no split-half or top-event check.** The run's own points, and both checks, size by Kelly. Its cells need `end_dates`.
+- **Guard tests:** `tests/test_backtester.py::TestWeighting`. `test_equal_risk_never_shares_a_cap_too_early` fails if the share at the best price is used.
+
+### The other weightings in the saved run
+
+`backtester.WeightSweep` (`BacktestSweep.weight_sweep`) holds the inputs of every scenario at equal risk and at maximum Sharpe: each spread band, tier setting, `k` and size cap. Nothing in it is simulated until `sweep(weighting)` is read, which the page build does (`dashboard._with_weight`). The bar's Weighting menu shows them. `--no-weight-sweep` leaves it out.
+
+- **It holds the run's own lists of pairs, never copies.** A weighting changes how much a pair gets, not which pairs may be bought, so it needs no search of its own. The saved file stores each pair once and hardly grows. Guard test: `tests/test_backtester.py::TestWeightSweep::test_it_holds_the_runs_own_entries`.
+- **It never holds Kelly.** The run's own results are Kelly's, so asking the family for Kelly raises `ValueError`.
+- **It does not depend on per-category k or K by days.** The run's own results are sized at one `k` whatever is saved for live runs. Those two only size runs of their own.
+- **Every cell ends on its eager twin's last day.** `WeightSweep.sweep` refuses a setting when any of its cells has no such day.
+- **`--new-models-only` does not read it.** It takes the run's pairs from the other families, which hold the same ones.
+
+**On the page:**
+
+- **A weighting is a word and a closing choice a number of days.** The page's script reads them through separate functions and grids (`weightAt`, `closeAt`), though Python walks both alike. Never merge them.
+- **A scenario with no result at a weighting reads "was not simulated by this run".** It must never fall through to Kelly's chunk, which would show Kelly's trades under another name.
+- **At another weighting** Rebalance, Sell, the menus that go with them and "Skip if closing within" are shut but keep their values. The two kinds of choice shut each other, because no run combines them. Per-category k "Yes" and Model based trading "Yes" hold Weighting at Kelly.
+- **The Trading tab is told nothing there** (`syncBlocked`), and a red note says why. What was picked meanwhile is told once the menu is back on Kelly, also when Per-category k or Model based trading "Yes" puts it there (`keepPicks`, which must run before "Yes" moves any menu). Back at Kelly with nothing picked, nothing is told (`CHOSEN`). Any proposal from the Trading tab, which opening that tab sends, puts the menu on Kelly (`wanted`) and every other menu on that tab's settings, so picks made at another weighting are dropped. Never add Weighting to `SYNC_FIELDS`, `config.LiveSettings` or `defaults_server.py`.
+- **After a proposal that could not be drawn, a choice sends the settings the bar shows** (`applyFailed` counts every setting as picked), at another weighting too: one pick there, or either "Yes", sends the bar's `k` and size cap once the menu is on Kelly. The red note there says so before anything is sent (`_WEIGHT_UNSHOWN`), so never let it say that the Trading tab keeps its settings. The menu going back to Kelly alone sends nothing (`CHOSEN`), and the red note stays.
+- **A lost weighting costs itself alone,** as a closing choice does, and its option reads "(no results)". With none, the menu is shut on Kelly with a note: "the other weightings were not simulated in this backtest" or "this page has no results for the other weightings; see the log".
+- **"Returns by contract weighting" shows every weighting at once** (`_section_weight_returns`, and `renderWeights` in the page's script), whatever the menu says. It follows the band, tier floors, `k`, size cap and ticks, and reads the plain runs only: no rebalancing, no selling, the run's own "Skip if closing within", no per-category k and no model.
+- **The graph counts contract pairs, never trades.** A pair's percentage return is the same at any size, so a count of trades would draw nearly the same three bars.
+- **A chunk holds no count of pairs.** The script works it out as profit plus stake less slippage, rounded, because a pair that pays is worth one dollar. The three are whole-position dollars and are shipped unrounded, so the count is exact at any size a run can reach. Never work it out from a rounded price or fee per contract, which would move a large position's count. The rule holds for a pair the run neither trimmed, sold nor added to, so never use it on a rebalanced or sold run.
+- **The bars, the caption and the line beneath change together, for the latest choice only** (`WEIGH`). A weighting with no result, or nothing to count, draws no bar and is never divided by.
+- **Guard tests:** `tests/test_dashboard.py::TestWeightMenu`, `TestWeightScript` and `TestWeightGraph`.
+
 ## The other Skip if closing within choices
 
 The run applies one "Skip if closing within" choice to everything, 7 days unless `--buy-min-days-to-close` or `--no-buy-min-days-to-close` says otherwise. `backtester.CloseSweep` holds the entries of the menu's other choices (`config.BUY_MIN_DAYS_TO_CLOSE_CHOICES`: off, 3, 7 and 14 days), so the page can show each. `--no-close-sweep` drops it. [The rule itself](backtest-entries.md#skip-if-closing-within-in-the-backtest) is described with the entry rules.
@@ -249,16 +286,18 @@ Its entries come from fixed rules: tier floors off, band 0 to 1, and "Skip if cl
 
 ## The filter bar
 
-The filter bar sits at the top of the Backtest page: fourteen menus and two lists of check boxes (`dashboard._filter_bar_html`). The guide says [what each one chooses](../../guide/backtest.md#the-filter-bar). Each scenario it offers is a real simulation.
+The filter bar sits at the top of the Backtest page: fifteen menus and two lists of check boxes (`dashboard._filter_bar_html`). The guide says [what each one chooses](../../guide/backtest.md#the-filter-bar). Each scenario it offers is a real simulation.
 
 ### What the bar changes, and what it does not
 
 - **It changes** the trade sections, the trade count at the top, and the `k̂` cards and chart.
+- **Weighting changes only the trade sections and that count.** Every other section stays on Kelly, but the "Returns by contract weighting" graph, which always shows every weighting.
+- **That graph** follows the band, tier floors, `k`, size cap and the ticks, and no other menu.
 - **The Interval Discount section** follows only `k` and the size cap. It always shows the primary band with tier floors on.
 - **The Scenario Explorer** follows the band, tier floors, `k` and size cap, never a category or tag.
 - **Nothing moves** the per-category k table, "Your Live Settings Under Each Pair Ranking" or "K by Days Between Deadlines".
 - **The summary line says what the bar reaches on this page** (`dashboard._bar_reach`). It must never claim more, so a section that could not be built changes the sentence.
-- **`k̂` depends on the band and the tier floors,** never on `k`, the cap, rebalancing or selling.
+- **`k̂` depends on the band and the tier floors,** never on `k`, the cap, the weighting, rebalancing or selling.
 
 ### Leaving out categories and tags
 
@@ -266,7 +305,7 @@ The filter bar sits at the top of the Backtest page: fourteen menus and two list
 - **A tag here is the first tag Kalshi gives the series.** The page files a trade as a live run does (`historical.series_labels`, `config.trade_filter_for`).
 - **Names that differ only in letter case are ticked together,** because a live filter reads them as one.
 - **A tag excluded under every category has no box of its own.** The page's live-rule line names the boxes that show it.
-- **Python works out every figure.** The page's script adds up only a mix of several categories and tags, and must give Python's result. Guard test: `tests/test_dashboard.py::TestMixedSelection`. The words are Python's too.
+- **Python works out every figure but two kinds.** The page's script adds up a mix of several categories and tags, and must give Python's result (`tests/test_dashboard.py::TestMixedSelection`). It also counts the bars of "Returns by contract weighting", and must match the simulator's own counts (`TestWeightGraph`). The words are Python's too.
 
 ### Rules for the bar's data
 
@@ -388,7 +427,7 @@ Work through this list. Most misses give a wrong or empty view with no error.
 **In `backtester.py`:**
 
 1. **Pass the setting as an argument,** from `run_backtest_sweep` down to `_simulate_at_discount`. Never change a global for it: worker processes start from `config`'s own values.
-2. **Record it on `SweepPoint`,** and forward it in `_sim_options`, `_half_split`, `_ex_top_event` and `CapSweep`. Otherwise the checks simulate another setting than the point they judge.
+2. **Record it on `SweepPoint`,** and forward it in `_sim_options`, `_half_split`, `_ex_top_event` and `CapSweep`. Otherwise the checks simulate another setting than the point they judge. A setting the two checks do not take must refuse them instead, as [another weighting](#a-run-at-another-weighting) does.
 3. **Name it in the completion line** when it is not the default, so its lines can be told from the others.
 4. **Check that size caps may still share a run.** A setting whose effect depends on the cap must raise `cap_free_from`. Read [the rules for sharing](backtest-selling-and-rebalancing.md#when-one-run-stands-for-several-settings).
 5. **Check that the narrow bands may still scan only the wide band's pairs,** if the setting changes when a pair is bought.

@@ -30,7 +30,7 @@ How the backtest sells, trims and adds to the pairs it holds, how each rule diff
 - **Checkpoint:** the moment the simulation trades, 09:00 Los Angeles time (`backtester.SCHEDULED_RUN`). Mondays only, or every day in a run that rebalances.
 - **Position:** every open trade joined by a shared market. That is a pair plus all that was added to it.
 - **Lone leg:** for a trim, the later market of a pair, still open after the earlier one paid out $0. For a sale or an add-on, any single market left after its partner paid out.
-- **Family:** a group of runs the backtest saves the inputs of but does not simulate. `BacktestSweep` holds them: `CapSweep` (size caps), `SellSweep`, `RebalanceSweep` and `CloseSweep` ("Skip if closing within"). The runs are simulated while the page is built.
+- **Family:** a group of runs the backtest saves the inputs of but does not simulate. `BacktestSweep` holds them: `CapSweep` (size caps), `SellSweep`, `RebalanceSweep`, `CloseSweep` ("Skip if closing within") and `WeightSweep` ([the other weightings](backtest-sweeps.md#the-other-weightings-in-the-saved-run)). All are simulated while the page is built.
 - **Cell:** one Tier floors setting, spread band and `k`. A band's cells each cover every size cap.
 - **Chunk:** the packed trades and curve of one scenario, as the page loads them.
 - **Modeled ladder:** the bids `depth_model` estimates below a candle's best bid, from the market's volume. A real book is not on record.
@@ -245,6 +245,7 @@ The volume cap reads the day after the checkpoint, which a live run could not kn
 Nothing in them is simulated during the run. The page build simulates each cell it reads.
 
 - **Rebalancing is always both halves.** Every run of `RebalanceSweep` adds and trims together. The two switches are separate only so that a test can try each alone. `TestNoHalfRebalancing` in `tests/test_backtester.py` and `tests/test_dashboard.py` guards it.
+- **Neither family has a run at another weighting than Kelly.** `_simulate_at_discount` refuses adding, trimming or selling early [beside one](backtest-sweeps.md#a-run-at-another-weighting).
 - **A Sell run never rebalances,** and neither does the run's own result. Besides `RebalanceSweep`, only per-category k, the model replays and the comparisons under saved settings can rebalance.
 - **Only all pairs together are simulated,** with no split-half or top-event check. A subset's trims could depend on the cap where the whole run's do not.
 - **The curves end on their eager twin's last day** (`end_dates`, `off_end_dates`), never on the day the page is built. Otherwise neighbouring figures would cover different spans.
@@ -269,7 +270,7 @@ Many settings make the very same trades. The families then reuse one run instead
 - **A move recorded as 0.0 passes no minimum,** and an unknown number of days left stands for no stricter "Rebalance until".
 - **`_sale_reach` answers only for the levels it is given,** so hand it every level the menu has. `_sale_cover` needs both of its bounds on the days.
 - **`sold_grid` raises `RuntimeError`** when a run it simulated makes no sale, because `_sale_reach` said it would.
-- **Size caps share a run** above the largest Kelly share any purchase asked for and the largest cap that shaped a trim (`_sharing_floor`). `KellyTrim.cap_free_from` is therefore recorded for every position looked at, trimmed or not.
+- **Size caps share a run** above the largest Kelly share any purchase asked for and the largest cap that shaped a trim (`_sharing_floor`). `KellyTrim.cap_free_from` is therefore recorded for every position looked at, trimmed or not. A run at another weighting shares from [a limit of its own](backtest-sweeps.md#a-run-at-another-weighting).
 - **Not measured:** how many price-move minimums a real one-year page simulates, how long that takes and how much it adds to the page's files.
 
 ## The Sell and Rebalance menus
@@ -322,7 +323,7 @@ The grey notes beside the menus warn of it. See [the live defaults and the dashb
 
 ## Worker processes
 
-`parallel.WorkerSlots` runs them for the Rebalance, "Skip if closing within" and Sell menus, one menu after another.
+`parallel.WorkerSlots` runs them for the Rebalance, "Skip if closing within" and Sell menus, one menu after another. The other weightings (the same pairs sized by equal risk or maximum Sharpe) run in one job with "Skip if closing within": to that code a weighting is one more choice, named by a word instead of a number of days. One that fails costs that weighting alone.
 
 ### How many, and the memory and disk they need
 
@@ -343,7 +344,7 @@ The grey notes beside the menus warn of it. See [the live defaults and the dashb
 
 ### Settings a worker is handed
 
-A worker starts from `config`'s own values. The main process hands it the ones a run or a test may have changed: `SCHEDULED_RUN`, `TAKE_PROFIT_HOLD_DAYS`, `REBALANCE_MIN_DAYS_SINCE_TRADE` and `CONFIRMED_FEE_MULTIPLIERS` (`_ViewSetup.install`, `_SellTask`).
+A worker starts from `config`'s own values. The main process hands it the ones a run or a test may have changed: `SCHEDULED_RUN`, `TAKE_PROFIT_HOLD_DAYS`, `REBALANCE_MIN_DAYS_SINCE_TRADE`, `CONFIRMED_FEE_MULTIPLIERS` and `EQUAL_RISK_PER_PAIR` (`_ViewSetup.install`, `_SellTask`). `_SellTask` lacks the wait and `EQUAL_RISK_PER_PAIR`, because no Sell run uses either.
 
 **Add any other such setting in both places and to `_kept_inputs`.** Otherwise the workers simulate with `config`'s value, or a stopped build is taken up with the old one.
 
@@ -351,7 +352,7 @@ A worker starts from `config`'s own values. The main process hands it the ones a
 
 - Only the main process numbers the files, in the order of the walk. The page is byte for byte the same at any count (`tests/test_view_workers.py::TestSamePage`).
 - `_SellTask` and `_ViewTask` stay separate, because a Sell run never rebalances.
-- The code that cuts a family down to one band (`_rebalance_band`, `_close_band`) belongs in `dashboard.py`. A change to `backtester.py` makes `--dashboard-only` refuse the saved run.
+- The code that cuts a family down to one band (`_rebalance_band`, `_close_band`, `_weight_band`) belongs in `dashboard.py`. A change to `backtester.py` makes `--dashboard-only` refuse the saved run.
 
 ### When a worker fails
 

@@ -12,7 +12,7 @@
   },
   "cases": {
     "size_cap_sweep": {
-      "page": "6de3227d632ce772bc6e5def0ae198e7ade81de597a6cb6e83262d9d1f6d358b",
+      "page": "fedd39d8220aa7a4e49170886fd7a0cd5aff43743fc94a39e4d5754d2d1c8fed",
       "entries": [
         ".lock",
         "build",
@@ -30,7 +30,7 @@
       }
     },
     "tier_floors_off": {
-      "page": "172ef5e0ea827bab991719b46d1afa371adb4f0e0b6aafa3f63e5c97f7af5735",
+      "page": "30bd35eb8be701111bd8938877a0e00d815ce9d8c42aef8fa23eb9c8ba87d91a",
       "entries": [
         ".lock",
         "build",
@@ -52,7 +52,7 @@
       }
     },
     "tier_floors_off_every_cap": {
-      "page": "d854e3218e683e2a47be8a8663bcb6dad583a3012ae63ec70d5ed93711d6a180",
+      "page": "6a7fb008da942be9662916e56f9d433bf503f3714ad339ff6af6c2b29a9037e9",
       "entries": [
         ".lock",
         "build",
@@ -78,7 +78,7 @@
       }
     },
     "rebalance": {
-      "page": "6fe882fddad1d2506f880f3a66669564d9ad874aa3b8fbb18081903016631eb0",
+      "page": "f32ce89b66c4065f02af5a1e4c6d77bdeb23c7f4e05139aa9aeefb3777a2bc74",
       "entries": [
         ".lock",
         "build",
@@ -110,7 +110,7 @@
       }
     },
     "price_movement": {
-      "page": "ab9400c570c628cc9e16415bdb680e1f4f45d49d39a12ce45fb8bee782e4c714",
+      "page": "365bfe1ef35ea0e1c32810bec121ce79da589c345a1dd6b8bf6054a90d7582d8",
       "entries": [
         ".lock",
         "build",
@@ -146,7 +146,7 @@
       }
     },
     "rebalance_until": {
-      "page": "84d26117b3112217da9a1ef63e013a9f31390344be9b3c4f5801d92f6c046da5",
+      "page": "b88311912f4d260b96b3a767efe99108d20ed63fcc02ee68201965ac504ac5ea",
       "entries": [
         ".lock",
         "build",
@@ -186,7 +186,7 @@
       }
     },
     "sell": {
-      "page": "016247f1f257d04c28dedba6c0d6cc2bc8dad8b9001355327f82630c7d1c2e6d",
+      "page": "3b2abd11dce39178c559790bf96bb6b8ba05c203ea8ed1171e4dcb0f749e0dec",
       "entries": [
         ".lock",
         "build",
@@ -216,7 +216,7 @@
       }
     },
     "sell_and_every_view": {
-      "page": "a6e4f4ae57c74e37cc9fbf388241cea469fe85cdfdd3e3d29480499eb4a2f759",
+      "page": "ec94ed9fbe624c31be416b2d9864f41a5461584269b8c3a66fe5491dda3a19ed",
       "entries": [
         ".lock",
         "build",
@@ -270,7 +270,7 @@
       }
     },
     "rebalance_cell_raises": {
-      "page": "d35c1f519953561785fa1e0436b2947f20f20a6a49d45306fe75a3d3f52f4565",
+      "page": "659476f032d521bd782007aa1af4e8fc112a5f29ead10e3e32f34bbc70358863",
       "entries": [
         ".lock",
         "build",
@@ -292,7 +292,7 @@
       }
     },
     "price_movement_cell_raises": {
-      "page": "80377a74af6fd202a6793838ee099ba137d7e06c238779be50c46228e73c4acb",
+      "page": "2bc44fc0c9da44cad0bfb56b66eedb7d38d8187cc4785bbea56667ae71bab1fa",
       "entries": [
         ".lock",
         "build",
@@ -324,7 +324,7 @@
       }
     },
     "rebalance_until_cell_raises": {
-      "page": "b77c9b82b14c8b0aedea41495b46d124d9bcedd516544206fad7de0cdcfe2a3a",
+      "page": "6e5a401f0e33345c92b98a3b34a5d6d8af4bcebb3a0fa07c369791d2d58e4bf4",
       "entries": [
         ".lock",
         "build",
@@ -360,7 +360,7 @@
       }
     },
     "tier_floors_off_fallback": {
-      "page": "e2bdda4d9ae9c28d5d27ca07b0669443c0a1fd0216e283697b55a9e08e0385d9",
+      "page": "15ca67d6231e6604c115e047df1576783ff712a463874ea122ca610c272f95f5",
       "entries": [
         ".lock",
         "build",
@@ -382,7 +382,7 @@
       }
     },
     "size_cap_fallback": {
-      "page": "11aec1d9f24c0e9eebfef5f7678930241865ba06ad8ce171acc1f0dff9ae1b2d",
+      "page": "195e72e7b2c38c19d8afcb8521cc7ba1d86297055c3d1ce161ff514c633b47bd",
       "entries": [
         ".lock",
         "build",
@@ -396,7 +396,7 @@
       }
     },
     "off_cell_fails_without_fallback": {
-      "page": "2bd7b26ba6f544343ba3278b6504b4d29fad678310ab8c02244e00de02a225ff",
+      "page": "250984315f82ba9b3be0514394774602d07f35247f9dfe68773e1ea082a4f8c2",
       "entries": [
         ".lock",
         "build",
@@ -414,22 +414,22 @@
       }
     },
     "chunk_cannot_be_built": {
-      "page": "d55281b9866e3fef8b932d66c59ccb4e91cec41e5404c1d9b309b805f24395b5",
+      "page": "e47f6115ae28ec5583cd4388e84a368d3f63893aa6d70ad003effc8d37699ead",
       "entries": null,
       "files": {}
     },
     "primary_not_the_first_chunk": {
-      "page": "d55281b9866e3fef8b932d66c59ccb4e91cec41e5404c1d9b309b805f24395b5",
+      "page": "e47f6115ae28ec5583cd4388e84a368d3f63893aa6d70ad003effc8d37699ead",
       "entries": null,
       "files": {}
     },
     "folder_cannot_be_made": {
-      "page": "709c66f903a4b1c765887c48cca1da914008a62a406e6d0c0b044c1bff0ef1bb",
+      "page": "501abea349f579c3adbf5d8fa2bffed677dc0dfa5ab013eab3f53abc36d3a327",
       "entries": null,
       "files": {}
     },
     "sell_build_fails": {
-      "page": "9c2011ccf1e9320951e8dd1e0105f418be9728302920f73253a0335aaeac4974",
+      "page": "80e33ef49c26e87644e82cec791a4afc2e6d009143559f674931850581b41ac0",
       "entries": [
         ".lock",
         "build",
@@ -447,7 +447,7 @@
       }
     },
     "sell_view_only": {
-      "page": "6ad7710b19325add5002153e30143ee0469b0aae6643890a508f4382bfe139f2",
+      "page": "48765506f451c2827365511cfc5f6a3f567acd8dc743056c4df7e06565e36364",
       "entries": [
         ".lock",
         "build",
@@ -469,7 +469,7 @@
       }
     },
     "one_chunk": {
-      "page": "62f3628594cba7ba30aa5a2866e948f83e823b928bdc377c248f12b8a4a7d403",
+      "page": "f084e506c11d8f0e6e0d9291f82cca58c574111f68af74a9fa9d55ea44c3b5be",
       "entries": null,
       "files": {}
     }
@@ -1429,6 +1429,182 @@
         "tier_floors_off": "39ba3cc646f9541cfae9bc5b661d1a23b994c11f8f033726a8848a8a3bdf26f4",
         "tier_floors_off_every_cap": "c9938363da95a7a601a1f07f5b0dee758841ee943696b1eb592b0f90c988c204",
         "tier_floors_off_fallback": "00d9890282754978245f317974477a9e1356daa941d888db42ec889a8cb6aebb"
+      }
+    },
+    {
+      "cases": [
+        "chunk_cannot_be_built",
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "primary_not_the_first_chunk",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The filter bar gains the \"Weighting\" menu right after \"Size cap\": on these pages, whose runs worked out no other weighting, Kelly alone, shut, with a grey note saying why. The page script gains what that menu does, and the Terms section the row \"Contract weighting\". Each case was built by the tree before and the tree after and compared: every chunk file and each folder's entries are byte-identical, and the new page with that menu and that row taken out and the previous script put back is the previous page (the two pages with no filter bar gain the row alone), so the page's data block is unchanged. No figure moved. Amended by hand: each moved digest replaced by the one the same module computes for the tree after; source_sha, source_tree and rendering_env are unchanged.",
+      "previous_page": {
+        "chunk_cannot_be_built": "d55281b9866e3fef8b932d66c59ccb4e91cec41e5404c1d9b309b805f24395b5",
+        "folder_cannot_be_made": "709c66f903a4b1c765887c48cca1da914008a62a406e6d0c0b044c1bff0ef1bb",
+        "off_cell_fails_without_fallback": "2bd7b26ba6f544343ba3278b6504b4d29fad678310ab8c02244e00de02a225ff",
+        "one_chunk": "62f3628594cba7ba30aa5a2866e948f83e823b928bdc377c248f12b8a4a7d403",
+        "price_movement": "ab9400c570c628cc9e16415bdb680e1f4f45d49d39a12ce45fb8bee782e4c714",
+        "price_movement_cell_raises": "80377a74af6fd202a6793838ee099ba137d7e06c238779be50c46228e73c4acb",
+        "primary_not_the_first_chunk": "d55281b9866e3fef8b932d66c59ccb4e91cec41e5404c1d9b309b805f24395b5",
+        "rebalance": "6fe882fddad1d2506f880f3a66669564d9ad874aa3b8fbb18081903016631eb0",
+        "rebalance_cell_raises": "d35c1f519953561785fa1e0436b2947f20f20a6a49d45306fe75a3d3f52f4565",
+        "rebalance_until": "84d26117b3112217da9a1ef63e013a9f31390344be9b3c4f5801d92f6c046da5",
+        "rebalance_until_cell_raises": "b77c9b82b14c8b0aedea41495b46d124d9bcedd516544206fad7de0cdcfe2a3a",
+        "sell": "016247f1f257d04c28dedba6c0d6cc2bc8dad8b9001355327f82630c7d1c2e6d",
+        "sell_and_every_view": "a6e4f4ae57c74e37cc9fbf388241cea469fe85cdfdd3e3d29480499eb4a2f759",
+        "sell_build_fails": "9c2011ccf1e9320951e8dd1e0105f418be9728302920f73253a0335aaeac4974",
+        "sell_view_only": "6ad7710b19325add5002153e30143ee0469b0aae6643890a508f4382bfe139f2",
+        "size_cap_fallback": "11aec1d9f24c0e9eebfef5f7678930241865ba06ad8ce171acc1f0dff9ae1b2d",
+        "size_cap_sweep": "6de3227d632ce772bc6e5def0ae198e7ade81de597a6cb6e83262d9d1f6d358b",
+        "tier_floors_off": "172ef5e0ea827bab991719b46d1afa371adb4f0e0b6aafa3f63e5c97f7af5735",
+        "tier_floors_off_every_cap": "d854e3218e683e2a47be8a8663bcb6dad583a3012ae63ec70d5ed93711d6a180",
+        "tier_floors_off_fallback": "e2bdda4d9ae9c28d5d27ca07b0669443c0a1fd0216e283697b55a9e08e0385d9"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The page script gains what fills the \"Returns by contract weighting\" graph. These pages, whose runs worked out no other weighting, have no such section, so the script is all that differs. Each case was built by the tree before and the tree after and compared: every chunk file and each folder's entries are byte-identical, and the new page with the previous script put back is the previous page. The two pages with no filter bar did not move. No figure moved. Amended by hand: each moved digest replaced by the one the same module computes for the tree after; source_sha, source_tree and rendering_env are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "5be4ab984159d8503c46a7f8023a24b24ea819b30e213786f5f4783683fbf592",
+        "off_cell_fails_without_fallback": "0890b7f31f597ce103a6892368bd5fdb8a75a1144f0bdb7c340d67101f51ba8e",
+        "one_chunk": "29dc5b4ebcbc5283df7d21596b1759d183a12ce5812e7e44484b44e423b2cb14",
+        "price_movement": "8009e9ae9c02833fd28f5870fcb870b6c2344f7e63446810818ff0274e722189",
+        "price_movement_cell_raises": "bc739f930bac6498e6bc5c38f9ea1669b217111cff5770973a2ab0a1661c9481",
+        "rebalance": "10c518a8ab053a2095418a057f06cd30ca94195157b1137a6931a735f0a42c4d",
+        "rebalance_cell_raises": "7c9d96b9d6c7a4be2acdc0d3c93f4c1a96ebc25bd22048a2e2b30dbe6393af3a",
+        "rebalance_until": "9aa1941d6715742c03bfe5d088b267af17fcbdde85fdb3c6696535189b34806c",
+        "rebalance_until_cell_raises": "894b2589ebf42f20e73dbe980d94c8147ae75c8fb391afb1a38587fe75cf7bb7",
+        "sell": "208a8b8aef93187a4f3877960b110a884d57cfee8295fd704cc0d3eea18495c9",
+        "sell_and_every_view": "d70b27c6625573160ed9a5a4f816677061d9eb8e3c1d9afdf17adfb89d5be733",
+        "sell_build_fails": "b0fef22e365099d7122be5d8b1cf86657d03f6c0969580fd0bd2dfb138f17f20",
+        "sell_view_only": "804be157b6f9a33c8123ddea91750d763943ee995cfddb604f93f6a2fcc33618",
+        "size_cap_fallback": "0f45f00fd152655f6e46a2e1580ec5fcc81355900d07f76ea266a42d724e272e",
+        "size_cap_sweep": "e9d5448d92188001059ac6003927ad18d384aaee819c1fb9ef585d924972bb42",
+        "tier_floors_off": "b7f96a89311aa2ddda62de98c14cdb3f24134ee63d710a8bdb85f429058dac41",
+        "tier_floors_off_every_cap": "153c553c409ffc0015a3fef4adfc80d527524e7948b8ff4d17019a054597a233",
+        "tier_floors_off_fallback": "334e56297a43bb3983a1347dd03196d0b249ebf2e75cc3371662956f97424a1b"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The Size cap menu's 100% choice reads \"off (no cap)\", true at every weighting, the hover texts of Per-category k and Model based trading name Weighting among what \"Yes\" holds, and the page script tells the Trading tab nothing when Weighting goes back to Kelly with no live setting chosen. Each case was built by the tree before and the tree after and compared: every chunk file and each folder's entries are byte-identical, and the new page with the previous label (in the menu and the base data block), hover texts and script put back is the previous page. The two pages with no filter bar did not move. No figure moved. Amended by hand: each moved digest replaced by the one the same module computes for the tree after; source_sha, source_tree and rendering_env are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "e8fab57c65140147c2ce25aa9589136618119b8c9d4b8fa9d22d0c3a2de2529d",
+        "off_cell_fails_without_fallback": "2c5a660b135f379f4b81feee62199471d5f48231e26ad2d2ee32c626d8f7f822",
+        "one_chunk": "7ed5182a32ebf94fc14e35f64083bb49722e9eee57e556f9b24437b11448e7be",
+        "price_movement": "d6e8102989283e909884dfd9367f113b20fb637e95fdda0e1b8aaa8730c05f2e",
+        "price_movement_cell_raises": "74daac38b29a26a63e4c19c05372071cd41e10ee42fed7162ff5b95d92e7377e",
+        "rebalance": "3a3e75ab8a52dd5eebb5781293c42bd9997dab1c9e777376087ee00a63a00926",
+        "rebalance_cell_raises": "30adcb67e4a08a6b03f805136e4a39f4b4e4f8225e1bc8c6349c07cf575fdae9",
+        "rebalance_until": "5059260f9935e2bedd57a70110f24e2ca9a5ecbd468f7754fc7b32dc0a7fd7e9",
+        "rebalance_until_cell_raises": "82d8c52267ea189e50cb225fd6768655a7edf66b197caa3930ceb204efcd634a",
+        "sell": "3e82f1d04df96dea748a87bd748c0932e65b675a727467a929434e94914e7c81",
+        "sell_and_every_view": "af5c60e449e564c68acdbde2a782c2587792381c6f637f39ee0fb7670043d99d",
+        "sell_build_fails": "1ee2f8e34617eaadf88cb12e89264b5d6a5147cddd60ff27b48b13f830c7a4ba",
+        "sell_view_only": "3221f07071834bca7ca804edf6c9c855f334b27a0349fef9498bd479276b8bf6",
+        "size_cap_fallback": "2f999cef0bd2b8a03c045c70965441ea7901b95f535a94b590c4fcb4ecd291e9",
+        "size_cap_sweep": "8079addb611b59cb669d1be9a6789e4f9156f598e5dee41e87801b4125888ce2",
+        "tier_floors_off": "020b4bf755a58b9e088c4d26d6415762cec24f0c65cebb349b650a941cfb75f6",
+        "tier_floors_off_every_cap": "5c49c586fc90e8b52847090deea274b271d87e4105e7591ce47a5b3b96b8c58a",
+        "tier_floors_off_fallback": "fd988cc9f214513f37569484f16bdc64bb1d261ea94620ecd33c7b06d4dd060d"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "After a Trading tab proposal that could not be drawn, the page script's red note at a weighting other than Kelly says that the next choice on the bar proposes the settings the bar shows once Weighting is on Kelly. These pages, whose runs worked out no other weighting, do not hold that note, so the script is all that differs. Each case was built by the tree after: every chunk file and each folder's entries have the digests of the tree before, and the new page with the previous script put back is the previous page. The two pages with no filter bar did not move. No figure moved. Amended by hand: each moved digest replaced by the one the same module computes for the tree after; source_sha, source_tree and rendering_env are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "2ea477cd9f74d63df6aad4547824cfb13fcfb4d9438bbcd00523b7a4efcc4be3",
+        "off_cell_fails_without_fallback": "d741cc2e76a545cbabb768b40f28d492ff04c75e1d5999cb81ab4a6da2f5447c",
+        "one_chunk": "052796b2baa914347827e9f5c1c6592dee2ad374b9dcc2f44024eb21657495c8",
+        "price_movement": "cd20797a78f4ec9a9dbd74d2fbbf5990d45bc37136dd5d98cf85084858bcf0ff",
+        "price_movement_cell_raises": "8a84e2895ba5a409ff0ce47748cfa37c3c5e5c04bab7a8c1481738a63260be23",
+        "rebalance": "db8c39fea3ce35767ff36111dfd14e205daff17001b6a28c2e803e0d0ff33774",
+        "rebalance_cell_raises": "6022c1fbe4077a833527b1a91a09090da38f276975abca4111a55de27fe6e24f",
+        "rebalance_until": "f7088215e84a745e39865127088bc4453fd20847a20c803ff93008d92a56edfc",
+        "rebalance_until_cell_raises": "9eb7beaaf85fa41f4d888f241cc55363a63d11dfd1266485460b2b327ac9a135",
+        "sell": "475976def5670478a3f23d1bde70c928dfca114307075bc5384d8a5434a8ae7c",
+        "sell_and_every_view": "d80cbe3dde3d3a8e1a671b688ce4e59ca57701ae8df1d077b63a4583a9ac7984",
+        "sell_build_fails": "cdd7fdfb9af44bad7f4f33837e11248be5cbfd30f5201a499c0109f20c96ced3",
+        "sell_view_only": "6a6e1e59a5fcc95e974660d415b826ef07c5a1ec61687926a24fcf56a0e912e8",
+        "size_cap_fallback": "c83ef25e6f0efd5d702e9ddf454b92f65e70d9343044a4b8ba20dfdb27769b62",
+        "size_cap_sweep": "b44d359b7125ed27471e167a7d9d19d11af06b621d793ef87f87234f61957eb1",
+        "tier_floors_off": "f11206d6d6648bccc03136f2b577864e53ed780535a3e6108be33247d1f4adaa",
+        "tier_floors_off_every_cap": "0d5c41356842e529a66ef112feab734095bf9a676b1af81bce8bc58407a0dd58",
+        "tier_floors_off_fallback": "e44d67be52d2db5e7a73f74a51f3849baeb719406e100e0bfe1ffdec015c9338"
       }
     }
   ]
