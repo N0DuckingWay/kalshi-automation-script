@@ -204,7 +204,7 @@ These constants share a value and nothing else. Changing one must not change the
 
 **Two exceptions, where the values must be changed together:**
 
-- `KELLY_TRIM_MAX_BID_DROP` equals the last of `DEPTH_MODEL_DISTANCES`, so a live trim reaches as deep as the backtest's modeled order book (`tests/test_config.py::TestKellyTrimBids`).
+- `KELLY_TRIM_MAX_BID_DROP` equals the last of `DEPTH_MODEL_DISTANCES`, so a live trim reaches as deep as the backtest's modeled order book (`tests/test_seller.py::TestTrimParityWithTheBacktest`).
 - `PAIR_FEATURE_QUOTE_RANGE` equals the prices the backtest's entry step and the candle reader use, `CANDLE_NO_ASK_CEILING` among them (`tests/test_pair_features.py::TestQuoteRangeParity`).
 
 | Value | Constants that hold it |

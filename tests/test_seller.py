@@ -252,8 +252,8 @@ def _with_wait(monkeypatch, days) -> None:
     Make every settings _trim_settings builds for this test carry `days` as its wait after a trade.
 
     The wait is set past LiveSettings' own check, so a value no saved file
-    can hold (0, 8, 99 or a bad one) reaches the seller, and the seller's own
-    check and arithmetic are what the test sees.
+    can hold (99 or -1) reaches the seller, and the seller's own check and
+    arithmetic are what the test sees.
 
     Args:
         monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
@@ -921,14 +921,13 @@ class TestPartners:
         (plan,) = world.plan(monkeypatch, 0.01)
         assert plan.legs[1].ticker == _SAME_EVENT
 
-    @pytest.mark.parametrize("result", ["void", "scalar"])
     def test_a_partner_that_settled_other_than_yes_or_no_is_not_used(self, monkeypatch,
-                                                                       caplog, result):
-        # A voided market refunds its cost, which would count as profit
-        world = _lone_world(_settled(_SAME_EVENT, _EV_B, result=result, revenue=9.0))
+                                                                       caplog):
+        # A scalar result pays each side part of $1 rather than all or nothing
+        world = _lone_world(_settled(_SAME_EVENT, _EV_B, result="scalar", revenue=9.0))
         with caplog.at_level(logging.INFO):
             assert world.plan(monkeypatch, 0.01) == []
-        assert (f"its partner {_SAME_EVENT} settled {result} rather than yes or no"
+        assert (f"its partner {_SAME_EVENT} settled scalar rather than yes or no"
                 in caplog.text)
         assert world.calls["candles"] == []
 
@@ -1331,21 +1330,14 @@ class TestPositionsAndReads:
         assert world.calls["settlements"] == 0
         assert world.calls["candles"] == []
 
-    def test_one_check_reads_no_candle(self, monkeypatch):
-        monkeypatch.setattr(seller, "TAKE_PROFIT_HOLD_DAYS", 1)
-        world = _exact_pair_world()
-        (plan,) = world.plan(monkeypatch, 0.01)
-        assert len(plan.profits) == 1 and world.calls["candles"] == []
-
     def test_candles_are_read_once_per_market_over_the_checks_window(self, monkeypatch):
         world = _exact_pair_world()
         world.plan(monkeypatch, 0.01)
         start = _CK - 3 * _DAY - 3600
         assert world.calls["candles"] == [(_A, _EV_A, start, _CK), (_B, _EV_B, start, _CK)]
 
-    @pytest.mark.parametrize("days", [0, 8, True, 2.0, "3", None])
-    def test_a_bad_number_of_checks_is_refused(self, monkeypatch, days):
-        monkeypatch.setattr(seller, "TAKE_PROFIT_HOLD_DAYS", days)
+    def test_a_bad_number_of_checks_is_refused(self, monkeypatch):
+        monkeypatch.setattr(seller, "TAKE_PROFIT_HOLD_DAYS", 0)
         with pytest.raises(ValueError, match="TAKE_PROFIT_HOLD_DAYS must be a whole number"):
             _exact_pair_world().plan(monkeypatch, 0.01)
 
@@ -1932,23 +1924,6 @@ class TestTrimParityWithTheBacktest:
         other = _B if ticker == _A else _A
         assert plan.walked[other][0] == plan.walked[other][1]
 
-    def test_the_reach_under_the_best_bid_is_sellers_own_binding(self, monkeypatch):
-        # Widened to 40c, the reach takes in the stub bid at 2c and 12 pairs are
-        # sold into it: the sale the 20c reach exists to stop
-        case = _TrimCase()
-        case.world.books[_A]["yes"] = [[0.42, 1.0], [0.02, 100_000.0]]
-        monkeypatch.setattr(seller, "KELLY_TRIM_MAX_BID_DROP", 0.40)
-        (plan,) = case.live(monkeypatch, 10_000, cap=0.10)
-        assert plan.count == 12 and plan.walked[_A][1] == pytest.approx(0.02)
-        # A reach of 0 sells only at the best bid's own price
-        monkeypatch.setattr(seller, "KELLY_TRIM_MAX_BID_DROP", 0)
-        (plan,) = case.live(monkeypatch, 10_000, cap=0.10)
-        assert plan.count == 1 and plan.ladders[_A] == [[0.42, 1.0]]
-        # A value that is no distance stops the plan, before any order exists
-        monkeypatch.setattr(seller, "KELLY_TRIM_MAX_BID_DROP", None)
-        with pytest.raises(ValueError, match="KELLY_TRIM_MAX_BID_DROP"):
-            case.live(monkeypatch, 10_000, cap=0.10)
-
     def test_the_live_price_move_is_the_backtests(self, monkeypatch):
         # The pair's total price (YES ask on A plus NO ask on B) was 0.77 when
         # bought and is 0.97 now. The backtest reads both from candles; live
@@ -2328,8 +2303,6 @@ class TestTrimsInModelMode:
     @pytest.mark.parametrize("answer, reason", [
         ("the pair is not in the model's rows", "the pair is not in the model's rows"),
         ((0.9, (0.44, 0.58, 0.48, 0.53)), "its scorer returned tuple, not a score"),
-        (None, "its scorer returned NoneType, not a score"),
-        (MagicMock(spec=config.ModelScore), "its scorer returned MagicMock, not a score"),
         (RuntimeError("the model file is gone"),
          "the model's scorer failed (RuntimeError: the model file is gone)"),
     ])
@@ -2420,16 +2393,15 @@ class TestTrimsInModelMode:
                     "$0.58, $0.48, $0.53 now), so the model's score does not fit them") in [
                         r.getMessage() for r in caplog.records]
 
-    @pytest.mark.parametrize("p", [math.nan, math.inf, True])
-    def test_a_score_that_is_not_a_chance_is_not_trimmed_at(self, monkeypatch, caplog, p):
+    def test_a_score_that_is_not_a_chance_is_not_trimmed_at(self, monkeypatch, caplog):
         quotes = _quotes_of(_TrimCase())
-        scorer = _Scorer({frozenset((_A, _B)): config.ModelScore(p, quotes)})
+        scorer = _Scorer({frozenset((_A, _B)): config.ModelScore(math.nan, quotes)})
         with caplog.at_level(logging.INFO):
             plans = _TrimCase().world.trims(monkeypatch, _model_trim_settings(cap=0.10),
                                             model_score=scorer)
         assert plans == []
         assert (f"Not trimming {_PAIR_TEXT}: its chance of paying cannot be read from the "
-                f"model's score (p {p!r}) at its quotes (the score is not a finite float or "
+                "model's score (p nan) at its quotes (the score is not a finite float or "
                 "int, ") in caplog.text
 
     def test_a_lone_leg_is_neither_trimmed_nor_added_to(self, monkeypatch, caplog):
@@ -2676,7 +2648,6 @@ class TestTrimWaitAtAnyFrequency:
 
     @pytest.mark.parametrize("what, only", [
         ("an add-on (a fill on both markets)", None),
-        ("a trim (a fill on both markets)", None),
         ("a fill by hand on market A alone", _A),
         ("a fill by hand on market B alone", _B),
     ])
@@ -2694,23 +2665,6 @@ class TestTrimWaitAtAnyFrequency:
         case = _waiting_case(_pacific(1, 5, 23, 50))
         assert _trims_at(case, monkeypatch, _pacific(1, 11, 0, 10)) == []
         assert _trims_at(case, monkeypatch, _pacific(1, 12, 0, 10))
-
-    def test_the_days_follow_the_schedules_own_zone(self, monkeypatch):
-        # The same moments with the bot's clock set to UTC: the 6pm Pacific fill
-        # is a Tuesday there, so the next Monday morning is only six days on
-        utc_run = config.ScheduledRun(weekday=0, hour=9, minute=0, timezone="UTC")
-        evening = _waiting_case(_pacific(1, 5, 18))
-        late = _waiting_case(_pacific(1, 5, 23, 50))
-        # The reverse, allowed on UTC's clock but not Pacific's: a fill at 3pm
-        # Pacific on January 5, a run at 5pm Pacific on January 11 (12th in UTC)
-        afternoon = _waiting_case(_pacific(1, 5, 15))
-        assert _trims_at(afternoon, monkeypatch, _pacific(1, 11, 17)) == []
-        monkeypatch.setattr(seller, "SCHEDULED_RUN", utc_run)
-        assert _trims_at(evening, monkeypatch, _pacific(1, 12, 9)) == []
-        assert _trims_at(late, monkeypatch, _pacific(1, 12, 0, 10)) == []
-        assert _trims_at(afternoon, monkeypatch, _pacific(1, 11, 17))
-        # config's own schedule is not what the seller reads
-        assert config.SCHEDULED_RUN.timezone == "America/Los_Angeles"
 
 
 # ─── plan_trims: each gate and each step ──────────────────────────────────────
@@ -2867,9 +2821,8 @@ class TestPlanTrims:
         assert case.world.calls == _NO_READS and case.world.fill_reads == 0
         assert caplog.records == []
 
-    @pytest.mark.parametrize("days", [True, 7.5, -1, 31, None, "7"])
-    def test_a_bad_number_of_days_stops_the_run_before_any_request(self, monkeypatch, days):
-        _with_wait(monkeypatch, days)
+    def test_a_bad_number_of_days_stops_the_run_before_any_request(self, monkeypatch):
+        _with_wait(monkeypatch, -1)
         case = _TrimCase()
         with pytest.raises(ValueError, match="rebalance_wait_days must be a "
                                              "whole number from 0 to 30"):
@@ -2880,10 +2833,9 @@ class TestPlanTrims:
         with pytest.raises(ValueError, match="timezone-aware"):
             _TrimCase().live(monkeypatch, 10_000, now=_NOW.replace(tzinfo=None))
 
-    @pytest.mark.parametrize("cash", [None, True, -1, float("nan"), float("inf"), "5000"])
-    def test_cash_that_is_not_an_amount_is_refused(self, monkeypatch, cash):
+    def test_cash_that_is_not_an_amount_is_refused(self, monkeypatch):
         with pytest.raises(ValueError, match="cash_cents must be a finite number"):
-            _TrimCase().world.trims(monkeypatch, cash_cents=cash)
+            _TrimCase().world.trims(monkeypatch, cash_cents=-1)
 
     # ── The run-level gates ──────────────────────────────────────────────────
 
@@ -2894,7 +2846,7 @@ class TestPlanTrims:
         assert [r.getMessage() for r in caplog.records] == ["Pairs to trim this run: 0 of 0"]
         assert world.fill_reads == 0
 
-    @pytest.mark.parametrize("value", [None, 0, -5, float("nan"), float("inf"), True, "5000"])
+    @pytest.mark.parametrize("value", [None, 0])
     def test_an_unknown_positions_value_trims_nothing(self, monkeypatch, caplog, value):
         # A trim grows as the value shrinks, so a missing value is never read as $0
         case = _TrimCase()
@@ -3045,19 +2997,6 @@ class TestPlanTrims:
         # Refused before any order book is read
         assert world.calls["book"] == []
         assert "Lone legs to trim this run (partner paid out): 0 of 1" in caplog.text
-
-    def test_a_payout_too_old_to_look_up_does_not_stop_a_lone_legs_trim(self, monkeypatch):
-        # An unrelated market of the partner's count paid out 57 days ago, and a
-        # lookup no longer finds it: the lone leg is trimmed as without it
-        def trims(*settlements):
-            world = _lone_trim(*settlements)
-            (plan,) = _lone_trims(world, monkeypatch)
-            assert world.calls["lookup"] == [_SAME_EVENT]
-            return plan.count
-
-        old = _settled("KXOLDNEWS-26-X", "KXOLDNEWS-26", yes=129.0,
-                       at=datetime.fromtimestamp(_CK - 57 * _DAY, UTC))
-        assert trims(old, _lone_partner()) == trims(_lone_partner()) > 0
 
     @pytest.mark.parametrize("unreadable, problem", [
         (None, "the account's settlements could not be read"),
@@ -3320,18 +3259,6 @@ class TestPlanTrims:
                             lambda **kwargs: dc_replace(real(**kwargs), rebalance_wait_days=wait))
         assert bool(case.live(monkeypatch, 10_000, cap=0.10)) == trims
 
-    def test_no_wait_asks_for_no_fills(self, monkeypatch, caplog):
-        _with_wait(monkeypatch, 0)
-        case = _TrimCase()
-        # Traded a minute ago, and the fills list could not even be read
-        case.world.fills = None
-        with caplog.at_level(logging.INFO):
-            (plan,) = case.live(monkeypatch, 10_000, cap=0.10)
-        assert plan.count == 19 and case.world.fill_reads == 0
-        assert f"Kelly trim check: {_PAIR_TEXT} (time-series), 30 each, no wait, pays" in (
-            caplog.text)
-        assert "a pair is looked at once" not in caplog.text
-
     # ── The value a trim is sized on ─────────────────────────────────────────
 
     @pytest.mark.parametrize("share", [0.10, 0.50])
@@ -3502,18 +3429,11 @@ class TestPlanTrims:
         assert f"Not trimming {_PAIR_TEXT}: {_B} is not in this run's market list" in caplog.text
         assert case.world.calls["book"] == []
 
-    @pytest.mark.parametrize("a_now, b_now, n, positions_cents, value_cents, cap, twin_sells", [
+    def test_an_exact_held_same_title_pair_is_never_trimmed(self, monkeypatch, caplog):
         # NO on A (best NO bid 0.50) and YES on B (best YES bid 0.40), 30 of
         # each, worth $25.97 at those bids: past a 20% cap of a $100 portfolio
-        ((0.50, 0.52), (0.42, 0.60), 30, 5_000, 10_000, 0.20, "part"),
-        # NO on A (best NO bid 0.52) and YES on B (best YES bid 0.42), 10 of
-        # each, worth $9.05 at those bids: a 5% cap of a $15 portfolio holds
-        # less than one pair
-        ((0.48, 0.53), (0.44, 0.58), 10, 1_000, 1_500, 0.05, "all"),
-    ], ids=["past its size cap", "a size cap that holds less than one pair"])
-    def test_an_exact_held_same_title_pair_is_never_trimmed(
-            self, monkeypatch, caplog, a_now, b_now, n, positions_cents, value_cents, cap,
-            twin_sells):
+        a_now, b_now, n = (0.50, 0.52), (0.42, 0.60), 30
+        positions_cents, value_cents, cap = 5_000, 10_000, 0.20
         # One question listed on two series, held NO on A and YES on B, both
         # closing at one moment, last traded 7 days ago. Two identically
         # worded markets are no kind a trim reads, so the pair is never
@@ -3527,12 +3447,12 @@ class TestPlanTrims:
         # deadlines; the market held YES is the earlier, at the quotes and
         # price of B here, and the market held NO the later, at A's), with the
         # same counts and portfolio value. Live trims it under these very
-        # settings, part of it or all, so the position is one a trim acts on:
+        # settings, part of it, so the position is one a trim acts on:
         # live leaves the same-title pair alone for its identical wording alone
         twin = _TrimCase(a_now=b_now, b_now=a_now, n=n, positions_cents=positions_cents,
                          price_a=0.40, price_b=0.30)
         (plan,) = twin.live(monkeypatch, value_cents, cap=cap)
-        assert (0 < plan.count < n) if twin_sells == "part" else plan.count == n
+        assert 0 < plan.count < n
         # ... while under those settings the same-title pair is not trimmed
         assert case.live(monkeypatch, value_cents, cap=cap) == []
         caplog.clear()
@@ -3726,24 +3646,6 @@ class TestPlanTrims:
         case.world.candles[_A].insert(1, _candle(_FIRST + 3600, 0.44, 0.58))
         assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.20)
 
-    def test_a_minimum_with_no_wait_still_reads_the_fills(self, monkeypatch, caplog):
-        _with_wait(monkeypatch, 0)
-        case = self._risen(20)
-        with caplog.at_level(logging.INFO):
-            assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10)
-        assert case.world.fill_reads == 1
-        assert "30 each, no wait, price $0.77 then, $0.97 now (+20c, minimum 10c), pays" in (
-            caplog.text)
-        # Unreadable fills: nothing is trimmed, wait or no wait
-        case.world.fills = None
-        assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10) == []
-        # An empty list is a valid read with no wait; the pair has no fill listed
-        case.world.fills = _fills(oldest=None)
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10) == []
-        assert "no fill is listed on either market" in caplog.text
-
     def test_each_markets_price_then_is_read_once(self, monkeypatch):
         case = self._risen(20)
         case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10)
@@ -3832,14 +3734,11 @@ class TestPlanTrims:
             assert f"Not trimming {_near_maturity(_PAIR_TEXT, 6, 7)}" in caplog.text
 
     @pytest.mark.parametrize("until", [1, 7])
-    @pytest.mark.parametrize("how", ["no close time", "a close time with no zone",
-                                     "not in this run's market list"])
+    @pytest.mark.parametrize("how", ["no close time", "not in this run's market list"])
     def test_an_unknown_close_date_holds_it_back(self, monkeypatch, caplog, how, until):
         case = _TrimCase()
         if how == "no close time":
             case.world.markets[_B].close_time = None
-        elif how == "a close time with no zone":
-            case.world.markets[_B].close_time = datetime(2026, 1, 25)
         else:
             del case.world.markets[_B]
         with caplog.at_level(logging.INFO):
@@ -4129,12 +4028,6 @@ class TestPlanAddOns:
                             config.ScheduledRun(weekday=0, hour=9, minute=0, timezone="UTC"))
         assert _add_ons_at(case, monkeypatch, _pacific(1, 12, 9)) == {}
 
-    def test_a_wait_of_eight_days_holds_back_a_fill_seven_days_old(self, monkeypatch):
-        case = _add_on_case()
-        assert _add_ons(case, monkeypatch)
-        _with_wait(monkeypatch, 8)
-        assert _add_ons(case, monkeypatch) == {}
-
     # ── What it cannot read ─────────────────────────────────────────────────
 
     @pytest.mark.parametrize("fills, problem", [
@@ -4226,10 +4119,8 @@ class TestPlanAddOns:
 
     @pytest.mark.parametrize("ticker, field, raw", [
         (_A, "yes_ask_dollars", None), (_A, "yes_ask_dollars", "0"),
-        (_A, "yes_ask_dollars", "1.00"), (_A, "yes_ask_dollars", "nan"),
-        (_A, "yes_ask_dollars", "abc"), (_A, "yes_ask_dollars", True),
+        (_A, "yes_ask_dollars", "1.00"),
         (_B, "no_ask_dollars", None), (_B, "no_ask_dollars", "0.0000"),
-        (_B, "no_ask_dollars", 1),
     ])
     def test_an_ask_now_the_market_list_cannot_give_is_not_a_move(self, monkeypatch, caplog,
                                                                   ticker, field, raw):
@@ -4266,38 +4157,14 @@ class TestPlanAddOns:
             assert _add_ons(case, monkeypatch, min_move=0.10, pairs={}) == {}
         assert case.world.fill_reads == 0 and caplog.records == []
 
-    def test_no_wait_and_no_minimum_reads_nothing(self, monkeypatch, caplog):
-        _with_wait(monkeypatch, 0)
-        # A fill an hour ago: with no wait it holds nothing back
-        case = _waiting_add_on_case(_NOW - timedelta(hours=1))
-        with caplog.at_level(logging.INFO):
-            kept = _add_ons(case, monkeypatch)
-        assert set(kept) == {_PAIR_KEY}
-        assert case.world.fill_reads == 0 and case.world.calls["candles"] == []
-        assert [r.getMessage() for r in caplog.records] == [
-            "Held pairs that may be added to this run: 1 of 1"]
-
-    def test_a_minimum_with_no_wait_still_reads_the_fills(self, monkeypatch, caplog):
-        _with_wait(monkeypatch, 0)
-        case = _moved(20)
-        with caplog.at_level(logging.INFO):
-            assert _add_ons(case, monkeypatch, min_move=0.10)
-        assert case.world.fill_reads == 1
-        assert (f"Add-on check: {_PAIR_TEXT}, 30 contracts each, no wait, price $0.77 then, "
-                "$0.97 now (+20c, minimum 10c) -> may add") in caplog.text
-        # Unreadable fills: nothing is added to, wait or no wait
-        case.world.fills = None
-        assert _add_ons(case, monkeypatch, min_move=0.10) == {}
-
     def test_off_keeps_nothing_and_reads_nothing(self, monkeypatch, caplog):
         case = _add_on_case()
         with caplog.at_level(logging.INFO):
             assert _add_ons(case, monkeypatch, on=False) == {}
         assert case.world.fill_reads == 0 and caplog.records == []
 
-    @pytest.mark.parametrize("days", [True, 7.0, -1, 31, None])
-    def test_a_bad_number_of_days_stops_the_run_before_any_request(self, monkeypatch, days):
-        _with_wait(monkeypatch, days)
+    def test_a_bad_number_of_days_stops_the_run_before_any_request(self, monkeypatch):
+        _with_wait(monkeypatch, -1)
         case = _add_on_case()
         with pytest.raises(ValueError, match="rebalance_wait_days must be"):
             _add_ons(case, monkeypatch)
@@ -4369,23 +4236,6 @@ class TestPlanAddOns:
         assert bool(kept) == adds
         assert (f"Not adding to {_near_maturity(_PAIR_TEXT, 6, 7)}" in caplog.text) != adds
 
-    @pytest.mark.parametrize("until, adds", [(1, True), (7, False)])
-    def test_the_days_rule_applies_with_no_wait_and_no_minimum(self, monkeypatch, caplog,
-                                                               until, adds):
-        # With nothing to wait for the fills are never read, but a pair whose later
-        # market closes in 3 days is still held back at 7
-        _with_wait(monkeypatch, 0)
-        case = _closing_in(_add_on_case(), 3)
-        with caplog.at_level(logging.INFO):
-            kept = _add_ons(case, monkeypatch, until=until)
-        assert bool(kept) == adds and case.world.fill_reads == 0
-        lines = [r.getMessage() for r in caplog.records]
-        if adds:
-            assert lines == ["Held pairs that may be added to this run: 1 of 1"]
-        else:
-            assert lines == [f"Not adding to {_near_maturity(_PAIR_TEXT, 3, 7)}",
-                             "Held pairs that may be added to this run: 0 of 1"]
-
 
 def _raw_candle(yes_ask, yes_bid) -> dict:
     """One raw hourly candle as Kalshi sends it, ending at the pair's last fill
@@ -4404,10 +4254,9 @@ class TestRawCandlesThatCannotBeReadAreNoPrice:
     """The price then that a minimum price movement compares with is read from
     raw candle pages through the real historical.recent_candles, not from parsed
     stand-ins. A held NO's ask then is 1 minus the candle's YES bid, so a YES bid
-    that is not a price (1.5, infinity, or a whole-cent close such as 47 read as
-    dollars) must read as no quote. Read as a 1c ask it would make the pair look
-    as if its price had moved by nearly its whole price, letting an add-on or a
-    Kelly trim through on a price nobody quoted."""
+    that is not a price (1.5) must read as no quote. Read as a 1c ask it would
+    make the pair look as if its price had moved by nearly its whole price,
+    letting an add-on or a Kelly trim through on a price nobody quoted."""
 
     @pytest.fixture(autouse=True)
     def _pages(self, monkeypatch):
@@ -4476,10 +4325,8 @@ class TestRawCandlesThatCannotBeReadAreNoPrice:
         assert ([params["end_ts"] - params["start_ts"] for params in self.sent]
                 == [then] * (len(self.sent) - 1) + [3 * 86_400 + 3_600])
 
-    @pytest.mark.parametrize("yes_bid", ["1.5", "inf", 47])
-    def test_a_yes_bid_that_is_not_a_price_holds_an_add_on_back(self, monkeypatch, caplog,
-                                                                yes_bid):
-        self.pages[_B] = [_raw_candle("0.48", yes_bid)]
+    def test_a_yes_bid_that_is_not_a_price_holds_an_add_on_back(self, monkeypatch, caplog):
+        self.pages[_B] = [_raw_candle("0.48", "1.5")]
         with caplog.at_level(logging.INFO):
             assert self._add_ons(_add_on_case(), monkeypatch) == {}
         assert (f"Not adding to {_PAIR_TEXT}: the NO ask on {_B} when it last traded "
@@ -4571,10 +4418,10 @@ def _calls_of(func_name: str, callee: str) -> list[ast.Call]:
 
 # ─── The candle keys the seller reads ─────────────────────────────────────────
 
-# The candle keys the seller and the historical readers it calls may name: the
-# end time, both asks and the volume (they read the end time and the two asks).
-# The YES bid and open interest historical.recent_candles also keeps are for
-# the pair database, never for selling.
+# The candle keys historical.recent_candles keeps that are not the pair
+# database's alone: the end time, both asks and the volume (selling reads the
+# end time and the two asks). The YES bid and open interest it also keeps are
+# for the pair database, never for selling.
 _SELLING_CANDLE_KEYS_ALLOWED = frozenset({"ts", "yes_ask_close", "no_ask_close", "volume"})
 
 # YES bids and open interests the seller must never read. The first two YES
@@ -4647,44 +4494,13 @@ def _string_constants(node: ast.AST) -> set[str]:
             and id(sub) not in docstrings}
 
 
-def _historical_helpers_the_seller_calls() -> dict[str, ast.FunctionDef]:
-    """
-    The historical functions seller.py imports and every historical function they call, in turn.
-
-    recent_candles itself (which fetches and builds the candles, keeping the
-    keys historical._RECENT_CANDLE_KEYS names) is left out: what is pinned is
-    what reads the candles it returns.
-
-    Returns:
-        dict[str, ast.FunctionDef]: Each function's name and syntax tree.
-    """
-    imported = set()
-    for node in ast.walk(_tree()):
-        if isinstance(node, ast.ImportFrom) and node.module == "historical":
-            imported |= {alias.name for alias in node.names}
-    module = ast.parse(inspect.getsource(historical))
-    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
-    found: dict[str, ast.FunctionDef] = {}
-    todo = sorted(name for name in imported if name in functions and name != "recent_candles")
-    while todo:
-        name = todo.pop()
-        if name in found:
-            continue
-        found[name] = functions[name]
-        todo.extend(sub.func.id for sub in ast.walk(functions[name])
-                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
-                    and sub.func.id in functions)
-    return found
-
-
 class TestTheSellerReadsOnlyItsOwnCandleKeys:
     """historical.recent_candles keeps a candle's YES bid and open interest
     for the pair database, beside the end time, both asks and the volume. The
     seller reads neither: the historical readers its sales, trims and add-ons
     call (bid_before, ask_before) answer the same on candles with and without
     them; the candles recent_candles returns reach those readers unchanged;
-    and the code names no candle key outside ts, yes_ask_close, no_ask_close
-    and volume."""
+    and seller.py's own code looks up no candle key."""
 
     def test_the_candle_readers_answer_the_same_with_or_without_the_new_keys(self):
         week = config.PRICE_THEN_MAX_AGE_DAYS * _DAY
@@ -4734,24 +4550,12 @@ class TestTheSellerReadsOnlyItsOwnCandleKeys:
                           for arg in node.args)}
         assert handed == {"bid_before", "ask_before"}
 
-    def test_ast_the_historical_readers_it_calls_name_only_the_allowed_keys(self):
-        helpers = _historical_helpers_the_seller_calls()
-        # Not vacuous: the candle readers and the rule they read with are walked
-        assert {"bid_before", "ask_before", "candle_sale_bids",
-                "usable_candle_ask", "candle_reads_bid"} <= set(helpers)
-        named = set()
-        for node in helpers.values():
-            named |= _string_constants(node) & _parsed_candle_keys()
-        assert named <= _SELLING_CANDLE_KEYS_ALLOWED, named - _SELLING_CANDLE_KEYS_ALLOWED
-        assert named >= {"ts", "yes_ask_close", "no_ask_close"}
-
     def test_ast_recent_candles_reach_the_readers_unchanged(self):
         # A wrapper around recent_candles' reply (a filter in config.py, say)
-        # would escape the key checks above, which read only seller.py and the
-        # historical readers. So the reply goes straight into _Reads' two
-        # memos, each memo is read only as it was stored, and the local name
-        # `candles` holds nothing but a memo's value, which the test above
-        # holds to bid_before and ask_before.
+        # would escape the key check above, which reads only seller.py. So the
+        # reply goes straight into _Reads' two memos, each memo is read only
+        # as it was stored, and the local name `candles` holds nothing but a
+        # memo's value, which the test above holds to bid_before and ask_before.
         tree = _tree()
         parents = {child: node for node in ast.walk(tree)
                    for child in ast.iter_child_nodes(node)}

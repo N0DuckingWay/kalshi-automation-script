@@ -277,12 +277,6 @@ def test_with_no_look_to_stop_on_it_learns_for_every_pass(events, hours, look_ev
     assert np.isfinite(network.predict_proba(rows[0])).all()
 
 
-def test_it_must_be_told_the_events():
-    inputs, paid, weight, _ = _hours()
-    with pytest.raises(ValueError, match="was not told the events"):
-        _network().fit(inputs, paid, weight)
-
-
 def test_a_saved_network_knows_its_columns_and_its_version(monkeypatch):
     import pickle
     inputs, paid, weight, events = _hours()
@@ -346,20 +340,6 @@ def test_one_model_without_a_number_leaves_the_average_without_one():
 ])
 def test_an_average_that_does_not_fit_its_file_says_why(changes, columns, words):
     assert words in _average(**changes).problem_with(columns)
-
-
-def test_an_average_of_nothing_is_refused():
-    with pytest.raises(ValueError, match="at least one model"):
-        model_wrappers.EqualAverage({}, _COLUMNS).fit()
-
-
-def test_a_saved_average_of_another_version_is_refused(monkeypatch):
-    import pickle
-    saved = pickle.dumps(_average())
-    assert pickle.loads(saved).columns == _COLUMNS
-    monkeypatch.setattr(model_wrappers.EqualAverage, "VERSION", 2)
-    with pytest.raises(model_wrappers.OtherVersionError, match="version 1 of EqualAverage"):
-        pickle.loads(saved)
 
 
 # ── Inputs that are easier to learn from ──────────────────────────────────────

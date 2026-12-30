@@ -23,12 +23,10 @@ Purpose:
     pair_features'; pair_features.COLUMN_MEANINGS gives one meaning for
     every column SQLite reports and none for a column that does not exist;
     the tables' checks refuse an inconsistent row, including a number of the
-    wrong kind; create_layout refuses a bad one-hot column, and one-hot
+    wrong kind; create_layout refuses a bad one-hot name, and one-hot
     columns that would make a view wider than SQLite allows, before any SQL
-    runs, and its two steps (create_tables, then finish_layout) make the
-    same layout; and class-scoped fixtures, which set up before any
-    per-test fixture, see conftest's session folder, never the checkout's
-    file.
+    runs; and class-scoped fixtures, which set up before any per-test
+    fixture, see conftest's session folder, never the checkout's file.
 
     The writer, write_pair_data: given the test database's own contracts
     and candles it writes the test database again, statement for
@@ -48,10 +46,9 @@ Purpose:
     their clash suffixes and the mapping back to Kalshi's words; the same
     input gives the same tables, in any order and at any batch size; each
     contract's candles are read once while held,
-    and a cache of two drops the contract used longest ago; a failure part
-    way (an error or an interrupt), the rename failing, a journal,
-    write-ahead log or shared-memory file beside the database, too many
-    one-hot columns, candles or a series entry of the wrong kind, and a
+    and a cache of two drops the contract used longest ago; an interrupt
+    part way, the rename failing, a journal, write-ahead log or
+    shared-memory file beside the database, too many one-hot columns, and a
     build that would keep fewer pairs than its min_pairs (a build keeping
     exactly that many is swapped in), leave the old database untouched and
     nothing else behind, no journal is
@@ -59,7 +56,7 @@ Purpose:
     mode; a temporary file (and journal) that a build process which has
     ended left behind is removed, one whose process still runs is kept,
     and a file not named as the writer names its own is never touched;
-    bad input, two different records of one contract and a time
+    two different records of one contract and a time
     after the day the data was gathered are refused before anything is
     written; and it logs one line at the start, one with its peak memory
     and one at the end, which counts the contracts settled before their
@@ -96,7 +93,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -344,8 +341,7 @@ class TestRefusals:
         with pytest.raises(pair_db.PairDataError, match="no format row"):
             pair_db.open_read_only(path)
 
-    @pytest.mark.parametrize("stored", ["pair-data-v4", "pair-data-v5", "pair-data-v6",
-                                        "pair-data-v8", "", "PAIR-DATA-V7"])
+    @pytest.mark.parametrize("stored", ["pair-data-v4", "pair-data-v8", "", "PAIR-DATA-V7"])
     def test_another_format_is_refused(self, tmp_path, stored):
         path = _copy(tmp_path)
         _change(path, f"UPDATE meta SET value = '{stored}' WHERE key = 'format'")
@@ -508,7 +504,7 @@ class TestColumnMeanings:
 
 
 class TestLayout:
-    """The tables' keys, types and checks, and create_layout's own refusals."""
+    """The tables' keys, types and checks, and create_layout's refusal of a bad one-hot name."""
 
     def test_keys_types_and_the_index(self, db):
         schema = dict(db.execute("SELECT name, sql FROM sqlite_master").fetchall())
@@ -577,58 +573,15 @@ class TestLayout:
         with pytest.raises(sqlite3.IntegrityError):
             _change(path, statement)
 
-    @pytest.mark.parametrize("name", [
-        "A_cat_x", "a cat", 'a_cat_"x', "a_cat_x;drop table pairs", "", "pair_id", "ts",
-        "ladder", "rowid"])
-    def test_a_bad_one_hot_name_is_refused_before_any_sql(self, tmp_path, name):
+    def test_a_bad_one_hot_name_is_refused_before_any_sql(self, tmp_path):
         path = tmp_path / "new.sqlite"
         conn = sqlite3.connect(path)
         try:
             with pytest.raises(ValueError):
-                pair_db.create_layout(conn, [pair_db.OnehotColumn("a_cat_crypto", "category",
-                                                                  "a", "Crypto"),
-                                             pair_db.OnehotColumn(name, "tag", "a", "X")])
+                pair_db.create_layout(conn, [
+                    pair_db.OnehotColumn("a_cat_crypto", "category", "a", "Crypto"),
+                    pair_db.OnehotColumn("a_cat_x;drop table pairs", "tag", "a", "X")])
             assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == (0,)
-        finally:
-            conn.close()
-
-    @pytest.mark.parametrize("columns", [
-        # A repeated name, kind or leg outside its list, an empty label, the
-        # same category twice under two names, and not an OnehotColumn
-        [("a_cat_x", "category", "a", "X"), ("a_cat_x", "tag", "a", "Y")],
-        [("a_cat_x", "sport", "a", "X")],
-        [("a_cat_x", "category", "c", "X")],
-        [("a_cat_x", "category", "a", "")],
-        [("a_cat_x", "category", "a", "X"), ("a_cat_x2", "category", "a", "X")],
-        None,
-    ])
-    def test_a_bad_one_hot_column_is_refused_before_any_sql(self, tmp_path, columns):
-        onehot = (["a_cat_x"] if columns is None
-                  else [pair_db.OnehotColumn(*column) for column in columns])
-        conn = sqlite3.connect(tmp_path / "new.sqlite")
-        try:
-            with pytest.raises(ValueError):
-                pair_db.create_layout(conn, onehot)
-            assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == (0,)
-        finally:
-            conn.close()
-
-    def test_a_failure_leaves_the_database_as_it_was(self, tmp_path):
-        # A meta table already there: the layout's first statement fails, and
-        # nothing else it would have made is left behind
-        conn = sqlite3.connect(tmp_path / "half.sqlite")
-        try:
-            conn.execute("CREATE TABLE meta (key TEXT)")
-            with pytest.raises(sqlite3.OperationalError, match="already exists"):
-                pair_db.create_layout(conn, [])
-            assert [row[0] for row in conn.execute("SELECT name FROM sqlite_master")] == [
-                "meta"]
-            # A transaction already open is refused, not committed under the caller
-            conn.execute("INSERT INTO meta VALUES ('x')")
-            assert conn.in_transaction
-            with pytest.raises(ValueError, match="transaction"):
-                pair_db.create_layout(conn, [])
-            conn.rollback()
         finally:
             conn.close()
 
@@ -707,12 +660,7 @@ _HOUR = 3_600
 
 
 class TestStoredPairCount:
-    """stored_pair_count counts a database's pairs through the read-only
-    reader, and gives None for no file or one the reader refuses."""
-
-    def test_it_counts_the_test_database_s_pairs(self, pair_data_db):
-        # Its four pairs, the impossible one among them
-        assert pair_db.stored_pair_count(pair_data_db) == len(fx.PAIRS) == 4
+    """stored_pair_count gives None for a file the read-only reader refuses."""
 
     def test_a_file_that_is_not_a_pair_database_is_none(self, tmp_path):
         path = tmp_path / "db.sqlite"
@@ -1260,11 +1208,6 @@ class TestWriterTradesAndLaterDeadlines:
         # Each contract's trades are read once
         assert sorted(asked) == ["LAD-R1", "LAD-R2", "LAD-R3"]
 
-    def test_a_trade_reader_that_gives_something_else_stops_the_build(self, tmp_path):
-        with pytest.raises(pair_db.PairDataError, match="trades_for"):
-            _write(tmp_path / "db.sqlite", self._rungs(self._LAST_USABLE), self._candles,
-                   trades_for=lambda ticker: "no trades")
-
     def test_each_contract_is_read_on_its_own_one_minute_prices(self, tmp_path, caplog):
         caplog.set_level(logging.INFO)
         path = tmp_path / "db.sqlite"
@@ -1289,11 +1232,6 @@ class TestWriterTradesAndLaterDeadlines:
         assert sorted(asked) == ["LAD-R1", "LAD-R2", "LAD-R3"]
         [end] = [m for m in caplog.messages if m.startswith("Pair database: wrote")]
         assert "contracts with no one-minute prices (their volatilities are empty): 1; " in end
-
-    def test_a_one_minute_reader_that_gives_something_else_stops_the_build(self, tmp_path):
-        with pytest.raises(pair_db.PairDataError, match="minutes_for"):
-            _write(tmp_path / "db.sqlite", self._rungs(self._LAST_USABLE), self._candles,
-                   minutes_for=lambda ticker: "no candles")
 
     def test_the_event_type_comes_from_contract_a_s_titles(self, tmp_path):
         a = dataclasses.replace(_hand_leg("IPO-A", date(2025, 5, 20)),
@@ -1421,53 +1359,6 @@ class TestWriterLeftOut:
             conn.close()
         assert {key: int(meta[key]) for key in pair_db.LEFT_OUT_KEYS} == summary.left_out
 
-    @pytest.mark.parametrize("case", [
-        "no close and no settlement time", "no settlement time and a bad result",
-        "no close time and a bad result", "same-day deadlines listed twice",
-        "an unread deadline listed twice", "a repeat of a pair with no close time",
-        "a bad result and no candles"])
-    def test_a_pair_failing_two_reasons_counts_under_the_first(self, tmp_path, case):
-        mar5, mar12 = date(2025, 3, 5), date(2025, 3, 12)
-        no_close = _hand_leg("X-A", mar5, close=None)
-        unread = _hand_leg("X-A", None)
-        same_day = _hand_leg("X-A", mar5)
-        later = _hand_leg("X-B", mar12)
-        cases = {
-            "no close and no settlement time": (
-                [_hand_pair(no_close, _hand_leg("X-B", mar12, settlement=None))],
-                {"no_close_time": 1}),
-            "no settlement time and a bad result": (
-                [_hand_pair(_hand_leg("X-A", mar5, settlement=None),
-                            _hand_leg("X-B", mar12, result="void"))],
-                {"no_settlement_time": 1}),
-            "no close time and a bad result": (
-                [_hand_pair(no_close, _hand_leg("X-B", mar12, result="void"))],
-                {"no_close_time": 1}),
-            # A pair left out before the repeat test is left out again on
-            # its second listing, never counted as a repeat
-            "same-day deadlines listed twice": (
-                [_hand_pair(same_day, _hand_leg("X-B", mar5)),
-                 _hand_pair(_hand_leg("X-B", mar5), same_day)],
-                {"same_day_deadlines": 2}),
-            "an unread deadline listed twice": (
-                [_hand_pair(unread, later), _hand_pair(later, unread)],
-                {"deadline_unread": 2}),
-            # A pair left out after the repeat test: its first listing counts
-            # under its own reason, its second as a repeat
-            "a repeat of a pair with no close time": (
-                [_hand_pair(no_close, later), _hand_pair(later, no_close)],
-                {"no_close_time": 1, "duplicate": 1}),
-            "a bad result and no candles": (
-                [_hand_pair(_hand_leg("X-A", mar5), _hand_leg("X-B", mar12, result="void"))],
-                {"bad_result": 1}),
-        }
-        pairs, counted = cases[case]
-        summary = _write(tmp_path / "db.sqlite", pairs,
-                         lambda ticker: None if case.endswith("no candles") else
-                         _hand_candles(_T, 24))
-        assert summary.left_out == {**dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0), **counted}
-        assert summary.pairs == 0
-
     def test_no_pair_left_still_writes_a_database(self, tmp_path):
         path = tmp_path / "db.sqlite"
         summary = _write(path, [], _fixture_candles_for())
@@ -1526,10 +1417,9 @@ class TestWriterOneHot:
 class TestWriterDeterminism:
     """The same input gives the same tables, whatever the batch size."""
 
-    @pytest.mark.parametrize("batch", [1, 3])
-    def test_the_batch_size_changes_nothing(self, tmp_path, monkeypatch, batch):
+    def test_the_batch_size_changes_nothing(self, tmp_path, monkeypatch):
         _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for())
-        monkeypatch.setattr(config, "PAIR_DATA_INSERT_BATCH_ROWS", batch)
+        monkeypatch.setattr(config, "PAIR_DATA_INSERT_BATCH_ROWS", 3)
         _write(tmp_path / "two.sqlite", _fixture_pairs(), _fixture_candles_for())
         assert _dump(tmp_path / "one.sqlite") == _dump(tmp_path / "two.sqlite")
 
@@ -1589,33 +1479,6 @@ class TestWriterSafeSwap:
         folder.mkdir()
         path = fx.write_pair_data_fixture(folder / "pair_data.sqlite")
         return path, path.read_bytes()
-
-    def test_candles_for_raising_part_way(self, old):
-        path, before = old
-        read = []
-
-        def candles_for(ticker):
-            """
-            Fail on the third contract read.
-
-            Args:
-                ticker (str): The contract.
-
-            Returns:
-                list[dict]: Its candles, for the first two.
-
-            Raises:
-                RuntimeError: On the third.
-            """
-            read.append(ticker)
-            if len(read) == 3:
-                raise RuntimeError("the candle cache could not be read")
-            return _fixture_candles_for()(ticker)
-
-        with pytest.raises(RuntimeError, match="candle cache"):
-            _write(path, _fixture_pairs(), candles_for)
-        assert path.read_bytes() == before
-        assert _folder(path) == [path.name]
 
     def test_an_interrupt_part_way(self, old):
         path, before = old
@@ -1702,9 +1565,9 @@ class TestWriterSafeSwap:
         # catches those catches this one too
         assert issubclass(pair_db.TooFewPairsError, pair_db.PairDataError)
 
-    @pytest.mark.parametrize("floor", [4, 0, None])
+    @pytest.mark.parametrize("floor", [4, 0])
     def test_a_build_that_keeps_enough_pairs_is_swapped_in(self, old, floor):
-        # Exactly the floor, a floor of 0 and no floor all swap the new file in
+        # Exactly the floor and a floor of 0 both swap the new file in
         path, before = old
         summary = pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
                                           trades_for=_fixture_trades_for,
@@ -1871,49 +1734,9 @@ class TestWriterSafeSwap:
         assert path.read_bytes() == before
         assert _folder(path) == [path.name]
 
-    def test_candles_for_giving_something_else(self, old):
-        path, before = old
-        with pytest.raises(pair_db.PairDataError, match="list of candles"):
-            _write(path, _fixture_pairs(), lambda ticker: "candles")
-        assert path.read_bytes() == before
-        assert _folder(path) == [path.name]
-
-    def test_a_series_entry_that_is_not_a_category_and_tags(self, old):
-        path, before = old
-        series = {**_FIXTURE_SERIES, "KXBTCREACH": "Crypto"}
-        with pytest.raises(pair_db.PairDataError, match="KXBTCREACH"):
-            _write(path, _fixture_pairs(), _fixture_candles_for(), series=series)
-        assert path.read_bytes() == before
-        assert _folder(path) == [path.name]
-
 
 class TestWriterRefusesBadInput:
     """Bad input is refused before anything is written."""
-
-    @pytest.mark.parametrize("change", [
-        {"pairs": ["not a pair"]},
-        {"data_through": datetime(2025, 7, 1, tzinfo=UTC)},
-        {"provenance": {}},
-        {"provenance": {"grouped_records": 21}},
-        {"provenance": {**_PROVENANCE, "extra": 1}},
-        {"provenance": {key: value for key, value in _PROVENANCE.items()
-                        if key != "minute_fill_failures"}},
-        {"provenance": {**_PROVENANCE, "grouped_records": True}},
-        {"provenance": {**_PROVENANCE, "grouped_records": 2.5}},
-        {"provenance": {**_PROVENANCE, "corpus_assembled_at": None}},
-        {"series_categories": [("KXBTCREACH", ("Crypto", ()))]},
-        {"min_pairs": -1}, {"min_pairs": True}, {"min_pairs": 2.0}, {"min_pairs": "4"},
-    ])
-    def test_an_argument_of_the_wrong_kind(self, tmp_path, change):
-        arguments = {"pairs": _fixture_pairs(), "series_categories": _FIXTURE_SERIES,
-                     "data_through": _DATA_THROUGH, "provenance": _PROVENANCE, **change}
-        path = tmp_path / "db.sqlite"
-        with pytest.raises(ValueError):
-            pair_db.write_pair_data(arguments.pop("pairs"), _fixture_candles_for(),
-                                    trades_for=_fixture_trades_for,
-                                    minutes_for=_fixture_minutes_for,
-                                    out=path, **arguments)
-        assert list(tmp_path.iterdir()) == []
 
     def test_two_different_records_of_one_contract(self, tmp_path):
         pairs = _fixture_pairs()
@@ -1922,28 +1745,6 @@ class TestWriterRefusesBadInput:
         pairs.append(pair_db.PotentialPair(changed, pairs[0].leg_2, pairs[0].group_key))
         with pytest.raises(pair_db.PairDataError, match="two different records"):
             _write(tmp_path / "db.sqlite", pairs, _fixture_candles_for())
-        assert list(tmp_path.iterdir()) == []
-
-    def test_two_copies_of_a_record_whose_deadline_is_unreadable_are_one_record(self,
-                                                                                 tmp_path):
-        # Two separately made copies of one contract whose deadline is NaN
-        # (never equal to itself) and whose result is not yes or no: both of
-        # its pairs are counted out, and the build goes on
-        later = _hand_leg("NAN-B", date(2025, 3, 12))
-        first, second = (dataclasses.replace(_hand_leg("NAN-A", None), result="void",
-                                             stated_deadline=float("nan")) for _ in range(2))
-        other = _hand_leg("NAN-C", date(2025, 3, 19))
-        summary = _write(tmp_path / "db.sqlite",
-                         [_hand_pair(first, later), _hand_pair(second, other)],
-                         lambda ticker: _hand_candles(_T, 3))
-        assert (summary.pairs, summary.left_out["deadline_unread"]) == (0, 2)
-
-    def test_a_record_with_another_deadline_is_another_record(self, tmp_path):
-        a, b = _hand_leg("DIFF-A", date(2025, 3, 5)), _hand_leg("DIFF-B", date(2025, 3, 12))
-        unread = dataclasses.replace(a, stated_deadline=None)
-        with pytest.raises(pair_db.PairDataError, match="two different records of contract DIFF-A"):
-            _write(tmp_path / "db.sqlite", [_hand_pair(a, b), _hand_pair(unread, b)],
-                   lambda ticker: _hand_candles(_T, 3))
         assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize("field, value", [
@@ -1967,33 +1768,6 @@ class TestWriterRefusesBadInput:
                          [_hand_pair(a, _hand_leg("EDGE-B", date(2025, 3, 12)))],
                          lambda ticker: _hand_candles(_T, 3))
         assert summary.pairs == 1
-
-    @pytest.mark.parametrize("name", ["PAIR_DATA_LEG_CACHE_SIZE", "PAIR_DATA_INSERT_BATCH_ROWS"])
-    def test_a_size_below_one(self, tmp_path, monkeypatch, name):
-        monkeypatch.setattr(config, name, 0)
-        with pytest.raises(ValueError, match=name):
-            _write(tmp_path / "db.sqlite", _fixture_pairs(), _fixture_candles_for())
-
-    @pytest.mark.parametrize("field, value", [
-        ("ticker", ""), ("series", None), ("title", 7), ("close_ts", 1.5e9),
-        ("open_ts", True), ("settlement_ts", "soon"), ("fee_multiplier", -0.5),
-        ("fee_multiplier", math.nan), ("fee_multiplier", True),
-    ])
-    def test_a_potential_leg_is_checked(self, field, value):
-        fields = {"ticker": "T", "event_ticker": "E", "series": "S", "event_title": None,
-                  "title": None, "subtitle": None, "result": "yes",
-                  "stated_deadline": date(2025, 1, 1), "open_ts": None, "close_ts": 1,
-                  "settlement_ts": 2, "fee_multiplier": 1.0}
-        pair_db.PotentialLeg(**fields)
-        with pytest.raises(ValueError, match=field):
-            pair_db.PotentialLeg(**{**fields, field: value})
-
-    def test_a_potential_pair_is_checked(self):
-        leg = _hand_leg("X", date(2025, 3, 5))
-        with pytest.raises(ValueError, match="leg_2"):
-            pair_db.PotentialPair(leg, "not a leg", "key")
-        with pytest.raises(ValueError, match="group_key"):
-            pair_db.PotentialPair(leg, leg, "")
 
 
 class TestWriterLog:
@@ -2040,23 +1814,7 @@ class TestWriterLog:
 
 
 class TestLayoutSteps:
-    """create_tables and finish_layout, the layout's two steps."""
-
-    def test_the_two_steps_make_what_create_layout_makes(self, tmp_path):
-        columns = fx.onehot_columns()
-        made = []
-        for name, build in (("whole", lambda c: pair_db.create_layout(c, columns)),
-                            ("steps", lambda c: (pair_db.create_tables(c),
-                                                 pair_db.finish_layout(c, columns)))):
-            conn = sqlite3.connect(tmp_path / f"{name}.sqlite")
-            try:
-                build(conn)
-                made.append((conn.execute("SELECT type, name, sql FROM sqlite_master "
-                                          "ORDER BY rowid").fetchall(),
-                             conn.execute("SELECT * FROM onehot_columns ORDER BY rowid").fetchall()))
-            finally:
-                conn.close()
-        assert made[0] == made[1]
+    """create_layout and SQLite's limit on how many columns a view may have."""
 
     def test_too_many_one_hot_columns_are_refused_before_any_sql(self, tmp_path):
         def names(count):

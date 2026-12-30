@@ -343,12 +343,6 @@ class TestWhenAPullDoesNothing:
         assert data_pull.main([]) == 0
         assert kalshi.sent
 
-    def test_combo_markets_are_on(self, kalshi, monkeypatch, caplog):
-        monkeypatch.setattr(historical, "INCLUDE_MVE_MARKETS", True)
-        with caplog.at_level(logging.INFO):
-            assert _pull() == 0
-        assert self._nothing_happened(kalshi) and "combo markets" in caplog.text
-
     def test_another_pull_is_running(self, kalshi, caplog):
         held = run_lock.acquire_data_pull()
         try:

@@ -174,7 +174,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 |---|---|
 | `test_auth.py` | Building the client, reading the balance on each shard, and no hidden resend of an order |
 | `test_config.py` | Fees, the forecast, the live settings, the saved defaults file, the tables of k and the shipped values |
-| `test_http.py` | Which failed reads are tried again, and that signed requests never are |
+| `test_http.py` | Which failed reads are tried again, how a signed request is built, and how a failed request is described |
 | `test_main.py` | Whole dev and production runs on made-up Kalshi replies, the flags, the exit codes and the run lock |
 | `test_scanner.py` | Titles, deadlines, ladders, pair finding, order books and held pairs |
 | `test_strategy.py` | Sizing, choosing pairs, and that live and backtest share one definition of each shared rule |

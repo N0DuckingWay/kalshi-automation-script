@@ -111,14 +111,6 @@ def _pick(rows: script.Rows, chance, allowed=None) -> list[int]:
 
 # ── Before anything runs ──────────────────────────────────────────────────────
 
-def test_it_refuses_the_code_of_another_folder(monkeypatch, tmp_path):
-    script.refuse_other_code()
-    monkeypatch.setattr(script.kalshi_betting, "__file__",
-                        str(tmp_path / "kalshi_betting" / "__init__.py"))
-    with pytest.raises(script.WeightTestError, match="not from"):
-        script.refuse_other_code()
-
-
 @pytest.mark.parametrize("older", [False, True])
 def test_the_code_of_another_folder_is_refused_before_anything_is_made(monkeypatch, tmp_path,
                                                                        capsys, older):

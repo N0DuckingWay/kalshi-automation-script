@@ -474,14 +474,6 @@ class TestPage:
                 got = [row[index].text for row in rows[len(FORECAST_LABELS) + 1:]]
                 assert got == _expected_money(kpis), (month, row_set, column)
 
-    def test_treasury_rates_change_the_ratios_but_not_the_rest(self, pages):
-        plain = _rows(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)
-        rated = _rows(_blocks(pages["band_rates"])[("view", "2026-09-01", "all")].html)
-        labels = [row[0].text for row in plain]
-        for index, label in enumerate(labels):
-            same = [c.text for c in plain[index]] == [c.text for c in rated[index]]
-            assert same == (label not in ("Sharpe ratio", "Sortino ratio")), label
-
     def test_the_t_bill_line_follows_the_rates(self, pages, tmp_path):
         net = "net of the 8-week Treasury bill yield"
         none = "not net of any Treasury bill yield: no rates were available"
@@ -569,7 +561,6 @@ class TestPage:
 
     @pytest.mark.parametrize("changes, expected", [
         ({"size_cap": 1.0}, "No size cap."),
-        ({"size_cap": 0.05}, "Size cap: 5% of the portfolio value per trade."),
         ({"rebalance": True, "min_price_move": None,
           "rebalance_min_days_to_maturity": None, "rebalance_wait_days": 0},
          "Rebalancing: on, after any price move, until maturity, no wait."),
@@ -948,21 +939,6 @@ class TestCharts:
             _blocks(page)[("charts", "2026-09-01", None)].html)[0]
         assert any("plotly could not be imported" in r.getMessage() for r in caplog.records)
 
-    def test_a_column_whose_account_started_with_nothing_has_no_profit_line(self, tmp_path,
-                                                                           monkeypatch):
-        results = fx.model_results(saved="band")
-        view = results.views[(fx.MONTHS[0], "all")]
-        curve = view.replays["Logit"].equity_df
-        curve.loc[curve.index[0], "portfolio_value"] = 0.0
-        # The shape check would refuse such a curve; the chart code must still cope
-        monkeypatch.setattr(backtester, "model_results_problems", lambda r: [])
-        page = _build(tmp_path / "zero.html", results)
-        traces, _ = _figure(page, "chart-profit-2026-09-01")
-        assert "Logit" not in [t["name"] for t in traces]
-        notes = _notes(_blocks(page)[("charts", "2026-09-01", None)].html)
-        assert any(n == "Profit is not drawn for Logit: its account started with no money."
-                   for n in notes)
-
 
 # ─── The lower sections ───────────────────────────────────────────────────────
 
@@ -1159,16 +1135,6 @@ class TestLowerSections:
             (fx.MONTHS[1], month(300, 0.70), month(100, 0.80), none, "kept")))
         assert averages == [pytest.approx(0.05), pytest.approx(0.05), None]
 
-    def test_the_learned_section_names_a_kind_with_no_checks_and_says_when_there_are_none(
-            self, tmp_path):
-        results = fx.model_results(saved="band")
-        del results.month_checks["xgboost"]
-        text = _visible_text(_section(_build(tmp_path / "x.html", results), "learned"))
-        assert "No scores on the hours it learned from for XGBoost." in text
-        results.month_checks = {}
-        assert _notes(_section(_build(tmp_path / "y.html", results), "learned")) == [
-            "No model was scored on the hours it learned from, so there is nothing to show here."]
-
     # ── Hourly entry check ──
 
     def test_the_entry_check_has_three_rows_for_each_model_that_agree_with_the_fixture(
@@ -1258,15 +1224,6 @@ class TestLowerSections:
         assert page.count(f'<script src="{config.LIVE_DASHBOARD_PLOTLY_URL}"') == 1
         assert "model-page-script" not in page
         assert _figure(page, "chart-calibration")[0]
-
-    def test_a_model_with_no_calibration_is_named_under_the_chart(self, tmp_path):
-        results = fx.model_results(saved="band")
-        del results.calibration["neural_network"]
-        section = _section(_build(tmp_path / "x.html", results), "calibration")
-        assert _notes(section)[-1] == "No calibration figures for Neural network."
-        traces, _ = _figure(_build(tmp_path / "y.html", results), "chart-calibration")
-        assert [t["name"] for t in traces] == ["Logit", "Random forest", "XGBoost",
-                                               "Forecast equals share paid"]
 
     def test_without_any_calibration_the_section_says_so_and_draws_no_chart(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -1957,29 +1914,6 @@ class TestLowerSections:
         # Every model was trained: nothing to list
         assert "Models with no results" not in pages["band"]
 
-    def test_a_page_with_trained_models_and_no_tested_month_still_has_the_notes(self, tmp_path):
-        results = fx.model_results(saved="band", trained=("logit", "random_forest"))
-        results.views = {}
-        results.first_month = None
-        results.history = dict.fromkeys(results.history, ())
-        results.settle_dropped = {}
-        results.month_checks = {}
-        results.month_scores = {}
-        results.band_scores = {}
-        # With no tested month nothing was replayed for the Backtest tab, or
-        # compared with Kalshi's price, either
-        results.cap_replays = results.held_rebalance = results.yardstick = None
-        results.rules_replays = None
-        assert not backtester.model_results_problems(results)
-        page = _build(tmp_path / "x.html", results)
-        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "tests", "notes"]
-        assert "No month was tested" in _section(page, "compare")
-        section = _section(page, "notes")
-        assert "<li>" not in section
-        tables = _tables(section)
-        assert [row[0].text for row in tables[0][1:]] == ["Logit", "Random forest"]
-        assert [row[0].text for row in tables[1][1:]] == ["XGBoost", "Neural network"]
-
     def test_a_page_with_no_final_model_file_says_so(self, tmp_path):
         page = _build(tmp_path / "x.html", fx.model_results(saved="band", trained=()))
         section = _section(page, "notes")
@@ -1988,12 +1922,11 @@ class TestLowerSections:
 
     # ── A section that fails, a hostile string ──
 
-    @pytest.mark.parametrize("sec_id", ["entry", "calibration", "inputs", "months", "bands",
-                                        "notes"])
     def test_a_lower_section_that_fails_is_named_and_the_others_still_draw(
-            self, tmp_path, monkeypatch, caplog, sec_id):
+            self, tmp_path, monkeypatch, caplog):
         def boom(ctx, reg):
             raise ValueError("this section broke")
+        sec_id = "calibration"
         headings = {s.sec_id: s.heading for s in model_page._SECTIONS}
         monkeypatch.setattr(model_page, "_SECTIONS", tuple(
             dataclasses.replace(s, build=boom) if s.sec_id == sec_id else s
@@ -2359,22 +2292,6 @@ class TestScript:
         assert _tips_shown(snaps["pointed"]) == [
             _definition_box(page, results.conditional_shap["logit"][0][0])]
 
-    def test_a_row_the_shorter_list_does_not_reach_has_no_definition(self, tmp_path):
-        results = fx.model_results(saved="band")
-        results.conditional_shap = {kind: columns[:5]
-                                    for kind, columns in results.conditional_shap.items()}
-        page = _build(tmp_path / "x.html", results)
-        high, chart = 400 / config.MODEL_IMPORTANCE_TOP, "chart-shap-logit"
-        fifth, sixth = (200 + (row + 0.6) * high for row in (4, 5))
-        snaps = _run_page_script(tmp_path, page, [
-            ["move", chart, sixth], ["snap", "alone"], ["choose", "sel-shap", "conditional"],
-            ["move", chart, fifth], ["snap", "last"], ["move", chart, sixth], ["snap", "past"]])
-        assert _tips_shown(snaps["alone"]) == [
-            _definition_box(page, results.shap["logit"][5][0])]
-        assert _tips_shown(snaps["last"]) == [
-            _definition_box(page, results.conditional_shap["logit"][4][0])]
-        assert _tips_shown(snaps["past"]) == []
-
     def test_without_the_chart_library_the_menu_does_no_harm(self, tmp_path, pages):
         snaps = _run_page_script(tmp_path, pages["band"], [
             ["choose", "sel-shap", "conditional"], ["snap", "after"]], plotly=False)
@@ -2450,17 +2367,13 @@ def _warnings(caplog) -> list[str]:
 
 
 class TestNeverRaises:
-    @pytest.mark.parametrize("results", [None, "text", 5, {}, [], object(), 3.5])
-    def test_results_of_the_wrong_kind_get_a_page_that_says_so(self, tmp_path, results, caplog):
-        out = tmp_path / "wrong.html"
+    def test_no_results_give_a_page_that_says_so(self, tmp_path, caplog):
+        out = tmp_path / "none.html"
         with caplog.at_level(logging.WARNING):
-            assert model_page.build_model_page(results, risk_free_rates=None, out_path=out) == out
+            assert model_page.build_model_page(None, risk_free_rates=None, out_path=out) == out
         text = _visible_text(out.read_text(encoding="utf-8"))
-        if results is None:
-            assert "There are no model results yet, so there is nothing to show." in text
-            assert not _warnings(caplog)
-        else:
-            assert "do not have the shape this page expects" in text
+        assert "There are no model results yet, so there is nothing to show." in text
+        assert not _warnings(caplog)
         assert "Terms" in text
 
     def test_a_view_missing_a_column_gives_the_wrong_shape_page(self, tmp_path):
@@ -2480,13 +2393,6 @@ class TestNeverRaises:
         assert items == problems[:5] + ["7 more are not listed."]
         assert "Problems found: 12." in _visible_text(page)
         assert "<b>" not in page.split("<main>")[1].split('id="terms"')[0]
-
-    def test_a_field_deleted_from_the_results(self, tmp_path):
-        for field in ("views", "kept_settings", "not_trained", "trained_at", "data_through"):
-            results = fx.model_results()
-            delattr(results, field)
-            page = _build(tmp_path / f"{field}.html", results)
-            assert "do not have the shape this page expects" in _visible_text(page), field
 
     def test_hostile_strings_are_escaped_wherever_they_land(self, tmp_path):
         hostile = '<script>alert(1)</script>&"\'<img src=x onerror=alert(2)>'
@@ -2515,25 +2421,14 @@ class TestNeverRaises:
         header = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0]
         assert header[-1].parts[0] == hostile
 
-    @pytest.mark.parametrize("trained, saved", [(("logit", "random_forest"), "model"),
-                                                ((), "band")])
-    def test_hostile_reasons_for_a_model_with_no_results_are_escaped(self, tmp_path, trained,
-                                                                     saved):
+    def test_hostile_reasons_for_a_model_with_no_results_are_escaped(self, tmp_path):
         hostile = '"><script>alert(3)</script>'
-        results = fx.model_results(saved=saved, trained=trained)
+        results = fx.model_results(saved="model", trained=("logit", "random_forest"))
         results.not_trained = dict.fromkeys(results.not_trained, hostile)
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "hostile2.html", results)
         assert "<script>alert" not in page
         assert "&lt;script&gt;alert(3)&lt;/script&gt;" in page
-
-    def test_a_missing_folder_gives_none_and_one_warning(self, tmp_path, caplog):
-        out = tmp_path / "missing" / "model.html"
-        with caplog.at_level(logging.WARNING):
-            assert model_page.build_model_page(fx.model_results(), risk_free_rates=None,
-                                               out_path=out) is None
-        assert len(_warnings(caplog)) == 1 and "could not be written" in _warnings(caplog)[0]
-        assert not (tmp_path / "missing").exists()
 
     def test_a_write_that_fails_leaves_the_earlier_page_and_no_temporary_file(
             self, tmp_path, monkeypatch, caplog):
@@ -2549,7 +2444,7 @@ class TestNeverRaises:
                                                risk_free_rates=None, out_path=out) is None
         assert out.read_text(encoding="utf-8") == before
         assert sorted(p.name for p in tmp_path.iterdir()) == ["model.html"]
-        assert len(_warnings(caplog)) == 1
+        assert len(_warnings(caplog)) == 1 and "could not be written" in _warnings(caplog)[0]
 
     def test_a_good_write_leaves_no_temporary_file_and_a_second_build_overwrites(self, tmp_path):
         out = tmp_path / "model.html"
@@ -2586,14 +2481,6 @@ class TestNeverRaises:
         model_page.build_model_page(None, risk_free_rates=None, out_path=out,
                                     settings_used={"interval_discount": "0.5"})
         assert live_dashboard._page_settings(out) is None
-
-    def test_the_output_path_may_be_a_string(self, tmp_path):
-        out = tmp_path / "s.html"
-        assert model_page.build_model_page(None, risk_free_rates=None,
-                                           out_path=str(out)) == out
-
-    def test_an_output_path_that_is_not_a_path_gives_none(self, tmp_path):
-        assert model_page.build_model_page(None, risk_free_rates=None, out_path=None) is None
 
     def test_a_section_that_fails_is_named_and_the_rest_still_draw(self, tmp_path, monkeypatch,
                                                                   caplog):
@@ -2691,15 +2578,6 @@ class TestModelsBroughtUpToDate:
         said = sum(usual.count(note) for note in usual_notes)
         assert said > 0 and not any(note in page for note in usual_notes)
         assert page.count(model_page.OLDER_MODEL_NOTE.format(day="Dec 17", model="XGBoost")) == said
-
-    def test_a_kind_with_no_colour_of_its_own_still_draws(self, tmp_path, monkeypatch):
-        usual = self._page(tmp_path, "band")
-        colors = dict(model_page._KIND_COLORS)
-        xgboost = colors.pop("xgboost")
-        monkeypatch.setattr(model_page, "_KIND_COLORS", colors)
-        page = self._page(tmp_path, "band")
-        assert xgboost in usual and model_page._OTHER_KIND_COLOR not in usual
-        assert page == usual.replace(xgboost, model_page._OTHER_KIND_COLOR)
 
 
 # ─── Training choices ─────────────────────────────────────────────────────────

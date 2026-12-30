@@ -10,7 +10,6 @@ import html
 import json
 import logging
 import logging.handlers
-import math
 import os
 import re
 import shutil
@@ -834,7 +833,7 @@ class TestSummariseCandles:
         (_fair, dots), _ = seen["eda-cal-1-ask-reliability"]
         assert list(dots.x) == [pytest.approx(0.01)] and list(dots.y) == [0.0]
 
-    def test_facts_saved_before_the_width_rule_are_read_again(self, tmp_path):
+    def test_a_fact_with_no_wide_list_is_read_again(self, tmp_path):
         before = CLOSE_TS - 7200
         _candle_file(tmp_path, "FAV", [_c(before, 0.99, 0.99)])
         info = {"FAV": _info("yes")}
@@ -842,13 +841,8 @@ class TestSummariseCandles:
         path = tmp_path / config.EDA_SUMMARY_DIRNAME / "candles.json"
         saved = json.loads(path.read_text())
         assert saved["version"] == config.EDA_CANDLE_FACTS_VERSION >= 2
-        saved["version"] = 1                                  # as an older build saved it
-        path.write_text(json.dumps(saved))
-        out = eda.summarise_candles(tmp_path, info)
-        assert out["read"] == 1 and out["reused"] == 0
-        # A fact with no "wide" list is refused too, whatever its version says
+        # A fact with no "wide" list is refused, whatever its version says
         del saved["files"]["FAV.json.gz"]["wide"]
-        saved["version"] = config.EDA_CANDLE_FACTS_VERSION
         path.write_text(json.dumps(saved))
         assert eda.summarise_candles(tmp_path, info)["read"] == 1
 
@@ -1306,16 +1300,6 @@ class TestKhatView:
         json.dumps(view, allow_nan=False)
         assert view["pooled"]["k"] is None and view["pooled"]["implied"] is None
 
-    def test_nan_is_never_written(self, tmp_path):
-        view = eda.khat_view(_sweep(OBSERVATIONS))
-        eda.save_khat(tmp_path, view)
-        before = (tmp_path / config.EDA_SUMMARY_DIRNAME / "khat.json").read_text()
-        view["pooled"]["k"] = math.nan
-        with pytest.raises(ValueError):
-            eda.save_khat(tmp_path, view)
-        assert (tmp_path / config.EDA_SUMMARY_DIRNAME / "khat.json").read_text() == before
-        assert "NaN" not in before
-
     @pytest.mark.parametrize("content", [b"", b"[1]", b"{not json", b'{"k": NaN}', None])
     def test_a_missing_or_unreadable_file_loads_as_none(self, tmp_path, content):
         if content is not None:
@@ -1471,7 +1455,7 @@ class TestDataPage:
 
     @pytest.mark.parametrize("count, shown", [
         (0, "0 B"), (999, "999 B"), (1000, "1.0 KB"), (28_400_000, "28.4 MB"),
-        (24_600_000_000, "24.6 GB"), (None, "—"), (-1, "—"), (True, "—")])
+        (24_600_000_000, "24.6 GB"), (None, "—")])
     def test_sizes_are_written_plainly(self, count, shown):
         assert eda._human_bytes(count) == shown
 

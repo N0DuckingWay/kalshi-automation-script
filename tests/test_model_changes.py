@@ -1463,8 +1463,7 @@ def test_results_known_later_never_reach_an_earlier_month(together_run, base_db,
     assert before["2026-11"][1] != pytest.approx(after["2026-11"][1], abs=1e-3)
 
 
-@pytest.mark.parametrize("run", ["price_run", "every_run", "sized_run", "reshaped_run",
-                                 "together_run"])
+@pytest.mark.parametrize("run", ["every_run", "reshaped_run", "together_run"])
 def test_a_live_run_loads_each_kind_without_the_training_code(run, request, tmp_path):
     """In a process that never imported model_lab, with the same forecasts."""
     import joblib

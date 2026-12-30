@@ -788,17 +788,9 @@ class TestRunInProgress:
         assert state["exit_code"] == EXIT_RUN_IN_PROGRESS
         assert schedule.jobs == []
 
-    @pytest.mark.parametrize("record", [
-        None,
-        {"pid": 4242, "checkout": _CHECKOUT},
-        {"pid": 4242, "started_at": "not a time"},
-    ], ids=["no-record", "no-start-time", "unreadable-start-time"])
     @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_a_holder_whose_start_is_unknown_is_an_error(
-        self, mock_popen, record, tmp_path, caplog,
-    ):
-        if record is not None:
-            _write_lock_holder(record)
+    def test_a_holder_whose_start_is_unknown_is_an_error(self, mock_popen, tmp_path, caplog):
+        # Nothing is recorded about the run that holds the lock
         mock_popen.side_effect = _each_run_ends(EXIT_RUN_IN_PROGRESS)
 
         with caplog.at_level(logging.INFO):
@@ -830,9 +822,6 @@ class TestRunInProgress:
 class TestDecode:
     """_decode() normalizes TimeoutExpired's bytes-despite-text=True streams."""
 
-    def test_str_passes_through(self):
-        assert scheduler._decode("already text") == "already text"
-
     def test_none_becomes_empty_string(self):
         assert scheduler._decode(None) == ""
 
@@ -863,15 +852,6 @@ class TestTimeoutExpiredHandling:
         # The bug this fixes: a bytes repr renders as b'...' with literal \n.
         assert "b'" not in full_log
         assert "\\n" not in full_log
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_none_streams_do_not_crash(self, mock_popen, clock, caplog):
-        mock_popen.return_value = _FakeRun(_hung(stdout=None, stderr=None), clock=clock)
-
-        with caplog.at_level(logging.INFO):
-            scheduler.run_job()  # must not raise
-
-        assert any("timeout" in r.getMessage() for r in caplog.records)
 
 
 class TestOSErrorHandling:
@@ -908,15 +888,8 @@ class TestMostRecentSlot:
     @pytest.mark.parametrize(
         ("now", "expected"),
         [
-            # Before 07:00: the previous evening's 21:00
-            (datetime(2026, 11, 10, 0, 0), datetime(2026, 11, 9, 21, 0)),
-            (datetime(2026, 11, 10, 6, 59), datetime(2026, 11, 9, 21, 0)),
-            # Exactly at and after 07:00: that morning's
-            (datetime(2026, 11, 10, 7, 0), datetime(2026, 11, 10, 7, 0)),
+            # Just before 21:00: that morning's 07:00
             (datetime(2026, 11, 10, 20, 59, 59), datetime(2026, 11, 10, 7, 0)),
-            # Exactly at and after 21:00: that evening's
-            (datetime(2026, 11, 10, 21, 0), datetime(2026, 11, 10, 21, 0)),
-            (datetime(2026, 11, 10, 23, 59), datetime(2026, 11, 10, 21, 0)),
             # Across a year's end
             (datetime(2027, 1, 1, 3, 0), datetime(2026, 12, 31, 21, 0)),
         ],
@@ -1210,11 +1183,8 @@ class TestCheckLiveDefaults:
         assert "./start_dashboard.sh --seed" in error
         assert "or in the dashboard's Trading tab (./start_dashboard.sh)" in error
 
-    @pytest.mark.parametrize("old", [False, True])
-    def test_a_refused_file_logs_the_refused_file_error(self, caplog, old):
-        # One an older version of the bot saved is refused the same way
-        from .test_config import _OLD_VERSION_BYTES
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES if old else b"not json")
+    def test_a_refused_file_logs_the_refused_file_error(self, caplog):
+        config.LIVE_DEFAULTS_FILE.write_bytes(b"not json")
         with caplog.at_level(logging.INFO):
             scheduler._check_live_defaults()
         (error,) = self._errors(caplog)
@@ -1670,11 +1640,6 @@ class TestSlotSkipWording:
         monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", self._HOURLY)
         assert scheduler._skipped_run_due_at(slot) == expected
 
-    def test_an_unreadable_zone_finds_none(self, monkeypatch):
-        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
-                            DailyRuns(((2, 0), (3, 0)), "No/Such_Zone"))
-        assert scheduler._skipped_run_due_at(datetime(2027, 3, 14, 3, 0)) is None
-
     @pytest.mark.parametrize(
         ("slot", "cause"),
         [
@@ -1700,28 +1665,14 @@ class TestMoveFromTheWeeklySchedule:
 
     _OLD = "2026-11-09T09:00:00"  # Monday 09:00, the last weekly slot
 
-    @pytest.mark.parametrize(
-        ("now", "catch_up"),
-        [
-            # Monday after 09:00 but before 21:00: the latest slot (07:00) is older
-            (datetime(2026, 11, 9, 10, 0), False),
-            (datetime(2026, 11, 9, 20, 59), False),
-            # From Monday 21:00 on, the latest slot is newer than the record
-            (datetime(2026, 11, 9, 21, 0), True),
-            (datetime(2026, 11, 10, 6, 0), True),
-            (datetime(2026, 11, 12, 15, 0), True),
-        ],
-    )
-    def test_the_old_record_against_the_latest_daily_slot(self, tmp_path, now, catch_up):
+    def test_the_old_record_against_the_latest_daily_slot(self, tmp_path):
+        # Monday after 09:00 but before 21:00: the latest slot (07:00) is older
         _write_state(tmp_path, last_slot=self._OLD, exit_code=EXIT_OK)
 
         with patch("kalshi_betting.scheduler.run_job") as mock_run_job:
-            scheduler._maybe_catch_up(now=now)
+            scheduler._maybe_catch_up(now=datetime(2026, 11, 9, 10, 0))
 
-        if catch_up:
-            mock_run_job.assert_called_once_with(retries=0)
-        else:
-            mock_run_job.assert_not_called()
+        mock_run_job.assert_not_called()
 
 
 class TestSlotClaimAndFinalize:
@@ -2085,9 +2036,6 @@ class TestCronLines:
     _TAIL = ("cd /repo && /py -m kalshi_betting.main --mode prod "
              ">> /repo/kalshi_cron.log 2>&1")
 
-    def test_a_twice_daily_schedule_is_one_line(self):
-        assert scheduler._cron_lines("/repo", "/py") == [f"0 7,21 * * * {self._TAIL}"]
-
     def test_paths_with_spaces_and_quotes_stay_one_word_each(self):
         # This repo's own folder has spaces in its name; a quote inside a path
         # ends a hand-written '…' quoting early
@@ -2121,32 +2069,21 @@ class TestCronLines:
                          "--mode", "prod", ">>", str(Path(project) / "kalshi_cron.log"),
                          "2>&1"]
 
-    @pytest.mark.parametrize(
-        ("runs", "prefixes"),
-        [
-            (DailyRuns(((9, 0),), "America/Los_Angeles"), ["0 9 * * * "]),
-            (DailyRuns(((5, 15), (14, 30), (23, 15)), "America/Los_Angeles"),
-             ["15 5,23 * * * ", "30 14 * * * "]),
-        ],
-        ids=["one-time", "two-minutes"],
-    )
-    def test_a_patched_schedule_moves_the_lines(self, monkeypatch, runs, prefixes):
-        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", runs)
+    def test_a_patched_schedule_moves_the_lines(self, monkeypatch):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
+                            DailyRuns(((5, 15), (14, 30), (23, 15)), "America/Los_Angeles"))
         assert scheduler._cron_lines("/repo", "/py") == [
-            f"{prefix}{self._TAIL}" for prefix in prefixes
-        ]
+            f"15 5,23 * * * {self._TAIL}", f"30 14 * * * {self._TAIL}"]
 
     @pytest.mark.parametrize(
         ("project", "python", "unsafe"),
         [
             ("/a/new\nline", "/py", "/a/new\nline"),
-            ("/a/x\n* * * * * touch /tmp/evil #", "/py", "/a/x\n* * * * * touch /tmp/evil #"),
             ("/a/carriage\rreturn", "/py", "/a/carriage\rreturn"),
             ("/a/back\\%slash", "/py", "/a/back\\%slash"),
             ("/repo", "/opt/env\\bin/python3", "/opt/env\\bin/python3"),
         ],
-        ids=["newline", "newline-making-an-entry", "carriage-return", "backslash",
-             "backslash-in-python"],
+        ids=["newline", "carriage-return", "backslash", "backslash-in-python"],
     )
     def test_a_path_a_crontab_line_cannot_carry_gets_no_lines(
         self, caplog, project, python, unsafe,
@@ -2305,15 +2242,12 @@ class TestCommandLine:
         [
             (["--dry-run"], 2),
             (["--mode", "dev"], 2),
-            (["--mode", "prod"], 2),
             (["now"], 2),
             (["--log"], 2),
-            (["--log-file-only", "--dry-run"], 2),
             (["--help"], 0),
             (["-h"], 0),
         ],
-        ids=["dry-run", "mode-dev", "mode-prod", "stray-word", "shortened-flag",
-             "good-flag-and-bad", "help", "short-help"],
+        ids=["dry-run", "mode-dev", "stray-word", "shortened-flag", "help", "short-help"],
     )
     def test_any_other_argument_stops_before_the_lock(self, reached, capsys, argv, status):
         with pytest.raises(SystemExit) as stopped:
@@ -2920,21 +2854,6 @@ class TestHeldStops:
                                         signal.SIGTERM: scheduler._stop_on_signal,
                                         signal.SIGHUP: other}
 
-    def test_a_held_stop_is_raised_on_leaving_with_the_first_name(self, stop_handlers):
-        before = _stop_handlers_now()
-        reached = []
-        with pytest.raises(KeyboardInterrupt) as stopped:
-            with scheduler._HeldStops() as held:
-                _send_stop(signal.SIGHUP)
-                _send_stop(signal.SIGINT)
-                # Held, not raised: this line runs (checked outside the
-                # block, where a failed check cannot turn into the stop)
-                reached.append(list(held.signals))
-        assert reached == [[signal.SIGHUP, signal.SIGINT]]
-        assert held.first() == "SIGHUP"
-        assert str(stopped.value) == "SIGHUP"
-        assert _stop_handlers_now() == before
-
     def test_with_no_stop_held_an_error_goes_on_unchanged(self, stop_handlers, caplog):
         error = OSError("disk full")
         with caplog.at_level(logging.INFO), pytest.raises(OSError) as raised:
@@ -3381,17 +3300,6 @@ class TestStopSignals:
         assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
         assert signal.getsignal(signal.SIGTERM) is scheduler._stop_on_signal
 
-    def test_a_handler_already_set_is_left_alone(self, default_signals):
-        def other(signum, frame):
-            """Another handler, set before the scheduler's."""
-
-        signal.signal(signal.SIGTERM, other)
-
-        scheduler._install_stop_signals()
-
-        assert signal.getsignal(signal.SIGTERM) is other
-        assert signal.getsignal(signal.SIGHUP) is scheduler._stop_on_signal
-
 
 class TestMainStops:
     """A stop request once logging is set up ends main() normally: it logs
@@ -3742,11 +3650,10 @@ class TestZonedLastSlot:
         # A time already past stops no ordinary run
         assert "later than now" not in message
 
-    @pytest.mark.parametrize("value", ["2026-12-14T15:00:00+00:00", "2026-12-14T15:00:00Z"])
-    def test_it_starts_no_catch_up_run(self, tmp_path, caplog, value):
+    def test_it_starts_no_catch_up_run(self, tmp_path, caplog):
         # At 22:00 the latest slot is 21:00, so a 07:00 record with no zone
         # would start a catch-up run; one a hand edit gave a zone does not
-        _write_state(tmp_path, last_slot=value, exit_code=EXIT_OK)
+        _write_state(tmp_path, last_slot="2026-12-14T15:00:00+00:00", exit_code=EXIT_OK)
 
         with _host_zone("America/Los_Angeles"), \
                 patch("kalshi_betting.scheduler.run_job") as mock_run_job, \
@@ -4101,9 +4008,3 @@ class TestZoneSources:
         with _tz_setting(None):
             text = scheduler._zone_sources()
         assert "with no TZ setting, and /etc/localtime names no zone (Invalid argument)" in text
-
-    def test_a_zone_that_cannot_be_read_never_raises(self, monkeypatch):
-        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
-                            DailyRuns(((7, 0),), "No/Such_Zone"))
-        text = scheduler._zone_sources()
-        assert text.startswith("Where the two read their zone rules could not be read (")

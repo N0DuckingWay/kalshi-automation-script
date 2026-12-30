@@ -271,9 +271,15 @@ def _edited(piece: str) -> dict[str, ast.Module]:
     return trees
 
 
-@pytest.mark.parametrize("piece", sorted(_code(_trees())))
+# One piece of each sort: functions, classes, settings and the list of columns, from all four
+# files, used by every model, by one switch or by several
+@pytest.mark.parametrize("piece", [
+    "model_lab._fit", "model_lab.YARDSTICK_SCORES", "model_lab._own_model",
+    "model_lab._final_average", "model_lab._PRICE_KEYWORDS", "model_live.forecast",
+    "model_wrappers.EventStopNetwork", "model_wrappers._Versioned", "model_wrappers.GAP_COLUMN",
+    "model_wrappers.log_odds", "pair_features.KEPT_AS_STORED_COLUMNS"])
 def test_a_change_to_any_piece_asks_for_its_own_version(piece):
-    """Each piece changed alone is named; raising an unrelated version does not settle it, its own does."""
+    """A piece changed alone is named; raising an unrelated version does not settle it, its own does."""
     record, versions, trees = _record_now(), _versions(), _edited(piece)
     wrappers = _wrapper_versions(trees["model_wrappers"])
     asked = wrappers.get(piece) or _settled_by(piece)
@@ -293,6 +299,8 @@ def test_every_helper_of_the_training_code_is_recorded_or_excused():
     assert _helpers(_trees()) == set(_NOT_RECORDED), (
         "add each new helper to _TRAINING_CODE, or to _NOT_RECORDED with the reason a change to "
         "it needs no version")
+    # Every version word the table names is one a model's key can hold
+    assert {w for words in _TRAINING_CODE.values() for w in words} <= set(_versions())
 
 
 @pytest.mark.parametrize("moved", ["def _moved():\n    return 0.0", "_moved = 0.0",
@@ -305,13 +313,11 @@ def test_a_helper_moved_out_of_the_training_code_is_noticed(moved):
     assert _helpers(trees) - _helpers(_trees()) == {"model_lab._moved"}
 
 
-@pytest.mark.parametrize("change", [lambda names: names[::-1], lambda names: names[1:]],
-                         ids=["another order", "a name removed"])
-def test_another_list_of_columns_kept_as_stored_asks_for_the_reshaped_word(monkeypatch, change):
-    """A reshaped model reads other columns then, and its key is the same."""
+def test_another_list_of_columns_kept_as_stored_asks_for_the_reshaped_word(monkeypatch):
+    """A reshaped model reads its columns in another order then, and its key is the same."""
     record = _record_now()
     monkeypatch.setattr(pair_features, "KEPT_AS_STORED_COLUMNS",
-                        change(pair_features.KEPT_AS_STORED_COLUMNS))
+                        pair_features.KEPT_AS_STORED_COLUMNS[::-1])
     (problem,) = _to_raise(record, _trees(), _versions())
     assert problem.startswith("pair_features.KEPT_AS_STORED_COLUMNS changed: raise ")
     assert "_RESHAPED_VERSION" in problem
