@@ -75,11 +75,12 @@ Move one of these to the top of its file and you get an import loop, or every pr
 | Where | Imports | Why it waits |
 |---|---|---|
 | `backtest._update_models` | `new_models` | `new_models` imports `backtest` at its top: the package's one loop |
-| `backtester`, in nine functions | `model_lab` | Only a backtest given a training run needs it |
+| `backtester`, in the functions that replay, score and compare the models | `model_lab` | Only a backtest given a training run needs it |
 | `backtester.yardstick_purchases` | `pair_features` | Only the Models page's comparison needs it |
 | `eda.khat_view` | `backtester`, `dashboard` | The Data page's worker processes must not load pandas and plotly |
 | `eda._plotly`, `model_page._plotly`, `pair_page` | `plotly` (and `pandas` in `pair_page`) | Importing the file stays light |
 | `model_lab`, where a model is made or saved | `model_wrappers`, scikit-learn, XGBoost, `joblib` | Importing `model_lab` loads no model library |
+| `model_lab.leg_rows` | `model_wrappers` | It works out a pair's chance from its two contracts'. No other reader of the forecasts file needs a model library |
 | `model_live.load_pinned_model` | `joblib` | Only a run in model mode opens a model file |
 
 ## Import rules

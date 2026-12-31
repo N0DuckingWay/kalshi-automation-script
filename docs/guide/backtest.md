@@ -586,8 +586,7 @@ Use this after you change how the models are trained, and nothing else. It keeps
 | One kind's settings in `MODEL_PARAMS` (or `MODEL_SIZED_PARAMS` while `MODEL_SIZED_TO_EVENTS` is on) | That kind, its single-contract model, and the average when it is on |
 | One kind's grid in `MODEL_TUNING_GRIDS` | That kind, its single-contract model, and the average when it is on |
 | `MODEL_VALIDATION_SHARE`, `MODEL_MIN_VALIDATION_EVENTS`, `MODEL_TUNING_FOLDS` or `MODEL_TUNING_RULE` | Every kind that has a grid (all but the random forest) and its single-contract model, and the average when it is on |
-| `MODEL_PRICE_START`, `MODEL_CALIBRATION`, `MODEL_SIZED_TO_EVENTS`, `MODEL_RESHAPED_INPUTS` or `MODEL_MIN_ONEHOT_EVENTS` | Every kind |
-| `MODEL_ROW_WEIGHTS` | Every kind. While `MODEL_SIZED_TO_EVENTS` is on, nothing, because that switch sets the row weights itself |
+| `MODEL_PRICE_START`, `MODEL_CALIBRATION`, `MODEL_RESHAPED_INPUTS` or `MODEL_MIN_ONEHOT_EVENTS` | Every kind |
 | `MODEL_TRAIN_MAX_ROWS` | Every kind. With `MODEL_ROW_WEIGHTS` at "pair_capped" it limits only the hours a model is calibrated on, so with `MODEL_CALIBRATION` at "all_events" as well it usually changes nothing |
 | `MODEL_CALIBRATION_SHARE` or `MODEL_MIN_CALIBRATION_EVENTS` | Every kind. While `MODEL_CALIBRATION` is "all_events", only if some month has too few events to be calibrated on all of them, since that month uses its newest ones |
 | `MODEL_CALIBRATION_FOLDS` or `MODEL_LEAST_SLOPE` | Every kind, while `MODEL_CALIBRATION` is "all_events"; otherwise nothing |
@@ -614,6 +613,7 @@ Before adding anything, it works out saved results again with today's code, and 
 - a model that did not change comes out differently;
 - you trained by hand with changed settings, or while the saved forecasts did not match their checksum or had none yet, which replaced the forecasts of your last full run;
 - you changed `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_TEST_SAMPLE_ROWS`, `MODEL_TEST_SAMPLE_CONTRACT_ROWS`, `MODEL_SEED`, `MODEL_PAIR_ROW_CAP`, `MODEL_MIN_TRAIN_CONTRACTS`, `MODEL_RANGE_LEVEL` or `MODEL_MIN_TRAIN_PAIRS`, or a setting like the last two, which decide the scores' ranges and when testing starts;
+- you changed `MODEL_ROW_WEIGHTS` or `MODEL_SIZED_TO_EVENTS`, and the saved backtest has results for single-contract models: those are trained only with both as shipped;
 - the last full run left out results the models' menus need, for example with `--no-rebalance-sweep`. When only a later rebuild of the page left them out, `--dashboard-only` without those flags is enough.
 
 If only the page is out of date, it asks for `--dashboard-only` first. If a stopped page build left a folder behind, it names what to delete.
@@ -675,7 +675,7 @@ Every full backtest trains the models after it rebuilds the pair database, so th
 
 ### Switches that change how the models learn
 
-These are settings in `config.py`. Changing any of them but the average trains every model again; changing back uses the earlier models again. The single-contract models are built for the shipped values of `MODEL_SIZED_TO_EVENTS` and `MODEL_ROW_WEIGHTS` only: with either changed they are not trained, and the Models page says so.
+These are settings in `config.py`. Changing any of them but the average trains every model again; changing back uses the earlier models again. The single-contract models are built for the shipped values of `MODEL_SIZED_TO_EVENTS` and `MODEL_ROW_WEIGHTS` only: with either changed they are not trained, and the Models page says so. A saved backtest that has their results then [needs a full backtest](#when-it-needs-a-full-backtest) in place of an update.
 
 | Setting | As shipped | What the other choice does |
 |---|---|---|

@@ -287,6 +287,30 @@ def _check(results, **changes) -> None:
         tuple(changes.get(name, value) for name, value in zip(names, first, strict=True)), *rest)
 
 
+def _contract_view(results: ModelResults, **changes) -> None:
+    """
+    Change the single-contract kinds' own table beside September's "all" view.
+
+    Args:
+        results (ModelResults): The results, changed in place.
+        **changes: Fields of ContractView and their new values.
+    """
+    key = (SEPTEMBER, "all")
+    results.contract_views[key] = replace(results.contract_views[key], **changes)
+
+
+def _pick(results: ModelResults, **changes) -> None:
+    """
+    Change which settings were picked for logit's September model.
+
+    Args:
+        results (ModelResults): The results, changed in place.
+        **changes: Fields of ModelPick and their new values.
+    """
+    first, *rest = results.picked["logit"]
+    results.picked["logit"] = (replace(first, **changes), *rest)
+
+
 def _drop_view(results: ModelResults, row_set: str = "monday") -> None:
     """Remove one of September's views, its Monday one unless another is named."""
     del results.views[(SEPTEMBER, row_set)]
@@ -455,6 +479,8 @@ class _UnequalUnreadably:
 
 # The four kinds and their average
 _FIVE = (*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND)
+# The fixture's arguments for results with every kind of model, the single-contract ones too
+_EVERY_KIND = {"trained": config.MODEL_FILE_KINDS}
 # One case per rule of model_results_problems: (fixture arguments, the change
 # that breaks the rule, words the problem must name)
 _RULES = [
@@ -773,6 +799,33 @@ _RULES = [
     ({}, lambda r: r.band_scores.update({3: 3}), "band_scores[3] is a int, not a ModelPartScores"),
     ({}, lambda r: r.band_scores[4].metrics["log_loss"].pop("Kalshi's price"),
      "its log_loss row has the columns"),
+    # How often a single-contract model's chance for a pair is at its most, and the stake there
+    (_EVERY_KIND, lambda r: _view(r).cap_stake.update({"Logit (single)": 1.0000000000000002}),
+     "the view from 2026-09-01 (all hours): its cap_stake of 'Logit (single)' is "
+     "1.0000000000000002, neither None nor a float from 0 to 1"),
+    (_EVERY_KIND, lambda r: r.month_scores[SEPTEMBER].at_cap.pop("XGBoost (single)"),
+     "month_scores[datetime.date(2026, 9, 1)]: its at_cap is not a dict of exactly the "
+     "single-contract models' columns"),
+    # Those models' own table of scores, one contract at a time
+    (_EVERY_KIND, lambda r: setattr(r, "contract_views", {}),
+     "contract_views does not hold one table for each view"),
+    (_EVERY_KIND, lambda r: _contract_view(r, row_set="monday"),
+     "contract_views[(datetime.date(2026, 9, 1), 'all')] is not a ContractView of its key's "
+     "month and row set"),
+    (_EVERY_KIND, lambda r: _contract_view(r, contracts=10**6),
+     "its rows 61300, contracts 1000000 and events 356 are not three counts"),
+    (_EVERY_KIND, lambda r: _contract_view(r, share_yes=None), "its share_yes is None"),
+    (_EVERY_KIND, lambda r: _contract_view(r, metrics={
+        **r.contract_views[(SEPTEMBER, "all")].metrics, "precision": {}}),
+     "contract_views[(datetime.date(2026, 9, 1), 'all')]: its metrics rows are"),
+    # The settings picked for each month's model and for the final one
+    ({}, lambda r: setattr(r, "picked", []), "picked is a list, not a dict"),
+    ({"trained": ("random_forest",)}, lambda r: r.picked.update(logit=()),
+     "picked names 'logit', which is not a trained kind"),
+    ({}, lambda r: r.picked.update(logit=r.picked["logit"][::-1]),
+     "picked['logit'] is not a tuple of ModelPicks"),
+    ({}, lambda r: _pick(r, score=math.inf),
+     "picked['logit']: datetime.date(2026, 9, 1)'s pick holds something of the wrong kind"),
     # The changes to training that were switched on
     # The average of the four: beside all of them, or left out
     ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),

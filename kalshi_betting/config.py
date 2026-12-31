@@ -1388,11 +1388,18 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v23 adds BacktestSweep.weight_sweep, the run's pairs sized by equal risk and
+# v24 adds what the results say of the single-contract models: how often each
+# one's chance for a pair is the most a forecast may be, and what it would stake
+# there (at_cap and cap_size on ModelView and ModelPartScores, cap_stake on
+# ModelView), and ModelResults.contract_views, their scores on one contract at a
+# time (backtester.ContractView). It also adds ModelResults.picked, the settings
+# picked for each month's model and each final one (backtester.ModelPick); a v23
+# file lacks them all.
+# (v23 added BacktestSweep.weight_sweep, the run's pairs sized by equal risk and
 # by maximum Sharpe (backtester.WeightSweep), and the weighting each
 # simulation sized by (weighting on SweepPoint and CapSweep); a v22 file
 # lacks them.
-# (v22 added ModelResults.band_scores, every column's and Kalshi's price's
+# v22 added ModelResults.band_scores, every column's and Kalshi's price's
 # forecast scores in each band of mid spread; a v21 file lacks it.
 # v21 added ModelResults.conditional_shap, the SHAP values that change each
 # input column together with those that move with it; a v20 file lacks it.
@@ -1448,7 +1455,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v23"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v24"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1832,7 +1839,8 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # is_contract_kind), MODEL_FILE_PATTERN, and
 # MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_TRAINING_CHANGE_NAMES in the
 # "Model training" block; for the models' replays and scores,
-# MODEL_RULES_CHOICES and its two values (model mode's block), and
+# MODEL_RULES_CHOICES and its two values and MODEL_PROBABILITY_BOUNDS (model
+# mode's block), and
 # MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model training" block). A test
 # that patches one patches the backtester's
 # binding. A change to any of them, a page name included, changes the
@@ -1942,6 +1950,12 @@ MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 MODEL_METRICS: tuple[str, ...] = (
     "accuracy_ratio", "precision", "recall", "f1", "f0_5", "brier_score", "log_loss",
     "share_paid")
+# The forecast rows of the single-contract models' own table, where one contract at
+# a time is forecast (ContractView.metrics): those of MODEL_METRICS that say how good
+# a forecast is. Precision, recall, F1 and F0.5 judge what it would buy, and the bot
+# never buys one contract alone. ContractView.share_yes is the base rate, in
+# share_paid's place
+MODEL_CONTRACT_METRICS: tuple[str, ...] = ("accuracy_ratio", "brier_score", "log_loss")
 # Which hours a view's forecast rows count: "all", every hour of the view's
 # pairs in which the pair could be bought (the scores read a fixed-rate
 # sample of them), or "monday", only the weekly checkpoint hour the backtest
@@ -2093,10 +2107,11 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # they are scored on (tested_contracts), a sample of those contracts' hours and
 # every one of theirs at a Monday checkpoint (contract_test_rows), and each
 # model's forecast of each hour kept (contract_forecasts). Outside
-# model_lab's own training, its eight readers daily_forecasts, scored_rows,
-# pair_facts, yardstick_hours, forecasts_belong_to, settings_changed_since,
-# same_hours_differ and run_from_file are the only code that reads its tables;
-# no other module reads its SQL
+# model_lab's own training, its ten readers daily_forecasts, scored_rows,
+# contract_scored_rows, leg_rows, pair_facts, yardstick_hours,
+# forecasts_belong_to, settings_changed_since, same_hours_differ and
+# run_from_file are the only code that reads its tables; no other module reads
+# its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The SHA-256 of the forecasts file as training left it, in a text file beside
 # it. A training run carries on with the forecasts file only when the two agree;
@@ -2107,8 +2122,8 @@ MODEL_PREDICTIONS_CHECKSUM_FILENAME = "predictions.sha256"
 # refuses a file that holds any other, and a training run starts a new file
 # instead of reusing one. Changing a table's columns, or what a value in one
 # means, needs a new text. A new table does not: a run adds the table to the
-# file it carries on with, and a reader that needs it says to train again
-# when it is missing
+# file it carries on with. A reader that may be given an older file looks for
+# the table first and, when it is missing, says to train again or does without
 MODEL_PREDICTIONS_FORMAT = "model-predictions-v1"
 # The list of final model files, inside the models folder: a JSON object
 # holding MODEL_MANIFEST_FORMAT and one entry per final model file
@@ -2178,7 +2193,9 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 #   pair_leaf: pair_planned, with a larger smallest leaf for the random forest
 #     (model_lab._leaf_size), so one leaf is not filled by one pair's hours
 # Any value but "hour" gives every pair model a new key, so each is trained again,
-# and trains no single-contract model: those are built for "hour" alone.
+# and trains no single-contract model: those are built for "hour" alone. So once a
+# saved backtest has results for one, such a change needs a full backtest
+# (new_models.load_saved_run).
 # scripts/model_weight_test.py compares them on past purchases. The Models page
 # says which one its models were trained with, in MODEL_ROW_WEIGHT_NOTES' words
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
@@ -2233,7 +2250,8 @@ MODEL_LAST_STEP_PULL = 8.0
 # rows are chosen and weighted as "pair_planned" does whatever MODEL_ROW_WEIGHTS
 # says, and the weights XGBoost and the logistic regression learn with add up to
 # the number of events. It gives every pair model a new key, and no single-contract
-# model is trained, since those are built for hour weights alone. False, as shipped,
+# model is trained, since those are built for hour weights alone: turning it on then
+# needs a full backtest, as another MODEL_ROW_WEIGHTS does. False, as shipped,
 # changes nothing
 MODEL_SIZED_TO_EVENTS = False
 # Whether each model reads its inputs in a form that is easier to learn from. With

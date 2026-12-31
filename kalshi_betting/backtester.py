@@ -115,11 +115,12 @@ Dependencies:
     _category_k_results runs its four runs and builds its scores'
     settings), and MODEL_KINDS, MODEL_AVERAGE_KIND, MODEL_CONTRACT_KINDS,
     is_contract_kind, MODEL_FILE_KINDS,
-    MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS, MODEL_ROW_SET_RULES,
+    MODEL_NAMES, MODEL_METRICS, MODEL_CONTRACT_METRICS, MODEL_ROW_SETS, MODEL_ROW_SET_RULES,
     MODEL_OUTCOMES, MODEL_FILE_PATTERN, MODEL_CALIBRATION_BINS,
     MODEL_SPREAD_BAND_COUNT and MODEL_IMPORTANCE_TOP (the four pair kinds, their average's, the
     single-contract kinds and the test for one, every kind in order, the name a page shows for each,
-    the forecast rows, the row sets, the three settlement outcomes, the one
+    the forecast rows of pairs and of single contracts, the row sets, the three
+    settlement outcomes, the one
     form of a model file's name, the most calibration slices a kind has, how
     many bands of mid spread the models are scored in and
     the most input columns its importance lists, which the models' results
@@ -150,7 +151,8 @@ Dependencies:
     Exports BacktestTrade, HalfSplit, SaleCheck, SweepPoint,
     CalibrationObservation, IntervalCalibrationBucket, IntervalCalibration,
     OutcomeLabelCoverage, CapSweep, SIZE_CAP_SWEEP, CategoryKResults,
-    ModelView, ModelResults and model_results_problems (the models' results,
+    ModelView, ContractView, ModelPick, ModelResults and
+    model_results_problems (the models' results,
     laid out for the Models page that model_page.py draws and the dashboard's
     Models tab shows, and their one shape check; a backtest handed a training run builds a
     ModelResults from its model replays, including each trained model
@@ -191,19 +193,22 @@ Dependencies:
     _refresh_pair_data calls.
     For the Models tab's replays and scores (_model_replays and
     _model_results) it reads model_fixed_toggles, MODEL_LABEL_SETTLE_DAYS,
-    MODEL_SEED, ModelPin and trade_filter_for from config.py, and
+    MODEL_PROBABILITY_BOUNDS, MODEL_SEED, ModelPin and trade_filter_for from
+    config.py, and
     series_labels from historical.py (the filing the saved exclusions
     read, there, in the side-by-side rankings, _ranking_replays, and where
     K by days is measured, _k_by_days_results); it
     imports model_lab (the forecasts file's readers, the one
     would-buy rule and the forecast scores) only inside the functions that
-    read it (_forecast_lookups, _model_views, yardstick_purchases,
+    read it (_forecast_lookups, _ranking_replays, _model_views and the
+    functions that work out parts of a view for it, yardstick_purchases,
     compare_on, _model_yardstick and _model_results), and
     model_lab never imports this module. yardstick_purchases is the one
     place the purchases every forecast is compared on are picked.
     (backtest.py imports model_lab on
-    every run, so a backtest process always has it loaded; its readers need
-    neither scikit-learn nor XGBoost.)
+    every run, so a backtest process always has it loaded; leg_rows, which the
+    single-contract models' scores need, is the one of its readers that loads
+    scikit-learn, and none loads XGBoost.)
 
 Notes:
     The backtester works in two passes. A pair can pass the entry checks on
@@ -628,6 +633,7 @@ from .config import (
     MODEL_AVERAGE_KIND,
     MODEL_CALIBRATION_BINS,
     MODEL_CONTRACT_KINDS,
+    MODEL_CONTRACT_METRICS,
     MODEL_FILE_KINDS,
     MODEL_FILE_PATTERN,
     MODEL_IMPORTANCE_TOP,
@@ -636,6 +642,7 @@ from .config import (
     MODEL_METRICS,
     MODEL_NAMES,
     MODEL_OUTCOMES,
+    MODEL_PROBABILITY_BOUNDS,
     MODEL_RANKINGS,
     MODEL_ROW_SET_RULES,
     MODEL_ROW_SETS,
@@ -5699,8 +5706,9 @@ class ModelView:
     The views of one From month, one per row set, hold the same replays
     (the same SweepPoint objects, so each is kept once) and the same end,
     columns, set_aside_pairs, saved_trades_set_aside and trades_excluded;
-    only rows, events and metrics differ. ModelResults.views holds them all
-    for every tested month. model_results_problems checks every shape given
+    only rows, events, metrics and the three figures of the single-contract
+    models (at_cap, cap_size and cap_stake) differ. ModelResults.views holds
+    them all for every tested month. model_results_problems checks every shape given
     below (each type, key, bound and order, and the sharing of the
     replays), though not how a figure was worked out, nor whether the
     "monday" rows are fewer than the "all" ones (the "all" rows are a
@@ -5792,6 +5800,22 @@ class ModelView:
             are (None, None, None) and saved_trades_set_aside is None, so no
             page can read its missing trades as a return of zero. The same in
             every row set. () when every column was measured.
+        at_cap (dict[str, float | None]): Each column that is a
+            single-contract model's (all of them, no other) -> the share of
+            the view's rows, 0 to 1, at which its chance for the pair, worked
+            out from its two contracts' chances, is the most a forecast may
+            be (config.MODEL_PROBABILITY_BOUNDS): it gives contract A a chance
+            of YES equal to contract B's or above it, or at most a tenth of a
+            point below it. None with no rows.
+        cap_size (dict[str, float | None]): The same columns -> how much of
+            the portfolio such an hour would stake, 0 to 1, on average over
+            them: Kelly's share at that chance, before any size cap, and 0
+            where the pair would not be bought. None when no row is such an
+            hour.
+        cap_stake (dict[str, float | None]): The same columns -> of all that
+            the model would stake over the view's rows, counted alike, the
+            share, 0 to 1, that is at those hours. None when it would stake
+            nothing.
     """
     start: date
     end: date
@@ -5805,6 +5829,9 @@ class ModelView:
     replays: dict[str, SweepPoint]
     trades_excluded: dict[str, int]
     not_measured: tuple[str, ...]
+    at_cap: dict[str, float | None] = field(default_factory=dict)
+    cap_size: dict[str, float | None] = field(default_factory=dict)
+    cap_stake: dict[str, float | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -5831,10 +5858,110 @@ class ModelPartScores:
             column is (None, None, None) but for share_paid in a month whose
             view names it in not_measured, and in every band when the first
             month's view does.
+        at_cap (dict[str, float | None]): As ModelView.at_cap, over these
+            hours.
+        cap_size (dict[str, float | None]): As ModelView.cap_size. A part has
+            no cap_stake: with few purchases in it, that share jumps between
+            nothing and everything.
     """
     rows: int
     events: int
     metrics: dict[str, dict[str, tuple[float | None, float | None, float | None]]]
+    at_cap: dict[str, float | None] = field(default_factory=dict)
+    cap_size: dict[str, float | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ContractView:
+    """
+    How well the single-contract models forecast one contract at a time: one From month and row set.
+
+    A single-contract model (config.MODEL_CONTRACT_KINDS) forecasts the chance
+    that one contract settles YES, and a ModelView scores only what its two
+    chances make of a pair. This scores those chances themselves, beside
+    Kalshi's own price for each contract, over the same stretch of time as the
+    ModelView of the same From month and row set. No other model has a column
+    here, since none forecasts a contract alone.
+
+    Attributes:
+        start (date): The first day of the From month.
+        end (date): The last day covered: the results' data_through.
+        row_set (str): Which hours count. "all" is a fixed-rate sample of the
+            quoted hours of every contract whose own stated deadline plus
+            config.MODEL_LABEL_SETTLE_DAYS (14) days is on or before the last
+            day of data, in a pair or not; "monday" is every Monday 9am
+            Pacific checkpoint hour of those contracts; "my_rules" is both
+            contracts of each pair hour the ModelView of the same key counts,
+            an hour of a contract in several pairs counted once and a contract
+            whose result the forecasts file does not hold left out.
+        rows (int): How many hours of contracts are scored (at least 0), the
+            same for every column.
+        contracts (int): How many contracts they are hours of.
+        events (int): How many event groups those contracts are in: contracts
+            that can settle together are one group (model_lab).
+        share_yes (float | None): The share of the hours whose contract
+            settled YES; None with no hours.
+        columns (tuple[str, ...]): The name (config.MODEL_NAMES) of each
+            trained single-contract kind, in config.MODEL_FILE_KINDS order,
+            then Kalshi's price (config.MODEL_YARDSTICK_NAMES["price"]), the
+            middle of the contract's own prices.
+        metrics (dict[str, dict[str, tuple[float | None, float | None, float | None]]]):
+            Shaped like ModelView.metrics, with the rows of
+            config.MODEL_CONTRACT_METRICS and these columns; what is forecast
+            is that the contract settles YES.
+    """
+    start: date
+    end: date
+    row_set: str
+    rows: int
+    contracts: int
+    events: int
+    share_yes: float | None
+    columns: tuple[str, ...]
+    metrics: dict[str, dict[str, tuple[float | None, float | None, float | None]]]
+
+
+@dataclass(frozen=True)
+class ModelPick:
+    """
+    Which settings training picked for one model: a tested month's, or a final one.
+
+    config.MODEL_TUNING_GRIDS lists several values for some of a kind's
+    settings. Each choice of them is scored on events held back from that
+    model's training, and config.MODEL_TUNING_RULE says which one is taken
+    (model_lab does both, for every model on its own).
+
+    Attributes:
+        month (date | str): The tested month's first day, or "final" for the
+            final model.
+        settings (dict): The settings picked, by name; {} when nothing was
+            picked, and the model then has its shipped ones
+            (config.MODEL_PARAMS, or config.MODEL_SIZED_PARAMS while
+            config.MODEL_SIZED_TO_EVENTS is on).
+        score (float | None): The log loss of the choice picked on the
+            held-back events: lower is better.
+        events (int): How many held-back event groups it was scored on.
+        worth (float | None): How many equal events the held-back votes are
+            worth: fewer than events when one event has many of them.
+        tried (int): How many choices were tried.
+        near (int): How many of the others were not told apart from the best.
+        other (dict | None): What the other rule of config.MODEL_TUNING_RULES
+            would have picked.
+        rule (str | None): The rule these were picked by.
+        why_not (str | None): None when something was picked. Otherwise why
+            nothing was, in plain words that call the model "it": score, worth,
+            other and rule are then None, and events, tried and near 0.
+    """
+    month: date | str
+    settings: dict
+    score: float | None
+    events: int
+    worth: float | None
+    tried: int
+    near: int
+    other: dict | None
+    rule: str | None
+    why_not: str | None
 
 
 @dataclass(frozen=True)
@@ -6216,6 +6343,14 @@ class ModelResults:
             the same sampled hours, with columns of its own: each column's
             push when it is changed together with the columns that usually
             move with it. shap changes each column on its own.
+        contract_views (dict[tuple[date, str], ContractView]): (From month,
+            row set), the keys of views -> the single-contract models' scores
+            on one contract at a time over the same time. {} when no
+            single-contract kind was trained or views is empty.
+        picked (dict[str, tuple[ModelPick, ...]]): By trained kind (the
+            average picks nothing, so it is not here): the settings picked for
+            each tested month's model, in month order, then for the final one.
+            A kind with no settings to pick says so in each.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -6245,6 +6380,8 @@ class ModelResults:
     input_effects: dict[str, tuple] = field(default_factory=dict)
     shap: dict[str, tuple] = field(default_factory=dict)
     conditional_shap: dict[str, tuple] = field(default_factory=dict)
+    contract_views: dict[tuple[date, str], ContractView] = field(default_factory=dict)
+    picked: dict[str, tuple[ModelPick, ...]] = field(default_factory=dict)
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -6400,7 +6537,9 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     unforeseen shape: the kinds first (which kinds are trained decides the
     columns every view must have), then the saved settings, the kept
     settings, the views, the four per-kind tables, the months left out of
-    training, the dates, and the Backtest tab's model replays.
+    training, the dates, the Backtest tab's model replays, the months' and
+    the bands' scores, the single-contract models' own tables and the settings
+    picked for each model.
 
     Args:
         results (Any): What was handed to model_results_problems.
@@ -6456,6 +6595,8 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     _part_scores_problems("band_scores", results.band_scores, columns,
                           list(range(MODEL_SPREAD_BAND_COUNT)) if starts else [],
                           "its bands are not every band in order", problems)
+    _contract_views_problems(results, columns, problems)
+    _picked_problems(results.picked, trained, starts, problems)
     if results.yardstick is not None:
         _yardstick_problems(results.yardstick, trained, starts, problems)
 
@@ -6798,6 +6939,7 @@ def _one_view_problems(where: str, key: tuple[date, str], view: ModelView,
                         f"trained kind's name in the model kinds' order, then saved_name when "
                         f"it is set)")
     _view_metrics_problems(where, view.metrics, columns, view.rows, problems)
+    _cap_problems(where, view, columns, ("at_cap", "cap_size", "cap_stake"), problems)
     if isinstance(view.metrics, dict) and any(
             isinstance(row, dict) and row.get(column) != (None, None, None)
             for metric, row in view.metrics.items() if metric != "share_paid"
@@ -6820,8 +6962,49 @@ def _one_view_problems(where: str, key: tuple[date, str], view: ModelView,
                             f"kept_settings excludes no category or tag")
 
 
+def _single_contract_columns(columns: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    Pick the single-contract models' columns out of a view's.
+
+    Args:
+        columns (tuple[str, ...]): The view's columns.
+
+    Returns:
+        tuple[str, ...]: Those of them that are the name of a
+            single-contract kind, in config.MODEL_FILE_KINDS order.
+    """
+    return tuple(MODEL_NAMES[kind] for kind in MODEL_FILE_KINDS
+                 if is_contract_kind(kind) and MODEL_NAMES[kind] in columns)
+
+
+def _cap_problems(where: str, scores: ModelView | ModelPartScores, columns: tuple[str, ...],
+                  names: tuple[str, ...], problems: list[str]) -> None:
+    """
+    Check what a view, a month or a band says of the hours a chance is the most it may be.
+
+    Args:
+        where (str): The view, month or band, in words.
+        scores (ModelView | ModelPartScores): It.
+        columns (tuple[str, ...]): The columns every view has.
+        names (tuple[str, ...]): Which of at_cap, cap_size and cap_stake it holds.
+        problems (list[str]): Where each problem is added.
+    """
+    singles = _single_contract_columns(columns)
+    for name in names:
+        figures = getattr(scores, name)
+        if not isinstance(figures, dict) or set(figures) != set(singles):
+            problems.append(f"{where}: its {name} is not a dict of exactly the single-contract "
+                            f"models' columns {list(singles)}")
+            continue
+        for column, figure in figures.items():
+            if figure is not None and not _is_figure(figure, 0.0, 1.0):
+                problems.append(f"{where}: its {name} of {column!r} is {figure!r}, neither None "
+                                f"nor a float from 0 to 1")
+
+
 def _view_metrics_problems(where: str, metrics: Any, columns: tuple[str, ...], rows: Any,
-                           problems: list[str]) -> None:
+                           problems: list[str],
+                           names: tuple[str, ...] = MODEL_METRICS) -> None:
     """
     Check one view's forecast rows: every row, every column, every (value, low, high).
 
@@ -6835,19 +7018,22 @@ def _view_metrics_problems(where: str, metrics: Any, columns: tuple[str, ...], r
         columns (tuple[str, ...]): The columns each row must have.
         rows (Any): ModelView.rows, the hourly rows the scores count.
         problems (list[str]): Where each problem is added.
+        names (tuple[str, ...]): The forecast rows there must be:
+            config.MODEL_METRICS, or config.MODEL_CONTRACT_METRICS in a
+            ContractView.
     """
     if not isinstance(metrics, dict):
         problems.append(f"{where}: its metrics are a {type(metrics).__name__}, not a dict")
         return
-    if set(metrics) != set(MODEL_METRICS):
+    if set(metrics) != set(names):
         problems.append(f"{where}: its metrics rows are {sorted(map(str, metrics))}, not "
-                        f"{list(MODEL_METRICS)}")
+                        f"{list(names)}")
     # Each row's bounds: the accuracy ratio runs from -1 to 1, the log loss
     # from 0 up, every other row is a share or a mean of squares, 0 to 1
     bounds = {"accuracy_ratio": (-1.0, 1.0), "log_loss": (0.0, math.inf)}
     # The first cell that holds a figure, which a view with no rows must not have
     filled: tuple[str, str] | None = None
-    for metric in MODEL_METRICS:
+    for metric in names:
         if metric not in metrics:
             continue
         row = metrics[metric]
@@ -7374,6 +7560,83 @@ def _part_scores_problems(name: str, scores: Any, columns: tuple[str, ...], part
         # The same rules as a view's scores, with the price's column beside the rest
         _view_metrics_problems(where, found.metrics, (*columns, MODEL_YARDSTICK_NAMES["price"]),
                                found.rows, problems)
+        _cap_problems(where, found, columns, ("at_cap", "cap_size"), problems)
+
+
+def _contract_views_problems(results: ModelResults, columns: tuple[str, ...],
+                             problems: list[str]) -> None:
+    """
+    Check contract_views: one table for each view when a single-contract kind was trained, else none.
+
+    Args:
+        results (ModelResults): The results.
+        columns (tuple[str, ...]): The columns every view has.
+        problems (list[str]): Where each problem is added.
+    """
+    singles, tables = _single_contract_columns(columns), results.contract_views
+    views = results.views if singles and isinstance(results.views, dict) else {}
+    if not isinstance(tables, dict) or set(tables) != set(views):
+        problems.append("contract_views does not hold one table for each view (none when no "
+                        "single-contract kind was trained)")
+        return
+    wanted = (*singles, MODEL_YARDSTICK_NAMES["price"])
+    for key, table in tables.items():
+        where = f"contract_views[{key!r}]"
+        if not (isinstance(table, ContractView) and (table.start, table.row_set) == key
+                and table.end == results.data_through and table.columns == wanted):
+            problems.append(f"{where} is not a ContractView of its key's month and row set that "
+                            f"ends on the results' data_through and has the columns {wanted}")
+            continue
+        counts = [table.rows, table.contracts, table.events]
+        if not (all(map(_is_count, counts)) and counts == sorted(counts, reverse=True)
+                and all(counts) == any(counts)):
+            problems.append(f"{where}: its rows {table.rows!r}, contracts {table.contracts!r} and "
+                            f"events {table.events!r} are not three counts, each no higher than "
+                            f"the one before it, and all 0 or none")
+        if not (_is_figure(table.share_yes, 0.0, 1.0) if table.rows else table.share_yes is None):
+            problems.append(f"{where}: its share_yes is {table.share_yes!r}, not a float from 0 "
+                            f"to 1 (None exactly with no rows)")
+        # The same rules as a view's scores, for this table's own rows and columns
+        _view_metrics_problems(where, table.metrics, wanted, table.rows, problems,
+                               MODEL_CONTRACT_METRICS)
+
+
+def _picked_problems(picked: Any, trained: tuple[str, ...], starts: list[date],
+                     problems: list[str]) -> None:
+    """
+    Check picked: trained kinds to ModelPicks, a tested month's each, then the final model's.
+
+    Args:
+        picked (Any): ModelResults.picked.
+        trained (tuple[str, ...]): The trained kinds.
+        starts (list[date]): The views' From months, the tested months.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(picked, dict):
+        problems.append(f"picked is a {type(picked).__name__}, not a dict")
+        return
+    for kind, picks in picked.items():
+        where = f"picked[{kind!r}]"
+        if kind not in trained:
+            problems.append(f"picked names {kind!r}, which is not a trained kind")
+            continue
+        months = ([pick.month for pick in picks] if isinstance(picks, tuple)
+                  and all(isinstance(pick, ModelPick) for pick in picks) else None)
+        if months is None or months != [month for month in (*starts, "final") if month in months]:
+            problems.append(f"{where} is not a tuple of ModelPicks, each of another tested month "
+                            f"and in their order, with \"final\" last")
+            continue
+        for pick in picks:
+            chosen = (pick.settings, {} if pick.other is None else pick.other)
+            if not (all(isinstance(one, dict) and all(isinstance(name, str) for name in one)
+                        for one in chosen)
+                    and all(map(_is_count, (pick.events, pick.tried, pick.near)))
+                    and all(figure is None or _is_figure(figure, 0.0, math.inf)
+                            for figure in (pick.score, pick.worth))
+                    and all(words is None or isinstance(words, str)
+                            for words in (pick.rule, pick.why_not))):
+                problems.append(f"{where}: {pick.month!r}'s pick holds something of the wrong kind "
+                                f"({pick!r})")
 
 
 def _settle_dropped_problems(settle_dropped: Any, starts: list[date],
@@ -21913,8 +22176,8 @@ def _forecast_lookups(model_run: Any, *,
     Each kind's forecasts at the daily checkpoints are read from the run's
     forecasts file (model_lab.daily_forecasts) and its final model's pin
     from the run's final_models. This module imports model_lab only inside
-    the Models tab's functions (this one, _model_views and _model_results);
-    its readers need neither scikit-learn nor XGBoost.
+    the functions that replay, score and compare the models. leg_rows is the
+    one of its readers that loads scikit-learn, and none loads XGBoost.
 
     Args:
         model_run (model_lab.TrainingRun): A training run with a forecasts file.
@@ -23642,6 +23905,165 @@ def _price_forecasts(rows: Any) -> np.ndarray:
     return forecasts
 
 
+@dataclass(frozen=True)
+class _SingleContractHours:
+    """
+    What the trained single-contract models say over one row set's hours, read once for every view.
+
+    A column is such a model's name. With none trained the three dicts are
+    empty and the two sets of hours None.
+
+    Attributes:
+        pairs (dict[str, np.ndarray]): Column -> its chance for the pair, worked
+            out from its two contracts' chances, at each hour the pairs are
+            scored at.
+        legs (Any): Both contracts of each of those hours
+            (model_lab.LegRows.contracts).
+        leg_chances (dict[str, np.ndarray]): Column -> its chance for each of
+            them.
+        alone (Any): The hours single contracts are scored at
+            (model_lab.ContractRows).
+        alone_chances (dict[str, np.ndarray]): Column -> its chance for each of
+            them.
+    """
+    pairs: dict[str, np.ndarray]
+    legs: Any
+    leg_chances: dict[str, np.ndarray]
+    alone: Any
+    alone_chances: dict[str, np.ndarray]
+
+
+def _single_contract_hours(predictions_file: Any, kinds: Sequence[str], start_ts: int,
+                           row_set: str, base: Any) -> _SingleContractHours | None:
+    """
+    Read what every trained single-contract model says of contracts, for one row set.
+
+    Args:
+        predictions_file (Any): The forecasts file's path.
+        kinds (Sequence[str]): The trained kinds, in order.
+        start_ts (int): The first From month's first moment, in Unix seconds.
+        row_set (str): "all" or "monday" (config.MODEL_ROW_SETS).
+        base (Any): The hours the pairs are scored at (model_lab.ScoredRows).
+
+    Returns:
+        _SingleContractHours | None: Their chances. None, with one WARNING,
+            when one of them has other hours of the pairs than `base`, or
+            other hours of single contracts than the first of them.
+
+    Raises:
+        model_lab.ModelLabError: If the file is missing or not of its format.
+        sqlite3.Error: If its tables cannot be read.
+    """
+    from . import model_lab
+    found = _SingleContractHours({}, None, {}, None, {})
+    singles = [kind for kind in kinds if is_contract_kind(kind)]
+    for kind in singles:
+        name = MODEL_NAMES[kind]
+        # Its chances for the two contracts of each pair hour, and for contracts one at a time
+        both = model_lab.leg_rows(predictions_file, kind, start_ts, row_set)
+        alone = model_lab.contract_scored_rows(predictions_file, kind, start_ts, row_set)
+        if kind == singles[0]:
+            found = replace(found, legs=both.contracts, alone=alone)
+        if (both.tickers != base.tickers or not np.array_equal(both.pair, base.pair)
+                or not np.array_equal(both.ts, base.ts)):
+            logging.warning("Models tab: the forecasts file holds other %r hours for %s's two "
+                            "contracts than for %s, so this run keeps no model results", row_set,
+                            name, MODEL_NAMES[kinds[0]])
+            return None
+        if (alone.tickers != found.alone.tickers
+                or not np.array_equal(alone.contract, found.alone.contract)
+                or not np.array_equal(alone.ts, found.alone.ts)):
+            logging.warning("Models tab: the forecasts file holds other %r hours of single "
+                            "contracts for %s than for %s, so this run keeps no model results",
+                            row_set, name, MODEL_NAMES[singles[0]])
+            return None
+        found.pairs[name] = both.p
+        found.leg_chances[name] = both.contracts.p
+        found.alone_chances[name] = alone.p
+    return found
+
+
+def _cap_figures(chances: Mapping[str, np.ndarray], break_even: np.ndarray, hours: np.ndarray
+                 ) -> tuple[dict[str, float | None], ...]:
+    """
+    Say how often a chance for a pair is the most a forecast may be, and what would be staked there.
+
+    A single-contract model gives a pair the most there is
+    (config.MODEL_PROBABILITY_BOUNDS) whenever its chance for the earlier
+    contract is equal to its chance for the later one, above it, or at most a
+    tenth of a point below it. Above it cannot be right: the later contract
+    settles YES whenever the earlier one does.
+
+    Args:
+        chances (Mapping[str, np.ndarray]): Each single-contract model's
+            column -> its chance for the pair at each hour.
+        break_even (np.ndarray): The pair's cost with its fee at each hour,
+            in dollars per $1 paid.
+        hours (np.ndarray): bool, True for each hour that counts.
+
+    Returns:
+        tuple[dict[str, float | None], ...]: at_cap, cap_size and cap_stake,
+            each by column, as ModelView holds them; {} for each without a
+            single-contract model.
+    """
+    from . import model_lab
+    at_cap, cap_size, cap_stake = {}, {}, {}
+    cost = break_even[hours]
+    for column, chance in chances.items():
+        p = chance[hours]
+        capped = p >= MODEL_PROBABILITY_BOUNDS[1] - PRICE_EPSILON
+        # Kelly's share of the portfolio, before any cap on a trade's size, at the hours the
+        # models' one would-buy rule accepts
+        stake = np.where(model_lab.would_buy(p, cost), (p - cost) / (1.0 - cost), 0.0)
+        staked = stake.sum()
+        at_cap[column] = float(capped.mean()) if len(p) else None
+        cap_size[column] = float(stake[capped].mean()) if capped.any() else None
+        # Both sums run over the same rows: sums of two lengths round differently, and the
+        # share could then come out just above 1, which the results' check refuses
+        cap_stake[column] = (float(np.where(capped, stake, 0.0).sum() / staked) if staked > 0
+                             else None)
+    return at_cap, cap_size, cap_stake
+
+
+def _contract_view(start: date, end: date, row_set: str, rows: Any,
+                   chances: Mapping[str, np.ndarray], places: np.ndarray) -> ContractView:
+    """
+    Score the single-contract models, and Kalshi's price, on one set of contracts' hours.
+
+    Args:
+        start (date): The From month's first day.
+        end (date): The results' last day of data.
+        row_set (str): The row set.
+        rows (Any): Hours of contracts (model_lab.ContractRows).
+        chances (Mapping[str, np.ndarray]): Each single-contract model's
+            column -> its chance for each of `rows`' hours.
+        places (np.ndarray): int64: the hours that count (their places in
+            rows), each of a contract whose result is known.
+
+    Returns:
+        ContractView: The scores.
+    """
+    from . import model_lab
+    price = MODEL_YARDSTICK_NAMES["price"]
+    settled = rows.settled_yes[places]
+    group = _group_ranks(rows.groups, rows.group[places])
+    metrics: dict[str, dict[str, tuple]] = {metric: {} for metric in MODEL_CONTRACT_METRICS}
+    for column, p in {**chances, price: rows.price}.items():
+        # The first table's own scores and ranges. A contract alone is never bought, so every
+        # hour is marked as not bought. Only precision, recall, F1 and F0.5 read that mark, and
+        # none of them is kept here
+        scores = model_lab.forecast_metrics(p[places], settled, np.zeros(len(places), dtype=bool),
+                                            group, seed=MODEL_SEED)
+        for metric in MODEL_CONTRACT_METRICS:
+            metrics[metric][column] = tuple(None if value is None else float(value)
+                                            for value in scores[metric])
+    return ContractView(
+        start=start, end=end, row_set=row_set, rows=len(places),
+        contracts=len(np.unique(rows.contract[places])), events=len(np.unique(group)),
+        share_yes=float(settled.mean()) if len(places) else None, columns=(*chances, price),
+        metrics=metrics)
+
+
 def _model_views(
     model_run: Any,
     replays: _ModelReplays,
@@ -23650,7 +24072,7 @@ def _model_views(
     gap_days: Mapping[frozenset, int],
     series_categories: Mapping | None,
 ) -> tuple[dict[tuple[date, str], ModelView], dict[date, ModelPartScores],
-           dict[int, ModelPartScores]] | None:
+           dict[int, ModelPartScores], dict[tuple[date, str], ContractView]] | None:
     """
     Lay out the Models tab's views: each From month and row set's forecast scores beside its replays.
 
@@ -23688,6 +24110,16 @@ def _model_views(
     hours those rules allow (_rows_under_rules). It is the forecasts' side
     of what the replays under "My rules" (rules_replays) show in money.
 
+    With a single-contract model trained, each view, month and band also says
+    how often such a model's chance for a pair is the most a forecast may be
+    and what it would stake there (_cap_figures), and each view has a second
+    table: those models' scores, and those of Kalshi's own price, on one
+    contract at a time (_contract_view). Its "all" and "monday" hours are the
+    ones the training kept for that (model_lab.contract_scored_rows). Under
+    the saved rules it reads both contracts of each pair hour they allow
+    (model_lab.leg_rows): an hour of a contract that is in several pairs once,
+    and a contract whose result the forecasts file does not hold not at all.
+
     Args:
         model_run (model_lab.TrainingRun): The training run (_replays_wanted
             accepts it).
@@ -23702,10 +24134,13 @@ def _model_views(
 
     Returns:
         tuple[dict[tuple[date, str], ModelView], dict[date, ModelPartScores],
-              dict[int, ModelPartScores]] | None:
+              dict[int, ModelPartScores],
+              dict[tuple[date, str], ContractView]] | None:
             (From month, row set) -> its view, months in order and every row
-            set of each month; each month -> its own scores, in order; and
-            each band of mid spread -> its own, lowest first.
+            set of each month; each month -> its own scores, in order;
+            each band of mid spread -> its own, lowest first; and the views'
+            keys -> the single-contract models' own table ({} when none of
+            them was trained). All four are empty with no kind or no month.
             None when the kinds' hours differ or the saved settings' forecast
             could not be worked out, each with one WARNING.
 
@@ -23721,7 +24156,7 @@ def _model_views(
     # Each From month's first moment, where model_lab's months begin (00:00 UTC)
     starts = [(month, _day_start_ts(month)) for month in replays.months]
     if not kinds or not starts:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     month_tables = None
     # K by days reads each hour's own day's values, never the saved ones
     day_values = (replays.day_tables if saved.settings is not None
@@ -23749,6 +24184,7 @@ def _model_views(
                          "month, or its own table was too large to keep",
                          ", ".join(all_time_months), CATEGORY_K_MIN_TABLE_CANDIDATES)
     built: dict[tuple[date, str], ModelView] = {}
+    tables: dict[tuple[date, str], ContractView] = {}
     month_scores: dict[date, ModelPartScores] = {}
     band_scores: dict[int, ModelPartScores] = {}
     price = MODEL_YARDSTICK_NAMES["price"]
@@ -23767,6 +24203,12 @@ def _model_views(
                                 MODEL_NAMES[kind], MODEL_NAMES[kinds[0]])
                 return None
             forecasts[MODEL_NAMES[kind]] = rows.p
+        # What the single-contract models say of the two contracts of those hours' pairs, and
+        # of contracts one at a time
+        singles = _single_contract_hours(model_run.predictions_file, kinds, starts[0][1], row_set,
+                                         base)
+        if singles is None:
+            return None
         if saved.name is not None:
             # The saved settings' forecast on the same hours
             saved_p = _saved_forecasts(base, saved.settings, month_tables, event_tickers,
@@ -23799,6 +24241,7 @@ def _model_views(
             if day_values is not None and not missing:
                 mask &= ~np.isnan(forecasts[saved.name])
             metrics = _column_scores(replays.columns, forecasts, missing, mask, base, group)
+            at_cap, cap_size, cap_stake = _cap_figures(singles.pairs, base.break_even, mask)
             if name == MODEL_ROW_SETS[0]:
                 # The same hours, cut at the end of the month: this month alone
                 next_month = (month.replace(day=28) + timedelta(days=4)).replace(day=1)
@@ -23809,10 +24252,11 @@ def _model_views(
                     parts += [(band_scores, band, mask & (bands == band))
                               for band in range(MODEL_SPREAD_BAND_COUNT)]
                 for scores, part, hours in parts:
+                    share, size, _ = _cap_figures(singles.pairs, base.break_even, hours)
                     scores[part] = ModelPartScores(
                         rows=int(hours.sum()), events=len(np.unique(group[hours])),
                         metrics=_column_scores((*replays.columns, price), forecasts, missing,
-                                               hours, base, group))
+                                               hours, base, group), at_cap=share, cap_size=size)
             set_aside_trades = replays.saved_trades_set_aside[month]
             built[(month, name)] = ModelView(
                 start=month, end=replays.data_through, row_set=name, rows=int(mask.sum()),
@@ -23823,10 +24267,24 @@ def _model_views(
                 columns=tuple(replays.columns), metrics=metrics,
                 replays=dict(replays.replays[month]), not_measured=missing,
                 trades_excluded={column: int(count) for column, count
-                                 in replays.trades_excluded[month].items()})
+                                 in replays.trades_excluded[month].items()},
+                at_cap=at_cap, cap_size=cap_size, cap_stake=cap_stake)
+            if not singles.pairs:
+                continue
+            contracts, chances = singles.alone, singles.alone_chances
+            places = np.flatnonzero(contracts.ts >= moment)
+            if name == MODEL_ROW_SET_RULES:
+                # Both contracts of each pair hour the view counts, each contract's hour once
+                contracts, chances = singles.legs, singles.leg_chances
+                places = np.flatnonzero(np.tile(mask, 2) & (contracts.settled_yes >= 0))
+                again = pd.DataFrame({"contract": contracts.contract[places],
+                                      "ts": contracts.ts[places]}).duplicated()
+                places = places[~again.to_numpy()]
+            tables[(month, name)] = _contract_view(month, replays.data_through, name, contracts,
+                                                   chances, places)
     views = {(month, name): built[(month, name)] for month, _moment in starts
              for name in (*MODEL_ROW_SETS, MODEL_ROW_SET_RULES) if (month, name) in built}
-    return views, month_scores, band_scores
+    return views, month_scores, band_scores, {key: tables[key] for key in views if key in tables}
 
 
 def yardstick_forecasts(hours: Any, saved_k: float | None) -> dict[str, np.ndarray]:
@@ -24162,6 +24620,26 @@ def _model_yardstick(model_run: Any, settings: LiveSettings | None) -> ModelYard
     return found
 
 
+def _model_picks(picked: Mapping[str, tuple]) -> dict[str, tuple[ModelPick, ...]]:
+    """
+    Write the settings a training run picked for each model as the saved results hold them.
+
+    Args:
+        picked (Mapping[str, tuple]): Kind -> ((a tested month's first day, or
+            "final", the pick), ...), as model_lab.TrainingRun.picked.
+
+    Returns:
+        dict[str, tuple[ModelPick, ...]]: The same picks, as
+            ModelResults.picked.
+    """
+    return {kind: tuple(
+        ModelPick(month=month, settings=dict(pick.settings), score=pick.score,
+                  events=pick.events, worth=pick.worth, tried=len(pick.tried), near=pick.near,
+                  other=None if pick.other is None else dict(pick.other), rule=pick.rule,
+                  why_not=pick.why_not)
+        for month, pick in picks) for kind, picks in picked.items()}
+
+
 def _model_results(
     model_run: Any,
     *,
@@ -24190,7 +24668,9 @@ def _model_results(
     forecasts file's test hours (_model_views); the per-kind tables
     (entry_check, calibration, importance, history, settle_dropped) and the
     dates and files (first_month, data_through, trained_at, final_models,
-    not_trained) are the training run's, which has their shapes already. A
+    not_trained) are the training run's, which has their shapes already, and
+    the settings picked for each model are the run's, written as the results
+    hold them (_model_picks). A
     training run with nothing to replay (no forecasts file, no tested month
     or no kind trained): its tables, and no views. A training failure's
     one-line reason (a str): no views, no tables, and every kind (the
@@ -24266,6 +24746,7 @@ def _model_results(
         views: dict[tuple[date, str], ModelView] = {}
         month_scores: dict[date, ModelPartScores] = {}
         band_scores: dict[int, ModelPartScores] = {}
+        contract_views: dict[tuple[date, str], ContractView] = {}
         yardstick = rules_replays = None
         if not _replays_wanted(model_run):
             logging.info("Models tab: the training run left nothing to replay (no forecasts "
@@ -24314,7 +24795,7 @@ def _model_results(
                 return None
             if scored is None:
                 return None
-            views, month_scores, band_scores = scored
+            views, month_scores, band_scores, contract_views = scored
             rules_replays = replayed.rules_replays if views else None
             try:
                 yardstick = _model_yardstick(model_run, live)
@@ -24364,7 +24845,8 @@ def _model_results(
             not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
             held_rebalance=held_rebalance, rank_by=rank_by, yardstick=yardstick,
             month_checks=dict(model_run.month_checks), changes=tuple(model_run.changes),
-            month_scores=month_scores, band_scores=band_scores)
+            month_scores=month_scores, band_scores=band_scores, contract_views=contract_views,
+            picked=_model_picks(model_run.picked))
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:

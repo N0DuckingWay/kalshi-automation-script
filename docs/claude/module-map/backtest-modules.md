@@ -271,7 +271,7 @@ Trains the forecasting models on the pair database and tests each month by month
 - `monthly_k`: the k a month's training pairs give
 - `_contract_month`: one tested month of the single-contract models, from which contracts teach it (`_contract_plan`) to what it forecasts
 - `unfinished_change` and `damaged`: whether another program's change to the forecasts is unfinished, and whether SQLite finds damage in them
-- `daily_forecasts`, `scored_rows`, `pair_facts`, `yardstick_hours`: the readers of `predictions.sqlite`
+- `daily_forecasts`, `scored_rows`, `contract_scored_rows`, `leg_rows`, `pair_facts`, `yardstick_hours`: the readers of `predictions.sqlite`
 
 **It must never:**
 

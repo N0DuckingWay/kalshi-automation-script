@@ -80,7 +80,8 @@ _NOTE_LINE = re.compile(r'<p id="models-note"[^\n]*</p>\n')
 # The statements of config.py that list the kinds of model by name, and those
 # that list the changes to training by name. Adding a name to one of them
 # changes nothing a saved run traded or scored
-_KIND_LISTS = frozenset({"MODEL_KINDS", "MODEL_NAMES"})
+_KIND_LISTS = frozenset({"MODEL_KINDS", "MODEL_NAMES", "MODEL_CONTRACT_KINDS",
+                         "MODEL_CONTRACT_BASE"})
 _CHANGE_LISTS = frozenset({"MODEL_CHANGES", "MODEL_TRAINING_CHANGE_NAMES"})
 
 
@@ -263,7 +264,8 @@ def code_added_since(saved_parts: Mapping[str, str], kinds_then: Iterable[str],
             for name in backtest._SIMULATOR_MODULES))
         then, on = set(kinds_then), set(changes_then)
         found = names_added((here / "config.py").read_text("utf-8"), read, saved_parts["config"],
-                            [kind for kind in config.MODEL_KINDS if kind not in then],
+                            [kind for kind in (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS)
+                             if kind not in then],
                             [name for name in config.MODEL_CHANGES if name not in on])
         if found is not None:
             return found
@@ -322,7 +324,8 @@ def load_saved_run(path: Path) -> SavedRun:
     Raises:
         Refused: If there is no saved run, it cannot be read, it holds no
             models' results, its code differs, a kind it holds is no longer
-            asked for, or a training setting is mistyped.
+            asked for or cannot be trained with today's settings, or a
+            training setting is mistyped.
     """
     check_training_settings()
     if not path.is_file():
@@ -346,6 +349,14 @@ def load_saved_run(path: Path) -> SavedRun:
         names = ", ".join(config.MODEL_NAMES.get(kind, kind) for kind in gone)
         raise Refused(f"The saved backtest has results for a model that is switched off or "
                       f"removed now: {names}.")
+    singles = [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS
+               if kind in trained and config.is_contract_kind(kind)]
+    # The settings as the training reads them, and its own test of them (model_lab._walk_forward).
+    # Without this the update would stop only once everything had been trained
+    if singles and model_lab._constants_now().row_weights != model_lab._EVERY_ROW_ALIKE:
+        raise Refused("The saved backtest has results for models that learn from single contracts "
+                      f"({', '.join(singles)}). They are trained only while MODEL_ROW_WEIGHTS is "
+                      '"hour" and MODEL_SIZED_TO_EVENTS is off, and one of the two was changed.')
     since = code_added_since(header["fingerprint_parts"], trained | set(models.not_trained),
                              models.changes)
     return SavedRun(header=header, inputs=inputs, since=since)
@@ -991,16 +1002,24 @@ def _part_of(results: backtester.ModelResults, kinds: Iterable[str]) -> dict[str
             what each input column does to a forecast (input_effects, shap
             and conditional_shap), which training measures again when only
             the way of measuring changed and which no other result depends on.
+            The single-contract models' own table (contract_views) is in it
+            only when one of those kinds is such a model.
     """
     kinds = set(kinds)
     kinds = [kind for kind in config.MODEL_FILE_KINDS if kind in kinds]
     names = [config.MODEL_NAMES[kind] for kind in kinds]
     # A model's column, or the saved settings' own
     columns = names + ([] if results.saved_name is None else [results.saved_name])
+
+    def caps(scores: Any, *figures: str) -> dict[str, dict]:
+        """What a view, a month or a band says of the hours a chance is the most it may be."""
+        return {name: {column: getattr(scores, name).get(column) for column in columns}
+                for name in figures}
+
     part: dict[str, Any] = {name: getattr(results, name) for name in (
         "saved_name", "saved_model_kind", "saved_model_rules", "saved_read_on", "kept_settings",
         "settle_dropped", "first_month", "data_through", "held_rebalance", "rank_by")}
-    for name in ("entry_check", "calibration", "importance", "history", "month_checks"):
+    for name in ("entry_check", "calibration", "importance", "history", "month_checks", "picked"):
         table = getattr(results, name)
         part[name] = {kind: table.get(kind) for kind in kinds}
     part["final_models"] = [final for final in results.final_models if final[0] in kinds]
@@ -1013,17 +1032,30 @@ def _part_of(results: backtester.ModelResults, kinds: Iterable[str]) -> dict[str
                         for metric, cells in view.metrics.items()},
             "replays": {column: view.replays.get(column) for column in columns},
             "trades_excluded": {column: view.trades_excluded.get(column) for column in columns},
-            "not_measured": [column for column in view.not_measured if column in columns]}
+            "not_measured": [column for column in view.not_measured if column in columns],
+            **caps(view, "at_cap", "cap_size", "cap_stake")}
         for (start, row_set), view in results.views.items()}
     # Each month, and each band of mid spread, is also scored for Kalshi's own
     # price, which no model changes
+    price = config.MODEL_YARDSTICK_NAMES["price"]
     for name in ("month_scores", "band_scores"):
         part[name] = {
             str(key): {"rows": scores.rows, "events": scores.events,
-                       "metrics": {metric: {column: cells.get(column) for column in
-                                            (*columns, config.MODEL_YARDSTICK_NAMES["price"])}
-                                   for metric, cells in scores.metrics.items()}}
+                       "metrics": {metric: {column: cells.get(column)
+                                            for column in (*columns, price)}
+                                   for metric, cells in scores.metrics.items()},
+                       **caps(scores, "at_cap", "cap_size")}
             for key, scores in getattr(results, name).items()}
+    singles = [config.MODEL_NAMES[kind] for kind in kinds if config.is_contract_kind(kind)]
+    if singles:
+        # How many hours comes first: _SHARED_SETTINGS names the setting that decides it
+        part["contract_views"] = {
+            f"{start} {row_set}": {
+                **{name: getattr(table, name) for name in (
+                    "rows", "start", "end", "row_set", "contracts", "events", "share_yes")},
+                "metrics": {metric: {column: cells.get(column) for column in (*singles, price)}
+                            for metric, cells in table.metrics.items()}}
+            for (start, row_set), table in results.contract_views.items()}
     part["cap_replays"] = {" ".join(map(str, key)): point
                            for key, point in (results.cap_replays or {}).items()
                            if key[0] in kinds}
@@ -1182,9 +1214,9 @@ def kind_to_check(saved: SavedRun) -> str:
         saved (SavedRun): The saved run.
 
     Returns:
-        str: The kind the live settings trade when it is one of the four,
-            else the first kind with results. Never the average, whose results
-            need all four others beside them.
+        str: The kind the live settings trade when it has results, else the
+            first kind with results. Never the average, whose results need
+            all four pair models' beside them.
 
     Raises:
         Refused: If only the average has results.

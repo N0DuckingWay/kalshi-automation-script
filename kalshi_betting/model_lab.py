@@ -51,7 +51,8 @@ Purpose:
     config.MODEL_FILE_PATTERN, the manifest listing those files
     (config.MODEL_MANIFEST_FILENAME), the forecasts it kept
     (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts,
-    scored_rows, pair_facts and yardstick_hours read, and that file's
+    scored_rows, contract_scored_rows, leg_rows, pair_facts and
+    yardstick_hours read, and that file's
     checksum (config.MODEL_PREDICTIONS_CHECKSUM_FILENAME), which the next run
     compares it with before it keeps any forecast. The forecasts file also holds each month's
     single k (monthly_k: the share of the month's training pairs that lost
@@ -66,7 +67,8 @@ Purpose:
     forecast scores with their 90% ranges for the backtest's views of the
     results (backtester._model_views, which backtester._model_results runs
     when a backtest is handed a training run), on the hours scored_rows
-    reads.
+    reads, and of single contracts on those contract_scored_rows and
+    leg_rows read.
 
     The command line, python3 -m kalshi_betting.model_lab [--db PATH]
     [--out DIR], runs train() on the pair database already on disk
@@ -98,11 +100,13 @@ Dependencies:
     imports none of the backtester, scanner, strategy or trader itself
     (pair_features and model_live bring in scanner and historical, never
     trader or strategy), and nothing on the live trading path imports it. The
-    backtester imports it inside the functions that build the Models tab's
-    results (backtester._forecast_lookups, _model_views, yardstick_purchases,
-    compare_on, _model_yardstick and _model_results), which read
-    daily_forecasts, scored_rows, pair_facts, yardstick_hours, would_buy,
-    forecast_metrics, compare_forecasts, kinds_asked_for and the TrainingRun
+    backtester imports it inside the functions that read it
+    (backtester._forecast_lookups, _ranking_replays, _model_views and the
+    functions that work out parts of a view for it, yardstick_purchases,
+    compare_on, _model_yardstick and _model_results). Together they read
+    daily_forecasts, scored_rows, contract_scored_rows, leg_rows,
+    pair_facts, yardstick_hours, would_buy, forecast_metrics,
+    compare_forecasts, kinds_asked_for and the TrainingRun
     a backtest is handed. Every full backtest run calls
     train_in_process (backtest._train_models, after the pair database's
     rebuild and before the sweep, unless --no-models) and hands the
@@ -743,8 +747,10 @@ class TrainingRun:
             for its models: ((month's first day, _Pick), ...) for the tested
             months that have a row in the forecasts file, in order, then
             ("final", _Pick) for the final model. The average picks nothing, so
-            it is not here. The backtester's ModelResults has no such field: a
-            _Pick is this module's own.
+            it is not here. It is the one field whose shape differs from that
+            of the saved results' field of the same name
+            (backtester.ModelResults.picked, which holds ModelPicks): a _Pick
+            is this module's own.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -806,6 +812,68 @@ class ScoredRows:
     break_even: np.ndarray
     group: np.ndarray
     asks: np.ndarray
+
+
+@dataclass(frozen=True)
+class ContractRows:
+    """
+    One single-contract kind's chances for some hours of contracts, with the facts the scores read.
+
+    contract_scored_rows returns it for the contracts scored one at a time,
+    and leg_rows for the contracts of pairs. Every array has one entry per
+    hour of a contract.
+
+    Attributes:
+        tickers (tuple[str, ...]): Each contract's ticker; `contract` indexes
+            it.
+        groups (tuple[str, ...]): Each event group's name; `group` indexes it.
+        contract (np.ndarray): int64: the entry's contract.
+        ts (np.ndarray): int64: its hour, in Unix seconds (UTC).
+        p (np.ndarray): float64: the chance the kind gives the contract of
+            settling YES.
+        settled_yes (np.ndarray): int8: 1 when it settled YES, 0 when NO, and
+            -1 where the file holds no result of it (leg_rows alone).
+        price (np.ndarray): float64: the middle of the contract's own prices
+            then, in dollars: Kalshi's price for it.
+        group (np.ndarray): int64: its event group; -1 where the file holds
+            no result.
+    """
+    tickers: tuple[str, ...]
+    groups: tuple[str, ...]
+    contract: np.ndarray
+    ts: np.ndarray
+    p: np.ndarray
+    settled_yes: np.ndarray
+    price: np.ndarray
+    group: np.ndarray
+
+
+@dataclass(frozen=True)
+class LegRows:
+    """
+    One single-contract kind's chances for a set of pairs' test hours: the pair's and both contracts'.
+
+    leg_rows returns it. `pair`, `ts` and `p` have one entry per hour of a
+    pair, the hours and the pairs' numbers being scored_rows' for the same
+    kind and row set.
+
+    Attributes:
+        tickers (tuple[tuple[str, str], ...]): Each pair's (ticker A,
+            ticker B); `pair` indexes it.
+        pair (np.ndarray): int64: the row's pair.
+        ts (np.ndarray): int64: its hour, in Unix seconds (UTC).
+        p (np.ndarray): float64: the chance that the pair pays, worked out
+            from its two contracts' (model_wrappers.pair_chance, which holds
+            it within config.MODEL_PROBABILITY_BOUNDS).
+        contracts (ContractRows): Both contracts of each row: contract A of
+            every row in order, then contract B of every row. Row n's are the
+            entries n and n + len(ts).
+    """
+    tickers: tuple[tuple[str, str], ...]
+    pair: np.ndarray
+    ts: np.ndarray
+    p: np.ndarray
+    contracts: ContractRows
 
 
 @dataclass(frozen=True)
@@ -1570,7 +1638,10 @@ def forecast_metrics(p, paid, would_buy, groups, *, seed: int
     The training run does not call it: it scores each kind's months with the
     same exact scores and no ranges. The backtest's views of the results
     (backtester._model_views) score the models' and the saved settings'
-    forecasts with it the same way, at config.MODEL_SEED. numpy only.
+    forecasts with it the same way, at config.MODEL_SEED. They also score the
+    single-contract models' chances for one contract at a time with it
+    (backtester._contract_view): p is then the chance that the contract
+    settles YES, and paid whether it did. numpy only.
 
     Args:
         p: Forecasts that each row's pair pays (0 to 1), one per row.
@@ -5671,6 +5742,25 @@ def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, 
         conn.close()
 
 
+def _row_set_test(row_set: str) -> str:
+    """
+    Write the condition a row set puts on the hours of test_rows or contract_test_rows.
+
+    Args:
+        row_set (str): "all" (the scores' fixed-rate sample) or "monday"
+            (every Monday 9am Pacific checkpoint hour).
+
+    Returns:
+        str: The condition, for a query that names the table t.
+
+    Raises:
+        ValueError: If row_set is not one of config.MODEL_ROW_SETS.
+    """
+    if row_set not in config.MODEL_ROW_SETS:
+        raise ValueError(f"row_set must be one of {config.MODEL_ROW_SETS}, got {row_set!r}")
+    return "t.sampled = 1" if row_set == _ROW_SET_ALL else "t.monday = 1"
+
+
 def scored_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set: str
                 ) -> ScoredRows:
     """
@@ -5704,9 +5794,7 @@ def scored_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set:
         ValueError: If row_set is not one of config.MODEL_ROW_SETS.
         ModelLabError: If the file is missing or not a forecasts file of this format.
     """
-    if row_set not in config.MODEL_ROW_SETS:
-        raise ValueError(f"row_set must be one of {config.MODEL_ROW_SETS}, got {row_set!r}")
-    which = "t.sampled = 1" if row_set == _ROW_SET_ALL else "t.monday = 1"
+    which = _row_set_test(row_set)
     conn = _open_predictions(predictions_file)
     try:
         rows = conn.execute(
@@ -5737,6 +5825,138 @@ ORDER BY f.ticker_a, f.ticker_b, f.ts""", (kind, int(start_ts))).fetchall()
         group=group,
         asks=(np.stack([column(place) for place in range(7, 11)], axis=1) if rows
               else np.zeros((0, 4), dtype=np.float64)))
+
+
+def contract_scored_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set: str
+                         ) -> ContractRows:
+    """
+    Read a single-contract kind's forecasts of contracts one at a time, from a moment on.
+
+    The hours are those training kept to score such a kind on
+    (contract_test_rows): quoted hours, in the tested months, of contracts
+    whose own stated deadline plus config.MODEL_LABEL_SETTLE_DAYS is on or
+    before the last day of data, in a pair or not. The backtest's views of the
+    results read it beside scored_rows (backtester._single_contract_hours, for
+    _model_views).
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+        kind (str): One of config.MODEL_CONTRACT_KINDS.
+        start_ts (int): The first hour to read, in Unix seconds (a From
+            month's first moment).
+        row_set (str): "all" (a fixed-rate sample of at most about
+            config.MODEL_TEST_SAMPLE_CONTRACT_ROWS a month) or "monday" (every
+            Monday 9am Pacific checkpoint hour), as config.MODEL_ROW_SETS
+            names them.
+
+    Returns:
+        ContractRows: The hours, in (ticker, hour) order; empty arrays when
+            there are none.
+
+    Raises:
+        ValueError: If row_set is not one of config.MODEL_ROW_SETS.
+        ModelLabError: If the file is missing or not a forecasts file of this format.
+        sqlite3.Error: If its tables cannot be read. It looks for none of them first,
+            since the training run that made the kind's forecasts made them all.
+    """
+    which = _row_set_test(row_set)
+    tickers: dict[str, int] = {}
+    groups: dict[str, int] = {}
+    conn = _open_predictions(predictions_file)
+    try:
+        # Names are numbered as they come, so only numbers are held for every hour
+        rows = np.fromiter(
+            ((tickers.setdefault(ticker, len(tickers)), ts, p, settled_yes, price,
+              groups.setdefault(group, len(groups)))
+             for ticker, ts, p, settled_yes, price, group in conn.execute(
+                 f"""SELECT f.ticker, f.ts, f.p, c.settled_yes, t.price, c.event_group
+FROM contract_forecasts AS f
+JOIN contract_test_rows AS t ON t.ticker = f.ticker AND t.ts = f.ts
+JOIN tested_contracts AS c ON c.ticker = f.ticker
+WHERE f.kind = ? AND {which} AND f.ts >= ?
+ORDER BY f.ticker, f.ts""", (kind, int(start_ts)))),
+            dtype=np.dtype((np.float64, 6)))
+    finally:
+        conn.close()
+    return ContractRows(
+        tickers=tuple(tickers), groups=tuple(groups), contract=rows[:, 0].astype(np.int64),
+        ts=rows[:, 1].astype(np.int64), p=rows[:, 2].copy(),
+        settled_yes=rows[:, 3].astype(np.int8), price=rows[:, 4].copy(),
+        group=rows[:, 5].astype(np.int64))
+
+
+def leg_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set: str) -> LegRows:
+    """
+    Read what a single-contract kind says of both contracts of each pair, for scored_rows' hours.
+
+    Each contract comes with its own result and event group, where the file
+    holds them, and Kalshi's price for it, from the pair's asks. The backtest's
+    views of the results read it (backtester._single_contract_hours, for
+    _model_views), to say how often the chance of a pair is the most a forecast
+    may be and to score the kind on the contracts of the hours the saved rules
+    allow.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+        kind (str): One of config.MODEL_CONTRACT_KINDS.
+        start_ts (int): The first hour to read, in Unix seconds (a From
+            month's first moment).
+        row_set (str): "all" or "monday" (config.MODEL_ROW_SETS).
+
+    Returns:
+        LegRows: The rows, in (ticker A, ticker B, hour) order; empty arrays
+            when there are none.
+
+    Raises:
+        ValueError: If row_set is not one of config.MODEL_ROW_SETS.
+        ModelLabError: If the file is missing or not a forecasts file of this format.
+        sqlite3.Error: If its tables cannot be read. It looks for none of them first,
+            since the training run that made the kind's forecasts made them all.
+    """
+    # Loads scikit-learn, which no other reader of the forecasts file needs
+    from . import model_wrappers
+    which = _row_set_test(row_set)
+    pairs: dict[tuple[str, str], int] = {}
+    tickers: dict[str, int] = {}
+    # A contract the file holds no result of has no event group either
+    groups: dict[str | None, int] = {None: -1}
+    conn = _open_predictions(predictions_file)
+    try:
+        rows = np.fromiter(
+            ((pairs.setdefault((a, b), len(pairs)), ts, p_a, p_b,
+              tickers.setdefault(a, len(tickers)), tickers.setdefault(b, len(tickers)),
+              -1 if yes_a is None else yes_a, -1 if yes_b is None else yes_b,
+              groups.setdefault(group_a, len(groups) - 1),
+              groups.setdefault(group_b, len(groups) - 1), *asks)
+             for a, b, ts, p_a, p_b, yes_a, group_a, yes_b, group_b, *asks in conn.execute(
+                 f"""SELECT f.ticker_a, f.ticker_b, f.ts, f.p_a, f.p_b, a.settled_yes,
+  a.event_group, b.settled_yes, b.event_group, t.a_yes_ask, t.a_no_ask, t.b_yes_ask, t.b_no_ask
+FROM leg_forecasts AS f
+JOIN test_rows AS t ON t.ticker_a = f.ticker_a AND t.ticker_b = f.ticker_b AND t.ts = f.ts
+LEFT JOIN tested_contracts AS a ON a.ticker = f.ticker_a
+LEFT JOIN tested_contracts AS b ON b.ticker = f.ticker_b
+WHERE f.kind = ? AND t.test = 1 AND {which} AND f.ts >= ?
+ORDER BY f.ticker_a, f.ticker_b, f.ts""", (kind, int(start_ts)))),
+            dtype=np.dtype((np.float64, 14)))
+    finally:
+        conn.close()
+
+    def both(place: int) -> np.ndarray:
+        """Contract A's figure in every row, then contract B's, which is the column after it."""
+        return np.concatenate([rows[:, place], rows[:, place + 1]])
+
+    ts = rows[:, 1].astype(np.int64)
+    return LegRows(
+        tickers=tuple(pairs), pair=rows[:, 0].astype(np.int64), ts=ts,
+        # As the kind's saved model makes a pair's chance of its two contracts'
+        p=model_wrappers.pair_chance(rows[:, 2], rows[:, 3]),
+        contracts=ContractRows(
+            tickers=tuple(tickers), groups=tuple(groups)[1:], contract=both(4).astype(np.int64),
+            ts=np.tile(ts, 2), p=both(2), settled_yes=both(6).astype(np.int8),
+            # The price those models read of a contract, and a pair's mid spread is made of
+            price=np.concatenate([model_wrappers.middle_price(rows[:, place], rows[:, place + 1])
+                                  for place in (10, 12)]),
+            group=both(8).astype(np.int64)))
 
 
 def _live_run_hours(first: date, last: date) -> np.ndarray:
@@ -5991,9 +6211,10 @@ def same_hours_differ(before: Path | str, after: Path | str) -> bool:
 
     The rerun of changed models only (new_models.py) uses it to find a number
     of the pair database that changed though the database was not built again.
-    Each file holds a fingerprint of what the database said of every hour it
-    forecasts, and no setting of the training changes one. Hours that only
-    one of the files holds are left out.
+    Each file holds a fingerprint of what the database said of every hour of a
+    pair it forecasts, and of every hour of a single contract it scores, and no
+    setting of the training changes one. Hours that only one of the files holds
+    are left out.
 
     Args:
         before (Path | str): The older forecasts file.
@@ -6011,10 +6232,12 @@ def same_hours_differ(before: Path | str, after: Path | str) -> bool:
     try:
         # Read-only too: the connection above allows addresses, so this one keeps its mode
         conn.execute("ATTACH ? AS saved", (f"{Path(before).resolve().as_uri()}?mode=ro",))
-        return conn.execute(
-            "SELECT 1 FROM test_rows AS new JOIN saved.test_rows AS old "
-            "USING (ticker_a, ticker_b, ts) WHERE new.row_digest != old.row_digest "
-            "LIMIT 1").fetchone() is not None
+        return any(
+            conn.execute(
+                f"SELECT 1 FROM {table} AS new JOIN saved.{table} AS old USING ({hour}) "
+                "WHERE new.row_digest != old.row_digest LIMIT 1").fetchone() is not None
+            for table, hour in (("test_rows", "ticker_a, ticker_b, ts"),
+                                ("contract_test_rows", "ticker, ts")))
     finally:
         conn.close()
 

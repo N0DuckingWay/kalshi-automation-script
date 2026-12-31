@@ -494,16 +494,17 @@ With no old file, or one that is damaged or of another format, there is no small
 A full backtest compares the trained models with your saved live settings and keeps the comparison in its saved results. The Models page and the Backtest tab's model menus are drawn from it. No live run builds or reads it.
 
 - **Where it is:** `BacktestSweep.models` holds one `backtester.ModelResults`. Its `views` hold one `ModelView` for each tested month and each set of rows. The two docstrings give every field's shape and bounds.
-- **Several classes of its parts have docstrings too:** `ModelPartScores` (each month alone, and each band of mid spread), `ModelYardstick` (against Kalshi's price), `ModelRulesReplays` (under your own rules) and `RankingReplays`.
+- **Several classes of its parts have docstrings too:** `ModelPartScores` (each month alone, and each band of mid spread), `ContractView` (the single-contract models on one contract at a time), `ModelPick` (the settings picked for one model), `ModelYardstick` (against Kalshi's price), `ModelRulesReplays` (under your own rules) and `RankingReplays`.
 - **A trained kind has exactly one entry in `final_models`.** Every other kind is in `not_trained` with a reason in plain words. Only the average of the four and the single-contract kinds may be in neither, when nobody asked for them.
 - **The single-contract kinds are listed all or none.** When any kind of `config.MODEL_CONTRACT_KINDS` is in `final_models` or `not_trained`, each of them must be in exactly one of the two. Otherwise the results of every model are dropped.
+- **Some figures are for the single-contract models alone:** `at_cap`, `cap_size` and `cap_stake` name each of their columns and no other, and `contract_views` holds one table for each view. With none of them trained all are empty. What each says is under [the single-contract models](#the-single-contract-models).
 - **`backtester.model_results_problems` is the one check of the layout.** It never raises. It returns one sentence for each problem, and results with a problem are not kept.
 - **The check cannot tell that a figure is right.** It works nothing out again from the replays or the database. It only sees that a figure has the shape and the bounds of one.
 
 ### Rules for changing the layout
 
 - **Name no class of `config.py` in the results.** Use plain tuples, dicts, strings, numbers and dates, or a class of `backtester.py`, so a saved backtest loads without other classes. Guard test: `tests/test_model_results.py`.
-- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v23`). Older saved backtests are then refused.
+- **A new or changed field needs a new `config.BACKTEST_SWEEP_FORMAT`** (now `backtest-sweep-v24`: with the single-contract models' own figures, and the settings picked for each model). Older saved backtests are then refused.
 - **Changing these classes, their check or the `MODEL_*` constants the backtester reads makes `--dashboard-only` refuse the last saved backtest,** a model's name on the page included. They are part of the simulator's fingerprint. Run a full backtest, or add `--accept-changed-simulator` when the change cannot alter a result.
 - **In a test, patch the backtester's own name** (`backtester.MODEL_KINDS`, say), not config's. The backtester copies these constants when it is imported.
 
@@ -610,7 +611,7 @@ Calibration moves a model's forecasts to match how often such pairs really paid.
 - **Which is taken** (`config.MODEL_TUNING_RULE`): `"best"`, as shipped, takes the lowest score. `"one_standard_error"` takes, of the choices no worse than the best by more than one standard error of their gap to it, the one whose own forecasts stay closest to Kalshi's price. Either way a tie goes to the one closest to the price, then to the earlier in the grid.
 - **Then the model learns from every event with those settings,** the held-back ones included, and is calibrated like any other.
 - **When nothing can be picked** the model keeps its shipped settings and its pick says why (`model_lab._why_untuned`). Three [switches](#the-switches-that-change-training) do this to every model: `MODEL_PRICE_START` off, `MODEL_CALIBRATION` at `"newest_events"`, and `MODEL_SIZED_TO_EVENTS` on, which sets the settings itself. Otherwise it happens to single models, such as one with too few event groups to hold some back, or one not calibrated on every event. A choice that cannot be fitted is logged and skipped; when none can be scored, the shipped settings stand.
-- **What is kept of a pick:** the settings picked, every choice's score, how many choices are not clearly worse than the best and what the other rule would have taken, in the model's file, in `predictions.sqlite` (table `month_picks`) and in `TrainingRun.picked`. The log gives all of this but the other choices' scores.
+- **What is kept of a pick:** the settings picked, every choice's score, how many choices are not clearly worse than the best and what the other rule would have taken, in the model's file, in `predictions.sqlite` (table `month_picks`) and in `TrainingRun.picked`. The saved backtest (`ModelResults.picked`) and the log give all of this but the other choices' scores.
 - **The pick is not part of a model's key.** The key holds [what decides it](#what-is-trained-again), so a kept model is used again without picking, and a later training picks again only for a model it has to train again. Changing `config.MODEL_TUNING_RULE` changes the key of every model with settings to pick, so each is trained again.
 
 Known limits:
@@ -681,15 +682,18 @@ Each of the four gives the chance that one contract settles YES. A pair loses on
 - **The forecasts file holds four more tables for them:** both contracts' chances behind each pair forecast (`leg_forecasts`), the tested contracts with their results and groups (`tested_contracts`), the hours of single contracts they are scored on (`contract_test_rows`) and their forecasts of those (`contract_forecasts`). The hours are a fixed sample of each month, about 100,000 at most (`config.MODEL_TEST_SAMPLE_CONTRACT_ROWS`), and every Monday 9am Pacific hour besides.
 - **"Learned from" is scored on pairs:** the month's training hours of the pairs whose two contracts the model learned from. The model's key does not cover those hours, so a model that is used again is scored on them again when they may have changed: when none of that month's four pair models is used again. A change to a setting of the pair models alone does that too, with the hours as they were.
 - **A "Learned from" score that only rounding moved is not replaced** (`model_lab._store_month_check`). A random forest adds up its trees' answers in the order its threads finish, so the last digits of its scores can differ from one run to the next. `--new-models-only` allows no difference at all in a model that did not change: with other last digits it would refuse, and ask for a healthy pair database to be deleted.
+- **The results say how often a pair's chance is the most it may be, 99.9%.** That happens when the model gives contract A a chance equal to contract B's or above it, or at most a tenth of a point below it. A above B cannot be right, since B settles YES whenever A does. `at_cap` is the share of the scored hours it happens at, `cap_size` the average share of the portfolio Kelly would stake at those hours before any size cap, and `cap_stake` how much of all such stakes is at those hours. A month or a band has no `cap_stake`: with few purchases it jumps between nothing and everything.
+- **Work out both sums of `cap_stake` over the same rows** (`backtester._cap_figures`). Sums of two lengths round differently, so the share could come out just above 1. The layout check allows no such figure, and every model's results would be dropped.
+- **They are also scored on one contract at a time** (`backtester.ContractView`, a table for each view): the accuracy ratio, Brier score and log loss of the chance that it settles YES, beside Kalshi's own price for it, which is the middle of its prices. The ranges draw whole contract event groups again. "All hours" and "Mondays 9am" count the contract hours kept for this. "My rules" counts both contracts of each pair hour your saved rules allow, an hour of a contract in several pairs once.
 
-Guard tests: `tests/test_contract_models.py`.
+Guard tests: `tests/test_contract_models.py`, `tests/test_backtester.py::TestSingleContractResults` and `tests/test_new_models.py::TestSingleContractKinds`.
 
 ### The forecasts file
 
 `models/predictions.sqlite` holds each month model's forecasts for every hour its test pairs could be bought, and for every pair at each day's 9am Pacific hour. The 9am forecasts cover hours when a pair could not be bought too, because a held pair can be trimmed on such a day. For the single-contract models it holds [four more tables](#the-single-contract-models).
 
 - **Read it only through `model_lab`'s functions.** No other code reads its tables.
-- **A new table needs no new format name.** A training adds it, and a reader that lacks it says to train again. Changing a table's columns, or what a value means, needs a new `config.MODEL_PREDICTIONS_FORMAT`.
+- **A new table needs no new format name.** A training adds it. A reader that may be given an older file looks for the table first and, when it is missing, says to train again or does without. Changing a table's columns, or what a value means, needs a new `config.MODEL_PREDICTIONS_FORMAT`.
 - **It also keeps a fingerprint of each hour's input values** and the three settings that [change the results of models that learned nothing new](#settings-that-need-a-full-backtest).
 - **It grows after the first run** by about the size of one of its tables, because later runs leave free space in it (774 MB against 631 MB on 17 December 2026).
 
@@ -1080,7 +1084,7 @@ Each of these is one WARNING. `BacktestSweep.models` is then None, and every oth
 
 - the forecasts file is missing, of another format or unreadable;
 - per-category k or K by days is saved, and there is no table or values to replay it with. Results without it would wrongly say that nothing was saved;
-- the kinds hold different hours;
+- the kinds hold different hours of pairs, or the single-contract models different hours of contracts;
 - a scored hour has no usable mid spread, which only a damaged file has;
 - the results break their layout.
 
@@ -1126,7 +1130,7 @@ Before it trains anything:
 After the training, and again right before the new pages go live:
 
 - **Every model whose final file did not change must give exactly the saved results.** This catches a change in code that the simulator check does not cover. The input columns' effects are left out of the comparison, because training measures them again when only the way of measuring changed.
-- **The hours both forecasts files hold must have the same input values.** See [what this catches and misses](#a-wrong-number-in-the-pair-database).
+- **The hours both forecasts files hold, of pairs and of single contracts, must have the same input values.** See [what this catches and misses](#a-wrong-number-in-the-pair-database).
 - **No other command may have trained the models meanwhile.**
 
 **A model counts as changed when its final file is not the one the saved run names,** whatever this start trained. An earlier try may have trained it and stopped.
@@ -1145,13 +1149,15 @@ Some settings change the results of models that learned nothing new. The saved f
 
 **A new setting of the first kind must be added** to `model_lab._PREDICTIONS_META_SETTINGS` and `new_models._SHARED_SETTINGS`. Otherwise an update sees the difference only after it has trained.
 
+**`MODEL_ROW_WEIGHTS` and `MODEL_SIZED_TO_EVENTS` need a full backtest when the saved run has results for a [single-contract model](#the-single-contract-models).** Those models train only with the first at `"hour"` and the second off, so an update could not give their results back. It refuses before it trains anything (`new_models.load_saved_run`).
+
 **Known limit: it cannot see a change in how the pair database's numbers are worked out.** Those are `PAIR_NET_BUYING_MIN_TRADES`, `PAIR_VOLATILITY_MIN_SHARE`, `PAIR_PACE_MIN_DAYS`, `PAIR_FEATURE_MAX_CARRY_HOURS`, `PAIR_FEATURE_QUOTE_RANGE` and the code of `pair_features.py`, `event_types.py` and `pair_db.py`. An update never builds the database again. After such a change, raise `PAIR_DATA_FORMAT` or run a full backtest by hand.
 
 ### A wrong number in the pair database
 
 The database can go bad without a rebuild, and SQLite's own check misses a changed byte inside a stored number. A model that learned from it would pass for a changed model. So every training is followed by a comparison of the input values both forecasts files hold (`new_models.check_same_numbers`). A difference asks for a full backtest, after deleting the database. A wrong number in the forecasts needs no deletion, because that backtest's training makes them again.
 
-**Known limit: it does not see every wrong number.** It misses one in an hour no model forecasts (before the first tested month), in how a pair ended, or one already there when someone last trained by hand. With one random byte changed in each of 40 copies of the tests' small database, 2 were published as a new model nobody had asked for.
+**Known limit: it does not see every wrong number.** It misses one in an hour no model forecasts (before the first tested month, or an hour of a single contract that is not scored), in how a pair ended, or one already there when someone last trained by hand. With one random byte changed in each of 40 copies of the tests' small database, 2 were published as a new model nobody had asked for.
 
 ### Files to delete before a full backtest
 
@@ -1167,8 +1173,9 @@ Guard tests: `tests/test_new_models_refusals.py::test_no_full_backtest_asks_to_d
 
 ### Rules for changing the update
 
-- **The simulator check forgives only added names.** A new kind of model or a new training switch adds a name to `config.MODEL_KINDS`, `MODEL_NAMES`, `MODEL_CHANGES` or `MODEL_TRAINING_CHANGE_NAMES`. Nothing else may differ.
+- **The simulator check forgives only added names.** A new kind of model adds one to `config.MODEL_NAMES` and to `MODEL_KINDS`, or to `MODEL_CONTRACT_KINDS` and `MODEL_CONTRACT_BASE` when it is a single-contract kind. A new training switch adds one to both `MODEL_CHANGES` and `MODEL_TRAINING_CHANGE_NAMES`. Nothing else may differ.
 - **To add a kind of model,** add it to `config.MODEL_KINDS`, `MODEL_NAMES`, `MODEL_PARAMS`, `MODEL_SIZED_PARAMS`, `MODEL_TUNING_GRIDS` (`{}` picks nothing) and `MODEL_TRAINING_VERSIONS`, and add a branch in `model_lab._estimator` or `_own_kind`. Its colour goes in `model_page._KIND_COLORS`; without one it gets a shared colour.
+- **To add a single-contract kind,** add it to `config.MODEL_CONTRACT_KINDS`, `MODEL_NAMES` and `MODEL_CONTRACT_BASE`, which names the pair kind whose settings, grid, version number and training code it uses. An update trains it alone and leaves every other kind as saved.
 - **Never change or delete a file the published page names.** Someone may have the page open. Write new files under numbers no file has and the page does not name, then a new page that names them.
 - **The saved run, the page and the Models page change together.** All three are written whole in `.new-models/` first, with a record of what each was and becomes. A stop between two renames is finished by the next start. If any of the three has changed since, the update is forgotten, so a newer full backtest is never overwritten.
 - **Never delete the new files once that record is written.** Some may already be in place.

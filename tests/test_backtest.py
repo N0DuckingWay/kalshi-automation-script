@@ -3348,7 +3348,7 @@ class TestDashboardOnly:
         if damage == "before the 31-day limit":
             assert "'backtest-sweep-v19'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v23"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v24"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])
