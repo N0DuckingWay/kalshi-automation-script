@@ -338,8 +338,8 @@ def _left_out(run: model_lab.TrainingRun, kind: str) -> None:
     name = config.MODEL_NAMES[kind]
     assert set(run.not_trained) == {kind, AVERAGE}
     assert run.not_trained[AVERAGE] == (
-        "The Equal average model was not trained: it needs all four models, and this run has no "
-        f"{name} model.")
+        "The Equal average model was not trained: it needs all four pair models, and this run has "
+        f"no {name} pair model.")
     assert [one for one, *_ in run.final_models] == [one for one in FOUR if one != kind]
     for table in ("months", "month_checks", "month_picks", "forecasts", "first_buys", "finals"):
         assert _rows(run.predictions_file, f"SELECT COUNT(*) FROM {table} WHERE kind IN (?, ?)",

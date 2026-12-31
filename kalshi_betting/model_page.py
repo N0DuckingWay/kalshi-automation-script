@@ -4,10 +4,11 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    The Models page: a reporting-only look at how four kinds of model (Logit,
-    Random forest, XGBoost and Neural network), and their plain average when
-    it is switched on, each forecasting the chance
-    that a time-series pair pays $1, did against the saved live settings on
+    The Models page: a reporting-only look at how the models did (Logit,
+    Random forest, XGBoost and Neural network, each once as a pair model and
+    once as a single-contract model, and the pair models' plain average when
+    it is switched on), each forecasting the chance
+    that a time-series pair pays $1, against the saved live settings on
     the backtest's history. The backtest tests every model month by month and
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.

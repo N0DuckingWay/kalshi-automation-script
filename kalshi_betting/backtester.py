@@ -117,7 +117,7 @@ Dependencies:
     is_contract_kind, MODEL_FILE_KINDS,
     MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS, MODEL_ROW_SET_RULES,
     MODEL_OUTCOMES, MODEL_FILE_PATTERN, MODEL_CALIBRATION_BINS,
-    MODEL_SPREAD_BAND_COUNT and MODEL_IMPORTANCE_TOP (the four model kinds, their average's, the
+    MODEL_SPREAD_BAND_COUNT and MODEL_IMPORTANCE_TOP (the four pair kinds, their average's, the
     single-contract kinds and the test for one, every kind in order, the name a page shows for each,
     the forecast rows, the row sets, the three settlement outcomes, the one
     form of a model file's name, the most calibration slices a kind has, how
@@ -5676,8 +5676,9 @@ class ModelView:
     """
     One "From" month crossed with one row set of the Models tab: its forecast scores and its replays.
 
-    The models' results compare four kinds of model (config.MODEL_KINDS), and
-    their average when it is switched on (config.MODEL_EQUAL_AVERAGE), each
+    The models' results compare the four pair models (config.MODEL_KINDS),
+    their average when it is switched on (config.MODEL_EQUAL_AVERAGE) and the
+    single-contract models (config.MODEL_CONTRACT_KINDS), each
     forecasting the chance that a time-series pair pays, with the saved
     live settings, over the stretch of time from the first day of a tested
     month (the reader's "From" month) to the last day of data. A view holds that
@@ -5940,14 +5941,16 @@ class ModelRulesReplays:
 @dataclass
 class ModelResults:
     """
-    The four models' and the saved settings' results, laid out for the Models tab.
+    The models' and the saved settings' results, laid out for the Models tab.
 
-    They compare four kinds of model (config.MODEL_KINDS), and their average
-    when it is switched on (config.MODEL_EQUAL_AVERAGE), each forecasting
+    They compare the four pair models (config.MODEL_KINDS), their average
+    when it is switched on (config.MODEL_EQUAL_AVERAGE) and the
+    single-contract models (config.MODEL_CONTRACT_KINDS), each forecasting
     from the pair database's columns the chance that a time-series pair
     pays, with the saved live settings. Each kind is tested
     month by month: one model per tested month, which learned only from
-    pairs settled before that month, is scored on that month's hours
+    pairs (a single-contract model: from contracts) settled before that
+    month, is scored on that month's hours
     (history). views holds the tab's figures from each tested month to the
     last day of data; the other fields hold what lies behind them: the
     hourly first-buy check, calibration, the heaviest input columns, each
@@ -6067,20 +6070,21 @@ class ModelResults:
             shares are close in every tenth.
         importance (dict[str, tuple]): By trained kind: ((column, weight),
             ...): the config.MODEL_IMPORTANCE_TOP (20) heaviest input
-            columns, at least 1 (the pair database's model input column
-            names), heaviest first: each column's name (a
+            columns, at least 1 (by the names the model reads them under),
+            heaviest first: each column's name (a
             non-empty string, each once) and its weight, its share of the
             model's total importance (a float, 0 to 1), never rising down
             the list.
         history (dict[str, tuple]): By trained kind: one entry per tested
             month, in month order, the same months as the views' From
             months: (month, accuracy ratio, Brier score, rows, training
-            pairs, training events, calibration events, calibrated). month
+            pairs (contracts for a single-contract kind), training events,
+            calibration events, calibrated). month
             is the month's first day (a date); the accuracy ratio (-1 to 1)
             and Brier score (0 to 1) are those of that month's model on that
             month's own hours (floats, or None when they cannot be worked
-            out); rows is the hours scored; training pairs and training
-            events are what that month's model learned from; calibration
+            out); rows is the hours scored; training pairs (or contracts) and
+            training events are what that month's model learned from; calibration
             events are the newest events kept back from its training to
             calibrate it, or every one of its training events when changes
             names "all_events" (below); calibrated (bool) says whether it was
@@ -6161,7 +6165,8 @@ class ModelResults:
             tested month, in month order, (month, learned, new month, new
             events, ranking): how that month's model scored on the hours it
             learned from, on the month's own hours, and on those of them
-            whose event it had no pair of in training, then what calibration
+            whose event it had no pair of in training (no contract, for a
+            single-contract kind), then what calibration
             did to the order it ranks pairs in (config.MODEL_RANKINGS, None
             for a model with no calibration). Each of the three is (hours,
             events, the model's scores, Kalshi's price's scores on the same
@@ -6192,7 +6197,8 @@ class ModelResults:
             and no scores; {} exactly when views is empty.
         input_effects (dict[str, tuple]): By trained kind (the average has
             none): what each input column does to the final model's forecast
-            that a pair pays, as (column, weight, effect, combined effect),
+            that a pair pays (that one contract settles YES, for a
+            single-contract kind), as (column, weight, effect, combined effect),
             every column the model reads once, the heaviest first. weight is
             its share of the model's importance, a float from 0. An effect is
             how far the forecast moves on average, a share of 1, when the
@@ -24254,7 +24260,7 @@ def _model_results(
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views={},
             entry_check={}, calibration={}, importance={}, history={}, settle_dropped={},
             first_month=None, data_through=None, trained_at=None, final_models=(),
-            # The four kinds, and their average when it is switched on
+            # Every kind a training run is asked for
             not_trained=dict.fromkeys(model_lab.kinds_asked_for(), reason), rank_by=rank_by)
     else:
         views: dict[tuple[date, str], ModelView] = {}

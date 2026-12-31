@@ -57,7 +57,7 @@ A fourth outcome (A YES with B NO) is impossible for a genuine cumulative-deadli
 
 The bot does not look for *same-title pairs* (one question listed twice); any the account still holds settle on their own. It skips Kalshi's combo (MVE) markets.
 
-**The backtest** replays the strategy on settled markets, entering trades at a weekly checkpoint (Monday 09:00 Pacific), and builds `backtest_dashboard.html`, where a filter bar picks among scenarios for the settings above. Every full run also rebuilds the *pair database* (`pair_data.sqlite`, every potential pair and every contract with a deadline, hour by hour) and trains four models that forecast which pairs pay, picking the settings of three of them on past events held back for that. A live run trades on one of them only when you save it under Model based trading.
+**The backtest** replays the strategy on settled markets, entering trades at a weekly checkpoint (Monday 09:00 Pacific), and builds `backtest_dashboard.html`, where a filter bar picks among scenarios for the settings above. Every full run also rebuilds the *pair database* (`pair_data.sqlite`, every potential pair and every contract with a deadline, hour by hour) and trains eight models that forecast which pairs pay (four learn from pairs, four from one contract at a time), picking the settings of six of them on past events held back for that. A live run trades on one of them only when you save it under Model based trading.
 
 ## Setup
 
@@ -153,7 +153,7 @@ python3 -m kalshi_betting.backtest --new-models-only            # update the las
 python3 -m kalshi_betting.backtest --pair-data-only             # rebuild the pair database and the Pairs page only
 python3 -m kalshi_betting.backtest --help                       # every flag
 python3 -m kalshi_betting.eda                                   # rebuild the Data page from the cache
-python3 -m kalshi_betting.model_lab                             # train the four models on the pair database
+python3 -m kalshi_betting.model_lab                             # train the models on the pair database
 python3 -m kalshi_betting.depth_model snapshot                  # save live order books for the backtest's depth model
 python3 -m kalshi_betting.market_details capture-closes         # save live markets' close times for the backtest
 ```
@@ -173,7 +173,7 @@ A backtest logs to `kalshi_backtest.log` only, not the terminal. A full one can 
 | **Scheduler** | Starts the scheduler daemon and lists its runs |
 | **Data** | What the backtest cache holds |
 | **Pairs** | A report on the pair database |
-| **Models** | The four models compared with your saved settings |
+| **Models** | The models compared with your saved settings |
 
 Both servers listen only on this computer (`127.0.0.1`). Every save and every run goes through the defaults server's own buttons and checks.
 

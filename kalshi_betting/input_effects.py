@@ -4,8 +4,9 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Works out what each input column does to a trained model's forecast that a
-    pair pays, for the Models page. Four figures, all in the forecast's own
+    Works out what each input column does to a trained model's forecast, for the
+    Models page: that a pair pays, or, for a single-contract model, that one
+    contract settles YES. Four figures, all in the forecast's own
     units (0.05 is 5 points of chance): how far the forecast moves on average
     when a column goes up by one standard deviation, how far it moves when the
     other columns move with it as they usually do, and, hour by hour, how much
@@ -13,7 +14,7 @@ Purpose:
     types. An interventional value changes each column on its own. A
     conditional one also counts what the column says about the columns that
     usually move with it. Every figure comes from asking the model for
-    forecasts, so one method serves all four kinds of model and their figures
+    forecasts, so one method serves every kind of model and their figures
     can be compared.
 
 Dependencies:

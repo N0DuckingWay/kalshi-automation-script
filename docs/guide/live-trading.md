@@ -92,7 +92,7 @@ Each server can also run alone: `python3 -m kalshi_betting.live_dashboard [--no-
 - **Scheduler:** starts the scheduler and lists its runs. See [Scheduler daemon](scheduler.md).
 - **Data:** `eda_dashboard.html`, what the download cache holds. See [Data page](backtest.md#data-page).
 - **Pairs:** `pair_data_page.html`, a report on the database of settled pairs. `python3 -m kalshi_betting.backtest --pair-data-only` also rebuilds it. See [Pairs page](backtest.md#pairs-page).
-- **Models:** `model_dashboard.html`, which compares the four kinds of model with your saved settings. See [Models page](backtest.md#models-page). The page shows your settings as they were at its backtest. When any have changed since, a note above it lists each one, then and now, and says a new full backtest is needed.
+- **Models:** `model_dashboard.html`, which compares the trained models with your saved settings. See [Models page](backtest.md#models-page). The page shows your settings as they were at its backtest. When any have changed since, a note above it lists each one, then and now, and says a new full backtest is needed.
 - **Run:** appears once a run starts from the Trading tab, and shows that run.
 
 Each backtest rebuilds the Backtest, Data, Pairs and Models pages. Until one has, the tab names the command that builds its page. A tab with one of these four pages is emptied after 5 minutes hidden, to free memory, and opens again at the backtest's own scenario.
@@ -487,7 +487,7 @@ With a model saved, every run sizes, trims and adds to each pair at a trained mo
 
 Turn it on in this order:
 
-1. **Check the model files.** The first command prints, for each kind (logit, random forest, XGBoost, neural network), the newest file that passes the checks, as a ready `--model='…'` argument. A full backtest trains the models, and so does `python3 -m kalshi_betting.model_lab`. Training never removes old files, so a saved model stays usable.
+1. **Check the model files.** The first command prints, for each kind (logit, random forest, XGBoost, neural network, and the single-contract model of each), the newest file that passes the checks, as a ready `--model='…'` argument. A full backtest trains the models, and so does `python3 -m kalshi_betting.model_lab`. Training never removes old files, so a saved model stays usable.
 2. **Compare it with your saved settings.** On the Models tab, read how each kind scored when tested month by month. On the Backtest tab's bar, choose Model based trading Yes and the kind, at the size cap and rebalancing you mean to trade.
 3. **Dry-run the model.** Run the second command with the argument from step 1, or press Dry run on the Trading tab. It sends no orders and saves nothing. In `kalshi_arb.log` check:
    - the `Live settings:` line names the model (`model XGBoost (file …, fingerprint …)`);

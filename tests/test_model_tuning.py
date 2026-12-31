@@ -400,7 +400,8 @@ def test_a_candidate_that_cannot_be_scored_is_never_picked(rows, constants, monk
     assert pick.tried[0] == ({"C": 0.001}, None, None, None)
     assert np.isfinite(pick.tried[1][1:]).all()
     assert caplog.text.count(
-        "Model training: Logit candidate {'C': 0.001} could not be scored: ValueError: ") == 1
+        "Model training: Logit candidate {'C': 0.001} of a pair model could not be scored: "
+        "ValueError: ") == 1
     # Neither infinity nor NaN is JSON, which the forecasts file holds a pick as
     assert json.loads(json.dumps(asdict(pick), allow_nan=False))["tried"][0] == [
         {"C": 0.001}, None, None, None]
@@ -551,9 +552,11 @@ def test_a_month_trained_again_replaces_its_pick(base_db, run, folder):
 
 
 def test_a_forecasts_file_without_picks_is_carried_on_with_and_gains_them(base_db, run, folder):
-    """As one an earlier version of this program wrote; read back, it holds none."""
+    """As one an earlier version of this program wrote, with no table of single contracts either."""
     path = folder / config.MODEL_PREDICTIONS_FILENAME
-    _change(path, "DROP TABLE month_picks")
+    _change(path, *(f"DROP TABLE {table}" for table in (
+        "month_picks", "leg_forecasts", "tested_contracts", "contract_test_rows",
+        "contract_forecasts")))
     kinds = tuple(kind for kind, *_ in run.final_models)
     told = model_lab.run_from_file(path, kinds, settle_dropped=run.settle_dropped,
                                    changes=run.changes)

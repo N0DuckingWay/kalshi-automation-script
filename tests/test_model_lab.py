@@ -120,6 +120,9 @@ _SMALL = {
     "MODEL_RESHAPED_INPUTS": False,
     # And no kind has settings to pick from
     "MODEL_TUNING_GRIDS": {kind: {} for kind in config.MODEL_KINDS},
+    # And only the models of pairs are trained (tests/test_contract_models.py trains the
+    # single-contract ones)
+    "MODEL_CONTRACT_KINDS": (),
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         # Each split looks at most of the columns: few carry the made-up signal, and
@@ -1628,14 +1631,17 @@ def test_month_rows_sample_the_test_hours_by_the_draw(base_db, facts):
 
 
 def test_constants_out_of_range_are_refused(monkeypatch):
-    """A MODEL_PARAMS without every kind, or a share outside 0 to 1, is refused."""
-    monkeypatch.setattr(config, "MODEL_PARAMS", {"logit": {}})
-    with pytest.raises(ValueError):
-        model_lab._constants_now()
-    monkeypatch.setattr(config, "MODEL_PARAMS", _SMALL["MODEL_PARAMS"])
-    monkeypatch.setattr(config, "MODEL_CALIBRATION_SHARE", 1.5)
-    with pytest.raises(ValueError):
-        model_lab._constants_now()
+    """
+    Settings for one kind alone, a share outside 0 to 1, and a pair model listed
+    as a single-contract one are each refused.
+    """
+    for name, value, words in (("MODEL_PARAMS", {"logit": {}}, "one dict of settings"),
+                               ("MODEL_CALIBRATION_SHARE", 1.5, "between 0 and 1"),
+                               ("MODEL_CONTRACT_KINDS", ("logit",), "may name only contract_")):
+        with monkeypatch.context() as patch:
+            patch.setattr(config, name, value)
+            with pytest.raises(ValueError, match=words):
+                model_lab._constants_now()
 
 
 def test_train_in_process_returns_what_train_returns(base_db, base_run, tmp_path):
@@ -1873,16 +1879,20 @@ def test_a_forecasts_file_says_which_models_and_data_it_belongs_to(base_run, bas
 
 
 def test_a_forecasts_file_says_which_of_its_settings_have_changed(base_run, tmp_path, monkeypatch):
-    """The least planned life always counts; the scored hours only when a month has more of them."""
+    """
+    The least planned life always counts, and so do the single contracts' scored
+    hours; the pairs' count only when a month has more of them.
+    """
     ours = base_run.predictions_file
     life, sample = "MODEL_WEIGHT_MIN_LIFE_HOURS", "MODEL_TEST_SAMPLE_ROWS"
-    was = {name: getattr(config, name) for name in (life, sample)}
+    single = "MODEL_TEST_SAMPLE_CONTRACT_ROWS"
+    was = {name: getattr(config, name) for name in (life, sample, single)}
     assert model_lab.settings_changed_since(ours) == {}
     busiest = max(hours for hours, in _rows(
         ours, "SELECT COUNT(*) FROM test_rows WHERE test = 1 GROUP BY month"))
     assert 1 < busiest < was[sample]
-    for name, now, counts in ((life, 100, True), (sample, busiest, False),
-                              (sample, busiest - 1, True)):
+    for name, now, counts in ((life, 100, True), (single, was[single] + 1, True),
+                              (sample, busiest, False), (sample, busiest - 1, True)):
         with monkeypatch.context() as patch:
             patch.setattr(config, name, now)
             expected = {name: (was[name], now)} if counts else {}
@@ -1915,7 +1925,8 @@ def test_no_other_module_reads_the_forecasts_files_tables():
     """Its tables may then change without a search for who reads them."""
     package = Path(model_lab.__file__).parent
     named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?"
-                       r"(test_rows|forecasts|finals|first_buys|month_k|month_picks)\b")
+                       r"(test_rows|forecasts|finals|first_buys|month_k|month_picks|"
+                       r"leg_forecasts|tested_contracts|contract_test_rows|contract_forecasts)\b")
     assert [path.name for path in sorted(package.glob("*.py"))
             if named.search(path.read_text(encoding="utf-8"))] == ["model_lab.py"]
 

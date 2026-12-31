@@ -59,9 +59,12 @@ _IN_USE = {"_PRICE_START_VERSION": config.MODEL_PRICE_START,
            "_SIZED_VERSION": config.MODEL_SIZED_TO_EVENTS,
            "_RESHAPED_VERSION": config.MODEL_RESHAPED_INPUTS,
            "_AVERAGE_VERSION": config.MODEL_EQUAL_AVERAGE,
-           # The parts of a single-contract model. No run trains one, so no key holds these
-           "_OWN_PRICE_START_VERSION": False, "_CONTRACT_RESHAPED_VERSION": False,
-           "_PAIR_FROM_CONTRACTS_VERSION": False}
+           # The parts of a single-contract model
+           "_OWN_PRICE_START_VERSION": bool(config.MODEL_CONTRACT_KINDS)
+                                       and config.MODEL_PRICE_START,
+           "_CONTRACT_RESHAPED_VERSION": bool(config.MODEL_CONTRACT_KINDS)
+                                         and config.MODEL_RESHAPED_INPUTS,
+           "_PAIR_FROM_CONTRACTS_VERSION": bool(config.MODEL_CONTRACT_KINDS)}
 _WORDS = tuple(_IN_USE)
 _ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_WORDS)
 # The code outside model_wrappers.py that a model, or a score kept with it, comes from, and
@@ -69,19 +72,25 @@ _ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_
 # model uses: raise the number of each kind the change alters, or the word of a switch that is on
 _TRAINING_CODE = {
     **{f"model_lab.{name}": _ANY for name in (
-        "_fit", "_fit_picked", "_estimator", "_untrained", "_own_kind", "_learn", "_forecast",
-        "_month_rows", "_shares", "_importance", "_base_model", "_last_part", "_ranking",
-        "_learned_scores", "_scores_beside_price", "_price_chance", "_point_scores", "_auc",
-        "YARDSTICK_SCORES", "_GAP_COLUMN")},
+        "_fit", "_fit_kind", "_fit_picked", "_estimator", "_untrained", "_own_kind", "_learn",
+        "_forecast", "_month_rows", "_shares", "_importance", "_base_model", "_last_part",
+        "_ranking", "_learned_scores", "_scores_beside_price", "_price_chance", "_point_scores",
+        "_auc", "YARDSTICK_SCORES", "_GAP_COLUMN")},
     "model_live.forecast": _ANY,
     # What picks a model's settings: no switch turns it on, so its word stands on its own
     **dict.fromkeys(("model_lab._tune", "model_lab._candidates", "model_lab._with_settings",
                      "model_lab._held_back_losses"), ("_TUNING_VERSION",)),
-    "model_lab._own_model": ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION"),
-    "model_lab._PRICE_KEYWORDS": ("_PRICE_START_VERSION",),
+    "model_lab._own_model": ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION",
+                             "_OWN_PRICE_START_VERSION"),
+    "model_lab._own_prices": ("_OWN_PRICE_START_VERSION",),
+    "model_lab._PRICE_KEYWORDS": ("_PRICE_START_VERSION", "_OWN_PRICE_START_VERSION"),
     "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
     "model_lab._LIMITS_COUNT_WEIGHT": ("_SIZED_VERSION",),
-    "model_lab._reshaped_names": ("_RESHAPED_VERSION",),
+    "model_lab._reshaped_names": ("_RESHAPED_VERSION", "_CONTRACT_RESHAPED_VERSION"),
+    # What only a single-contract model, and the forecasts and scores kept with it, come from
+    **dict.fromkeys(("model_lab._contract_model", "model_lab._file_columns",
+                     "model_lab._single_contract_model", "model_lab._contract_hours",
+                     "model_lab._taught_pairs"), ("_PAIR_FROM_CONTRACTS_VERSION",)),
     # The names themselves, in order (_trees): what a reshaped model reads beside the columns made
     "pair_features.KEPT_AS_STORED_COLUMNS": ("_RESHAPED_VERSION",),
     "pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS": ("_CONTRACT_RESHAPED_VERSION",),
@@ -89,13 +98,13 @@ _TRAINING_CODE = {
 # What that code uses of its own module and is left out of the record, with why a change to it
 # needs no version
 _NOT_RECORDED = {
-    **dict.fromkeys(("model_lab._Constants", "model_lab._Database", "model_lab._Fitted",
-                     "model_lab._MonthRows", "model_lab._Pick", "model_lab._TrainingSet",
-                     "model_lab.MonthlyK"),
+    **dict.fromkeys(("model_lab._Constants", "model_lab._ContractHours", "model_lab._Contracts",
+                     "model_lab._Database", "model_lab._Fitted", "model_lab._MonthRows",
+                     "model_lab._Pick", "model_lab._TrainingSet", "model_lab.MonthlyK"),
                     "only holds values; what is done with them is recorded"),
     **dict.fromkeys(("model_lab.logger", "model_lab._one_line"), "only writes the log"),
-    **dict.fromkeys(("model_lab._inputs", "model_lab._pair_rows", "model_lab._snapshot_select",
-                     "model_lab._BUYABLE_COLUMN"),
+    **dict.fromkeys(("model_lab._inputs", "model_lab._pair_rows", "model_lab._quoted",
+                     "model_lab._snapshot_select", "model_lab._BUYABLE_COLUMN"),
                     "reads the training rows too, and their values are in the key"),
     **dict.fromkeys(("model_lab._checkpoints", "model_lab._next_month", "model_lab._utc_ts",
                      "model_lab.row_draw", "model_lab._ASK_COLUMNS",
@@ -105,11 +114,14 @@ _NOT_RECORDED = {
     **dict.fromkeys(("model_lab._f_score", "model_lab.F_SCORE_BETAS"),
                     "worked out from the forecasts each time, never kept with a model"),
     "model_lab._reshape_numbers": "its numbers are in the key",
+    "model_lab._CONTRACT_UNIT": "names what a row is about, which is in the key",
     "model_lab._FROZEN_WEIGHTS_WARNING": "only hides a warning"}
 # What of model_wrappers.py each switch uses, by its word, and the neural network whatever the
 # switches say. Whatever these use in turn counts too, and a change there must raise every
 # version named beside each one that reaches it
-_WRAPPERS = {"PriceStart": ("_PRICE_START_VERSION",), "OffsetLogit": ("_PRICE_START_VERSION",),
+_WRAPPERS = {"PriceStart": ("_PRICE_START_VERSION",),
+             # The logit of a pair and of a single contract alike
+             "OffsetLogit": ("_PRICE_START_VERSION", "_OWN_PRICE_START_VERSION"),
              "EveryEvent": ("_ALL_EVENTS_VERSION",),
              "EventStopNetwork": ("MODEL_TRAINING_VERSIONS[neural_network]", "_SIZED_VERSION"),
              "ReshapedInputs": ("_RESHAPED_VERSION",), "EqualAverage": ("_AVERAGE_VERSION",),
@@ -583,7 +595,7 @@ def test_the_key_covers_everything_the_code_reads_of_its_rows(base_db):
         "events": (priced, on, np.zeros_like(priced.events)),
         "month_k": (priced, on, k), "folds": (parted, every, (parted.folds + 1) % 5),
         "fold_k": (parted, every, (k,) * 5), "validation": (picked, tuned, ~picked.validation),
-        "validation_k": (picked, tuned, k)}
+        "validation_k": (picked, tuned, k), "unit": (plain, shipped, "contract")}
     for name, (rows, constants, value) in beside.items():
         assert _key("logit", replace(rows, **{name: value}), constants) != _key(
             "logit", rows, constants), name

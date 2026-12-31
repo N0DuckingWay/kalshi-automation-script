@@ -925,10 +925,14 @@ def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_next_training(
 def test_a_name_in_a_forecasts_file_that_is_no_text_counts_as_damage(folder, name):
     """Python stops at it with an error of its own, before SQLite can say anything."""
     whole, path = (folder / FORECASTS).read_bytes(), folder / name
-    at = whole.index(b"PRIMARY KEY (kind, month)") + len(b"PRIMARY KEY (kind, ")
+    # Every copy of the months table's definition is changed. SQLite leaves an unused copy in
+    # the file once its list of tables has outgrown the first page, and changing that copy
+    # alone would damage nothing
+    named, broken = b"PRIMARY KEY (kind, month)", b"PRIMARY KEY (kind, \xe5onth)"
+    assert named in whole
     path.parent.mkdir(exist_ok=True)
     path.unlink(missing_ok=True)
-    path.write_bytes(whole[:at] + b"\xe5" + whole[at + 1:])
+    path.write_bytes(whole.replace(named, broken))
     with pytest.raises(UnicodeDecodeError):
         model_lab.forecasts_belong_to(path)
     assert model_lab.damaged(path)
@@ -1012,7 +1016,8 @@ def _without_its_settings(folder: Path) -> None:
     """Take out of the forecasts file the settings it says it was written with, as older code left it."""
     conn = sqlite3.connect(folder / FORECASTS)
     with conn:
-        assert conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'").rowcount == 2
+        assert conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'").rowcount == len(
+            model_lab._PREDICTIONS_META_SETTINGS)
     conn.close()
 
 

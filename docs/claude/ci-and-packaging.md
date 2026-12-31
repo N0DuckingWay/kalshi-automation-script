@@ -238,7 +238,8 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 | `test_model_tuning.py` | How training picks a model's settings: what each choice learns from, how it is scored and picked, what is kept and where, and when a later run picks again |
 | `test_model_wrappers.py` | The parts of a model that the libraries do not have |
 | `test_input_effects.py` | What each input column does to a model's forecast, on made-up rows and in a training run |
-| `test_model_average.py` | The average of the four models |
+| `test_contract_models.py` | The single-contract models: which contracts teach a month, their event groups and columns, what they forecast and what is kept, and that the pair models are the same with and without them |
+| `test_model_average.py` | The average of the four pair models |
 | `test_model_yardstick.py` | Scoring every model against Kalshi's own price |
 | `test_model_results.py` | The layout of the results the Models page reads |
 | `test_training_versions.py` | That a change to training code trains the models again |

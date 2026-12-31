@@ -315,7 +315,7 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 | `pair_features.py` | Works out every column a model may read, by the same rule for the backtest and for live runs. |
 | `pair_db.py` | Writes and reads the pair database, `pair_data.sqlite`. |
 | `model_wrappers.py` | The parts that change a model from its library's standard form, such as the price as a starting point. |
-| `model_lab.py` | Trains the four kinds of model (logistic regression, random forest, XGBoost, neural network) and tests them month by month. |
+| `model_lab.py` | Trains the models (logistic regression, random forest, XGBoost, neural network, each once on pairs and once on single contracts) and tests them month by month. |
 | `input_effects.py` | Works out what each input column does to a trained model's forecast, for the Models page. |
 
 ### Backtest and its pages

@@ -159,7 +159,7 @@ def _fitted(width: int, *, seed: int = 0) -> Pipeline:
 
 def _payload(columns, onehot, *, model=None, **changes) -> dict:
     """
-    A final model file's contents, as model_lab._final_models writes them.
+    A final model file's contents, as model_lab._final_model writes them.
 
     Args:
         columns: The columns the model reads, in order.

@@ -26,8 +26,9 @@ Purpose:
     modeled book, rebuilds the pair database (pair_data.sqlite, every
     potential time-series pair settled since config.PAIR_DATA_START_DATE,
     and every deadline contract on its own, hour by hour;
-    _refresh_pair_data) unless --no-pair-data, trains the four
-    models on that database in a separate process (_train_models, which
+    _refresh_pair_data) unless --no-pair-data, trains the pair models and
+    the single-contract models on that database in a separate process
+    (_train_models, which
     calls model_lab.train_in_process into config.MODELS_DIR) unless
     --no-models, delegates the full backtest simulation to
     backtester.run_backtest_sweep(), handing it the training run for the
@@ -174,9 +175,10 @@ Notes:
     log's "Starting balance" line and the dashboard's header say where the
     amount came from.
 
-    Every full run trains the four models (logit, random forest, XGBoost
-    and a small neural network), and averages them when
-    config.MODEL_EQUAL_AVERAGE is on, after the pair database's rebuild and
+    Every full run trains the four pair models (logit, random forest, XGBoost
+    and a small neural network), averages them when
+    config.MODEL_EQUAL_AVERAGE is on, and trains the single-contract models
+    of config.MODEL_CONTRACT_KINDS, after the pair database's rebuild and
     before the sweep (_train_models), unless --no-models. It trains on the
     database on disk, whichever it is: the one the run rebuilt, the old one
     a refused or failed rebuild kept, or the one --no-pair-data left, and
@@ -184,9 +186,10 @@ Notes:
     process (model_lab.train_in_process), so its memory is freed before the
     sweep; it writes the models folder (config.MODELS_DIR) and its own log
     (config.MODEL_LAB_LOG_FILE). A later run trains again only the month
-    models whose data or settings changed, and the four final models
+    models whose data or settings changed, and the final models
     whenever the database's last day of data moved, which a daily rebuild
-    does, or the saved forecasts do not match their checksum. The sweep is
+    does, its format changed, or the saved forecasts do not match their
+    checksum. The sweep is
     handed the training run (model_run), and the Models page's results
     replay each trained model and the saved live settings.
     No database file, a training that fails (another training run holding
@@ -1167,9 +1170,9 @@ def _training_summary(run: model_lab.TrainingRun, minutes: float) -> str:
             config.MODEL_NAMES) the tested months it trained
             and reused and whether its final model was trained or reused, or
             why it was not trained, then the tested months, the forecasts
-            this run made (each kind's forecast hourly rows, added up over
-            the kinds, so one hour counts once for each), the forecasts file and
-            the training process's peak memory.
+            this run made (the hourly rows each kind forecast, of pairs and of
+            single contracts, added up over the kinds, so one hour counts once
+            for each), the forecasts file and the training process's peak memory.
     """
     kinds = []
     trained_kinds = {kind for kind, *_ in run.final_models}
@@ -1252,17 +1255,19 @@ def _train_models(*, database: str) -> model_lab.TrainingRun | str:
         logging.warning("Models not trained: %s (there is no file at %s); the backtest goes "
                         "on, and the Models page shows the reason", reason, db_file)
         return reason
-    names = ", ".join(config.MODEL_NAMES.get(kind, kind) for kind in config.MODEL_KINDS)
+    kinds = (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS)
+    names = ", ".join(config.MODEL_NAMES.get(kind, kind) for kind in kinds)
     if config.MODEL_EQUAL_AVERAGE:
-        names += ", and the four averaged"
+        names += ", and the first four averaged"
     logging.info(
         "Training the %d models (%s) on %s (%s) into %s, in a separate process: on an empty "
-        "models folder this takes roughly half an hour to an hour for about 3,600 pairs (an "
+        "models folder this takes roughly one to two hours for about 3,600 pairs (an "
         "estimate), and a later run "
-        "trains again only the month models whose data or settings changed and the four "
-        "final models whenever the database's last day of data moved or the saved forecasts do "
-        "not match their checksum (about 1 minute when nothing changed); --no-models skips it; progress in %s",
-        len(config.MODEL_KINDS), names, db_file, database, out_dir, log_file)
+        "trains again only the month models whose data or settings changed and the "
+        "final models whenever the database's last day of data moved, its format changed or "
+        "the saved forecasts do not match their checksum (a few minutes when nothing changed); "
+        "--no-models skips it; progress in %s",
+        len(kinds), names, db_file, database, out_dir, log_file)
     started = time.monotonic()
     try:
         # The whole training, in a fresh process whose memory is freed when
@@ -2785,7 +2790,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-model-page", action="store_true",
         help=f"Skip the Models page ({config.MODEL_PAGE_FILENAME}, the live dashboard's "
-             "Models tab), which shows how well each of the four models forecast and what "
+             "Models tab), which shows how well each model forecast and what "
              "trading on each forecast would have paid in the backtest's replays. By default "
              "it is built last, after the backtest, Data and Pairs pages, from the run's "
              "model results; with --dashboard-only, it is built from the saved run's results. "
@@ -2821,17 +2826,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-models", action="store_true",
-        help="Skip training the four models (logit, random forest, XGBoost and a small "
-             "neural network, model_lab.py) on the pair database, and the Models page's "
+        help="Skip training the models (a logit, a random forest, XGBoost and a small "
+             "neural network of pairs, and the same four of single contracts, model_lab.py) "
+             "on the pair database, and the Models page's "
              "replays of them. By default every full run trains them after the pair "
              "database's rebuild and before the backtest, in a separate process, into the "
              f"models folder ({config.MODELS_DIRNAME}/ in the repo root), with progress in "
              f"{config.MODEL_LAB_LOG_FILENAME}: on an empty models folder this takes roughly "
-             "half an hour to an hour for about 3,600 pairs (an estimate), and a later run "
+             "one to two hours for about 3,600 pairs (an estimate), and a later run "
              "trains again only the month "
-             "models whose data or settings changed and the four final models whenever the "
-             "database's last day of data moved or the saved forecasts do not match their "
-             "checksum (about 1 minute when nothing changed). A "
+             "models whose data or settings changed and the final models whenever the "
+             "database's last day of data moved, its format changed or the saved forecasts do "
+             "not match their checksum (a few minutes when nothing changed). A "
              "failed training is one WARNING, and the backtest goes on: the Models page lists "
              "the reason each kind was not trained, and with --no-models it says there are "
              "no results (so a run given --no-models without --no-model-page replaces an "

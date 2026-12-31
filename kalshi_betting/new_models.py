@@ -1119,12 +1119,14 @@ _SHARED_SETTINGS = {
     "MODEL_WEIGHT_MIN_LIFE_HOURS": ("The monthly k that every model is compared with",
                                     re.compile(r"yardstick\.months")),
     "MODEL_TEST_SAMPLE_ROWS": ("How many test hours the scores count",
-                               re.compile(r"results\.views\.[^.]+\.rows"))}
+                               re.compile(r"results\.views\.[^.]+\.rows")),
+    "MODEL_TEST_SAMPLE_CONTRACT_ROWS": ("How many contract hours the single-contract scores count",
+                                        re.compile(r"results\.contract_views\.[^.]+\.rows"))}
 
 
 def check_shared_settings(forecasts: Path) -> None:
     """
-    Make sure no setting changed that can change every model's results, the unchanged ones' too.
+    Make sure no setting changed that can change the results of models that learned nothing new.
 
     The checks of the results cannot see one before the training: they read
     what it gave the saved run from the forecasts file.

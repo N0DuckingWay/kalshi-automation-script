@@ -27,7 +27,7 @@ Purpose:
 
 Dependencies:
     kalshi_betting's config.py (the bounds a chance is held within, the last
-    steps' two fixed numbers, the names of the four kinds of model and the
+    steps' two fixed numbers, the names of the four kinds of pair model and the
     windows a price's move is measured over) and nothing else of the package,
     plus numpy, scipy and scikit-learn.
     model_lab.py (training) imports it only inside the functions that need
@@ -234,8 +234,8 @@ def fit_level_and_slope(own: np.ndarray, paid: np.ndarray, weight: np.ndarray
     Args:
         own (np.ndarray): float64: each row's log-odds, from a model that did
             not learn from the row's event.
-        paid (np.ndarray): 1 for a row whose pair paid $1, else 0; both must
-            appear.
+        paid (np.ndarray): 1 for a row whose pair paid $1, or whose contract
+            settled YES, else 0; both must appear.
         weight (np.ndarray): float64: how much each row counts, above 0.
 
     Returns:
@@ -997,7 +997,8 @@ class OffsetLogit(_SavedPart):
 
         Args:
             inputs (np.ndarray): The filled and scaled rows.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             sample_weight (np.ndarray | None): How much each row counts; None
                 counts every row as 1.
             offset (np.ndarray): Each row's starting value, in log-odds.
@@ -1079,8 +1080,9 @@ class EventStopNetwork(_SavedPart):
     network has as good as seen, and it stops too late. This one keeps back
     whole events, looks at its forecasts for them every few steps, and ends
     with the weights that forecast them best. Given each row's vote, it counts
-    the rows kept back by their votes at every look, so a pair followed for
-    thousands of hours has no more say in the stop than one followed for a day.
+    the rows kept back by their votes at every look, so a pair or a contract
+    followed for thousands of hours has no more say in the stop than one
+    followed for a day.
 
     The network and each step of its learning are scikit-learn's. Empty
     values are filled with the column's median, a "was empty" column is added
@@ -1175,7 +1177,8 @@ class EventStopNetwork(_SavedPart):
         Args:
             inputs (np.ndarray): The rows, in the columns' order; NaN where a
                 value is empty.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             sample_weight (np.ndarray | None): How much each row counts; None
                 counts every row alike.
             events (np.ndarray): Each row's event.
@@ -1294,7 +1297,8 @@ class LastStepModel(_SavedPart):
         Args:
             price (np.ndarray): Each row's starting value, in log-odds.
             own (np.ndarray): Each row's own forecast, in log-odds.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             votes (np.ndarray): How much each row counts.
             events (np.ndarray): Each row's event.
 
@@ -1348,7 +1352,8 @@ class LastStepModel(_SavedPart):
         Args:
             price (np.ndarray): Each row's starting value, in log-odds.
             own (np.ndarray): Each row's own forecast, in log-odds.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             votes (np.ndarray): How much each row counts.
             events (np.ndarray): Each row's event.
 
@@ -1364,7 +1369,8 @@ class LastStepModel(_SavedPart):
 
         Args:
             inputs (np.ndarray): The rows; none leaves the step unfitted.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             votes (np.ndarray | None): How much each row counts; None counts
                 every row alike.
             events (np.ndarray | None): Each row's event; None makes each row
@@ -1385,7 +1391,8 @@ class LastStepModel(_SavedPart):
         Args:
             price (np.ndarray): Each row's starting value, in log-odds.
             own (np.ndarray): Each row's own forecast, in log-odds.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             votes (np.ndarray | None): As in fit.
             events (np.ndarray | None): As in fit.
 
@@ -1464,7 +1471,8 @@ class EveryEvent(LastStepModel):
         Args:
             price (np.ndarray): Not read: the starting value is always 0.
             own (np.ndarray): Each row's own forecast, in log-odds.
-            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            paid (np.ndarray): 1 for a row whose pair paid $1, or whose
+                contract settled YES, else 0.
             votes (np.ndarray): How much each row counts.
             events (np.ndarray): Not read.
 
@@ -1584,9 +1592,8 @@ class OwnPriceStart(LastStepModel):
     nothing gives a pair Kalshi's own chance, 1 less the mid spread. A row with no price
     gets usual_price, the average over the rows the model learned from.
 
-    The last step is PriceStart's (fit_last_step). A row is one contract at one
-    hour, so where LastStepModel says that a pair paid, read that the contract
-    settled YES.
+    The last step is PriceStart's (fit_last_step), and a row is one contract at
+    one hour.
 
     Args:
         model (Any): The fitted model (a scikit-learn pipeline, an XGBoost

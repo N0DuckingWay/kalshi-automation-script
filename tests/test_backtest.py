@@ -2098,14 +2098,15 @@ class TestModelTraining:
         before, after = _training_lines(caplog)
         assert before.levelno == logging.INFO
         assert before.getMessage().startswith(
-            f"Training the 4 models (Logit, Random forest, XGBoost, Neural network) on "
-            f"{database} (the database this run rebuilt) into {config.MODELS_DIR}, in a "
+            "Training the 8 models (Logit, Random forest, XGBoost, Neural network, "
+            "Logit (single), Random forest (single), XGBoost (single), Neural network (single)) "
+            f"on {database} (the database this run rebuilt) into {config.MODELS_DIR}, in a "
             "separate process: ")
         assert "--no-models skips it" in before.getMessage()
         # What a later run trains again: changed month models, and the final
         # models whenever the last day of data moved
         assert ("a later run trains again only the month models whose data or settings "
-                "changed and the four final models whenever the database's last day of data "
+                "changed and the final models whenever the database's last day of data "
                 "moved") in before.getMessage()
         assert before.getMessage().endswith(f"progress in {config.MODEL_LAB_LOG_FILE}")
         assert after.levelno == logging.INFO
@@ -2265,7 +2266,7 @@ class TestModelTraining:
         cli["train_result"] = _training_run(config.PROJECT_ROOT)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch)
-        assert (", and the four averaged" in _training_lines(caplog)[0].getMessage()) is on
+        assert (", and the first four averaged" in _training_lines(caplog)[0].getMessage()) is on
 
     def test_a_summary_that_cannot_be_put_together_still_hands_the_run_on(
             self, cli, monkeypatch, database, caplog):

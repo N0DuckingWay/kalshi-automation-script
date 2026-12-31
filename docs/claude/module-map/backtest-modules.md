@@ -269,12 +269,13 @@ Trains the forecasting models on the pair database and tests each month by month
 - `forecast_metrics` and `compare_forecasts`: score forecasts
 - `would_buy`: when a forecast is high enough to buy
 - `monthly_k`: the k a month's training pairs give
+- `_contract_month`: one tested month of the single-contract models, from which contracts teach it (`_contract_plan`) to what it forecasts
 - `unfinished_change` and `damaged`: whether another program's change to the forecasts is unfinished, and whether SQLite finds damage in them
 - `daily_forecasts`, `scored_rows`, `pair_facts`, `yardstick_hours`: the readers of `predictions.sqlite`
 
 **It must never:**
 
-- **Teach a month's model a pair whose outcome was not yet known.** See [What each month may learn from](../known-gotchas/pair-data-and-models.md#what-each-month-may-learn-from).
+- **Teach a month's model a pair or a contract whose outcome was not yet known.** See [What each month may learn from](../known-gotchas/pair-data-and-models.md#what-each-month-may-learn-from).
 - **Keep using a model whose training code changed.** The key that decides this does not see the code, so you raise a version by hand. See [What is trained again](../known-gotchas/pair-data-and-models.md#what-is-trained-again).
 - **Be imported by a live module,** or load scikit-learn, XGBoost or joblib when it is imported.
 - **Keep a forecast from a file that does not match its checksum.** See [the forecasts file's checksum](../known-gotchas/pair-data-and-models.md#the-forecasts-files-checksum).
@@ -286,7 +287,7 @@ Rules on other pages: [the models folder and which files are trusted](../known-g
 
 Five calculations for the Models page: `spreads_and_correlations`, `average_effects`, `shap_values`, `look_alikes` and `conditional_shap_values`. Each is handed rows of input columns, and all but the first and `look_alikes` a function that forecasts. `look_alikes` finds the similar hours that `conditional_shap_values` fills hidden columns from. `model_lab.py` calls them for each final model.
 
-- **It knows nothing about the bot's own models,** so one method serves all four kinds. It imports numpy alone.
+- **It knows nothing about the bot's own models,** so one method serves every kind. It imports numpy alone.
 - **An empty value stays empty** when its column is moved.
 - **Raise `model_lab._INPUT_EFFECTS_VERSION` with any change to the sums.** Otherwise the old figures stay on the page.
 

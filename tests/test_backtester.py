@@ -27465,7 +27465,8 @@ class TestSweepModelReplays:
         # The results hold the saved settings and the reason alone
         assert backtester.model_results_problems(result.models) == []
         assert result.models.views == {} and result.models.final_models == ()
-        assert result.models.not_trained == dict.fromkeys(config.MODEL_KINDS, "training failed")
+        assert result.models.not_trained == dict.fromkeys(
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS), "training failed")
 
     def test_results_that_break_their_layout_are_not_kept(self, monkeypatch, caplog):
         monkeypatch.setattr(backtester, "model_results_problems", lambda results: [
@@ -27670,7 +27671,8 @@ class TestSweepModelReplays:
         failed = sweep(model_run="training failed").models
         assert backtester.model_results_problems(failed) == []
         assert failed.views == {} and failed.kept_settings["source"] == "the run's own"
-        assert failed.not_trained == dict.fromkeys(config.MODEL_KINDS, "training failed")
+        assert failed.not_trained == dict.fromkeys(
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS), "training failed")
         result = sweep(model_run=self._model_run(monkeypatch))
         models = result.models
         assert backtester.model_results_problems(models) == []
@@ -28053,7 +28055,8 @@ class TestModelResults:
         assert backtester.model_results_problems(results) == []
         assert results.saved_name == "Band 0–100% · k 0.75" and results.views == {}
         assert results.not_trained == dict.fromkeys(
-            config.MODEL_KINDS, "the training failed: ModelLabError: no pair database")
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS),
+            "the training failed: ModelLabError: no pair database")
         assert (results.final_models, results.first_month, results.data_through,
                 results.trained_at) == ((), None, None, None)
         assert ("Models tab: no model was trained (the training failed: ModelLabError: no "
@@ -28064,8 +28067,9 @@ class TestModelResults:
                              rank_by="win-profit").rank_by == "win-profit"
         # A blank reason still names one in words
         blank = self._results(monkeypatch, None, model_run="  ")
-        assert blank.not_trained == dict.fromkeys(config.MODEL_KINDS,
-                                                  "the training failed and gave no reason")
+        assert blank.not_trained == dict.fromkeys(
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS),
+            "the training failed and gave no reason")
         assert backtester.model_results_problems(blank) == []
 
     def test_an_unreadable_forecasts_file_keeps_no_results(self, monkeypatch, tmp_path,
