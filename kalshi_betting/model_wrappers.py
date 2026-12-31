@@ -42,9 +42,10 @@ Notes:
       the version word of every switch that uses the class with it
       (_PRICE_START_VERSION and the others at the top of model_lab.py), as
       any other change to this module's code needs too. EventStopNetwork is
-      the neural network whatever the switches say, so a change to it also
-      raises that kind's number in config.MODEL_TRAINING_VERSIONS.
-      tests/test_training_versions.py names what to change.
+      the neural network whatever the switches say, so a change to it raises
+      that kind's number in config.MODEL_TRAINING_VERSIONS as well as
+      model_lab._SIZED_VERSION. tests/test_training_versions.py names what to
+      change.
 """
 import math
 import re

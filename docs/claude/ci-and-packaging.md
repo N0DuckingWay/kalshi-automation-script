@@ -235,6 +235,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 | `test_event_types.py` | The kind of event a title is about, and who decides it |
 | `test_model_lab.py` | Training month by month, with every training change off |
 | `test_model_changes.py` | Each training change switched on, and the events held back to pick settings on |
+| `test_model_tuning.py` | How training picks a model's settings: what each choice learns from, how it is scored and picked, what is kept and where, and when a later run picks again |
 | `test_model_wrappers.py` | The parts of a model that the libraries do not have |
 | `test_input_effects.py` | What each input column does to a model's forecast, on made-up rows and in a training run |
 | `test_model_average.py` | The average of the four models |

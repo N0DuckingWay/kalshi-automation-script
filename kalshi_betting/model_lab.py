@@ -49,7 +49,8 @@ Purpose:
     divided by their average gap) and each test pair's deadlines,
     categories and tags, so the backtest can compare the models with
     Kalshi's own price, and each month's model's scores on the hours it
-    learned from, which show a model that memorized them. The run scores each tested month (its accuracy ratio
+    learned from, which show a model that memorized them, and the settings
+    picked for each model. The run scores each tested month (its accuracy ratio
     and Brier score) with no ranges; forecast_metrics works out all eight
     forecast scores with their 90% ranges for the backtest's views of the
     results (backtester._model_views, which backtester._model_results runs
@@ -200,11 +201,26 @@ Notes:
       hour the backtest buys at on Mondays), buyable or not. A
       forecast never comes from a model that learned from its pair: a pair
       learns a month's model only when all its rows are before that month.
+    - Picking settings. For a kind with values to try
+      (config.MODEL_TUNING_GRIDS), _tune fits each choice on the rows of the
+      events that are not marked and scores it on the marked ones: they are
+      dealt into config.MODEL_TUNING_FOLDS parts, and each part's forecasts
+      go through a last step fitted on the other parts
+      (_held_back_losses). config.MODEL_TUNING_RULE says which
+      choice is taken, and each month's model and final model then learns
+      from every event with it. When nothing can be picked the shipped
+      settings stand. What was picked (_Pick) is kept in the model's file, in
+      the forecasts file and in TrainingRun.picked.
     - Reuse. A month model's key is a SHA-256 of its kind, month, settings,
       seed, columns, training rows and outcomes, calibration split, library
       versions and file format, and, unless every row counts the same, of
       how its rows were weighted. The neural network's also holds each row's
-      event and vote, which decide where it stops. A later run trains a
+      event and vote, which decide where it stops. For a kind with settings
+      to pick it also holds what decides the pick (_TUNING_VERSION, the values
+      to try in their order, how many events are held back, scored in how many
+      parts and picked by which rule, which rows are held back and the k of
+      the pairs outside them), never the settings picked, so a model that is
+      used again keeps the ones picked for it. A later run trains a
       month again only when its key changed (or its file is missing), and
       then scores all its hours again; otherwise it scores only the hours
       with no forecast yet, or whose values changed. A final model is reused
@@ -1090,9 +1106,9 @@ def row_draw(ticker_a: str, ticker_b: str, ts: int) -> float:
     The draw depends only on the row (its two tickers and its hour), never
     on its pair's other rows, so a pair gives rows in proportion to its
     hours, and the same database gives the same rows on every run. It is
-    the first 8 bytes of the BLAKE2b hash of "<ticker A>\\0<ticker B>\\0<hour>"
-    (UTF-8, the hour as whole Unix seconds), read as a big-endian whole
-    number and divided by 2^64.
+    the 8-byte BLAKE2b hash of "<ticker A>\\0<ticker B>\\0<hour>" (UTF-8, the
+    hour as whole Unix seconds), read as a big-endian whole number and
+    divided by 2^64.
 
     Args:
         ticker_a (str): Contract A's ticker (the earlier stated deadline).

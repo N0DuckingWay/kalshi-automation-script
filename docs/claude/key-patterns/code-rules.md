@@ -272,7 +272,7 @@ The same idea sets the other limits on imports:
 - **`defaults_server` imports only `config` and `run_lock`** from the project. It starts a run as a separate process and never loads trading code itself.
 - **`data_pull` loads no module that trades, sizes or backtests**, and nothing imports it. The scheduler starts it as a separate process.
 - **Only `live_dashboard` may import `live_portfolio`,** which reads the account for the Portfolio tab. `tests/test_live_dashboard.py::TestIsolation` checks it.
-- **No live trading module imports `treasury`, `depth_model` or `model_lab`.** Treasury rates are for reports only, the depth model makes up order books, and `model_lab` trains models for minutes at a time.
+- **No live trading module imports `treasury`, `depth_model` or `model_lab`.** Treasury rates are for reports only, the depth model makes up order books, and `model_lab` trains models, which can take up to about an hour (an estimate).
 - **No live trading module imports `backtester`, `backtest` or `dashboard`, or names a spread-band or tier-floor constant or helper.** Live code reads those settings only from the run's `LiveSettings`, so one part of a run can never use a different rule from another. Only `config`, `backtester`, `backtest`, `dashboard`, `live_portfolio`, `live_dashboard`, `eda`, `model_page` and `new_models` are exempt. `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_live_path_reads_toggles_only_through_live_settings` checks every other module, `model_lab` and `pair_features` included; it cannot see a value typed as a number, which the constants rule covers.
 
 The full import order is in [the dependencies page](../module-map/dependencies.md).

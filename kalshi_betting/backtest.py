@@ -1217,7 +1217,8 @@ def _train_models(*, database: str) -> model_lab.TrainingRun | str:
         names += ", and the four averaged"
     logging.info(
         "Training the %d models (%s) on %s (%s) into %s, in a separate process: on an empty "
-        "models folder this took about 8 minutes for about 3,200 pairs, and a later run "
+        "models folder this takes roughly half an hour to an hour for about 3,600 pairs (an "
+        "estimate), and a later run "
         "trains again only the month models whose data or settings changed and the four "
         "final models whenever the database's last day of data moved or the saved forecasts do "
         "not match their checksum (about 1 minute when nothing changed); --no-models skips it; progress in %s",
@@ -2784,8 +2785,9 @@ def _build_parser() -> argparse.ArgumentParser:
              "replays of them. By default every full run trains them after the pair "
              "database's rebuild and before the backtest, in a separate process, into the "
              f"models folder ({config.MODELS_DIRNAME}/ in the repo root), with progress in "
-             f"{config.MODEL_LAB_LOG_FILENAME}: on an empty models folder this took about 8 "
-             "minutes for about 3,200 pairs, and a later run trains again only the month "
+             f"{config.MODEL_LAB_LOG_FILENAME}: on an empty models folder this takes roughly "
+             "half an hour to an hour for about 3,600 pairs (an estimate), and a later run "
+             "trains again only the month "
              "models whose data or settings changed and the four final models whenever the "
              "database's last day of data moved or the saved forecasts do not match their "
              "checksum (about 1 minute when nothing changed). A "

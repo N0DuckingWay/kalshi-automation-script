@@ -236,7 +236,7 @@ def test_importing_model_lab_loads_no_model_library():
 
 
 def test_row_draw_is_the_blake2b_rule():
-    """row_draw is the first 8 bytes of BLAKE2b of 'A\\0B\\0hour', big-endian, over 2^64."""
+    """row_draw is the 8-byte BLAKE2b hash of 'A\\0B\\0hour', big-endian, over 2^64."""
     digest = hashlib.blake2b(b"KX-A\x00KX-B\x001767225600", digest_size=8).digest()
     assert model_lab.row_draw("KX-A", "KX-B", 1_767_225_600) == (
         int.from_bytes(digest, "big") / 2 ** 64)

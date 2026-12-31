@@ -44,6 +44,10 @@ Notes:
       carries on with the months it had not finished, and changing only how
       purchases are scored needs no new training.
     - The random forest decides; the other three models are only reported.
+    - Every choice's models have their settings picked as the bot's training
+      picks them (model_lab._fit, config.MODEL_TUNING_GRIDS), for each month,
+      choice and seed on its own, so a choice's figures include that picking.
+      The random forest has no settings to pick.
 """
 import argparse
 import contextlib
@@ -90,8 +94,8 @@ START_CASH = 10_000.0
 # A pair whose rows add up to more than this many votes is counted in the log:
 # it stayed open well past contract A's stated deadline
 MANY_VOTES = 1.5
-# How many months are trained at once. Each needs up to about 1.6 GB of memory
-# and 4 processor cores
+# How many months are trained at once. Each may need 2 GiB of memory or more
+# (an estimate) and 4 processor cores
 WORKERS = 2
 
 # ── The choices ───────────────────────────────────────────────────────────────

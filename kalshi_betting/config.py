@@ -2032,8 +2032,9 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # be bought in that month, and for every pair's row at each day's 9am
 # Pacific checkpoint, with each row's facts beside it (its pair's outcome,
 # break-even price, event group and four asks). It also holds each month's
-# single k, each test pair's deadlines, categories and tags, and how each
-# month's model scored on the hours it learned from. Outside
+# single k, each test pair's deadlines, categories and tags, how each
+# month's model scored on the hours it learned from, and the settings picked
+# for each model with every choice's score, or why none was picked. Outside
 # model_lab's own training, its eight readers daily_forecasts, scored_rows,
 # pair_facts, yardstick_hours, forecasts_belong_to, settings_changed_since,
 # same_hours_differ and run_from_file are the only code that reads its tables;
@@ -2064,8 +2065,10 @@ MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 # every model a new key, and a live run in model mode refuses every file that
 # holds the old one, so change it only when a file can no longer be read as
 # before. A field its readers may ignore needs no new text: "row_weights",
-# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one, and
-# "changes", which it holds only when a change of MODEL_CHANGES is on, another.
+# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one;
+# "changes", which it holds only when a change of MODEL_CHANGES is on, is
+# another; and "picked", the settings picked for the model with every choice's
+# score, or why none was, which a file of any of the four kinds holds, a third.
 # Nor does a model built from model_wrappers.py: each part there carries a
 # version of its own, and loading refuses a different one
 MODEL_FILE_FORMAT = "model-file-v1"
@@ -2462,7 +2465,7 @@ MODEL_TUNING_FOLDS = 5
 # closest to the price. Each pick records what the other rule would have taken
 MODEL_TUNING_RULE = "best"
 MODEL_TUNING_RULES = ("best", "one_standard_error")
-# The network's choice that keeps its own stop on held-back events
+# The network's choice that keeps its own stop, on events it keeps back itself
 MODEL_TUNING_EVENT_STOP = "event_stop"
 # What is tried for each kind: setting -> values. A kind's candidates are every
 # combination, the first setting changing slowest. The order decides only between
@@ -2485,9 +2488,12 @@ MODEL_TUNING_GRIDS: dict[str, dict[str, tuple]] = {
 # that could give that kind another model or other scores. Its models are then
 # trained again and no other kind's are. Code that only runs with a switch of
 # MODEL_CHANGES on has a version word of its own in model_lab.py, to change
-# instead. tests/test_training_versions.py fails when the training code changes
-# and neither was raised. 1 is where every kind starts and is left out of a
-# model's key (model_lab._model_key). Each kind is spelled out: a loop over
+# instead, and so has the code that picks settings (_TUNING_VERSION). A change
+# to model_wrappers.EventStopNetwork raises the neural network's number here as
+# well as _SIZED_VERSION. tests/test_training_versions.py fails when the
+# training code changes and what it asks for was not raised. 1 is where every
+# kind starts and is left out of a model's key (model_lab._model_key). Each
+# kind is spelled out: a loop over
 # MODEL_KINDS here would make every saved backtest look like another version's
 # (backtest._config_closure counts a loop's variable as a setting)
 MODEL_TRAINING_VERSIONS: dict[str, int] = {

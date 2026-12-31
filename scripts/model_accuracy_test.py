@@ -65,6 +65,9 @@ Notes:
       whether it passed.
     - A yes can only come from the shared purchases. What a model would have
       bought itself can turn a yes into a no, never the other way round.
+    - Only Today picks its models' settings, as the bot's training does
+      (model_lab._fit, config.MODEL_TUNING_GRIDS). Every other version is
+      built on the plain one, whose lists of settings to pick are empty.
 """
 import argparse
 import contextlib
@@ -121,7 +124,8 @@ MIN_BLEND_EVENTS = 30
 # about how many new events that takes
 NEW_PURCHASES = 75
 NEW_EVENTS = 150
-# How many months are trained at once, each with up to about 1.6 GB of memory
+# How many months are trained at once. Each may need 2 GiB of memory or more
+# (an estimate)
 WORKERS = 2
 
 # ── The versions ──────────────────────────────────────────────────────────────
