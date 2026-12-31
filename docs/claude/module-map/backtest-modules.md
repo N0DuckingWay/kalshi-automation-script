@@ -252,6 +252,8 @@ Rules on other pages: [writing the database](../known-gotchas/pair-data-and-mode
 
 Classes a trained model needs that scikit-learn and XGBoost lack, such as `EventStopNetwork` (the neural network), `ReshapedInputs`, `PriceStart`, `EveryEvent` and `EqualAverage`. A saved model file names its classes here.
 
+The file of a single-contract model holds a `PairFromContracts`. It takes a pair's row, as every other model does, asks the model inside it about each of the two contracts, and works out the chance that the pair pays (`pair_chance`). `OwnPriceStart` holds the model inside close to its contract's own price, and `ContractInputs` is that model's first step.
+
 - **Put a class a saved model needs here, never in `model_lab.py`.** A live run that opens the file loads this module and must not load the training code.
 - **Raise a class's `VERSION` when a saved one would forecast differently.** Raise the version word of every switch that uses it as well. For `EventStopNetwork`, also raise the neural network's number in `config.MODEL_TRAINING_VERSIONS`. See [After you change the training code](../known-gotchas/pair-data-and-models.md#after-you-change-the-training-code).
 - **Import it only inside a function.** It loads scikit-learn at its top.

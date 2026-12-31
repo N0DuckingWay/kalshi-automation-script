@@ -37,7 +37,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from kalshi_betting import config
+from kalshi_betting import backtester, config
 from kalshi_betting.backtester import ModelResults, ModelView, model_results_problems
 
 from . import model_results_fixture as fx
@@ -51,15 +51,31 @@ class TestTheConstants:
 
     def test_the_kinds_and_their_names_agree(self):
         assert config.MODEL_KINDS == ("logit", "random_forest", "xgboost", "neural_network")
-        # A file can hold one more: the average of the four, whatever its switch says
-        assert config.MODEL_FILE_KINDS == (*config.MODEL_KINDS, "equal_average")
-        assert config.MODEL_NAMES == {"logit": "Logit", "random_forest": "Random forest",
-                                      "xgboost": "XGBoost", "neural_network": "Neural network",
-                                      "equal_average": "Equal average"}
+        assert config.MODEL_CONTRACT_KINDS == (
+            "contract_logit", "contract_random_forest", "contract_xgboost",
+            "contract_neural_network")
+        # A file can also hold the average of the four, or a model of single contracts,
+        # whichever of them a run makes
+        assert config.MODEL_FILE_KINDS == (
+            *config.MODEL_KINDS, "equal_average", *config.MODEL_CONTRACT_BASE)
+        assert config.MODEL_NAMES == {
+            "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
+            "neural_network": "Neural network", "equal_average": "Equal average",
+            "contract_logit": "Logit (single)", "contract_random_forest": "Random forest (single)",
+            "contract_xgboost": "XGBoost (single)",
+            "contract_neural_network": "Neural network (single)"}
         # Every kind has a name, given in the kinds' own order, and no two
         # kinds share one (a view keys its columns by these names)
         assert tuple(config.MODEL_NAMES) == config.MODEL_FILE_KINDS
         assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_FILE_KINDS)
+
+    def test_a_single_contract_kind_uses_the_settings_of_its_pair_kind(self, monkeypatch):
+        # A saved one is still such a kind when no run trains it
+        monkeypatch.setattr(config, "MODEL_CONTRACT_KINDS", ())
+        assert [config.model_family(kind) for kind in config.MODEL_FILE_KINDS] == [
+            *config.MODEL_KINDS, "equal_average", *config.MODEL_KINDS]
+        assert [kind for kind in config.MODEL_FILE_KINDS if config.is_contract_kind(kind)] == [
+            *config.MODEL_CONTRACT_BASE]
 
     def test_fewer_tenths_pass_while_their_rows_are_fewer_than_the_slices(self):
         # Seven hours make at most seven slices of one hour each
@@ -103,6 +119,23 @@ class TestTheFixture:
             # Switched on, it may say why it is missing
             results.not_trained["equal_average"] = "It needs all four models."
             assert model_results_problems(results) == []
+
+    def test_a_run_lists_every_single_contract_kind_it_was_asked_for_or_none(self, monkeypatch):
+        results = fx.model_results(trained=config.MODEL_FILE_KINDS)
+        assert model_results_problems(results) == []
+        assert [kind for kind, *_ in results.final_models] == list(config.MODEL_FILE_KINDS)
+        # One of them trained: the other three say why they were not
+        results = fx.model_results(trained=(*_FIVE, "contract_xgboost"))
+        assert model_results_problems(results) == [] and list(results.not_trained) == [
+            "contract_logit", "contract_random_forest", "contract_neural_network"]
+        # None asked for: none is trained or explained
+        results = fx.model_results()
+        assert not results.not_trained and model_results_problems(results) == []
+        # A run is asked only for the ones config.py lists, so the others are not missed
+        monkeypatch.setattr(backtester, "MODEL_CONTRACT_KINDS", ("contract_logit",
+                                                                 "contract_xgboost"))
+        results.not_trained.update(contract_logit="It failed.", contract_xgboost="It failed.")
+        assert model_results_problems(results) == []
 
     def test_a_saved_average_that_is_off_is_a_kind_with_no_reason(self):
         results = fx.model_results(saved="model")
@@ -421,7 +454,7 @@ class _UnequalUnreadably:
 
 
 # The four kinds and their average
-_FIVE = config.MODEL_FILE_KINDS
+_FIVE = (*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND)
 # One case per rule of model_results_problems: (fixture arguments, the change
 # that breaks the rule, words the problem must name)
 _RULES = [
@@ -749,6 +782,12 @@ _RULES = [
     ({"trained": _FIVE}, lambda r: setattr(
         r, "final_models", (r.final_models[4], *r.final_models[:4])),
      "names 'logit' after 'equal_average', out of the model kinds' order"),
+    # The single-contract kinds: two of the four, explained or trained, leave two unsaid
+    ({}, lambda r: r.not_trained.update(contract_logit="It failed.", contract_xgboost="It failed."),
+     "the model kind 'contract_random_forest' is in neither final_models nor not_trained"),
+    ({"trained": config.MODEL_FILE_KINDS}, lambda r: setattr(
+        r, "final_models", r.final_models[:7]),
+     "the model kind 'contract_xgboost' is in neither final_models nor not_trained"),
     ({}, lambda r: setattr(r, "changes", ["price_start"]), "is not a tuple of names from"),
     ({}, lambda r: setattr(r, "changes", ("price_start", "luck")), "is not a tuple of names from"),
     ({}, lambda r: setattr(r, "changes", ("price_start",) * 2), "each at most once"),

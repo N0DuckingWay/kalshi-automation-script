@@ -66,8 +66,10 @@ class TestTerms:
         assert config.MODEL_FIXED_TOGGLES["tier_floors"] is False
         assert config.MODEL_FIXED_TOGGLES["sell_at"] is None
         assert config.MODEL_FIXED_TOGGLES["buy_min_days_to_close"] is None
-        for kind in config.MODEL_KINDS:
-            assert config.MODEL_NAMES[kind] in text["Model"]
+        for kind in config.MODEL_FILE_KINDS:
+            # "Logit" is also the start of "Logit (single)", which names another model
+            name = config.MODEL_NAMES[kind]
+            assert text["Model"].count(name) > text["Model"].count(f"{name} (single)"), name
 
     def test_per_category_k_comes_first_of_the_bar_s_terms_on_the_backtest_page(self):
         # The bar puts its Per-category k menu first, before Spread band; the

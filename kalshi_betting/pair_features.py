@@ -149,6 +149,11 @@ VOLATILITY_RATIO_COLUMNS = tuple(f"{name}_volatility_pct_{shorter}_of_{longer}"
 # reshaped (config.MODEL_RESHAPED_INPUTS): each is one fact, and none is ever huge
 KEPT_AS_STORED_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS,
                           *VOLATILITY_RATIO_COLUMNS, *event_types.EVENT_TYPE_COLUMNS)
+# Those of them that are facts about contract A, without their a_: what a
+# single-contract model reads as stored for the one contract it forecasts, where
+# each has an own_ in front (model_wrappers.OWN_PREFIX)
+CONTRACT_KEPT_AS_STORED_COLUMNS = tuple(
+    name.removeprefix("a_") for name in KEPT_AS_STORED_COLUMNS if name.startswith("a_"))
 
 # The shape every one-hot column name takes: lower-case letters, digits and
 # underscores, starting with a letter. It keeps a name safe to put in SQL

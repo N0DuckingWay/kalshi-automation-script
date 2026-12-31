@@ -1183,12 +1183,12 @@ TRADING_QUERY_MAX_BYTES = min(
 
 # Bytes the confirmation form adds when posted back, at its longest: the
 # fingerprint, nonce and token fields, in model mode the model's file name
-# (model_file, 59 bytes with its "&" for the longest kind's name), and the
+# (model_file, 68 bytes with its "&" for the longest kind's name), and the
 # longest action and attention box fields. The backtest page's filter bar
 # budgets with it (dashboard._sync_max_form_bytes), so a proposal it passes
 # the Trading tab still fits DEFAULTS_SERVER_MAX_REQUEST_BYTES when the
 # trading page posts it back; a test checks the sum against a real form.
-DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES = 277
+DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES = 286
 
 # Bytes the backtest page's filter bar leaves unused under the defaults
 # server's request limit (DEFAULTS_SERVER_MAX_REQUEST_BYTES) when it budgets
@@ -1825,7 +1825,8 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # the layout's one shape check). A model here forecasts the chance that a
 # time-series pair pays, from the pair database's columns. The backtester
 # binds its model constants by value:
-# for the results' layout, the eight below, MODEL_FILE_PATTERN, and
+# for the results' layout, those below (MODEL_CONTRACT_BASE only through
+# is_contract_kind), MODEL_FILE_PATTERN, and
 # MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_TRAINING_CHANGE_NAMES in the
 # "Model training" block; for the models' replays and scores,
 # MODEL_RULES_CHOICES and its two values (model mode's block), and
@@ -1835,7 +1836,7 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # backtest's code fingerprint: the next --dashboard-only then refuses the
 # saved sweep until a full backtest run saves a new one (or
 # --accept-changed-simulator is passed).
-# The four kinds of model, in the order every table and menu shows them: a
+# The four kinds of pair model, in the order every table and menu shows them: a
 # logistic regression ("logit"), a random forest, XGBoost (gradient-boosted
 # trees) and a small neural network. ModelResults names each kind by these
 # words in its final_models, not_trained and per-kind tables
@@ -1843,16 +1844,60 @@ MODEL_KINDS: tuple[str, ...] = ("logit", "random_forest", "xgboost", "neural_net
 # The fifth forecast MODEL_EQUAL_AVERAGE adds: the plain average of the four
 # kinds' chances. It is trained on nothing itself, so it is not in MODEL_KINDS
 MODEL_AVERAGE_KIND = "equal_average"
+# The single-contract kinds: the same four sorts of model, each forecasting the
+# chance that one contract settles YES. Asked about both contracts of a pair, it
+# gives the chance the pair pays (model_wrappers.PairFromContracts). A run's
+# results list every kind here, trained or with why not, or none of them
+# (backtester._model_kind_problems). Annotated, as MODEL_KINDS is: new_models
+# edits only annotated lists of kinds
+MODEL_CONTRACT_KINDS: tuple[str, ...] = (
+    "contract_logit", "contract_random_forest", "contract_xgboost", "contract_neural_network")
+# The kind whose settings, grid and training version each one uses
+MODEL_CONTRACT_BASE: dict[str, str] = {
+    "contract_logit": "logit", "contract_random_forest": "random_forest",
+    "contract_xgboost": "xgboost", "contract_neural_network": "neural_network"}
 # Every kind a model file, a saved choice of one or a run's results may name,
 # in the order every table and menu shows them. The average is here whether or
 # not it is switched on: a choice of it that was saved while it was on must
-# still be read once it is off, or every live run would stop
-MODEL_FILE_KINDS: tuple[str, ...] = (*MODEL_KINDS, MODEL_AVERAGE_KIND)
+# still be read once it is off, or every live run would stop. So is every
+# single-contract kind, whether or not a run trains it, for the same reason
+MODEL_FILE_KINDS: tuple[str, ...] = (*MODEL_KINDS, MODEL_AVERAGE_KIND, *MODEL_CONTRACT_BASE)
 # Each kind's name as a page shows it: the header of each trained kind's
 # column in a view (ModelView.columns)
 MODEL_NAMES: dict[str, str] = {
     "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
-    "neural_network": "Neural network", MODEL_AVERAGE_KIND: "Equal average"}
+    "neural_network": "Neural network", MODEL_AVERAGE_KIND: "Equal average",
+    "contract_logit": "Logit (single)", "contract_random_forest": "Random forest (single)",
+    "contract_xgboost": "XGBoost (single)",
+    "contract_neural_network": "Neural network (single)"}
+
+
+def model_family(kind: str) -> str:
+    """
+    Name the kind whose settings a kind uses: itself, or a single-contract kind's base.
+
+    Args:
+        kind (str): One of MODEL_FILE_KINDS.
+
+    Returns:
+        str: That kind, e.g. "xgboost" for "contract_xgboost".
+    """
+    return MODEL_CONTRACT_BASE.get(kind, kind)
+
+
+def is_contract_kind(kind: str) -> bool:
+    """
+    Say whether a kind is a single-contract kind, whatever kinds a run was asked for.
+
+    Args:
+        kind (str): One of MODEL_FILE_KINDS.
+
+    Returns:
+        bool: True for one of the four single-contract kinds.
+    """
+    return kind in MODEL_CONTRACT_BASE
+
+
 # The simple forecasts every model is compared with (backtester.ModelYardstick),
 # in table order, each with the name a page shows. Each is the chance that a
 # pair pays, worked out from the pair's gap (the later contract's middle price
@@ -2261,6 +2306,32 @@ MODEL_RESHAPED_COLUMNS: dict[str, str] = {
 # wider gap never raises it. They stand in for the limits in MODEL_SIZED_PARAMS,
 # which name the pair database's columns
 MODEL_RESHAPED_LIMITS: dict[str, int] = {"price_odds": 1, "gap_over_pace": -1}
+# The reshaped columns a single-contract model reads, each with what it holds (as
+# MODEL_RESHAPED_COLUMNS does for a pair model). "own_" means the one contract
+# forecast. Every name is written out, so no loop variable joins those above
+MODEL_CONTRACT_RESHAPED_COLUMNS: dict[str, str] = {
+    "own_price_odds": "The contract's mid price in log-odds; a missing YES bid counts as 1 cent",
+    "own_no_bid": "1 when nobody bids for the contract, else 0",
+    "own_width": "The contract's YES ask less its YES bid; with no bid, the whole ask",
+    "own_hours_left_log": "Hours to the contract's deadline, in log form",
+    "own_quote_age_log": "How many hours old the contract's quotes are, in log form",
+    "own_volume_1h_log": "Contracts traded in the last hour, in log form",
+    "own_volume_1d_log": "Contracts traded in the last day, in log form",
+    "own_volume_1w_log": "Contracts traded in the last 7 days, in log form",
+    "own_volume_1m_log": "Contracts traded in the last 30 days, in log form",
+    "own_open_interest_log": "Contracts held open, in log form",
+    "own_price_move_1h": "How far the contract's price moved, in log-odds, over the last hour",
+    "own_price_move_1d": "How far the contract's price moved, in log-odds, over the last day",
+    "own_price_move_1w": "How far the contract's price moved, in log-odds, over the last 7 days",
+    "own_price_move_longest": "How far the contract's price moved, in log-odds, over the longest "
+                              "time there are prices for, up to 30 days",
+    "own_longest_hours_log": "How many hours that longest time is, in log form; 0 when there is "
+                             "none",
+    "own_category_score": "How much more often past contracts of its category settled YES than "
+                          "their price said, less the same for all past contracts, each event "
+                          "counting once and drawn toward 0 when there are few; 0 for a category "
+                          "with no record",
+    "own_tag_score": "The same for its tags, averaged over the tags it has"}
 # Whether a training run adds a fifth forecast, "Equal average": the plain
 # average of the four kinds' chances. With True it is in the results, the
 # replays and the list of models that can be chosen, saved as one file that
@@ -2356,6 +2427,8 @@ MODEL_ACCURACY_TEST_DIR = PROJECT_ROOT / MODEL_ACCURACY_TEST_DIRNAME
 # it is tested too. With fewer, nothing is tested and no model is trained
 MODEL_MIN_TRAIN_PAIRS = 300
 MODEL_MIN_TRAIN_EVENTS = 100
+# The fewest settled contracts a single-contract model may learn from
+MODEL_MIN_TRAIN_CONTRACTS = 300
 # A one-hot column (one Kalshi category or tag on one contract) is an input
 # of a month's model only when the pairs it learns from carry it on at least
 # 5 event groups: a column found on one event's pairs alone would let the

@@ -218,18 +218,24 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Yes: the backtest replays a trained model, buying, adding to and selling "
      "down each time-series pair at the model's forecast that it pays, in place of "
      "k. While Yes, spread band 0-1, tier floors off, Skip if closing within off "
-     "and no selling are held, as model mode always trades, and so are the "
+     "and no selling are held, as model mode trades with Model rules at All "
+     "pairs, and so are the "
      "minimum price movement and the wait after a trade you saved; the size cap, "
      "Rebalance, Rebalance until and the exclusions stay yours to pick. Live runs "
-     "do not trade in model mode yet.",
+     "trade this way too, once a model is saved on the Trading tab.",
      "Shows how a model's own forecasts would have traded, beside the one-k "
      "scenarios.",
      _BACKTEST),
     ("Model",
-     "Which trained model Model based trading replays: Logit, Random forest, "
-     "XGBoost, Neural network, or the Equal average of all four when the "
-     "training run made one. Each was trained month by month, only on pairs "
-     "settled before the month it forecasts; the Models tab compares them.",
+     "Which trained model Model based trading replays, from those the training run "
+     "made. Logit, Random forest, XGBoost and Neural network are pair models: each "
+     "forecasts the chance that a whole pair pays. The Equal average is the average "
+     "of those four. Logit (single), Random forest (single), XGBoost (single) and "
+     "Neural network (single) are single-contract models: each forecasts the chance "
+     "that one contract settles YES, and the pair's chance is worked out from its "
+     "forecasts for both contracts. Each model was trained month by month, only on "
+     "pairs, or for a single-contract model on contracts, settled before the month "
+     "it forecasts; the Models tab compares them.",
      "Lets you compare the models' trading under the same settings.",
      _BACKTEST),
     ("Per-category k",

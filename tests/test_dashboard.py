@@ -16934,8 +16934,11 @@ class TestParkedChunks:
     takes), and once for the live setting "Model rules" it passes on, and
     once, with the scenario chunk files', for each chunk carrying its
     own row heads, once for the bar's "Weighting" menu with its glossary
-    term, and once for the script of the "Returns by contract weighting"
-    graph), each previous one in the fixture's "amended" notes), and
+    term, once for the script of the "Returns by contract weighting"
+    graph, and once for the names of the single-contract models, the form
+    budget the longest of them takes and what the "Model" menu's hover text
+    and two glossary terms say of models), each previous one in the
+    fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
     take the parking folder stops the build with the mkdir's own error."""
@@ -24064,7 +24067,7 @@ class TestMixedSelection:
         # longest kind's), its longest action and the attention box, each
         # joined by "&". The address's own fields come back as they were sent
         from . import test_defaults_server as _tds
-        longest_kind = max(config.MODEL_KINDS, key=len)
+        longest_kind = max(config.MODEL_FILE_KINDS, key=len)
         pin = _tds._write_model(kind=longest_kind)
         # Model mode's query, its fields in the trading page's own order
         values = {"category_k": "off", "model": pin.digest, "tier_floors": "off",
@@ -24093,7 +24096,7 @@ class TestMixedSelection:
         # The model-mode form, with the longest kind's file name, is the longest
         assert dict(extra)["model_file"] == pin.file
         assert len(pin.file) == max(len(f"{kind}-20261218T113949Z-1a2b3c4d.joblib")
-                                    for kind in config.MODEL_KINDS)
+                                    for kind in config.MODEL_FILE_KINDS)
         assert longest == config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES
 
     @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
@@ -24415,7 +24418,7 @@ class TestMixedSelection:
         from . import test_defaults_server as _tds
         max_query = config.TRADING_QUERY_MAX_BYTES
         max_form = dashboard._sync_max_form_bytes()
-        pin = _tds._write_model(kind=max(config.MODEL_KINDS, key=len))
+        pin = _tds._write_model(kind=max(config.MODEL_FILE_KINDS, key=len))
         fixed_k = [("tier_floors", "off"), ("spread_min", "0"), ("spread_max", "0.5"),
                    ("k", "0.8"), ("size_cap", "0.1")]
         model = [("category_k", "off"), ("model", pin.digest), ("tier_floors", "off"),
@@ -27488,14 +27491,15 @@ class TestModelBarMenu:
         assert html.escape(data["text"]["model_from"].format(month=data["model_first"])) in page
 
     def test_the_average_is_listed_last(self, monkeypatch, tmp_path):
+        trained = (*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND)
         page = _cl_page(monkeypatch, tmp_path, _md_offering(
-            kinds=("equal_average", "logit"), trained=config.MODEL_FILE_KINDS))
+            kinds=("equal_average", "logit"), trained=trained))
         _, _, kinds = _md_menu(page)
         assert kinds == ('<option value="logit" selected>Logit</option>'
                          '<option value="equal_average">Equal average</option>')
         data = TestFilterPage._data(page)
         assert data["model_kinds"] == list(data["grid_model"]) == ["logit", "equal_average"]
-        assert list(data["model_digest"]) == list(config.MODEL_FILE_KINDS)
+        assert list(data["model_digest"]) == list(trained)
 
     def test_the_saved_model_is_chosen(self, monkeypatch, tmp_path):
         # Saved in model mode with XGBoost (the fixture's saved kind)

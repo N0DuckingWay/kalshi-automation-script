@@ -322,6 +322,12 @@ _AVERAGE_VERSION = "equal-average-1"
 # (config.MODEL_TUNING_GRIDS): change it whenever the code that picks (_tune)
 # could take others from the same rows
 _TUNING_VERSION = "tuning-1"
+# For the key of a single-contract model, one word for each part of its own
+# (model_wrappers' OwnPriceStart, ContractInputs and PairFromContracts): change
+# it whenever that part would give other values from the same rows
+_OWN_PRICE_START_VERSION = "own-price-start-1"
+_CONTRACT_RESHAPED_VERSION = "contract-reshaped-1"
+_PAIR_FROM_CONTRACTS_VERSION = "pair-from-contracts-1"
 _LIMITS_COUNT_WEIGHT = ("logit", "xgboost")
 # The start of scikit-learn's warning that the frozen model takes no weights.
 # It has already learned, so only the calibration needs them
@@ -960,10 +966,11 @@ def kinds_asked_for() -> tuple[str, ...]:
     The backtester lists the reason under each when the whole training failed.
 
     Returns:
-        tuple[str, ...]: config.MODEL_FILE_KINDS while
-            config.MODEL_EQUAL_AVERAGE is on, else config.MODEL_KINDS.
+        tuple[str, ...]: config.MODEL_KINDS, then config.MODEL_AVERAGE_KIND
+            while config.MODEL_EQUAL_AVERAGE is on.
     """
-    return config.MODEL_FILE_KINDS if config.MODEL_EQUAL_AVERAGE else config.MODEL_KINDS
+    average = (config.MODEL_AVERAGE_KIND,) if config.MODEL_EQUAL_AVERAGE else ()
+    return (*config.MODEL_KINDS, *average)
 
 
 def _constants_now() -> _Constants:
@@ -6192,8 +6199,8 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         if not months:
             return _empty_run(db, out_dir, trained_at, started,
                               {kind: _not_trained_reason(kind, why_none)
-                               for kind in (config.MODEL_FILE_KINDS if constants.equal_average
-                                            else config.MODEL_KINDS)})
+                               for kind in ((*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND)
+                                            if constants.equal_average else config.MODEL_KINDS)})
         out_dir.mkdir(parents=True, exist_ok=True)
         # One training run at a time writes the folder, from here to the manifest
         held.enter_context(_models_folder_lock(out_dir))
@@ -6879,9 +6886,11 @@ def _show_pins() -> int:
     each kind's files, newest first, with config.check_model_pin until one
     passes. That one is printed as a ready main.py argument,
     --model='<config.model_pin_to_json's object as JSON>'. A kind with no
-    file that passes is named, with what is wrong with its newest file. A
-    last line says that such an argument trades real money in a production
-    run, and how to try it with no orders.
+    file that passes is named, with what is wrong with its newest file, but
+    for the average and the single-contract kinds when the manifest lists no
+    file of theirs: not every run makes one. A last line says that such an
+    argument trades real money in a production run, and how to try it with
+    no orders.
 
     Returns:
         int: 0 when at least one kind has a file that passes, else 1.
@@ -6894,8 +6903,8 @@ def _show_pins() -> int:
     for kind in config.MODEL_FILE_KINDS:
         name = config.MODEL_NAMES[kind]
         listed = [entry for entry in entries if entry.kind == kind]
-        if not listed and kind == config.MODEL_AVERAGE_KIND:
-            # Never switched on here: there is nothing to say of it
+        if not listed and (kind == config.MODEL_AVERAGE_KIND or config.is_contract_kind(kind)):
+            # Not every run is asked for one, so none is nothing to report
             continue
         if not listed:
             print(f"{name}: none (the manifest lists no {name} model file)")

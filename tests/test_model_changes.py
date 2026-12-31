@@ -1641,7 +1641,7 @@ def test_every_change_at_once_trains_every_kind(together_run):
     import joblib
     folder, log = together_run
     finals = _finals(folder)
-    assert {kind for kind, *_ in finals} == set(config.MODEL_FILE_KINDS)
+    assert {kind for kind, *_ in finals} == {*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND}
     for kind, file, _ in finals:
         held = joblib.load(folder / file)
         # What the four learned with; averaging them is the average's own

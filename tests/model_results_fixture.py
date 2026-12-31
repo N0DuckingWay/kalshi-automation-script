@@ -274,7 +274,9 @@ BETS = (
 
 # Which of BETS (by position) each column does not trade, and the size it
 # trades the rest at (contracts = round(Bet.contracts x size)); "saved" is
-# the saved settings' own column, which skips the two pairs under its band
+# the saved settings' own column, which skips the two pairs under its band.
+# A single-contract kind trades as the kind whose settings it uses does
+# (config.model_family), at the same edge
 COLUMN_SKIPS = {"logit": {2, 7}, "random_forest": {4, 10}, "xgboost": {1, 8},
                 "neural_network": {5, 9, 11}, "saved": {0, 6}, "equal_average": {4, 10}}
 COLUMN_SIZES = {"logit": 1.0, "random_forest": 1.3, "xgboost": 1.6, "neural_network": 0.7,
@@ -348,12 +350,13 @@ def forecast(bet: Bet, kind: str) -> float:
 
     Args:
         bet (Bet): The pair.
-        kind (str): The model kind (a key of MODEL_EDGES).
+        kind (str): The model kind; a single-contract kind has the edge of
+            the kind whose settings it uses.
 
     Returns:
         float: The chance the pair pays, from 0 to 1, rounded to 4 decimals.
     """
-    return round(bet.yes_ask_a + bet.no_ask_b + MODEL_EDGES[kind], 4)
+    return round(bet.yes_ask_a + bet.no_ask_b + MODEL_EDGES[config.model_family(kind)], 4)
 
 
 def model_k(bet: Bet, kind: str) -> float:
@@ -454,8 +457,9 @@ def _replay(column: str, start: date, kept: dict, saved: str | None,
         tuple[backtester.SweepPoint, int]: The replay, and how many trades
             the exclusions dropped from it.
     """
+    family = config.model_family(column)
     bets = [bet for number, bet in enumerate(BETS)
-            if number not in COLUMN_SKIPS[column] and bet.entry >= start
+            if number not in COLUMN_SKIPS[family] and bet.entry >= start
             and (own_band is None
                  or own_band[0] <= round(bet.yes_ask_b - bet.yes_ask_a, 4) <= own_band[1])]
     kept_bets = [bet for bet in bets if bet.category not in kept["exclude_categories"]]
@@ -468,7 +472,7 @@ def _replay(column: str, start: date, kept: dict, saved: str | None,
             k_of_trade = RUN_K
         else:
             k_of_trade = model_k(bet, column)
-        trades.append(_trade(bet, COLUMN_SIZES[column],
+        trades.append(_trade(bet, COLUMN_SIZES[family],
                              kalshi_category=bet.category if per_category else None,
                              interval_discount=k_of_trade))
     # The one definition of a daily equity curve, run to the last day of data
@@ -503,7 +507,7 @@ def _rules_replays(trained: tuple[str, ...], saved: str | None, kept: dict
     Build every trained kind's replay under the saved settings' own rules, or say why there is none.
 
     Args:
-        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
         saved (str | None): The saved choice.
         kept (dict): The kept settings.
 
@@ -549,8 +553,9 @@ def _cap_replay(kind: str, cap: float, choice: tuple[str, bool, int | None], kep
         backtester.SweepPoint: The replay.
     """
     key, rebalance, until = choice
-    bets = [bet for number, bet in enumerate(BETS) if number not in COLUMN_SKIPS[kind]]
-    size = COLUMN_SIZES[kind] * (cap / 0.1) * CAP_REPLAY_CHOICE_SIZES[key]
+    family = config.model_family(kind)
+    bets = [bet for number, bet in enumerate(BETS) if number not in COLUMN_SKIPS[family]]
+    size = COLUMN_SIZES[family] * (cap / 0.1) * CAP_REPLAY_CHOICE_SIZES[key]
     trades = [_trade(bet, size, kalshi_category=None, interval_discount=model_k(bet, kind))
               for bet in sorted((*bets, *CAP_ONLY_BETS), key=lambda bet: bet.entry)]
     # The one definition of a daily equity curve, over the run's own dates
@@ -581,7 +586,7 @@ def _cap_replays(trained: tuple[str, ...], kept: dict
     Build every trained kind's Backtest tab model replays, at each cap and rebalancing choice.
 
     Args:
-        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
         kept (dict): The kept settings.
 
     Returns:
@@ -762,7 +767,7 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
     Build every row set's view for each tested month, sharing each month's replays.
 
     Args:
-        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
         saved (str | None): The saved choice.
         saved_name (str | None): The saved settings' column name, when they have one.
         kept (dict): The kept settings.
@@ -808,10 +813,11 @@ def _slot(kind: str) -> int:
 
     Returns:
         int: Its place in config.MODEL_KINDS; the average reads Random
-            forest's figures.
+            forest's figures, and a single-contract kind those of the kind
+            whose settings it uses.
     """
     return config.MODEL_KINDS.index("random_forest" if kind == config.MODEL_AVERAGE_KIND
-                                    else kind)
+                                    else config.model_family(kind))
 
 
 def _entry_check(slot: int) -> dict:
@@ -1033,7 +1039,8 @@ def _comparison(forecasts: tuple[str, ...], rows: int, events: int, left_out: in
     price = _YARDSTICK_BASES["price"]
     scores = {}
     for name in forecasts:
-        loss, brier, ratio, gap = _YARDSTICK_BASES[name]
+        # A single-contract kind scores as the kind whose settings it uses
+        loss, brier, ratio, gap = _YARDSTICK_BASES[config.model_family(name)]
         against = {}
         for score, value, base, width in (("log_loss", loss, price[0], 0.03),
                                           ("brier_score", brier, price[1], 0.01),
@@ -1115,7 +1122,9 @@ def model_results(*, saved: str | None = "band",
             rule) or None (nothing saved).
         trained (tuple[str, ...]): The kinds that were trained, any of
             config.MODEL_FILE_KINDS in any order; the rest of the four go to
-            not_trained with a reason. () trains nothing: no views and no
+            not_trained with a reason, and so do the rest of the
+            single-contract kinds when one of them is trained (a run lists
+            all of those or none). () trains nothing: no views and no
             tested month.
         cap_replays (bool): Whether the Backtest tab's model replays
             (cap_replays and held_rebalance) are filled: True (default)
@@ -1136,6 +1145,8 @@ def model_results(*, saved: str | None = "band",
     if unknown:
         raise ValueError(f"not model kinds: {unknown}")
     kinds = tuple(kind for kind in config.MODEL_FILE_KINDS if kind in trained)
+    asked = (*config.MODEL_KINDS, *(
+        config.MODEL_CONTRACT_KINDS if any(map(config.is_contract_kind, kinds)) else ()))
     saved_name = {"band": BAND_NAME, "category_k": CATEGORY_K_NAME}.get(saved)
     kept = _kept_settings(saved)
     views = _views(kinds, saved, saved_name, kept)
@@ -1170,7 +1181,7 @@ def model_results(*, saved: str | None = "band",
         final_models=tuple(_final_model(kind) for kind in kinds),
         not_trained={kind: (f"The {config.MODEL_NAMES[kind]} model was not trained: its "
                             f"library could not be loaded.")
-                     for kind in config.MODEL_KINDS if kind not in kinds},
+                     for kind in asked if kind not in kinds},
         cap_replays=_cap_replays(kinds, kept) if filled else None,
         held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
                         else None),

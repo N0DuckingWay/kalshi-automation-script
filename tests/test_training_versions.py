@@ -15,7 +15,7 @@ Purpose:
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live and model_wrappers, whose
-    source code is read from disk, the list of columns kept as stored in
+    source code is read from disk, the two lists of columns kept as stored in
     its pair_features, and the made-up pair database of
     tests/model_lab_fixture.py with the small settings of
     tests/test_model_lab.py. tests/training_code.json holds the code and the
@@ -58,7 +58,10 @@ _IN_USE = {"_PRICE_START_VERSION": config.MODEL_PRICE_START,
            "_ALL_EVENTS_VERSION": config.MODEL_CALIBRATION == "all_events",
            "_SIZED_VERSION": config.MODEL_SIZED_TO_EVENTS,
            "_RESHAPED_VERSION": config.MODEL_RESHAPED_INPUTS,
-           "_AVERAGE_VERSION": config.MODEL_EQUAL_AVERAGE}
+           "_AVERAGE_VERSION": config.MODEL_EQUAL_AVERAGE,
+           # The parts of a single-contract model. No run trains one, so no key holds these
+           "_OWN_PRICE_START_VERSION": False, "_CONTRACT_RESHAPED_VERSION": False,
+           "_PAIR_FROM_CONTRACTS_VERSION": False}
 _WORDS = tuple(_IN_USE)
 _ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_WORDS)
 # The code outside model_wrappers.py that a model, or a score kept with it, comes from, and
@@ -81,6 +84,7 @@ _TRAINING_CODE = {
     "model_lab._reshaped_names": ("_RESHAPED_VERSION",),
     # The names themselves, in order (_trees): what a reshaped model reads beside the columns made
     "pair_features.KEPT_AS_STORED_COLUMNS": ("_RESHAPED_VERSION",),
+    "pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS": ("_CONTRACT_RESHAPED_VERSION",),
     "model_lab._final_average": ("_AVERAGE_VERSION",)}
 # What that code uses of its own module and is left out of the record, with why a change to it
 # needs no version
@@ -109,18 +113,22 @@ _WRAPPERS = {"PriceStart": ("_PRICE_START_VERSION",), "OffsetLogit": ("_PRICE_ST
              "EveryEvent": ("_ALL_EVENTS_VERSION",),
              "EventStopNetwork": ("MODEL_TRAINING_VERSIONS[neural_network]", "_SIZED_VERSION"),
              "ReshapedInputs": ("_RESHAPED_VERSION",), "EqualAverage": ("_AVERAGE_VERSION",),
-             "plain_average": ("_AVERAGE_VERSION",)}
+             "plain_average": ("_AVERAGE_VERSION",),
+             "OwnPriceStart": ("_OWN_PRICE_START_VERSION",),
+             "ContractInputs": ("_CONTRACT_RESHAPED_VERSION",),
+             "PairFromContracts": ("_PAIR_FROM_CONTRACTS_VERSION",)}
 
 
 # ── Reading the code ──────────────────────────────────────────────────────────
 
 def _trees() -> dict[str, ast.Module]:
-    """The parsed code of the three modules, docstrings left out, and the list of columns kept as stored."""
+    """The parsed code of the three modules, docstrings left out, and the lists of columns kept as stored."""
     trees = {name: backtest._without_docstrings(ast.parse(
         (_PACKAGE / f"{name}.py").read_text(encoding="utf-8")))
         for name in ("model_lab", "model_live", "model_wrappers")}
-    # pair_features.py puts this list together from others, so it is taken with every name written out
-    names = f"KEPT_AS_STORED_COLUMNS = {pair_features.KEPT_AS_STORED_COLUMNS!r}"
+    # pair_features.py puts these lists together from others, so each is taken with every name written out
+    names = "\n".join(f"{name} = {getattr(pair_features, name)!r}" for name in (
+        "KEPT_AS_STORED_COLUMNS", "CONTRACT_KEPT_AS_STORED_COLUMNS"))
     return {**trees, "pair_features": ast.parse(names)}
 
 
@@ -294,7 +302,8 @@ def test_a_change_to_any_piece_asks_for_its_own_version(piece):
     asked = wrappers.get(piece) or _settled_by(piece)
     (problem,) = _to_raise(record, trees, versions)
     assert problem.startswith(f"{piece} changed: raise ")
-    assert all(name in problem for name in asked)
+    # With the space before it: _PRICE_START_VERSION also ends _OWN_PRICE_START_VERSION
+    assert all(f" {name}" in problem for name in asked)
     raised = {name: now + 1 if isinstance(now, int) else f"{now[:-1]}9"
               for name, now in versions.items()}
     others = {name: raised[name] for name in versions if name not in asked}
@@ -322,14 +331,15 @@ def test_a_helper_moved_out_of_the_training_code_is_noticed(moved):
     assert _helpers(trees) - _helpers(_trees()) == {"model_lab._moved"}
 
 
-def test_another_list_of_columns_kept_as_stored_asks_for_the_reshaped_word(monkeypatch):
+@pytest.mark.parametrize("name, word", [
+    ("KEPT_AS_STORED_COLUMNS", "_RESHAPED_VERSION"),
+    ("CONTRACT_KEPT_AS_STORED_COLUMNS", "_CONTRACT_RESHAPED_VERSION")])
+def test_another_list_of_columns_kept_as_stored_asks_for_its_reshaped_word(monkeypatch, name, word):
     """A reshaped model reads its columns in another order then, and its key is the same."""
     record = _record_now()
-    monkeypatch.setattr(pair_features, "KEPT_AS_STORED_COLUMNS",
-                        pair_features.KEPT_AS_STORED_COLUMNS[::-1])
+    monkeypatch.setattr(pair_features, name, getattr(pair_features, name)[::-1])
     (problem,) = _to_raise(record, _trees(), _versions())
-    assert problem.startswith("pair_features.KEPT_AS_STORED_COLUMNS changed: raise ")
-    assert "_RESHAPED_VERSION" in problem
+    assert problem.startswith(f"pair_features.{name} changed: raise the one it alters of {word}.")
 
 
 def test_comments_docstrings_and_layout_do_not_count():

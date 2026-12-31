@@ -266,7 +266,9 @@ def pages(tmp_path_factory):
             folder / "missing.html",
             fx.model_results(saved="model", trained=("logit", "random_forest"))),
         "empty": _build(folder / "empty.html", fx.model_results(saved="band", trained=())),
-        "five": _build(folder / "five.html",
+        "five": _build(folder / "five.html", fx.model_results(
+            saved="band", trained=(*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND))),
+        "nine": _build(folder / "nine.html",
                        fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)),
     }
 
@@ -839,6 +841,18 @@ class TestCharts:
         by_name = {t["name"]: t["line"] for t in traces}
         assert list(by_name) == ["Logit", "Random forest", "XGBoost (saved)", "Neural network"]
         assert by_name["XGBoost (saved)"] == {"color": "#009E73", "dash": "solid", "width": 2}
+
+    @pytest.mark.parametrize("chart", ["chart-account-2026-09-01", "chart-profit-2026-09-01",
+                                       "chart-calibration"])
+    def test_no_two_models_have_the_same_line(self, pages, chart):
+        """A single-contract model has its pair model's colour; only its dots tell them apart."""
+        traces, _ = _figure(pages["nine"], chart)
+        lines = {trace["name"]: (trace["line"]["color"], trace["line"]["dash"]) for trace in traces}
+        assert set(config.MODEL_NAMES.values()) < set(lines)
+        assert len(set(lines.values())) == len(lines) == 10
+        for kind, pair_kind in config.MODEL_CONTRACT_BASE.items():
+            color, dash = lines[config.MODEL_NAMES[pair_kind]]
+            assert dash == "solid" and lines[config.MODEL_NAMES[kind]] == (color, "dot")
 
     def test_the_account_chart_draws_the_replays_account_value_day_by_day(self, pages):
         results = fx.model_results(saved="band")
@@ -1969,14 +1983,12 @@ class TestLowerSections:
                 for table in _tables(block.html):
                     assert [cell.parts[0] for cell in table[0]][5] == "Equal average"
         assert model_page._column_style("Equal average") == ("#D55E00", "solid")
-        assert len(set(model_page._KIND_COLORS.values())) == len(model_page._KIND_COLORS)
-        assert set(model_page._KIND_COLORS) == set(config.MODEL_FILE_KINDS)
         for block in _month_views(page).values():
             assert _tables(block.html)[0][0][-1].parts[0] == "Equal average"
         # It has no heaviest columns of its own, and says so
         assert "Equal average" in _section(page, "inputs")
-        assert [row[0].text for row in _tables(_section(page, "notes"))[0][1:]] == list(
-            config.MODEL_NAMES.values())
+        assert [row[0].text for row in _tables(_section(page, "notes"))[0][1:]] == [
+            "Logit", "Random forest", "XGBoost", "Neural network", "Equal average"]
 
     def test_an_average_that_is_off_is_not_mentioned(self, pages):
         for name in ("band", "two", "empty"):

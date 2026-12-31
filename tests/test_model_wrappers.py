@@ -9,10 +9,15 @@ Purpose:
     forecast away from Kalshi's own price only as far as past events support,
     the neural network that stops learning on whole events, and the step that
     turns the pair database's columns into ones that are easier to learn from.
+    And the parts a single-contract model has of its own: that step for one
+    contract's columns, the last step that starts from the contract's price,
+    and the wrapper that asks the model about both of a pair's contracts.
 
 Dependencies:
-    kalshi_betting's config and model_wrappers, numpy and scipy (a second
-    way to find the same lowest point).
+    kalshi_betting's config, event_types and pair_features (the names of the
+    pair database's columns), model_live (its check of a model file's
+    columns), model_wrappers, numpy and scipy (a second way to find the same
+    lowest point).
 
 Notes:
     Nothing is read from disk.
@@ -20,8 +25,9 @@ Notes:
 import numpy as np
 import pytest
 from scipy import optimize
+from sklearn.pipeline import Pipeline
 
-from kalshi_betting import config, model_wrappers, pair_features
+from kalshi_betting import config, event_types, model_live, model_wrappers, pair_features
 
 
 def _made_up(seed: int = 3, events: int = 40, hours: int = 6, skill: float = 1.0
@@ -698,3 +704,277 @@ def test_a_stored_column_among_the_names_is_handed_on_as_it_is():
     with pytest.raises(ValueError, match="needs the column not_a_column"):
         model_wrappers.ReshapedInputs(_STORED, (*_MADE, "not_a_column")).fit(
             _stored(2), np.array([0, 1]), events=np.array([0, 1]))
+
+
+# ── One contract's inputs ─────────────────────────────────────────────────────
+
+# One contract's stored columns: a pair's own with "own_" in place of "a_", then what
+# the event is about and the same categories and tags as above
+_OWN = (*(f"own_{name.removeprefix('a_')}" for name in pair_features.SNAPSHOT_COLUMNS
+          if name.startswith("a_")), *event_types.EVENT_TYPE_COLUMNS,
+        "own_cat_crypto", "own_cat_politics", "own_cat_sports", "own_tag_btc", "own_tag_eth")
+_OWN_KEPT = tuple(f"own_{name}" for name in pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS)
+# What a single-contract model reads: the columns made, then the ones kept as stored
+_OWN_MADE = (*config.MODEL_CONTRACT_RESHAPED_COLUMNS, *_OWN_KEPT, *event_types.EVENT_TYPE_COLUMNS)
+
+
+def _pair_name(own: str, leg: str) -> str:
+    """The pair's column that holds, for contract "a" or "b", what one of _OWN does."""
+    return f"{leg}_{own.removeprefix('own_')}" if own.startswith("own_") else own
+
+
+def _contract_a(rows: np.ndarray) -> np.ndarray:
+    """The columns of the pairs' contract A, in _OWN's order."""
+    return rows[:, [_STORED.index(_pair_name(own, "a")) for own in _OWN]]
+
+
+def _contract_step(columns=_OWN) -> model_wrappers.ContractInputs:
+    """An unfitted step for one contract's columns, with config.py's numbers."""
+    return model_wrappers.ContractInputs(
+        columns, _OWN_MADE, least_price=config.MODEL_RESHAPE_LEAST_PRICE,
+        score_pull=config.MODEL_RESHAPE_SCORE_PULL, score_parts=config.MODEL_RESHAPE_SCORE_PARTS)
+
+
+def _made_for_a(rows: np.ndarray) -> dict[str, np.ndarray]:
+    """What the step turns contract A of the pairs into, by column."""
+    step = _contract_step().fit(_contract_a(_stored(2)), np.array([0, 1]), events=np.array([0, 1]))
+    return dict(zip(_OWN_MADE, step.transform(_contract_a(rows)).T, strict=True))
+
+
+def _quoted(count: int = 300, seed: int = 8) -> np.ndarray:
+    """Make up pairs with a bid for both contracts, a fifth of whose moves are not known."""
+    rng = np.random.default_rng(seed)
+    given = {name: rng.normal(size=count) for name in pair_features.KEPT_AS_STORED_COLUMNS}
+    given |= {f"{name}_{suffix}": 0.0 for name in ("ask_spread_chg", "bid_spread_chg")
+              for suffix in _WINDOWS}
+    for leg in ("a", "b"):
+        bid = rng.integers(1, 95, count) / 100
+        # Kalshi's NO ask is 1 less the YES bid
+        given |= {f"{leg}_yes_bid": bid, f"{leg}_no_ask": 1 - bid,
+                  f"{leg}_yes_ask": bid + rng.integers(1, 5, count) / 100,
+                  f"{leg}_hours_to_deadline": rng.uniform(-5, 3_000, count),
+                  f"{leg}_quote_age_h": rng.uniform(0, 30, count),
+                  f"{leg}_open_interest": rng.integers(0, 90_000, count)}
+        for suffix in _WINDOWS:
+            given[f"{leg}_volume_{suffix}"] = rng.integers(0, 90_000, count)
+            given[f"{leg}_mid_chg_{suffix}"] = np.where(
+                rng.random(count) < 0.2, np.nan, rng.integers(-9, 10, count) / 200)
+    middle = {leg: (given[f"{leg}_yes_ask"] + given[f"{leg}_yes_bid"]) / 2 for leg in ("a", "b")}
+    return _stored(count, gate_mid_spread=middle["b"] - middle["a"], **given)
+
+
+def test_one_contracts_columns_are_what_the_pair_form_makes_of_contract_a():
+    rows = _quoted()
+    pair, one = _made(rows), _made_for_a(rows)
+    alike = ("price_odds", "no_bid", "width", "hours_left_log", "quote_age_log",
+             "open_interest_log", *(f"volume_{suffix}_log" for suffix in _WINDOWS))
+    for name in alike:
+        np.testing.assert_allclose(one[f"own_{name}"], pair[f"a_{name}"], atol=1e-6, err_msg=name)
+    known = {(leg, suffix): np.isfinite(rows[:, _STORED.index(f"{leg}_mid_chg_{suffix}")])
+             for leg in ("a", "b") for suffix in _WINDOWS}
+    for suffix in ("1h", "1d", "1w"):
+        own = known["a", suffix]
+        assert 0 < own.sum() < len(rows)
+        np.testing.assert_allclose(one[f"own_price_move_{suffix}"][own],
+                                   pair[f"a_price_move_{suffix}"][own], atol=1e-6)
+        # With no move of its own there is no other contract to work it out from
+        assert np.isnan(one[f"own_price_move_{suffix}"][~own]).all()
+    # The pair form takes the longest window the pair's price is known for, so both contracts'
+    both = np.all(list(known.values()), axis=0)
+    assert both.sum() > 20
+    for own, other in (("own_price_move_longest", "a_price_move_longest"),
+                       ("own_longest_hours_log", "longest_hours_log")):
+        np.testing.assert_allclose(one[own][both], pair[other][both], atol=1e-6)
+
+
+def test_a_single_contract_model_reads_44_columns_27_of_them_as_they_are_stored():
+    assert pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS == (
+        "net_buying_1w", "volatility_1h", "volatility_1d", "volatility_1w", "volatility_1m",
+        "volatility_pct_1h_of_1d", "volatility_pct_1h_of_1w", "volatility_pct_1d_of_1w")
+    rows = _quoted()
+    made = _made_for_a(rows)
+    kept = (*_OWN_KEPT, *event_types.EVENT_TYPE_COLUMNS)
+    assert (len(made), len(kept)) == (44, 27)
+    for name in kept:
+        np.testing.assert_allclose(made[name], rows[:, _STORED.index(_pair_name(name, "a"))],
+                                   atol=1e-6, err_msg=name)
+
+
+def test_a_contracts_longest_move_is_over_the_longest_time_it_has_a_price_for():
+    made = _made_for_a(_stored(3, a_no_ask=0.64, a_mid_chg_1h=[0.01, 0.01, np.nan],
+                               a_mid_chg_1w=[0.08, np.nan, np.nan]))
+    # From 30c to 38c in a week, from 37c in an hour, and no price to compare with
+    np.testing.assert_allclose(made["own_price_move_longest"], [
+        _odds(0.38) - _odds(0.30), _odds(0.38) - _odds(0.37), np.nan], atol=1e-5)
+    np.testing.assert_allclose(made["own_longest_hours_log"], np.log1p([168, 1, 0]), atol=1e-6)
+
+
+def test_a_contract_nobody_bids_for_is_priced_from_its_no_ask():
+    """That is $0.99, a bid of 1 cent, as in Kalshi's own chance for a pair. Its width has none."""
+    made = _made_for_a(_stored(2, a_yes_ask=[0.05, np.nan], a_yes_bid=np.nan, a_no_ask=0.99))
+    assert made["own_price_odds"][0] == pytest.approx(_odds(0.03), abs=1e-5)
+    assert made["own_no_bid"][0] == 1.0
+    assert made["own_width"][0] == pytest.approx(0.05)
+    # With no ask either there is no price at all
+    assert all(np.isnan(made[f"own_{name}"][1]) for name in ("price_odds", "no_bid", "width"))
+
+
+def test_a_contracts_category_is_scored_by_how_its_events_beat_the_contracts_price():
+    rows, settled, event, votes = _judged()
+    rows[:, _STORED.index("a_no_ask")] = np.random.default_rng(6).uniform(0.4, 0.9, len(rows))
+    step = _contract_step().fit(_contract_a(rows), settled, events=event, votes=votes)
+    made = dict(zip(_OWN_MADE, step.transform(_contract_a(rows)).T, strict=True))
+    # A pair whose own chance is that same price is scored by the same sum
+    price = (rows[:, _STORED.index("a_yes_ask")] + 1.0 - rows[:, _STORED.index("a_no_ask")]) / 2
+    rows[:, _STORED.index("gate_mid_spread")] = 1.0 - price
+    pairs = _step().fit(rows, settled, events=event, votes=votes).transform(rows)
+    for name in ("category_score", "tag_score"):
+        assert len(np.unique(made[f"own_{name}"])) > 2
+        np.testing.assert_allclose(made[f"own_{name}"], pairs[:, _MADE.index(name)], atol=2e-6)
+
+
+def test_a_contracts_step_asks_for_every_column_it_reads():
+    """Without one of them it does not learn, and a model file that lacks it is refused by name."""
+    labels = {name for name in _OWN if "_cat_" in name or "_tag_" in name}
+    rows, needed = _contract_a(_stored(2)), set()
+    for name in set(_OWN) - labels:
+        columns = [other for other in _OWN if other != name]
+        step = _contract_step(columns)
+        problem = step.problem_with(columns)
+        try:
+            step.fit(np.delete(rows, _OWN.index(name), axis=1), np.array([0, 1]),
+                     events=np.array([0, 1]))
+            assert problem is None
+        except ValueError as exc:
+            assert str(exc).endswith(f"needs the column {name}")
+            assert problem == f"is incomplete: {exc}"
+            needed.add(name)
+    # The stored width is worked out again from the two prices
+    assert needed == set(_OWN) - labels - {"own_width"}
+    assert _contract_step().problem_with(_OWN) is None
+    assert "was built on other columns" in _contract_step().problem_with(_OWN[::-1])
+
+
+# ── A pair's chance from one contract's model ─────────────────────────────────
+
+@pytest.mark.parametrize("chance_a, chance_b, pays", [
+    (0.30, 0.50, 0.80),
+    # With no chance left for the days between them, the pair is still not taken as certain
+    (0.6, 0.5, 0.999), (0.5, 0.5, 0.999), (0.0, 1.0, 0.001)])
+def test_a_pair_pays_unless_the_event_comes_between_its_dates(chance_a, chance_b, pays):
+    told = model_wrappers.pair_chance(np.array([chance_a, np.nan, chance_a]),
+                                      np.array([chance_b, chance_b, np.nan]))
+    assert told[0] == pytest.approx(pays) and np.isnan(told[1:]).all()
+
+
+class _Asked:
+    """A stand-in for one contract's model: it keeps what it is asked, and says the YES ask."""
+
+    def __init__(self) -> None:
+        self.asked: list[np.ndarray] = []
+
+    def predict_proba(self, inputs: np.ndarray) -> np.ndarray:
+        """The chance of NO, then of YES."""
+        self.asked.append(inputs)
+        chance = inputs[:, _OWN.index("own_yes_ask")].astype(np.float64)
+        return np.stack([1 - chance, chance], axis=1)
+
+
+def _numbered(count: int = 5) -> np.ndarray:
+    """Pairs whose every value is another number from 0 to 1."""
+    size = count * len(_STORED)
+    values = np.random.default_rng(9).permutation(size) / size
+    return values.reshape(count, -1).astype(np.float32)
+
+
+def test_each_contract_is_asked_about_in_its_own_columns():
+    rows, contract = _numbered(), _Asked()
+    model_wrappers.PairFromContracts(contract, _STORED, _OWN).fit().predict_proba(rows)
+    for leg, asked in zip(("a", "b"), contract.asked, strict=True):
+        for own, values in zip(_OWN, asked.T, strict=True):
+            # What the event is about is one column, the same for both
+            name = _pair_name(own, leg)
+            np.testing.assert_array_equal(values, rows[:, _STORED.index(name)], err_msg=name)
+
+
+def test_contracts_that_change_places_change_their_chances_places():
+    rows = _numbered()
+    wrapper = model_wrappers.PairFromContracts(_Asked(), _STORED, _OWN).fit()
+    other = {"a_": "b_", "b_": "a_"}
+    turned = rows[:, [_STORED.index(other.get(name[:2], name[:2]) + name[2:]) for name in _STORED]]
+    chance_a, chance_b = wrapper.leg_chances(rows)
+    assert (chance_a != chance_b).all()
+    for told, wanted in zip(wrapper.leg_chances(turned), (chance_b, chance_a), strict=True):
+        np.testing.assert_array_equal(told, wanted)
+
+
+def _untaught(model=None) -> model_wrappers.OwnPriceStart:
+    """A single-contract model with no event to be judged on: it says the contract's price."""
+    return model_wrappers.OwnPriceStart(model or _Says(0.9, width=len(_OWN)), _OWN,
+                                        usual_price=0.30).fit(
+        np.zeros((0, len(_OWN)), dtype=np.float32), np.zeros(0))
+
+
+def _asks_about_both(**changes) -> model_wrappers.PairFromContracts:
+    """That model asked about both contracts of a pair, some of it changed."""
+    return model_wrappers.PairFromContracts(**{
+        "contract_model": _untaught(), "columns": _STORED, "contract_columns": _OWN,
+        **changes}).fit()
+
+
+def test_a_model_that_learned_nothing_gives_the_pair_kalshis_own_chance():
+    rows = _quoted()
+    told = _asks_about_both().predict_proba(rows)
+    gap = rows[:, _STORED.index("gate_mid_spread")].astype(np.float64)
+    np.testing.assert_allclose(told[:, 1], np.clip(1 - gap, *config.MODEL_PROBABILITY_BOUNDS),
+                               atol=config.PRICE_EPSILON)
+    np.testing.assert_allclose(told.sum(axis=1), 1.0)
+    # Nobody bids for the first A, so its NO ask is $0.99 and its middle price 3c, as in the
+    # stored gap. The second has no price, and gets the usual one
+    rows = _stored(2, a_yes_ask=[0.05, np.nan], a_yes_bid=np.nan, a_no_ask=0.99, b_no_ask=0.42)
+    np.testing.assert_allclose(_asks_about_both().predict_proba(rows)[:, 1],
+                               [1 - (0.59 - 0.03), 1 - (0.59 - 0.30)], atol=config.PRICE_EPSILON)
+
+
+def test_prices_in_log_odds_keep_the_shape_they_are_given_in():
+    told = _untaught().odds_of_price(np.array([[0.4, np.nan], [0.0, 0.5]]))
+    np.testing.assert_allclose(told, [[_odds(0.4), _odds(0.30)], [_odds(0.001), 0.0]])
+
+
+def test_a_live_run_reads_the_wrapper_and_refuses_its_columns_in_another_order():
+    wrapper = _asks_about_both()
+    model_live._check_estimator("m.joblib", wrapper, _STORED)
+    with pytest.raises(model_live.ModelLoadError, match="was built on other columns"):
+        model_live._check_estimator("m.joblib", wrapper, (*_STORED[1::-1], *_STORED[2:]))
+
+
+# The contract's columns with the first two, the YES ask and the YES bid, changed around
+_TURNED = (*_OWN[1::-1], *_OWN[2:])
+
+
+def _asks_elsewhere() -> model_wrappers.OwnPriceStart:
+    """A single-contract model whose columns were renamed after it noted where the asks are."""
+    model = _untaught()
+    model.columns = _TURNED
+    return model
+
+
+@pytest.mark.parametrize(("changes", "words"), [
+    (lambda: {"columns": tuple(name for name in _STORED if name != "b_volume_1d")},
+     "needs the column b_volume_1d, which the file does not list"),
+    (lambda: {"contract_columns": _OWN[:-1]},
+     "holds a single-contract model that reads 47 columns, not 46"),
+    (lambda: {"contract_columns": _TURNED},
+     "holds a single-contract model that was built on other columns"),
+    # The last step was built on the right ones and the first was not
+    (lambda: {"contract_model": _untaught(Pipeline([("reshape", _contract_step(_TURNED)),
+                                                    ("model", _Says(0.9))]))},
+     "holds a single-contract model that was built on other columns"),
+    (lambda: {"contract_model": _asks_elsewhere(), "contract_columns": _TURNED},
+     "holds a single-contract model that looks for own_yes_ask in the column own_yes_bid")],
+    ids=["a missing pair column", "another number of columns", "its last step", "its first step",
+         "the asks"])
+def test_a_wrapper_that_does_not_fit_says_why(changes, words):
+    """A live run reads this before it trades, and only the wrapper looks inside itself."""
+    wrapper = _asks_about_both(**changes())
+    assert words in wrapper.problem_with(wrapper.columns)

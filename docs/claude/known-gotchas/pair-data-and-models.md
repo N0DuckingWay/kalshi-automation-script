@@ -487,7 +487,8 @@ A full backtest compares the trained models with your saved live settings and ke
 
 - **Where it is:** `BacktestSweep.models` holds one `backtester.ModelResults`. Its `views` hold one `ModelView` for each tested month and each set of rows. The two docstrings give every field's shape and bounds.
 - **Several classes of its parts have docstrings too:** `ModelPartScores` (each month alone, and each band of mid spread), `ModelYardstick` (against Kalshi's price), `ModelRulesReplays` (under your own rules) and `RankingReplays`.
-- **A trained kind has exactly one entry in `final_models`.** Every other kind is in `not_trained` with a reason in plain words. Only the average of the four may be in neither, when nobody asked for it.
+- **A trained kind has exactly one entry in `final_models`.** Every other kind is in `not_trained` with a reason in plain words. Only the average of the four and the single-contract kinds may be in neither, when nobody asked for them.
+- **The single-contract kinds are listed all or none.** When any kind of `config.MODEL_CONTRACT_KINDS` is in `final_models` or `not_trained`, each of them must be in exactly one of the two. Otherwise the results of every model are dropped.
 - **`backtester.model_results_problems` is the one check of the layout.** It never raises. It returns one sentence for each problem, and results with a problem are not kept.
 - **The check cannot tell that a figure is right.** It works nothing out again from the replays or the database. It only sees that a figure has the shape and the bounds of one.
 
@@ -640,6 +641,9 @@ With `config.MODEL_RESHAPED_INPUTS` on, each model first turns the stored column
 - **A new stored column must be placed on purpose.** `tests/test_model_wrappers.py::test_every_stored_column_is_read_or_left_out_on_purpose` fails until it is read or named as left out.
 - **With "sized to events" on too,** a wider gap can still raise XGBoost's forecast a little, because the move columns have no limit.
 - **On the Models page** the neural network's two category scores can look somewhat heavier than they are for a model with no rows kept back to calibrate it (every event calibrates it, as shipped, or it is not calibrated).
+- **A single-contract model has its own form of the step** (`model_wrappers.ContractInputs`). Such a model gives the chance that one contract settles YES, and a pair's chance is worked out from its two contracts' (`model_wrappers.PairFromContracts`). The step makes the 17 columns of `config.MODEL_CONTRACT_RESHAPED_COLUMNS` from that contract's own columns alone. So a price move is empty when the contract's own change is. A missing bid counts as 1 cent in `own_price_odds`.
+
+**Known limit: a single-contract model's category and tag scores may not suit pairs.** They are learned from single contracts and then used for both contracts of a pair. Where one category's contracts behave differently inside pairs, the scores carry that over. Nothing measures it.
 
 ### The monthly k
 
@@ -694,6 +698,7 @@ Guard tests: `tests/test_model_lab.py::test_a_changed_forecasts_file_is_made_aga
 - **A class in `model_wrappers.py`:** raise its `VERSION` when a saved one would forecast differently, and the word of every switch that uses it. `EventStopNetwork` is the neural network whatever the switches say, so a change to it raises that kind's number in `config.MODEL_TRAINING_VERSIONS` as well as `_SIZED_VERSION`. A raised `VERSION` alone trains nothing, and live runs then refuse the old files (exit 2).
 - **How the input columns' effects are measured:** raise `_INPUT_EFFECTS_VERSION` in `model_lab.py`. It measures them again and trains nothing ([what is measured](#what-each-input-column-does-to-a-forecast)).
 - **The order or the names of `pair_features.KEPT_AS_STORED_COLUMNS`:** change `_RESHAPED_VERSION`. A reshaped model reads these columns by place, and its key does not see the change.
+- **A part of a single-contract model:** change `_OWN_PRICE_START_VERSION` for `OwnPriceStart`, `_CONTRACT_RESHAPED_VERSION` for `ContractInputs` or for the order or the names of `pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS`, and `_PAIR_FROM_CONTRACTS_VERSION` for `PairFromContracts`. `ContractInputs` is built on `ReshapedInputs`, so a change to that class asks for both of their words.
 - **Then record the code again** with the command below. It refuses while a version still has to be raised or when one was lowered. Add `--same-models` only for a change that cannot alter any model.
 
 ```bash
@@ -1174,6 +1179,7 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 ### Rules for changing the page
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
+- **Give no two models the same line.** Each pair model and the average has a colour of its own (`model_page._KIND_COLORS`). A single-contract model has its pair model's colour, dotted (`_column_style`). Guard test: `tests/test_model_page.py::TestCharts::test_no_two_models_have_the_same_line`.
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
 - **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of the SHAP chart.
 - **Every model's SHAP dots are one chart, with a panel for each model.** A chart of dots takes two of the browser's graphics slots whatever it shows, and browsers commonly allow about 16 on a page, so a chart for each of eight models would use them all. Switch the dots inside this chart, as the SHAP type menu does, and never add a second chart of dots.

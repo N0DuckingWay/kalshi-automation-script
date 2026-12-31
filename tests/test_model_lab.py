@@ -2651,6 +2651,8 @@ def test_show_pins_with_no_manifest_names_every_kind(capsys):
     for kind in config.MODEL_KINDS:
         name = config.MODEL_NAMES[kind]
         assert f"{name}: none (the manifest lists no {name} model file)" in out
+    # Not every run makes the average or a single-contract model, so neither is missed
+    assert out.count(": none (") == len(config.MODEL_KINDS)
 
 
 @pytest.mark.parametrize("argv", [["--show-pins", "--out", "elsewhere"],

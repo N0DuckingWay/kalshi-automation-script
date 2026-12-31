@@ -204,7 +204,7 @@ A choice the Trading tab cannot take is not sent, and the red note says why:
 - the ticks leave no trade in the scenario;
 - every tag of a category is ticked while a category whose name differs only in letter case keeps one (live runs read the two as one category);
 - the server refuses a name: one reading "any" or "none", or a tag of a category whose name holds " · ";
-- the proposal is too long: more than 400 categories or 400 tags, or an address over 65,512 bytes (65,187 as the page sends it back).
+- the proposal is too long: more than 400 categories or 400 tags, or an address over 65,512 bytes (65,178 as the page sends it back).
 
 ### Trade from the browser
 

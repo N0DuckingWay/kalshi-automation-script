@@ -112,11 +112,12 @@ Dependencies:
     every other choice at, which _simulate_at_discount requires of the
     entries it is handed with per-category k tables, and at which
     _category_k_results runs its four runs and builds its scores'
-    settings), and MODEL_KINDS, MODEL_AVERAGE_KIND, MODEL_FILE_KINDS,
+    settings), and MODEL_KINDS, MODEL_AVERAGE_KIND, MODEL_CONTRACT_KINDS,
+    is_contract_kind, MODEL_FILE_KINDS,
     MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS, MODEL_ROW_SET_RULES,
     MODEL_OUTCOMES, MODEL_FILE_PATTERN, MODEL_CALIBRATION_BINS,
-    MODEL_SPREAD_BAND_COUNT and MODEL_IMPORTANCE_TOP (the four model kinds, their average's, all five in
-    order, the name a page shows for each,
+    MODEL_SPREAD_BAND_COUNT and MODEL_IMPORTANCE_TOP (the four model kinds, their average's, the
+    single-contract kinds and the test for one, every kind in order, the name a page shows for each,
     the forecast rows, the row sets, the three settlement outcomes, the one
     form of a model file's name, the most calibration slices a kind has, how
     many bands of mid spread the models are scored in and
@@ -619,6 +620,7 @@ from .config import (
     MINUTE_CANDLE_PERIOD_MINUTES,
     MODEL_AVERAGE_KIND,
     MODEL_CALIBRATION_BINS,
+    MODEL_CONTRACT_KINDS,
     MODEL_FILE_KINDS,
     MODEL_FILE_PATTERN,
     MODEL_IMPORTANCE_TOP,
@@ -692,6 +694,7 @@ from .config import (
     fee_per_pair_approx,
     held_pair_fraction,
     held_pair_kelly_prob,
+    is_contract_kind,
     k_by_days_values_text,
     kelly_trim_count,
     largest_weighted_share,
@@ -5947,7 +5950,9 @@ class ModelResults:
 
     A kind is trained when final_models holds its file, and every kind of
     config.MODEL_KINDS is in exactly one of final_models and not_trained; the
-    average (config.MODEL_AVERAGE_KIND) is in neither while it is off.
+    average (config.MODEL_AVERAGE_KIND) is in neither while it is off. The
+    single-contract kinds (config.MODEL_CONTRACT_KINDS) are each in exactly
+    one too, or all in neither when the run was not asked for them.
     The four per-kind tables (entry_check, calibration, importance and
     history) name trained kinds only; a trained kind missing from one has
     nothing to show there. Everything but the replays is plain tuples,
@@ -5982,7 +5987,8 @@ class ModelResults:
             (with saved_model_rules at "my_rules", its column in
             rules_replays does, and never the one in views).
             It may name a kind that was not trained (one in not_trained, or
-            the average while it is off): then no column stands for the
+            one the run was not asked for: the average while it is off, or a
+            single-contract kind): then no column stands for the
             saved settings, and a page showing the results says so, with
             that kind's not_trained reason when it has one. None
             otherwise. Never set together with saved_name.
@@ -6453,7 +6459,9 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
     results'); each not_trained entry a model kind with a reason in words;
     and every kind of config.MODEL_KINDS in exactly one of the two. The
     average of the four may be in neither: it is only looked for when it is
-    switched on.
+    switched on. The single-contract kinds a run trains
+    (config.MODEL_CONTRACT_KINDS) are listed all or none: when any is in
+    final_models or not_trained, each of them must be in exactly one.
 
     Args:
         results (ModelResults): The results.
@@ -6519,10 +6527,16 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
             problems.append(f"not_trained names {kind!r}, which is not a model kind")
         elif not isinstance(why, str) or not why.strip():
             problems.append(f"not_trained gives {kind!r} no reason in words")
+    listed_contract_kinds = [kind for kind in MODEL_CONTRACT_KINDS
+                             if kind in named or kind in not_trained]
     for kind in MODEL_FILE_KINDS:
         if kind in named and kind in not_trained:
             problems.append(f"the model kind {kind!r} is in both final_models and not_trained")
         elif kind not in named and kind not in not_trained and kind != MODEL_AVERAGE_KIND:
+            if is_contract_kind(kind) and (not listed_contract_kinds
+                                           or kind not in MODEL_CONTRACT_KINDS):
+                # A run lists every single-contract kind it was asked for, or none
+                continue
             problems.append(f"the model kind {kind!r} is in neither final_models nor "
                             f"not_trained")
     if MODEL_AVERAGE_KIND in named and not set(MODEL_KINDS) <= set(named):

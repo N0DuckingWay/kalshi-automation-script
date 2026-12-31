@@ -1125,9 +1125,9 @@ def _training_summary(run: model_lab.TrainingRun, minutes: float) -> str:
 
     Returns:
         str: "Training finished in N.N min: " (a run that reused every model
-            finishes too), then for each kind of model (config.MODEL_FILE_KINDS,
-            by its name in config.MODEL_NAMES; the average only when it was
-            asked for) the tested months it trained
+            finishes too), then for each kind of model the run was asked for
+            (in config.MODEL_FILE_KINDS order, by its name in
+            config.MODEL_NAMES) the tested months it trained
             and reused and whether its final model was trained or reused, or
             why it was not trained, then the tested months, the forecasts
             this run made (each kind's forecast hourly rows, added up over
@@ -1141,8 +1141,8 @@ def _training_summary(run: model_lab.TrainingRun, minutes: float) -> str:
         if kind in run.not_trained:
             kinds.append(f"{name} not trained ({run.not_trained[kind]})")
             continue
-        if kind == config.MODEL_AVERAGE_KIND and kind not in trained_kinds:
-            # It was not switched on
+        if kind not in trained_kinds:
+            # The run was not asked for it: the average, or a single-contract kind
             continue
         final = "trained" if kind in run.finals_trained else "reused"
         trained = len(run.months_trained.get(kind, ()))

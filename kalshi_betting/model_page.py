@@ -656,8 +656,9 @@ NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the r
 # ─── Chart looks ──────────────────────────────────────────────────────────────
 
 # Okabe-Ito colours, which stay apart for readers who see colour differently,
-# one for each kind of model in every chart and every month; the saved
-# settings' column is a dark grey dashed line
+# one for each kind of model in every chart and every month. A single-contract
+# kind has its pair kind's colour, and its line is dotted (_column_style); the
+# saved settings' column is a dark grey dashed line
 _KIND_COLORS = {"logit": "#0072B2", "random_forest": "#E69F00", "xgboost": "#009E73",
                 "neural_network": "#CC79A7", config.MODEL_AVERAGE_KIND: "#D55E00"}
 # A kind of model with no colour of its own yet
@@ -1970,12 +1971,14 @@ def _column_style(column: str) -> tuple[str, str]:
 
     Returns:
         tuple[str, str]: (colour, dash): one fixed colour for each kind of
-            model, solid; dark grey, dashed, for any other column (the saved
+            model, solid; for a single-contract kind its pair kind's colour,
+            dotted; dark grey, dashed, for any other column (the saved
             settings').
     """
     for kind, name in config.MODEL_NAMES.items():
         if name == column:
-            return _KIND_COLORS.get(kind, _OTHER_KIND_COLOR), "solid"
+            return (_KIND_COLORS.get(config.model_family(kind), _OTHER_KIND_COLOR),
+                    "dot" if config.is_contract_kind(kind) else "solid")
     return _SAVED_COLOR, "dash"
 
 
@@ -2843,8 +2846,9 @@ def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
         kinds (list[str]): The kinds to draw, in legend order.
 
     Returns:
-        list: One trace for each kind, in the kind's colour, with each slice's
-            rows and events in its hover text. Plain lists only.
+        list: One trace for each kind, in the kind's colour and dash
+            (_column_style), with each slice's rows and events in its hover
+            text. Plain lists only.
     """
     traces = []
     for kind in kinds:
@@ -2853,11 +2857,11 @@ def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
             figures = [_real(value) for value in piece]
             if None not in figures:
                 points.append(figures)
-        color = _KIND_COLORS.get(kind, _OTHER_KIND_COLOR)
+        color, dash = _column_style(config.MODEL_NAMES[kind])
         traces.append(go.Scatter(
             x=[point[0] for point in points], y=[point[1] for point in points],
             mode="lines+markers", name=_plot_text(config.MODEL_NAMES[kind]),
-            line={"color": color, "width": 2}, marker={"color": color, "size": 7},
+            line={"color": color, "dash": dash, "width": 2}, marker={"color": color, "size": 7},
             customdata=[[round(point[2]), round(point[3])] for point in points],
             hovertemplate=CALIBRATION_HOVER))
     return traces

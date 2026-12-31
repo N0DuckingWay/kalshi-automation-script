@@ -630,7 +630,7 @@ def test_the_average_s_report_decides_and_counts_a_try(average_run, main_run):
     assert "**Keep the random forest.** The average does not pass." in report
     assert "Tries used so far on these months: 4 of 6" in report
     assert "| Against the random forest |" in report
-    for kind in config.MODEL_FILE_KINDS:
+    for kind in (*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND):
         assert report.count(f"| Changes 1, 2 and 4 together: {config.MODEL_NAMES[kind]} |") == 2
     rows = [row for row in _average_rows(average_run) if row["picked_by"] == "saved k"]
     paid = np.array([int(row["paid"]) for row in rows])
@@ -876,7 +876,7 @@ def test_the_later_check_can_score_the_average(files, tmp_path, capsys):
                 "2026-08", "--last-month", "2026-09") == 0
     assert "Answer: too early to say" in capsys.readouterr().out
     report = (tmp_path / "new_events.md").read_text()
-    for kind in config.MODEL_FILE_KINDS:
+    for kind in (*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND):
         assert f"| Changes 1, 2 and 4 together: {config.MODEL_NAMES[kind]} |" in report
     # The bullets judge the average: its gap is the one in its own row of the table
     line = next(line for line in report.splitlines()

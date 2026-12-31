@@ -5276,7 +5276,8 @@ class TestModelPin:
 
     @pytest.mark.parametrize("changes, words", [
         ({"kind": "lasso"}, "kind must be one of logit, random_forest, xgboost, "
-                            "neural_network, equal_average"),
+                            "neural_network, equal_average, contract_logit, "
+                            "contract_random_forest, contract_xgboost, contract_neural_network"),
         ({"kind": "XGBoost"}, "kind must be one of"),
         ({"digest": _PIN_DIGEST.upper()}, "digest must be 64 lower-case hex digits"),
         ({"digest": _PIN_DIGEST[:-1]}, "digest must be 64 lower-case hex digits"),
@@ -5304,6 +5305,27 @@ class TestModelPin:
                                        model=pin)
         config.save_live_defaults(settings, source="")
         assert config.read_saved_live_defaults().model == pin
+
+    def test_a_saved_single_contract_model_reads_back_when_no_run_trains_its_kind(self,
+                                                                                  monkeypatch):
+        # As with the average: config.py with its list of single-contract kinds emptied
+        # must still read a choice of one that was saved while the list held it
+        pin = make_model_pin("contract_neural_network")
+        config.save_live_defaults(dataclasses.replace(
+            config.live_settings(), **config.MODEL_FIXED_TOGGLES, model=pin), source="")
+        tree = ast.parse(pathlib.Path(config.__file__).read_text(encoding="utf-8"))
+        (listed,) = [node for node in tree.body if isinstance(node, ast.AnnAssign)
+                     and node.target.id == "MODEL_CONTRACT_KINDS"]
+        listed.value = ast.Tuple([], ast.Load())
+        spec = importlib.util.spec_from_file_location("_config_with_no_contract_kinds",
+                                                      config.__file__)
+        other = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, other)
+        exec(compile(ast.fix_missing_locations(tree), config.__file__, "exec"), vars(other))
+        assert other.MODEL_CONTRACT_KINDS == ()
+        monkeypatch.setattr(other, "LIVE_DEFAULTS_FILE", config.LIVE_DEFAULTS_FILE)
+        found = other.read_saved_live_defaults().model
+        assert other.model_pin_to_json(found) == config.model_pin_to_json(pin)
 
     @pytest.mark.parametrize("field", ["kind", "file", "digest"])
     def test_a_field_that_is_not_text_is_refused(self, field):

@@ -41,6 +41,7 @@ from .test_model_lab import _SMALL, _ended_process_number
 
 AVERAGE = "equal_average"
 FOUR = ("logit", "random_forest", "xgboost", "neural_network")
+FIVE = (*FOUR, AVERAGE)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -171,7 +172,7 @@ def test_every_months_forecast_is_the_plain_average_of_the_four(average_run):
     told = _forecasts(path)
     assert told
     for chances in told.values():
-        assert set(chances) == set(config.MODEL_FILE_KINDS)
+        assert set(chances) == set(FIVE)
         assert chances[AVERAGE] == _mean(chances[kind] for kind in FOUR)
     keys: dict[str, dict[str, str]] = {}
     for kind, month, key in _rows(path, "SELECT kind, month, key FROM months"):
@@ -378,7 +379,7 @@ def test_when_one_model_fails_there_is_no_average(base_db, folder, monkeypatch, 
 def test_with_no_month_to_test_it_has_the_same_reason_as_the_four(base_db, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "MODEL_MIN_TRAIN_PAIRS", 100_000)
     on, off = (_train(base_db, tmp_path / "models", on=on) for on in (True, False))
-    assert tuple(on.not_trained) == config.MODEL_FILE_KINDS and tuple(off.not_trained) == FOUR
+    assert tuple(on.not_trained) == FIVE and tuple(off.not_trained) == FOUR
     assert on.not_trained[AVERAGE] == on.not_trained["logit"].replace("Logit", "Equal average")
 
 
@@ -411,10 +412,9 @@ def test_the_backtest_shows_it_beside_the_four(average_run):
         saved_entries=[], start_date=average_run.tested_months[0], initial_balance=1_000.0,
         run_k=0.75, series_categories=None, live=saved)
     assert backtester.model_results_problems(results) == []
-    assert results.yardstick.forecasts[-5:] == config.MODEL_FILE_KINDS
+    assert results.yardstick.forecasts[-5:] == FIVE
     for view in results.views.values():
-        assert view.columns[:5] == tuple(config.MODEL_NAMES[kind]
-                                         for kind in config.MODEL_FILE_KINDS)
+        assert view.columns[:5] == tuple(config.MODEL_NAMES[kind] for kind in FIVE)
     start = average_run.tested_months[0]
     rows = model_lab.scored_rows(average_run.predictions_file, AVERAGE,
                                  backtester._day_start_ts(start), "all")
@@ -431,6 +431,6 @@ def test_when_the_whole_training_failed_it_is_only_named_while_it_is_on(monkeypa
         "the disk is full", saved=backtester._saved_rule(saved, date(2026, 12, 17), 0.2),
         entries=[], saved_entries=[], start_date=date(2026, 1, 1), initial_balance=1_000.0,
         run_k=0.75, series_categories=None, live=saved)
-    kinds = config.MODEL_FILE_KINDS if on else FOUR
+    kinds = FIVE if on else FOUR
     assert results.not_trained == dict.fromkeys(kinds, "the disk is full")
     assert backtester.model_results_problems(results) == []

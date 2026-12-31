@@ -4632,7 +4632,7 @@ def _model_pin(content: bytes = _MODEL_BYTES, kind: str = "xgboost",
 
     Args:
         content (bytes): The file's bytes.
-        kind (str): One of config.MODEL_KINDS.
+        kind (str): One of config.MODEL_FILE_KINDS.
         moment (datetime): When it was trained, in UTC; its name carries it.
 
     Returns:

@@ -589,6 +589,7 @@ Use this after you change how the models are trained, and nothing else. It keeps
 | `MODEL_CALIBRATION_FOLDS` or `MODEL_LEAST_SLOPE` | Every kind, while `MODEL_CALIBRATION` is "all_events"; otherwise nothing |
 | `MODEL_LAST_STEP_PULL`, `MODEL_RESHAPED_LIMITS`, `MODEL_RESHAPE_LEAST_PRICE`, `MODEL_RESHAPE_LEAST_HOURS`, `MODEL_RESHAPE_SCORE_PULL` or `MODEL_RESHAPE_SCORE_PARTS` | Every kind, while the setting that uses it is on; otherwise nothing |
 | The names in `MODEL_RESHAPED_COLUMNS`, or their order | Every kind, while `MODEL_RESHAPED_INPUTS` is on. New wording for a column trains nothing |
+| The names in `MODEL_CONTRACT_RESHAPED_COLUMNS`, or their order | Every single-contract model (one that forecasts a single contract), while `MODEL_RESHAPED_INPUTS` is on. New wording for a column trains nothing |
 | `MODEL_EQUAL_AVERAGE` turned on | Nothing; the average is added |
 | A new kind of model | That kind, and the average when it is on |
 | The version of a training library, or a bug-fix release of Python (3.11.9 to 3.11.10, say) | Every kind |
@@ -607,7 +608,7 @@ Before adding anything, it works out saved results again with today's code, and 
 - you moved to a newer Python, such as 3.11 to 3.13;
 - a model that did not change comes out differently;
 - you trained by hand with changed settings, or while the saved forecasts did not match their checksum or had none yet, which replaced the forecasts of your last full run;
-- you changed `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_TEST_SAMPLE_ROWS`, `MODEL_SEED`, `MODEL_PAIR_ROW_CAP`, `MODEL_RANGE_LEVEL` or `MODEL_MIN_TRAIN_PAIRS`, or a setting like the last two, which decide the scores' ranges and when testing starts;
+- you changed `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_TEST_SAMPLE_ROWS`, `MODEL_SEED`, `MODEL_PAIR_ROW_CAP`, `MODEL_MIN_TRAIN_CONTRACTS`, `MODEL_RANGE_LEVEL` or `MODEL_MIN_TRAIN_PAIRS`, or a setting like the last two, which decide the scores' ranges and when testing starts;
 - the last full run left out results the models' menus need, for example with `--no-rebalance-sweep`. When only a later rebuild of the page left them out, `--dashboard-only` without those flags is enough.
 
 If only the page is out of date, it asks for `--dashboard-only` first. If a stopped page build left a folder behind, it names what to delete.

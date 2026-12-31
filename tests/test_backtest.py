@@ -2242,21 +2242,20 @@ class TestModelTraining:
         assert after.getMessage().endswith(
             "No kind of model was trained; the Models page shows each kind's reason")
 
-    def test_the_average_is_in_the_summary_only_when_the_run_made_or_missed_one(self):
+    @pytest.mark.parametrize("kind, name", [("equal_average", "Equal average"),
+                                            ("contract_logit", "Logit (single)")])
+    def test_a_kind_the_run_was_not_asked_for_is_not_in_its_summary(self, kind, name):
         root = config.PROJECT_ROOT
         plain = _training_run(root)
-        assert "Equal average" not in backtest._training_summary(plain, 0.5)
-        missed = _training_run(root, not_trained={**plain.not_trained,
-                                                  "equal_average": "it needs all four"})
-        assert "Equal average not trained (it needs all four)" in backtest._training_summary(
-            missed, 0.5)
-        file = ("equal_average", "equal_average-c.joblib", "c" * 64, None, date(2026, 2, 20))
+        assert name not in backtest._training_summary(plain, 0.5)
+        missed = _training_run(root, not_trained={**plain.not_trained, kind: "too few events"})
+        assert f"{name} not trained (too few events)" in backtest._training_summary(missed, 0.5)
+        file = (kind, f"{kind}-c.joblib", "c" * 64, None, date(2026, 2, 20))
         made = _training_run(root, final_models=(*plain.final_models, file),
-                             months_trained={**plain.months_trained,
-                                             "equal_average": plain.tested_months},
-                             months_reused={**plain.months_reused, "equal_average": ()},
-                             finals_trained=("logit", "equal_average"))
-        assert re.search(r"Equal average: 2 tested months trained", backtest._training_summary(made, 0.5))
+                             months_trained={**plain.months_trained, kind: plain.tested_months},
+                             months_reused={**plain.months_reused, kind: ()},
+                             finals_trained=("logit", kind))
+        assert f"{name}: 2 tested months trained" in backtest._training_summary(made, 0.5)
 
     @pytest.mark.parametrize("on", [False, True])
     def test_the_log_says_which_models_a_run_trains(self, cli, monkeypatch, database, caplog, on):
