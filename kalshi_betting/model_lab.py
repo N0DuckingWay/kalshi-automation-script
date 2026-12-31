@@ -170,6 +170,13 @@ Notes:
       moves a forecast from that price toward the model's own only as far as
       events it did not learn from support (the kept-back groups, or every
       group when every event calibrates).
+    - Events to pick settings on. A month's newest groups are also marked,
+      until they hold config.MODEL_VALIDATION_SHARE of the pairs and
+      config.MODEL_MIN_VALIDATION_EVENTS groups, so that a choice of settings
+      can be fitted on the other groups and scored on these
+      (_TrainingSet.validation). The month's model learns from the marked
+      groups too. None is marked when a pick on them would not work, and
+      _TrainingSet.why_untuned says why.
     - Reshaped inputs (config.MODEL_RESHAPED_INPUTS, on as shipped). Each
       model's first step, model_wrappers.ReshapedInputs, turns the columns
       above into config.MODEL_RESHAPED_COLUMNS and hands on those
@@ -238,7 +245,7 @@ import sys
 import time
 import traceback
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -834,6 +841,12 @@ class _Constants:
         reshaped_inputs (bool): config.MODEL_RESHAPED_INPUTS.
         training_versions (dict[str, int]): A copy of
             config.MODEL_TRAINING_VERSIONS.
+        validation_share (float): config.MODEL_VALIDATION_SHARE.
+        min_validation_events (int): config.MODEL_MIN_VALIDATION_EVENTS.
+        tuning_folds (int): config.MODEL_TUNING_FOLDS.
+        tuning_rule (str): config.MODEL_TUNING_RULE.
+        tuning_grids (dict[str, dict]): A copy of config.MODEL_TUNING_GRIDS,
+            each setting's values as a list.
     """
     settle_days: int
     max_rows: int
@@ -871,6 +884,11 @@ class _Constants:
     equal_average: bool
     reshaped_inputs: bool
     training_versions: dict
+    validation_share: float
+    min_validation_events: int
+    tuning_folds: int
+    tuning_rule: str
+    tuning_grids: dict
 
     def __post_init__(self) -> None:
         """Put the settings and the row weights sized_to_events stands for in place."""
@@ -913,15 +931,16 @@ def _constants_now() -> _Constants:
     Read every training constant from config as it is now.
 
     Returns:
-        _Constants: The values, with deep copies of config.MODEL_PARAMS and
-            config.MODEL_SIZED_PARAMS (a JSON round trip, so each kind's
-            settings are plain values).
+        _Constants: The values, with deep copies of config.MODEL_PARAMS,
+            config.MODEL_SIZED_PARAMS and config.MODEL_TUNING_GRIDS (a JSON
+            round trip, so each kind's settings are plain values).
 
     Raises:
         ValueError: If a count is not a whole number of at least 1 (the
-            settle days and the event and pair gates may be 0), a share,
-            level or ridge is not between 0 and 1, MODEL_PARAMS or
-            MODEL_SIZED_PARAMS does not hold a dict for exactly the kinds of
+            settle days and the event and pair gates may be 0, and events are
+            dealt into at least 2 parts), a share, level or ridge is not
+            between 0 and 1, MODEL_PARAMS, MODEL_SIZED_PARAMS or
+            MODEL_TUNING_GRIDS does not hold a dict for exactly the kinds of
             config.MODEL_KINDS, MODEL_TRAINING_VERSIONS does not hold a whole
             number of at least 1 for exactly those kinds,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
@@ -929,10 +948,10 @@ def _constants_now() -> _Constants:
             not a whole number of rows, MODEL_PRICE_START,
             MODEL_SIZED_TO_EVENTS, MODEL_EQUAL_AVERAGE or
             MODEL_RESHAPED_INPUTS is not True or False, or
-            MODEL_CALIBRATION is not one of its choices.
+            MODEL_CALIBRATION or MODEL_TUNING_RULE is not one of its choices.
     """
     settings = {}
-    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS"):
+    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS", "MODEL_TUNING_GRIDS"):
         params = getattr(config, name)
         if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
                 isinstance(params[kind], Mapping) for kind in config.MODEL_KINDS):
@@ -973,9 +992,13 @@ def _constants_now() -> _Constants:
         calibration=config.MODEL_CALIBRATION, calibration_folds=config.MODEL_CALIBRATION_FOLDS,
         sized_to_events=config.MODEL_SIZED_TO_EVENTS, sized_params=settings["MODEL_SIZED_PARAMS"],
         equal_average=config.MODEL_EQUAL_AVERAGE, reshaped_inputs=config.MODEL_RESHAPED_INPUTS,
-        training_versions=dict(training_versions))
+        training_versions=dict(training_versions),
+        validation_share=config.MODEL_VALIDATION_SHARE,
+        min_validation_events=config.MODEL_MIN_VALIDATION_EVENTS,
+        tuning_folds=config.MODEL_TUNING_FOLDS, tuning_rule=config.MODEL_TUNING_RULE,
+        tuning_grids=settings["MODEL_TUNING_GRIDS"])
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
-                 "min_calibration_events", "seed"):
+                 "min_calibration_events", "min_validation_events", "seed"):
         value = getattr(constants, name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"the training constant {name} must be a whole number of at least "
@@ -989,7 +1012,7 @@ def _constants_now() -> _Constants:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"the training constant {name} must be a whole number of at least "
                              f"1, got {value!r}")
-    for name in ("calibration_share", "range_level", "conditional_ridge"):
+    for name in ("calibration_share", "validation_share", "range_level", "conditional_ridge"):
         value = getattr(constants, name)
         if not (isinstance(value, int | float) and 0 < value < 1):
             raise ValueError(f"the training constant {name} must be between 0 and 1, "
@@ -1009,6 +1032,12 @@ def _constants_now() -> _Constants:
     if constants.calibration_folds < 2:
         raise ValueError(f"config.MODEL_CALIBRATION_FOLDS must be at least 2, got "
                          f"{constants.calibration_folds!r}")
+    if type(constants.tuning_folds) is not int or constants.tuning_folds < 2:
+        raise ValueError(f"config.MODEL_TUNING_FOLDS must be a whole number of at least 2, got "
+                         f"{constants.tuning_folds!r}")
+    if constants.tuning_rule not in config.MODEL_TUNING_RULES:
+        raise ValueError(f"config.MODEL_TUNING_RULE must be one of "
+                         f"{', '.join(config.MODEL_TUNING_RULES)}, got {constants.tuning_rule!r}")
     leaf = constants.params["random_forest"].get("min_samples_leaf")
     if constants.row_weights == "pair_leaf" and (type(leaf) is not int or leaf < 1):
         raise ValueError("pair_leaf needs the random forest's min_samples_leaf to be a whole "
@@ -1921,7 +1950,7 @@ def _month_text(month: date) -> str:
 @dataclass(frozen=True)
 class _Plan:
     """
-    Which pairs a model with one cutoff learns from, its columns and its calibration split.
+    Which pairs a model with one cutoff learns from, its columns and its kept-back events.
 
     Attributes:
         cutoff (date): The first day the model knows nothing of: a tested
@@ -1938,13 +1967,19 @@ class _Plan:
         held_groups (np.ndarray): bool by group: the groups kept back to
             calibrate the model. _plan marks the newest ones, whatever
             config.MODEL_CALIBRATION says (none when the model cannot be
-            calibrated); _training_set clears the marks in the copy it keeps
-            when every group calibrates the model.
+            calibrated); _calibrated_rows clears the marks in the copy it
+            keeps when every group calibrates the model.
         calibration_events (int): How many groups calibrate it: the marked
-            ones, or every group in the copy _training_set keeps when they
+            ones, or every group in the copy _calibrated_rows keeps when they
             all do.
         why_uncalibrated (str | None): Why no group calibrates it, in plain
             words; None when some do.
+        validation_groups (np.ndarray): bool by group: the newest groups, held
+            back to pick the model's settings on. _training_set settles
+            whether a pick on them would work.
+        validation_events (int): How many groups those are.
+        why_untuned (str | None): Why no group is held back to pick settings
+            on, in plain words; None when some are.
     """
     cutoff: date
     pairs: np.ndarray
@@ -1955,21 +1990,69 @@ class _Plan:
     held_groups: np.ndarray
     calibration_events: int
     why_uncalibrated: str | None
+    validation_groups: np.ndarray
+    validation_events: int
+    why_untuned: str | None
+
+
+def _newest_groups(group: np.ndarray, deadline: np.ndarray, names: Sequence[str],
+                   share: float, least: int, purpose: str) -> tuple[list[int], str | None]:
+    """
+    Choose the newest event groups that hold a share of the units and at least `least` groups.
+
+    A unit is a pair (or, for a single-contract model, a contract): `group`
+    gives each one's event group and `deadline` the day its result is fixed
+    by. Groups are put in order of their newest deadline (ties by name, the
+    later name first) and taken until both are reached. None is taken when
+    that would take more groups than it leaves.
+
+    Args:
+        group (np.ndarray): int64: each unit's group. There must be a unit.
+        deadline (np.ndarray): int64: each unit's stated deadline, as a day
+            number (date.toordinal).
+        names (Sequence[str]): Every group's name, by its number.
+        share (float): The share of the units to hold, above 0 and below 1.
+        least (int): The fewest groups to take.
+        purpose (str): What the groups are kept back for, as the reason says
+            it: "for calibration" or "to pick settings on".
+
+    Returns:
+        tuple[list[int], str | None]: The groups' numbers, newest first, and
+            None; or ([], why) in plain words when none is taken.
+    """
+    present = np.unique(group)
+    newest = {int(g): int(deadline[group == g].max()) for g in present}
+    order = sorted(newest, key=lambda g: (newest[g], names[g]), reverse=True)
+    needed = share * len(group)
+    held = 0
+    taken: list[int] = []
+    for g in order:
+        if held >= needed and len(taken) >= least:
+            break
+        taken.append(g)
+        held += int((group == g).sum())
+    if len(present) - len(taken) < len(taken):
+        return [], (f"it had too few event groups ({len(present)}) to keep {len(taken)} back "
+                    f"{purpose} and learn from at least as many")
+    return taken, None
 
 
 def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
     """
-    Choose the pairs, columns and calibration split of a model with a given cutoff.
+    Choose the pairs, the columns and the kept-back events of a model with a given cutoff.
 
     A pair trains the model when its later stated deadline plus the settle
     days falls before the cutoff and both its contracts had settled before
     the cutoff's first moment (00:00 UTC). A one-hot column is kept when the
     training pairs carry it on at least min_onehot_events groups, and so is a
-    column that says what kind of event it is or who decides it. The training
-    groups are put in order of their newest later deadline (ties by group name,
-    the later name first), and the newest are kept back until they hold
-    calibration_share of the training pairs and min_calibration_events
-    groups; when that takes more groups than the rest, nothing is kept back.
+    column that says what kind of event it is or who decides it.
+
+    The newest training groups, by their pairs' later deadlines, are kept back
+    twice (_newest_groups): until they hold calibration_share of the training
+    pairs and min_calibration_events groups, to calibrate the model, and until
+    they hold validation_share of the pairs and min_validation_events groups,
+    to pick its settings on. Both start from the newest group, so the two
+    parts share groups; _training_set settles which of them the model uses.
 
     Args:
         db (_Database): The database's facts.
@@ -2002,32 +2085,23 @@ def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
         if len(np.unique(groups[carried])) >= constants.min_onehot_events:
             keep.append(place)
     column_index = np.array(keep, dtype=np.int64)
-    held = np.zeros(len(db.groups), dtype=bool)
-    why = None
-    present = np.unique(groups)
-    if len(present) == 0:
-        why = "it had no pairs to learn from"
-    else:
-        newest = {int(g): int(db.deadline_b[pairs][groups == g].max()) for g in present}
-        order = sorted(present.tolist(), key=lambda g: (newest[g], db.groups[g]), reverse=True)
-        pairs_per_group = {int(g): int((groups == g).sum()) for g in present}
-        needed = constants.calibration_share * len(pairs)
-        held_pairs = 0
-        taken: list[int] = []
-        for g in order:
-            if held_pairs >= needed and len(taken) >= constants.min_calibration_events:
-                break
-            taken.append(g)
-            held_pairs += pairs_per_group[g]
-        if len(present) - len(taken) < len(taken):
-            why = (f"it had too few event groups ({len(present)}) to keep "
-                   f"{len(taken)} back for calibration and learn from at least as many")
-        else:
-            held[taken] = True
-    return _Plan(cutoff=cutoff, pairs=pairs, dropped=dropped, events=int(len(present)),
+    held, validation = np.zeros(len(db.groups), dtype=bool), np.zeros(len(db.groups), dtype=bool)
+    why = why_untuned = "it had no pairs to learn from"
+    if len(pairs):
+        deadlines = db.deadline_b[pairs]
+        taken, why = _newest_groups(groups, deadlines, db.groups, constants.calibration_share,
+                                    constants.min_calibration_events, "for calibration")
+        held[taken] = True
+        taken, why_untuned = _newest_groups(
+            groups, deadlines, db.groups, constants.validation_share,
+            constants.min_validation_events, "to pick settings on")
+        validation[taken] = True
+    return _Plan(cutoff=cutoff, pairs=pairs, dropped=dropped, events=len(np.unique(groups)),
                  column_index=column_index,
                  columns=tuple(db.columns[place] for place in column_index),
-                 held_groups=held, calibration_events=int(held.sum()), why_uncalibrated=why)
+                 held_groups=held, calibration_events=int(held.sum()), why_uncalibrated=why,
+                 validation_groups=validation, validation_events=int(validation.sum()),
+                 why_untuned=why_untuned)
 
 
 def _passes_gate(plan: _Plan, constants: _Constants) -> bool:
@@ -2088,7 +2162,7 @@ def _tested_months(db: _Database, constants: _Constants) -> tuple[list[date], st
 @dataclass
 class _TrainingSet:
     """
-    The hourly rows a model learns from, and how it is calibrated.
+    The hourly rows a model learns from, and which of them calibrate it or can pick its settings.
 
     Attributes:
         plan (_Plan): The plan the rows follow.
@@ -2131,6 +2205,14 @@ class _TrainingSet:
             held then says which rows do. With parts, no row is held.
         fold_k (tuple): By part, the k of the pairs outside it; None for each
             unless the model starts from the price. Empty without parts.
+        validation (np.ndarray | None): bool: rows of the plan's
+            validation_groups, held back to pick the model's settings on. The
+            model itself learns from them too. None when no row is held back
+            for that.
+        validation_k (MonthlyK | None): The k of the pairs outside those
+            groups; None when validation is.
+        why_untuned (str | None): Why no row is held back to pick settings
+            on, in plain words; None when some are.
     """
     plan: _Plan
     inputs: np.ndarray
@@ -2149,6 +2231,9 @@ class _TrainingSet:
     month_k: MonthlyK | None = None
     folds: np.ndarray | None = None
     fold_k: tuple[MonthlyK | None, ...] = ()
+    validation: np.ndarray | None = None
+    validation_k: MonthlyK | None = None
+    why_untuned: str | None = None
 
 
 class _Untrainable(Exception):
@@ -2483,35 +2568,38 @@ def _choose_rows(conn: sqlite3.Connection, db: _Database, plan: _Plan, constants
         votes=(1.0 / _planned_hours(db, constants)[pair] / chance)[kept])
 
 
-def _deal_events(db: _Database, plan: _Plan, parts: int) -> np.ndarray:
+def _deal_events(group: np.ndarray, deadline: np.ndarray, names: Sequence[str], parts: int
+                 ) -> np.ndarray:
     """
-    Deal a plan's event groups into parts, so each part spans the whole of its time.
+    Deal event groups into parts, so each part spans the whole of their time.
 
-    The groups are put in order of their newest later deadline, then by name,
-    and dealt out in turn: 1, 2, 3, 4, 5, 1, 2 and so on. A group is never
-    split between two parts.
+    The groups are put in order of their newest deadline, then by name, and
+    dealt out in turn: 1, 2, 3, 4, 5, 1, 2 and so on. A group is never split
+    between two parts.
 
     Args:
-        db (_Database): The database's facts.
-        plan (_Plan): The plan.
+        group (np.ndarray): int64: each unit's group (_newest_groups says what
+            a unit is).
+        deadline (np.ndarray): int64: each unit's stated deadline, as a day
+            number (date.toordinal).
+        names (Sequence[str]): Every group's name, by its number.
         parts (int): How many parts, at least 2.
 
     Returns:
-        np.ndarray: int64 by group: its part, from 0; -1 for a group the plan
-            has no pair of.
+        np.ndarray: int64 by group: its part, from 0; -1 for a group with no
+            unit.
     """
-    groups, deadlines = db.group[plan.pairs], db.deadline_b[plan.pairs]
-    order = sorted(np.unique(groups).tolist(),
-                   key=lambda g: (int(deadlines[groups == g].max()), db.groups[g]))
-    dealt = np.full(len(db.groups), -1, dtype=np.int64)
+    order = sorted(np.unique(group).tolist(),
+                   key=lambda g: (int(deadline[group == g].max()), names[g]))
+    dealt = np.full(len(names), -1, dtype=np.int64)
     dealt[order] = np.arange(len(order)) % parts
     return dealt
 
 
-def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
-                  constants: _Constants,
-                  draws: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
-                  totals: dict[int, tuple[int, float]] | None = None) -> _TrainingSet:
+def _calibrated_rows(conn: sqlite3.Connection, db: _Database, plan: _Plan,
+                     constants: _Constants,
+                     draws: dict[int, tuple[np.ndarray, np.ndarray]] | None,
+                     totals: dict[int, tuple[int, float]] | None) -> _TrainingSet:
     """
     Read a plan's training rows, and settle which events calibrate its model.
 
@@ -2545,7 +2633,9 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
                             calibration_events=plan.events)
         training = _plan_rows(conn, db, replace(none_held, why_uncalibrated="not settled yet"),
                               constants, draws, totals)
-        dealt = _deal_events(db, plan, constants.calibration_folds)
+        # By the pairs' later deadlines, the day each one's result is fixed by
+        dealt = _deal_events(db.group[plan.pairs], db.deadline_b[plan.pairs], db.groups,
+                             constants.calibration_folds)
         folds, fold_k = dealt[training.events], []
         for part in range(constants.calibration_folds):
             others = training.paid[folds != part]
@@ -2565,6 +2655,99 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
     logger.info("Model training: the model that knows nothing from %s on is not calibrated on "
                 "every event (%s), so it does as with only its newest events", plan.cutoff, why)
     return _plan_rows(conn, db, plan, constants, draws, totals)
+
+
+def _why_untuned(training: _TrainingSet, constants: _Constants) -> str | None:
+    """
+    Say why a model's settings cannot be picked on the events its plan holds back for that.
+
+    A pick fits each choice of settings on the hours outside those events. It
+    then deals the events into tuning_folds parts, and scores the choice on
+    each part with a last step fitted on the others.
+
+    Args:
+        training (_TrainingSet): The model's training rows, once it is settled
+            which events calibrate it.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        str | None: Why not, in plain words that call the model "it"; None
+            when nothing in the rows or the constants stands in the way.
+    """
+    if not constants.price_start:
+        # Without the price, a last step fitted on so few events can give extreme
+        # forecasts, and how far a choice moves from the price cannot be measured
+        return "it does not start from Kalshi's price, which picking settings needs"
+    if constants.sized_to_events:
+        # That switch puts its own settings back in every copy of the constants
+        # (_Constants), so any other choice would be undone
+        return "it is sized to events, which fixes its settings"
+    if training.plan.why_untuned is not None:
+        return training.plan.why_untuned
+    told = training.plan.validation_groups[training.events]
+    others, scored = training.paid[~told], training.paid[told]
+    if not len(others) or others.min() == others.max():
+        return "the hours outside the events held back to pick settings on hold one outcome only"
+    events = len(np.unique(training.events[told]))
+    if events < constants.tuning_folds:
+        return (f"the events held back to pick settings on include only {events} with training "
+                f"hours, and {constants.tuning_folds} are needed")
+    if scored.min() == scored.max():
+        # No last step can be fitted on one outcome, so every choice would give the price
+        return "the hours held back to pick settings on hold one outcome only"
+    if not training.calibrated:
+        # With no event to fit its last step on, every forecast is the price itself
+        return "no event calibrates it, so any settings would give the price it starts from"
+    if training.folds is None:
+        # Only its newest events can fit its last step, and a pick would use the same ones
+        return ("not every event calibrates it, and its newest ones cannot both calibrate it and "
+                "pick its settings")
+    return None
+
+
+def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
+                  constants: _Constants,
+                  draws: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+                  totals: dict[int, tuple[int, float]] | None = None) -> _TrainingSet:
+    """
+    Read a plan's training rows, and settle what its events are for.
+
+    _calibrated_rows settles which of them calibrate the model. The rows of
+    the plan's validation_groups are then marked, so that a choice of settings
+    can be fitted on the other rows and scored on these. With them goes the k
+    of the pairs outside those groups, for the price such a fit starts from:
+    the month's own k is measured on the marked events' results too. The marks
+    change nothing the model learns from or is calibrated on.
+
+    No row is marked when a pick would not work (_why_untuned), or when no
+    pair outside those groups has a price gap to start from. why_untuned then
+    says why.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        db (_Database): The database's facts.
+        plan (_Plan): The plan.
+        constants (_Constants): The run's constants.
+        draws (dict | None): The run's kept draws (_plan_rows).
+        totals (dict | None): The run's kept hour totals (_plan_rows).
+
+    Returns:
+        _TrainingSet: The rows.
+
+    Raises:
+        _Untrainable: As _plan_rows.
+    """
+    training = _calibrated_rows(conn, db, plan, constants, draws, totals)
+    why = _why_untuned(training, constants)
+    if why is None:
+        outside = ~plan.validation_groups[db.group[plan.pairs]]
+        k = _plan_k(conn, db, plan.pairs[outside], plan.cutoff, constants,
+                    {} if totals is None else totals)
+        if k.mean_gap is not None:
+            return replace(training, validation=plan.validation_groups[training.events],
+                           validation_k=k)
+        why = "no pair outside the events held back to pick settings on has a price gap"
+    return replace(training, why_untuned=why)
 
 
 def _plan_rows(conn: sqlite3.Connection, db: _Database, plan: _Plan, constants: _Constants,

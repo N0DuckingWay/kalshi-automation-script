@@ -7,8 +7,9 @@ Purpose:
     Tests the switched changes to model training (config.MODEL_CHANGES),
     each turned on over settings with every change off, whatever config.py
     ships: what the model learns from, what it can never do, what its files
-    hold, and that a live run can load them. test_model_lab.py tests training
-    with every change off.
+    hold, and that a live run can load them. It also tests which events a
+    month holds back to pick settings on, which takes two of the changes on.
+    test_model_lab.py tests training with every change off.
 
 Dependencies:
     kalshi_betting's config, model_lab, model_live, model_wrappers and
@@ -425,31 +426,65 @@ def _told_each_part(kind: str, training: model_lab._TrainingSet, constants: mode
     return made
 
 
-def test_the_events_are_dealt_out_by_their_newest_deadline(facts, every_constants):
-    """1, 2, 3, 4, 5, 1, 2 ... in the order of (newest later deadline, name), each event once."""
-    plan = model_lab._plan(facts, _MONTH, every_constants)
-    dealt = model_lab._deal_events(facts, plan, 5)
+def _six_events() -> tuple[tuple[str, ...], np.ndarray, np.ndarray]:
+    """Six events' names, then the event and the last day of each of their ten pairs.
+
+    d ends newest, then b, c and e on one day; b's other pair is the oldest of all. Those three
+    are numbered so that neither order by number is an order by name."""
+    names = ("f", "c", "a", "d", "b", "e")
+    days = {"a": [15], "b": [20, 1], "c": [20], "d": [30], "e": [20, 15, 15], "f": [2, 2]}
+    return (names, np.array([names.index(name) for name, ends in days.items() for _ in ends]),
+            np.array([end for ends in days.values() for end in ends]))
+
+
+def _dealt(facts: model_lab._Database, plan: model_lab._Plan) -> np.ndarray:
+    """The part of five each event of a plan is dealt into; -1 for an event of no pair of it."""
+    return model_lab._deal_events(facts.group[plan.pairs], facts.deadline_b[plan.pairs],
+                                  facts.groups, 5)
+
+
+def _by_newest_deadline(facts: model_lab._Database, plan: model_lab._Plan) -> list[str]:
+    """A plan's events in the order of (newest later deadline, name)."""
     newest: dict[str, int] = {}
     for pair in plan.pairs:
         name = facts.groups[facts.group[pair]]
         newest[name] = max(newest.get(name, 0), int(facts.deadline_b[pair]))
-    order = sorted(newest, key=lambda name: (newest[name], name))
+    return sorted(newest, key=lambda name: (newest[name], name))
+
+
+@pytest.fixture(scope="module")
+def mirrored(facts) -> model_lab._Database:
+    """The same facts with each pair's other times running the other way from its later deadline.
+
+    As made, any of them would put the same events newest. A pair's last hour and the moment it
+    settled depend on its result, which must never decide what its event is used for."""
+    turned = facts.first_ts.min() - facts.deadline_b
+    return replace(facts, deadline_a=2 * facts.deadline_b.min() - facts.deadline_b,
+                   label_known_ts=turned, first_ts=turned, last_ts=turned)
+
+
+def test_the_events_are_dealt_out_by_their_newest_deadline(facts, every_constants):
+    """1, 2, 3, 4, 5, 1, 2 ... in the order of (newest later deadline, name), each event once."""
+    plan = model_lab._plan(facts, _MONTH, every_constants)
+    dealt, order = _dealt(facts, plan), _by_newest_deadline(facts, plan)
     assert len(order) == plan.events > 10
     for place, name in enumerate(order):
         assert dealt[facts.groups.index(name)] == place % 5
     assert (np.delete(dealt, [facts.groups.index(name) for name in order]) == -1).all()
 
 
-def test_the_earlier_deadlines_do_not_order_the_events():
-    """Six events whose earlier deadlines run the other way from their later ones, one with two pairs."""
-    names = tuple("abcdef")
-    # Event a's second pair has the newest later deadline of all, so a comes last
-    db = SimpleNamespace(groups=names, group=np.array([0, 1, 2, 3, 4, 5, 0]),
-                         deadline_a=np.array([60, 50, 40, 30, 20, 10, 5]),
-                         deadline_b=np.array([61, 62, 63, 64, 65, 66, 90]))
-    dealt = model_lab._deal_events(db, SimpleNamespace(pairs=np.arange(7)), 3)
-    assert dict(zip(names, dealt.tolist(), strict=True)) == {
-        "b": 0, "c": 1, "d": 2, "e": 0, "f": 1, "a": 2}
+def test_events_that_end_on_one_day_are_dealt_out_by_name():
+    names, event, day = _six_events()
+    assert dict(zip(names, model_lab._deal_events(event, day, names, 3).tolist(), strict=True)) == {
+        "f": 0, "a": 1, "b": 2, "c": 0, "e": 1, "d": 2}
+
+
+def test_only_the_later_deadlines_order_the_events(base_db, mirrored, every_constants):
+    """The rows' parts follow the later deadlines, though a pair's other times would give others."""
+    training = _rows_with(base_db, mirrored, every_constants)
+    order = _by_newest_deadline(mirrored, training.plan)
+    parts = {name: place % 5 for place, name in enumerate(order)}
+    assert training.folds.tolist() == [parts[mirrored.groups[event]] for event in training.events]
 
 
 def test_no_event_is_kept_back_and_every_one_calibrates(base_db, facts, every_rows,
@@ -473,8 +508,7 @@ def test_a_parts_results_never_reach_the_model_that_forecasts_it(base_db, facts,
                                                                  kind, price_start):
     """Its fill values, scaling, stopping point and k included; the other parts' models do change."""
     constants = replace(every_constants, price_start=price_start)
-    plan = model_lab._plan(facts, _MONTH, constants)
-    first = model_lab._deal_events(facts, plan, 5)[facts.group] == 0
+    first = _dealt(facts, model_lab._plan(facts, _MONTH, constants))[facts.group] == 0
     turned = replace(facts, paid=np.where(first, 1 - facts.paid, facts.paid).astype(np.int8))
     before, after = (_rows_with(base_db, told, constants) for told in (facts, turned))
     assert (before.paid != after.paid).tolist() == (before.folds == 0).tolist()
@@ -604,8 +638,7 @@ def test_a_month_whose_parts_hold_one_outcome_does_as_before(base_db, facts, eve
                                                              caplog, price_start):
     """Only the first part's pairs lost, so its model would have nothing to tell apart."""
     constants = replace(every_constants, price_start=price_start)
-    plan = model_lab._plan(facts, _MONTH, constants)
-    first = model_lab._deal_events(facts, plan, 5)[facts.group] == 0
+    first = _dealt(facts, model_lab._plan(facts, _MONTH, constants))[facts.group] == 0
     turned = replace(facts, paid=(~first).astype(np.int8))
     with caplog.at_level("INFO", logger=model_lab.logger.name):
         training = _rows_with(base_db, turned, constants)
@@ -625,7 +658,8 @@ def test_a_month_with_too_few_events_does_as_before(base_db, facts, every_consta
     assert not training.calibrated and not training.held.any() and training.folds is None
     assert _same_rows(training, _rows_with(
         base_db, facts, replace(constants, calibration="newest_events")))
-    assert "too few event groups" in caplog.text
+    assert ("it had too few event groups (41) to keep 41 back for calibration and learn from at "
+            "least as many") in caplog.text
 
 
 def test_a_part_with_no_price_gap_outside_it_does_as_before(base_db, facts, every_constants,
@@ -676,6 +710,204 @@ def test_the_log_names_no_rows_kept_back_when_every_event_calibrates(base_db, fa
     capped = "row weights pair_capped (rows learned from kept with a chance of 16 / planned hours"
     assert told("newest_events").startswith(f"{capped}, rows calibrated on: keep multiplier ")
     assert told("all_events") == f"{capped})"
+
+
+# ── Events held back to pick settings on ──────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def tuned_constants() -> model_lab._Constants:
+    """The run's constants, set so that a month holds events back to pick settings on.
+
+    Models start from the price, and every event calibrates them. Each number differs from
+    calibration's own, so a mix-up shows: the newest tenth of the pairs are 7 events here, where
+    calibration's share gives 11, and a pick would deal them into 7 parts, not 5."""
+    return replace(model_lab._constants_now(), price_start=True, calibration="all_events",
+                   validation_share=0.1, min_validation_events=6, tuning_folds=7)
+
+
+@pytest.fixture(scope="module")
+def tuned_rows(base_db, facts, tuned_constants) -> model_lab._TrainingSet:
+    """The month's training rows, its newest events held back to pick settings on."""
+    return _rows_with(base_db, facts, tuned_constants)
+
+
+def _assert_nothing_held_back(training: model_lab._TrainingSet, why: str) -> None:
+    """Check that a month holds no event back to pick settings on, for this reason and no other."""
+    assert training.validation is None and training.validation_k is None
+    assert training.why_untuned == why
+
+
+@pytest.mark.parametrize(("share", "least", "taken"), [
+    (0.4, 2, "de"), (0.4, 3, "dec"), (0.5, 1, "dec")],
+    ids=["both at once", "the least comes last", "the share comes last"])
+def test_the_newest_events_are_taken_until_both_the_share_and_the_least_are_reached(share, least,
+                                                                                   taken):
+    """Newest first by each event's last deadline; of those on one day, the later name first."""
+    names, event, day = _six_events()
+    found, why = model_lab._newest_groups(event, day, names, share, least, "for calibration")
+    assert "".join(names[place] for place in found) == taken and why is None
+
+
+def test_no_event_is_taken_when_fewer_would_be_left():
+    """Three of the six may be taken; this share of the pairs is only reached with a fourth."""
+    names, event, day = _six_events()
+    assert model_lab._newest_groups(event, day, names, 0.6, 1, "to pick settings on") == (
+        [], "it had too few event groups (6) to keep 4 back to pick settings on and learn from at "
+            "least as many")
+
+
+def test_the_newest_events_are_held_back_whole(base_db, mirrored, tuned_constants):
+    """The fewest that hold a tenth of the pairs, by their later deadlines and no other time."""
+    training = _rows_with(base_db, mirrored, tuned_constants)
+    plan, told = training.plan, training.validation
+    newest = _by_newest_deadline(mirrored, plan)[-7:]
+    assert {mirrored.groups[place] for place in np.flatnonzero(plan.validation_groups)} == set(
+        newest)
+    assert plan.validation_events == 7 and plan.why_untuned is None
+    pairs = [sum(mirrored.groups[mirrored.group[pair]] == name for pair in plan.pairs)
+             for name in newest]
+    assert sum(pairs) >= 0.1 * len(plan.pairs) > sum(pairs[1:])
+    # Every hour of those events is marked and no other, so no event is on both sides
+    assert told.dtype == bool and told.tolist() == [
+        mirrored.groups[event] in newest for event in training.events]
+    assert not set(training.events[told]) & set(training.events[~told])
+    assert training.why_untuned is None
+
+
+def test_the_k_of_the_other_pairs_never_reads_one_held_back(base_db, facts, tuned_rows,
+                                                            tuned_constants):
+    """It reads every hour of the others, and no result or hour of the events held back."""
+    held = tuned_rows.plan.validation_groups[facts.group]
+    others = tuned_rows.plan.pairs[~held[tuned_rows.plan.pairs]]
+    assert tuned_rows.validation_k.hours == facts.buyable_rows[others].sum()
+    assert tuned_rows.validation_k.pairs == len(others)
+    turned = replace(facts, paid=np.where(held, 1 - facts.paid, facts.paid).astype(np.int8))
+    after = _rows_with(base_db, turned, tuned_constants)
+    assert after.validation.tolist() == tuned_rows.validation.tolist()
+    assert after.validation_k == tuned_rows.validation_k
+    assert after.month_k.share_lost != tuned_rows.month_k.share_lost
+
+
+def test_holding_events_back_changes_nothing_a_model_learns_from(base_db, facts, tuned_rows,
+                                                                 tuned_constants):
+    """The month's model still learns from every event and is calibrated on every one."""
+    none = _rows_with(base_db, facts, replace(tuned_constants, min_validation_events=1_000))
+    assert tuned_rows.validation.any() and none.validation is None
+    assert tuned_rows.digest == none.digest and not tuned_rows.held.any()
+    assert tuned_rows.folds.tolist() == none.folds.tolist()
+    assert (tuned_rows.month_k, tuned_rows.fold_k) == (none.month_k, none.fold_k)
+    assert tuned_rows.plan.calibration_events == none.plan.calibration_events == none.plan.events
+
+
+def test_calibration_keeps_its_own_share_and_its_own_parts(mirrored, tuned_rows, tuned_constants):
+    """Its fifth of the pairs is the 11 newest events, and it deals every event into 5 parts."""
+    plan = model_lab._plan(mirrored, _MONTH, tuned_constants)
+    assert {mirrored.groups[place] for place in np.flatnonzero(plan.held_groups)} == set(
+        _by_newest_deadline(mirrored, plan)[-11:])
+    assert set(tuned_rows.folds) == set(range(5)) and len(tuned_rows.fold_k) == 5
+
+
+_NOT_ON_EVERY_EVENT = ("not every event calibrates it, and its newest ones cannot both calibrate "
+                       "it and pick its settings")
+
+
+@pytest.mark.parametrize(("changes", "why"), [
+    ({"price_start": False}, "it does not start from Kalshi's price, which picking settings needs"),
+    ({"sized_to_events": True}, "it is sized to events, which fixes its settings"),
+    ({"calibration": "newest_events"}, _NOT_ON_EVERY_EVENT),
+    # Too few events to calibrate on, whether on all of them or on the newest
+    ({"min_calibration_events": 1_000},
+     "no event calibrates it, so any settings would give the price it starts from"),
+    ({"min_validation_events": 1_000},
+     "it had too few event groups (41) to keep 41 back to pick settings on and learn from at "
+     "least as many")],
+    ids=["not from the price", "sized to events", "on its newest events", "on no event",
+         "too few events"])
+def test_a_month_trained_so_holds_nothing_back(base_db, facts, tuned_constants, changes, why):
+    _assert_nothing_held_back(_rows_with(base_db, facts, replace(tuned_constants, **changes)), why)
+
+
+def test_a_month_that_falls_back_to_its_newest_events_holds_nothing_back(base_db, facts,
+                                                                         tuned_constants):
+    """Only the first part's pairs lost, so its newest events calibrate it, not every one."""
+    first = _dealt(facts, model_lab._plan(facts, _MONTH, tuned_constants))[facts.group] == 0
+    training = _rows_with(base_db, replace(facts, paid=(~first).astype(np.int8)), tuned_constants)
+    assert training.calibrated and training.held.any()
+    _assert_nothing_held_back(training, _NOT_ON_EVERY_EVENT)
+
+
+@pytest.mark.parametrize(("held", "why"), [
+    (False, "the hours outside the events held back to pick settings on hold one outcome only"),
+    (True, "the hours held back to pick settings on hold one outcome only")],
+    ids=["outside them", "in them"])
+def test_with_one_outcome_on_a_side_nothing_is_held_back(base_db, facts, tuned_rows,
+                                                         tuned_constants, held, why):
+    """Every pair on that side paid: no choice could be fitted, or none told from another."""
+    side = tuned_rows.plan.validation_groups[facts.group] == held
+    turned = replace(facts, paid=np.where(side, 1, facts.paid).astype(np.int8))
+    _assert_nothing_held_back(_rows_with(base_db, turned, tuned_constants), why)
+
+
+def test_with_no_price_gap_outside_them_nothing_is_held_back(base_db, facts, tuned_rows,
+                                                             tuned_constants, monkeypatch):
+    others = tuned_rows.plan.pairs[
+        ~tuned_rows.plan.validation_groups[facts.group[tuned_rows.plan.pairs]]]
+    real = model_lab._plan_k
+
+    def none_outside(conn, db, pairs, *rest):
+        """No gap for the pairs outside the events held back; every other k as ever."""
+        found = real(conn, db, pairs, *rest)
+        return replace(found, mean_gap=None) if np.array_equal(pairs, others) else found
+
+    monkeypatch.setattr(model_lab, "_plan_k", none_outside)
+    _assert_nothing_held_back(
+        _rows_with(base_db, facts, tuned_constants),
+        "no pair outside the events held back to pick settings on has a price gap")
+
+
+def test_too_few_held_back_events_with_hours_hold_nothing_back(base_db, facts, tuned_constants):
+    """Seven events are the newest, but so few hours are kept here that two of them have none.
+
+    The other five would be enough for calibration's parts, but not for a pick's."""
+    training = _rows_with(base_db, facts, replace(tuned_constants, max_rows=85))
+    kept = len(set(training.events[training.plan.validation_groups[training.events]].tolist()))
+    assert (training.plan.validation_events, kept) == (7, 5)
+    _assert_nothing_held_back(
+        training, "the events held back to pick settings on include only 5 with training hours, "
+                  "and 7 are needed")
+
+
+def test_the_tuning_settings_are_read_from_their_own_constants(monkeypatch):
+    """As shipped three of them equal calibration's own, so each has a value of its own here."""
+    grids = {kind: {"C": (0.1, 1.0), "depth": (1,)} for kind in config.MODEL_KINDS}
+    for name, value in {"MODEL_VALIDATION_SHARE": 0.35, "MODEL_MIN_VALIDATION_EVENTS": 7,
+                        "MODEL_TUNING_FOLDS": 4, "MODEL_TUNING_RULE": "one_standard_error",
+                        "MODEL_TUNING_GRIDS": grids}.items():
+        monkeypatch.setattr(config, name, value)
+    constants = model_lab._constants_now()
+    assert (constants.validation_share, constants.min_validation_events, constants.tuning_folds,
+            constants.tuning_rule) == (0.35, 7, 4, "one_standard_error")
+    # A copy in plain values, as a kind's settings are, in the order they are written
+    assert constants.tuning_grids == {kind: {"C": [0.1, 1.0], "depth": [1]}
+                                      for kind in config.MODEL_KINDS}
+    assert all(list(grid) == ["C", "depth"] for grid in constants.tuning_grids.values())
+
+
+@pytest.mark.parametrize(("name", "value", "said"), [
+    ("MODEL_VALIDATION_SHARE", 0, "validation_share must be between 0 and 1"),
+    ("MODEL_VALIDATION_SHARE", 1, "validation_share must be between 0 and 1"),
+    ("MODEL_MIN_VALIDATION_EVENTS", -1, "min_validation_events must be a whole number"),
+    ("MODEL_MIN_VALIDATION_EVENTS", 30.0, "min_validation_events must be a whole number"),
+    ("MODEL_TUNING_FOLDS", 1, "MODEL_TUNING_FOLDS must be a whole number of at least 2"),
+    ("MODEL_TUNING_FOLDS", 5.0, "MODEL_TUNING_FOLDS must be a whole number of at least 2"),
+    ("MODEL_TUNING_RULE", "lowest", "MODEL_TUNING_RULE must be one of best, one_standard_error"),
+    ("MODEL_TUNING_GRIDS", {"logit": {}}, "MODEL_TUNING_GRIDS must hold one dict of settings"),
+    ("MODEL_TUNING_GRIDS", {kind: ("C",) for kind in config.MODEL_KINDS},
+     "MODEL_TUNING_GRIDS must hold one dict of settings")])
+def test_a_tuning_setting_that_cannot_be_used_is_refused(monkeypatch, name, value, said):
+    monkeypatch.setattr(config, name, value)
+    with pytest.raises(ValueError, match=said):
+        model_lab._constants_now()
 
 
 # ── Sized to events ───────────────────────────────────────────────────────────

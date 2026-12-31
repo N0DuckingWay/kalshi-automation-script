@@ -118,6 +118,8 @@ _SMALL = {
     "MODEL_SIZED_TO_EVENTS": False,
     "MODEL_EQUAL_AVERAGE": False,
     "MODEL_RESHAPED_INPUTS": False,
+    # And no kind has settings to pick from
+    "MODEL_TUNING_GRIDS": {kind: {} for kind in config.MODEL_KINDS},
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         # Each split looks at most of the columns: few carry the made-up signal, and

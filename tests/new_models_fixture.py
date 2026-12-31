@@ -54,8 +54,9 @@ BALANCE = 10_000.0
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 # Two T-bill rates, so the page's return ratios have something to subtract
 RATES = RiskFreeRates(((date(2026, 6, 1), 0.04), (date(2026, 9, 7), 0.035)), SOURCE_CACHE, None)
-# Small models, trained in a second or two each. Every change to training is off. The
-# fewest pairs to train on leaves five months to test, and each month adds to every training
+# Small models, trained in a second or two each. Every change to training is off, and no
+# kind has settings to pick from. The fewest pairs to train on leaves five months to test,
+# and each month adds to every training
 SMALL = {
     "MODEL_MIN_TRAIN_PAIRS": 160, "MODEL_MIN_TRAIN_EVENTS": 6,
     "MODEL_MIN_CALIBRATION_EVENTS": 3, "MODEL_MIN_ONEHOT_EVENTS": 3,
@@ -67,6 +68,7 @@ SMALL = {
     "MODEL_ROW_WEIGHTS": "hour", "MODEL_PRICE_START": False,
     "MODEL_CALIBRATION": "newest_events", "MODEL_SIZED_TO_EVENTS": False,
     "MODEL_EQUAL_AVERAGE": False, "MODEL_RESHAPED_INPUTS": False,
+    "MODEL_TUNING_GRIDS": {kind: {} for kind in config.MODEL_KINDS},
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
@@ -195,7 +197,8 @@ def without_kind(patcher: pytest.MonkeyPatch, kind: str) -> None:
               "MODEL_FILE_KINDS": tuple(one for one in config.MODEL_FILE_KINDS if one != kind),
               "MODEL_NAMES": {one: name for one, name in config.MODEL_NAMES.items()
                               if one != kind}}
-    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS", "MODEL_TRAINING_VERSIONS"):
+    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS", "MODEL_TUNING_GRIDS",
+                 "MODEL_TRAINING_VERSIONS"):
         patcher.setattr(config, name, {one: value for one, value in getattr(config, name).items()
                                        if one != kind})
     # backtester.py is the one module of the run that holds these under its own name
