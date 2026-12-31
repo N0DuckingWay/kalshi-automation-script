@@ -140,7 +140,7 @@ Rules on other pages: [the hourly data pull](../known-gotchas/backtest-data.md#t
 
 ## `market_details.py`: scheduled closes, trades and data checks
 
-Extra data about the markets a backtest pairs: their full records, every trade, and the close time a live run would have seen. It also checks that the saved data agrees with itself. `backtester.py` uses it, for the replay and to read trades for the pair database. Its two commands are in [run commands](../run-commands.md#data-page-and-saved-market-data).
+Extra data about the markets a backtest pairs: their full records, every trade, and the close time a live run would have seen. It also checks that the saved data agrees with itself. `backtester.py` uses it, for the replay and to read the trades of every contract in the pair database, in a pair or not. Its two commands are in [run commands](../run-commands.md#data-page-and-saved-market-data).
 
 **Look first at:**
 
@@ -236,7 +236,7 @@ Makes, writes and opens `pair_data.sqlite`.
 - `files_beside`: the files another program left beside a database, also used for the models' forecasts
 - `stored_pair_count`: how many pairs a file holds, for the check that a rebuild lost none
 - `PotentialPair` and `PotentialLeg`: what the writer takes. `backtester.potential_pairs` makes them
-- `PotentialContract`: a single contract with the question it asks, which the writer stores hour by hour
+- `PotentialContract`: a single contract with the question it asks, which the writer stores hour by hour. `backtester.potential_pairs` makes these too
 - `META_KEYS`: the facts kept about each build
 
 **It must never:**
@@ -294,12 +294,12 @@ Rules on other pages: [what each input column does to a forecast](../known-gotch
 
 ## `backtester.py`: replays the strategy on settled markets
 
-Finds the pairs in the market history, decides which Mondays each could be bought on, and trades them with the live bot's own sizing code. It also makes the pair database's list of pairs. How it trades is in [the guide](../../guide/backtest.md#how-the-backtest-trades).
+Finds the pairs in the market history, decides which Mondays each could be bought on, and trades them with the live bot's own sizing code. It also makes the pair database's lists of pairs and single contracts. How it trades is in [the guide](../../guide/backtest.md#how-the-backtest-trades).
 
 **Look first at:**
 
 - `run_backtest_sweep`: the whole replay, as `backtest.py` calls it. It gives a `BacktestSweep`
-- `potential_pairs`: the pair database's list of pairs, and its downloads (hourly prices, one-minute prices, trades)
+- `potential_pairs`: the pair database's pairs and single contracts, and their downloads (hourly prices, one-minute prices, trades): the pairs' contracts first, then those in no pair
 - `_prepare_candidates`: downloads the data and finds the pairs, once for every setting
 - `_search_settled_pairs` and `_extract_pairs`: the pair search. `potential_pairs` shares it for the pair database
 - `_entries_for_band` and `_find_entry`: the Mondays each pair may be bought on

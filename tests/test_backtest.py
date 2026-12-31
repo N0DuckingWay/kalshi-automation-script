@@ -93,7 +93,9 @@ not; the two flags together are a parser error, and --dashboard-only refuses
 either. Run for real over two rain markets served by
 test_potential_pairs.py's stubs, the rebuild writes the database the
 read-only reader opens, at config.PAIR_DATA_FILE, with one line before and
-one after; an empty list, a list whose markets got no candles, a build the
+one after; a contract in no pair whose download failed never stops it, and is
+a WARNING only when too many of them failed; an empty list, a list whose
+pairs' markets got no candles, a build the
 writer refuses and any other error are each one WARNING that keeps the old
 database as it was; and a run whose rebuild fails goes on and returns as
 before.
@@ -2334,7 +2336,8 @@ def _empty_list(**provenance) -> backtester.PotentialPairList:
     return backtester.PotentialPairList(pairs=(), candles_for=lambda ticker: None,
                                         trades_for=lambda ticker: None,
                                         minutes_for=lambda ticker: None,
-                                        minutes_missing_share=0.0,
+                                        minutes_missing_share=0.0, contracts=(),
+                                        unpaired_fill=backtester.UnpairedFill(0, 0, 0, 0),
                                         provenance=provenance, data_through=date(2026, 3, 6))
 
 
@@ -2422,6 +2425,37 @@ class TestRefreshPairData:
         # outcome labels; the rebuild adds no WARNING of its own)
         assert _rebuild_warnings(caplog) == []
 
+    @pytest.mark.parametrize(("share", "level"), [(0.75, logging.INFO), (0.74, logging.WARNING)])
+    def test_the_contracts_in_no_pair_never_stop_the_build(self, monkeypatch, caplog, share,
+                                                           level):
+        # Three of the four contracts in no pair have prices missing. Counted
+        # against the pairs' two markets, the two with no hourly prices would
+        # stop the build at either share
+        caplog.set_level(logging.INFO)
+        records = [*_tp._rain_pair(), *(_tp._alone(name, name) for name in
+                                        ("HAIL", "SLEET", "SNOW", "THUNDER"))]
+        candles = {m["ticker"]: _tp._candles(m) for m in records}
+        hourly = {ticker: bars for ticker, bars in candles.items() if ticker not in ("HAIL", "SNOW")}
+        monkeypatch.setattr(backtester, "PAIR_DATA_START_DATE", _tp._START)
+        monkeypatch.setattr(config, "PAIR_DATA_MAX_FAILED_SHARE", share)
+        _tp._Served(monkeypatch, records, candles=hourly,
+                    minutes={ticker: bars for ticker, bars in candles.items() if ticker != "SLEET"})
+        summary = self._refresh()
+        assert (summary.pairs, summary.single_contracts, summary.contracts_without_candles) == (
+            1, 4, 2)
+        [line] = [r for r in caplog.records if "the second download" in r.getMessage()]
+        # (The offline stand-in knows no contract's trades)
+        said = ("Pair database list: the second download, for the 4 contracts in no pair, got no "
+                "hourly prices for 2, no one-minute prices for 1 more and not every trade of 4; "
+                "the next run asks again for what Kalshi failed to serve")
+        if level == logging.WARNING:
+            said += (". More than 74% of them have prices missing "
+                     "(config.PAIR_DATA_MAX_FAILED_SHARE), so Kalshi may have been failing or "
+                     "limiting requests. What is missing for these contracts never stops the "
+                     "rebuild")
+        assert (line.levelno, line.getMessage()) == (level, said)
+        assert _rebuild_warnings(caplog) == []
+
     def test_the_candles_are_fetched_as_the_run_says(self, rain, caplog):
         caplog.set_level(logging.INFO)
         self._refresh(use_cache=False)
@@ -2473,6 +2507,8 @@ class TestRefreshPairData:
                                               trades_for=trades_for,
                                               minutes_for=minutes_for,
                                               minutes_missing_share=0.0,
+                                              contracts=(leg, later),
+                                              unpaired_fill=backtester.UnpairedFill(0, 0, 0, 0),
                                               provenance=provenance,
                                               data_through=date(2025, 3, 10))
         monkeypatch.setattr(backtest, "potential_pairs", lambda *a, **k: listed)
@@ -2500,8 +2536,7 @@ class TestRefreshPairData:
         assert kwargs["out"] == config.PAIR_DATA_FILE
         # With no old file there is no floor on the pairs the new one keeps
         assert kwargs["min_pairs"] is None
-        # No single contract is handed over
-        assert kwargs["contracts"] == ()
+        assert kwargs["contracts"] is listed.contracts
         assert set(kwargs) == {"trades_for", "minutes_for", "contracts", "series_categories",
                                "data_through", "out", "provenance", "min_pairs"}
 
@@ -2530,15 +2565,20 @@ class TestRefreshPairData:
 
     def test_a_list_with_no_candles_keeps_the_old_database(self, monkeypatch, old_database,
                                                            caplog):
-        # The fill got candles for neither market: every pair would be left out
-        records = _tp._rain_pair()
+        # The fills got candles for no market: every pair would be left out
+        records = [*_tp._rain_pair(), _tp._alone("HAIL8", "hail")]
         monkeypatch.setattr(backtester, "PAIR_DATA_START_DATE", _tp._START)
         _tp._Served(monkeypatch, records)
         assert self._refresh() is None
         assert config.PAIR_DATA_FILE.read_bytes() == old_database
         assert [r.getMessage() for r in _rebuild_warnings(caplog)] == [
-            "Pair database not rebuilt: the candle fill got candles for none of the list's 2 "
+            "Pair database not rebuilt: the candle fill got candles for none of the pairs' 2 "
             "markets, so every pair would be left out; the old database, if any, is unchanged"]
+        # The contract in no pair has a WARNING of its own, logged before the
+        # rebuild was refused: it must not say that the database is built
+        [line] = [r for r in caplog.records if "the second download" in r.getMessage()]
+        assert line.levelno == logging.WARNING
+        assert "is built" not in caplog.text
 
     def test_a_refused_build_keeps_the_old_database(self, rain, old_database, caplog):
         # A journal SQLite left beside the old database: the writer refuses
@@ -2588,7 +2628,8 @@ class TestRefreshPairData:
         return backtester.PotentialPairList(pairs=pairs, candles_for=lambda ticker: None,
                                             trades_for=lambda ticker: None,
                                             minutes_for=lambda ticker: None,
-                                            minutes_missing_share=minutes_missing,
+                                            minutes_missing_share=minutes_missing, contracts=(),
+                                            unpaired_fill=backtester.UnpairedFill(0, 0, 0, 0),
                                             provenance=provenance,
                                             data_through=date(2026, 3, 6))
 
@@ -2613,7 +2654,7 @@ class TestRefreshPairData:
         ids=["1 of 20", "2 of 20", "2 of 40", "3 of 40", "1 of 2"])
     def test_a_fill_that_missed_more_than_its_share_keeps_the_old_database(
             self, monkeypatch, old_database, caplog, markets, failures, refused):
-        # More than config.PAIR_DATA_MAX_FAILED_SHARE (5%) of the list's
+        # More than config.PAIR_DATA_MAX_FAILED_SHARE (5%) of the pairs'
         # markets with no candles: refused; exactly 5% or less: built
         monkeypatch.setattr(backtest, "potential_pairs",
                             lambda *a, **k: self._listed(markets, failures))
@@ -2627,7 +2668,7 @@ class TestRefreshPairData:
         assert result is None and handed == []
         assert [r.getMessage() for r in _rebuild_warnings(caplog)] == [
             f"Pair database not rebuilt: the candle fill got no candles for {failures} of the "
-            f"list's {markets} markets, more than the 5% it may miss "
+            f"pairs' {markets} markets, more than the 5% it may miss "
             "(config.PAIR_DATA_MAX_FAILED_SHARE): Kalshi may have failed or limited the "
             "requests, which the next run asks again, or markets that miss on every run (no "
             "close time, none served, or no candle in the window) may have passed the share, "
@@ -2651,7 +2692,7 @@ class TestRefreshPairData:
             return
         assert warnings == [
             f"Pair database not rebuilt: the one-minute prices are missing for {missing:.1%} of "
-            "the time the list's markets were open, more than the 5% that may be missing "
+            "the time the pairs' markets were open, more than the 5% that may be missing "
             "(config.PAIR_DATA_MAX_FAILED_SHARE): what was downloaded is kept, and the next run "
             "asks again only for the rest; the old database, if any, is unchanged"]
 

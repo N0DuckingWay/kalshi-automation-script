@@ -231,7 +231,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 |---|---|
 | `test_pair_db.py` | The pair database's tables, its writer and its read-only reader |
 | `test_pair_features.py` | Each column's name, meaning and value, and that none reads a later hour |
-| `test_potential_pairs.py` | The list of every potential pair, and the download filter |
+| `test_potential_pairs.py` | The list of every potential pair and single contract, their downloads, and the download filter |
 | `test_event_types.py` | The kind of event a title is about, and who decides it |
 | `test_model_lab.py` | Training month by month, with every training change off |
 | `test_model_changes.py` | Each training change switched on, and the events held back to pick settings on |

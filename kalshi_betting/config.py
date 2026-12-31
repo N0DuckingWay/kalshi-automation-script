@@ -1789,8 +1789,8 @@ PAIR_DATA_LEG_CACHE_SIZE = 64
 # per one-hot column): with the roughly 870 one-hot columns Kalshi's
 # categories and tags can give, a batch is about 35 MB
 PAIR_DATA_INSERT_BATCH_ROWS = 5_000
-# The largest share of the markets in the list of potential pairs whose candle
-# fill may fail before a backtest run refuses to rebuild the pair database:
+# The largest share of the potential pairs' markets whose candle fill may fail
+# before a backtest run refuses to rebuild the pair database:
 # 0.05, 5%. The pairs of the markets a fill got no candles for would be left
 # out as no_candles, so past this share backtest._refresh_pair_data keeps the
 # old file, with one WARNING. A miss is either a request Kalshi failed or
@@ -1798,14 +1798,17 @@ PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 # misses on every run (no close time to end a request at, none served by
 # either endpoint, or no candle in its window); should misses of that second
 # kind ever pass this share, every rebuild is refused until it is raised.
-# The real rebuild of 17 December 2026 got no candles for 22 of its list's
+# The real rebuild of 17 December 2026 got no candles for 22 of its pairs'
 # 2,292 markets (about 1%), well inside this share.
 # The same share caps the one-minute prices that may be missing, there
 # counted by how long the markets without any were open and not by market
 # (backtester._fill_minute_candles), because a long-lived market fills more
 # hourly rows. It cannot see a market Kalshi answers only in part: such hours
 # are found one by one (pair_features.minutes_complete), their moves count as
-# not known, and the writer's last log line counts them
+# not known, and the writer's last log line counts them.
+# The contracts in no pair are downloaded after the pairs' and never stop a
+# rebuild: when more than this share of them have prices missing, the run logs
+# one WARNING (backtest._log_unpaired_fill)
 PAIR_DATA_MAX_FAILED_SHARE = 0.05
 # The smallest share of the old pair database's pairs a rebuild must keep:
 # 0.90, 90%. backtest._refresh_pair_data counts the pairs the old file holds
@@ -4376,7 +4379,7 @@ CANDLESTICK_CACHE_FIELDS_VERSION = 3
 # The same for a cached minute candle, which holds only the six fields
 # pair_features.leg_history reads (historical._RECENT_CANDLE_KEYS). It has a
 # version of its own because fetching every minute file again takes about
-# 43,000 requests, which a change to the hourly fields alone must not cause
+# 287,000 requests, which a change to the hourly fields alone must not cause
 MINUTE_CANDLE_CACHE_FIELDS_VERSION = 1
 
 # market_details.py's requests: tickers per request, rows per page, and the

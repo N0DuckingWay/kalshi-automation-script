@@ -25,7 +25,8 @@ Purpose:
     snapshots (depth_model.load_depth_model) so each trade is sized over a
     modeled book, rebuilds the pair database (pair_data.sqlite, every
     potential time-series pair settled since config.PAIR_DATA_START_DATE,
-    hour by hour; _refresh_pair_data) unless --no-pair-data, trains the four
+    and every deadline contract on its own, hour by hour;
+    _refresh_pair_data) unless --no-pair-data, trains the four
     models on that database in a separate process (_train_models, which
     calls model_lab.train_in_process into config.MODELS_DIR) unless
     --no-models, delegates the full backtest simulation to
@@ -67,8 +68,9 @@ Purpose:
 
 Dependencies:
     Imports run_backtest_sweep and BacktestSweep from backtester.py, with
-    potential_pairs (the list of every potential time-series pair settled
-    since config.PAIR_DATA_START_DATE, its candles fetched into the cache),
+    potential_pairs (the list of every potential time-series pair and
+    deadline contract settled since config.PAIR_DATA_START_DATE, their
+    candles and trades fetched into the caches),
     which it hands to pair_db.py's write_pair_data (with PairDataError, a
     refused build, TooFewPairsError, the refusal of a build under the floor
     of pairs to keep, PairDataSummary, what was written, and stored_pair_count,
@@ -111,7 +113,8 @@ Dependencies:
     to fingerprint the code a saved sweep was simulated with.
     Imports config itself, to read PAIR_DATA_FILE (where the pair database
     is written), PAIR_DATA_MAX_FAILED_SHARE and PAIR_DATA_MIN_KEPT_SHARE
-    (the two rebuild refusals) when the rebuild runs, and PAIR_DATA_FILE,
+    (the two rebuild refusals; the first is also the share above which the
+    contracts in no pair get a WARNING) when the rebuild runs, and PAIR_DATA_FILE,
     MODELS_DIR, MODEL_LAB_LOG_FILE, MODEL_KINDS, MODEL_FILE_KINDS,
     MODEL_EQUAL_AVERAGE and MODEL_NAMES when the
     training runs, so tests can point them elsewhere, MODELS_DIRNAME and
@@ -842,14 +845,15 @@ def _unbuildable_reason(listed) -> str | None:
     Such a database would be empty or short of many pairs, and writing it
     would replace a good one, so _refresh_pair_data keeps the old file
     instead. Four cases are known before anything is written: a list with
-    no pair at all, a candle fill that got candles for none of the list's
+    no pair at all, a candle fill that got candles for none of the pairs'
     markets (the writer would then leave every pair out for want of
     candles), a candle fill that got no candles for more than
     config.PAIR_DATA_MAX_FAILED_SHARE of them (the pairs of those markets
     would be left out), and one-minute prices missing for more than that share
-    of the time the markets with candles were open (the models would learn
-    from volatilities that are empty for want of an answer). The
-    count of markets covers two kinds of miss: a request Kalshi
+    of the time the pairs' markets with candles were open (the models would
+    learn from volatilities that are empty for want of an answer). The
+    contracts in no pair count toward none of these (_log_unpaired_fill
+    reports theirs). The count of markets covers two kinds of miss: a request Kalshi
     failed or limited, which is not cached, so the next run asks again; and
     a market that misses on every run (one with no close time, which is
     never asked for, one neither endpoint serves, or one with no candle in
@@ -871,14 +875,14 @@ def _unbuildable_reason(listed) -> str | None:
     if not isinstance(no_candles, int):
         return None
     if no_candles >= len(markets):
-        return (f"the candle fill got candles for none of the list's {len(markets)} markets, "
+        return (f"the candle fill got candles for none of the pairs' {len(markets)} markets, "
                 "so every pair would be left out")
     # Read when called, so tests can move the bound; rounded so a share that
     # lands exactly on a whole number of markets is not pushed past it by
     # floating-point error
     share = config.PAIR_DATA_MAX_FAILED_SHARE
     if no_candles > round(share * len(markets), 9):
-        return (f"the candle fill got no candles for {no_candles} of the list's "
+        return (f"the candle fill got no candles for {no_candles} of the pairs' "
                 f"{len(markets)} markets, more than the {share:.0%} it may miss "
                 "(config.PAIR_DATA_MAX_FAILED_SHARE): Kalshi may have failed or limited the "
                 "requests, which the next run asks again, or markets that miss on every "
@@ -886,11 +890,41 @@ def _unbuildable_reason(listed) -> str | None:
                 "passed the share, which only raising it lets through")
     missing = listed.minutes_missing_share
     if missing > share:
-        return (f"the one-minute prices are missing for {missing:.1%} of the time the list's "
+        return (f"the one-minute prices are missing for {missing:.1%} of the time the pairs' "
                 f"markets were open, more than the {share:.0%} that may be missing "
                 "(config.PAIR_DATA_MAX_FAILED_SHARE): what was downloaded is kept, and the "
                 "next run asks again only for the rest")
     return None
+
+
+def _log_unpaired_fill(fill) -> None:
+    """
+    Log what the download for the contracts in no pair did not get.
+
+    Those contracts never stop a rebuild (_unbuildable_reason counts the
+    pairs' markets alone), so this one line is what says that many of them
+    are missing: a WARNING when more than config.PAIR_DATA_MAX_FAILED_SHARE
+    of them have no hourly or no one-minute prices, INFO otherwise. It is
+    logged before the rebuild goes ahead or is refused, so it never says
+    whether the database is built.
+
+    Args:
+        fill (backtester.UnpairedFill): potential_pairs' counts.
+    """
+    # Read when called, so tests can move it; rounded so a share that lands
+    # exactly on a whole number of contracts is not pushed past it by
+    # floating-point error
+    share = config.PAIR_DATA_MAX_FAILED_SHARE
+    too_many = fill.without_candles + fill.without_minutes > round(share * fill.contracts, 9)
+    logging.log(
+        logging.WARNING if too_many else logging.INFO,
+        "Pair database list: the second download, for the %d contracts in no pair, got no hourly "
+        "prices for %d, no one-minute prices for %d more and not every trade of %d; the next run "
+        "asks again for what Kalshi failed to serve%s", fill.contracts, fill.without_candles,
+        fill.without_minutes, fill.without_trades,
+        f". More than {share:.0%} of them have prices missing (config.PAIR_DATA_MAX_FAILED_SHARE), "
+        "so Kalshi may have been failing or limiting requests. What is missing for these "
+        "contracts never stops the rebuild" if too_many else "")
 
 
 def _pairs_to_keep(out: Path) -> tuple[int | None, int | None]:
@@ -927,12 +961,13 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     Rebuild the pair database (config.PAIR_DATA_FILE), never stopping the run.
 
     The pair database holds every potential time-series pair settled since
-    config.PAIR_DATA_START_DATE, hour by hour (pair_db.open_read_only reads
+    config.PAIR_DATA_START_DATE, and every deadline contract on its own, hour
+    by hour (pair_db.open_read_only reads
     it: the Pairs page, and the models' training, which main() starts right
     after this; no live run reads it). This is the one place its
-    two halves meet: the backtester's list of potential pairs
+    two halves meet: the backtester's list of potential pairs and contracts
     (backtester.potential_pairs, which reads the settled markets and fills
-    the candle cache) and the writer (pair_db.write_pair_data), so pair_db
+    the candle and trades caches) and the writer (pair_db.write_pair_data), so pair_db
     never imports the backtester. main() calls it on a full run, unless
     --no-pair-data, after Kalshi's /series listing and the fee multipliers
     are read (the list reads the multipliers from that same cached file)
@@ -940,8 +975,10 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
 
     One INFO line before the rebuild and one after it (its time, pairs,
     hourly rows, size, peak memory, the impossible pairs and the pairs left
-    out by reason). Whatever goes wrong is one WARNING and None, and the old
-    database, if there is one, is left as it was: a refused build
+    out by reason), with one between them on the contracts in no pair
+    (_log_unpaired_fill), a WARNING when many of their prices are missing.
+    Whatever goes wrong is one WARNING and None, and the old database, if
+    there is one, is left as it was: a refused build
     (pair_db.PairDataError: data that cannot make a sound database, a file
     SQLite left beside the old one, or a build that would keep fewer than
     config.PAIR_DATA_MIN_KEPT_SHARE of the old file's pairs, the floor
@@ -951,8 +988,8 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     floor), a list
     that must not be built (_unbuildable_reason, checked before anything is
     written: no pair, a candle fill that missed more than
-    config.PAIR_DATA_MAX_FAILED_SHARE of the list's markets, or one-minute
-    prices missing for more than that share of the time the markets were
+    config.PAIR_DATA_MAX_FAILED_SHARE of the pairs' markets, or one-minute
+    prices missing for more than that share of the time those markets were
     open), or any other error.
 
     Args:
@@ -1002,11 +1039,12 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
                  "leaves the old file as it was; %s", out, PAIR_DATA_START_DATE, reads, floor)
     try:
         # The writer reads only what it is handed, so the list comes first:
-        # every potential pair, with its markets' candles (hourly and
-        # one-minute) and trades already in their caches, so the build itself
-        # never asks Kalshi
+        # every potential pair and every deadline contract, with their candles
+        # (hourly and one-minute) and trades already in their caches, so the
+        # build itself never asks Kalshi
         listed = potential_pairs(hist_client, live_client, use_cache=use_cache,
                                  latest_data=latest_data)
+        _log_unpaired_fill(listed.unpaired_fill)
         reason = _unbuildable_reason(listed)
         if reason is not None:
             logging.warning("Pair database not rebuilt: %s; the old database, if any, is "
@@ -1014,13 +1052,12 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
             return None
         # The whole database, written beside the old one and swapped in
         # only once complete, from exactly what the list holds, and only
-        # when it keeps at least the floor worked out above
-        # The list holds no single contracts, so the database's two
-        # single-contract tables are left empty
+        # when it keeps at least the floor worked out above. The writer logs
+        # its own counts of the single contracts
         summary = write_pair_data(listed.pairs, listed.candles_for,
                                   trades_for=listed.trades_for,
                                   minutes_for=listed.minutes_for,
-                                  contracts=(),
+                                  contracts=listed.contracts,
                                   series_categories=series_categories,
                                   data_through=listed.data_through, out=out,
                                   provenance=listed.provenance, min_pairs=min_pairs)
@@ -2762,12 +2799,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-pair-data", action="store_true",
         help=f"Skip rebuilding the pair database ({PAIR_DATA_FILENAME} in the repo root, "
              "config.PAIR_DATA_FILE: every potential time-series pair settled since "
-             f"{PAIR_DATA_START_DATE}, config.PAIR_DATA_START_DATE, hour by hour), which "
+             f"{PAIR_DATA_START_DATE}, config.PAIR_DATA_START_DATE, and every deadline "
+             "contract on its own, hour by hour), which "
              "every full run otherwise does after reading Kalshi's series listing and "
              "before the sweep. The rebuild reads those settled markets (from the cache "
              "when it holds them), downloads the hourly and one-minute prices "
-             "and the trades not saved yet, and writes the file; the first one takes "
-             "longest. A failed rebuild is one WARNING, leaves the old "
+             "and the trades not saved yet, and writes the file; the first one can take "
+             "4 to 8 hours (an estimate). A failed rebuild is one WARNING, leaves the old "
              "file as it was, and the backtest goes on",
     )
     pair_data.add_argument(

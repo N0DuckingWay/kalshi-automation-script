@@ -57,7 +57,7 @@ A fourth outcome (A YES with B NO) is impossible for a genuine cumulative-deadli
 
 The bot does not look for *same-title pairs* (one question listed twice); any the account still holds settle on their own. It skips Kalshi's combo (MVE) markets.
 
-**The backtest** replays the strategy on settled markets, entering trades at a weekly checkpoint (Monday 09:00 Pacific), and builds `backtest_dashboard.html`, where a filter bar picks among scenarios for the settings above. Every full run also rebuilds the *pair database* (`pair_data.sqlite`, every potential pair hour by hour) and trains four models that forecast which pairs pay, picking the settings of three of them on past events held back for that. A live run trades on one of them only when you save it under Model based trading.
+**The backtest** replays the strategy on settled markets, entering trades at a weekly checkpoint (Monday 09:00 Pacific), and builds `backtest_dashboard.html`, where a filter bar picks among scenarios for the settings above. Every full run also rebuilds the *pair database* (`pair_data.sqlite`, every potential pair and every contract with a deadline, hour by hour) and trains four models that forecast which pairs pay, picking the settings of three of them on past events held back for that. A live run trades on one of them only when you save it under Model based trading.
 
 ## Setup
 

@@ -53,8 +53,8 @@ Dependencies:
     contract under its category and tags, contract_labels), memory_use (the
     writer's peak memory), numpy and
     the standard library. It never imports the backtester. Imported by
-    backtester (PotentialLeg and PotentialPair, which potential_pairs
-    builds its list of), backtest (whose _refresh_pair_data hands that list
+    backtester (PotentialLeg, PotentialPair and PotentialContract, which
+    potential_pairs builds its list of), backtest (whose _refresh_pair_data hands that list
     to write_pair_data on every full backtest run, the one place the two
     meet, with the fewest pairs to keep, worked out from stored_pair_count
     on the old file), pair_page (which opens a database with open_read_only),
@@ -213,7 +213,8 @@ META_KEYS: dict[str, str] = {
                                  "in full, so their net buying is empty."),
     "contracts_left_out": ("How many single contracts were left out for their own "
                            "record: no question, no stated deadline read from their "
-                           "wording, a result that is neither 'yes' nor 'no', no close "
+                           "wording or one of 31 December 9999 (the last day a date can "
+                           "hold), a result that is neither 'yes' nor 'no', no close "
                            "time, no settlement time, or a time after the day the data "
                            "was gathered."),
     "pairs_with_other_event_types": ("How many stored pairs' two contracts differ in "
@@ -247,10 +248,10 @@ META_KEYS: dict[str, str] = {
                "wording test and share one question and outcome label."),
     "potential_pairs": ("How many potential pairs the list the database was built from "
                         "held, before the writer left any out."),
-    "candle_fill_failures": ("How many of that list's contracts got no hourly candles "
+    "candle_fill_failures": ("How many of those pairs' contracts got no hourly candles "
                              "when the candle cache was filled: none were served, or "
                              "the contract has no close time to end a request at."),
-    "minute_fill_failures": ("How many of that list's contracts with hourly candles got no "
+    "minute_fill_failures": ("How many of those pairs' contracts with hourly candles got no "
                              "one-minute candles, so their volatilities are empty."),
     "peak_memory_mib": (
         "The most memory the process that built the database had held in RAM "
@@ -1950,8 +1951,9 @@ def _left_out_for_its_record(contract: PotentialContract, day_after: int) -> boo
     """
     Whether a single contract's own record keeps it out of the single
     contracts' tables: it has no question, no stated deadline read from its
-    wording, a result that is neither "yes" nor "no", no close time, no
-    settlement time, or a time after the UTC day the data was gathered.
+    wording or one of 31 December 9999 (the last day a date can hold), a
+    result that is neither "yes" nor "no", no close time, no settlement
+    time, or a time after the UTC day the data was gathered.
 
     Args:
         contract (PotentialContract): The contract.
@@ -1961,6 +1963,10 @@ def _left_out_for_its_record(contract: PotentialContract, day_after: int) -> boo
         bool: True when it is left out.
     """
     if not contract.question or type(contract.stated_deadline) is not date:
+        return True
+    # Its hours to deadline would run to the day after it
+    # (pair_features.deadline_end_ts), which no date can hold
+    if contract.stated_deadline == date.max:
         return True
     if contract.result not in _RESULTS:
         return True

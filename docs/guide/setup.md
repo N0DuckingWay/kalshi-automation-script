@@ -123,7 +123,7 @@ The bot creates every file below, except the ones marked "you create it" and `st
 
 - **`backtest_sweep.pkl.gz`** is what `--dashboard-only` rebuilds the page from, and what `--new-models-only` updates. Every full backtest replaces it.
 - **`k_table.json` and `k_by_days.json`** change nothing until you save their values on the Trading tab: no live run reads the files. A full backtest that does not measure them removes them. `--dashboard-only` never does, so it can leave a file from an earlier run beside a page that does not show it.
-- **`pair_data.sqlite`** holds every potential time-series pair settled since 1 January 2024, one row per pair per hour. It also has two tables for single contracts, which a backtest leaves empty. Every full backtest rebuilds it unless you pass `--no-pair-data`; `--pair-data-only` rebuilds it alone. A build that fails, or that would keep fewer than 90% of the old file's pairs, leaves the old file in place.
+- **`pair_data.sqlite`** holds every potential time-series pair settled since 1 January 2024, one row per pair per hour. It also holds every contract with a "by <date>" deadline on its own, in a pair or not, one row per hour it had a price. Every full backtest rebuilds it unless you pass `--no-pair-data`; `--pair-data-only` rebuilds it alone. A build that fails, or that would keep fewer than 90% of the old file's pairs, leaves the old file in place.
 - **`models/`** holds each kind's final model files, their list (`manifest.json`), the kept forecasts (`predictions.sqlite`) with their checksum (`predictions.sha256`), and each tested month's models (`walk_forward/`). **Never load a model file, or a `backtest_sweep.pkl.gz`, that came from anywhere else:** loading one runs code.
 - **The two test folders** hold your own settings and purchases, so do not share them. `model_weight_test/` may be deleted. In `model_accuracy_test/`, keep `tries.json`, which counts the tries used.
 
@@ -145,8 +145,8 @@ backtest_cache/
   open_day/                       today's settled markets, from the hourly data pull
   candlesticks_v3/                hourly prices, one file per market
   candlesticks_1m_v1/             one-minute prices, for the pair database only
-  trades/                         every trade of each pair market
-  market_details.jsonl.gz         each pair market's times, strikes and rules text
+  trades/                         every trade of each market in a pair or the pair database
+  market_details.jsonl.gz         the same markets' times, strikes and rules text
   event_titles_v2.json            event titles
   event_facts.json                each event's settlement sources
   event_fee_overrides.json        events that set a fee of their own

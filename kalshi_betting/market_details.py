@@ -7,10 +7,11 @@ Purpose:
     The backtest's side data about each market, and the checks that it agrees
     with itself. Three kinds of data are fetched and kept apart from the
     settled-market corpus, so the corpus and its caches are untouched:
-      - each pair market's extra fields (its timing fields, and the numbers,
-        strikes and rules text), from /markets and /historical/markets, 100
-        tickers a request;
-      - every trade of each pair market, from /historical/trades and
+      - the extra fields (the timing fields, and the numbers, strikes and
+        rules text) of each pair market and of every market of the pair
+        database, in a pair or not, from /markets and /historical/markets,
+        100 tickers a request;
+      - every trade of each of those markets, from /historical/trades and
         /markets/trades;
       - a record of live markets' scheduled closes, which a command saves so a
         later run can learn which field gives the close a live run sees.
@@ -98,8 +99,9 @@ _FILE_SAFE_TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # The fields this module keeps from a market's record, each with the JSON type
 # it must have ("number" means an int or a float, never a bool). Every market
-# gets TIMING_FIELDS; a pair market's "full" record also gets FULL_ONLY_FIELDS
-# (volumes, prices, strikes and rules text), which only full records carry.
+# gets TIMING_FIELDS; a market asked for in full (a pair's, or one of the pair
+# database) also gets FULL_ONLY_FIELDS (volumes, prices, strikes and rules
+# text), which only full records carry.
 _NUMBER = "number"
 TIMING_FIELDS: dict[str, Any] = {
     "ticker": str,

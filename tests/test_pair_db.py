@@ -1154,6 +1154,11 @@ class TestWriterSingleContracts:
             scanner.deadline_profile("Will it happen?", title, subtitle),
             "Will it happen?", title, subtitle)
         assert unread is None  # the title and the outcome label name two days
+        # The last day a date can hold: its hours to deadline would run to the
+        # day after it, which does not exist
+        final = "Will it happen by December 31, 9999?"
+        last_day = scanner.stated_deadline(scanner.deadline_profile("", final, ""), "", final, "")
+        assert last_day == date.max
         # After the end of the day the data was gathered (July 1)
         late = _T + 200 * 24 * _HOUR
         day = date(2025, 3, 5)
@@ -1162,6 +1167,7 @@ class TestWriterSingleContracts:
             _contract(_hand_leg("SILENT", day)),
             _contract(dataclasses.replace(_hand_leg("UNREAD", unread), title=title,
                                           subtitle=subtitle)),
+            _contract(_hand_leg("LASTDAY", last_day)),
             _contract(_hand_leg("VOID", day, result="void")),
             _contract(_hand_leg("UNCLOSED", day, close=None)),
             _contract(_hand_leg("UNSETTLED", day, settlement=None)),
@@ -1178,7 +1184,7 @@ class TestWriterSingleContracts:
         # LONE's last quote stands until its close, 30 hours after its first
         counts = {"single_contracts": 1, "contract_hours": 30, "contracts_without_candles": 1,
                   "contracts_without_minutes": 1, "contracts_without_trades": 0,
-                  "contracts_left_out": 5, "pairs_with_other_event_types": 0}
+                  "contracts_left_out": 6, "pairs_with_other_event_types": 0}
         assert {key: getattr(summary, key) for key in _CONTRACT_COUNT_KEYS} == counts
         assert (summary.single_contracts + summary.contracts_without_candles
                 + summary.contracts_left_out) == len(contracts)
@@ -1195,7 +1201,7 @@ class TestWriterSingleContracts:
         # hourly prices, left out, no trades, no one-minute prices, and the pairs
         # whose two contracts' event types differ
         [line] = [m for m in caplog.messages if m.startswith("Pair database: single contracts")]
-        assert re.findall(r"\d+", line) == ["1", "7", "30", "1", "5", "0", "1", "0"]
+        assert re.findall(r"\d+", line) == ["1", "8", "30", "1", "6", "0", "1", "0"]
 
     def test_only_quoted_hours_are_stored_and_none_from_the_close_on(self, tmp_path):
         # Hourly candles: a YES ask outside the quote range; a quote; a YES ask of

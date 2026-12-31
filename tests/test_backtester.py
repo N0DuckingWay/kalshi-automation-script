@@ -9684,6 +9684,27 @@ class TestGroupableSubset:
         for lone in ("DA", "DB", "DZ", "NW", "LONE", "RX"):
             assert all(m is not by_ticker[lone] for m in subset)
 
+    @pytest.mark.parametrize("seed", [0, 1])
+    def test_handing_on_every_eligible_record_keeps_the_same_ones(self, seed):
+        # The pair database also stores the contracts that share their question
+        # with no other, so its search asks for every eligible record. The
+        # backtest's search does not, and both must keep the same records
+        markets = _ss1_corpus(seed)
+        index = backtester._index_eligible_keys(
+            markets, _ss1_keep, backtester._OutcomeLabelTally())
+        handed: list[tuple[dict, str]] = []
+        kept = backtester._materialize_groupable(
+            markets, _ss1_keep, index, on_eligible=lambda m, key: handed.append((m, key)))
+        assert [id(m) for m in kept] == [id(m) for m in self._subset(markets)]
+        # Every eligible record once, in the market list's order, each with its
+        # grouping key (worked out here without _ts_group_key)
+        assert [(id(m), key) for m, key in handed] == [
+            (id(m), scanner.time_series_group_key(backtester._pair_key(m),
+                                                  m.get("subtitle") or ""))
+            for m in self._eligible(markets)]
+        # Not vacuous: some of them share it with no other
+        assert len(kept) < len(handed)
+
     @pytest.mark.parametrize("ladders", [True, False])
     @pytest.mark.parametrize("seed", [0, 1])
     def test_prepare_candidates_equals_grouping_the_whole_eligible_list(

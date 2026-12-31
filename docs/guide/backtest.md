@@ -96,7 +96,7 @@ python3 -m kalshi_betting.backtest --no-cache      # assemble the market list an
 | `--no-cache` | Off | Puts the market list together again and fetches every price again |
 
 - `--latest-data` replaces the saved list, which can stop another program that is still reading it.
-- `--no-cache` applies to the pair database too, which has a market list of its own. Prices that both use are then downloaded twice, and its one-minute prices again, which can take up to 3 hours. Finished days already on disk are still reused, because a finished day does not change.
+- `--no-cache` applies to the pair database too, which has a market list of its own. Prices that both use are then downloaded twice, and every price of every contract in the database again, which can take 4 to 8 hours (an estimate). Finished days already on disk are still reused, because a finished day does not change.
 
 ### Trading rules for this run
 
@@ -262,15 +262,19 @@ To repair it, delete `backtest_cache/archive_days/` and `backtest_cache/live_day
 
 ### The pair database
 
-Every full run rebuilds `pair_data.sqlite`: every potential pair that settled since 2024-01-01, with one row for each pair and hour. The [Pairs page](#pairs-page) reports on it and [the models](#models) learn from it. No live run reads it, and it does not affect the backtest's own trades. The first rebuild takes longest, because it downloads every trade and every one-minute price of every market in it. Expect from half an hour to 3 hours for the one-minute prices alone. You can stop it with Ctrl-C: it first finishes the few markets it is reading, which can take some minutes. What was downloaded is kept, and the next run carries on.
+Every full run rebuilds `pair_data.sqlite`: every potential pair that settled since 2024-01-01, with one row for each pair and hour. It also holds every contract with a "by <date>" deadline on its own, in a pair or not, with one row for each hour it had a price. The [Pairs page](#pairs-page) reports on the pairs and [the models](#models) learn from them. No live run reads the database, and it does not affect the backtest's own trades.
 
-**Best done with the scheduler stopped.** The download uses much of the account's allowance of price requests for a long time, and hourly live runs share it. A live run repeats nearly every read that Kalshi refuses. It cannot repeat the one it makes when an order's own answer was unclear, and a refusal there leaves that trade for you to sort out by hand. Stop the scheduler, run `python3 -m kalshi_betting.backtest --pair-data-only`, then start it again. Later backtests download only new markets.
+**The first rebuild takes longest: expect 4 to 8 hours (an estimate).** It downloads every trade and every one-minute price of every contract in the database, first those in pairs and then the rest: about 287,000 requests for the one-minute prices alone, and a few GB of disk. You can stop it with Ctrl-C: it first finishes the few markets it is reading, which can take some minutes. What was downloaded is kept, and the next run carries on.
+
+**Best done with the scheduler stopped.** The download uses much of the account's allowance of price requests for hours, and hourly live runs share it. A live run repeats nearly every read that Kalshi refuses. It cannot repeat the one it makes when an order's own answer was unclear, and a refusal there leaves that trade for you to sort out by hand. Stop the scheduler, run `python3 -m kalshi_betting.backtest --pair-data-only`, then start it again. Later backtests download only new markets.
 
 The new file replaces the old one only when it is complete. A rebuild that fails or is refused is one WARNING; the old file stays, and the backtest goes on with the same exit code. It is refused when:
 
-- more than 5% of its markets got no prices, most likely because Kalshi was failing or limiting requests. Run it again later.
-- one-minute prices are missing for more than 5% of the time its markets were open. Run it again: it asks only for what is missing.
+- more than 5% of the pairs' markets got no prices, most likely because Kalshi was failing or limiting requests. Run it again later.
+- one-minute prices are missing for more than 5% of the time the pairs' markets were open. Run it again: it asks only for what is missing.
 - it would keep fewer than 90% of the old file's pairs. If you changed the pairing rules on purpose, move the old file aside and run again.
+
+Missing prices of a contract in no pair never stop a rebuild. When more than 5% of those contracts have prices missing, the log has a WARNING, and the next run asks again for what Kalshi failed to serve.
 
 ## Reading the Backtest page
 

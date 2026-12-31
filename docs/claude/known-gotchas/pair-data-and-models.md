@@ -35,7 +35,7 @@ In this file:
 
 ## The pair database
 
-One SQLite file holds every potential pair that settled since 1 January 2024. A pair is YES on contract A, the earlier deadline, and NO on contract B, the later one. "Potential" means the two contracts could have been paired, whether or not the bot traded them. It also has two tables for [single contracts](#single-contracts), each hour by hour; a backtest hands the writer none, so they are empty.
+One SQLite file holds every potential pair that settled since 1 January 2024. A pair is YES on contract A, the earlier deadline, and NO on contract B, the later one. "Potential" means the two contracts could have been paired, whether or not the bot traded them. It also holds every contract worded as a dated deadline [on its own](#single-contracts), in a pair or not, hour by hour, in two more tables.
 
 - **Where it is:** `config.PAIR_DATA_FILE`, which is `pair_data.sqlite` in the repo root. Git ignores it and every file that SQLite or the writer can leave beside it.
 - **First day covered:** `config.PAIR_DATA_START_DATE` (2024-01-01), whatever `--start-date` a backtest is given.
@@ -48,8 +48,8 @@ One SQLite file holds every potential pair that settled since 1 January 2024. A 
 | `pair_features.py` | Names every column, says what it means and works it out |
 | `event_types.py` | Reads the kind of event, and who decides it, off the titles |
 | `pair_db.py` | Lays out the tables, writes a whole database, opens one read-only |
-| `backtester.potential_pairs` | Builds the list of pairs the writer takes |
-| `backtest._refresh_pair_data` | Hands that list to the writer |
+| `backtester.potential_pairs` | Builds the lists of pairs and single contracts the writer takes, and downloads their prices and trades |
+| `backtest._refresh_pair_data` | Hands both lists to the writer |
 
 **Keep these imports as they are** (each module's `TestImports` pins them). `pair_features` may import only `config`, `event_types`, `historical` and `scanner` from the package, because live runs use it to build a model's row. It must never import the backtester, the depth model or a dashboard. `pair_db` never imports the backtester.
 
@@ -349,7 +349,9 @@ A pair is left out under the first of these reasons it fails, in this order (`pa
 
 Each contract handed over on its own is counted once: stored, in `contracts_without_candles` when its hourly candles are missing or cannot be read, or in `contracts_left_out` for its own record. Neither stops the build.
 
-- **Left out for its record:** no question, no stated deadline read from its wording, a result that is neither yes nor no, no close time, no settlement time, or a time after the day the data was gathered.
+- **A backtest hands over every contract the exact test keeps** ([the two filters](#the-two-filters)), each once, the pairs' contracts included.
+- **Its question is stored in the form two listings of it share** (`backtester._shared_question`). Kalshi sometimes lists one question twice in slightly different words ("vote on SAVE America Act", "vote on the SAVE America Act"). The stored form is the one the one-trade-per-ladder rule compares (`scanner.ladder_keys`): it ignores case, "the", "a" and "an", quote marks and ?!:;(), and keeps every number. A question with nothing left keeps its own words. **Known limit:** "Before Mar 20" and "By Mar 24" of one question count as two questions.
+- **Left out for its record:** no question, no stated deadline read from its wording or one of 31 December 9999 (the last day a date can hold, and its hours to deadline would run to the day after it), a result that is neither yes nor no, no close time, no settlement time, or a time after the day the data was gathered.
 - **Stored hours are quoted hours only,** from its first candle up to the first of its close and its settlement: a YES ask from $0.01 to $0.99 and a NO ask, the two together at least $1 (`contract_columns`' `quoted`). A contract with candles but no quoted hour is stored with `quoted_hours` 0.
 - **A ticker handed over twice is one contract,** its first record.
 - **Its event types are its own,** and the meta count `pairs_with_other_event_types` counts the stored pairs whose two contracts' types differ.
@@ -399,7 +401,7 @@ The same pairs, single contracts, candles, trades, series listing and last day o
 
 ## The list of potential pairs
 
-`backtester.potential_pairs` finds every pair the database could hold and downloads their hourly candles, one-minute candles and trades. It shares the backtest's search (`_search_settled_pairs`), so every pairing rule is the same. It differs in these ways:
+`backtester.potential_pairs` finds every pair and every single contract the database could hold and downloads their hourly candles, one-minute candles and trades. It shares the backtest's search (`_search_settled_pairs`), so every pairing rule is the same. It differs in these ways:
 
 | | The database's list | The backtest's pairs |
 |---|---|---|
@@ -410,7 +412,7 @@ The same pairs, single contracts, candles, trades, series listing and last day o
 
 - **Short-lived pairs are kept.** A pair that opens and closes between two Mondays is in the list, though the backtest never sees it. Live runs look for pairs many times a day, so they can buy one. In December 2026 about 27% of the list's pairs were ones the backtest's own search never formed.
 - **Every pair the backtest finds is in the list,** given the same start date and markets (`tests/test_potential_pairs.py::TestTheListHoldsEveryBacktestPair`).
-- **A pair with a contract that has no ticker or event ticker is left out,** with one WARNING that gives the count.
+- **A pair with a contract that has no ticker or event ticker is left out,** with one WARNING that gives the count. So is such a contract on its own, with a WARNING of its own.
 - **Never read a scheduled close here.** The database orders pairs by stated deadline and ends their rows at recorded times. `tests/test_strategy.py` pins this.
 - **Its log lines start with `Pair database list:`,** so they cannot be mistaken for the backtest's.
 
@@ -441,9 +443,13 @@ The markets are saved in `backtest_cache/settled_markets_2024-01-01_pair-data-v1
 
 ### Candles and trades
 
+- **The pairs' contracts are downloaded first, then the contracts in no pair** (`backtester._fill_contracts`, called once for each). What the first download missed can stop a build; what the second missed never does. Keep the two apart, and take the shares a build is refused on from the first alone.
+- **What the second download missed** is one line that starts `Pair database list: the second download`. It is a WARNING when more than 5% of those contracts have no hourly or no one-minute prices (`config.PAIR_DATA_MAX_FAILED_SHARE`).
+- **Two open limits of the second download.** It runs even when the first already missed too much for a build, because a build is refused only once both are done; what it saves is used by the next run. And should more than 5% of the contracts in no pair never have prices at Kalshi, its WARNING would be logged on every run; how many do is not measured.
+- **The second download is by far the larger the first time:** hourly prices for 14,693 contracts, the trades of about 13,400 and about 244,000 requests for one-minute prices (worked out from the saved files in December 2026). How long that takes is under [one-minute prices](backtest-data.md#one-minute-prices).
 - **Candles** go into the cache the backtest uses, one file for each market. See [when a saved candle file is reused](backtest-data.md#when-a-saved-candle-file-is-reused). A market whose request failed is not saved as empty, so the next build asks again.
 - **Trades** go into `backtest_cache/trades/`. A file is written only when the trades add up to the market's total volume, so a saved file always holds every trade. It is never downloaded again, even with `--no-cache`, because a settled market trades no more.
-- **A market gets no file and an empty net buying** when its trades cannot be read to the end, do not add up to its volume, or its volume cannot be read. One WARNING counts such markets, and the next build asks again. It never stops a build.
+- **A market gets no file and an empty net buying** when its trades cannot be read to the end, do not add up to its volume, or its volume cannot be read. Each of the two downloads counts its own such markets in one WARNING, and the next build asks again. It never stops a build.
 
 ## The rebuild on every full backtest
 
@@ -451,12 +457,14 @@ The markets are saved in `backtest_cache/settled_markets_2024-01-01_pair-data-v1
 
 ### When a rebuild is refused
 
-- **The list has no pair,** or no market in it got candles.
-- **More than 5% of its markets got no candles** (`config.PAIR_DATA_MAX_FAILED_SHARE`). On 17 December 2026 it was 22 of 2,292, about 1%. **Open limit:** some markets miss on every run. If those alone ever pass 5%, every rebuild is refused until you raise the share.
-- **The one-minute prices are missing for more than 5% of the time its markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest. It counts markets that got no one-minute price at all. A market Kalshi answers only in part is not refused: the moves of its hours that do not end on the hourly price count as not known, and the build's last log line counts those hours.
+- **The list has no pair,** or none of the pairs' markets got candles.
+- **More than 5% of the pairs' markets got no candles** (`config.PAIR_DATA_MAX_FAILED_SHARE`). On 17 December 2026 it was 22 of 2,292, about 1%. **Open limit:** some markets miss on every run. If those alone ever pass 5%, every rebuild is refused until you raise the share.
+- **The one-minute prices are missing for more than 5% of the time the pairs' markets were open** (the same setting). It goes by time and not by market, because a long-lived market fills more rows. What was downloaded is kept, so the next run asks only for the rest. It counts markets that got no one-minute price at all. A market Kalshi answers only in part is not refused: the moves of its hours that do not end on the hourly price count as not known, and the build's last log line counts those hours.
 - **It would keep fewer than 90% of the old file's pairs** (`config.PAIR_DATA_MIN_KEPT_SHARE`). Settled markets only ever join the list, so a sound rebuild keeps about as many or more. If you changed the pairing rules on purpose, move the old file aside and run again.
 - **The old file's pairs cannot be counted** because of an unexpected error.
 - **The writer refuses it.** See [What stops the whole build](#what-stops-the-whole-build).
+
+Neither 5% counts the contracts in no pair. [What is missing for those](#candles-and-trades) is only logged.
 
 With no old file, or one that is damaged or of another format, there is no smallest number of pairs to keep. The first log line says which applies.
 

@@ -798,9 +798,10 @@ def question_of(contract: Contract) -> str:
     """
     key = scanner.time_series_group_key(f"{contract.event_title} | {contract.title}",
                                         contract.subtitle)
-    # The finder's own label for a question, which ignores case and small words
+    # The finder's own label for a question, which ignores case and small words.
+    # backtester._shared_question is the rule this follows
     labels = dict(scanner.ladder_keys("", key))
-    return labels.get("question", key)
+    return labels.get("question") or key
 
 
 @functools.cache

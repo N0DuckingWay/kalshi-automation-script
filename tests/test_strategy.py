@@ -3217,8 +3217,8 @@ class TestTimeSeriesKellyParity:
         for name in ("_can_ever_enter", "_checkpoint_floor", "_fetch_candles_parallel",
                      "_candle_window_open", "_extract_pairs", "_attach_leg_quotes",
                      "_leg_quotes", "_prepare_candidates", "_search_settled_pairs",
-                     "_candle_request", "_fill_candle_cache", "_potential_leg",
-                     "potential_pairs"):
+                     "_candle_request", "_fill_candle_cache", "_fill_contracts",
+                     "_potential_leg", "potential_pairs"):
             assert not _calls_to(functions[name], "_maturity_close"), name
         # The private key is read by _maturity_close and written only by
         # _write_scheduled_close (and popped with the switch off)
