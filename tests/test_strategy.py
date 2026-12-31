@@ -5526,7 +5526,7 @@ class TestTimeSeriesKellyParity:
 
     def test_ast_no_live_module_imports_model_lab(self):
         # model_lab trains the models (scikit-learn and XGBoost, imported
-        # inside its functions) and can run for about an hour: no module the
+        # inside its functions) and can run for an hour or two: no module the
         # live-path walk covers (every package module but the backtest side,
         # which may call the training) imports it, so no live run loads a
         # model library or trains on its account

@@ -23,9 +23,11 @@ Purpose:
     had a quoted price, with the columns pair_features.CONTRACT_COLUMNS lists
     and a draw by which a share of the hours can be chosen). Its two views:
     pair_hours (each hourly row with both contracts' titles, categories, tags
-    and outcomes, for reading) and modelling (each hourly row a model may
-    learn from, with the pair's outcome, its one-hot columns and no category
-    or tag text, the impossible pairs left out).
+    and outcomes, for reading) and modelling (each hourly row of every pair
+    but the impossible ones, with the columns a pair model may read, no
+    category or tag text, and the pair's outcome; the pair models learn only
+    from its rows with buyable = 1, the hours in which the pair could be
+    bought).
 
     The layout is made in two steps, create_tables (the tables whose columns
     are fixed) and then finish_layout (the one-hot table, the two indexes and
@@ -690,8 +692,9 @@ FROM snapshots AS s
 JOIN pairs AS p ON p.pair_id = s.pair_id
 LEFT JOIN contracts AS ca ON ca.ticker = p.ticker_a
 LEFT JOIN contracts AS cb ON cb.ticker = p.ticker_b""",
-        # The rows a model may learn from: no category or tag text (the one-hot
-        # columns stand for them), and no impossible pair
+        # The rows for a pair model, which learns only from those with buyable = 1:
+        # no category or tag text (the one-hot columns stand for them), and no
+        # impossible pair
         f"""CREATE VIEW modelling AS
 SELECT {view_keys},
   {", ".join(model_inputs)},

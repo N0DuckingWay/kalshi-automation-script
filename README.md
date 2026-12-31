@@ -233,7 +233,7 @@ start_dashboard.sh  starts the dashboard and the defaults server
 | `v2_probe.py` | The order-path check |
 | `backtest.py`, `backtester.py`, `historical.py` | The backtest's command line, simulation and data download |
 | `dashboard.py`, `eda.py`, `pair_page.py`, `model_page.py`, `glossary.py`, `input_definitions.py` | The backtest, Data, Pairs and Models pages, their glossary, and what each input column of the models means |
-| `pair_db.py`, `pair_features.py`, `event_types.py` | The pair database, its columns, and the kinds of event its pairs are about |
+| `pair_db.py`, `pair_features.py`, `event_types.py` | The pair database, its columns, and the kinds of event its pairs and single contracts are about |
 | `model_lab.py`, `model_wrappers.py`, `input_effects.py` | Model training, the parts of a model the libraries lack, and what each input column does to a forecast |
 | `new_models.py` | Brings the last full backtest up to date when only the models changed (`--new-models-only`) |
 | `depth_model.py`, `market_details.py`, `treasury.py` | The backtest's order-book depth model, market side data, and T-bill rates for Sharpe and Sortino |

@@ -5,7 +5,7 @@ Last edited by: Claude
 
 Purpose:
     Builds the test models' results: a small, made-up but realistic
-    backtester.ModelResults (the four models' and the saved live settings'
+    backtester.ModelResults (the models' and the saved live settings'
     results, laid out for the dashboard's Models tab: ModelView and
     ModelResults in kalshi_betting/backtester.py), so a test, or a page
     drawn from that layout, can read one without training a model.
@@ -22,8 +22,9 @@ Purpose:
         "monday", the Monday 9am Pacific checkpoint hour): eight views. With
         "band", "category_k" and "my_rules" each month has a third,
         "my_rules" (the "all" hours the saved rules allow): twelve.
-      - Columns: Logit, Random forest, XGBoost and Neural network (the
-        trained kinds, all four by default), then the saved settings'
+      - Columns: the trained kinds (the four pair ones by default: Logit,
+        Random forest, XGBoost and Neural network; a trained single-contract
+        kind has a column too), then the saved settings'
         column. `saved` picks the saved settings: "band" (the default:
         "Band 20–80% · k 0.75", the spread band 20% to 80% with tier floors
         off and k 0.75), "category_k" ("Per-category k"), "model" (model

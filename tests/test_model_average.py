@@ -4,12 +4,12 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests the fifth forecast a training run can add
+    Tests the extra forecast a training run can add
     (config.MODEL_EQUAL_AVERAGE, off as shipped): the plain average of the
-    four models' chances. It must be exactly that average in every month and
-    in its own file, train nothing again, be missing with a reason when one of
-    the four is, and leave no trace while it is off, except that a choice of
-    it saved earlier can still be read.
+    four pair models' chances. It must be exactly that average in every
+    month and in its own file, train nothing again, be missing with a reason
+    when one of the four is, and leave no trace while it is off, except that
+    a choice of it saved earlier can still be read.
 
 Dependencies:
     kalshi_betting's backtester, config, model_lab, model_live, model_wrappers

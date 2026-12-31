@@ -311,7 +311,7 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 | `market_details.py` | Reads each settled market's full record and trades, and checks that they agree. |
 | `treasury.py` | Reads Treasury bill yields from the US Treasury, for the risk ratios. |
 | `depth_model.py` | Estimates how many contracts waited at each price, since Kalshi keeps no old order books. |
-| `event_types.py` | The word lists that sort pairs by the kind of event they are about, for the models. |
+| `event_types.py` | The word lists that sort pairs and single contracts by the kind of event they are about, for the models. |
 | `pair_features.py` | Works out every column a model may read, by the same rule for the backtest and for live runs. |
 | `pair_db.py` | Writes and reads the pair database, `pair_data.sqlite`. |
 | `model_wrappers.py` | The parts that change a model from its library's standard form, such as the price as a starting point. |

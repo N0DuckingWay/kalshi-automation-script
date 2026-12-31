@@ -5,10 +5,11 @@ Last edited by: Claude
 
 Purpose:
     Tests the models' results layout (laid out for the Models page that
-    model_page.py draws and the dashboard's Models tab shows), for the four
-    kinds of model that forecast whether a time-series pair pays and for the
-    saved live settings. It checks config.py's model constants of the layout (the
-    kinds and their names, and how few calibration tenths may pass),
+    model_page.py draws and the dashboard's Models tab shows), for the pair
+    models, their average and the single-contract models, which forecast
+    whether a time-series pair pays, and for the saved live settings. It
+    checks config.py's model constants of the layout (the kinds and their
+    names, and how few calibration tenths may pass),
     backtester.model_results_problems (the layout's one shape check: one
     test per rule, each breaking that rule on a fresh copy of the test
     results and checking the problem is named, and that it never raises),

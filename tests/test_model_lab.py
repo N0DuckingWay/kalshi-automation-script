@@ -4,10 +4,12 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests kalshi_betting/model_lab.py, which trains four kinds of model on
-    the pair database month by month and keeps their forecasts. It runs the
-    training on a made-up pair database (tests/model_lab_fixture.py) with
-    small gates and tiny model settings, and checks what the plan asks of
+    Tests kalshi_betting/model_lab.py, which trains models of pairs and of
+    single contracts on the pair database month by month and keeps their
+    forecasts. This file trains the pair models alone
+    (tests/test_contract_models.py trains the single-contract ones) on a
+    made-up pair database (tests/model_lab_fixture.py) with small gates and
+    tiny model settings, and checks what the plan asks of
     it: which pairs each month's model learns from (only pairs whose later
     deadline passed 14 days before the month and that had settled), which
     rows (buyable hours, kept by a fixed hash at one rate per month), which

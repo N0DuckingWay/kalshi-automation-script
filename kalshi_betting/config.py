@@ -2388,7 +2388,7 @@ MODEL_CHANGES: dict[str, str] = {
     "sized_to_events": "Each model has simpler settings, chosen for how many events there are "
                        "and not how many hours, and each pair counts about once however many "
                        "hours it was open.",
-    "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
+    "equal_average": "The Equal average is one more forecast: the plain average of the four "
                      "pair models' chances, each counting the same.",
     "reshaped_inputs": "Each model reads its inputs in a form that is easier to learn from: a "
                        "missing bid counts as $0 for a pair model (for a single-contract model "
@@ -2490,9 +2490,9 @@ MODEL_MIN_ONEHOT_EVENTS = 5
 # same events. MODEL_CALIBRATION picks them:
 #   newest_events: each month's model learns from its older event groups and
 #     is calibrated on its newest ones. The newest groups are kept back until
-#     they hold at least 20% of the month's pairs and at least 30 groups; with
-#     too few groups the month's model learns from them all and is not
-#     calibrated
+#     they hold at least 20% of the month's pairs (or single contracts) and at
+#     least 30 groups; with too few groups the month's model learns from them
+#     all and is not calibrated
 #   all_events, the shipped choice: every one of them. The month's events are
 #     dealt into MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a
 #     model that learned from the other four, and the month's model is
