@@ -133,7 +133,8 @@ Notes:
       keeps back whole event groups of the rows it is given to learn from, and
       stops when its forecasts for them no longer improve. An hour's result is
       its event's, so hours of an event it learned from would tell it to go on
-      for too long.
+      for too long. When the setting picked for it is a number of passes, it
+      keeps none back and goes through its rows that many times.
     - Columns. Each month's model reads the database's model input columns
       (its meta table's list, every value from candles at or before the
       hour), less each one-hot column (one Kalshi category or tag on one
@@ -232,6 +233,7 @@ import contextlib
 import copy
 import fcntl
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -246,10 +248,10 @@ import time
 import traceback
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -300,6 +302,10 @@ _RESHAPED_VERSION = "reshaped-inputs-3"
 # The first part of an average's key: change it whenever the same four models
 # would give another average
 _AVERAGE_VERSION = "equal-average-1"
+# In the key of every model whose kind has settings to pick from
+# (config.MODEL_TUNING_GRIDS): change it whenever the code that picks (_tune)
+# could take others from the same rows
+_TUNING_VERSION = "tuning-1"
 _LIMITS_COUNT_WEIGHT = ("logit", "xgboost")
 # The start of scikit-learn's warning that the frozen model takes no weights.
 # It has already learned, so only the calibration needs them
@@ -482,6 +488,17 @@ _MONTH_CHECKS_TABLE = """CREATE TABLE IF NOT EXISTS month_checks (
   new_events TEXT,
   PRIMARY KEY (kind, month, key)
 ) WITHOUT ROWID"""
+# One row per model, a tested month's or a final one (its month is then
+# _FINAL_LABEL): which settings were picked for it and how every candidate
+# scored, or why none was picked (a _Pick's fields, as a JSON object). Made only
+# where the file has none, as above
+_MONTH_PICKS_TABLE = """CREATE TABLE IF NOT EXISTS month_picks (
+  kind TEXT NOT NULL,
+  month TEXT NOT NULL,
+  key TEXT NOT NULL,
+  picked TEXT NOT NULL,
+  PRIMARY KEY (kind, month, key)
+) WITHOUT ROWID"""
 # One row per kind: what each input column does to its final model's forecast
 # (_input_effects' lists, as JSON: effects holds the average effects, and shap a
 # list of two, the interventional SHAP values and the conditional ones), the key
@@ -594,6 +611,12 @@ class TrainingRun:
         conditional_shap (dict[str, tuple]): As shap, for the same kinds and
             hours, with each column changed together with those that move with
             it (ModelResults.conditional_shap).
+        picked (dict[str, tuple]): By trained kind, which settings were picked
+            for its models: ((month's first day, _Pick), ...) for the tested
+            months that have a row in the forecasts file, in order, then
+            ("final", _Pick) for the final model. The average picks nothing, so
+            it is not here. The backtester's ModelResults has no such field: a
+            _Pick is this module's own.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -619,6 +642,7 @@ class TrainingRun:
     input_effects: dict[str, tuple] = field(default_factory=dict)
     shap: dict[str, tuple] = field(default_factory=dict)
     conditional_shap: dict[str, tuple] = field(default_factory=dict)
+    picked: dict[str, tuple] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -941,8 +965,9 @@ def _constants_now() -> _Constants:
             dealt into at least 2 parts), a share, level or ridge is not
             between 0 and 1, MODEL_PARAMS, MODEL_SIZED_PARAMS or
             MODEL_TUNING_GRIDS does not hold a dict for exactly the kinds of
-            config.MODEL_KINDS, MODEL_TRAINING_VERSIONS does not hold a whole
-            number of at least 1 for exactly those kinds,
+            config.MODEL_KINDS, a setting in MODEL_TUNING_GRIDS does not hold
+            a list of at least one value, MODEL_TRAINING_VERSIONS does not
+            hold a whole number of at least 1 for exactly those kinds,
             MODEL_ROW_WEIGHTS is not one of config.MODEL_ROW_WEIGHT_CHOICES,
             it is "pair_leaf" while the random forest's smallest leaf is
             not a whole number of rows, MODEL_PRICE_START,
@@ -959,6 +984,12 @@ def _constants_now() -> _Constants:
                              f"of {config.MODEL_KINDS}")
         settings[name] = {kind: json.loads(json.dumps(dict(params[kind])))
                           for kind in config.MODEL_KINDS}
+    for kind, grid in settings["MODEL_TUNING_GRIDS"].items():
+        for name, values in grid.items():
+            # One value without its comma, (1.0) for (1.0,), is a number
+            if not isinstance(values, list) or not values:
+                raise ValueError("config.MODEL_TUNING_GRIDS must give each setting a list of at "
+                                 f"least one value to try, got {values!r} for {kind}'s {name}")
     training_versions = config.MODEL_TRAINING_VERSIONS
     if (not isinstance(training_versions, Mapping)
             or set(training_versions) != set(config.MODEL_KINDS)
@@ -2193,11 +2224,11 @@ class _TrainingSet:
         votes (np.ndarray | None): float64: how much each row counts when
             each pair has about one vote: 1 / its pair's planned hours / the
             chance the row had of being kept. The last step, the scores of
-            reshaped inputs and the check that stops the neural network read
-            these whatever the rows' own weights are. Neither they nor the
-            events are in the digest, so the keys that need them add them
-            (_model_key): the neural network's always, the others' when a
-            change to training is on.
+            reshaped inputs, the check that stops the neural network and the
+            scores that settings are picked by read these whatever the rows'
+            own weights are. Neither they nor the events are in the digest, so
+            the keys that need them add them (_model_key): the neural
+            network's always, the others' when a change to training is on.
         month_k (MonthlyK | None): The k of all the plan's pairs; None unless
             the model starts from the price.
         folds (np.ndarray | None): int64: the part each row's event is dealt
@@ -3092,7 +3123,15 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
     and every row's vote and event (_change_facts). The neural network's
     covers its rows' votes and events with every change off too: it stops on
     whole events, each pair of them counting about once. With "hour" and every
-    change off nothing is added to the other three kinds' keys.
+    change off nothing is added to the other three kinds' keys but what
+    decides a pick (below).
+
+    For a kind whose settings are picked (config.MODEL_TUNING_GRIDS lists
+    some for it) it also covers what decides the pick: _TUNING_VERSION, the
+    values to try in their order, how many events are held back, scored in how
+    many parts and picked by which rule, which rows are held back, and the k
+    of the pairs outside them. The settings picked are not in it: they follow
+    from the rest, so a kept model is used again without picking them again.
 
     Args:
         kind (str): The model's kind.
@@ -3130,6 +3169,18 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
         digest.update(np.argsort(np.argsort(first))[place].astype(np.int64).tobytes())
         if training.folds is not None:
             digest.update(training.folds.tobytes())
+    grid, k = constants.tuning_grids.get(kind), training.validation_k
+    if grid:
+        digest.update(json.dumps({
+            "version": _TUNING_VERSION,
+            # A list, since the order of the settings and their values decides a tie
+            "grid": [[name, list(values)] for name, values in grid.items()],
+            "share": constants.validation_share, "least_events": constants.min_validation_events,
+            "folds": constants.tuning_folds, "rule": constants.tuning_rule,
+            "k": None if k is None else [k.k, k.mean_gap]}, sort_keys=True).encode())
+        digest.update(b"\x00")
+        if training.validation is not None:
+            digest.update(training.validation.tobytes())
     return digest.hexdigest()
 
 
@@ -3271,7 +3322,8 @@ def _own_kind(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any
 
     The neural network is always model_wrappers.EventStopNetwork, which fills
     and scales for itself and picks when to stop by whole events it does not
-    learn from. The other three are _estimator's. Sized to events, XGBoost is
+    learn from, or goes through its rows a set number of times when it keeps
+    none back. The other three are _estimator's. Sized to events, XGBoost is
     also told which way each price column may move its forecast, by the
     column's place. Nothing else about an untrained model differs then but its
     settings, which the constants already hold.
@@ -3288,7 +3340,7 @@ def _own_kind(kind: str, columns: tuple[str, ...], constants: _Constants) -> Any
     if kind == "neural_network":
         from . import model_wrappers
         params["hidden_layer_sizes"] = tuple(params["hidden_layer_sizes"])
-        # Stops on whole events it did not learn from, not on some of its own rows
+        # Any stop is on whole events it did not learn from, not on some of its own rows
         return model_wrappers.EventStopNetwork(columns, seed=constants.seed, **params)
     if not constants.sized_to_events:
         return _estimator(kind, constants)
@@ -3306,8 +3358,8 @@ def _learn(kind: str, estimator: Any, training: _TrainingSet, rows: np.ndarray |
     """
     Fit one kind's own model on some rows, handing it each thing the way that kind takes it.
 
-    The neural network is told each row's event and vote: it stops on whole
-    events it does not learn from, each pair of them counting about once.
+    The neural network is told each row's event and vote, so it can stop on
+    whole events it does not learn from, each pair of them counting about once.
     Sized to events, the weights of logit and XGBoost are scaled to add up to
     the number of events among the rows, so their penalties are set against
     events, not hours. With reshaped inputs, the step that scores categories
@@ -3429,9 +3481,302 @@ def _fit_on_every_event(kind: str, training: _TrainingSet, constants: _Constants
     return model.fit_to(price, own, training.paid, training.votes, training.events)
 
 
-def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any, int]:
+# ── Picking a model's settings ────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class _Pick:
     """
-    Fit one kind's model on a training set, and calibrate it.
+    What picking chose for one model: the settings, their score and every candidate's.
+
+    A candidate is one choice of the settings config.MODEL_TUNING_GRIDS lists
+    for the model's kind.
+
+    Attributes:
+        settings (dict): The settings picked, by name; {} when nothing was
+            picked, and the model then has its shipped ones.
+        score (float | None): The picked candidate's log loss on the held-back
+            events (_held_back_losses).
+        events (int): How many held-back event groups it was scored on.
+        tried (tuple): ((settings, score, error, moved), ...), every candidate
+            in the grid's order. error is the standard error of its gap to the
+            best score, and moved is how far its own forecasts sit from the
+            price on average, in log-odds, before the last step. The three are
+            None for a candidate that could not be scored.
+        near (int): How many other candidates were not told apart from the
+            best.
+        other (dict | None): What the other rule of config.MODEL_TUNING_RULES
+            would have picked.
+        rule (str | None): The config.MODEL_TUNING_RULE these settings were
+            picked by.
+        worth (float | None): How many equal events the held-back votes are
+            worth: fewer than `events` when one event has many of them.
+        why_not (str | None): Why nothing was picked, in plain words that call
+            the model "it"; None when something was.
+    """
+    settings: dict
+    score: float | None
+    events: int
+    tried: tuple
+    near: int = 0
+    other: dict | None = None
+    rule: str | None = None
+    worth: float | None = None
+    why_not: str | None = None
+
+
+class _Fitted(NamedTuple):
+    """
+    A model fitted with the settings picked for it.
+
+    Attributes:
+        model (Any): The fitted model (its predict_proba gives the forecasts).
+        warned (int): How many warnings the libraries raised, while fitting
+            the candidates too.
+        pick (_Pick): What was picked.
+    """
+    model: Any
+    warned: int
+    pick: _Pick
+
+
+def _candidates(kind: str, constants: _Constants) -> list[dict]:
+    """
+    List every choice of settings to try for a kind: each combination of its grid's values.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        list[dict]: Setting -> value, the grid's first setting changing
+            slowest; [] for a kind with no settings to pick.
+    """
+    grid = constants.tuning_grids.get(kind) or {}
+    return [dict(zip(grid, values, strict=True))
+            for values in itertools.product(*grid.values())] if grid else []
+
+
+def _with_settings(constants: _Constants, kind: str, chosen: dict) -> _Constants:
+    """
+    Give one kind these settings, in a copy no other kind or month sees.
+
+    The neural network's "passes" is a choice between two ways to stop. A
+    number is how often it goes through its rows, all of which it then learns
+    from. config.MODEL_TUNING_EVENT_STOP keeps the stop config.MODEL_PARAMS
+    describes, on whole events it does not learn from.
+
+    Args:
+        constants (_Constants): The run's constants.
+        kind (str): One of config.MODEL_KINDS.
+        chosen (dict): Setting -> value, as _candidates gives them.
+
+    Returns:
+        _Constants: The copy; the kind's other settings are as they were.
+    """
+    params = dict(constants.params[kind])
+    for name, value in chosen.items():
+        if kind == "neural_network" and name == "passes":
+            if value != config.MODEL_TUNING_EVENT_STOP:
+                # A fixed number of passes: no event is kept back to stop on
+                params |= {"held_share": 0.0, "most_passes": int(value)}
+        else:
+            params[name] = value
+    return replace(constants, params={**constants.params, kind: params})
+
+
+def _held_back_losses(model: Any, price: np.ndarray, own: np.ndarray, paid: np.ndarray,
+                      votes: np.ndarray, events: np.ndarray, parts: int) -> np.ndarray:
+    """
+    Score one candidate on the held-back events: one figure for each event.
+
+    The events are dealt into parts, in the order the rows meet them. Each
+    part's forecasts get the last step fitted on the other parts, as the final
+    model's last step is fitted on events it did not learn from. A row counts
+    by its vote (one over its pair's or contract's planned hours), scaled as
+    the last step scales it, so each pair or contract counts about once. It
+    never counts by the hours an event really lasted: that would give the
+    result away. The mean of the figures returned is the vote-weighted log
+    loss. They come in the order of the events' sorted names, so two
+    candidates can be compared event by event.
+
+    Args:
+        model (Any): The fitted candidate (a model_wrappers.LastStepModel).
+        price (np.ndarray): Each held-back row's starting value, in log-odds.
+        own (np.ndarray): Each row's own forecast by the candidate, in
+            log-odds.
+        paid (np.ndarray): 1 for a row that paid $1, else 0.
+        votes (np.ndarray): How much each row counts.
+        events (np.ndarray): Each row's event group.
+        parts (int): How many parts, at least 2 and at most the events.
+
+    Returns:
+        np.ndarray: float64, one figure for each event; not a number where the
+            candidate's forecasts are not.
+    """
+    from . import model_wrappers
+    names, first, place = np.unique(events, return_index=True, return_inverse=True)
+    # Dealt by first appearance, so the parts do not depend on how the groups are numbered
+    dealt = np.empty(len(names), dtype=np.int64)
+    dealt[np.argsort(first)] = np.arange(len(names)) % parts
+    chance = np.empty(len(paid))
+    for part in range(parts):
+        told = dealt[place] == part
+        # The last step a finished model would have, from the other parts alone
+        level, share = model.last_step_for(price[~told], own[~told], paid[~told],
+                                           votes[~told], events[~told])
+        chance[told] = model_wrappers.chance_of(
+            model_wrappers.last_step(price[told], own[told], level, share))
+    chance = np.clip(chance, *config.MODEL_PROBABILITY_BOUNDS)
+    loss = -(paid * np.log(chance) + (1 - paid) * np.log(1 - chance))
+    # The last step's own weights (model_wrappers.fit_last_step scales them the same way)
+    weight = votes * (len(names) / votes.sum())
+    return np.bincount(place, weights=loss * weight, minlength=len(names))
+
+
+def _tune(kind: str, training: _TrainingSet, constants: _Constants) -> _Pick:
+    """
+    Pick a model's settings: try each candidate on the events held back for that.
+
+    A candidate learns from the rows of the other events alone, starting from
+    the k of the other events' pairs, and is scored on the rows of the events
+    held back (_held_back_losses). config.MODEL_TUNING_RULE says which one is
+    taken:
+    - "best": the one with the lowest score.
+    - "one_standard_error": of those not clearly worse than the best, the one
+      whose own forecasts sit closest to the price.
+    Either way a tie goes to the one closest to the price, then to the
+    earlier in the grid. A candidate is clearly worse when its gap to the best
+    is more than one standard error of that gap. The error is worked out from
+    the gap on each event, since two candidates mostly miss the same events:
+    the gap between them is far surer than either score.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        training (_TrainingSet): The model's training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        _Pick: What was picked, or why nothing was.
+    """
+    grid = _candidates(kind, constants)
+    if not grid:
+        return _Pick({}, None, 0, (), why_not="it has no settings to pick")
+    if training.validation is None:
+        return _Pick({}, None, 0, (), why_not=training.why_untuned)
+    told = training.validation
+    votes, events = training.votes[told], training.events[told]
+    groups = len(np.unique(events))
+    losses, moved = [], []
+    for settings in grid:
+        try:
+            model = _own_model(kind, training, ~told, training.validation_k,
+                               _with_settings(constants, kind, settings))
+            price = model.price_odds(training.inputs[told])
+            own = model.own_odds(training.inputs[told], price)
+            found = _held_back_losses(model, price, own, training.paid[told], votes, events,
+                                      constants.tuning_folds)
+            # How far this candidate's own forecasts sit from the price, before the last step
+            far = float(np.average(np.abs(own - price), weights=votes))
+            if not np.isfinite(found).all():
+                raise ValueError("its forecasts are not numbers")
+        except Exception as error:
+            # One candidate that cannot be fitted (a network whose weights blow up raises)
+            # must not cost the kind its month; caught as _walk_forward catches a kind
+            logger.warning("Model training: %s candidate %s could not be scored: %s",
+                           config.MODEL_NAMES[kind], settings, _one_line(error))
+            found, far = np.full(groups, np.nan), float("nan")
+        losses.append(found)
+        moved.append(far)
+    losses = np.stack(losses)                       # candidates x events
+    score = losses.mean(axis=1)
+    # A candidate that could not be scored can never be chosen
+    score = np.where(np.isfinite(score), score, np.inf)
+    if not np.isfinite(score).any():
+        return _Pick({}, None, 0, (), why_not="no setting gave usable forecasts")
+    best = int(score.argmin())
+    # How far each candidate is behind the best, event by event, and how sure that is.
+    # The best is 0 behind itself with an error of 0, so both lists below always hold it
+    behind = losses - losses[best]
+    error = behind.std(axis=1, ddof=1) / math.sqrt(losses.shape[1])
+    gap = score - score[best]
+    distance = np.asarray(moved)
+
+    def closest(candidates: np.ndarray) -> int:
+        """
+        Choose the candidate closest to the price; a tie goes to the earlier.
+
+        Args:
+            candidates (np.ndarray): Their places in the grid, in order.
+
+        Returns:
+            int: Its place.
+        """
+        return int(candidates[np.argmin(distance[candidates])])
+
+    lowest = closest(np.flatnonzero(gap <= 0))      # the lowest score, and any exact tie with it
+    near = np.flatnonzero(gap <= error)             # not clearly worse than the best
+    cautious = closest(near)
+    chosen, other = ((lowest, cautious) if constants.tuning_rule == "best"
+                     else (cautious, lowest))
+    # A candidate that failed keeps None for its three figures: infinity and NaN are not JSON
+    tried = tuple((settings, *(float(x) if np.isfinite(x) else None
+                               for x in (score[i], error[i], moved[i])))
+                  for i, settings in enumerate(grid))
+    # How many equal events the held-back votes are worth: one heavy ladder can hold
+    # nearly half of them, and the pick then rests on far fewer events than are counted
+    by_event = np.bincount(np.unique(events, return_inverse=True)[1], weights=votes)
+    worth = float(by_event.sum() ** 2 / (by_event ** 2).sum())
+    # The best is always in `near`, so one less: the count is of the OTHER candidates
+    return _Pick(grid[chosen], float(score[chosen]), groups, tried,
+                 near=len(near) - 1, other=grid[other], rule=constants.tuning_rule,
+                 worth=worth)
+
+
+def _settings_text(chosen: dict) -> str:
+    """
+    Write a candidate's settings out, for a log line.
+
+    Args:
+        chosen (dict): Setting -> value.
+
+    Returns:
+        str: e.g. "n_estimators=25, max_depth=2".
+    """
+    return ", ".join(f"{name}={value}" for name, value in chosen.items())
+
+
+def _pick_text(pick: _Pick) -> str:
+    """
+    Say what was picked for a model, for its log line.
+
+    Args:
+        pick (_Pick): What was picked.
+
+    Returns:
+        str: e.g. "picked C=0.001 (log loss 0.4312 on 41 held-back events,
+            worth 22 equal ones; 4 tried, 2 others not told apart from it; the
+            cautious rule would take C=0.0001)", or "kept its shipped
+            settings: <why>".
+    """
+    if not pick.settings:
+        return f"kept its shipped settings: {pick.why_not}"
+    # The others are told apart from the lowest score, which only "best" always picks
+    than, rule = (("it", "the cautious rule") if pick.rule == "best"
+                  else ("the best", "the lowest score"))
+    return (f"picked {_settings_text(pick.settings)} (log loss {pick.score:.4f} on {pick.events} "
+            f"held-back events, worth {pick.worth:.0f} equal ones; {len(pick.tried)} tried, "
+            f"{pick.near} other{'' if pick.near == 1 else 's'} not told apart from {than}; "
+            f"{rule} would take {_settings_text(pick.other)})")
+
+
+# ── Fitting a model, and its forecasts ────────────────────────────────────────
+
+def _fit_picked(kind: str, training: _TrainingSet, constants: _Constants) -> _Fitted:
+    """
+    Pick one kind's settings on the events held back for that, fit its model, and calibrate it.
+
+    The settings come first (_tune). What follows is the same whether or not
+    any were picked, and the events they were picked on teach the model too.
 
     With calibration, the model learns from the rows of the groups not kept
     back, and scikit-learn's CalibratedClassifierCV then fits a sigmoid from
@@ -3452,9 +3797,8 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
         constants (_Constants): The run's constants.
 
     Returns:
-        tuple[Any, int]: The fitted model (its predict_proba gives the
-            forecasts), and how many warnings the libraries raised while
-            fitting it.
+        _Fitted: The fitted model, how many warnings the libraries raised, and
+            what was picked.
     """
     if kind == "random_forest" and training.leaf_size is not None:
         # This month's larger leaf, in a copy so no other kind or month sees it
@@ -3481,17 +3825,20 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
         if weights is not None:
             # The frozen model needs no weights: it has already learned
             warnings.filterwarnings("ignore", message=_FROZEN_WEIGHTS_WARNING)
+        pick = _tune(kind, training, constants)
+        if pick.settings:
+            constants = _with_settings(constants, kind, pick.settings)
         if training.folds is not None:
-            return _fit_on_every_event(kind, training, constants), len(caught)
+            return _Fitted(_fit_on_every_event(kind, training, constants), len(caught), pick)
         if constants.price_start:
             held = training.held
             model = _own_model(kind, training, ~held, training.month_k, constants)
             # How far past events say this model deserves to move from the price
             model.fit(training.inputs[held], training.paid[held], training.votes[held],
                       training.events[held])
-            return model, len(caught)
+            return _Fitted(model, len(caught), pick)
         if not training.calibrated:
-            return plain(slice(None)), len(caught)
+            return _Fitted(plain(slice(None)), len(caught), pick)
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.frozen import FrozenEstimator
         from sklearn.model_selection import PredefinedSplit
@@ -3502,7 +3849,26 @@ def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any,
             cv=PredefinedSplit(np.zeros(len(held_inputs), dtype=np.int64))).fit(
                 held_inputs, training.paid[training.held],
                 **({} if weights is None else {"sample_weight": weights[training.held]}))
-    return model, len(caught)
+    return _Fitted(model, len(caught), pick)
+
+
+def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any, int]:
+    """
+    Pick a model's settings and fit it: _fit_picked's model and warnings, without the pick.
+
+    The two scripts that test training choices use it.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        training (_TrainingSet): The rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[Any, int]: The fitted model (its predict_proba gives the
+            forecasts), and how many warnings the libraries raised.
+    """
+    fitted = _fit_picked(kind, training, constants)
+    return fitted.model, fitted.warned
 
 
 def _forecast(model: Any, inputs: np.ndarray) -> np.ndarray:
@@ -4118,9 +4484,10 @@ def _load_month_model(path: Path, kind: str, key: str) -> dict | None:
         key (str): The key it must hold.
 
     Returns:
-        dict | None: What the file holds: "model" (the fitted model) and
-            "trained_at" among the rest. Returns None if the file is
-            missing, cannot be read, or holds another format, kind or key.
+        dict | None: What the file holds: "model" (the fitted model),
+            "picked" (the settings picked for it) and "trained_at" among the
+            rest. Returns None if the file is missing, cannot be read, or
+            holds another format, kind or key.
     """
     import joblib
     try:
@@ -4402,9 +4769,10 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
     forecasts and month records then carry over; its test_rows table is
     renamed old_test_rows, for comparing each row's fingerprint, and a new,
     empty test_rows is made. Otherwise the build starts from empty tables.
-    Either way the yardstick's two tables are there and empty, and the table
-    of the month models' checks is there, with what a carried-over file held.
-    Each of the three is added to a file that lacks it.
+    Either way the yardstick's two tables are there and empty, and the tables
+    of the month models' checks, of the settings picked and of the input
+    columns' effects are there, with what a carried-over file held. Each of
+    the five is added to a file that lacks it.
     SQLite's journal is off: on any failure the whole temporary file is
     thrown away.
 
@@ -4464,7 +4832,8 @@ def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
         conn.execute(_TEST_ROWS_TABLE.replace("CREATE TABLE test_rows",
                                               "CREATE TABLE old_test_rows"))
     conn.execute(_TEST_ROWS_TABLE)
-    for statement in (*_YARDSTICK_TABLES, _MONTH_CHECKS_TABLE, _INPUT_EFFECTS_TABLE):
+    for statement in (*_YARDSTICK_TABLES, _MONTH_CHECKS_TABLE, _MONTH_PICKS_TABLE,
+                      _INPUT_EFFECTS_TABLE):
         conn.execute(statement)
     # Both are filled afresh by every run, from the pair database
     conn.execute("DELETE FROM month_k")
@@ -4938,7 +5307,7 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
             "SELECT kind, file, digest, trained_at, data_through, importance, key FROM finals")}
         parts: dict[str, dict] = {name: {} for name in (
             "entry_check", "calibration", "importance", "history", "month_checks",
-            "input_effects", "shap", "conditional_shap")}
+            "input_effects", "shap", "conditional_shap", "picked")}
         final_models = []
         tested: tuple[date, ...] = ()
         for kind in asked:
@@ -4967,6 +5336,9 @@ def run_from_file(predictions_file: Path | str, kinds: Iterable[str], *,
                  parts["conditional_shap"][kind]) = kept[2:]
             parts["entry_check"][kind] = _entry_check(conn, kind)
             parts["month_checks"][kind] = _month_checks(conn, kind)
+            picks = _month_picks(conn, kind)
+            if picks:
+                parts["picked"][kind] = picks
             final_models.append((
                 kind, file, digest,
                 datetime.strptime(stamp, config.MODEL_MOMENT_FORMAT).replace(tzinfo=UTC),
@@ -5333,6 +5705,67 @@ def _store_month_check(pconn: sqlite3.Connection, kind: str, month: str, key: st
                   "VALUES (?, ?, ?, ?, ?)", (kind, month, key, json.dumps(scores), ranking))
 
 
+def _store_pick(pconn: sqlite3.Connection, kind: str, month: str, key: str, picked: dict
+                ) -> None:
+    """
+    Keep what was picked for a model, in place of any earlier row of it.
+
+    A model can be trained again under the key it had, as when its file is gone.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        month (str): The tested month (YYYY-MM), or _FINAL_LABEL for a final
+            model.
+        key (str): The model's key.
+        picked (dict): Its _Pick's fields, as the model's own file holds them.
+    """
+    pconn.execute("INSERT OR REPLACE INTO month_picks VALUES (?, ?, ?, ?)",
+                  (kind, month, key, json.dumps(picked)))
+
+
+def _has_pick(pconn: sqlite3.Connection, kind: str, month: str, key: str) -> bool:
+    """
+    Whether the forecasts file says what was picked for a model.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        month (str): The tested month (YYYY-MM), or _FINAL_LABEL for a final
+            model.
+        key (str): The model's key.
+
+    Returns:
+        bool: False when the run started from empty tables, say, or from the
+            file of an earlier version, which kept no picks.
+    """
+    return pconn.execute("SELECT 1 FROM month_picks WHERE kind = ? AND month = ? AND key = ?",
+                         (kind, month, key)).fetchone() is not None
+
+
+def _pick_in_file(path: Path) -> dict | None:
+    """
+    Read what was picked for a kept final model from its own file.
+
+    It only says how the model was made, so a failure is logged and leaves it
+    out: the model itself is kept.
+
+    Args:
+        path (Path): The final model's file.
+
+    Returns:
+        dict | None: Its _Pick's fields. Returns None if the file cannot be
+            read or does not hold them.
+    """
+    import joblib
+    try:
+        return joblib.load(path).get("picked")
+    except Exception as exc:
+        logger.warning("Model training: what was picked for %s could not be read: %s", path.name,
+                       _one_line(exc))
+        return None
+
+
 def _store_month_model(pconn: sqlite3.Connection, kind: str, month: str, key: str, file: str,
                        trained_at: str, record: tuple[int, int, int, bool],
                        training: _TrainingSet) -> None:
@@ -5449,6 +5882,34 @@ def _month_checks(pconn: sqlite3.Connection, kind: str) -> tuple:
         for month, learned, new, unseen, ranking in pconn.execute(
             "SELECT month, learned, new_month, new_events, ranking FROM month_checks "
             "WHERE kind = ? ORDER BY month", (kind,)))
+
+
+def _month_picks(pconn: sqlite3.Connection, kind: str) -> tuple:
+    """
+    Read what was picked for a kind's models back, as TrainingRun.picked holds it.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file, complete.
+        kind (str): The kind.
+
+    Returns:
+        tuple: ((month's first day, _Pick), ...) for each tested month that
+            has a row, in month order, then ("final", _Pick) for the final
+            model. A kind with no settings to pick has rows too: they say so.
+            () for the average, which has none, and for a file of an earlier
+            version, which has no such table.
+    """
+    if pconn.execute("SELECT 1 FROM sqlite_master WHERE name = 'month_picks'").fetchone() is None:
+        return ()
+    found = []
+    # "final" sorts after every month, whose name starts with a digit
+    for month, text in pconn.execute(
+            "SELECT month, picked FROM month_picks WHERE kind = ? ORDER BY month", (kind,)):
+        picked = json.loads(text)
+        picked["tried"] = tuple(tuple(candidate) for candidate in picked["tried"])
+        found.append((month if month == _FINAL_LABEL
+                      else datetime.strptime(month, _MONTH_FORMAT).date(), _Pick(**picked)))
+    return tuple(found)
 
 
 # ── The run ────────────────────────────────────────────────────────────────────
@@ -5602,11 +6063,12 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
     Make the forecasts file agree with this run: drop what no longer applies, and list first buys.
 
     It removes everything of a kind with no results this run (its month
-    records and checks, forecasts and final model record), the month records
-    of months no longer tested, every forecast whose row is no longer listed
-    or whose key is not its month model's key, every check of a month model
-    no longer listed, and the old rows; then lists each kind's first buys
-    afresh from the forecasts, and writes the meta values.
+    records and checks, what was picked for its models, forecasts and final
+    model record), the month records of months no longer tested, every
+    forecast whose row is no longer listed or whose key is not its month
+    model's key, every check of a month model no longer listed, what was
+    picked for any model no longer listed, and the old rows; then lists each
+    kind's first buys afresh from the forecasts, and writes the meta values.
 
     Args:
         pconn (sqlite3.Connection): The forecasts file being built.
@@ -5617,7 +6079,8 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         constants (_Constants): The run's constants.
     """
     kept = list(kinds)
-    for table in ("months", "month_checks", "forecasts", "finals", "input_effects"):
+    for table in ("months", "month_checks", "month_picks", "forecasts", "finals",
+                  "input_effects"):
         pconn.execute(f"DELETE FROM {table} WHERE kind NOT IN ({', '.join('?' * len(kept))})",
                       kept)
     tested = [_month_text(month) for month in months]
@@ -5632,6 +6095,12 @@ def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Data
         "DELETE FROM month_checks WHERE NOT EXISTS (SELECT 1 FROM months AS m "
         "WHERE m.kind = month_checks.kind AND m.month = month_checks.month "
         "AND m.key = month_checks.key)")
+    pconn.execute(
+        "DELETE FROM month_picks WHERE NOT EXISTS (SELECT 1 FROM months AS m "
+        "WHERE m.kind = month_picks.kind AND m.month = month_picks.month "
+        "AND m.key = month_picks.key) AND NOT EXISTS (SELECT 1 FROM finals AS f "
+        "WHERE f.kind = month_picks.kind AND month_picks.month = ? "
+        "AND f.key = month_picks.key)", (_FINAL_LABEL,))
     pconn.execute("DROP TABLE old_test_rows")
     pconn.execute("DELETE FROM first_buys")
     # SQLite gives a MIN() query's other columns from the row the minimum
@@ -5758,7 +6227,7 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         entry_check=parts["entry_check"], calibration=parts["calibration"],
         importance=parts["importance"], history=parts["history"],
         input_effects=parts["input_effects"], shap=parts["shap"],
-        conditional_shap=parts["conditional_shap"],
+        conditional_shap=parts["conditional_shap"], picked=parts["picked"],
         settle_dropped=run["settle_dropped"] if any_trained else {},
         first_month=months[0] if any_trained else None,
         data_through=db.data_through, trained_at=trained_at,
@@ -5805,7 +6274,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
 
     Each month's model is also scored on the hours it learned from, once: a
     kept model whose scores this file does not hold yet is read for them,
-    without being trained again.
+    without being trained again. What was picked for it is read from the
+    model's own file in the same way.
 
     With config.MODEL_EQUAL_AVERAGE on, and as long as none of the four kinds
     has dropped out, each month also has their average, worked out from the
@@ -5884,35 +6354,44 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             places = np.zeros(0, dtype=np.int64)
             stamp = old_stamp if old_key == key else None
             learned = _kept_learned_scores(pconn, kind, _month_text(month), key)
+            picked = None
             if path.is_file():
                 places = _unscored(pconn, db, rows, kind, key)
-                if len(places) or stamp is None or learned is None or ask_all:
+                if (len(places) or stamp is None or learned is None or ask_all
+                        or not _has_pick(pconn, kind, _month_text(month), key)):
                     # The kept model is read only when it has rows to forecast,
-                    # or when this file does not yet say when it was trained or
-                    # how it, or the average, scored on the hours it learned from
+                    # or when this file does not yet say when it was trained,
+                    # which settings were picked for it or how it, or the
+                    # average, scored on the hours it learned from
                     payload = _load_month_model(path, kind, key)
                     if payload is None:
                         status = "trained"
                     else:
-                        model = payload["model"]
+                        model, picked = payload["model"], payload.get("picked")
                         stamp = stamp or str(payload.get("trained_at") or "") or None
             else:
                 status = "trained"
             warned = 0
             try:
                 if status == "trained":
-                    model, warned = _fit(kind, training, constants)
+                    model, warned, pick = _fit_picked(kind, training, constants)
+                    logger.info("Model training: %s %s %s", config.MODEL_NAMES[kind],
+                                _month_text(month), _pick_text(pick))
+                    # In plain values: a file must open without this module
+                    picked = asdict(pick)
                     stamp = datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT)
                     _dump({"format": config.MODEL_FILE_FORMAT, "kind": kind,
                            "month": _month_text(month), "key": key, "model": model,
                            "columns": list(training.plan.columns), "trained_at": stamp,
-                           "calibrated": training.calibrated, "versions": versions,
-                           **_weighting_field(training, constants),
+                           "calibrated": training.calibrated, "picked": picked,
+                           "versions": versions, **_weighting_field(training, constants),
                            **_change_field(training, constants)}, path)
                     if old_key is not None and old_key != key:
                         pconn.execute("DELETE FROM forecasts WHERE kind = ? AND key = ?",
                                       (kind, old_key))
                     places = np.arange(len(rows.pair), dtype=np.int64)
+                if picked is not None:
+                    _store_pick(pconn, kind, _month_text(month), key, picked)
                 if len(places):
                     p = _forecast(model, rows.inputs[places][:, training.plan.column_index])
                     _store_forecasts(pconn, db, rows, places, kind, key, p)
@@ -6041,12 +6520,13 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     """
     Build or reuse each kind's final model: learned from every pair known by the day after the data.
 
-    It is built exactly as a month's model, with the cutoff the day after
-    the last day of data, and its file also holds its kind's
-    month-by-month scores. A kind's earlier final file is reused when its
-    key, the last day of data and those scores are unchanged, the forecasts
-    file that says so was carried over (_start_predictions) and the model
-    file's bytes still match its SHA-256; otherwise a new file is written. The
+    It is built exactly as a month's model, its settings picked on the newest
+    events of all, with the cutoff the day after the last day of data, and its
+    file also holds its kind's month-by-month scores. A kind's earlier final
+    file is reused when its key, the last day of data and those scores are
+    unchanged, the forecasts file that says so was carried over
+    (_start_predictions) and the model file's bytes still match its SHA-256;
+    otherwise a new file is written. The
     average's file holds the four models of the other files, and is only
     built when all four exist.
 
@@ -6122,16 +6602,22 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             logger.info("Model training: %s final model reused: %s", config.MODEL_NAMES[kind],
                         held[1])
             if not average:
+                if not _has_pick(pconn, kind, _FINAL_LABEL, key):
+                    picked = _pick_in_file(out_dir / held[1])
+                    if picked is not None:
+                        _store_pick(pconn, kind, _FINAL_LABEL, key, picked)
                 finals[kind]["effects"] = _keep_effects(pconn, kind, key, None,
                                                         out_dir / held[1], training, constants,
                                                         found)
             continue
         try:
             if average:
-                # Its heaviest columns are those of the models in it, listed under each
-                model, warned, shares = _final_average(out_dir, finals, training), 0, ()
+                # It picks nothing itself, and its heaviest columns are those of the models in
+                # it, listed under each
+                model, warned, pick = _final_average(out_dir, finals, training), 0, None
+                shares = ()
             else:
-                model, warned = _fit(kind, training, constants)
+                model, warned, pick = _fit_picked(kind, training, constants)
                 shares = _shares(kind, model, training, constants)
             importance = _importance(shares, constants)
             stamp = datetime.now(UTC).replace(microsecond=0)
@@ -6145,6 +6631,8 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                        "key": key, "training_pairs": facts[0], "training_events": facts[1],
                        "calibration_events": facts[2], "calibrated": facts[3],
                        "history": json.loads(history),
+                       # In plain values: a live run opens the file without this module
+                       **({} if pick is None else {"picked": asdict(pick)}),
                        **_weighting_field(training, constants),
                        **_change_field(training, constants)}
             name, digest = _write_final_model(out_dir, kind, payload, stamp)
@@ -6161,6 +6649,9 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         finals[kind] = {"key": key, "file": name, "digest": digest, "trained_at": stamp,
                         "importance": importance, "training": facts}
         if not average:
+            _store_pick(pconn, kind, _FINAL_LABEL, key, payload["picked"])
+            logger.info("Model training: %s final model %s", config.MODEL_NAMES[kind],
+                        _pick_text(pick))
             finals[kind]["effects"] = _keep_effects(pconn, kind, key, (model, shares),
                                                     out_dir / name, training, constants, found)
         written.append(kind)
@@ -6191,14 +6682,14 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
     Returns:
         dict: "entry_check", "calibration", "importance", "history",
             "month_checks", "input_effects", "shap", "conditional_shap",
-            "final_models", "entries" (manifest entries) and "trained" (the
-            trained kinds, in config.MODEL_FILE_KINDS order).
+            "picked", "final_models", "entries" (manifest entries) and
+            "trained" (the trained kinds, in config.MODEL_FILE_KINDS order).
     """
     finals = run["finals"]
     trained = [kind for kind in config.MODEL_FILE_KINDS if kind in finals]
     out = {"entry_check": {}, "calibration": {}, "importance": {}, "history": {},
            "month_checks": {}, "input_effects": {}, "shap": {}, "conditional_shap": {},
-           "final_models": (), "entries": [], "trained": trained}
+           "picked": {}, "final_models": (), "entries": [], "trained": trained}
     final_models = []
     for kind in trained:
         history, slices, pooled, hours = run["scores"][kind]
@@ -6213,6 +6704,9 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
             out["conditional_shap"][kind] = conditional
         out["entry_check"][kind] = _entry_check(pconn, kind)
         out["month_checks"][kind] = _month_checks(pconn, kind)
+        picks = _month_picks(pconn, kind)
+        if picks:
+            out["picked"][kind] = picks
         final = finals[kind]
         final_models.append((kind, final["file"], final["digest"], final["trained_at"],
                              db.data_through))
@@ -6255,8 +6749,9 @@ def train(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str) -> 
     data and the tested months), one line for each tested month and kind
     (trained or reused, its pairs, event groups and rows, how the rows were
     weighted, whether it was calibrated, the rows forecast and the
-    seconds), each final model, and the finish (seconds, peak memory and
-    the manifest's path) or the failure with its traceback.
+    seconds), each final model, for each model trained one more line with the
+    settings picked for it or why none was, and the finish (seconds, peak
+    memory and the manifest's path) or the failure with its traceback.
 
     Args:
         db_file (Path | str): The pair database (config.PAIR_DATA_FILE for a real run).

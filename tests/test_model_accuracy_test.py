@@ -68,9 +68,11 @@ shared_code = script.weight_test
 # How far two forecasts of one model may differ through rounding alone, with room to spare
 _ROUNDING = 1e-5
 _FOREST = "random_forest"
-# The switches to training as config.py ships them, read before any test patches them
+# The switches to training, and the settings each kind has to pick from, as config.py ships
+# them, read before any test patches them
 _SHIPPED = {"price_start": config.MODEL_PRICE_START, "calibration": config.MODEL_CALIBRATION,
-            "sized_to_events": config.MODEL_SIZED_TO_EVENTS}
+            "sized_to_events": config.MODEL_SIZED_TO_EVENTS,
+            "tuning_grids": config.MODEL_TUNING_GRIDS}
 
 
 def _range(value: float, low: float | None, high: float | None):
@@ -110,6 +112,11 @@ def test_the_versions_are_today_all_together_and_each_alone():
         "price": (True, "newest_events", False),
         "events": (False, "all_events", False),
         "sized": (False, "newest_events", True)}
+    # Only today's models pick their settings: a change is tested on settings that stay the same
+    assert {name: [kind for kind, grid in made.tuning_grids.items() if grid]
+            for name, made in trained.items()} == {
+        **dict.fromkeys(versions, []), "today": ["logit", "xgboost", "neural_network"]}
+    assert all(set(made.tuning_grids) == set(config.MODEL_KINDS) for made in trained.values())
     # The average trains nothing: it has a try of its own. No version changes how the
     # inputs are read: each reads them as config.py says
     assert not {"equal_average", "reshaped_inputs"} & {

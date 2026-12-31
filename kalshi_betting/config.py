@@ -2070,10 +2070,11 @@ MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 # version of its own, and loading refuses a different one
 MODEL_FILE_FORMAT = "model-file-v1"
 # The log file a training run writes, in PROJECT_ROOT: when it started, one
-# line for each tested month and kind (trained or reused), and how it
-# finished or why it failed. model_lab's command line and a backtest run's
-# training (backtest._train_models) read MODEL_LAB_LOG_FILE when they run, so
-# tests can point it elsewhere
+# line for each tested month and kind (trained or reused), one for the settings
+# picked for each model it trained, and how it finished or why it failed.
+# model_lab's command line and a backtest run's training
+# (backtest._train_models) read MODEL_LAB_LOG_FILE when they run, so tests can
+# point it elsewhere
 MODEL_LAB_LOG_FILENAME = "kalshi_model_lab.log"
 MODEL_LAB_LOG_FILE = PROJECT_ROOT / MODEL_LAB_LOG_FILENAME
 # The days after contract B's stated deadline before a pair's outcome counts
@@ -2386,8 +2387,10 @@ MODEL_LEAST_SLOPE = 0.1
 MODEL_SEED = 20_261_216
 # Each kind's settings, handed as keywords to its scikit-learn or XGBoost
 # estimator, or to model_wrappers.EventStopNetwork for the neural network (the
-# seed is MODEL_SEED's). A change to one gives every month's model of that kind
-# a new key, so each is trained and scored again:
+# seed is MODEL_SEED's). What MODEL_TUNING_GRIDS lists values for is picked for
+# each model, on past events held back for that, and what is here stands when
+# nothing could be picked. A change to one gives every month's model of that
+# kind a new key, so each is trained and scored again:
 #   logit: a logistic regression (C is the inverse of its penalty on large
 #     weights; max_iter the most steps its solver takes), after empty values
 #     are filled with each column's median, with a "was empty" column for

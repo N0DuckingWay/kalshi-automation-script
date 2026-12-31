@@ -1056,7 +1056,7 @@ def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_pa
                          built_at=model_lab.forecasts_belong_to(forecasts)[1])
     # One that does not train is named with the reason
     with monkeypatch.context() as patcher:
-        patcher.setattr(model_lab, "_fit", lambda *_, **__: (_ for _ in ()).throw(
+        patcher.setattr(model_lab, "_fit_picked", lambda *_, **__: (_ for _ in ()).throw(
             RuntimeError("no such library")))
         with pytest.raises(nm.Refused, match=f"{config.MODEL_NAMES[added]}.*no such library"):
             nm.train_again(checked)
@@ -1126,7 +1126,7 @@ def test_an_unchanged_model_that_comes_out_differently_stops_it(folder, monkeypa
     ids=["the same model", "an unchanged model", "a model it could not train"])
 def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other, untrained):
     """Its forecasts must never be published under the names of the models trained here."""
-    real = model_lab._fit
+    real = model_lab._fit_picked
 
     def fit(kind, *args, **kwargs):
         """Train a model, unless it is the one the other training cannot."""
@@ -1140,7 +1140,7 @@ def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other,
     with monkeypatch.context() as patcher:
         # python3 -m kalshi_betting.model_lab, after its settings were changed once more
         patcher.setattr(config, "MODEL_PARAMS", {**config.MODEL_PARAMS, **other})
-        patcher.setattr(model_lab, "_fit", fit)
+        patcher.setattr(model_lab, "_fit_picked", fit)
         model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
                         log_file=config.MODEL_LAB_LOG_FILE)
     with pytest.raises(nm.Refused, match="trained again") as refused:
@@ -1197,7 +1197,7 @@ def test_a_pair_database_only_the_training_finds_damaged_asks_for_a_full_run(
 
 
 def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):
-    real = model_lab._fit
+    real = model_lab._fit_picked
 
     def fit(kind, *args, **kwargs):
         """Fail for one kind."""
@@ -1206,7 +1206,7 @@ def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypa
         return real(kind, *args, **kwargs)
 
     _give(monkeypatch, "xgboost")
-    monkeypatch.setattr(model_lab, "_fit", fit)
+    monkeypatch.setattr(model_lab, "_fit_picked", fit)
     refused = _refused_after_training(folder)
     assert "XGBoost" in str(refused) and "no such setting" in str(refused)
     assert ".." not in str(refused)

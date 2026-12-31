@@ -66,11 +66,14 @@ _ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_
 # model uses: raise the number of each kind the change alters, or the word of a switch that is on
 _TRAINING_CODE = {
     **{f"model_lab.{name}": _ANY for name in (
-        "_fit", "_estimator", "_untrained", "_own_kind", "_learn", "_forecast", "_month_rows",
-        "_shares", "_importance", "_base_model", "_last_part", "_ranking", "_learned_scores",
-        "_scores_beside_price", "_price_chance", "_point_scores", "_auc", "YARDSTICK_SCORES",
-        "_GAP_COLUMN")},
+        "_fit", "_fit_picked", "_estimator", "_untrained", "_own_kind", "_learn", "_forecast",
+        "_month_rows", "_shares", "_importance", "_base_model", "_last_part", "_ranking",
+        "_learned_scores", "_scores_beside_price", "_price_chance", "_point_scores", "_auc",
+        "YARDSTICK_SCORES", "_GAP_COLUMN")},
     "model_live.forecast": _ANY,
+    # What picks a model's settings: no switch turns it on, so its word stands on its own
+    **dict.fromkeys(("model_lab._tune", "model_lab._candidates", "model_lab._with_settings",
+                     "model_lab._held_back_losses"), ("_TUNING_VERSION",)),
     "model_lab._own_model": ("_PRICE_START_VERSION", "_ALL_EVENTS_VERSION"),
     "model_lab._PRICE_KEYWORDS": ("_PRICE_START_VERSION",),
     "model_lab._fit_on_every_event": ("_ALL_EVENTS_VERSION",),
@@ -82,9 +85,11 @@ _TRAINING_CODE = {
 # What that code uses of its own module and is left out of the record, with why a change to it
 # needs no version
 _NOT_RECORDED = {
-    **dict.fromkeys(("model_lab._Constants", "model_lab._Database", "model_lab._MonthRows",
-                     "model_lab._TrainingSet", "model_lab.MonthlyK"),
+    **dict.fromkeys(("model_lab._Constants", "model_lab._Database", "model_lab._Fitted",
+                     "model_lab._MonthRows", "model_lab._Pick", "model_lab._TrainingSet",
+                     "model_lab.MonthlyK"),
                     "only holds values; what is done with them is recorded"),
+    **dict.fromkeys(("model_lab.logger", "model_lab._one_line"), "only writes the log"),
     **dict.fromkeys(("model_lab._inputs", "model_lab._pair_rows", "model_lab._snapshot_select",
                      "model_lab._BUYABLE_COLUMN"),
                     "reads the training rows too, and their values are in the key"),
@@ -182,7 +187,9 @@ def _versions() -> dict[str, int | str]:
     """Every version a model's key can hold, by the name it is raised under."""
     return {**{f"MODEL_TRAINING_VERSIONS[{kind}]": config.MODEL_TRAINING_VERSIONS[kind]
                for kind in config.MODEL_KINDS},
-            **{word: getattr(model_lab, word) for word in _WORDS}}
+            **{word: getattr(model_lab, word) for word in _WORDS},
+            # In the key of a kind with settings to pick only, so it can stand for no other code
+            "_TUNING_VERSION": model_lab._TUNING_VERSION}
 
 
 def _number(version: int | str) -> int:
@@ -276,7 +283,7 @@ def _edited(piece: str) -> dict[str, ast.Module]:
 # One piece of each sort: functions, classes, settings and the list of columns, from all four
 # files, used by every model, by one switch or by several
 @pytest.mark.parametrize("piece", [
-    "model_lab._fit", "model_lab.YARDSTICK_SCORES", "model_lab._own_model",
+    "model_lab._fit", "model_lab.YARDSTICK_SCORES", "model_lab._own_model", "model_lab._tune",
     "model_lab._final_average", "model_lab._PRICE_KEYWORDS", "model_live.forecast",
     "model_wrappers.EventStopNetwork", "model_wrappers._Versioned", "model_wrappers.GAP_COLUMN",
     "model_wrappers.log_odds", "pair_features.KEPT_AS_STORED_COLUMNS"])
@@ -526,7 +533,11 @@ def test_the_key_covers_everything_the_code_reads_of_its_rows(base_db):
     plain, voted = _rows(base_db, shipped), _rows(base_db, replace(shipped, row_weights="pair_leaf"))
     on = replace(shipped, price_start=True)
     every = replace(shipped, calibration="all_events")
-    priced, parted = _rows(base_db, on), _rows(base_db, every)
+    # Both, with settings for the logit to pick from: only then is an event held back for that,
+    # and only a kind with settings to pick from reads which
+    tuned = replace(on, calibration="all_events", validation_share=0.1, min_validation_events=6,
+                    tuning_folds=3, tuning_grids={**shipped.tuning_grids, "logit": {"C": [0.1, 1.0]}})
+    priced, parted, picked = _rows(base_db, on), _rows(base_db, every), _rows(base_db, tuned)
     columns = tuple(reversed(plain.plan.columns))
     outcomes = plain.paid.copy()
     outcomes[0] = 1 - outcomes[0]
@@ -561,7 +572,8 @@ def test_the_key_covers_everything_the_code_reads_of_its_rows(base_db):
         "votes": (priced, on, another(priced.votes)),
         "events": (priced, on, np.zeros_like(priced.events)),
         "month_k": (priced, on, k), "folds": (parted, every, (parted.folds + 1) % 5),
-        "fold_k": (parted, every, (k,) * 5)}
+        "fold_k": (parted, every, (k,) * 5), "validation": (picked, tuned, ~picked.validation),
+        "validation_k": (picked, tuned, k)}
     for name, (rows, constants, value) in beside.items():
         assert _key("logit", replace(rows, **{name: value}), constants) != _key(
             "logit", rows, constants), name
@@ -574,10 +586,12 @@ def test_the_key_covers_everything_the_code_reads_of_its_rows(base_db):
                 if _key(kind, moved, shipped) != _key(kind, plain, shipped)] == [
                     "neural_network"], name
     # Whether a model is calibrated follows from the rows kept back, or the parts
-    for rows in (plain, voted, priced, parted):
+    for rows in (plain, voted, priced, parted, picked):
         assert rows.calibrated == (bool(rows.held.any()) or rows.folds is not None)
+        # Why no row is held back to pick settings on only says so in words
+        assert (rows.why_untuned is None) == (rows.validation is not None) == (rows is picked)
     # The pairs name each row's event for the scores kept with a model: the inputs hold their prices
-    follows = {"calibrated", "pair"}
+    follows = {"calibrated", "pair", "why_untuned"}
     assert _read_of_the_rows() <= {*in_digest, *beside, *follows}
     assert _read_of_the_rows() <= {field.name for field in fields(model_lab._TrainingSet)}
 

@@ -147,8 +147,10 @@ TODAY = "today"
 TOGETHER = "together"
 PLAIN = "plain"
 # What the plain version trains with: the two of CHANGES that config.py has on, turned
-# off. config.py's other settings, its reshaped inputs included, stay as they are
-PLAIN_SETTINGS = {"price_start": False, "calibration": "newest_events"}
+# off, and no settings to pick, so each model has those of config.MODEL_PARAMS. config.py's
+# other settings, its reshaped inputs included, stay as they are
+PLAIN_SETTINGS = {"price_start": False, "calibration": "newest_events",
+                  "tuning_grids": {kind: {} for kind in config.MODEL_KINDS}}
 # Each change to training that a try can hold, by its number in the report
 CHANGES = {
     "price": Version(
@@ -214,6 +216,7 @@ def versions() -> dict[str, Version]:
                               {**PLAIN_SETTINGS, **together}),
             PLAIN: Version("Plain", "Changes 1 and 2 turned off: each model does not start "
                            "from Kalshi's price and is calibrated on its newest events only. "
+                           "No settings are picked for it either. "
                            "Every other version but Today adds changes to this one",
                            PLAIN_SETTINGS),
             **{name: replace(change, settings={**PLAIN_SETTINGS, **change.settings})

@@ -372,7 +372,7 @@ The script in the project folder that a person runs. Its flags, exit codes and o
 A person runs `scripts/model_weight_test.py` and `scripts/model_accuracy_test.py` to test choices in how the models are trained. Nothing imports them but their tests, and the second uses parts of the first. They read the pair database and the saved settings (the second also reads the saved forecasts), and each writes only to a folder of its own.
 
 - **The weight test** asks whether training rows should all count the same (`config.MODEL_ROW_WEIGHTS`). Look first at `run_test`, `pick_purchases` and `pick_winner`.
-- **The accuracy test** asks whether three training changes forecast better than Kalshi's own price, each added to a plain version without the two that config.py has on. Look first at `versions`, `reasons_against` (the rules for a pass) and `run_main`.
+- **The accuracy test** asks whether three training changes forecast better than Kalshi's own price, each added to a plain version without the two that config.py has on, which picks no settings either. Look first at `versions`, `reasons_against` (the rules for a pass) and `run_main`.
 - **Neither may change a setting, save a model or send a request.** A person acts on the result.
 - **Train with `model_lab.py`'s own functions.** A copy would test something else than what the bot trains.
 - **Some of their files show your settings or purchases.** Keep those out of anything public. [Two tests of the training choices](../run-commands.md#two-tests-of-the-training-choices) names them and gives the commands.

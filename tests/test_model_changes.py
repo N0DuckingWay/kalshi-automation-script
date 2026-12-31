@@ -903,7 +903,11 @@ def test_the_tuning_settings_are_read_from_their_own_constants(monkeypatch):
     ("MODEL_TUNING_RULE", "lowest", "MODEL_TUNING_RULE must be one of best, one_standard_error"),
     ("MODEL_TUNING_GRIDS", {"logit": {}}, "MODEL_TUNING_GRIDS must hold one dict of settings"),
     ("MODEL_TUNING_GRIDS", {kind: ("C",) for kind in config.MODEL_KINDS},
-     "MODEL_TUNING_GRIDS must hold one dict of settings")])
+     "MODEL_TUNING_GRIDS must hold one dict of settings"),
+    # One value written without its comma, one word, and no value at all
+    *(("MODEL_TUNING_GRIDS", {**dict.fromkeys(config.MODEL_KINDS, {}), "logit": {"C": values}},
+       "MODEL_TUNING_GRIDS must give each setting a list of at least one value to try, got .* for "
+       "logit's C") for values in (1.0, "best", ()))])
 def test_a_tuning_setting_that_cannot_be_used_is_refused(monkeypatch, name, value, said):
     monkeypatch.setattr(config, name, value)
     with pytest.raises(ValueError, match=said):

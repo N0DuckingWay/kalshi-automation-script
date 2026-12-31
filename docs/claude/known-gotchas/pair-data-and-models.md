@@ -485,8 +485,8 @@ A full backtest compares the trained models with your saved live settings and ke
 
 `kalshi_betting/model_lab.py` trains four kinds of model on [the pair database](#the-pair-database). Each forecasts, from one hour's columns, the chance that a pair pays $1. The commands, options and switches are in [the guide](../../guide/backtest.md#models).
 
-- **The four kinds** (`config.MODEL_KINDS`): a logistic regression ("Logit"), a random forest, XGBoost (trees built one after another, each correcting the last) and a small neural network. Their settings are in `config.MODEL_PARAMS`.
-- **The neural network decides when to stop by whole event groups it does not learn from** (`model_wrappers.EventStopNetwork`). It keeps back 15% of the groups it is given, looks at its forecasts for them as it learns, and ends as it was when it forecast them best. The hours of one group share their result, so single hours kept back would mostly be ones it has as good as seen. Each pair kept back has about one vote on where it stops, by its planned hours.
+- **The four kinds** (`config.MODEL_KINDS`): a logistic regression ("Logit"), a random forest, XGBoost (trees built one after another, each correcting the last) and a small neural network. Their settings are in `config.MODEL_PARAMS`, except that those `config.MODEL_TUNING_GRIDS` lists values for are picked for each model, on past events held back for that.
+- **The neural network decides when to stop by whole event groups it does not learn from** (`model_wrappers.EventStopNetwork`). It keeps back 15% of the groups it is given, looks at its forecasts for them as it learns, and ends as it was when it forecast them best. The hours of one group share their result, so single hours kept back would mostly be ones it has as good as seen. Each pair kept back has about one vote on where it stops, by its planned hours. When the setting picked for it is a number of passes, it keeps no group back and goes through its rows that many times.
 - **Each is tested month by month.** Every tested month has its own model of each kind. It learned only from pairs whose outcome was known before that month began, and it is scored on that month's hours.
 - **Then one final model of each kind** learns from every pair known by the last day of data. That is the file a live run can trade.
 - **A kind that fails does not stop the others.** If its library cannot be loaded or its training fails, it is listed as not trained, with the reason. The exception is a month whose training hours cannot be fitted at all, such as when every one is of a pair that paid. Every kind is then listed as not trained.
@@ -723,7 +723,7 @@ python3 -m kalshi_betting.model_lab --show-pins               # list the files a
 
 - **Exit codes:** 0 when at least one kind has a final model, 1 when none has or the training failed, 2 for a wrong option. `--show-pins` trains nothing, exits 0 when some kind has a usable file and 1 when none has, and refuses `--db` and `--out`, because it checks the folder live runs read.
 - **The argument `--show-pins` prints trades real money** in a production run without `--dry-run`. Its last line says so.
-- **The log** is `kalshi_model_lab.log`: one line for each month and kind, then the final models, the time and the peak memory, or the failure.
+- **The log** is `kalshi_model_lab.log`: one line for each month and kind, then the final models, the time and the peak memory, or the failure. Each model trained has one more line, with the settings picked for it and their score, or why none was picked.
 - **A full backtest trains after it rebuilds the pair database and before it simulates,** in a separate process, so the memory is given back. `--no-models` skips it, and the Models page then says there are no results. `--pair-data-only` and `--dashboard-only` never train.
 - **It trains on whatever database is on disk.** The log says which: the one this run rebuilt, the one from before because the rebuild did not replace it, or the one `--no-pair-data` left alone.
 - **A training that fails is one WARNING** (`Models not trained: …` or `Models not trained after N.N min: …`). The backtest goes on, its exit code does not change, and the Models page gives the reason. The same happens with no pair database, or while another training holds the folder.
@@ -951,7 +951,7 @@ The commands and what each option does are in [the guide](../../guide/backtest.m
 4. No more than six tries have used the same months.
 
 - **Why six tries and 98.33%:** each try is another chance to be lucky, so a 10% allowance for luck is shared by six. The weight test and K by days already used two. `tries.json` counts the rest.
-- **The versions it trains:** today's (config.py as it is), a plain one with the price start and calibrating on every event turned off, and that plain one with each change and with all three.
+- **The versions it trains:** today's (config.py as it is), a plain one with the price start and calibrating on every event turned off and no settings picked, and that plain one with each change and with all three.
 - **What counts as another try:** other months, another last day of data, another way of training (the switches and the columns read are part of it) or other saved buying rules. Running the same try again does not count.
 - **It does not compare reshaped inputs with stored ones.** Every version in one try reads its inputs the same way.
 - **Expect a no.** On made-up data with about 150 purchases, a model with a modest real edge passed about 6 times in 100.

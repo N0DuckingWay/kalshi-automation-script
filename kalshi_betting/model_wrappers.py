@@ -1131,6 +1131,27 @@ class LastStepModel(_SavedPart):
         given = {} if start is None else {start: price}
         return log_odds(self.model.predict_proba(inputs, **given)[:, 1])
 
+    def last_step_for(self, price: np.ndarray, own: np.ndarray, paid: np.ndarray,
+                      votes: np.ndarray, events: np.ndarray) -> tuple[float, float]:
+        """
+        Find the last step fit_to would fit on these forecasts, without keeping it.
+
+        Training scores a model with it before it settles which settings to use
+        (model_lab._held_back_losses). The rows must be of events the model did
+        not learn from.
+
+        Args:
+            price (np.ndarray): Each row's starting value, in log-odds.
+            own (np.ndarray): Each row's own forecast, in log-odds.
+            paid (np.ndarray): 1 for a row whose pair paid $1, else 0.
+            votes (np.ndarray): How much each row counts.
+            events (np.ndarray): Each row's event.
+
+        Returns:
+            tuple[float, float]: (level, share), as level_ and share_ hold them.
+        """
+        return self._find(price, own, paid, votes, events)
+
     def fit(self, inputs: np.ndarray, paid: np.ndarray, votes: np.ndarray | None = None,
             events: np.ndarray | None = None) -> "LastStepModel":
         """

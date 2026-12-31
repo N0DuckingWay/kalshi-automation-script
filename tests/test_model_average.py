@@ -123,7 +123,7 @@ def _mean(chances) -> float:
 def test_a_run_with_it_off_never_mentions_it(off_run, monkeypatch, capsys):
     kinds = {kind for kind, *_ in off_run.final_models}
     assert kinds == set(FOUR) and not off_run.not_trained and off_run.changes == ()
-    for table in ("months", "month_checks", "forecasts", "first_buys", "finals"):
+    for table in ("months", "month_checks", "month_picks", "forecasts", "first_buys", "finals"):
         found = {kind for kind, in _rows(off_run.predictions_file,
                                          f"SELECT DISTINCT kind FROM {table}")}
         assert found == set(FOUR), table
@@ -159,9 +159,11 @@ def test_switching_it_on_trains_no_model_again(off_run, average_run):
     assert average_run.finals_trained == (AVERAGE,)
     # The four are the files the earlier run wrote, with the same scores
     assert average_run.final_models[:4] == off_run.final_models
-    for table in ("entry_check", "calibration", "importance", "history", "month_checks"):
+    for table in ("entry_check", "calibration", "importance", "history", "month_checks", "picked"):
         found = getattr(average_run, table)
         assert {kind: found[kind] for kind in FOUR} == getattr(off_run, table), table
+    # It has no settings of its own to pick
+    assert AVERAGE not in average_run.picked
 
 
 def test_every_months_forecast_is_the_plain_average_of_the_four(average_run):
@@ -338,7 +340,7 @@ def _left_out(run: model_lab.TrainingRun, kind: str) -> None:
         "The Equal average model was not trained: it needs all four models, and this run has no "
         f"{name} model.")
     assert [one for one, *_ in run.final_models] == [one for one in FOUR if one != kind]
-    for table in ("months", "month_checks", "forecasts", "first_buys", "finals"):
+    for table in ("months", "month_checks", "month_picks", "forecasts", "first_buys", "finals"):
         assert _rows(run.predictions_file, f"SELECT COUNT(*) FROM {table} WHERE kind IN (?, ?)",
                      (kind, AVERAGE))[0][0] == 0, table
 
@@ -359,7 +361,7 @@ def test_when_one_model_fails_there_is_no_average(base_db, folder, monkeypatch, 
     else:
         gone, = folder.glob("neural_network-*")
     gone.unlink()
-    real = model_lab._fit
+    real = model_lab._fit_picked
 
     def fail(kind, *rest):
         """Fail for the neural network, whose file is missing."""
@@ -367,7 +369,7 @@ def test_when_one_model_fails_there_is_no_average(base_db, folder, monkeypatch, 
             raise RuntimeError("no memory")
         return real(kind, *rest)
 
-    monkeypatch.setattr(model_lab, "_fit", fail)
+    monkeypatch.setattr(model_lab, "_fit_picked", fail)
     run = _train(base_db, folder)
     _left_out(run, "neural_network")
     assert "no memory" in run.not_trained["neural_network"]

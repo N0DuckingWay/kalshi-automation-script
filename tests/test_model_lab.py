@@ -1823,7 +1823,7 @@ def test_a_last_month_with_no_test_hour_keeps_every_model_result(base_db, base_r
 
 # ── A training run read back from its forecasts file ──────────────────────────
 
-_RUN_TABLES = ("entry_check", "calibration", "importance", "history", "month_checks")
+_RUN_TABLES = ("entry_check", "calibration", "importance", "history", "month_checks", "picked")
 
 
 def test_a_training_run_can_be_read_back_from_its_forecasts_file(base_run):
@@ -1914,7 +1914,8 @@ def test_two_forecasts_files_are_compared_by_the_hours_both_hold(base_run, tmp_p
 def test_no_other_module_reads_the_forecasts_files_tables():
     """Its tables may then change without a search for who reads them."""
     package = Path(model_lab.__file__).parent
-    named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?(test_rows|forecasts|finals|first_buys|month_k)\b")
+    named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?"
+                       r"(test_rows|forecasts|finals|first_buys|month_k|month_picks)\b")
     assert [path.name for path in sorted(package.glob("*.py"))
             if named.search(path.read_text(encoding="utf-8"))] == ["model_lab.py"]
 
@@ -2327,13 +2328,15 @@ def test_new_events_are_those_the_month_trained_no_pair_of(base_db, base_run, fa
                for month, plan in plans.items())
 
 
-def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path, monkeypatch):
-    """A new key, a month no longer tested and a kind with no results leave no check behind."""
+def test_checks_and_picks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path,
+                                                               monkeypatch):
+    """A new key, a month no longer tested and a kind with no results leave neither behind."""
     folder = _copy_models(base_run, tmp_path / "models")
     path = folder / config.MODEL_PREDICTIONS_FILENAME
     conn = sqlite3.connect(path)
     with conn:
         conn.execute("INSERT INTO month_checks VALUES ('logit', '2020-01', 'x', '[]', NULL, '[]', '[]')")
+        conn.execute("INSERT INTO month_picks VALUES ('logit', '2020-01', 'x', '{}')")
     conn.close()
     fixture.keep_checksum(folder)
     before = dict(_rows(path, "SELECT kind || month, key FROM months"))
@@ -2345,6 +2348,10 @@ def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path
     assert sorted(kept) == sorted(_rows(path, "SELECT kind, month, key FROM months"))
     assert {kind for kind, _, _ in kept} == set(config.MODEL_KINDS) - {"xgboost"}
     assert set(again.month_checks) == set(again.history)
+    # A final model has a pick of its own beside the months'
+    picked = _rows(path, "SELECT kind, month, key FROM month_picks")
+    assert sorted(picked) == sorted(kept + _rows(path, "SELECT kind, 'final', key FROM finals"))
+    assert set(again.picked) == set(again.history)
     # Logit's own settings changed, so each of its months has a new model and a new check
     assert all((before[kind + month] == key) == (kind != "logit") for kind, month, key in kept)
     assert again.month_checks["logit"] != base_run.month_checks["logit"]
