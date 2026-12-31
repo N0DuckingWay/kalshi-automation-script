@@ -130,9 +130,9 @@ Three more rules keep the future out of a row:
 
 **A new column is always on.** Give it no setting, flag or switch ([the rule](../key-patterns/code-rules.md#new-data-columns)). To add one, do every step, in this order:
 
-1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
+1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. An hourly column that each contract has on its own is named there twice, with `a_` and with `b_`, and `CONTRACT_COLUMNS` takes it from there. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
 2. **Give its meaning,** with its unit and how it is measured, in `COLUMN_MEANINGS`.
-3. **Work it out** in `snapshot_columns` or `pair_columns`. The database's writer and live scoring (`model_live.build_row`) both call these, so there is no second copy of the sum. If it needs data they are not yet given, hand that data over in both callers.
+3. **Work it out** in one place: `contract_columns` for an hourly column each contract has on its own, `snapshot_columns` for one that compares the two, or `pair_columns` for a fact about the pair. The database's writer and live scoring (`model_live.build_row`) both call the last two, and `snapshot_columns` calls the first for each contract, so there is no second copy of the sum. If it needs data they are not yet given, hand that data over in both callers.
 4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `VOLATILITY_COLUMNS` or `VOLATILITY_RATIO_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
 5. **Make the models read it.** With `config.MODEL_RESHAPED_INPUTS` on, as shipped, a stored column reaches a model in one of two ways only. Choose one:
    - **As it is stored:** add it to `pair_features.KEPT_AS_STORED_COLUMNS`. A pair fact there is still left out of a month's model when too few events have it ([the columns a model reads](#the-columns-a-model-reads)).
@@ -158,7 +158,7 @@ Three more rules keep the future out of a row:
 
 ## How the hourly columns are measured
 
-`COLUMN_MEANINGS` and the docstring of `pair_features.snapshot_columns` define every column. This section covers the parts that are easy to get wrong.
+`COLUMN_MEANINGS` and two docstrings in `pair_features.py` define every column: `contract_columns` for one contract's own, `snapshot_columns` for the ones that compare a pair's two. This section covers the parts that are easy to get wrong.
 
 ### A pair's hours
 

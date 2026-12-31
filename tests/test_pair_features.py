@@ -8,12 +8,12 @@ Purpose:
     their plain meanings and the one definition of how each is computed.
 
     The names and meanings: the hourly table's columns, written out here in
-    full and in order; the list of columns a model may read, which never
-    holds the pair's number or hour, a ticker, an outcome, a time or how long
-    the pair lasted; the one-hot name check, which refuses any name that is
-    not lower-case letters, digits and underscores starting with a letter,
-    names another column, or repeats; and the words the meanings use for a
-    length of time.
+    full and in order, and the ones each contract of a pair has; the list of
+    columns a model may read, which never holds the pair's number or hour, a
+    ticker, an outcome, a time or how long the pair lasted; the one-hot name
+    check, which refuses any name that is not lower-case letters, digits and
+    underscores starting with a letter, names another column, or repeats; and
+    the words the meanings use for a length of time.
 
     The computing functions: every hourly column worked out by hand on two
     contracts of about ten candles each; no hourly row ever reads a candle
@@ -23,18 +23,21 @@ Purpose:
     a movement has its own limit); a quiet market's volumes; how each field
     of a candle is read, and what a hand-built LegHistory must hold; a real
     1-cent YES bid against no bid; each rule of the buyable flag and its
-    edges, and that a missing value never reads as buyable; the hours a pair
-    has rows for; the volume rule against the depth model's
-    (depth_model.volume_24h) on random candles, and each window's sum exact
-    however large the volumes before it; the moment a stated deadline ends,
-    across daylight-saving changes; that an unread deadline gives no order;
-    the pair facts, the one-hot values, the labels a contract is filed under
-    (contract_labels) and what a pair paid; what snapshot_columns returns
-    and refuses; the buyable quote
-    range (config.PAIR_FEATURE_QUOTE_RANGE) against the prices the
-    backtest's entry step writes out, the floor the candle fetch writes out
-    and the fetch's NO-ask cap (config.CANDLE_NO_ASK_CEILING); and the
-    module's package imports (config, historical and scanner only).
+    edges, and that a missing value never reads as buyable; the hours a
+    contract has and the ones a pair shares; one contract's own columns
+    (contract_columns) against its pair's, to the last bit, also from a list
+    of hours that starts earlier; that each contract's one-minute prices are
+    worked out once for a pair; an hour's fixed draw (contract_draw); the
+    volume rule against the depth model's (depth_model.volume_24h) on random
+    candles, and each window's sum exact however large the volumes before it;
+    the moment a stated deadline ends, across daylight-saving changes; that
+    an unread deadline gives no order; the pair facts, the one-hot values,
+    the labels a contract is filed under (contract_labels) and what a pair
+    paid; what snapshot_columns returns and refuses; the buyable quote range
+    (config.PAIR_FEATURE_QUOTE_RANGE) against the prices the backtest's entry
+    step writes out, the floor the candle fetch writes out and the fetch's
+    NO-ask cap (config.CANDLE_NO_ASK_CEILING); and the module's package
+    imports (config, event_types, historical and scanner only).
 
 Dependencies:
     Imports kalshi_betting.config, pair_features, pair_db (the one-hot
@@ -56,6 +59,8 @@ Notes:
 """
 import ast
 import bisect
+import dataclasses
+import hashlib
 import inspect
 import math
 import os
@@ -111,6 +116,17 @@ _SNAPSHOT_COLUMNS = (
     "buyable",
 )
 
+# The ones each contract of a pair has, under a_ or b_, in that order
+_CONTRACT_COLUMNS = (
+    "yes_ask", "yes_bid", "no_ask", "quote_age_h", "width",
+    "mid_chg_1h", "mid_chg_1d", "mid_chg_1w", "mid_chg_1m",
+    "volume_1h", "volume_1d", "volume_1w", "volume_1m",
+    "open_interest", "net_buying_1w",
+    "volatility_1h", "volatility_1d", "volatility_1w", "volatility_1m",
+    "volatility_pct_1h_of_1d", "volatility_pct_1h_of_1w", "volatility_pct_1d_of_1w",
+    "hours_to_deadline",
+)
+
 # Columns a model must never read: the pair's number and hour, the tickers,
 # the outcomes, the times and how long the pair lasted (any could give the
 # outcome away), and the category and tag text the one-hot columns stand for
@@ -135,6 +151,13 @@ class TestSnapshotColumns:
     def test_the_columns_written_out(self):
         assert pair_features.SNAPSHOT_COLUMNS == _SNAPSHOT_COLUMNS
         assert len(set(_SNAPSHOT_COLUMNS)) == len(_SNAPSHOT_COLUMNS) == 83
+
+    def test_one_contract_s_columns_written_out(self):
+        assert pair_features.CONTRACT_COLUMNS == _CONTRACT_COLUMNS
+        assert len(_CONTRACT_COLUMNS) == 23
+        # Each contract of a pair has every one, and nothing else is named after it alone
+        assert {name for name in _SNAPSHOT_COLUMNS if name.startswith(("a_", "b_"))} == {
+            f"{leg}_{name}" for leg in ("a", "b") for name in _CONTRACT_COLUMNS}
 
     def test_volatility_is_measured_over_the_last_hour_day_week_and_month(self):
         assert config.PAIR_VOLATILITY_WINDOWS == ("1h", "1d", "1w", "1m")
@@ -1129,6 +1152,21 @@ class TestPairHours:
         assert pair_features.pair_hours(a, a, end_ts=_T0 - _HOUR).size == 0
         assert pair_features.pair_hours(a, a, end_ts=_T0 + 1).tolist() == [_T0]
 
+    def test_a_contract_s_own_hours_and_the_ones_two_contracts_share(self):
+        early, late, never = (pair_features.leg_history(candles) for candles in (
+            [_candle(_T0 + 600, 0.3, 0.28, 1, 1)], [_candle(_T0 + 5_400, 0.45, 0.41, 1, 1)], []))
+        end = _T0 + 4 * _HOUR
+        # From the first whole hour after its own first candle, 10 minutes past _T0
+        own = pair_features.contract_hours(early, end_ts=end)
+        assert own.tolist() == [_T0 + _HOUR, _T0 + 2 * _HOUR, _T0 + 3 * _HOUR]
+        assert own.dtype == np.int64
+        # A pair's start with the contract that came later, here A
+        assert pair_features.pair_hours(late, early, end_ts=end).tolist() == own.tolist()[1:]
+        # A contract that never had a candle has no hours, and leaves its pair none
+        assert pair_features.contract_hours(never, end_ts=end).size == 0
+        for a, b in ((early, never), (never, early)):
+            assert pair_features.pair_hours(a, b, end_ts=end).size == 0
+
 
 def _fixture_candles(contract: fx.Contract) -> list[dict]:
     """
@@ -1858,6 +1896,135 @@ class TestPairPaid:
             assert type(pair_features.pair_paid(result_a, result_b)) is int
 
 
+class TestContractColumns:
+    """One contract's own hourly columns, which are its half of its pair's rows."""
+
+    @staticmethod
+    def _own(candles, hours, *, deadline: date, trades=None, minutes=None) -> dict:
+        """
+        Work out one contract's columns with no pair in sight.
+
+        Args:
+            candles (list[dict]): Its hourly candles.
+            hours: The hours, Unix seconds.
+            deadline (date): Its stated deadline.
+            trades: Its trades; None when they are not known.
+            minutes: Its one-minute candles; None when they are not known.
+
+        Returns:
+            dict[str, np.ndarray]: contract_columns' answer.
+        """
+        return pair_features.contract_columns(
+            pair_features.leg_history(candles), np.asarray(hours, dtype=np.int64),
+            deadline_ts=pair_features.deadline_end_ts(deadline),
+            trades=None if trades is None else pair_features.trade_history(trades),
+            minutes=None if minutes is None else pair_features.leg_history(minutes))
+
+    @pytest.mark.parametrize(("a", "b"), fx.PAIRS, ids=[a.ticker for a, _b in fx.PAIRS])
+    def test_a_pair_s_rows_hold_what_each_contract_has_on_its_own(self, a, b):
+        def minutes_of(contract: fx.Contract) -> list[dict] | None:
+            """A contract's one-minute candles as the fetch stores them; None when not known."""
+            if contract.minutes is None:
+                return None
+            return _fixture_candles(dataclasses.replace(contract, candles=contract.minutes))
+
+        def trades_of(contract: fx.Contract):
+            """A contract's trades as a TradeHistory; None when not known."""
+            return None if contract.trades is None else pair_features.trade_history(contract.trades)
+
+        end = min(a.close_ts, b.close_ts, a.settlement_ts, b.settlement_ts)
+        hours = pair_features.pair_hours(*(pair_features.leg_history(_fixture_candles(leg))
+                                           for leg in (a, b)), end_ts=end)
+        pair = _columns(_fixture_candles(a), _fixture_candles(b), hours,
+                        deadlines=(a.stated_deadline, b.stated_deadline),
+                        trades=(trades_of(a), trades_of(b)),
+                        minutes=(minutes_of(a), minutes_of(b)))
+        earlier = 0
+        for letter, contract in (("a", a), ("b", b)):
+            # Its own hours, from its first candle: up to a month before its pair's first
+            own_hours = pair_features.contract_hours(
+                pair_features.leg_history(_fixture_candles(contract)), end_ts=end)
+            earlier += own_hours.size > hours.size
+            shared = slice(own_hours.size - hours.size, None)
+            assert own_hours[shared].tolist() == hours.tolist()
+            own = self._own(_fixture_candles(contract), own_hours,
+                            deadline=contract.stated_deadline, trades=contract.trades,
+                            minutes=minutes_of(contract))
+            for name in pair_features.CONTRACT_COLUMNS:
+                # The very same bits, a missing value's included
+                assert own[name][shared].tobytes() == pair[f"{letter}_{name}"].tobytes(), (
+                    letter, name)
+        # In every one of these pairs one contract had prices before the other
+        assert earlier == 1
+
+    def test_a_pair_s_rows_with_gaps_hold_what_each_contract_has_on_its_own(self):
+        # A's one-minute prices and B's trades are not known, and both contracts go days
+        # with no price. The moments start before either has a candle, are in no order, and
+        # three of them are not on the hour
+        moments = [_at(700) + 1_234, *range(_at(-3), _at(760), _HOUR), _at(20) + 1_234,
+                   _at(743) + 1]
+        pair = _columns(_HAND_A, _HAND_B, moments,
+                        trades=(pair_features.trade_history(_HAND_TRADES_A), None),
+                        minutes=(None, _HAND_MINUTES_B))
+        for letter, candles, deadline, trades, minutes in (
+                ("a", _HAND_A, _HAND_DEADLINES[0], _HAND_TRADES_A, None),
+                ("b", _HAND_B, _HAND_DEADLINES[1], None, _HAND_MINUTES_B)):
+            own = self._own(candles, moments, deadline=deadline, trades=trades, minutes=minutes)
+            for name in pair_features.CONTRACT_COLUMNS:
+                assert own[name].tobytes() == pair[f"{letter}_{name}"].tobytes(), (letter, name)
+
+    def test_exactly_its_columns_in_order_and_then_quoted(self):
+        own = self._own([
+            _candle(_at(0), 0.30, 0.28, 1, 1),
+            _candle(_at(1), 1.0, 0.28, 1, 1),  # nobody sells YES
+            {**_candle(_at(2), 0.30, 0.28, 1, 1), "no_ask_close": None},
+        ], [_at(0), _at(1), _at(2)], deadline=_HAND_DEADLINES[0])
+        assert tuple(own) == (*pair_features.CONTRACT_COLUMNS, "quoted")
+        for name, values in own.items():
+            assert values.shape == (3,), name
+            assert values.dtype == (np.int64 if name == "quoted" else np.float64), name
+        # A missing ask shows only here: it leaves a pair no gate_mid_spread, so the pair
+        # is unbuyable whatever quoted says. TestBuyable tests quoted's other rules
+        assert own["quoted"].tolist() == [1, 0, 0]
+
+    def test_each_contract_s_one_minute_prices_are_worked_out_once(self, monkeypatch):
+        # A contract's own volatilities and the gap's are read from the same prices. Worked
+        # out a second time they would be the same, so only counting the calls shows it
+        real, read = pair_features._minute_prices, []
+
+        def noted(hourly, minutes, ends):
+            """_minute_prices, noting how many one-minute candles it was given."""
+            read.append(minutes.ts.size)
+            return real(hourly, minutes, ends)
+
+        monkeypatch.setattr(pair_features, "_minute_prices", noted)
+        _columns(_HAND_A, _HAND_B, range(_at(10), _at(760), _HOUR),
+                 minutes=(_HAND_MINUTES_A, _HAND_MINUTES_B))
+        # Once for A and once for B, which have 12 and 11 of them
+        assert read == [len(_HAND_MINUTES_A), len(_HAND_MINUTES_B)] == [12, 11]
+
+    @pytest.mark.parametrize("change", [
+        {"hours": np.array([float(_H)])},
+        # The trades as they are cached, not as trade_history reads them
+        {"trades": _HAND_TRADES_A},
+    ])
+    def test_bad_arguments_are_refused(self, change):
+        arguments = {"hours": np.array([_H]), "deadline_ts": _H, "trades": None,
+                     "minutes": None, **change}
+        with pytest.raises(ValueError):
+            pair_features.contract_columns(
+                pair_features.leg_history(_HAND_A), arguments.pop("hours"), **arguments)
+
+
+def test_contract_draw_is_the_blake2b_rule():
+    """contract_draw is the 8-byte BLAKE2b hash of 'TICKER\\0hour', big-endian, over 2^64."""
+    digest = hashlib.blake2b(b"KX-A\x001767225600", digest_size=8).digest()
+    want = int.from_bytes(digest, "big") / 2 ** 64
+    # An hour from a list of hours is numpy's own kind of whole number
+    for hour in (1_767_225_600, np.int64(1_767_225_600)):
+        assert pair_features.contract_draw("KX-A", hour) == want
+
+
 class TestSnapshotColumnsShape:
     """What snapshot_columns returns and what it refuses."""
 
@@ -1879,6 +2046,11 @@ class TestSnapshotColumnsShape:
         monkeypatch.setattr(config, "PAIR_FEATURE_WINDOWS", windows)
         with pytest.raises(ValueError, match="PAIR_FEATURE_WINDOWS"):
             _columns(_HAND_A, _HAND_B, [_H])
+        # A contract's columns alone are named after them too
+        with pytest.raises(ValueError, match="PAIR_FEATURE_WINDOWS"):
+            pair_features.contract_columns(
+                pair_features.leg_history(_HAND_A), np.array([_H]), deadline_ts=_H,
+                trades=None, minutes=None)
 
     @pytest.mark.parametrize("change", [
         {"hours": np.array([float(_H)])},

@@ -202,10 +202,14 @@ The one definition of every column of the pair database. The database's writer, 
 **Look first at:**
 
 - `SNAPSHOT_COLUMNS` and `COLUMN_MEANINGS`: the hourly columns, in table order, and what each means
-- `snapshot_columns`: works out the hourly columns for all of a pair's hours at once
-- `leg_history`, `trade_history`, `LaterContract`: what that function reads
+- `CONTRACT_COLUMNS`: the hourly columns that each contract of a pair has on its own, without the `a_` or `b_`
+- `contract_columns`: works out one contract's own hourly columns, for many hours at once
+- `snapshot_columns`: works out every hourly column for all of a pair's hours at once. It takes each contract's own from `contract_columns` and adds the ones that compare the two
+- `leg_history`, `trade_history`, `LaterContract`: what those two functions read
 - `minutes_complete`: whether an hour's one-minute prices are all there. The database's writer and live scoring both ask it
-- `pair_hours`, `pair_columns`, `pair_paid`: which hours a pair has, the facts about it, and whether it paid
+- `contract_hours`, `pair_hours`: which hours one contract has, and which a pair has
+- `contract_draw`: a fixed number for each hour of a contract, by which a share of all contracts' hours can be chosen
+- `pair_columns`, `pair_paid`: the facts about a pair, and whether it paid
 - `model_input_columns`: the columns a model may read
 
 **It must never:**
@@ -214,7 +218,10 @@ The one definition of every column of the pair database. The database's writer, 
 - **Work a column out in two places.** Both the writer and `model_live.build_row` call this file.
 - **Import the backtester, the depth model or a dashboard.** Live runs load it.
 
-**Easy to miss:** the column lists are built when the file is imported, from the windows in `config.py`. `snapshot_columns` refuses windows changed after that, so a test must not patch them alone.
+**Easy to miss:**
+
+- **The column lists are built when the file is imported,** from the windows in `config.py`. `snapshot_columns` and `contract_columns` refuse windows changed after that, so a test must not patch them alone.
+- **Each contract's price at every minute is worked out once for a pair.** `snapshot_columns` hands the prices to `contract_columns` (`minute_prices`) and reads the gap's volatilities from them too. `contract_columns` does not check that they were made for its contract and its hours.
 
 Rules on other pages: [adding or changing a column](../known-gotchas/pair-data-and-models.md#adding-or-changing-a-column), [how the hourly columns are measured](../known-gotchas/pair-data-and-models.md#how-the-hourly-columns-are-measured), [new data columns are on from the start](../key-patterns/code-rules.md#new-data-columns).
 
