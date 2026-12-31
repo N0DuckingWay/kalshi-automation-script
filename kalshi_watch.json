@@ -1,15 +1,15 @@
 {
  "last_complete_check_utc": null,
  "window_start_until_first_complete_check": "2026-12-14",
- "last_run_utc": "2026-12-30T04:44:57Z",
- "main_commit_checked": "8b37ad9657de4d616da161e13329e47a0cb8096f",
- "newest_sdk_version_seen": "3.42.0",
+ "last_run_utc": "2026-12-31T05:00:00Z",
+ "main_commit_checked": "c47d9c6aae2d9d568bbca3e8b5d398e106d6bc1d",
+ "newest_sdk_version_seen": "3.43.0",
  "sdk_3_42_0_wheel_sha256": "fa29d17d314a602cea762f27cf81dfa5251895729d348ffdea188a5735869d55",
  "document_fingerprints": {
-  "changelog.md": "1f58b60d3777cac02d1b4eba982b36b5bcaa80840031e6e4c9391cb9cd6fc747",
-  "changelog/rss.xml": "b6de427084fdc32cdd8bdd1da8cd62ff533a4b220646e347c31dc474c8aafff3",
-  "llms.txt": "12c257ffafdc1554d564472fe490ebe4544517f3c05e7647ba1ff4bb15edeabf",
-  "openapi.yaml": "4563b2d12741fd2df95b4ebd847c6bc6e769f3aca8aec7d849f26642c0a559b6",
+  "changelog.md": "67ebccf7792147fe2a33c3c99ca31f4896602219a24677c7b57e6fbf6f3b1ad6",
+  "changelog/rss.xml": "2d9eedc4f39b37c43181bef9f05f70a35920889594007629fff7ad06d7d33040",
+  "llms.txt": "6823963d406fc9af7ee3e3eaa5fc340f361bf53d57bb41bea8f28bd98e7867eb",
+  "openapi.yaml": "a7e1887bbf8ed60faa71bbf8cb91dc5679be6d1c0381b1eb85e1ca4d65873463",
   "developer_agreement.pdf": "9d3e33685c0f0a88d23895685107975b0745283aac96f8bf7d202f5ae4dc1fa6",
   "member_agreement.pdf (assets.kalshi.com copy)": "fba2210faf1902a6dca63a152fe97dfa32a6528ba06487b1dbe0406cbe4b23ca",
   "docs/api-reference_events_get-event.md": "d71c6e94f9225b3aeb455c1e184dfe1650a62a24bc1918a22e2b41baeabb99e1",
@@ -38,7 +38,7 @@
   "docs/api-reference_portfolio_get-positions.md": "aa13c46dd6f6c176431a5755e3504438c9a81f9f5d3f63edb7a1c4bd26bd3fa5",
   "docs/api-reference_portfolio_get-settlements.md": "fcc4a0c5f3c918865024830daafb9bb0f9773df67ea3d9d27fe849c4c5e79b0b",
   "docs/api-reference_portfolio_get-withdrawals.md": "78bce648a2e35491758bc3472caaae6a86df9a66e9c2f872820574e3a7563e38",
-  "docs/api-reference_portfolio_intra-account-transfer.md": "70142b670defe1e02e26811ee9f2be86559b883d2f126b0af6e6700331df91d8",
+  "docs/api-reference_portfolio_intra-account-transfer.md": "7bcd8f775c7bc51b852c37fb83f993efc7d4b071668d525d8a72adbc8089ef0d",
   "docs/getting_started_api_environments.md": "e64927277e71a0c4ef126de36a25140a4f7f81d16e61c33185c0e46a55f2d795",
   "docs/getting_started_api_keys.md": "e64f6bb5c5345c7309fbaba29ced77b10c10416940156fb1985ec1476846d5c6",
   "docs/getting_started_balances.md": "f698b0fe8d5569a3538850f05bbd4d122c1815500a23ed55c020fd11d62c51b0",
@@ -1419,6 +1419,10 @@
     "old_order",
     "order"
    ],
+   "CreateOrderWithExitTriggerRequest": [
+    "exit_trigger",
+    "time_in_force"
+   ],
    "CreateOrderV2Request": [
     "cancel_order_on_pause",
     "client_order_id",
@@ -1902,7 +1906,9 @@
   "SDK 3.40.0 to 3.42.0: no order, fill, market or balance field changes used by the code",
   "2026-12-24 409 order_in_progress: the bot never re-sends an order",
   "2026-12-24/31 RFQ, post-only, corporate actions, funding: unused",
-  "2026-12-29 evening run: OpenAPI 3.43.0; same endpoints and schema field names as the earlier record; api-reference page fingerprints changed; changelog.md and llms.txt unchanged"
+  "2026-12-29 evening run: OpenAPI 3.43.0; same endpoints and schema field names as the earlier record; api-reference page fingerprints changed; changelog.md and llms.txt unchanged",
+  "2027-01-07 self-clearing member transfer to futures balance (RSS 2026-12-30): bot only moves cash between event_contract shards",
+  "SDK 3.43.0 (uploaded 2026-12-31 UTC): no model field or API method added or removed; repo stays pinned to 3.2.0"
  ],
  "open_note": "GET /portfolio/deposits may return type points (2026-12-24); the Portfolio tab counts every applied deposit as money put in",
  "source_status": {
@@ -1911,5 +1917,6 @@
  },
  "standing_risks": [
   "Market.title and Market.subtitle are deprecated in the spec with no removal date; title has no fallback in scanner.py or historical.py"
- ]
+ ],
+ "sdk_3_43_0_wheel_sha256": "10a3d80a9545b99ac4d82f3bf9747176201fd23118160391563f769845573f3a"
 }
