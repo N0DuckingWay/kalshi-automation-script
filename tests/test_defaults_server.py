@@ -5340,6 +5340,16 @@ class TestModelSaveAndRun:
         settings, _ = main._resolve_live_settings(parser.parse_args(argv[3:]), parser)
         assert settings == _MODEL_SETTINGS
 
+    def test_a_single_contract_model_is_saved_with_a_pin_that_passes_the_check(self):
+        _save(config.LIVE_DEFAULTS_SEED)
+        pin = _write_model(kind="contract_random_forest")
+        app = _app(start_process=_Starter())
+        response = _post(app, _page_form(app, _model_query(replace(_MODEL_SETTINGS, model=pin)),
+                                         "confirm"))
+        assert response.status == 303, response.body[:400]
+        saved = config.read_saved_live_defaults().model
+        assert saved == pin and config.check_model_pin(saved) is None
+
     # Each way a pinned model file can fail, done to the models folder after
     # the page was shown
     _FAULTS = ("missing", "changed", "link", "unlisted", "other-versions")
@@ -5684,6 +5694,20 @@ class TestModelMenus:
         assert "disabled" in page.bar_select("tb-model")
         assert page.bar_notes == [_NO_TABLE_NOTE, _NO_DAYS_NOTE]
         assert config.MODEL_KINDS[:3] == ("logit", "random_forest", "xgboost")
+
+    def test_each_single_contract_kind_is_listed_by_its_own_name_after_the_pair_kinds(self):
+        files = {kind: (_model_pin(kind.encode(), kind), kind.encode())
+                 for kind in ("contract_neural_network", "contract_xgboost",
+                              "contract_random_forest", "contract_logit")}
+        _write_models(*files.values(), (_PIN, _MODEL_BYTES))
+        _save(_FULL_BASE)
+        assert self._options(self._page(), "tb-model") == [
+            (_PIN.digest, "XGBoost · trained Dec 16", True),
+            *((files[kind][0].digest, f"{name} · trained Dec 16", False) for kind, name in (
+                ("contract_logit", "Logit (single)"),
+                ("contract_random_forest", "Random forest (single)"),
+                ("contract_xgboost", "XGBoost (single)"),
+                ("contract_neural_network", "Neural network (single)")))]
 
     def test_the_average_s_files_are_listed_last_whatever_its_switch_says(self):
         assert config.MODEL_EQUAL_AVERAGE is False
@@ -6111,6 +6135,25 @@ class TestModelConfirmation:
         # With model mode off, no model is shown
         off = _get(_app(), "/confirm?" + _model_query(_MODEL_FULL_BASE, model="off")).body
         assert "Model to trade with" not in off and _model_facts(off) == []
+
+    def test_a_single_contract_model_counts_contracts_and_says_how_a_pair_is_priced(self):
+        line = ("Forecasts each contract alone. A pair's chance is 1 less (B less A), capped at "
+                "99.9%.")
+        _save(_FULL_BASE)
+        for kind, name, learned, times in (
+                ("contract_logit", "Logit (single)", "50 contracts on 10 events", 1),
+                ("logit", "Logit", "50 pairs on 10 events", 0)):
+            settings = replace(_MODEL_FULL_BASE, model=_write_model(kind.encode(), kind))
+            body = _get(_app(), "/confirm?" + _model_query(settings)).body
+            facts = dict(_model_facts(body))
+            assert (facts["Kind"], facts["Learned from"]) == (name, learned)
+            assert html.unescape(body).count(line) == times
+            # A file the list no longer names: what its kind does is still known
+            _save(settings)
+            _write_manifest()
+            body = _get(_app(), "/confirm").body
+            assert "Learned from" not in dict(_model_facts(body))
+            assert html.unescape(body).count(line) == times
 
     def test_a_model_the_list_no_longer_names_says_so_in_place_of_its_scores(self):
         # The saved model, its list emptied: its kind, file and fingerprint,

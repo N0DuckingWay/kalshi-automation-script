@@ -754,6 +754,8 @@ Two rules for `config.py` keep the last saved backtest usable:
 7. The manifest has no entry with that kind, file and SHA-256.
 8. Python, numpy, scipy, scikit-learn, joblib or XGBoost is not the version it was trained under. A model saved under other versions may not load, or may forecast differently.
 
+**A file that passes can still be refused when a run starts.** The check works out the file's SHA-256 but never loads the model, so it cannot see that the model learned from a pair database of another format, as every model trained before a change of format did. `model_live.load_pinned_model` loads the file and refuses it, so every live run exits 2, a dry run included. The Trading and Scheduler tabs, the scheduler's check as it starts and `--show-pins` show nothing wrong.
+
 `config.read_model_manifest` reads the list and never raises. A missing or damaged list names no model, and a damaged entry is skipped.
 
 ### How forecasts are scored
@@ -832,6 +834,34 @@ Guard tests: `tests/test_strategy.py::TestModelModeSizing`, `tests/test_seller.p
 - **Give `pair_interval_discount` the pair's days between deadlines too** (`gap_days`, no default). It raises `ValueError` when it is given a model chance while model mode is off.
 - **One trade can reach the whole size cap.** A fixed k never lets Kelly stake more than 1 − k of the portfolio value. A model gives no such ceiling in advance, so the size cap is the only bound on how deep an order book is read. Kelly at the pair's own chance, the cash, the order books and the unwind limit (DR-80) still limit each trade.
 
+### A single-contract model in model mode
+
+- **How the chance is made:** the model is asked for each contract's own chance of settling YES. The pair's chance of paying is 1 less (contract B's chance less contract A's), held from 0.1% to 99.9% (`model_wrappers.pair_chance`). At 30% for A and 50% for B the pair pays with a chance of 80%.
+- **The two forecasts can cross.** When A's chance is at or above B's, or less than a tenth of a point below it, the pair is priced at 99.9% and its k is 0.001 ÷ its mid spread. When either is not a number, the pair gets no score.
+- **Nothing else in model mode differs.** The saved file holds a wrapper that takes the ordinary pair row, so loading, scoring, sizing, trims, the Trading tab and the replays treat it like any other model.
+- **What a run reads for it:** one-minute prices and trades, because the file's columns hold both contracts' volatilities and net buying. They hold nothing of a later deadline, so the run does not keep every market for it.
+- **Keep the wrapper's own check** (`PairFromContracts.problem_with`). `model_live` never looks at the model inside the wrapper, so this is the only thing that refuses a file whose inner model learned from other columns than the wrapper hands it.
+- **Judge one by the first table of the Models tab.** A model can beat the price on single contracts and still lose on pairs, because much of what it knows about an event is the same for both contracts and cancels. Only the first table tests pairs.
+
+Guard tests: `tests/test_model_live.py::TestSingleContractFiles` and `tests/test_main.py::TestModelModeRuns`.
+
+### The 99.9% cap and a trade's size
+
+**The 99.9% cap can put most of the account into one pair.** At a chance of 99.9%, Kelly's share of the portfolio is (chance less cost) ÷ (1 less cost), where cost is what one pair costs with its fee. On a made-up portfolio of $1,000 with no size cap:
+
+| One pair costs | Kelly's share | Stake |
+|---|---|---|
+| 80c | 99.5% | $995 |
+| 95c | 98% | $980 |
+| 99c | 90% | $900 |
+
+- **Only four things make it smaller:** the size cap, the cash, the order book and the unwind limit (DR-80). A size cap of 1.0 means none, and there is no Kelly-fraction setting. **Have a size cap saved before a single-contract model trades.**
+- **The pair is bought at almost any price.** A margin of about a tenth of a cent after the fee is enough.
+- **If the event then happens between the two deadlines, the whole stake is lost.** The 12-cent unwind limit covers a second leg that did not fill, not this.
+- **Which pairs it takes cash from:** both Pair choices rank pairs by a score per 30 days. At "Highest expected return" a pair at 99.9% comes before other pairs of about the same cost and days. At "Widest gap" the score is the profit if the pair wins, at the average prices its own size pays. The model's chance counts there only through that size: a higher chance asks for more contracts, which reach dearer levels of the order book and lower the score.
+- **A narrow gap ranks low at both, unless it closes much sooner than the other pairs.** It can earn only a few cents, so beside pairs that close as soon or sooner it takes whatever cash is left, up to the size cap. One that closes within days can rank first at both, and then takes its full stake before any other pair. On a made-up $1,000 with no size cap, a 6c gap that closed in 2 days took $937 and left $42 for a 30c gap that closed in 45 days. "My rules" with a number of days at "Skip if closing within" keeps such pairs out, and "All pairs" does not.
+- **Narrow gaps are where this should happen most** (reasoning, not measured). A pair whose prices are 5c apart reaches the cap when the model's two forecasts sit 5 points closer together than the prices do. "My rules" with a smallest gap keeps such pairs out, and "All pairs" does not.
+
 ### What model mode holds fixed
 
 `config.model_fixed_toggles(model_rules)` is the one source of this list. `LiveSettings` refuses any other value and names each one.
@@ -888,18 +918,25 @@ The file is read once, its SHA-256 is worked out again on those bytes, and those
 
 ### When a pair gets no score
 
-`model_live.score_pairs` scores each new pair and each add-on after its order books are read and before it is sized. The pair gets no score, and is not bought or added to, in any of these cases:
+**A live run keeps no prices or trades between hours.** Each hour it asks Kalshi for what the model needs, builds one row for each pair from the answers, and scores that row. `model_live.score_pairs` does it for each new pair and add-on, after its order books are read and before it is sized. `model_live.HeldScorer` does it for each held pair a trim asks about. A pair with no score is not bought, added to or trimmed that hour:
 
-1. It is not a time-series pair.
-2. Kalshi's list of series could not be read. Then no pair is scored, with one WARNING.
-3. The list does not have the series of one of its contracts.
-4. A stated deadline cannot be read, both fall on the same day, or contract A's is not the earlier.
-5. The best prices of its order books were not read.
-6. A read failed that the model needs: either contract's candles, its one-minute prices (an hour of the last 30 days that does not end on the hourly price counts as failed), its trades, or the candles of a later deadline. This is a WARNING. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
-7. Either contract has no current YES ask, one at most 168 hours old.
-8. The quotes moved too far: any of the four asks, or the mid spread, is more than 2 cents (`config.MODEL_MAX_QUOTE_DRIFT`) from the ones the model read, or is missing. The comparison uses the best prices of the books, never the average price the trade would pay.
-9. The forecast is not a finite number.
-10. Anything else went wrong while scoring it.
+| Group | The pair gets no score when |
+|---|---|
+| Listing | The run has no list of Kalshi's series (this hour's request failed and no earlier saved copy can be read), so no pair is scored. Or the list lacks the series of one of the pair's contracts, so its category is unknown |
+| Deadlines | A deadline cannot be worked out from the contract's wording, both fall on one day, or A is not the earlier |
+| Order books (not for a trim) | The run has no top prices for the pair's two order books. Either a request for one failed, or the pair was set aside before or at the order-book step: its listed prices already ruled it out, no price on the books leaves a profit after the fee or the smallest gap "My rules" asks for, the book is too thin, one contract of each side costs more than the run may stake on a pair, or nobody offers YES on the later contract |
+| Price history | The request for either contract's hourly prices failed. For a model that reads them, also when the request for either contract's one-minute prices or last week's trades failed, when the one-minute prices came back with gaps (an hour of the last 30 days that does not end on the hourly price), or when the request for the hourly prices of a contract at a later deadline failed |
+| Quotes | Either contract's latest hourly price is more than 168 hours old, or shows no YES ask. Or, for a pair to buy or add to, one of its four asks or its mid spread is more than 2 cents (`config.MODEL_MAX_QUOTE_DRIFT`) from the ones in the row |
+| Forecast | The model's answer is not a finite number, or scoring raised an error |
+| Held pairs | Its partner has paid out (a lone leg), it is not held one YES and one NO, or a held market is not in the run's list |
+
+A pair that is not a time-series pair gets no score either, a case a live run cannot meet today.
+
+- **"Failed" means a request that got no usable answer this hour.** For prices and trades the log then has a WARNING that says "could not be read". Nothing is read later: the next hourly run asks again. The pair is never scored as if its price had stood still, or as if there were few trades or no later deadline.
+- **It does not mean that Kalshi has none.** A contract with no trades reads fine, as none, and the pair is still scored. A contract with no prices at all reads fine too, and then fails the Quotes row.
+- **The Order books row is mostly not a failure.** The books were read and held nothing the bot could buy at a profit, so the pair could not be bought that hour whatever its score.
+- **The 2-cent test uses the best prices of the books,** never the average price the trade would pay. A trim makes the same test itself, on the books it reads after the score.
+- **For a single-contract model the list is the same,** without the later deadline, which it does not read.
 
 ### Trimming held pairs
 
@@ -927,16 +964,19 @@ If model mode is on and no scorer was handed in, one WARNING says so and nothing
 ### What the log says
 
 - **`Live settings:`** names the model and its file's fingerprint.
-- **`Model scoring: not scoring A/B: <reason>`** is one line for each pair left out.
+- **`Model scoring: not scoring A/B: <reason>`** is one line for each new pair or add-on left out. One whose scoring raised an error has a WARNING in its place: `Model scoring: scoring A/B raised …`, or `checking A/B raised …`.
+- **When Kalshi's list of series could not be read at all,** no pair is scored: every pair's line says the list lacks its series, and in production an earlier WARNING starts `Series category listing unavailable`. One such line beside scored pairs means only that the list lacks that pair's series.
+- **`Not trimming …: the model gave it no score: <reason>`** gives the reason for a held pair.
 - **`Model scoring at … UTC: N pair(s) scored, M not scored (…)`** counts the reasons.
 - **`Model score A/B: …`** gives each scored pair's chance, the mid spread and age of the quotes the model read, how far they moved since, and whether the pair was picked.
 - **The sizer names the chance beside its k,** as in `model XGBoost 1a2b3c4d: p 0.970 (k 0.60 at mid spread 0.050)`, or `…: no score`.
 
 ### Before going back to older code
 
-- **Save "All pairs" first.** Older code refuses a file saved at "My rules", and every live run then exits 2. At "All pairs" the setting is left out of the file, so older code can read it.
-- **Save a model the older code knows:** a logit, random forest or XGBoost, trained with every switch off. Older code does not know the average, nor the classes some switches put in a file, and it refuses the neural network, whose class has a later version here. Or save with the model off.
-- **Then expect one full backtest** before `--dashboard-only` works, because older code refuses the newer saved backtest.
+- **Set Model based trading to No and save.** Older code cannot use any model this version trained, because each file records the pair database's format and older code refuses a newer one. It does not know the four single-contract kinds either. Picking No also sets Model rules back to "All pairs", which is left out of the saved file, so older code can read it.
+- **Set again what the model switched off before you save.** Turning a model off does not bring those settings back.
+- **Set K by days to No as well if the older code is from before pairs could be 31 days apart.** It accepts only K by days values for 16 to 30 days, and every live run there would exit 2.
+- **After going back, train again there, with one full backtest, before you choose a model** or use `--dashboard-only`. Older code refuses this version's pair database, models and saved backtest, and a full backtest makes all three again. `model_lab` alone stops with an error. Until then the older Trading tab still lists this version's files as the newest, and a live run there refuses them.
 
 ### Known limit
 
@@ -1270,6 +1310,7 @@ With a model on, the server refuses with a 409 page, saves nothing and starts no
 - **Picking "No"** opens every menu again and leaves the held values as they are until you change them.
 - **Turning a model on starts at "All pairs",** which sets the band to 0 to 1 and the closing rule off. Moving to "My rules" puts back the saved band and the saved closing days.
 - **The scores shown for a model are its kind's,** month by month. They are not a test of that one file, and the page says so.
+- **For a single-contract kind** the page counts the contracts the file learned from, where it counts pairs for the others, and one more line says how a pair's chance is made. Both go by the model's own kind (`config.is_contract_kind`), so a file the list no longer names still gets that line. Add no key to a list entry for such a thing: the reader refuses an entry with a key it does not know, so an older checkout would no longer list the file.
 
 ### The red lines
 
@@ -1281,6 +1322,8 @@ With a model on, the server refuses with a 409 page, saves nothing and starts no
 
 ### The Scheduler tab
 
-When the saved model's file cannot be used, a red line says so, whether or not the scheduler runs. Every scheduled run would then exit 2 before any request, so nothing is traded or trimmed. Start scheduler is refused until you save another model or "No".
+When the saved model's file fails [the check of a model file](#checking-a-model-file), a red line says so, whether or not the scheduler runs. Every scheduled run would then exit 2 before any request, so nothing is traded or trimmed. Start scheduler is refused until you save another model or "No".
+
+**A model that learned from a pair database of another format gets no red line,** because that check does not load the model. Every scheduled run exits 2 all the same.
 
 Guard tests: `tests/test_defaults_server.py::TestModelSaveAndRun`, `::TestModelMenus`, `::TestModelConfirmation` and `::TestModelRules`.

@@ -6942,8 +6942,11 @@ class ModelEntry:
             and outcome over those same hours (0 to 1; 0 is perfect); None
             with no hours.
         test_hours (int): How many test hours those two scores count.
-        training_pairs (int): How many pairs the file learned from.
-        training_events (int): How many event groups those pairs are on.
+        training_pairs (int): How many pairs the file learned from; for a
+            single-contract kind (is_contract_kind), how many single
+            contracts, under the same name.
+        training_events (int): How many event groups those pairs (or
+            contracts) are on.
         calibration_events (int): How many of those groups calibrated it:
             those kept back from its first fit, or every one of them when it
             was trained with MODEL_CALIBRATION at "all_events"; 0 when it was

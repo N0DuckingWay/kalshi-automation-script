@@ -53,9 +53,10 @@ A few values that only a hand edit can produce can be traded but not shown on th
 Older code refuses a file that holds a setting it does not know, and then every live run, scheduled or not, exits `2` until defaults are saved again there. Even with everything optional off, this version's file holds `rebalance_wait_days` and `buy_min_days_to_close`, which old enough code refuses.
 
 - **Turn off and save first** whatever the older code lacks: Rebalance, Sell, Per-category k, K by days, Pair choice, Model rules or Model based trading.
-- **A model saved for older code** must be one it knows: a logit, random forest or XGBoost trained with every training switch off ([Models](backtest.md#models) describes the switches; `MODEL_PRICE_START`, `MODEL_CALIBRATION` at "all_events" and `MODEL_RESHAPED_INPUTS` are on as shipped). Older code refuses the neural network and the equal average of the four, and may fail to load a model trained with a switch on.
+- **Always set Model based trading to No and save.** Older code cannot use any model this version trained, and does not know the four single-contract kinds. Picking No does not bring back the settings the model switched off, so set those again on the same bar before you save.
+- **Set K by days to No as well** if the older code is from before pairs could be 31 days apart. It accepts only K by days values for 16 to 30 days, and every live run there would exit `2`.
 - **Move every checkout that trades together,** and restart the scheduler and `./start_dashboard.sh`.
-- **Run one full backtest afterwards** before using `--dashboard-only`: older code does not read results saved by newer code.
+- **Train again there, with one full backtest, before you choose a model** or use `--dashboard-only`. Older code cannot read this version's pair database, models or saved backtest, and a full backtest makes all three again. `python3 -m kalshi_betting.model_lab` alone stops with an error. Until then the older Trading tab still lists this version's files as the newest, and a live run there refuses them.
 
 ## The dashboard
 
@@ -165,8 +166,8 @@ If the saved defaults change while the page is open, pressing a button saves and
 The bar has 19 menus. Each offers the values the backtest tests, plus the value in force, and leaves out a choice that cannot apply. For example, Rebalance no leaves only "any" under Min. price movement and "maturity" under Rebalance until, and with no sell level Min. days to maturity offers only "any". [Live trading toggles](#live-trading-toggles) says what each setting does.
 
 - **Model based trading** and **Model** price each pair at a trained model's forecast in place of `k`. The Model menu lists the newest file of each kind that passes the model file checks, for example "XGBoost · trained Dec 18", with the saved one marked "(saved)". A grey note says why one is left out.
-  - At Yes the page shows the model and how its kind scored when tested month by month. In red it names what model mode switches off, that one trade can reach your whole size cap, and any change of model.
-  - When the model file cannot be used, the page says why in red and its buttons are off. The Scheduler tab then refuses to start a scheduler.
+  - At Yes the page shows the model, what it learned from and how its kind scored when tested month by month. For a single-contract model it also says how a pair's chance is made. In red it names what model mode switches off, that one trade can reach your whole size cap, and any change of model.
+  - When the model file fails those checks, the page says why in red and its buttons are off. The Scheduler tab then refuses to start a scheduler.
   - Once saved, every real-money run trades with that file until you pick No and save. Follow [Turn on model trading](#turn-on-model-trading).
 - **Model rules** says which pairs the model may buy. "All pairs" is every pair it gives a chance. "My rules" keeps your own Spread band and Skip if closing within, and puts your saved values of both back. It does not keep your Tier floors, and the page says so in red when your saved settings use them. A red line also warns when your rules would leave no pair out. With no model there is only "All pairs".
 - **Per-category k** offers No, Yes (the saved table, or with none saved the latest backtest's `k_table.json`) and Yes (new table), the latest backtest's table where it differs. A new backtest never changes live trading until you pick its table and save.
@@ -482,13 +483,14 @@ With a model saved, every run sizes, trims and adds to each pair at a trained mo
 
 - **Seven settings are held:** tier floors off, spread band 0–1, no sell level, no minimum of days, "Skip if closing within" off, per-category k off and K by days off. With Model rules at "My rules", your own spread band and "Skip if closing within" stay.
 - **One trade can reach your whole size cap.** A model's forecast has no ceiling the way a fixed `k` has.
+- **A single-contract model can ask for most of the account.** It forecasts each contract alone, and a pair's chance of paying is 1 less (the later contract's chance less the earlier one's), capped at 99.9%. The cap is reached whenever the two forecasts are equal or cross. For a pair that costs 80c with its fee, Kelly then asks for $995 of a $1,000 account, and for one that costs 99c, $900. If the event then happens between the two deadlines, the whole stake is lost. The size cap is the only setting that makes the stake smaller, so save one below 100% before you trade such a model.
 - **With Rebalance yes, it can also sell what you hold.** Turning a model on, turning it off or changing to another one gives every held pair a new Kelly size. The next run can then sell part or all of a pair, once its wait has passed. The Trading tab says so in red.
-- **A pair the model does not score** is not bought, added to or trimmed. A lone leg is never trimmed or added to.
+- **A pair the model does not score** is not bought, added to or trimmed that hour. See [When a pair gets no score](#when-a-pair-gets-no-score). A lone leg is never trimmed or added to.
 
 Turn it on in this order:
 
 1. **Check the model files.** The first command prints, for each kind (logit, random forest, XGBoost, neural network, and the single-contract model of each), the newest file that passes the checks, as a ready `--model='…'` argument. A full backtest trains the models, and so does `python3 -m kalshi_betting.model_lab`. Training never removes old files, so a saved model stays usable.
-2. **Compare it with your saved settings.** On the Models tab, read how each kind scored when tested month by month. On the Backtest tab's bar, choose Model based trading Yes and the kind, at the size cap and rebalancing you mean to trade.
+2. **Compare it with your saved settings.** On the Models tab, read how each kind scored when tested month by month. A model can beat the price on single contracts and still lose on pairs, because much of what it knows about an event is the same for both contracts and cancels. Only the first table tests pairs. On the Backtest tab's bar, choose Model based trading Yes and the kind, at the size cap and rebalancing you mean to trade.
 3. **Dry-run the model.** Run the second command with the argument from step 1, or press Dry run on the Trading tab. It sends no orders and saves nothing. In `kalshi_arb.log` check:
    - the `Live settings:` line names the model (`model XGBoost (file …, fingerprint …)`);
    - each `Model score …` line: the model's chance for the pair, the price gap it read, how old the quotes were and how far they moved, and whether the pair was picked;
@@ -497,7 +499,10 @@ Turn it on in this order:
 4. **Save the model.** On the Trading tab choose Model based trading Yes and the Model. Read the red lines, then press Confirm and save. Check that the next run's `Live settings:` line names the model. A running scheduler trades with it from its next run, and names the model when it starts.
 5. **Watch the first real run.** Read its `Model score …` lines and its orders in `kalshi_arb.log`, and the result on the Portfolio tab.
 
-**If the model file cannot be used,** every run stops with exit `2` before any request, and the Scheduler tab says so in red. That happens when the file is deleted, changed, or was trained under other library versions than those installed now (after upgrading scikit-learn or XGBoost, say). Train the models again and save the new file, or turn model mode off.
+**If the model file cannot be used,** every run stops with exit `2` before any request. Train the models again and save the new file, or turn model mode off. There are two cases:
+
+- **The file was deleted, changed, or trained under other library versions** than those installed now (after upgrading scikit-learn or XGBoost, say). The Trading and Scheduler tabs say so in red.
+- **The model learned from a pair database of another format,** as every model trained before an update of the bot that changed the format did. Neither tab shows it, because they check the file's fingerprint without loading the model. A dry run does, so do one after an update. Train with a full backtest then: `python3 -m kalshi_betting.model_lab` alone cannot read the older pair database.
 
 **To turn it off,** choose Model based trading No on the Trading tab and press Confirm and save. The settings it held keep those values until you change them. The page names in red all but Per-category k, K by days and Min. days to maturity, which are simply off. Set them back on the same bar before saving if you want your earlier values. `--no-model` turns it off for one run, and keeps the held values too.
 
@@ -506,6 +511,23 @@ Turn it on in this order:
 If the Trading tab warns in red that a link names a model but not Model rules, the Backtest page is older than that menu, and a choice you had not saved is lost. Check Model rules, Spread band and Skip if closing within again, and run a full backtest to renew the page.
 
 For one run, use `--model-rules my_rules`. A model saved at "All pairs" was saved with a band of 0–1 and no closing rule, so give that run your own limits too, or no pair is left out: `--model-rules my_rules --spread-min 0.30 --spread-max 0.60 --buy-min-days-to-close 14`, with the numbers you want.
+
+### When a pair gets no score
+
+A live run keeps no prices or trades between hours. Each hour it asks Kalshi for what the model needs, builds one row for each pair from the answers, and scores that row. When that cannot be done the pair gets no score and the run leaves it alone. The next hourly run asks again.
+
+| What the run needs | The pair gets no score when |
+|---|---|
+| Kalshi's list of series | It could not be read, or lacks the series of one of the pair's contracts |
+| Both deadlines | One cannot be worked out from the contract's wording, both fall on one day, or the contract bought on YES does not have the earlier one |
+| Both order books | They could not be read, or held nothing the bot could buy at a profit |
+| Prices and trades | A request for them failed, or the one-minute prices came back with gaps |
+| Current quotes | A contract has no hourly price from the last 168 hours, or its latest one shows nobody offering YES. Or one of the prices, or the price gap, is more than 2 cents away in the order books |
+| A forecast | The model's answer is not a number, or scoring the pair failed |
+| For a held pair | One of its contracts has paid out, it is not held as YES on one and NO on the other, or one of its markets is not in the run's list |
+
+- **A failed request is not the same as "no trades".** A contract nobody traded reads as none, and its pair is still scored.
+- **`kalshi_arb.log` gives each pair's reason,** in its `Model scoring: not scoring …` and `Not trimming …` lines. When scoring a pair failed, the error is in a WARNING: `Model scoring: … raised …`. When Kalshi's list of series could not be read at all, no pair is scored, and every pair's line says that the list lacks its series.
 
 ## Live trading toggles
 

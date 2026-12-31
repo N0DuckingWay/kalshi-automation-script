@@ -144,7 +144,9 @@ Dependencies:
     of Model rules, which the bar holds at Yes), MODEL_RULES_* (those
     choices), MODEL_FILE_KINDS and MODEL_NAMES (the Model menu's order of
     kinds and each kind's name), MODEL_FILE_PATTERN (when a model file not
-    in the list was trained, read from its name),
+    in the list was trained, read from its name), is_contract_kind and
+    MODEL_PROBABILITY_BOUNDS (what the model's details say of a kind that
+    forecasts each contract alone, and the most a pair's chance is held to),
     read_model_manifest (the one reader of that list, which this server
     calls through the module as config.read_model_manifest, once per
     request) and check_model_pin (the check of a pinned model file before a
@@ -411,6 +413,7 @@ from .config import (
     MODEL_FILE_KINDS,
     MODEL_FILE_PATTERN,
     MODEL_NAMES,
+    MODEL_PROBABILITY_BOUNDS,
     MODEL_RULES_ALL,
     MODEL_RULES_CHOICES,
     MODEL_RULES_LABELS,
@@ -441,6 +444,7 @@ from .config import (
     describe_live_settings,
     filter_name_refusal,
     gap_group_label,
+    is_contract_kind,
     k_band_label,
     live_defaults_source,
     live_rule_warnings,
@@ -1177,8 +1181,9 @@ _DAYS_FACTS = ("A group with fewer than {needed} settled pairs, or none that los
 # The confirmation page's view of the model a proposal in model mode trades
 # with (_model_section_html): its heading, one row per fact (label, then the
 # words; {first} is the first tested month, {cal} the groups that calibrated
-# it), and what it says instead of the scores when the models folder's list no
-# longer names the file
+# it; what a kind that forecasts one contract at a time learned from is counted
+# in contracts), and what it says instead of the scores when the models
+# folder's list no longer names the file
 _MODEL_SECTION_HEADING = "Model to trade with"
 _MODEL_FACT_KIND = "Kind"
 _MODEL_FACT_FILE = "File"
@@ -1197,6 +1202,7 @@ _MODEL_FACT_NO_SCORE = "not measured"
 _MODEL_FACT_HOURS = "Test hours"
 _MODEL_FACT_TRAINING = "Learned from"
 _MODEL_FACT_TRAINING_TEXT = "{pairs} pairs on {events} events"
+_MODEL_FACT_TRAINING_CONTRACTS = "{contracts} contracts on {events} events"
 _MODEL_FACT_CALIBRATED = "Calibrated"
 _MODEL_FACT_CALIBRATED_YES = "yes, on {cal} events kept back from its first fit"
 _MODEL_FACT_CALIBRATED_ALL = ("yes, on all {cal} events, each forecast by models that had not "
@@ -1205,6 +1211,11 @@ _MODEL_FACT_CALIBRATED_NO = "no"
 _MODEL_UNLISTED = ("The models folder's list of trained model files no longer names this "
                    "file, so the data it learned from and how its kind scored cannot be "
                    "shown.")
+# The line under the facts of a kind that forecasts one contract at a time
+# (config.is_contract_kind): how it makes the chance that a pair pays. A is the
+# pair's earlier contract and B its later one
+_MODEL_CONTRACT_KIND = ("Forecasts each contract alone. A pair's chance is 1 less (B less A), "
+                        f"capped at {MODEL_PROBABILITY_BOUNDS[1]:.1%}.")
 # The line under the facts of a listed model: whose scores they are
 _MODEL_SCORES_ABOUT = ("Tested months, accuracy ratio, Brier score and test hours are its "
                        "kind's scores from the month-by-month test: each month was scored "
@@ -4283,12 +4294,14 @@ def _model_section_html(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str:
     list (exactly this kind, file and fingerprint), how its kind scored when
     tested month by month (how many months and from when, its accuracy
     ratio and Brier score with what each number means, the hours they
-    count) and what the file learned from (pairs, events, and which of them
+    count) and what the file learned from (pairs, or contracts for a kind that
+    forecasts one contract at a time; events, and which of them
     calibrated it: some kept back, or every one), with a line under the
     table saying the scores are its kind's: each tested month was scored by a
     model of this kind that learned only from the months before it. A pin the list no
     longer names gets its kind, file and fingerprint and a line saying the
-    rest cannot be shown.
+    rest cannot be shown. A kind that forecasts one contract at a time gets
+    one more line, listed or not: how it makes a pair's chance.
 
     Args:
         pin (ModelPin): The proposal's model.
@@ -4296,13 +4309,16 @@ def _model_section_html(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str:
             this request (_model_list).
 
     Returns:
-        str: A heading, a table of facts and the line under it (whose
+        str: A heading, a table of facts and the lines under it (how a kind
+            that forecasts one contract at a time makes a pair's chance; whose
             scores they are, or for an unlisted file why the rest is not
             shown), every text escaped.
     """
     entry = next((entry for entry in models
                   if (entry.kind, entry.file, entry.digest) == (pin.kind, pin.file, pin.digest)),
                  None)
+    # Cross-module: whether this kind forecasts one contract at a time, not a pair
+    contract_kind = is_contract_kind(pin.kind)
     rows = [(_MODEL_FACT_KIND, MODEL_NAMES[pin.kind]), (_MODEL_FACT_FILE, pin.file)]
     if entry is not None:
         rows += [(_MODEL_FACT_TRAINED, entry.trained_at.strftime(_MODEL_FACT_TRAINED_TIME)),
@@ -4331,17 +4347,22 @@ def _model_section_html(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str:
                else _MODEL_FACT_CALIBRATED_YES)
         calibrated = (yes.format(cal=f"{entry.calibration_events:,}") if entry.calibrated
                       else _MODEL_FACT_CALIBRATED_NO)
+        # Of a kind that forecasts one contract at a time, training_pairs counts contracts
+        learned, events = f"{entry.training_pairs:,}", f"{entry.training_events:,}"
+        training = (_MODEL_FACT_TRAINING_CONTRACTS.format(contracts=learned, events=events)
+                    if contract_kind
+                    else _MODEL_FACT_TRAINING_TEXT.format(pairs=learned, events=events))
         rows += [(_MODEL_FACT_MONTHS, months),
                  (_MODEL_FACT_ACCURACY, score(entry.accuracy_ratio, _MODEL_FACT_ACCURACY_TEXT)),
                  (_MODEL_FACT_BRIER, score(entry.brier_score, _MODEL_FACT_BRIER_TEXT)),
                  (_MODEL_FACT_HOURS, f"{entry.test_hours:,}"),
-                 (_MODEL_FACT_TRAINING, _MODEL_FACT_TRAINING_TEXT.format(
-                     pairs=f"{entry.training_pairs:,}", events=f"{entry.training_events:,}")),
-                 (_MODEL_FACT_CALIBRATED, calibrated)]
+                 (_MODEL_FACT_TRAINING, training), (_MODEL_FACT_CALIBRATED, calibrated)]
     table = "".join(f"<tr><th>{html.escape(label)}</th><td>{html.escape(text)}</td></tr>"
                     for label, text in rows)
     parts = [f"<h2>{html.escape(_MODEL_SECTION_HEADING)}</h2>",
              f"<table id=\"model-facts\">{table}</table>"]
+    if contract_kind:
+        parts.append(f"<p class=\"note\">{html.escape(_MODEL_CONTRACT_KIND)}</p>")
     parts.append(f"<p class=\"note\">"
                  f"{html.escape(_MODEL_UNLISTED if entry is None else _MODEL_SCORES_ABOUT)}</p>")
     return "\n".join(parts)

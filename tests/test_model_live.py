@@ -61,6 +61,14 @@ Purpose:
     asks in ModelScore's order and the same chance as score_pairs from the
     same reads.
 
+    Single-contract models (a kind that forecasts one contract at a time):
+    the file a training run writes for each of the four loads, and scores a
+    pair to buy and a held one alike at 1 less (contract B's chance less
+    contract A's), from the hourly prices, one-minute prices and trades of
+    those two contracts and of no other. A pair whose two forecasts cross
+    is scored at 0.999, which sets its k. A file whose inner model learned
+    from other columns than its wrapper names is refused.
+
     The pins: model_lab's forecast and the live forecast are one function,
     pair_db's labels and the live labels are one function, the one-hot
     kinds and legs model_live writes out are pair_db's, and the module
@@ -73,8 +81,10 @@ Dependencies:
     (a damaged model), pair_db, pair_features, scanner (CandidatePair and HeldPair, the pairs scored)
     and historical (its recent candle read is replaced by a
     stub in every test that reads candles), tests/pair_data_fixture.py
-    (the test database's contracts and candles) and tests/test_pair_db.py
-    (its helpers that run the pair database's writer on them).
+    (the test database's contracts and candles), tests/test_pair_db.py
+    (its helpers that run the pair database's writer on them), and
+    tests/model_lab_fixture.py and tests/test_contract_models.py (the
+    database and the settings the single-contract models are trained with).
     scikit-learn and joblib must be installed (they are, through the
     package's dependencies).
 
@@ -82,7 +92,11 @@ Notes:
     Every model here is a tiny scikit-learn model fitted on made-up rows
     and written into the test's own models folder (conftest points
     config.MODELS_DIR at tmp_path), with a manifest entry written the way
-    model_lab writes one; no test loads a real model or calls Kalshi.
+    model_lab writes one. The exceptions are the single-contract models:
+    model_lab trains the four on a made-up database, and
+    _pin_single_contract_model, which tests/test_main.py uses too, writes a
+    file whose model only looks its answers up. No test loads a real model
+    or calls Kalshi.
 """
 import ast
 import dataclasses
@@ -118,6 +132,9 @@ from kalshi_betting import (
 )
 
 from . import pair_data_fixture as fx
+from .model_lab_fixture import write_model_lab_fixture
+from .test_contract_models import _SETTINGS as _CONTRACT_TRAINING
+from .test_contract_models import _write_single_contracts
 from .test_pair_db import (
     _fixture_candles_for,
     _fixture_minutes_for,
@@ -2049,3 +2066,183 @@ class TestTradesAndLaterDeadlines:
         score = scorer(_held(yes=legs[0].ticker, no=legs[1].ticker))
         assert isinstance(score, config.ModelScore)
         assert [call[0] for call in calls] == [c.ticker for c in legs]
+
+
+# ── The single-contract models' files ────────────────────────────────────────
+
+class _KnownByItsAsk:
+    """
+    A made-up single-contract model: each contract's chance of settling YES is set by its YES ask.
+
+    Attributes:
+        place (int): Where a contract's YES ask is in the row the model is handed.
+        chances (dict[float, float]): YES ask in dollars, to the cent -> the chance.
+    """
+
+    def __init__(self, place: int, chances: dict[float, float]) -> None:
+        """Keep the chances."""
+        self.place = place
+        self.chances = chances
+
+    def predict_proba(self, inputs: np.ndarray) -> np.ndarray:
+        """Give each contract's chance of settling NO, then of settling YES."""
+        yes = np.array([self.chances[round(float(ask), 2)] for ask in inputs[:, self.place]])
+        return np.column_stack([1.0 - yes, yes])
+
+
+def _pin_single_contract_model(chances: dict[float, float]) -> config.ModelPin:
+    """
+    Write the final file of a single-contract kind whose model gives these chances, and pin it.
+
+    Like a trained one it reads every hourly column of each contract, so a run
+    asks for the one-minute prices and the trades of both.
+
+    Args:
+        chances (dict[float, float]): Each contract's YES ask in dollars, to the
+            cent -> its chance of settling YES.
+
+    Returns:
+        config.ModelPin: The file's pin, of the kind "contract_xgboost".
+    """
+    own = tuple(f"{model_wrappers.OWN_PREFIX}{name}" for name in pair_features.CONTRACT_COLUMNS)
+    columns = tuple(model_wrappers.leg_column(name, leg) for leg in ("a", "b") for name in own)
+    model = model_wrappers.PairFromContracts(
+        _KnownByItsAsk(own.index("own_yes_ask"), chances), columns, own).fit()
+    kind = "contract_xgboost"
+    return _pin_payload(_payload(columns, {}, model=model, kind=kind), kind=kind)
+
+
+class TestSingleContractFiles:
+    """
+    A live run loads and scores a single-contract model's file as it does any
+    other: the file holds a wrapper that takes a pair's row, asks one model
+    about each of the two contracts, and gives the pair's chance of paying.
+    """
+
+    @pytest.fixture(scope="class")
+    def trained(self, tmp_path_factory) -> model_lab.TrainingRun:
+        """
+        The four single-contract kinds' final files, as a training run on made-up data writes them.
+
+        Fitting a pair kind fails at once, which leaves these four as they
+        would have been and saves the time.
+        """
+        folder = tmp_path_factory.mktemp("single_contract_files")
+        database = write_model_lab_fixture(folder / "pairs.sqlite")
+        _write_single_contracts(database)
+        fit_picked = model_lab._fit_picked
+
+        def fit(family, training, constants):
+            """Fit a model of single contracts, and refuse one of pairs."""
+            if training.unit == "pair":
+                raise ValueError("no pair kind is trained here")
+            return fit_picked(family, training, constants)
+
+        with pytest.MonkeyPatch.context() as patcher:
+            for name, value in _CONTRACT_TRAINING.items():
+                patcher.setattr(config, name, value)
+            patcher.setattr(model_lab, "_fit_picked", fit)
+            return model_lab.train(database, folder / "models", log_file=folder / "lab.log")
+
+    @staticmethod
+    def _pin(trained: model_lab.TrainingRun, kind: str) -> config.ModelPin:
+        """
+        Name one kind's final file as a live run's settings would.
+
+        Args:
+            trained (model_lab.TrainingRun): The training run.
+            kind (str): The kind.
+
+        Returns:
+            config.ModelPin: The pin.
+        """
+        [pin] = [config.ModelPin(kind=name, file=file, digest=digest)
+                 for name, file, digest, *_ in trained.final_models if name == kind]
+        return pin
+
+    @staticmethod
+    def _score_the_quiet_pair(monkeypatch, model) -> tuple:
+        """
+        Score one pair as a pair to buy and as a held one, on one run's reads.
+
+        The run's markets also hold the same question at a later deadline.
+
+        Args:
+            monkeypatch: pytest's monkeypatch.
+            model (model_live.LoadedModel): The model.
+
+        Returns:
+            tuple: The pair with its score, the held pair's score, the row both
+                were scored on, and the tickers asked for their hourly prices,
+                for their one-minute prices and for their trades.
+        """
+        a, b, c = _three_deadlines()
+        markets = [_market_of(leg) for leg in (a, b, c)]
+        series = {leg.series: (leg.category, leg.tags) for leg in (a, b, c)}
+        calls, trade_calls, minute_calls = [], [], []
+        # The same open interest on every contract: in the made-up training data more of it
+        # makes a contract likelier to settle YES
+        _stub_reads(monkeypatch, {leg.ticker: [{**candle, "open_interest": 300}
+                                               for candle in _fixture_candles(leg)]
+                                  for leg in (a, b, c)}, calls,
+                    trades={a.ticker: _some_trades(6, "yes", first_hour=40),
+                            b.ticker: _some_trades(8, "no", first_hour=30)},
+                    trade_calls=trade_calls, minute_calls=minute_calls)
+        reads = _reads(_QUIET_HOUR, markets)
+        row = model_live.build_row(markets[0], markets[1], reads, series_categories=series,
+                                   model=model)
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(markets[0], markets[1], top_asks=row.row_quotes)], model,
+            now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC), series_categories=series,
+            reads=reads)
+        assert report.not_scored == ()
+        scorer = model_live.HeldScorer(
+            object(), model, hour=_QUIET_HOUR, series_categories=series,
+            markets_by_ticker={market.ticker: market for market in markets}, reads=reads)
+        return (got, scorer(_held(yes=a.ticker, no=b.ticker)), row,
+                [sorted(call[0] for call in asked) for asked in (calls, minute_calls, trade_calls)])
+
+    @pytest.mark.parametrize("kind", config.MODEL_CONTRACT_BASE)
+    def test_a_trained_file_scores_a_pair_to_buy_and_a_held_one(self, trained, monkeypatch, kind):
+        monkeypatch.setattr(config, "MODELS_DIR", trained.out_dir)
+        model = model_live.load_pinned_model(self._pin(trained, kind))
+        # Its columns hold volatilities and net buying, and none of a later deadline's
+        assert model_live.reads_minutes(model) and model_live.reads_trades(model)
+        assert not model_live.reads_later_deadlines(model)
+        got, held, row, asked = self._score_the_quiet_pair(monkeypatch, model)
+
+        def chance(leg: str) -> float:
+            """The model inside's chance of YES for contract "a" or "b", from its own columns."""
+            own = [row.values[model_wrappers.leg_column(name, leg)]
+                   for name in model.estimator.contract_columns]
+            return model.estimator.contract_model.predict_proba(
+                np.array([own], dtype=np.float32))[0, 1]
+
+        # 1 less (B less A), away from the limits a chance is held to
+        low, high = config.MODEL_PROBABILITY_BOUNDS
+        pays = 1.0 - (chance("b") - chance("a"))
+        assert low < pays < high and got.model_p == pytest.approx(pays)
+        assert held == config.ModelScore(p=got.model_p, row_quotes=row.row_quotes)
+        # Each kind of price, and the trades, were asked for the pair's two contracts alone
+        assert asked == [sorted((got.market_a.ticker, got.market_b.ticker))] * 3
+
+    def test_a_pair_whose_two_forecasts_cross_is_scored_at_the_upper_limit(self, monkeypatch):
+        # The later contract, at 46c, is given the lower chance: 1 less (B less A) is 1.05
+        model = model_live.load_pinned_model(_pin_single_contract_model({0.35: 0.50, 0.46: 0.45}))
+        got, held, *_rest = self._score_the_quiet_pair(monkeypatch, model)
+        assert got.model_p == held.p == 0.999
+        # The k that prices the pair at that chance
+        assert config.model_interval_discount(got.model_p, got.mid_spread) == pytest.approx(
+            0.001 / got.mid_spread)
+
+    @pytest.mark.parametrize("kind", config.MODEL_CONTRACT_BASE)
+    def test_a_file_whose_inner_model_learned_from_other_columns_is_refused(self, trained, kind):
+        # The file lists the very pair columns its wrapper names, so only the wrapper can tell
+        # that the model inside learned from a contract's columns in another order
+        contents = joblib.load(trained.out_dir / self._pin(trained, kind).file)
+        wrapper = contents["model"]
+        first, second, *rest = wrapper.contract_columns
+        wrapper.contract_columns = (second, first, *rest)
+        with pytest.raises(model_live.ModelLoadError, match="holds a single-contract model that "
+                                                            "was built on other columns"):
+            model_live.load_pinned_model(_pin_payload(contents, kind=kind))

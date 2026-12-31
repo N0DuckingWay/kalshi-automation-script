@@ -76,7 +76,9 @@ Dependencies:
     Imports _run_dev/_run_prod and the pure helpers from kalshi_betting.main,
     plus config constants asserted against and conftest's
     apply_pre_toggle_defaults and save_config_live_defaults; for the
-    category/tag filter, historical, dashboard and backtester.BacktestTrade.
+    category/tag filter, historical, dashboard and backtester.BacktestTrade;
+    for a saved single-contract model, tests/test_model_live.py's
+    _pin_single_contract_model, which writes its file.
     The live-shape replays mock all
     Kalshi API interaction at the HTTP boundary (raw-response mocks and
     rest_client.request); the exit-code tests mock the heavy collaborators
@@ -162,6 +164,7 @@ from .conftest import (
     make_model_pin,
     save_config_live_defaults,
 )
+from .test_model_live import _pin_single_contract_model
 
 
 def _held_positions(*tickers: str, count: float = 1.0):
@@ -12788,7 +12791,9 @@ class TestModelModeRuns:
     on the run's one set of candle reads at its scoring hour. A pair the
     model does not score is not bought, added to or trimmed. At the chance
     the run's k gives each pair, it plans exactly what the same dry run at k
-    plans. A real-money run sends that trim and those buys."""
+    plans. A real-money run sends that trim and those buys. A model that
+    forecasts one contract at a time decides a run's trades from its saved
+    file in the same way."""
 
     def test_a_held_pair_is_trimmed_at_the_model_s_chance(self, monkeypatch, caplog):
         exchange = _trim_exchange(monkeypatch)
@@ -13104,6 +13109,54 @@ class TestModelModeRuns:
                                       **_MODEL_MODE)
         assert cls._MAIN in cls._traded(results)
         assert not {r for r in results if r.spec.pair.market_a.ticker == _TICKER_TS_EARLY}
+
+    @pytest.mark.parametrize("forecast", [True, False],
+                             ids=["every contract has a forecast", "no later contract has one"])
+    def test_a_saved_single_contract_model_decides_every_trade_of_a_run(self, monkeypatch, caplog,
+                                                                        forecast):
+        # A saved file through the real loader and scorer, on the exchange's own prices. Its
+        # model knows a contract by its YES ask. The pair to buy (10c and 55c) pays with a
+        # chance of 1 less (30% less 5%), the held pair to add to (30c and 60c) of 1 less (30%
+        # less 20%), and the held pair to trim (57c and 58c) of 1 less (80% less 40%), far
+        # below the 94c or so its two contracts sell for
+        chances = {0.10: 0.05, 0.55: 0.30, 0.30: 0.20, 0.60: 0.30, 0.57: 0.40, 0.58: 0.80}
+        if not forecast:
+            chances.update(dict.fromkeys((0.55, 0.60, 0.58), math.nan))
+        pin = _pin_single_contract_model(chances)
+        model = model_live.load_pinned_model(pin)
+        # It reads no contract at a later deadline, so a run keeps no more markets for it
+        assert not main._needs_every_market(model)
+        exchange = _trim_exchange(
+            monkeypatch, held_rows=(*_SELL_ROWS, *_HELD_TS_PAIR), before=_TWO_PAIRS_BEFORE,
+            include_time_series=True, candles={
+                _TICKER_MAIN_EARLY: ("0.10", "0.10"), _TICKER_MAIN_LATE: ("0.55", "0.55"),
+                _TICKER_TS_EARLY: ("0.30", "0.30"), _TICKER_TS_LATE: ("0.60", "0.60")})
+        _seed_series_listing({series: ["Politics", []] for series in (
+            "MAINEVT", "MAINEVTB", "EVT", "EVTB", "EVS")})
+        # No contract traded in the last week, which is an answer and not a failed read
+        monkeypatch.setattr(historical, "recent_trades", lambda *_args: [])
+        code, seen, report = _run_selling(
+            exchange, monkeypatch, caplog, dry_run=True, loaded=model, rebalance=True,
+            size_cap=0.5, **{**config.MODEL_FIXED_TOGGLES, "model": pin})
+        assert code == EXIT_OK
+        trimmed = [(sale.kind, [(leg.ticker, leg.side) for leg in sale.legs])
+                   for sale in report.sales]
+        bought = {(r.spec.pair.market_a.ticker, "added to" if r.spec.pair.held else "bought"):
+                  round(r.spec.pair.model_p, 6)
+                  for results, *_rest in seen["log"] for r in results}
+        if forecast:
+            assert trimmed == [(config.SALE_KIND_KELLY_TRIM, [
+                (_TICKER_SELL_EARLY, "yes"), (_TICKER_SELL_LATE, "no")])]
+            assert bought == {(_TICKER_MAIN_EARLY, "bought"): 0.75,
+                              (_TICKER_TS_EARLY, "added to"): 0.9}
+            return
+        # No score for any of the three pairs, so none of them is traded
+        assert (trimmed, bought) == ([], {})
+        why = "the model's forecast is not a finite number"
+        messages = _messages(caplog)
+        assert sum(m.startswith("Not trimming ") and m.endswith(why) for m in messages) == 2
+        assert {f"Model scoring: not scoring {pair}: {why}"
+                for pair in ("MAIN-EARLY/MAIN-LATE", "TS-EARLY/TS-LATE")} <= set(messages)
 
 
 # The held sellable pair's four asks as the trim reads them off its best bids
