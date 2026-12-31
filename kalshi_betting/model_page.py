@@ -667,8 +667,12 @@ _SAVED_COLOR = "#4d4d4d"
 _INK = "#0b0b0b"
 _GRID = "#e1e0d9"
 _PLOT_CONFIG = {"displaylogo": False, "responsive": True}
-# The plot's height in pixels
+# A chart's height in pixels, its legend and axis titles included
 _CHART_HEIGHT = 380
+# The Calibration chart's height in pixels. Its legend sits above the plot and takes four
+# rows with nine models at the chart's full width, more on a narrow page, so at the
+# account charts' 380 px the plot itself would be under 200 px tall
+_CALIBRATION_HEIGHT = 440
 # The chart of dots: the height of one input column's row and of everything else,
 # in pixels, how many slices of the width dots are stacked in, and how far from
 # its row's middle a dot may sit, as a share of the row
@@ -2012,6 +2016,13 @@ def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
     The figure carries no copy of Plotly itself (the page loads it once) and
     no template, which keeps each chart small.
 
+    The legend sits below the plot, unless the x axis has a title: then it
+    sits above. Below the plot, a legend sits a share of the plot's height
+    under it, while an axis title takes a fixed strip there. The figure's
+    height is fixed, so each further row of the legend shortens the plot and
+    moves the legend up into the title. Above the plot the two never meet, and
+    the top margin grows to hold the legend.
+
     Args:
         go (Any): plotly.graph_objects.
         title (str): The heading above the chart.
@@ -2023,16 +2034,23 @@ def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
         x_axis (dict | None): Extra x axis settings for a chart whose x axis
             is not a date axis (its title, range and tick format); None gives
             the date axis the account charts use.
+        height (int): The figure's height in pixels, legend and axis titles
+            included.
+        layout (dict | None): Further layout settings, laid over the ones
+            this function sets; None adds none.
 
     Returns:
         str: HTML.
     """
     bottom = {"gridcolor": _GRID, "automargin": True}
+    titled = x_axis is not None and bool(x_axis.get("title", {}).get("text"))
+    legend = ({"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0} if titled
+              else {"orientation": "h", "yanchor": "top", "y": -0.18, "x": 0})
     fig = go.Figure(data=traces)
     fig.update_layout(
         template="none", height=height, margin={"l": 64, "r": 16, "t": 12, "b": 80},
         paper_bgcolor="#ffffff", plot_bgcolor="#ffffff", font={"color": _INK, "size": 12},
-        legend={"orientation": "h", "yanchor": "top", "y": -0.18, "x": 0},
+        legend=legend,
         xaxis={"type": "date", **bottom} if x_axis is None else {**bottom, **x_axis},
         yaxis={"gridcolor": _GRID, "title": {"text": y_title}, **y_ticks})
     fig.update_layout(layout or {})
@@ -2893,7 +2911,8 @@ def _calibration_section(ctx: _Build, reg: _Reg) -> str:
                              hoverinfo="skip"))
     percent = {"range": [0, 1], "tickformat": ".0%"}
     chart = _chart(go, CALIBRATION_CHART, traces, "chart-calibration", y_title="Share paid",
-                   y_ticks=percent, x_axis={"title": {"text": "Mean forecast"}, **percent})
+                   y_ticks=percent, x_axis={"title": {"text": "Mean forecast"}, **percent},
+                   height=_CALIBRATION_HEIGHT)
     # This chart sits in no menu's view, so the page must still load Plotly for it
     ctx.drew = True
     return (_note(CALIBRATION_LEAD.format(bins=config.MODEL_CALIBRATION_BINS))

@@ -893,12 +893,35 @@ class TestCharts:
         for name in ("band", "model"):
             assert "bdata" not in pages[name]
 
-    def test_the_legend_sits_under_each_chart_and_the_chart_fills_its_column(self, pages):
+    def test_the_legend_sits_under_an_account_chart_and_the_chart_fills_its_column(self, pages):
         page = pages["band"]
         _, layout = _figure(page, "chart-account-2026-09-01")
         assert layout["legend"]["orientation"] == "h"
         assert layout["legend"]["y"] < 0
         assert 'style="height:380px; width:100%;"' in page
+
+    def test_a_chart_with_an_x_axis_title_has_its_legend_above_the_plot(self, pages):
+        """
+        Every chart with a legend: above the plot if its x axis has a title, else below it.
+
+        With nine models the legend runs to several rows, while an axis title takes a
+        fixed strip under the plot, so a legend below the plot would be drawn over it.
+        """
+        page = pages["nine"]
+        titled, untitled = [], []
+        for chart_id in re.findall(r'Plotly\.newPlot\(\s*"([^"]+)"', page):
+            traces, layout = _figure(page, chart_id)
+            # The chart of dots hides every trace from a legend, so it draws none
+            if all(trace.get("showlegend") is False for trace in traces):
+                continue
+            legend = layout["legend"]
+            if layout["xaxis"].get("title", {}).get("text"):
+                titled.append(chart_id)
+                assert legend["yanchor"] == "bottom" and legend["y"] > 1, chart_id
+            else:
+                untitled.append(chart_id)
+                assert legend["y"] < 0, chart_id
+        assert "chart-calibration" in titled and "chart-account-2026-09-01" in untitled
 
     def test_the_page_loads_the_pinned_chart_library_once_for_every_chart(self, pages):
         page = pages["band"]
@@ -1240,7 +1263,10 @@ class TestLowerSections:
         assert layout["yaxis"]["title"]["text"] == "Share paid"
         # A forecast is not a date, so this chart must not take the account charts' date axis
         assert "type" not in layout["xaxis"]
-        assert layout["height"] == 380 and layout["legend"]["orientation"] == "h"
+        # Its legend is above the plot, so the chart is drawn taller than the account charts
+        assert layout["height"] == model_page._CALIBRATION_HEIGHT
+        legend = layout["legend"]
+        assert legend["orientation"] == "h" and legend["yanchor"] == "bottom" and legend["y"] > 1
 
     def test_the_calibration_chart_is_in_no_menu_view(self, pages):
         panels = _script_config(pages["band"])["panels"]
