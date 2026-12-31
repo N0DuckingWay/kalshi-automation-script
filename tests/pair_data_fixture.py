@@ -67,8 +67,14 @@ Purpose:
     some pair's contract carries, and every pair has its one-hot row. The
     meta table is complete: format, model_input_columns, the left-out
     counts (impossible is 1, the one impossible pair; the others are
-    made-up counts of pairs a build left out), start and end dates and the
-    rest.
+    made-up counts of pairs a build left out), the single-contract counts,
+    start and end dates and the rest.
+
+    Each of the eight contracts is also stored on its own: a row of
+    single_contracts (numbered in ticker order) and, in contract_hours, one
+    row for each whole hour from its first candle up to its close at which
+    it has a quoted price (question_of, contract_rows). A contract's values
+    are worked out as its a_ or b_ columns in a pair are.
 
 Dependencies:
     Imports kalshi_betting.config (the format, the start date, the windows,
@@ -76,8 +82,9 @@ Dependencies:
     formulas, PRICE_EPSILON),
     event_types (what kind of event a title is about),
     pair_db (create_tables, finish_layout, OnehotColumn, the meta keys),
-    pair_features (the snapshot column names, model_input_columns) and
-    scanner (the pair finder's grouping key). tests/conftest.py imports it for the
+    pair_features (the snapshot and contract column names, model_input_columns)
+    and scanner (the pair finder's grouping key and its question label).
+    tests/conftest.py imports it for the
     pair_data_db fixture, and the tests import it to compare what they read
     with what was written.
 
@@ -87,6 +94,8 @@ Notes:
     are plain Python floats, so sums such as an ask spread carry the usual
     float rounding (0.06999999999999999); compare them with pytest.approx.
 """
+import functools
+import hashlib
 import json
 import math
 import re
@@ -408,6 +417,15 @@ META_VALUES: dict[str, str] = {
     "no_candles": "1",
     "never_open_together": "3",
     "reordered_from_raw_list": "1",
+    # All eight contracts, the quoted hours they have between them, and the six
+    # whose trades and one-minute prices are not known
+    "single_contracts": "8",
+    "contract_hours": "1566",
+    "contracts_without_candles": "0",
+    "contracts_without_minutes": "6",
+    "contracts_without_trades": "6",
+    "contracts_left_out": "0",
+    "pairs_with_other_event_types": "0",
     "grouped_records": "21",
     "corpus_file": "settled_markets_2024-01-01_pair-data-v1_nomve.jsonl.gz",
     "corpus_assembled_at": "2025-07-01T11:40:00Z",
@@ -766,6 +784,77 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
     return rows
 
 
+def question_of(contract: Contract) -> str:
+    """
+    Name the question a contract asks, with its dates taken out, in the form two
+    listings of one question share.
+
+    Args:
+        contract (Contract): The contract.
+
+    Returns:
+        str: The "question" label scanner.ladder_keys gives the pair finder's
+            grouping key, or the key itself when the label comes out empty.
+    """
+    key = scanner.time_series_group_key(f"{contract.event_title} | {contract.title}",
+                                        contract.subtitle)
+    # The finder's own label for a question, which ignores case and small words
+    labels = dict(scanner.ladder_keys("", key))
+    return labels.get("question", key)
+
+
+@functools.cache
+def contract_rows(contract: Contract) -> list[dict[str, float | int | None]]:
+    """
+    Work out one contract's hourly rows: each whole hour from its first candle up
+    to but not including the first of its close and settlement at which it has a
+    quoted price (a YES ask and a NO ask, the YES ask within the quote range and
+    the book not crossed).
+
+    They are worked out once for each contract and kept, because the volatilities
+    are slow to work out and many tests write this database. Every call gives the
+    same list, so a caller only reads it.
+
+    Args:
+        contract (Contract): The contract.
+
+    Returns:
+        list[dict]: One dict per quoted hour, oldest first, holding "ts",
+            "draw" and every name of pair_features.CONTRACT_COLUMNS.
+    """
+    rows = []
+    end = min(contract.close_ts, contract.settlement_ts)
+    windows = dict(config.PAIR_FEATURE_WINDOWS)
+    for hour in range(contract.candles[0].ts, end, _HOUR):
+        quote = _quote(contract, hour)
+        if quote is None or not (_in_quote_range(quote) and _not_crossed(quote)):
+            continue
+        # The fixed number a share of all hours is chosen by: the 8-byte BLAKE2b
+        # hash of the ticker and the hour, read as a whole number, over 2^64
+        digest = hashlib.blake2b(f"{contract.ticker}\x00{hour}".encode(), digest_size=8).digest()
+        row: dict[str, float | int | None] = {
+            "ts": hour, "draw": int.from_bytes(digest, "big") / 2 ** 64,
+            "yes_ask": quote.yes_ask, "yes_bid": quote.yes_bid, "no_ask": quote.no_ask,
+            "quote_age_h": quote.age_h,
+            "width": None if quote.yes_bid is None else quote.yes_ask - quote.yes_bid,
+            "open_interest": quote.open_interest,
+            "net_buying_1w": _net_buying(contract, hour),
+            "hours_to_deadline": (_deadline_ts(contract.stated_deadline) - hour) / _HOUR}
+        for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
+            before = _quote(contract, hour - seconds)
+            row[f"mid_chg_{suffix}"] = _difference(quote.mid, before and before.mid)
+            row[f"volume_{suffix}"] = _volume(contract, hour, seconds)
+        for suffix in ("1h", "1d", "1w", "1m"):
+            row[f"volatility_{suffix}"] = _volatility((contract,), hour, windows[suffix])
+        for shorter, longer in (("1h", "1d"), ("1h", "1w"), ("1d", "1w")):
+            recent, usual = row[f"volatility_{shorter}"], row[f"volatility_{longer}"]
+            row[f"volatility_pct_{shorter}_of_{longer}"] = (
+                None if recent is None or not usual else 100 * recent / usual)
+        assert set(row) == {"ts", "draw", *pair_features.CONTRACT_COLUMNS}
+        rows.append(row)
+    return rows
+
+
 def _onehot_name(leg: str, kind: str, label: str) -> str:
     """
     Name a one-hot column: leg, "cat" or "tag", and the label in lower case.
@@ -839,7 +928,7 @@ def write_pair_data_fixture(path: Path) -> Path:
     try:
         # The pair database's one definition of its tables and views, made
         # in the same two steps its writer runs: the tables whose columns are
-        # fixed, then the one-hot table, the time index and both views
+        # fixed, then the one-hot table, both indexes and both views
         pair_db.create_tables(conn)
         pair_db.finish_layout(conn, columns)
         with conn:
@@ -878,6 +967,31 @@ def write_pair_data_fixture(path: Path) -> Path:
                 conn.execute(
                     f"INSERT INTO pair_onehot VALUES ({', '.join('?' * (len(names) + 1))})",
                     (pair_id, *_onehot_row(columns, a, b)))
+            # Every contract on its own, numbered in ticker order, with its quoted
+            # hours. The values go in by position, in the layout's column order
+            stored_hours = 0
+            ordered = sorted(CONTRACTS, key=lambda contract: contract.ticker)
+            for contract_id, c in enumerate(ordered, start=1):
+                rows = contract_rows(c)
+                stored_hours += len(rows)
+                # What kind of event the contract's question is about
+                event_type = event_types.event_type_columns(c.event_title, c.title)
+                values = (contract_id, c.ticker, c.event_ticker, c.series, c.event_title,
+                          c.title, c.subtitle, c.category, json.dumps(list(c.tags)),
+                          question_of(c), c.stated_deadline.isoformat(), c.open_ts, c.close_ts,
+                          c.settlement_ts, int(c.result == "yes"),
+                          rows[0]["ts"] if rows else None, len(rows), *event_type.values())
+                conn.execute(
+                    f"INSERT INTO single_contracts VALUES ({', '.join('?' * len(values))})",
+                    values)
+                hour_values = [(contract_id, row["ts"], row["draw"],
+                                *(row[name] for name in pair_features.CONTRACT_COLUMNS))
+                               for row in rows]
+                if hour_values:
+                    conn.executemany(
+                        "INSERT INTO contract_hours VALUES "
+                        f"({', '.join('?' * len(hour_values[0]))})", hour_values)
+            assert META_VALUES["contract_hours"] == str(stored_hours)
             # The columns a model may read, in pair_features' one order
             meta = {pair_db.FORMAT_KEY: config.PAIR_DATA_FORMAT,
                     pair_db.MODEL_INPUT_COLUMNS_KEY: json.dumps(

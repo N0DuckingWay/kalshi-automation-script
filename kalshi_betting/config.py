@@ -1656,7 +1656,9 @@ K_BY_DAYS_FILE = PROJECT_ROOT / K_BY_DAYS_FILENAME
 
 # The pair database: one SQLite file in PROJECT_ROOT that holds settled
 # potential time-series pairs (one question at two deadlines), with one row
-# for each pair for each whole UTC hour both of its contracts were open.
+# for each pair for each whole UTC hour both of its contracts were open. It
+# also holds single contracts, each with one row for each whole UTC hour at
+# which it had a quoted price.
 # pair_db.py defines its tables, writes a whole database (pair_db.write_pair_data)
 # and opens it read-only (pair_db.open_read_only); pair_features.py names its
 # columns, says what each one means and works each one out
@@ -1672,7 +1674,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v7"
+PAIR_DATA_FORMAT = "pair-data-v8"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and

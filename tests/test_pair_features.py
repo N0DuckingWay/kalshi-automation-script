@@ -129,7 +129,9 @@ _CONTRACT_COLUMNS = (
 
 # Columns a model must never read: the pair's number and hour, the tickers,
 # the outcomes, the times and how long the pair lasted (any could give the
-# outcome away), and the category and tag text the one-hot columns stand for
+# outcome away), the category and tag text the one-hot columns stand for, and
+# a single contract's number, question and draw, its first quoted hour and how
+# many hours it was quoted
 NEVER_MODEL_INPUTS = frozenset({
     "pair_id", "ts", "ticker", "ticker_a", "ticker_b", "event_ticker", "series",
     "result", "resolved_yes", "a_resolved_yes", "b_resolved_yes", "pair_paid", "impossible",
@@ -137,6 +139,7 @@ NEVER_MODEL_INPUTS = frozenset({
     "first_ts", "last_ts", "hours",
     "category", "tags", "a_category", "b_category", "a_tags", "b_tags",
     "title", "a_title", "b_title", "event_title", "subtitle", "group_key",
+    "contract_id", "question", "first_quoted_ts", "quoted_hours", "draw",
 })
 
 # The facts about a whole pair a model may read

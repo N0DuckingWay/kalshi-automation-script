@@ -921,7 +921,7 @@ def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataS
     """
     return pair_db.write_pair_data(
         listed.pairs, listed.candles_for, trades_for=listed.trades_for,
-        minutes_for=listed.minutes_for,
+        minutes_for=listed.minutes_for, contracts=(),
         series_categories={"KXRAINA": ("Climate and Weather", ("Rain",)),
                            "KXRAINB": ("Climate and Weather", ("Rain",))},
         data_through=listed.data_through, out=out, provenance=listed.provenance)

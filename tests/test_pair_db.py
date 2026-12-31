@@ -28,6 +28,14 @@ Purpose:
     runs; and class-scoped fixtures, which set up before any per-test
     fixture, see conftest's session folder, never the checkout's file.
 
+    The single contracts: the writer's two tables of them hold what the test
+    database holds; a paired contract's hours hold the values of its pair's
+    a_ or b_ columns; every contract handed over is counted once (stored,
+    without hourly prices or left out for its own record) and none stops the
+    build; only quoted hours are stored, none from the first of a contract's
+    close and settlement on; and a pair whose contracts have other event
+    types is counted.
+
     The writer, write_pair_data: given the test database's own contracts
     and candles it writes the test database again, statement for
     statement, row for row and value for value (so it adds nothing of its
@@ -58,9 +66,9 @@ Purpose:
     and a file not named as the writer names its own is never touched;
     two different records of one contract and a time
     after the day the data was gathered are refused before anything is
-    written; and it logs one line at the start, one with its peak memory
-    and one at the end, which counts the contracts settled before their
-    recorded close, each once.
+    written; and it logs one line at the start, one with its peak memory,
+    one with the single contracts' counts and one at the end, which counts
+    the contracts settled before their recorded close, each once.
 
 Dependencies:
     Imports kalshi_betting.config, pair_db, pair_features and scanner (the
@@ -102,10 +110,16 @@ import pytest
 from kalshi_betting import config, event_types, pair_db, pair_features, scanner
 
 from . import pair_data_fixture as fx
-from .test_pair_features import _fixture_candles
+from .test_pair_features import _candle, _fixture_candles
 
-_TABLES = ("meta", "contracts", "pairs", "snapshots", "onehot_columns", "pair_onehot")
+_TABLES = ("meta", "contracts", "pairs", "snapshots", "onehot_columns", "pair_onehot",
+           "single_contracts", "contract_hours")
 _VIEWS = ("pair_hours", "modelling")
+# The meta keys that count the single contracts, and the pairs whose two
+# contracts have other event types
+_CONTRACT_COUNT_KEYS = ("single_contracts", "contract_hours", "contracts_without_candles",
+                        "contracts_without_minutes", "contracts_without_trades",
+                        "contracts_left_out", "pairs_with_other_event_types")
 
 
 def _rows(conn: sqlite3.Connection, sql: str, *args) -> list[dict]:
@@ -229,12 +243,15 @@ class TestReader:
         assert counts == {
             "meta": len(pair_db.META_KEYS), "contracts": 8, "pairs": 4, "snapshots": rows,
             "onehot_columns": len(fx.onehot_columns()), "pair_onehot": 4,
+            # Every contract on its own, with its quoted hours
+            "single_contracts": 8,
+            "contract_hours": sum(len(fx.contract_rows(c)) for c in fx.CONTRACTS),
             # Every hourly row, and every one but the impossible pair's six
             "pair_hours": rows, "modelling": rows - 6}
         kinds = dict(db.execute("SELECT name, type FROM sqlite_master WHERE name NOT LIKE "
                                 "'sqlite_%'").fetchall())
         assert kinds == {**dict.fromkeys(_TABLES, "table"), **dict.fromkeys(_VIEWS, "view"),
-                         "snapshots_ts": "index"}
+                         "snapshots_ts": "index", "contract_hours_draw": "index"}
 
     def test_the_connection_refuses_every_write(self, db, pair_data_db):
         before = pair_data_db.read_bytes()
@@ -341,7 +358,7 @@ class TestRefusals:
         with pytest.raises(pair_db.PairDataError, match="no format row"):
             pair_db.open_read_only(path)
 
-    @pytest.mark.parametrize("stored", ["pair-data-v4", "pair-data-v8", "", "PAIR-DATA-V7"])
+    @pytest.mark.parametrize("stored", ["pair-data-v7", "pair-data-v9", "", "PAIR-DATA-V8"])
     def test_another_format_is_refused(self, tmp_path, stored):
         path = _copy(tmp_path)
         _change(path, f"UPDATE meta SET value = '{stored}' WHERE key = 'format'")
@@ -506,7 +523,7 @@ class TestColumnMeanings:
 class TestLayout:
     """The tables' keys, types and checks, and finish_layout's refusal of a bad one-hot name."""
 
-    def test_keys_types_and_the_index(self, db):
+    def test_keys_types_and_indexes(self, db):
         schema = dict(db.execute("SELECT name, sql FROM sqlite_master").fetchall())
         assert schema["contracts"].endswith("WITHOUT ROWID")
         assert schema["snapshots"].endswith("WITHOUT ROWID")
@@ -520,6 +537,25 @@ class TestLayout:
         onehot = {row[1]: row for row in db.execute('PRAGMA table_info("pair_onehot")')}
         assert onehot.pop("pair_id")[5] == 1
         assert {(row[2], row[3]) for row in onehot.values()} == {("INTEGER", 1)}
+        singles = {row[1]: row for row in db.execute('PRAGMA table_info("single_contracts")')}
+        assert list(singles) == [
+            "contract_id", "ticker", "event_ticker", "series", "event_title", "title",
+            "subtitle", "category", "tags", "question", "stated_deadline", "open_ts",
+            "close_ts", "settlement_ts", "resolved_yes", "first_quoted_ts", "quoted_hours",
+            *event_types.EVENT_TYPE_COLUMNS]
+        assert singles["contract_id"][5] == 1
+        assert {name for name, row in singles.items() if row[3]} == {
+            "ticker", "event_ticker", "series", "tags", "question", "stated_deadline",
+            "close_ts", "settlement_ts", "resolved_yes", "quoted_hours",
+            *event_types.EVENT_TYPE_COLUMNS}
+        assert schema["contract_hours"].endswith("WITHOUT ROWID")
+        hours = {row[1]: row for row in db.execute('PRAGMA table_info("contract_hours")')}
+        assert list(hours) == ["contract_id", "ts", "draw", *pair_features.CONTRACT_COLUMNS]
+        assert (hours["contract_id"][5], hours["ts"][5]) == (1, 2)
+        for name in ("draw", *pair_features.CONTRACT_COLUMNS):
+            assert (hours[name][2], hours[name][3]) == ("REAL", int(name == "draw")), name
+        assert [row[2] for row in db.execute(
+            "PRAGMA index_info(contract_hours_draw)")] == ["draw"]
 
     @pytest.mark.parametrize("statement", [
         # The same two tickers twice
@@ -567,6 +603,26 @@ class TestLayout:
         "UPDATE pair_onehot SET a_cat_crypto = NULL WHERE pair_id = 1",
         # A buyable flag other than 0 or 1
         "UPDATE snapshots SET buyable = 3 WHERE pair_id = 1",
+        # A single contract's resolution or event type other than 0 or 1, a
+        # stated deadline that is not an ISO date, numbers of the wrong kind,
+        # and two contracts under one ticker
+        "UPDATE single_contracts SET resolved_yes = 2 WHERE contract_id = 1",
+        "UPDATE single_contracts SET type_ipo = 2 WHERE contract_id = 1",
+        "UPDATE single_contracts SET stated_deadline = 'Mar 14' WHERE contract_id = 1",
+        "UPDATE single_contracts SET open_ts = x'00' WHERE contract_id = 1",
+        "UPDATE single_contracts SET close_ts = 'soon' WHERE contract_id = 1",
+        "UPDATE single_contracts SET settlement_ts = 1.5 WHERE contract_id = 1",
+        "UPDATE single_contracts SET first_quoted_ts = 'early' WHERE contract_id = 1",
+        "UPDATE single_contracts SET quoted_hours = 1.5 WHERE contract_id = 1",
+        "UPDATE single_contracts SET ticker = 'KXBTCREACH-25-MAR28' WHERE contract_id = 1",
+        # A contract hour: numbers of the wrong kind, and two rows of one
+        # contract and hour
+        "UPDATE contract_hours SET yes_ask = x'00' WHERE contract_id = 1",
+        "UPDATE contract_hours SET volume_1h = 'many' WHERE contract_id = 1",
+        "UPDATE contract_hours SET draw = 'low' WHERE contract_id = 1",
+        "UPDATE contract_hours SET ts = x'00' WHERE contract_id = 1",
+        "UPDATE contract_hours SET contract_id = x'01' WHERE contract_id = 1",
+        "INSERT INTO contract_hours SELECT * FROM contract_hours LIMIT 1",
     ])
     def test_the_checks_refuse_an_inconsistent_row(self, tmp_path, statement):
         path = _copy(tmp_path)
@@ -687,6 +743,32 @@ def _leg_of(contract: fx.Contract) -> pair_db.PotentialLeg:
         contract.open_ts, contract.close_ts, contract.settlement_ts, contract.fee_multiplier)
 
 
+def _contract(leg: pair_db.PotentialLeg,
+              question: str = "will it happen?") -> pair_db.PotentialContract:
+    """
+    Make a potential-pair record into the single contract the writer takes.
+
+    Args:
+        leg (pair_db.PotentialLeg): The record.
+        question (str): The question it asks, dates removed.
+
+    Returns:
+        pair_db.PotentialContract: The same contract, with its question.
+    """
+    fields = {field.name: getattr(leg, field.name) for field in dataclasses.fields(leg)}
+    return pair_db.PotentialContract(**fields, question=question)
+
+
+def _fixture_contracts() -> list[pair_db.PotentialContract]:
+    """
+    The test database's eight contracts as single contracts, in the fixture's order.
+
+    Returns:
+        list[pair_db.PotentialContract]: The contracts.
+    """
+    return [_contract(_leg_of(c), fx.question_of(c)) for c in fx.CONTRACTS]
+
+
 def _fixture_pairs(flip: tuple[int, ...] = ()) -> list[pair_db.PotentialPair]:
     """
     The test database's four pairs as potential pairs, contract A first
@@ -774,7 +856,7 @@ def _fixture_minutes_for(ticker: str) -> list[dict] | None:
 
 def _write(path: Path, pairs, candles_for, *, series=None, provenance=None,
            trades_for=_fixture_trades_for, minutes_for=_fixture_minutes_for,
-           data_through: date = _DATA_THROUGH) -> pair_db.PairDataSummary:
+           data_through: date = _DATA_THROUGH, contracts=()) -> pair_db.PairDataSummary:
     """
     Run the writer with this file's defaults.
 
@@ -787,12 +869,14 @@ def _write(path: Path, pairs, candles_for, *, series=None, provenance=None,
         trades_for: The trade reader; the test database's by default.
         minutes_for: The one-minute candle reader; the test database's by default.
         data_through (date): The day the data was gathered.
+        contracts: The single contracts; none by default.
 
     Returns:
         pair_db.PairDataSummary: What was written.
     """
     return pair_db.write_pair_data(
         pairs, candles_for, trades_for=trades_for, minutes_for=minutes_for,
+        contracts=contracts,
         series_categories=_FIXTURE_SERIES if series is None else series,
         data_through=data_through, out=path,
         provenance=_PROVENANCE if provenance is None else provenance)
@@ -869,7 +953,8 @@ def _dump(path: Path) -> dict:
     conn = pair_db.open_read_only(path)
     try:
         order = {"contracts": "ticker", "pairs": "pair_id", "snapshots": "pair_id, ts",
-                 "onehot_columns": "rowid", "pair_onehot": "pair_id"}
+                 "onehot_columns": "rowid", "pair_onehot": "pair_id",
+                 "single_contracts": "contract_id", "contract_hours": "contract_id, ts"}
         dumped = {table: conn.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall()
                   for table, key in order.items()}
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
@@ -895,8 +980,9 @@ def _folder(path: Path) -> list[str]:
 class TestWriterAgainstTheTestDatabase:
     """
     The writer, given the test database's contracts and candles, writes the
-    test database: the same layout, contracts, pairs, hourly rows and one-hot
-    columns, so it adds nothing of its own to any value.
+    test database: the same layout, contracts, pairs, hourly rows, one-hot
+    columns, single contracts and their hours, so it adds nothing of its own
+    to any value.
     """
 
     @pytest.fixture
@@ -914,7 +1000,8 @@ class TestWriterAgainstTheTestDatabase:
         fixture = fx.write_pair_data_fixture(tmp_path / "fixture.sqlite")
         written = tmp_path / "written" / "pair_data.sqlite"
         written.parent.mkdir()
-        summary = _write(written, _fixture_pairs(), _fixture_candles_for())
+        summary = _write(written, _fixture_pairs(), _fixture_candles_for(),
+                         contracts=_fixture_contracts())
         return fixture, written, summary
 
     def test_the_same_layout_statement_for_statement(self, both):
@@ -952,6 +1039,10 @@ class TestWriterAgainstTheTestDatabase:
                     row.pop("pair_id")
                 # Equal values, exactly: both come from the same formulas
                 assert mine == theirs, table
+            # The single contracts and their hours, numbered alike
+            for sql in ("SELECT * FROM single_contracts ORDER BY contract_id",
+                        "SELECT * FROM contract_hours ORDER BY contract_id, ts"):
+                assert _rows(got, sql) == _rows(want, sql), sql
             # pair_id counts from 1 in (ticker_a, ticker_b) order
             assert [tuple(row) for row in got.execute(
                 "SELECT pair_id, ticker_a FROM pairs ORDER BY pair_id")] == [
@@ -987,6 +1078,11 @@ class TestWriterAgainstTheTestDatabase:
             **dict.fromkeys(pair_db.LEFT_OUT_KEYS, "0"), "impossible": "1"}
         assert meta["reordered_from_raw_list"] == "0"
         assert summary.left_out == {key: int(meta[key]) for key in pair_db.LEFT_OUT_KEYS}
+        # The single contracts, counted as the test database counts them
+        assert {key: meta[key] for key in _CONTRACT_COUNT_KEYS} == {
+            key: fx.META_VALUES[key] for key in _CONTRACT_COUNT_KEYS}
+        assert {key: getattr(summary, key) for key in _CONTRACT_COUNT_KEYS} == {
+            key: int(meta[key]) for key in _CONTRACT_COUNT_KEYS}
         if summary.peak_mib is None:
             assert meta["peak_memory_mib"] == ""
         else:
@@ -997,6 +1093,155 @@ class TestWriterAgainstTheTestDatabase:
         assert summary.path == written
         assert summary.size_bytes == written.stat().st_size
         assert summary.reordered == 0 and summary.seconds >= 0
+
+    def test_a_paired_contract_s_hours_hold_its_pair_s_values(self, both):
+        # Each of the eight contracts is in one pair. At every hour of that
+        # pair the contract's row in contract_hours, where it has one, holds
+        # the pair's a_ or b_ values; where it has none, the pair's row shows
+        # no quoted price
+        _, written, _ = both
+        low, high = config.PAIR_FEATURE_QUOTE_RANGE
+        epsilon = config.PRICE_EPSILON
+        met: dict[str, int] = {}
+        conn = pair_db.open_read_only(written)
+        try:
+            for pair in _rows(conn, "SELECT pair_id, ticker_a, ticker_b FROM pairs"):
+                snapshots = _rows(conn, "SELECT * FROM snapshots WHERE pair_id = ?",
+                                  pair["pair_id"])
+                for leg in ("a", "b"):
+                    ticker = pair[f"ticker_{leg}"]
+                    own = {row["ts"]: row for row in _rows(
+                        conn, "SELECT h.* FROM contract_hours AS h JOIN single_contracts "
+                              "AS c USING (contract_id) WHERE c.ticker = ?", ticker)}
+                    for snapshot in snapshots:
+                        values = {name: snapshot[f"{leg}_{name}"]
+                                  for name in pair_features.CONTRACT_COLUMNS}
+                        row = own.get(snapshot["ts"])
+                        if row is None:
+                            ask, no_ask = values["yes_ask"], values["no_ask"]
+                            assert (ask is None or no_ask is None
+                                    or not low - epsilon <= ask <= high + epsilon
+                                    or ask + no_ask < 1.0 - epsilon), (ticker, snapshot["ts"])
+                        else:
+                            assert {name: row[name] for name in values} == values
+                            met[ticker] = met.get(ticker, 0) + 1
+            # Only the Starship contracts' trades and one-minute prices are
+            # known, so the other six have nothing in the columns read from them
+            empty = [name for name in pair_features.CONTRACT_COLUMNS
+                     if name.startswith(("net_buying", "volatility"))]
+            unread = {row["ticker"] for row in _rows(
+                conn, "SELECT c.ticker FROM contract_hours AS h JOIN single_contracts AS c "
+                      "USING (contract_id) GROUP BY c.ticker HAVING "
+                      + " + ".join(f"COUNT(h.{name})" for name in empty) + " = 0")}
+        finally:
+            conn.close()
+        assert sorted(met) == sorted(c.ticker for c in fx.CONTRACTS)
+        assert unread == {c.ticker for c in fx.CONTRACTS if c.series != "KXSTARSHIP"}
+
+
+class TestWriterSingleContracts:
+    """
+    Every contract handed over is counted once and none stops the build; only
+    its quoted hours are stored, up to its close or settlement; and pairs whose
+    two contracts have other event types are counted.
+    """
+
+    def test_every_contract_handed_over_is_counted_once(self, tmp_path, caplog):
+        # One contract of no pair that is stored, one without candles and one
+        # left out for each reason a record gives
+        title, subtitle = "Will it happen by Mar 5, 2025?", "By Mar 12, 2025"
+        unread = scanner.stated_deadline(
+            scanner.deadline_profile("Will it happen?", title, subtitle),
+            "Will it happen?", title, subtitle)
+        assert unread is None  # the title and the outcome label name two days
+        # After the end of the day the data was gathered (July 1)
+        late = _T + 200 * 24 * _HOUR
+        day = date(2025, 3, 5)
+        contracts = [
+            _contract(_hand_leg("LONE", day)),
+            _contract(_hand_leg("SILENT", day)),
+            _contract(dataclasses.replace(_hand_leg("UNREAD", unread), title=title,
+                                          subtitle=subtitle)),
+            _contract(_hand_leg("VOID", day, result="void")),
+            _contract(_hand_leg("UNCLOSED", day, close=None)),
+            _contract(_hand_leg("UNSETTLED", day, settlement=None)),
+            _contract(_hand_leg("LATE", day, close=late))]
+        pair = _hand_pair(_hand_leg("PAIR-A", day), _hand_leg("PAIR-B", date(2025, 3, 12)))
+        path = tmp_path / "db.sqlite"
+        caplog.set_level(logging.INFO)
+        # Every contract's trades are known, and no contract's one-minute prices
+        summary = _write(path, [pair],
+                         lambda ticker: None if ticker == "SILENT" else _hand_candles(_T, 3),
+                         trades_for=lambda ticker: [(_T * 1_000, 0.30, 30, "yes")],
+                         contracts=contracts)
+        assert summary.pairs == 1
+        # LONE's last quote stands until its close, 30 hours after its first
+        counts = {"single_contracts": 1, "contract_hours": 30, "contracts_without_candles": 1,
+                  "contracts_without_minutes": 1, "contracts_without_trades": 0,
+                  "contracts_left_out": 5, "pairs_with_other_event_types": 0}
+        assert {key: getattr(summary, key) for key in _CONTRACT_COUNT_KEYS} == counts
+        assert (summary.single_contracts + summary.contracts_without_candles
+                + summary.contracts_left_out) == len(contracts)
+        conn = pair_db.open_read_only(path)
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            stored = [row[0] for row in conn.execute("SELECT ticker FROM single_contracts")]
+            paired = [row[0] for row in conn.execute("SELECT ticker FROM contracts")]
+        finally:
+            conn.close()
+        assert (stored, sorted(paired)) == (["LONE"], ["PAIR-A", "PAIR-B"])
+        assert {key: int(meta[key]) for key in _CONTRACT_COUNT_KEYS} == counts
+        # The log gives them in this order: stored, handed over, quoted hours, no
+        # hourly prices, left out, no trades, no one-minute prices, and the pairs
+        # whose two contracts' event types differ
+        [line] = [m for m in caplog.messages if m.startswith("Pair database: single contracts")]
+        assert re.findall(r"\d+", line) == ["1", "7", "30", "1", "5", "0", "1", "0"]
+
+    def test_only_quoted_hours_are_stored_and_none_from_the_close_on(self, tmp_path):
+        # Hourly candles: a YES ask outside the quote range; a quote; a YES ask of
+        # $1, which is none; no NO ask; a crossed book; a quote again. The market
+        # settled 8 hours in, before its recorded close at 10, and its last
+        # candle, at 9 hours, comes after that. The other contract's only candle
+        # is outside the range
+        at = [_T + n * _HOUR for n in range(10)]
+        candles = {
+            "GAPPY": [_candle(at[0], 0.995, 0.98, 10, 100), _candle(at[1], 0.30, 0.28, 10, 100),
+                      _candle(at[2], 1.0, 0.98, 10, 100),
+                      _candle(at[3], 0.30, 0.28, 10, 100, no_ask=0.0),
+                      _candle(at[4], 0.30, 0.40, 10, 100), _candle(at[5], 0.31, 0.29, 10, 100),
+                      _candle(at[9], 0.50, 0.48, 10, 100)],
+            "NEVER": [_candle(at[0], 0.995, 0.98, 10, 100)]}
+        contracts = [
+            _contract(_hand_leg(ticker, date(2025, 3, 5), close=_T + 10 * _HOUR,
+                                settlement=_T + 8 * _HOUR)) for ticker in candles]
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, [], candles.get, contracts=contracts)
+        conn = pair_db.open_read_only(path)
+        try:
+            rows = _rows(conn, "SELECT c.ticker, h.ts, h.draw FROM contract_hours AS h "
+                               "JOIN single_contracts AS c USING (contract_id) ORDER BY h.ts")
+            seen = {row["ticker"]: (row["first_quoted_ts"], row["quoted_hours"])
+                    for row in _rows(conn, "SELECT * FROM single_contracts")}
+        finally:
+            conn.close()
+        assert [(row["ticker"], row["ts"]) for row in rows] == [
+            ("GAPPY", at[1]), ("GAPPY", at[5]), ("GAPPY", at[6]), ("GAPPY", at[7])]
+        assert [row["draw"] for row in rows] == [
+            pair_features.contract_draw("GAPPY", row["ts"]) for row in rows]
+        assert seen == {"GAPPY": (at[1], 4), "NEVER": (None, 0)}
+        assert (summary.single_contracts, summary.contract_hours) == (2, 4)
+
+    def test_a_pair_whose_contracts_have_other_event_types_is_counted(self, tmp_path):
+        # One pair whose contract B's own title is another kind of event than
+        # A's, and one whose two titles are alike
+        a = dataclasses.replace(_hand_leg("IPO-A", date(2025, 3, 5)),
+                                title="Will Anduril IPO by Mar 5, 2025?")
+        other = _hand_pair(a, _hand_leg("PLAIN-B", date(2025, 3, 12)))
+        alike = _hand_pair(_hand_leg("SAME-A", date(2025, 3, 5)),
+                           _hand_leg("SAME-B", date(2025, 3, 12)))
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, [other, alike], lambda ticker: _hand_candles(_T, 3))
+        assert (summary.pairs, summary.pairs_with_other_event_types) == (2, 1)
 
 
 class TestWriterHandsEachContractItsOwnFacts:
@@ -1286,8 +1531,10 @@ class TestWriterOrder:
         assert (summary.pairs, summary.left_out["no_candles"], summary.reordered) == (1, 1, 1)
 
     def test_the_input_order_changes_nothing(self, tmp_path):
-        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for())
-        _write(tmp_path / "two.sqlite", _fixture_pairs()[::-1], _fixture_candles_for())
+        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for(),
+               contracts=_fixture_contracts())
+        _write(tmp_path / "two.sqlite", _fixture_pairs()[::-1], _fixture_candles_for(),
+               contracts=_fixture_contracts()[::-1])
         assert _dump(tmp_path / "one.sqlite") == _dump(tmp_path / "two.sqlite")
 
 
@@ -1420,9 +1667,11 @@ class TestWriterDeterminism:
     """The same input gives the same tables, whatever the batch size."""
 
     def test_the_batch_size_changes_nothing(self, tmp_path, monkeypatch):
-        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for())
+        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for(),
+               contracts=_fixture_contracts())
         monkeypatch.setattr(config, "PAIR_DATA_INSERT_BATCH_ROWS", 3)
-        _write(tmp_path / "two.sqlite", _fixture_pairs(), _fixture_candles_for())
+        _write(tmp_path / "two.sqlite", _fixture_pairs(), _fixture_candles_for(),
+               contracts=_fixture_contracts())
         assert _dump(tmp_path / "one.sqlite") == _dump(tmp_path / "two.sqlite")
 
 
@@ -1558,7 +1807,7 @@ class TestWriterSafeSwap:
             pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
                                     trades_for=_fixture_trades_for,
                                     minutes_for=_fixture_minutes_for,
-                                    series_categories=_FIXTURE_SERIES,
+                                    contracts=(), series_categories=_FIXTURE_SERIES,
                                     data_through=_DATA_THROUGH, out=path,
                                     provenance=_PROVENANCE, min_pairs=5)
         assert path.read_bytes() == before
@@ -1574,7 +1823,7 @@ class TestWriterSafeSwap:
         summary = pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
                                           trades_for=_fixture_trades_for,
                                           minutes_for=_fixture_minutes_for,
-                                          series_categories=_FIXTURE_SERIES,
+                                          contracts=(), series_categories=_FIXTURE_SERIES,
                                           data_through=_DATA_THROUGH, out=path,
                                           provenance=_PROVENANCE, min_pairs=floor)
         assert summary.pairs == 4
@@ -1773,14 +2022,26 @@ class TestWriterRefusesBadInput:
 
 
 class TestWriterLog:
-    """One line when the build starts, one with its peak memory and one when it ends."""
+    """
+    One line when the build starts, one with its peak memory, one with the
+    single contracts' counts and one when it ends.
+    """
 
     def test_the_lines(self, tmp_path, caplog):
         caplog.set_level(logging.INFO)
-        summary = _write(tmp_path / "db.sqlite", _fixture_pairs(), _fixture_candles_for())
+        summary = _write(tmp_path / "db.sqlite", _fixture_pairs(), _fixture_candles_for(),
+                         contracts=_fixture_contracts())
         messages = [record.getMessage() for record in caplog.records]
         [start] = [m for m in messages if m.startswith("Pair database: building")]
         [end] = [m for m in messages if m.startswith("Pair database: wrote")]
+        # The single contracts' counts have a line of their own, before the last
+        [singles] = [m for m in messages if m.startswith("Pair database: single contracts")]
+        assert singles == (
+            "Pair database: single contracts: 8 stored of 8 handed over, with 1566 quoted "
+            "hours; 0 had no hourly prices and 0 were left out for their own record; of the "
+            "stored, 6 had no full trades and 6 no one-minute prices; stored pairs whose two "
+            "contracts' event types differ: 0")
+        assert messages.index(singles) < messages.index(end) and singles.isascii()
         assert "4 potential pairs" in start
         assert "4 pairs of 8 contracts, 52 hourly rows" in end
         assert "impossible 1" in end and "never open together 0" in end

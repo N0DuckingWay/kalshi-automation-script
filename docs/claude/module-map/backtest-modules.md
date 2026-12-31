@@ -231,11 +231,12 @@ Makes, writes and opens `pair_data.sqlite`.
 
 **Look first at:**
 
-- `write_pair_data`: builds the whole file from a list of potential pairs
+- `write_pair_data`: builds the whole file from a list of potential pairs and a list of single contracts; a single contract it cannot store is counted, never a reason to refuse the build
 - `open_read_only`: the one way to open it
 - `files_beside`: the files another program left beside a database, also used for the models' forecasts
 - `stored_pair_count`: how many pairs a file holds, for the check that a rebuild lost none
 - `PotentialPair` and `PotentialLeg`: what the writer takes. `backtester.potential_pairs` makes them
+- `PotentialContract`: a single contract with the question it asks, which the writer stores hour by hour
 - `META_KEYS`: the facts kept about each build
 
 **It must never:**

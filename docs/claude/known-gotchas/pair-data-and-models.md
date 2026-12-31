@@ -35,7 +35,7 @@ In this file:
 
 ## The pair database
 
-One SQLite file holds every potential pair that settled since 1 January 2024. A pair is YES on contract A, the earlier deadline, and NO on contract B, the later one. "Potential" means the two contracts could have been paired, whether or not the bot traded them.
+One SQLite file holds every potential pair that settled since 1 January 2024. A pair is YES on contract A, the earlier deadline, and NO on contract B, the later one. "Potential" means the two contracts could have been paired, whether or not the bot traded them. It also has two tables for [single contracts](#single-contracts), each hour by hour; a backtest hands the writer none, so they are empty.
 
 - **Where it is:** `config.PAIR_DATA_FILE`, which is `pair_data.sqlite` in the repo root. Git ignores it and every file that SQLite or the writer can leave beside it.
 - **First day covered:** `config.PAIR_DATA_START_DATE` (2024-01-01), whatever `--start-date` a backtest is given.
@@ -92,10 +92,12 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 | `snapshots` | Pair and whole UTC hour | The 83 hourly columns |
 | `onehot_columns` | One-hot column | Which category or tag it stands for, on which contract |
 | `pair_onehot` | Pair | 0 or 1 for each category and tag |
+| `single_contracts` | Contract stored on its own | Titles, category, tags, question, stated deadline, times, result, event types, quoted hours |
+| `contract_hours` | Single contract and quoted whole UTC hour | The contract's own hourly columns and a draw |
 
 - **`pair_hours` is the view for reading.** It has every hourly row, impossible pairs included, with titles, categories, tags and outcomes.
 - **`modelling` is the view for models.** It leaves out impossible pairs. It holds four columns to find a row by, then the columns a model may read, then the outcomes.
-- **Times in `contracts` are for reference.** They are whole Unix seconds, with any fraction dropped, not rounded.
+- **Times in `contracts` and `single_contracts` are for reference.** They are whole Unix seconds, with any fraction dropped, not rounded.
 - **The meta keys are `pair_db.META_KEYS`,** each with its meaning. Every value is text. The reader checks only `format`. The ten facts about the market data (`pair_db.PROVENANCE_KEYS`) come from the writer's caller, because the writer never sees that data.
 
 ### What the tables refuse
@@ -103,9 +105,10 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 `pair_db._layout_statements` writes the whole layout, with its checks. SQLite refuses a row that contradicts itself: a payout that does not follow from the two results, a gap of 0 days or less, a flag that is not 0 or 1, or text or bytes where a number belongs.
 
 - **Hand SQLite plain Python numbers.** It stores most numpy numbers as raw bytes. A missing value (NaN) is stored as empty (NULL).
+- **The single contracts' tables are checked the same way,** and hold one row for each ticker and one for each contract and hour.
 - **Every pair needs exactly one `pair_onehot` row,** impossible pairs included. `modelling` joins that row, so a pair without one would vanish from the view with no error.
 - **Whoever writes a database must match hourly rows to pairs.** Each hourly row must belong to a stored pair, and each pair's `first_ts`, `last_ts` and `hours` must match its rows. The reader does not check this, because reading millions of rows on every open would be slow.
-- **The layout is made in two steps:** `create_tables`, then `finish_layout` once the one-hot columns are known. The time index is built last, which is faster than keeping it up to date row by row.
+- **The layout is made in two steps:** `create_tables`, then `finish_layout` once the one-hot columns are known. The two indexes, on the hourly rows' times and on the single contracts' draws, are built last, which is faster than keeping them up to date row by row.
 
 ## What a model may read
 
@@ -117,6 +120,7 @@ These are never on the list:
 - **Times:** the row's hour, and any open, close or settlement time.
 - **How long the pair lasted:** `first_ts`, `last_ts`, `hours`. A pair whose event happens early closes early, so it has fewer rows.
 - **Names and text:** the pair's number, tickers, titles, and the category, tag and grouping text.
+- **A single contract's own facts:** its number, its question, each hour's draw, and its first quoted hour and count of quoted hours.
 
 `NEVER_MODEL_INPUTS` in `tests/test_pair_features.py` holds the forbidden names. Add any new outcome or time column to it.
 
@@ -130,9 +134,9 @@ Three more rules keep the future out of a row:
 
 **A new column is always on.** Give it no setting, flag or switch ([the rule](../key-patterns/code-rules.md#new-data-columns)). To add one, do every step, in this order:
 
-1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. An hourly column that each contract has on its own is named there twice, with `a_` and with `b_`, and `CONTRACT_COLUMNS` takes it from there. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
-2. **Give its meaning,** with its unit and how it is measured, in `COLUMN_MEANINGS`.
-3. **Work it out** in one place: `contract_columns` for an hourly column each contract has on its own, `snapshot_columns` for one that compares the two, or `pair_columns` for a fact about the pair. The database's writer and live scoring (`model_live.build_row`) both call the last two, and `snapshot_columns` calls the first for each contract, so there is no second copy of the sum. If it needs data they are not yet given, hand that data over in both callers.
+1. **Name it** in `pair_features.py`: `_snapshot_columns` for an hourly column, `PAIR_INPUT_COLUMNS` for a fact about the pair. An hourly column that each contract has on its own is named there twice, with `a_` and with `b_`. `CONTRACT_COLUMNS` takes it from there, so the database also stores it in `contract_hours`, under its name without `a_` or `b_`. The database stores every pair fact but `gap_days` as 0 or 1 (`pair_db.create_tables`). A new event type or decider goes in `event_types.py` instead, with its meaning and its rule, and joins both lists by itself.
+2. **Give its meaning,** with its unit and how it is measured, in `COLUMN_MEANINGS`. A column that each contract has on its own needs three: one for each of its two names in step 1, and one for its name without `a_` or `b_`, in `_single_contract_meanings`.
+3. **Work it out** in one place: `contract_columns` for an hourly column each contract has on its own, `snapshot_columns` for one that compares the two, or `pair_columns` for a fact about the pair. The database's writer and live scoring (`model_live.build_row`) both call the last two, and `snapshot_columns` calls the first for each contract, so there is no second copy of the sum. The writer also calls the first for each single contract. If the column needs data they are not yet given, hand that data over in every caller.
 4. **Make live runs read what it needs.** A live run reads one-minute prices only for a model that reads one of `VOLATILITY_COLUMNS` or `VOLATILITY_RATIO_COLUMNS`, trades only for one that reads one of `TRADE_COLUMNS`, and later deadlines only for one that reads `NEIGHBOUR_COLUMN` (`model_live.reads_minutes`, `reads_trades`, `reads_later_deadlines`). Cover the new column there if it uses any of them. When a live read fails, give the pair no score, as `TRADES_UNREAD` does. Never pass the failure on as an empty value.
 5. **Make the models read it.** With `config.MODEL_RESHAPED_INPUTS` on, as shipped, a stored column reaches a model in one of two ways only. Choose one:
    - **As it is stored:** add it to `pair_features.KEPT_AS_STORED_COLUMNS`. A pair fact there is still left out of a month's model when too few events have it ([the columns a model reads](#the-columns-a-model-reads)).
@@ -272,7 +276,7 @@ Each hour gives 60 one-minute moves, on Kalshi's [one-minute prices](backtest-da
 
 ## Event types and deciders
 
-`event_types.py` reads contract A's titles and sets 19 facts of a pair to 0 or 1: 16 kinds of event, such as `type_ipo`, and 3 that say who decides it.
+`event_types.py` reads a contract's titles and sets 19 facts to 0 or 1: 16 kinds of event, such as `type_ipo`, and 3 that say who decides it. A pair's come from contract A's titles, and a single contract's from its own (`pair_features.contract_event_types`).
 
 | Column | Meaning | Example |
 |---|---|---|
@@ -280,7 +284,7 @@ Each hour gives 60 one-minute moves, on Kalshi's [one-minute prices](backtest-da
 | `decided_by_group` | Several have to agree | A bill, a court ruling |
 | `decided_by_no_one` | Nobody decides it | A price level, the weather |
 
-- **A pair gets at most one type and one decider.** The first rule that matches wins, so keep a narrow rule above a wider one.
+- **A question gets at most one type and one decider.** The first rule that matches wins, so keep a narrow rule above a wider one.
 - **A question no rule recognizes gets 0 in all 19.** Never guess.
 - **The rules read only titles,** never a price, a date, a category or a result, so they cannot give the outcome away.
 - **A changed rule changes stored values,** so it needs a new `config.PAIR_DATA_FORMAT`.
@@ -322,7 +326,7 @@ It never reads the hourly rows, so it cannot tell you that they are wrong.
 
 ## Writing the database
 
-`pair_db.write_pair_data` builds a whole database from a list of pairs and three readers: hourly candles, one-minute candles and trades. It judges the pairs, never the market data: it reads no market record and parses no date.
+`pair_db.write_pair_data` builds a whole database from a list of pairs, a list of single contracts and three readers: hourly candles, one-minute candles and trades. It judges the pairs and contracts, never the market data: it reads no market record and parses no date.
 
 ### Which pairs are left out
 
@@ -341,10 +345,20 @@ A pair is left out under the first of these reasons it fails, in this order (`pa
 
 `impossible` is counted beside them, but those pairs are stored.
 
+### Single contracts
+
+Each contract handed over on its own is counted once: stored, in `contracts_without_candles` when its hourly candles are missing or cannot be read, or in `contracts_left_out` for its own record. Neither stops the build.
+
+- **Left out for its record:** no question, no stated deadline read from its wording, a result that is neither yes nor no, no close time, no settlement time, or a time after the day the data was gathered.
+- **Stored hours are quoted hours only,** from its first candle up to the first of its close and its settlement: a YES ask from $0.01 to $0.99 and a NO ask, the two together at least $1 (`contract_columns`' `quoted`). A contract with candles but no quoted hour is stored with `quoted_hours` 0.
+- **A ticker handed over twice is one contract,** its first record.
+- **Its event types are its own,** and the meta count `pairs_with_other_event_types` counts the stored pairs whose two contracts' types differ.
+- **No fee is stored:** the pair search writes a series' fee multiplier only on the pairs' contracts.
+
 ### What stops the whole build
 
 - **Two different records of one ticker.** A contract has one row, so every pair must agree on it.
-- **A time after the day the data was gathered.** This catches a time in milliseconds, which would stretch one pair to hundreds of millions of rows. **Open limit:** one settled market whose record keeps a later close refuses every rebuild until that day has passed. The WARNING names the contract, and the old file stays.
+- **A pair's contract with a time after the day the data was gathered.** This catches a time in milliseconds, which would stretch one pair to hundreds of millions of rows. **Open limit:** one settled market whose record keeps a later close refuses every rebuild until that day has passed. The WARNING names the contract, and the old file stays. A single contract with such a time is only counted.
 - **Too few pairs** (`TooFewPairsError`), when the caller gave a smallest number.
 - **Candles, trades or a series entry of the wrong kind,** too many one-hot columns, or a file SQLite left beside the database.
 - **A call that is wrong in itself** raises `ValueError` before anything is written.
@@ -369,16 +383,19 @@ The writer does not refuse a build in which every pair is left out. Its caller m
 
 - **It keeps 64 contracts' candles and 64 contracts' trades** (`config.PAIR_DATA_LEG_CACHE_SIZE`), and drops the one used longest ago. Pairs are worked through in ticker order, so a ladder's contracts are usually read once.
 - **It inserts 5,000 rows at a time** (`config.PAIR_DATA_INSERT_BATCH_ROWS`), so under about 17 MB of hourly rows wait. A batch of one-hot rows can reach about 35 MB.
+- **Single contracts are worked through one at a time,** after the pairs, so only one contract's hours are worked out at once.
 
 ### Reading its log
 
-The last line, `Pair database: wrote ...`, gives the size, the time, the peak memory and every count. Three of its counts are only in the log:
+The last line, `Pair database: wrote ...`, gives the size, the time, the peak memory and every count of the pairs but one. The line before it, `Pair database: single contracts: ...`, gives the single contracts' counts and that one: the stored pairs whose two contracts' event types differ. Five of the last line's counts, all about the pairs and none about the single contracts, are only in the log:
 
 - contracts whose recorded close is later than their settlement;
 - contracts whose trades are not known in full, so their net buying is empty;
+- contracts with no one-minute prices, so their volatilities are empty;
+- hourly rows whose one-minute prices are incomplete, so that hour's moves are not known;
 - pairs with a contract at a later deadline to compare with.
 
-The same pairs, candles, trades, series listing and last day of data give the same tables. Only the build time and the peak memory differ. A later last day can fill in more of the pace column, because more later deadlines are then old enough to count.
+The same pairs, single contracts, candles, trades, series listing and last day of data give the same tables. Only the build time and the peak memory differ. A later last day can fill in more of the pace column, because more later deadlines are then old enough to count.
 
 ## The list of potential pairs
 

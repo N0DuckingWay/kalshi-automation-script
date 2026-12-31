@@ -1015,9 +1015,12 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
         # The whole database, written beside the old one and swapped in
         # only once complete, from exactly what the list holds, and only
         # when it keeps at least the floor worked out above
+        # The list holds no single contracts, so the database's two
+        # single-contract tables are left empty
         summary = write_pair_data(listed.pairs, listed.candles_for,
                                   trades_for=listed.trades_for,
                                   minutes_for=listed.minutes_for,
+                                  contracts=(),
                                   series_categories=series_categories,
                                   data_through=listed.data_through, out=out,
                                   provenance=listed.provenance, min_pairs=min_pairs)

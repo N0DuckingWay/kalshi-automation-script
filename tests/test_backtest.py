@@ -408,7 +408,10 @@ def _pair_data_summary(folder: Path) -> PairDataSummary:
     left_out.update(impossible=1, no_candles=1)
     return PairDataSummary(path=folder / config.PAIR_DATA_FILENAME, pairs=3, contracts=6,
                            rows=120, size_bytes=2_500_000, left_out=left_out, reordered=0,
-                           seconds=4.0, peak_mib=310.0)
+                           seconds=4.0, peak_mib=310.0, single_contracts=0, contract_hours=0,
+                           contracts_without_candles=0, contracts_without_minutes=0,
+                           contracts_without_trades=0, contracts_left_out=0,
+                           pairs_with_other_event_types=0)
 
 
 def _run(monkeypatch, *argv: str) -> None:
@@ -2478,7 +2481,9 @@ class TestRefreshPairData:
         summary = PairDataSummary(
             path=config.PAIR_DATA_FILE, pairs=1, contracts=2, rows=3, size_bytes=4,
             left_out=dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0), reordered=0, seconds=0.0,
-            peak_mib=None)
+            peak_mib=None, single_contracts=0, contract_hours=0, contracts_without_candles=0,
+            contracts_without_minutes=0, contracts_without_trades=0, contracts_left_out=0,
+            pairs_with_other_event_types=0)
 
         def write(*args, **kwargs):
             handed.append((args, kwargs))
@@ -2496,7 +2501,9 @@ class TestRefreshPairData:
         assert kwargs["out"] == config.PAIR_DATA_FILE
         # With no old file there is no floor on the pairs the new one keeps
         assert kwargs["min_pairs"] is None
-        assert set(kwargs) == {"trades_for", "minutes_for", "series_categories",
+        # No single contract is handed over
+        assert kwargs["contracts"] == ()
+        assert set(kwargs) == {"trades_for", "minutes_for", "contracts", "series_categories",
                                "data_through", "out", "provenance", "min_pairs"}
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
