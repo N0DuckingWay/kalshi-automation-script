@@ -518,9 +518,9 @@ A model that was not trained is listed with the reason.
 
 ### Top 20 input columns
 
-**The dot charts (SHAP)** show what pushed each model's forecasts up or down. One dot is one hour of one pair. Right of the line, the column pushed that forecast up. Blue means the column was low, red high and grey empty. Rest the pointer on a row to see what its column means. The **SHAP type** menu switches all the charts: **Interventional** changes each column on its own, and **Conditional** changes it together with the columns that usually move with it. A column the model ignores can get a conditional push, because it moves with one the model uses.
+**The dot charts (SHAP)** show what pushed each model's forecasts up or down: one chart with a panel for each model, side by side in a row you can scroll sideways, each panel on its own scale. One dot is one hour of one pair. Right of the line, the column pushed that forecast up. Blue means the column was low, red high and grey empty. Rest the pointer on a row to see what its column means. The **SHAP type** menu switches every panel: **Interventional** changes each column on its own, and **Conditional** changes it together with the columns that usually move with it. A column the model ignores can get a conditional push, because it moves with one the model uses.
 
-**The table under them** has three figures for each column:
+**The table under them** has three figures for each column, and its Rank column stays in view when you scroll it sideways:
 
 | Figure | What it says |
 |---|---|

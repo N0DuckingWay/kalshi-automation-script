@@ -25,7 +25,7 @@ Dependencies:
 
 Notes:
     - Each distinct page is built once for the whole module (a build draws
-      thirteen charts), so the content tests read the same text.
+      ten charts), so the content tests read the same text.
     - The tests read the page through small parsers of the page's own markup
       (_blocks, _rows), not through the module's helpers, so they would catch
       a helper and its caller agreeing on a wrong figure.
@@ -36,6 +36,7 @@ import dataclasses
 import html
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -182,6 +183,18 @@ def _figure(page: str, chart_id: str) -> tuple[list, dict]:
         value, at = decoder.raw_decode(page, at)
         parts.append(value)
     return parts[0], parts[1]
+
+
+def _plot_config(page: str, chart_id: str) -> dict:
+    """The settings a figure was drawn with (Plotly's config argument), read from the page."""
+    call = re.search(r'Plotly\.newPlot\(\s*"' + re.escape(chart_id) + r'"\s*,', page)
+    decoder = json.JSONDecoder()
+    at = call.end()
+    for _ in range(3):
+        while page[at] in " ,\n\t":
+            at += 1
+        value, at = decoder.raw_decode(page, at)
+    return value
 
 
 # ─── Expected figures ─────────────────────────────────────────────────────────
@@ -879,9 +892,9 @@ class TestCharts:
                f'integrity="{config.LIVE_DASHBOARD_PLOTLY_SRI}" crossorigin="anonymous"></script>')
         assert page.count(tag) == 1
         assert page.index(tag) < page.index("Plotly.newPlot")
-        # Sixteen in the menus' views (two for each month, twice with My rules)
-        # the calibration chart and a dot chart for each model
-        assert page.count('class="plotly-graph-div"') == 21
+        # Sixteen in the menus' views (two for each month, twice with My rules),
+        # the calibration chart and the one chart of dots, which holds every model's panel
+        assert page.count('class="plotly-graph-div"') == 18
 
     def test_the_script_s_panels_match_the_markup(self, pages):
         for name in ("band", "model", "none", "two"):
@@ -1257,6 +1270,12 @@ class TestLowerSections:
                              f"{together * 100:+.1f} pts"]
             assert [c.text for c in row[1:]] == expected
             assert [c.css for c in row[1:]] == ["", "num", "num", "num"] * 4
+        # The rank stays in view while the columns scroll sideways under it, and
+        # its cells are white so that nothing shows through them
+        assert rows[0][0].css == "rank"
+        assert {row[0].css for row in rows[2:]} == {"num rank"}
+        assert ("th.rank, td.rank { position: sticky; left: 0; background: #ffffff; }"
+                in pages["band"])
 
     def test_a_model_that_lists_fewer_columns_has_blank_cells(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -1338,33 +1357,46 @@ class TestLowerSections:
                                    "nothing to show here."]
         assert "<table>" not in section
 
-    def test_every_model_has_a_dot_chart_above_the_table_side_by_side(self, tmp_path, pages):
+    def test_every_model_has_a_panel_of_dots_above_the_table_side_by_side(self, tmp_path, pages):
         results = fx.model_results(saved="band")
-        section = _section(pages["band"], "inputs")
-        charts = [f'id="chart-shap-{kind}"' for kind in config.MODEL_KINDS]
-        assert [section.count(chart) for chart in charts] == [1] * 4
-        places = [section.index(chart) for chart in charts]
-        assert places == sorted(places) and places[-1] < section.index("<table>")
-        assert "grid-template-columns: repeat(4, minmax(330px, 1fr))" in section
-        drawn, _ = model_page._swarm_chart(_FakeGo, "logit", results.shap["logit"],
-                                           results.conditional_shap["logit"])
-        assert drawn.count("chart-shap-logit") == 1
-        traces, layout = _FakeGo.last
-        # Two for each column: the hours with a value, coloured by it, and the grey ones without;
-        # the interventional dots first and shown, then the conditional ones, hidden
+        page = pages["band"]
+        section = _section(page, "inputs")
+        assert section.count(f'id="{model_page._SWARM_CHART}"') == 1
+        assert section.index(f'id="{model_page._SWARM_CHART}"') < section.index("<table>")
+        # The row scrolls sideways, and no grid sizes the chart to the window
+        assert ".swarms { overflow-x: auto; }" in page
+        # The chart sits in the box that rule scrolls
+        assert re.search(r'<div class="wide swarms"><div[^>]*>\s*<div id="'
+                         + re.escape(model_page._SWARM_CHART) + '"', section)
+        assert "grid-template-columns: repeat(" not in page
+        # One panel a model, in order, each named above itself and at the least width, since the
+        # fixture's names are short. The chart's width is fixed: it does not follow the window's
+        traces, layout = _figure(page, model_page._SWARM_CHART)
+        assert [note["text"] for note in layout["annotations"]] == [
+            f"<b>{config.MODEL_NAMES[kind]}</b>" for kind in config.MODEL_KINDS]
+        assert layout["width"] == len(config.MODEL_KINDS) * model_page._SWARM_CELL
+        assert _plot_config(page, model_page._SWARM_CHART)["responsive"] is False
+        assert layout["yaxis"]["tickfont"]["family"].endswith("monospace")
+        # Each panel holds its own model's dots: for each column, in its row, the grey hours with
+        # no value, then the others, coloured by it. The interventional dots come first and are
+        # shown, then the conditional ones, hidden, and the rows open with the interventional
+        # columns' names
         half = 2 * config.MODEL_IMPORTANCE_TOP
-        assert [trace["visible"] for trace in traces] == [True] * half + [False] * half
-        assert [trace["name"] for trace in traces[half::2]] == [
-            column for column, _ in results.conditional_shap["logit"]]
-        assert traces[half + 1]["x"] == [
-            round(push * 100, 2)
-            for value, push in results.conditional_shap["logit"][0][1] if value is not None]
-        name, dots = results.shap["logit"][0]
+        for place, kind in enumerate(config.MODEL_KINDS):
+            number = str(place + 1) if place else ""
+            panel = [trace for trace in traces
+                     if (trace["xaxis"], trace["yaxis"]) == (f"x{number}", f"y{number}")]
+            assert [trace["visible"] for trace in panel] == [True] * half + [False] * half, kind
+            assert [(trace["name"], {round(-y) for y in trace["y"]}, trace["x"])
+                    for trace in panel] == [
+                (column, {row}, [round(push * 100, 2) for value, push in dots
+                                 if (value is None) is empty])
+                for table in (results.shap[kind], results.conditional_shap[kind])
+                for row, (column, dots) in enumerate(table) for empty in (True, False)], kind
+            assert layout[f"yaxis{number}"]["ticktext"] == [
+                column for column, _ in results.shap[kind]], kind
         grey, coloured = traces[:2]
-        assert grey["x"] == [round(dots[2][1] * 100, 2)] and grey["customdata"] == ["n/a"]
-        assert coloured["x"] == [round(push * 100, 2) for value, push in dots if value is not None]
-        assert coloured["name"] == name and coloured["marker"]["color"][0] == 0.0
-        assert layout["yaxis"]["ticktext"] == [column for column, _ in results.shap["logit"]]
+        assert grey["customdata"] == ["n/a"] and coloured["marker"]["color"][0] == 0.0
         # Plotly shows the raw figure for a format that asks for a plus sign
         assert "%{x:.1f} pts" in coloured["hovertemplate"]
         # No model with SHAP values: no row, and everything below it still there
@@ -1372,6 +1404,51 @@ class TestLowerSections:
         section = _section(_build(tmp_path / "x.html", results), "inputs")
         assert model_page.SHAP_HEADING not in unescape(section) and "chart-shap" not in section
         assert len(_tables(section)) == 2
+
+    def test_eight_models_are_eight_panels_in_one_chart(self, monkeypatch):
+        results = fx.model_results(saved="band")
+        tables = {kind: (results.shap[kind], results.conditional_shap[kind])
+                  for kind in config.MODEL_KINDS}
+        for number in range(1, 5):
+            monkeypatch.setitem(config.MODEL_NAMES, f"made_up_{number}", f"Made up {number}")
+            tables[f"made_up_{number}"] = tables["logit"]
+        _, told = model_page._swarm_chart(_FakeGo, tables)
+        traces, layout = _FakeGo.last
+        assert told["plots"] == ["xy", *(f"x{n}y{n}" for n in range(2, 9))]
+        assert layout["width"] == 8 * model_page._SWARM_CELL
+        assert _FakeGo.written["default_width"] == f"{8 * model_page._SWARM_CELL}px"
+        assert _FakeGo.written["config"]["responsive"] is False
+        assert [note["text"] for note in layout["annotations"]] == [
+            f"<b>{config.MODEL_NAMES[kind]}</b>" for kind in tables]
+        # The dots are on eight pairs of axes, one for each panel. A panel has its names in the
+        # strip left of its dots, and nothing of its own in its neighbour's part of the chart
+        assert len({(trace["xaxis"], trace["yaxis"]) for trace in traces}) == 8
+        cell, width = model_page._SWARM_CELL, layout["width"]
+        for n in range(8):
+            number = "" if n == 0 else str(n + 1)
+            left, right = (side * width for side in layout[f"xaxis{number}"]["domain"])
+            assert n * cell + told["names_px"] <= left + 1e-6
+            assert right <= (n + 1) * cell + 1e-6
+            assert layout[f"yaxis{number}"]["anchor"] == f"x{number}"
+            assert n * cell <= layout["annotations"][n]["x"] * width < (n + 1) * cell
+
+    def test_a_long_column_name_widens_every_panel_and_leaves_the_dots_their_room(self):
+        long = "x" * 65
+        dots = ((1.0, 0.1), (2.0, -0.1))
+        short = (("gap_days", dots),)
+        # The long name is in one list of one model, drawn neither first nor last
+        tables = {"logit": (short, short), "random_forest": (short, ((long, dots),)),
+                  "xgboost": (short, short)}
+        _, told = model_page._swarm_chart(_FakeGo, tables)
+        _, layout = _FakeGo.last
+        assert told["names_px"] == math.ceil(65 * model_page._SWARM_NAME_PX) + 12
+        cell = told["names_px"] + model_page._SWARM_DOTS
+        assert cell > model_page._SWARM_CELL and layout["width"] == 3 * cell
+        for n, axis in enumerate(("xaxis", "xaxis2", "xaxis3")):
+            left, right = (side * layout["width"] for side in layout[axis]["domain"])
+            # Each panel's dots start right of its own names, clear of the panel before it
+            assert left == pytest.approx(n * cell + told["names_px"])
+            assert right - left == pytest.approx(model_page._SWARM_DOTS - 8)
 
     def test_the_shap_menu_offers_both_kinds_and_opens_on_interventional(self, pages):
         section = html.unescape(_section(pages["band"], "inputs"))
@@ -1382,50 +1459,58 @@ class TestLowerSections:
         # One line under the menu says what the choice means, the other kind's is hidden
         assert '<div id="shap-note-interventional"><p class="note">' in section
         assert '<div id="shap-note-conditional" hidden><p class="note">' in section
-        assert section.index('id="sel-shap"') < section.index('id="chart-shap-')
-        # Still four charts: more would run a browser out of graphics slots
-        assert section.count('id="chart-shap-') == 4
+        assert section.index('id="sel-shap"') < section.index(f'id="{model_page._SWARM_CHART}"')
+        # One chart, whatever the number of models: one for each of eight models would use all of
+        # a browser's graphics slots
+        assert section.count(f'id="{model_page._SWARM_CHART}"') == 1
 
     def test_a_column_with_no_empty_hour_has_one_set_of_dots(self):
-        """The lists the menu switches the dots with count the sets each chart really has."""
+        """The lists the menu switches the dots with count the sets the chart really has."""
         full, gaps = ((1.0, 0.1), (2.0, -0.1)), ((1.0, 0.1), (None, -0.1))
         _, views = model_page._swarm_chart(
-            _FakeGo, "logit", (("a", full), ("b", gaps)), (("c", full), ("d", full)))
+            _FakeGo, {"logit": ((("a", full), ("b", gaps)), (("c", full), ("d", full)))})
         assert views["interventional"]["visible"] == [True] * 3 + [False] * 2
         assert views["conditional"]["visible"] == [False] * 3 + [True] * 2
         assert len(_FakeGo.last[0]) == 5
 
     @pytest.mark.parametrize(("alone", "together"), [(20, 5), (5, 20)])
-    def test_two_kinds_with_different_numbers_of_columns_share_one_charts_rows(self, alone,
-                                                                                together):
+    def test_every_panel_has_the_rows_of_the_longest_list_on_the_chart(self, alone, together):
         results = fx.model_results(saved="band")
-        _, views = model_page._swarm_chart(
-            _FakeGo, "logit", results.shap["logit"][:alone],
-            results.conditional_shap["logit"][:together])
+        # The longest list is one of the second model's, drawn neither first nor last
+        _, views = model_page._swarm_chart(_FakeGo, {
+            "logit": (results.shap["logit"][:3], results.conditional_shap["logit"][:3]),
+            "random_forest": (results.shap["random_forest"][:alone],
+                              results.conditional_shap["random_forest"][:together]),
+            "xgboost": (results.shap["xgboost"][:3], results.conditional_shap["xgboost"][:3])})
         _, layout = _FakeGo.last
-        # A row for each column of the longer list, in either view; the shorter one ends blank
-        assert layout["yaxis"]["range"] == [0.6 - 20, 0.6]
-        assert layout["yaxis"]["tickvals"] == [-row for row in range(20)]
+        # A row for each column of the longest list, in either view and in every panel, so
+        # one row height serves all; a shorter list ends blank
+        for axis in ("yaxis", "yaxis2", "yaxis3"):
+            assert layout[axis]["range"] == [0.6 - 20, 0.6]
+            assert layout[axis]["tickvals"] == [-row for row in range(20)]
+            assert layout[axis]["ticktext"] == views["interventional"]["names"][f"{axis}.ticktext"]
         assert layout["height"] == model_page._SWARM_ROW * 20 + model_page._SWARM_REST
-        assert layout["yaxis"]["ticktext"] == views["interventional"]["names"]
-        for name, table, count in (("interventional", results.shap["logit"], alone),
-                                   ("conditional", results.conditional_shap["logit"], together)):
-            assert views[name]["names"] == [
-                column for column, _ in table[:count]] + [""] * (20 - count)
+        for name, table, count in (("interventional", results.shap, alone),
+                                   ("conditional", results.conditional_shap, together)):
+            assert views[name]["names"] == {
+                "yaxis.ticktext": [column for column, _ in table["logit"][:3]] + [""] * 17,
+                "yaxis2.ticktext": [column for column, _ in table["random_forest"][:count]]
+                + [""] * (20 - count),
+                "yaxis3.ticktext": [column for column, _ in table["xgboost"][:3]] + [""] * 17}
 
-    def test_every_row_of_every_dot_chart_has_its_columns_definition(self, tmp_path):
+    def test_every_row_of_every_panel_has_its_columns_definition(self, tmp_path):
         results = fx.model_results(saved="band")
         results.changes = ("reshaped_inputs",)
         dots = ((1.0, 0.1), (None, -0.1))
         names = list(input_definitions.DEFINITIONS)
-        # A chart shows 20 columns at most, so every definition takes two pages of four charts:
+        # A panel shows 20 columns at most, so every definition takes two pages of four panels:
         # one from the first column on, one up to the last
         shown = set()
         for first in (0, len(names) - 76):
             results.shap = {kind: tuple((name, dots) for name in
                                         names[first + place * 19:first + place * 19 + 19])
                             for place, kind in enumerate(config.MODEL_KINDS)}
-            # A column with no definition, and one that two charts show
+            # A column with no definition, and one that two panels show
             results.shap["logit"] = (("not_a_column", dots), *results.shap["logit"])
             results.shap["neural_network"] += (("gap_days", dots),)
             # The conditional list has columns of its own, one of them in no other list
@@ -1442,7 +1527,7 @@ class TestLowerSections:
     @staticmethod
     def _check_definitions(path, results):
         """
-        Check that every row of every dot chart shows its own column's definition, for both SHAP types.
+        Check that every row of every panel shows its own column's definition, for both SHAP types.
 
         Args:
             path (Path): Where the page goes.
@@ -1450,25 +1535,25 @@ class TestLowerSections:
         """
         page = _build(path, results)
         boxes = _boxes(page)
-        told = {entry["chart"]: entry["views"] for entry in _script_config(page)["tips"]}
-        for kind in config.MODEL_KINDS:
-            tables = {"interventional": results.shap[kind],
-                      "conditional": results.conditional_shap[kind]}
-            rows = max(len(table) for table in tables.values())
+        (entry,) = _script_config(page)["tips"]
+        tables = {"interventional": results.shap, "conditional": results.conditional_shap}
+        # Every panel has the rows of the longest list on the whole chart
+        rows = max(len(table[kind]) for table in tables.values() for kind in config.MODEL_KINDS)
+        for panel, kind in enumerate(config.MODEL_KINDS):
             for view, table in tables.items():
                 expected = []
-                for name, _ in table:
+                for name, _ in table[kind]:
                     what, formula = input_definitions.DEFINITIONS.get(name, ("", ""))
                     expected.append([name, *([what] if what else []),
                                      *([f"Formula: {formula}"] if formula else [])])
-                tips = told[f"chart-shap-{kind}"][view]["tips"]
+                tips = entry["views"][view]["tips"][panel]
                 # A row past the end of this list has no column, so no box
-                assert tips[len(table):] == [""] * (rows - len(table))
-                assert [boxes[box] for box in tips[:len(table)]] == expected
-        first = told["chart-shap-logit"]
-        assert boxes[first["interventional"]["tips"][0]] == ["not_a_column"]
+                assert tips[len(table[kind]):] == [""] * (rows - len(table[kind]))
+                assert [boxes[box] for box in tips[:len(table[kind])]] == expected
+        first = entry["views"]["interventional"]["tips"][config.MODEL_KINDS.index("logit")]
+        assert boxes[first[0]] == ["not_a_column"]
         assert ["only_together"] in boxes.values()
-        # One box a name, however many charts, lists and tables show it
+        # One box a name, however many panels, lists and tables show it
         assert len(boxes) == len({lines[0] for lines in boxes.values()})
 
     @pytest.mark.parametrize("charts", [True, False])
@@ -1481,7 +1566,7 @@ class TestLowerSections:
         boxes = _boxes(page)
         for popup in (None, "all-inputs"):
             cells = [(name, boxes[box]) for box, inside, name in _described(page) if inside == popup]
-            # Each says what its own name means, in the words the dot charts use
+            # Each says what its own name means, in the words the chart of dots uses
             for name, lines in cells:
                 assert lines[0] == name and len(lines) > 1
             told = {name: lines[1] for name, lines in cells}
@@ -1958,7 +2043,7 @@ class TestLowerSections:
         assert "The Calibration section could not be built (RuntimeError: the chart library " \
                "could not be loaded)." in _visible_text(page)
         assert len(_tables(_section(page, "entry"))) == 1
-        # The dot charts leave one line in their place, and the table and the pop-up still show
+        # The chart of dots leaves one line in its place, and the table and the pop-up still show
         assert _notes(_section(page, "inputs"))[0] == model_page.CHARTS_UNAVAILABLE
         assert len(_tables(_section(page, "inputs"))) == 2
         assert len(_tables(_section(page, "months"))) == len(_month_views(page))
@@ -1983,9 +2068,9 @@ class TestLowerSections:
         shown = "&lt;script&gt;alert(1)&lt;/script&gt;"
         assert shown in _section(page, "inputs")
         # The names the menu hands the chart library are escaped as well
-        views = next(entry["views"] for entry in _script_config(page)["tips"]
-                     if entry["chart"] == "chart-shap-logit")
-        assert views["conditional"]["names"][0] == model_page._plot_text(f"{_HOSTILE} together")
+        (entry,) = _script_config(page)["tips"]
+        assert entry["views"]["conditional"]["names"]["yaxis.ticktext"][0] == model_page._plot_text(
+            f"{_HOSTILE} together")
         notes = _section(page, "notes")
         assert notes.count(shown) == 1 + 2
         assert [row[1].text for row in _tables(notes)[0][1:2]] == [_HOSTILE]
@@ -1994,6 +2079,8 @@ class TestLowerSections:
 class _FakeGo:
     """A stand-in for plotly.graph_objects that keeps the last figure as plain values."""
     last: tuple[list[dict], dict] = ([], {})
+    # What the last figure was written out with (the settings, size and element id)
+    written: dict = {}
 
     @staticmethod
     def Scattergl(**given):  # noqa: N802 - the library's own name
@@ -2012,8 +2099,9 @@ class _FakeGo:
             for settings in (*given, named):
                 self.layout.update(settings)
 
-        def to_html(self, *, div_id, **_):
-            """The chart's element alone."""
+        def to_html(self, *, div_id, **given):
+            """The chart's element alone, keeping what it was written with."""
+            _FakeGo.written = {"div_id": div_id, **given}
             return f'<div id="{div_id}"></div>'
 
 
@@ -2041,16 +2129,17 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
         page (str): The page's HTML; its ids, hidden elements, menu choices and
             script are read from it.
         steps (list): The harness's steps: ["choose", id, value], ["click", id],
-            ["move", id, y], ["leave", id], ["point", n], ["unpoint", n] (the nth of
-            _described's cells), ["scroll"] and ["snap", name].
+            ["move", id, x, y], ["leave", id], ["point", n], ["unpoint", n] (the nth of
+            _described's cells), ["scroll"], ["scroll", pixels] (the row of panels)
+            and ["snap", name].
         values (dict | None): Menu choices to start from in place of the ones the
             markup selects (a browser that kept an old choice).
         plotly (bool): Whether the chart library loaded.
 
     Returns:
         dict: The snapshots the steps took, by name: {"hidden": {id: bool}, "resized": [id],
-            "updates": [[id, visible, row names]], "open": [id], "sorted": {id: direction},
-            "rows": {id: rows}, "placed": {id: [left, top]},
+            "updates": [[id, visible, {y axis: row names}]], "open": [id],
+            "sorted": {id: direction}, "rows": {id: rows}, "placed": {id: [left, top]},
             "host": {id: the pop-up's id or "body"}}.
     """
     runtime = _js_runtime()
@@ -2068,6 +2157,13 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
                       for cell in re.findall(r"<t[hd][^>]*>", row)]
                      for row in re.findall(r"<tr>(.*?)</tr>", inner, re.S)]
               for body, inner in re.findall(r'<tbody id="([^"]+)">(.*?)</tbody>', page, re.S)}
+    # The chart of dots' panels, left to right, as the figure lays them out
+    panels = {}
+    if re.search(r'Plotly\.newPlot\(\s*"' + model_page._SWARM_CHART + '"', page):
+        traces, layout = _figure(page, model_page._SWARM_CHART)
+        axes = {(trace["xaxis"], trace["yaxis"]) for trace in traces}
+        panels[model_page._SWARM_CHART] = [x + y for x, y in sorted(
+            axes, key=lambda pair: layout[pair[0].replace("x", "xaxis")]["domain"][0])]
     script = re.search(r'<script id="model-page-script">(.*?)</script>', page, re.S).group(1)
     program = "\n".join([
         _HARNESS.read_text(encoding="utf-8"),
@@ -2075,6 +2171,7 @@ def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | N
         *(f"__HIDDEN[{json.dumps(i)}] = true;" for i in hidden),
         *(f"__VALUES[{json.dumps(i)}] = {json.dumps(v)};" for i, v in chosen.items()),
         f"__TABLES = {json.dumps(tables)};",
+        f"__PANELS = {json.dumps(panels)};",
         f"__DESCRIBED = {json.dumps([cell[:2] for cell in _described(page)])};",
         f"__NO_PLOTLY = {json.dumps(not plotly)};",
         "__install();",
@@ -2123,11 +2220,11 @@ def _tips_shown(snapshot: dict) -> list[str]:
 
 def _switched(page: str, results, view: str) -> list:
     """
-    What choosing one SHAP kind should ask the chart library to do to each chart.
+    What choosing one SHAP kind should ask the chart library to do to the chart of dots.
 
-    Read from the figures and the results, not from what the script was given:
-    a chart's sets of dots come interventional first (drawn shown), then
-    conditional (drawn hidden).
+    Read from the figure and the results, not from what the script was given:
+    the chart's sets of dots come panel by panel, each panel's interventional
+    dots first (drawn shown), then its conditional ones (drawn hidden).
 
     Args:
         page (str): The page's HTML.
@@ -2135,16 +2232,14 @@ def _switched(page: str, results, view: str) -> list:
         view (str): "interventional" or "conditional".
 
     Returns:
-        list: [chart id, which sets of dots show, the row names] for each chart.
+        list: The one update: [chart id, which sets of dots show, each panel's row names].
     """
     table = results.shap if view == "interventional" else results.conditional_shap
-    found = []
-    for kind in config.MODEL_KINDS:
-        traces, _ = _figure(page, f"chart-shap-{kind}")
-        found.append([f"chart-shap-{kind}",
-                      [trace["visible"] is (view == "interventional") for trace in traces],
-                      [column for column, _ in table[kind]]])
-    return found
+    traces, _ = _figure(page, model_page._SWARM_CHART)
+    names = {f"yaxis{n + 1 if n else ''}.ticktext": [column for column, _ in table[kind]]
+             for n, kind in enumerate(config.MODEL_KINDS)}
+    return [[model_page._SWARM_CHART,
+             [trace["visible"] is (view == "interventional") for trace in traces], names]]
 
 
 def _definition_box(page: str, name: str) -> str:
@@ -2226,24 +2321,25 @@ class TestScript:
         assert snaps["names"]["sorted"][head(0)] == "ascending"
 
     def test_a_chart_row_under_the_pointer_shows_its_definition(self, tmp_path, pages):
-        """On the row's name, a dot or the empty space alike: only how high the pointer is counts."""
-        boxes = {chart["chart"]: chart["views"]["interventional"]["tips"]
-                 for chart in _script_config(pages["band"])["tips"]}
-        chart = "chart-shap-xgboost"
-        tips, high = boxes[chart], 400 / config.MODEL_IMPORTANCE_TOP
+        """On a row's name, a dot or the empty space alike: in a panel only the height counts."""
+        (entry,) = _script_config(pages["band"])["tips"]
+        chart = entry["chart"]
+        # The XGBoost panel, the third: the harness puts its dots from x 800 to 950
+        tips = entry["views"]["interventional"]["tips"][config.MODEL_KINDS.index("xgboost")]
+        x, high = 850, 400 / config.MODEL_IMPORTANCE_TOP
         assert len(tips) == config.MODEL_IMPORTANCE_TOP
         # The harness's plot starts 200 pixels down, and its first row a tenth of a row below that
         middle = [200 + (row + 0.6) * high for row in range(len(tips))]
         steps = [["snap", "start"]]
         for row, y in enumerate(middle):
-            steps += [["move", chart, y], ["snap", f"row{row}"]]
+            steps += [["move", chart, x, y], ["snap", f"row{row}"]]
             # A pixel inside the row's own top and bottom edges
             for edge in (0.5 * high - 1, 1 - 0.5 * high):
-                steps += [["move", chart, y + edge], ["snap", f"row{row} {edge}"]]
-        steps += [["move", chart, 201], ["snap", "top edge"], ["move", chart, 599.9],
-                  ["snap", "bottom edge"], ["move", chart, 605], ["snap", "axis"],
-                  ["move", chart, middle[3]], ["leave", chart], ["snap", "left"],
-                  ["move", chart, middle[3]], ["scroll"], ["snap", "scrolled"]]
+                steps += [["move", chart, x, y + edge], ["snap", f"row{row} {edge}"]]
+        steps += [["move", chart, x, 201], ["snap", "top edge"], ["move", chart, x, 599.9],
+                  ["snap", "bottom edge"], ["move", chart, x, 605], ["snap", "axis"],
+                  ["move", chart, x, middle[3]], ["leave", chart], ["snap", "left"],
+                  ["move", chart, x, middle[3]], ["scroll"], ["snap", "scrolled"]]
         snaps = _run_page_script(tmp_path, pages["band"], steps)
         shown = {name: [box for box in snap["hidden"]
                         if box.startswith("tip-") and not snap["hidden"][box]]
@@ -2254,21 +2350,54 @@ class TestScript:
         assert shown["row19"] == [tips[19]]
         assert (shown["top edge"], shown["bottom edge"]) == ([tips[0]], [tips[-1]])
         assert [shown[name] for name in ("start", "axis", "left", "scrolled")] == [[]] * 4
-        # Under its row, or above it where the window (700 pixels high) ends too soon
-        assert snaps["row0"]["placed"][tips[0]] == ["100px", f"{200 + 1.1 * high + 14:g}px"]
-        assert snaps["row19"]["placed"][tips[19]] == ["100px", f"{200 + 19.1 * high - 14 - 120:g}px"]
+        # Under its row, or above it where the window (700 pixels high) ends too soon, and
+        # as far left of the panel's dots as its strip of names is wide
+        left = f"{800 - entry['names_px']}px"
+        assert snaps["row0"]["placed"][tips[0]] == [left, f"{200 + 1.1 * high + 14:g}px"]
+        assert snaps["row19"]["placed"][tips[19]] == [left, f"{200 + 19.1 * high - 14 - 120:g}px"]
+
+    def test_the_pointer_finds_its_panel_and_row_also_after_the_row_is_scrolled(self, tmp_path):
+        results = fx.model_results(saved="band")
+        # The first two panels list the same columns in the same rows, so they show the same
+        # boxes, and only where a box is put tells the two apart
+        results.shap["random_forest"] = results.shap["logit"]
+        results.conditional_shap["random_forest"] = results.conditional_shap["logit"]
+        assert not backtester.model_results_problems(results)
+        page = _build(tmp_path / "x.html", results)
+        (entry,) = _script_config(page)["tips"]
+        chart, strip = entry["chart"], entry["names_px"]
+        # The harness's panel n (0 is the first) has its dots from x 200 + 300n to 350 + 300n,
+        # and y is the middle of the second row
+        y = 200 + 1.6 * 400 / config.MODEL_IMPORTANCE_TOP
+        third = _definition_box(page, results.shap["xgboost"][1][0])
+        both = _definition_box(page, results.shap["logit"][1][0])
+        assert third != both
+        snaps = _run_page_script(tmp_path, page, [
+            # Over the third panel's names, then, from nothing shown, over its dots
+            ["move", chart, 740, y], ["snap", "names"], ["leave", chart],
+            ["move", chart, 850, y], ["snap", "dots"],
+            # Straight from the first panel to the same row of the second
+            ["move", chart, 250, y], ["snap", "first"], ["move", chart, 550, y], ["snap", "next"],
+            # The row scrolled 200 pixels: the third panel's dots now start at x 600
+            ["scroll", 200], ["move", chart, 650, y], ["snap", "scrolled"]])
+        top = f"{200 + 2.1 * 20 + 14:g}px"  # under the second row
+        for name, box, left in (("names", third, 800), ("dots", third, 800), ("first", both, 200),
+                                ("next", both, 500), ("scrolled", third, 600)):
+            assert _tips_shown(snaps[name]) == [box], name
+            assert snaps[name]["placed"][box] == [f"{left - strip}px", top], name
 
     def test_the_menu_switches_dots_names_and_definitions(self, tmp_path, pages):
         page, results = pages["band"], fx.model_results(saved="band")
-        chart = "chart-shap-logit"
-        # The first row's middle: the harness's plot is 400 pixels high, from 200 down
-        first = 200 + 0.6 * 400 / config.MODEL_IMPORTANCE_TOP
+        chart = model_page._SWARM_CHART
+        # The first row's middle: the harness's plot is 400 pixels high, from 200 down, and the
+        # first panel's dots are from x 200 to 350
+        x, first = 250, 200 + 0.6 * 400 / config.MODEL_IMPORTANCE_TOP
         snaps = _run_page_script(tmp_path, page, [
-            ["snap", "start"], ["move", chart, first], ["snap", "alone"],
+            ["snap", "start"], ["move", chart, x, first], ["snap", "alone"],
             ["choose", "sel-shap", "conditional"], ["snap", "switched"],
-            ["move", chart, first], ["snap", "together"],
+            ["move", chart, x, first], ["snap", "together"],
             ["choose", "sel-shap", "interventional"], ["snap", "back"],
-            ["move", chart, first], ["snap", "alone again"]])
+            ["move", chart, x, first], ["snap", "alone again"]])
         # The page opens as it was drawn, with nothing to redo
         assert snaps["start"]["updates"] == []
         assert snaps["switched"]["updates"] == _switched(page, results, "conditional")
@@ -2289,7 +2418,7 @@ class TestScript:
         page, results = pages["band"], fx.model_results(saved="band")
         first = 200 + 0.6 * 400 / config.MODEL_IMPORTANCE_TOP
         snaps = _run_page_script(tmp_path, page, [
-            ["snap", "start"], ["move", "chart-shap-logit", first], ["snap", "pointed"]],
+            ["snap", "start"], ["move", model_page._SWARM_CHART, 250, first], ["snap", "pointed"]],
             values={"sel-shap": "conditional"})
         assert snaps["start"]["updates"] == _switched(page, results, "conditional")
         assert [snaps["start"]["hidden"][f"shap-note-{name}"]
@@ -2322,19 +2451,19 @@ class TestScript:
 
     def test_a_box_the_pop_up_used_comes_back_out_for_a_dot_chart(self, tmp_path, pages):
         page = pages["band"]
-        chart = _script_config(page)["tips"][0]
-        box = chart["views"]["interventional"]["tips"][0]
+        (chart,) = _script_config(page)["tips"]
+        box = chart["views"]["interventional"]["tips"][0][0]
         at = next(n for n, cell in enumerate(_described(page))
                   if cell[:2] == (box, "all-inputs"))
         snaps = _run_page_script(tmp_path, page, [
             ["click", "all-inputs-open"], ["point", at], ["snap", "table"],
-            ["click", "all-inputs-close"], ["move", chart["chart"], 205], ["snap", "chart"]])
+            ["click", "all-inputs-close"], ["move", chart["chart"], 250, 205], ["snap", "chart"]])
         assert [snaps[name]["host"][box] for name in snaps] == ["all-inputs", "body"]
         assert [snaps[name]["hidden"][box] for name in snaps] == [False, False]
 
     def test_with_no_chart_library_there_is_no_row_to_point_at(self, tmp_path, pages):
         snaps = _run_page_script(tmp_path, pages["band"], [
-            ["move", "chart-shap-logit", 300], ["snap", "after"]], plotly=False)
+            ["move", model_page._SWARM_CHART, 250, 300], ["snap", "after"]], plotly=False)
         assert all(hidden for box, hidden in snaps["after"]["hidden"].items()
                    if box.startswith("tip-"))
 

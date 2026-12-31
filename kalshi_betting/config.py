@@ -2533,14 +2533,14 @@ MODEL_PERMUTATION_REPEATS = 5
 # many of the model's training rows: 20,000, which puts an effect within about a
 # tenth of a point of the one over every row
 MODEL_EFFECT_ROWS = 20_000
-# The page's SHAP charts draw one dot for each of this many of those rows, in
+# The page's SHAP chart draws one dot for each of this many of those rows, in
 # each of a model's heaviest columns: 400, enough to show a column's spread
 MODEL_SHAP_ROWS = 400
 # How many random orders each of those rows' columns are changed in, each walked
 # both ways, to share out its forecast: 32. More make a dot steadier and take
 # longer in proportion
 MODEL_SHAP_WALKS = 32
-# The charts' other type of SHAP value, the conditional one, changes a column
+# The chart's other type of SHAP value, the conditional one, changes a column
 # together with the columns that usually move with it. It fills the columns not
 # shown yet from the hours of other events most like the one explained, looked
 # for among this many of the average effects' rows: 5,000, since searching twice

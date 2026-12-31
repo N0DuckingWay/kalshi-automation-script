@@ -3,8 +3,9 @@
 // plain JavaScript runtime: node (CI) or JavaScriptCore's jsc (macOS). Driven
 // by tests/test_model_page.py's _run_page_script, which appends the ids the
 // page holds (__IDS), those its markup hides (__HIDDEN), the choice each menu
-// opens on (__VALUES), whether the chart library loaded (__NO_PLOTLY), the
-// script itself and a list of steps.
+// opens on (__VALUES), the panels of the chart of dots (__PANELS), whether
+// the chart library loaded (__NO_PLOTLY), the script itself and a list of
+// steps.
 // It checks the script's own logic, which view it shows for each choice,
 // which charts it asks Plotly to resize, which dots and row names it asks
 // Plotly to show, how it opens and sorts a pop-up and which definition it shows
@@ -19,17 +20,22 @@
 // by, and a row added again moves to the end, as in a browser. Plotly's
 // Plots.resize and update are recorded, in order, and do nothing; with
 // __NO_PLOTLY the global Plotly is not defined at all, as when the chart library did not load,
-// and no chart has a plot. Every other chart's plot sits at __PLOT in a window
-// of __WINDOW's size, and every box beside the pointer is __BOX's size, all in
-// pixels. A ["move", id, y] step moves the pointer over a chart to that height
-// in the window, ["leave", id] takes it off the chart and ["scroll"] scrolls.
+// and no chart has a plot. A chart of dots has one drag area for each of its
+// panels, which querySelector finds by the panel's subplot id, as Plotly marks
+// them: panel n's (the first is 0) is __PLOT moved right by n times
+// __PANEL.step pixels and __PANEL.width wide. The window is __WINDOW's size and
+// every box beside the pointer is __BOX's size, all in pixels. A
+// ["move", id, x, y] step moves the pointer over a chart to that place in the
+// window, ["leave", id] takes it off the chart and ["scroll"] scrolls; a
+// ["scroll", n] step scrolls the row of panels n pixels to the right, which
+// moves every panel left.
 // A table cell whose box says what it holds (__DESCRIBED) has no id: a
 // ["point", n] step rests the pointer on the nth one, at __CELL, and
 // ["unpoint", n] takes it off. Closing a pop-up calls its close listeners.
 // A ["snap", name] step records, for every element the page holds, whether it
 // is hidden, the charts asked to resize and the updates asked for (the chart,
-// which of its traces show and its row names) since the snapshot before, the
-// pop-ups that are open, each header's sort direction, each pop-up's rows in
+// which of its traces show and each panel's row names) since the snapshot
+// before, the pop-ups that are open, each header's sort direction, each pop-up's rows in
 // order and where each box the script has placed sits, as [left, top], and the
 // id of the pop-up it was put in, or "body".
 // ES5, which both runtimes have.
@@ -39,8 +45,11 @@ var __IDS = {};
 var __HIDDEN = {};
 var __VALUES = {};
 var __TABLES = {};
+var __PANELS = {};
 var __NO_PLOTLY = false;
-var __PLOT = { left: 100, top: 200, bottom: 600, height: 400 };
+var __PLOT = { left: 200, top: 200, bottom: 600, height: 400 };
+var __PANEL = { step: 300, width: 150 };
+var __scrolled = 0;
 var __WINDOW = { innerWidth: 1200, innerHeight: 700, listeners: [] };
 var __CELL = { left: 40, top: 300, bottom: 330 };
 var __DESCRIBED = [];
@@ -62,6 +71,15 @@ function __row(figures) {
   };
 }
 
+// Where the drag area of a chart's panel n (0 for the first) is in the window
+function __panel(n) {
+  var left = __PLOT.left + n * __PANEL.step - __scrolled;
+  return {
+    left: left, right: left + __PANEL.width,
+    top: __PLOT.top, bottom: __PLOT.bottom, height: __PLOT.height
+  };
+}
+
 // Makes the page's elements and the globals the script reads
 function __install() {
   Object.keys(__IDS).forEach(function(id) {
@@ -76,9 +94,11 @@ function __install() {
       offsetWidth: __BOX.width,
       offsetHeight: __BOX.height,
       listeners: { change: [], click: [], close: [], mousemove: [], mouseleave: [] },
-      getBoundingClientRect: function() { return __PLOT; },
       querySelector: function(what) {
-        return (what === '.nsewdrag' && !__NO_PLOTLY) ? this : null;
+        var asked = /^\.nsewdrag\[data-subplot="([a-z0-9]+)"\]$/.exec(what);
+        var n = asked ? (__PANELS[id] || []).indexOf(asked[1]) : -1;
+        if (__NO_PLOTLY || n < 0) { return null; }
+        return { getBoundingClientRect: function() { return __panel(n); } };
       },
       addEventListener: function(type, fn) { this.listeners[type].push(fn); },
       showModal: function() { this.open = true; },
@@ -126,7 +146,7 @@ function __install() {
     __global.Plotly = {
       Plots: { resize: function(el) { __resized.push(el.id); } },
       update: function(el, data, layout) {
-        __updates.push([el.id, data.visible, layout['yaxis.ticktext']]);
+        __updates.push([el.id, data.visible, layout]);
       }
     };
   }
@@ -145,7 +165,7 @@ function __step(steps) {
     } else if (step[0] === 'move' || step[0] === 'leave') {
       var over = __elements[step[1]].listeners;
       (step[0] === 'move' ? over.mousemove : over.mouseleave).slice().forEach(function(fn) {
-        fn({ clientY: step[2] });
+        fn({ clientX: step[2], clientY: step[3] });
       });
     } else if (step[0] === 'point' || step[0] === 'unpoint') {
       var cell = __cells[step[1]].listeners;
@@ -153,6 +173,7 @@ function __step(steps) {
         fn({});
       });
     } else if (step[0] === 'scroll') {
+      __scrolled += step[1] || 0;
       __WINDOW.listeners.slice().forEach(function(fn) { fn({}); });
     } else if (step[0] === 'snap') {
       var hidden = {}, open = [], sorted = {}, rows = {}, placed = {}, host = {};

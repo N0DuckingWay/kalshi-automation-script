@@ -1132,17 +1132,18 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 - **Pairs left out of training are counted but not shown.** `ModelResults.settle_dropped` holds them, and `--new-models-only` compares it.
 - **The final model files' scores are their kind's,** from the month-by-month tests. They are not a score of that one file.
 - **"Training choices" compares six choices only:** what a forecast starts from, the calibration events, the models' settings (sized to events or not), the input columns, the row weights and the average. A change to `MODEL_PARAMS`, or to the days and counts training uses, is not seen. The warning can appear only on a `--dashboard-only` rebuild after a change.
-- **The SHAP charts and the table under them can list columns in a different order.** A chart goes by the largest average push, the table by weight.
+- **The SHAP panels and the table under them can list columns in a different order.** A panel goes by the largest average push, the table by weight.
 - **"Accuracy tests" reads only the `.md` reports** in `model_accuracy_test/`. Never show that folder's other files, which hold your settings and purchases.
 
 ### Rules for changing the page
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
-- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of a SHAP chart.
-- **A new dot chart needs three of the browser's graphics slots,** and browsers commonly allow about 16 on a page, so too many leave the first ones blank. Switch the dots inside a chart, as the SHAP type menu does, and never add a second set of charts.
-- **Change the rows of a SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the row from the pointer's height alone. A chart has a row for each column of the longer of its two lists, so both menu choices need one definition entry a row, empty where the list has ended.
-- **Give a name in the input columns' tables its definition through `_TipBoxes.attribute`,** never a `title`: the dot charts, the table and the pop-up share one box a name. The script moves a box into the pop-up when it is shown there, because an open pop-up covers everything outside it.
+- **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of the SHAP chart.
+- **Every model's SHAP dots are one chart, with a panel for each model.** A chart of dots takes two of the browser's graphics slots whatever it shows, and browsers commonly allow about 16 on a page, so a chart for each of eight models would use them all. Switch the dots inside this chart, as the SHAP type menu does, and never add a second chart of dots.
+- **Change the rows of the SHAP chart in two places together:** the y range in `_swarm_chart`, and `showTip` in the script, which finds the panel from the pointer's place across (the first whose dots end at or right of it) and the row from its height. Every panel has a row for each column of the longest list on the chart, so both menu choices need one definition entry a row for every panel, empty where its list has ended.
+- **Every panel is as wide as the longest name on the chart needs,** at least `_SWARM_CELL` pixels: the names are set in a fixed-width type (`_SWARM_NAME_PX` a character) in a strip left of the dots, with `_SWARM_DOTS` pixels for the dots and the axis title. A long column name widens every panel and never takes the dots' place. The script puts a definition box at the left of that strip, so it is told the strip's width (`names_px`).
+- **Give a name in the input columns' tables its definition through `_TipBoxes.attribute`,** never a `title`: the panels of dots, the table and the pop-up share one box a name. The script moves a box into the pop-up when it is shown there, because an open pop-up covers everything outside it.
 - **Change a column's definition in `input_definitions.py`.** A new wording there needs no new backtest.
 - **Import no module that places orders, serves the dashboard or trains a model.** Guard test: `tests/test_model_page.py::TestIsolation`.
 

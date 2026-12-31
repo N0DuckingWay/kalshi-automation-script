@@ -7,7 +7,7 @@ Purpose:
     A short definition of every input column the forecasting models read, in
     everyday words, with its formula where the words alone do not say how it
     is worked out. The Models page shows one when the pointer rests on a row
-    of a SHAP chart, or on a name in the pop-up with every input column.
+    of the SHAP chart, or on a name in the pop-up with every input column.
 
 Dependencies:
     Imports config (the settings some formulas use) and event_types (what each
