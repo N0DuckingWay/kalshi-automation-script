@@ -195,10 +195,19 @@ def test_a_stopped_build_of_this_run_has_to_be_finished_first(folder, older):
 
 
 def test_too_little_disk_space_says_how_much_is_needed(folder, monkeypatch):
-    monkeypatch.setattr(nm.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(
-        10 ** 12, 10 ** 12, 2_900_000_000))
-    said = _refused(folder)
-    assert "needs 3 GB of free disk space, and 2.9 GB is free" in said
+    """Room for a second copy of the forecasts, however big their file has grown, and 3 GB more."""
+    def leave(free: int) -> None:
+        """Make the disk have this many bytes free."""
+        monkeypatch.setattr(nm.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(
+            10 ** 12, 10 ** 12 - free, free))
+
+    needed = (folder / FORECASTS).stat().st_size + 3_000_000_000
+    for free in (2_900_000_000, needed - 1):
+        leave(free)
+        assert (f"needs {needed / 1e9:.1f} GB of free disk space, and {free / 1e9:.1f} GB is free"
+                in _refused(folder))
+    leave(needed)
+    assert nm.run(DAY).startswith("No model changed")
 
 
 def test_a_refusal_after_training_warns_about_the_file_no_page_shows(folder, monkeypatch):
@@ -925,10 +934,14 @@ def test_a_wrong_number_in_the_forecasts_does_not_outlive_the_next_training(
 def test_a_name_in_a_forecasts_file_that_is_no_text_counts_as_damage(folder, name):
     """Python stops at it with an error of its own, before SQLite can say anything."""
     whole, path = (folder / FORECASTS).read_bytes(), folder / name
-    at = whole.index(b"PRIMARY KEY (kind, month)") + len(b"PRIMARY KEY (kind, ")
+    # Every copy of the months table's definition is changed. SQLite leaves an unused copy in
+    # the file once its list of tables has outgrown the first page, and changing that copy
+    # alone would damage nothing
+    named, broken = b"PRIMARY KEY (kind, month)", b"PRIMARY KEY (kind, \xe5onth)"
+    assert named in whole
     path.parent.mkdir(exist_ok=True)
     path.unlink(missing_ok=True)
-    path.write_bytes(whole[:at] + b"\xe5" + whole[at + 1:])
+    path.write_bytes(whole.replace(named, broken))
     with pytest.raises(UnicodeDecodeError):
         model_lab.forecasts_belong_to(path)
     assert model_lab.damaged(path)
@@ -991,12 +1004,13 @@ def test_a_message_that_says_itself_what_to_delete_is_not_told_twice(folder, bes
 
 # ── Settings that change more of the results than the models ──────────────────
 
-@pytest.fixture(params=[True, False], ids=["the models use it", "no model uses it"])
+@pytest.fixture(params=[True, False], ids=["the models use it", "no switch uses it"])
 def least_life(request, tmp_path, monkeypatch) -> Path:
     """
     A full backtest's folder, with or without a switch on that uses the least planned hours.
 
-    The shipped settings have one on. The monthly k uses them whatever the switches say.
+    The shipped settings have one on. Whatever the switches say, the monthly k uses them, and so
+    does the neural network when it decides where to stop.
     """
     if not request.param:
         return request.getfixturevalue("folder")
@@ -1011,11 +1025,12 @@ def _without_its_settings(folder: Path) -> None:
     """Take out of the forecasts file the settings it says it was written with, as older code left it."""
     conn = sqlite3.connect(folder / FORECASTS)
     with conn:
-        assert conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'").rowcount == 2
+        assert conn.execute("DELETE FROM meta WHERE key LIKE 'MODEL_%'").rowcount == len(
+            model_lab._PREDICTIONS_META_SETTINGS)
     conn.close()
 
 
-@pytest.mark.parametrize("least_life", [False], indirect=True, ids=["no model uses it"])
+@pytest.mark.parametrize("least_life", [False], indirect=True, ids=["no switch uses it"])
 def test_another_least_life_is_refused_before_anything_is_trained(least_life, monkeypatch):
     before = fixture.files_of(least_life)
     with monkeypatch.context() as patcher:
@@ -1048,21 +1063,6 @@ def test_another_least_life_is_named_when_the_forecasts_do_not_say_theirs(least_
         "Logit, Random forest, XGBoost and Neural network retrained December 26.")
     fixture.give(monkeypatch, "logit")
     assert "Logit retrained December 28." in nm.run(date(2026, 12, 28))
-
-
-@pytest.mark.parametrize("now, says", [
-    (100, "The monthly k that every model is compared with came out differently"),
-    (24, "MODEL_WEIGHT_MIN_LIFE_HOURS was 100 when the saved models' forecasts were written, "
-         "and is 24 now")], ids=["still changed", "put back"])
-def test_a_training_by_hand_with_another_least_life_is_named(folder, monkeypatch, now, says):
-    """No model learned anything else, so the forecasts file still names the saved run's models."""
-    with monkeypatch.context() as patcher:
-        patcher.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", 100)
-        model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR, log_file=config.MODEL_LAB_LOG_FILE)
-    monkeypatch.setattr(config, "MODEL_WEIGHT_MIN_LIFE_HOURS", now)
-    monkeypatch.setattr(nm, "train_again", lambda *_: pytest.fail("the models were trained"))
-    said = _refused(folder)
-    assert said.startswith(says) and said.endswith(FULL_RUN)
 
 
 def test_another_number_of_scored_hours_is_refused_before_anything_is_trained(folder, monkeypatch):

@@ -102,7 +102,7 @@ An edit to a document or a comment can fail the suite. `tests/claude_docs.py` re
 - **Python:** 3.11 or later. CI runs 3.11.
 - **Kalshi SDK:** pinned at `kalshi-python-sync==3.2.0`. Do NOT bump it to 3.13.0. That version needs Python 3.13, so the install fails on 3.11 and breaks CI.
 - **Package discovery is explicit:** `[tool.setuptools.packages.find]` includes only `kalshi_betting*`. Never remove the table or widen its pattern. Without it, setuptools also takes `backtest_cache/` for a package, and the install fails on every machine that has run a backtest, while CI's fresh checkout never shows it. `tests/test_packaging.py` pins it.
-- **Model libraries:** `scikit-learn>=1.6`, and XGBoost 2.1 or later: `xgboost` everywhere but Linux, and the smaller `xgboost-cpu` on Linux, where CI runs. Both give the same `xgboost` module.
+- **Model libraries:** `scikit-learn>=1.7`, because the neural network hands it each hour's weight and an older one cannot take that, and XGBoost 2.1 or later: `xgboost` everywhere but Linux, and the smaller `xgboost-cpu` on Linux, where CI runs. Both give the same `xgboost` module.
 - **Optional `perf` extra:** `pip install -e ".[dev,perf]"` adds `orjson`, which reads settled markets faster. It is never required, and the cache files are the same with or without it.
 
 ## How the tests stay away from real money and real files
@@ -160,7 +160,7 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 
 ## Tests that need a step from you
 
-- **You changed the code that trains the models:** `tests/test_training_versions.py` fails and names the versions to raise, so that saved models are trained again. Raise them, then run `python3 -m tests.test_training_versions` to rewrite its record, `tests/training_code.json`. If the change cannot alter any model (a renamed variable, say), raise nothing and add `--same-models` to that command. Comments and docstrings do not count. See "Training versions" in [pair data and models](known-gotchas/pair-data-and-models.md).
+- **You changed the code that trains the models:** `tests/test_training_versions.py` fails and names the versions to raise, so that saved models are trained again. Raise them, then run `python3 -m tests.test_training_versions` to rewrite its record, `tests/training_code.json`. If the change cannot alter any model (a renamed variable, say), raise nothing and add `--same-models` to that command. Comments and docstrings do not count. See [After you change the training code](known-gotchas/pair-data-and-models.md#after-you-change-the-training-code), also for code that only some of the models run.
 - **You changed the pair database's download filter:** `tests/test_potential_pairs.py::TestTheDownloadFilterName` compares a hash of its code. Set `_PINNED_FILTER_SHA256` in that file to the hash the failure prints. If the filter could now keep a market it used to drop, also give `config.PAIR_DATA_PREFILTER_TAG` a new name and copy it to `_PINNED_FILTER_TAG`. Otherwise the old saved list is used without those markets. With a new name the next backtest builds the list again, which took about 33 minutes once.
 - **You run Python 3.12 or later:** `test_dashboard.py::TestKhatBreakdown::test_the_all_group_is_the_pooled_row_exactly` fails there, probably because those versions add decimals more exactly. It passes on 3.11.
 - **You run in a sandbox:** tests that open a local port skip when the port is refused. The one worker-process test in `tests/test_eda.py` falls back to a single process and passes without testing the workers. Run both outside the sandbox.
@@ -231,13 +231,15 @@ python3 -m pytest tests/test_dashboard.py -k "TestGoldenSections or TestParkedCh
 |---|---|
 | `test_pair_db.py` | The pair database's tables, its writer and its read-only reader |
 | `test_pair_features.py` | Each column's name, meaning and value, and that none reads a later hour |
-| `test_potential_pairs.py` | The list of every potential pair, and the download filter |
+| `test_potential_pairs.py` | The list of every potential pair and single contract, their downloads, and the download filter |
 | `test_event_types.py` | The kind of event a title is about, and who decides it |
 | `test_model_lab.py` | Training month by month, with every training change off |
-| `test_model_changes.py` | Each training change switched on |
+| `test_model_changes.py` | Each training change switched on, and the events held back to pick settings on |
+| `test_model_tuning.py` | How training picks a model's settings: what each choice learns from, how it is scored and picked, what is kept and where, and when a later run picks again |
 | `test_model_wrappers.py` | The parts of a model that the libraries do not have |
 | `test_input_effects.py` | What each input column does to a model's forecast, on made-up rows and in a training run |
-| `test_model_average.py` | The average of the four models |
+| `test_contract_models.py` | The single-contract models: which contracts teach a month, their event groups and columns, what they forecast and what is kept, and that the pair models are the same with and without them |
+| `test_model_average.py` | The average of the four pair models |
 | `test_model_yardstick.py` | Scoring every model against Kalshi's own price |
 | `test_model_results.py` | The layout of the results the Models page reads |
 | `test_training_versions.py` | That a change to training code trains the models again |

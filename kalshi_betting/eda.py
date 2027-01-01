@@ -1694,10 +1694,12 @@ INVENTORY_DESCRIPTIONS = {
                                           "per market."),
     "candlesticks": ("The older plain-JSON candle cache, which an older checkout of the bot "
                      "reads and writes; no longer read here."),
-    "market_details.jsonl.gz": ("Each pair market's full record (its timing fields, strikes and "
-                                "rules text), for the backtest's checks and its scheduled close."),
-    "trades": ("Every trade of each pair market, one gzipped file per market, kept only when "
-               "the trades add up to the market's traded volume."),
+    "market_details.jsonl.gz": ("The full record (timing fields, strikes and rules text) of each "
+                                "pair market, for the backtest's checks and its scheduled close, "
+                                "and of every market of the pair database, for its traded volume."),
+    "trades": ("Every trade of each pair market and of every market of the pair database, one "
+               "gzipped file per market, kept only when the trades add up to the market's traded "
+               "volume."),
     "scheduled_closes": ("Snapshots of open markets' live close times, from which the backtest "
                          "learns each series' scheduled close."),
     "event_fee_overrides.json": ("The fee multiplier an event sets in place of its series' one, "

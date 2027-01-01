@@ -32,7 +32,7 @@ import ast
 import contextlib
 import functools
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -54,8 +54,9 @@ BALANCE = 10_000.0
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 # Two T-bill rates, so the page's return ratios have something to subtract
 RATES = RiskFreeRates(((date(2026, 6, 1), 0.04), (date(2026, 9, 7), 0.035)), SOURCE_CACHE, None)
-# Small models, trained in a second or two each. Every change to training is off. The
-# fewest pairs to train on leaves five months to test, and each month adds to every training
+# Small models, trained in a second or two each. Every change to training is off, no kind
+# has settings to pick from, and only the models of pairs are trained. The fewest pairs to
+# train on leaves five months to test, and each month adds to every training
 SMALL = {
     "MODEL_MIN_TRAIN_PAIRS": 160, "MODEL_MIN_TRAIN_EVENTS": 6,
     "MODEL_MIN_CALIBRATION_EVENTS": 3, "MODEL_MIN_ONEHOT_EVENTS": 3,
@@ -67,12 +68,16 @@ SMALL = {
     "MODEL_ROW_WEIGHTS": "hour", "MODEL_PRICE_START": False,
     "MODEL_CALIBRATION": "newest_events", "MODEL_SIZED_TO_EVENTS": False,
     "MODEL_EQUAL_AVERAGE": False, "MODEL_RESHAPED_INPUTS": False,
+    "MODEL_TUNING_GRIDS": {kind: {} for kind in config.MODEL_KINDS},
+    "MODEL_CONTRACT_KINDS": (),
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
         "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
                     "tree_method": "hist"},
-        "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30}},
+        "neural_network": {"hidden_layer_sizes": [32], "alpha": 1e-3, "held_share": 0.15,
+                           "batch_rows": 100, "look_every": 10, "patience": 10,
+                           "least_gain": 0.0001, "most_passes": 10}},
 }
 # Kalshi's /series listing of the made-up markets: each series' category and tags
 LISTING = {"KXFIXCRY": ("Crypto", ("BTC",)), "KXFIXECO": ("Economics", ("CPI",)),
@@ -189,17 +194,19 @@ def without_kind(patcher: pytest.MonkeyPatch, kind: str) -> None:
         patcher (pytest.MonkeyPatch): Undoes it afterwards.
         kind (str): The kind.
     """
-    values = {"MODEL_KINDS": tuple(one for one in config.MODEL_KINDS if one != kind),
-              "MODEL_FILE_KINDS": tuple(one for one in config.MODEL_FILE_KINDS if one != kind),
-              "MODEL_NAMES": {one: name for one, name in config.MODEL_NAMES.items()
-                              if one != kind}}
-    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS", "MODEL_TRAINING_VERSIONS"):
-        patcher.setattr(config, name, {one: value for one, value in getattr(config, name).items()
-                                       if one != kind})
+    def rest(kinds: tuple | dict) -> tuple | dict:
+        """A list of kinds, or what is said of each, without this one."""
+        if isinstance(kinds, dict):
+            return {one: value for one, value in kinds.items() if one != kind}
+        return tuple(one for one in kinds if one != kind)
+
+    for name in ("MODEL_PARAMS", "MODEL_SIZED_PARAMS", "MODEL_TUNING_GRIDS",
+                 "MODEL_TRAINING_VERSIONS", "MODEL_CONTRACT_BASE"):
+        patcher.setattr(config, name, rest(getattr(config, name)))
     # backtester.py is the one module of the run that holds these under its own name
     for module in (config, backtester):
-        for name, value in values.items():
-            patcher.setattr(module, name, value)
+        for name in ("MODEL_KINDS", "MODEL_CONTRACT_KINDS", "MODEL_FILE_KINDS", "MODEL_NAMES"):
+            patcher.setattr(module, name, rest(getattr(module, name)))
 
 
 @functools.cache
@@ -286,17 +293,22 @@ def _pair_database() -> bytes:
         return lab.write_model_lab_fixture(Path(folder) / "made_up.sqlite").read_bytes()
 
 
-def train(folder: Path) -> model_lab.TrainingRun:
+def train(folder: Path, add: Callable[[Path], None] | None = None) -> model_lab.TrainingRun:
     """
     Write the pair database and train the small models on it.
 
     Args:
         folder (Path): The folder point_at was given.
+        add (Callable[[Path], None] | None): Adds something to the database
+            first, given its path; None (default) to leave it as it is.
 
     Returns:
         model_lab.TrainingRun: The training run.
     """
-    (folder / config.PAIR_DATA_FILENAME).write_bytes(_pair_database())
+    database = folder / config.PAIR_DATA_FILENAME
+    database.write_bytes(_pair_database())
+    if add is not None:
+        add(database)
     return model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
                            log_file=config.MODEL_LAB_LOG_FILE)
 
@@ -356,12 +368,13 @@ def publish(folder: Path, inputs: dict) -> None:
     backtest._build_models_page(inputs, risk_free=RATES)
 
 
-def full_run(folder: Path) -> SimpleNamespace:
+def made_run(folder: Path, add: Callable[[Path], None] | None = None) -> SimpleNamespace:
     """
     Make one small full backtest, with one k saved as the live settings, and all its files.
 
     Args:
         folder (Path): An empty folder for it.
+        add (Callable[[Path], None] | None): As for train.
 
     Returns:
         SimpleNamespace: The folder, the run's inputs, its live settings, its
@@ -370,16 +383,30 @@ def full_run(folder: Path) -> SimpleNamespace:
     live = replace(config.live_settings(), tier_floors=False, origin="saved for the test")
     with pytest.MonkeyPatch.context() as patcher:
         point_at(patcher, folder)
-        trained = train(folder)
+        trained = train(folder, add)
         inputs, handed = simulate(live, trained, patcher)
         publish(folder, inputs)
-    # The models buy, and each buys something else, so a mix-up would show
-    bought = {kind: [trade.ticker_a for trade in point.trades]
-              for (kind, cap, choice), point in inputs["sweep"].models.cap_replays.items()
-              if (cap, choice) == (0.2, "no")}
-    assert all(bought.values()) and len(set(map(tuple, bought.values()))) == len(bought) == 4
     return SimpleNamespace(folder=folder, inputs=inputs, live=live, trained=trained,
                            handed=handed)
+
+
+def full_run(folder: Path) -> SimpleNamespace:
+    """
+    Make one small full backtest with the four pair models, and make sure each has something to show.
+
+    Args:
+        folder (Path): An empty folder for it.
+
+    Returns:
+        SimpleNamespace: As made_run.
+    """
+    made = made_run(folder)
+    # The models buy, and each buys something else, so a mix-up would show
+    bought = {kind: [trade.ticker_a for trade in point.trades]
+              for (kind, cap, choice), point in made.inputs["sweep"].models.cap_replays.items()
+              if (cap, choice) == (0.2, "no")}
+    assert all(bought.values()) and len(set(map(tuple, bought.values()))) == len(bought) == 4
+    return made
 
 
 def whole_run(folder: Path, live: config.LiveSettings | None, patcher: pytest.MonkeyPatch,
@@ -408,7 +435,9 @@ OTHER_PARAMS = {
     "random_forest": {"n_estimators": 3, "max_depth": 1, "min_samples_leaf": 200, "n_jobs": 1},
     "xgboost": {"n_estimators": 2, "max_depth": 1, "learning_rate": 0.05, "n_jobs": 1,
                 "tree_method": "hist"},
-    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "max_iter": 5},
+    "neural_network": {"hidden_layer_sizes": [2], "alpha": 10.0, "held_share": 0.15,
+                       "batch_rows": 100, "look_every": 10, "patience": 10,
+                       "least_gain": 0.0001, "most_passes": 5},
 }
 
 

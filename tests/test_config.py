@@ -487,6 +487,38 @@ class TestModelRowWeights:
         assert f"/{config.MODEL_WEIGHT_TEST_DIRNAME}/" in ignored
 
 
+class TestModelTuning:
+    """What each kind of model tries when it picks its settings, and how one is picked."""
+
+    def test_the_values_to_try_are_the_owner_s_table(self):
+        assert config.MODEL_TUNING_GRIDS == {
+            "logit": {"C": (0.00001, 0.0001, 0.001, 1.0)},
+            "random_forest": {},
+            "xgboost": {"n_estimators": (5, 25, 100, 300), "max_depth": (1, 2, 5),
+                        "min_child_weight": (1_500, 1)},
+            "neural_network": {"passes": (1, 3, 10, "event_stop")}}
+        # One entry for each kind. A kind's first setting changes slowest, and the order
+        # decides between two candidates that tie on the score and on how close they stay
+        assert list(config.MODEL_TUNING_GRIDS) == list(config.MODEL_KINDS)
+        assert list(config.MODEL_TUNING_GRIDS["xgboost"]) == [
+            "n_estimators", "max_depth", "min_child_weight"]
+        assert config.MODEL_TUNING_EVENT_STOP == "event_stop"
+
+    def test_the_network_s_stop_numbers_are_copied_not_tuned(self):
+        # It stops by the numbers it has with models sized to events. Of its settings
+        # only the penalty on large weights differs between the two
+        sized = config.MODEL_SIZED_PARAMS["neural_network"]
+        assert config.MODEL_PARAMS["neural_network"] == {
+            **{name: value for name, value in sized.items() if name != "penalty"}, "alpha": 1e-3}
+
+    def test_the_held_back_events_and_the_rule_that_picks(self):
+        assert config.MODEL_VALIDATION_SHARE == 0.20
+        assert config.MODEL_MIN_VALIDATION_EVENTS == 30
+        assert config.MODEL_TUNING_FOLDS == 5
+        assert config.MODEL_TUNING_RULES == ("best", "one_standard_error")
+        assert config.MODEL_TUNING_RULE == "best"
+
+
 class TestPairDataFile:
     """
     The pair database's file, its windows and quote age limit, and what git
@@ -5244,7 +5276,8 @@ class TestModelPin:
 
     @pytest.mark.parametrize("changes, words", [
         ({"kind": "lasso"}, "kind must be one of logit, random_forest, xgboost, "
-                            "neural_network, equal_average"),
+                            "neural_network, equal_average, contract_logit, "
+                            "contract_random_forest, contract_xgboost, contract_neural_network"),
         ({"kind": "XGBoost"}, "kind must be one of"),
         ({"digest": _PIN_DIGEST.upper()}, "digest must be 64 lower-case hex digits"),
         ({"digest": _PIN_DIGEST[:-1]}, "digest must be 64 lower-case hex digits"),
@@ -5272,6 +5305,27 @@ class TestModelPin:
                                        model=pin)
         config.save_live_defaults(settings, source="")
         assert config.read_saved_live_defaults().model == pin
+
+    def test_a_saved_single_contract_model_reads_back_when_no_run_trains_its_kind(self,
+                                                                                  monkeypatch):
+        # As with the average: config.py with its list of single-contract kinds emptied
+        # must still read a choice of one that was saved while the list held it
+        pin = make_model_pin("contract_neural_network")
+        config.save_live_defaults(dataclasses.replace(
+            config.live_settings(), **config.MODEL_FIXED_TOGGLES, model=pin), source="")
+        tree = ast.parse(pathlib.Path(config.__file__).read_text(encoding="utf-8"))
+        (listed,) = [node for node in tree.body if isinstance(node, ast.AnnAssign)
+                     and node.target.id == "MODEL_CONTRACT_KINDS"]
+        listed.value = ast.Tuple([], ast.Load())
+        spec = importlib.util.spec_from_file_location("_config_with_no_contract_kinds",
+                                                      config.__file__)
+        other = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, other)
+        exec(compile(ast.fix_missing_locations(tree), config.__file__, "exec"), vars(other))
+        assert other.MODEL_CONTRACT_KINDS == ()
+        monkeypatch.setattr(other, "LIVE_DEFAULTS_FILE", config.LIVE_DEFAULTS_FILE)
+        found = other.read_saved_live_defaults().model
+        assert other.model_pin_to_json(found) == config.model_pin_to_json(pin)
 
     @pytest.mark.parametrize("field", ["kind", "file", "digest"])
     def test_a_field_that_is_not_text_is_refused(self, field):

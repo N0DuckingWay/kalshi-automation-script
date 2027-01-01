@@ -1364,15 +1364,16 @@ class TestModelsPageRoute(_FramedPageRoutes):
         assert body.count(config.MODEL_PAGE_FILENAME) == 1
         assert _backtest("/models/?x=%3Cscript%3E").body == body
 
-    def test_the_note_names_the_four_kinds_of_model_config_names(self, checkout):
-        # The note types the four names by hand (the dashboard reads no model constant but
-        # the page's file name), so this is the one place they are held to config's: the
-        # kinds a training run trains, in config's order (their average is not one of them)
+    def test_the_note_names_the_eight_kinds_of_model_config_names(self, checkout):
+        # The note types the eight names by hand (the dashboard reads no model constant that
+        # holds them), so this is the one place they are held to config's: the kinds a
+        # training run trains, in config's order (the average is not one of them)
         (checkout / config.MODEL_PAGE_FILENAME).unlink()
         body = _backtest("/models/").body
-        names = [config.MODEL_NAMES[kind] for kind in config.MODEL_KINDS]
-        assert len(names) == 4
-        assert f"four kinds of model ({', '.join(names[:-1])} and {names[-1]})" in body
+        names = [config.MODEL_NAMES[kind] for kind in config.MODEL_FILE_KINDS
+                 if kind != config.MODEL_AVERAGE_KIND]
+        assert len(names) == 8
+        assert f"eight kinds of model ({', '.join(names[:-1])} and {names[-1]})" in body
 
 
 class TestModelsSettings:

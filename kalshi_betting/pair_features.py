@@ -9,7 +9,9 @@ Purpose:
     holds settled potential time-series pairs: one question at two deadlines,
     where the pair is YES on contract A, the one whose wording states the
     earlier deadline, and NO on contract B, the later one. It has one row for
-    each pair for each whole UTC hour both contracts were open.
+    each pair for each whole UTC hour both contracts were open. It also holds
+    single contracts, each with one row for each whole UTC hour at which it
+    had a quoted price.
 
     This module lists the columns of that hourly table (SNAPSHOT_COLUMNS),
     gives one plain meaning for every column of every table and view
@@ -23,19 +25,23 @@ Purpose:
 
     It also computes every one of those columns, as the one definition of
     each: leg_history turns one contract's candles (Kalshi's hourly or
-    one-minute price records) into arrays and trade_history its trades, pair_hours
-    lists the hours a pair has rows for, snapshot_columns works out every
-    hourly column for all of a pair's hours at once (LaterContract is the
-    same question at a later deadline, which one of them reads),
+    one-minute price records) into arrays and trade_history its trades,
+    contract_hours lists the hours of one contract and pair_hours those a pair
+    has rows for, contract_columns works out one contract's own hourly
+    columns (CONTRACT_COLUMNS) for many hours at once, and snapshot_columns
+    every hourly column of a pair: its two contracts' own, from
+    contract_columns, and the ones that compare the two (LaterContract is the
+    same question at a later deadline, which one of those reads),
     minutes_complete says whether a contract's one-minute prices cover an
-    hour, pair_columns
-    gives the pair facts, onehot_row the
-    one-hot values, contract_labels the Kalshi category and tags a contract
-    is filed under, pair_paid what the pair paid, stated_order which of two
-    stated deadlines comes first and deadline_end_ts the instant a stated
-    deadline ends. pair_db.write_pair_data builds the pair database with
-    them, model_live builds a live pair's row for a trained model with the
-    same functions, and the tests call them too.
+    hour, pair_columns gives the pair facts and contract_event_types one
+    contract's event types, onehot_row the one-hot values,
+    contract_labels the Kalshi category and tags a contract is filed under,
+    pair_paid what the pair paid, stated_order which of two stated deadlines
+    comes first and deadline_end_ts the instant a stated deadline ends.
+    pair_db.write_pair_data builds the pair database with them, model_live
+    builds a live pair's row for a trained model with the same functions, and
+    the tests call them too. contract_draw gives each hour of a contract a
+    fixed number, by which a share of all contracts' hours can be chosen.
 
 Dependencies:
     Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the windows
@@ -56,13 +62,16 @@ Dependencies:
     stated deadlines, same_event_ladder and SAME_DAY), numpy and the standard
     library. pair_db.py imports it for the column names, the list of columns
     a model may read and the one-hot name check, and its writer
-    (write_pair_data) for every column's computation and the filing rule
-    (contract_labels); model_lab.py imports
-    it for the column names (SNAPSHOT_COLUMNS, PAIR_INPUT_COLUMNS and
-    KEPT_AS_STORED_COLUMNS, those reshaping hands on unchanged), the
+    (write_pair_data) for every column's computation, one contract's event
+    types (contract_event_types) and the filing rule (contract_labels);
+    model_lab.py imports
+    it for the column names (SNAPSHOT_COLUMNS, PAIR_INPUT_COLUMNS,
+    CONTRACT_COLUMNS and EVENT_TYPE_COLUMNS, and KEPT_AS_STORED_COLUMNS and
+    CONTRACT_KEPT_AS_STORED_COLUMNS, those reshaping hands on unchanged), the
     list of columns a model may read, the one-hot name check and the moment
-    contract A's stated deadline ends (deadline_end_ts), for how much each
-    training row counts;
+    the stated deadline of contract A, or of a single contract, ends
+    (deadline_end_ts), for how much each training row counts and for which
+    single contracts are one event;
     model_live.py imports it to build a live pair's model row (every
     hourly column, the pair facts, the one-hot values and the filing
     rule, contract_labels), and to check a model file's columns;
@@ -70,16 +79,15 @@ Dependencies:
     import it too.
 
 Notes:
-    SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
-    imported, from config.PAIR_FEATURE_WINDOWS,
+    SNAPSHOT_COLUMNS, CONTRACT_COLUMNS and COLUMN_MEANINGS are built once,
+    when the module is imported, from config.PAIR_FEATURE_WINDOWS,
     config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW,
     config.PAIR_VOLATILITY_WINDOWS and config.PAIR_VOLATILITY_RATIOS: patching
-    the windows in a
-    test afterwards changes neither, and snapshot_columns refuses to run on
-    windows changed since import (a new name or a new length). A meaning
-    says what the column holds, including how it is measured, which is part
-    of what the column is; a change to either needs a new
-    config.PAIR_DATA_FORMAT.
+    the windows in a test afterwards changes none of them, and
+    snapshot_columns and contract_columns refuse to run on windows changed
+    since import (a new name or a new length). A meaning says what the column
+    holds, including how it is measured, which is part of what the column is;
+    a change to either needs a new config.PAIR_DATA_FORMAT.
     One-hot column names are checked here (checked_onehot_names) before
     anything uses them, including before pair_db builds any SQL from them.
     Nothing here imports the backtest, the depth model or the dashboards, so
@@ -87,6 +95,7 @@ Notes:
     number) in the arrays this module returns, which SQLite stores as empty
     (NULL).
 """
+import hashlib
 import math
 import numbers
 import re
@@ -107,10 +116,14 @@ _QUOTE_FIELDS = ("yes_ask", "yes_bid", "no_ask")
 # mid_spread_chg_1d, ...), in table order
 _MOVEMENT_MEASURES = ("a_mid", "b_mid", "mid_spread", "ask_spread", "bid_spread")
 
+# What kind of event a question is about and who decides it, each 0 or 1, in
+# table order (contract_event_types)
+EVENT_TYPE_COLUMNS: tuple[str, ...] = event_types.EVENT_TYPE_COLUMNS
+
 # The facts about a whole pair, from the pairs table, that a model may read:
 # whether it is one event's ladder, the days between its deadlines, and what
 # kind of event it is about and who decides it (each 0 or 1)
-PAIR_INPUT_COLUMNS = ("ladder", "gap_days", *event_types.EVENT_TYPE_COLUMNS)
+PAIR_INPUT_COLUMNS = ("ladder", "gap_days", *EVENT_TYPE_COLUMNS)
 
 # The hourly columns read from contracts' trades: each contract's net buying,
 # then contract B's less contract A's
@@ -138,6 +151,11 @@ VOLATILITY_RATIO_COLUMNS = tuple(f"{name}_volatility_pct_{shorter}_of_{longer}"
 # reshaped (config.MODEL_RESHAPED_INPUTS): each is one fact, and none is ever huge
 KEPT_AS_STORED_COLUMNS = (*TRADE_COLUMNS, NEIGHBOUR_COLUMN, *VOLATILITY_COLUMNS,
                           *VOLATILITY_RATIO_COLUMNS, *event_types.EVENT_TYPE_COLUMNS)
+# Those of them that are facts about contract A, without their a_: what a
+# single-contract model reads as stored for the one contract it forecasts, where
+# each has an own_ in front (model_wrappers.OWN_PREFIX)
+CONTRACT_KEPT_AS_STORED_COLUMNS = tuple(
+    name.removeprefix("a_") for name in KEPT_AS_STORED_COLUMNS if name.startswith("a_"))
 
 # The shape every one-hot column name takes: lower-case letters, digits and
 # underscores, starting with a letter. It keeps a name safe to put in SQL
@@ -219,7 +237,8 @@ def _snapshot_columns() -> tuple[str, ...]:
 # net buying is added up and volatility is measured and compared over, as config.py
 # gives them when this module is imported:
 # SNAPSHOT_COLUMNS' names and COLUMN_MEANINGS' window lengths are built from
-# them, so snapshot_columns refuses to run once config's windows differ
+# them, so no column is worked out once config's windows differ
+# (_refuse_changed_windows)
 _IMPORT_WINDOWS: tuple[tuple[str, int], ...] = tuple(config.PAIR_FEATURE_WINDOWS)
 _IMPORT_VOLUME_DIFF_WINDOWS: tuple[str, ...] = tuple(config.PAIR_VOLUME_DIFF_WINDOWS)
 _IMPORT_NET_BUYING_WINDOW: str = config.PAIR_NET_BUYING_WINDOW
@@ -230,6 +249,13 @@ _IMPORT_VOLATILITY_RATIOS: tuple[tuple[str, str], ...] = tuple(config.PAIR_VOLAT
 # hour), in table order. Every one is a REAL, a number that may be missing,
 # except buyable, a 0 or 1 that is always there
 SNAPSHOT_COLUMNS: tuple[str, ...] = _snapshot_columns()
+
+# The hourly columns one contract has on its own ("yes_ask", "width", ...), in
+# the same order: every one is in SNAPSHOT_COLUMNS twice, as a_ for contract A
+# and b_ for contract B, and is worked out from that contract alone
+# (contract_columns)
+CONTRACT_COLUMNS: tuple[str, ...] = tuple(
+    name[2:] for name in SNAPSHOT_COLUMNS if name.startswith("a_"))
 
 
 def _window_words(seconds: int) -> str:
@@ -254,10 +280,91 @@ def _window_words(seconds: int) -> str:
     return f"{seconds} seconds"
 
 
+def _leg_words(leg: str) -> str:
+    """
+    Say which contract of a pair a column is about, for the meanings.
+
+    Args:
+        leg (str): "a" for contract A (the earlier stated deadline) or "b"
+            for contract B (the later one).
+
+    Returns:
+        str: e.g. "contract A (the earlier stated deadline)".
+    """
+    name = "A" if leg == "a" else "B"
+    which = "the earlier" if leg == "a" else "the later"
+    return f"contract {name} ({which} stated deadline)"
+
+
+def _quote_meanings(who: str) -> dict[str, str]:
+    """
+    Give the meanings of one contract's quotes, their age, width and open
+    interest, and its hours to its deadline, each under its column's name with
+    no a_ or b_ before it. _leg_meanings words a pair's two contracts with them
+    and _single_contract_meanings a contract on its own.
+
+    Args:
+        who (str): What the meanings call the contract: a pair's contract
+            (_leg_words) or "the market".
+
+    Returns:
+        dict[str, str]: Column name to meaning.
+    """
+    ceiling = f"${config.CANDLE_NO_ASK_CEILING:.2f}"
+    low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
+    carry = config.PAIR_FEATURE_MAX_CARRY_HOURS
+    return {
+        "yes_ask": (
+            f"The best YES ask of {who} at this hour, in dollars per contract "
+            "(0.45 is 45 cents): the price to buy YES, from its latest hourly "
+            "candle (Kalshi's hourly price record) that ended at or before this "
+            "hour, the one candle all its quotes and its open interest at this "
+            "hour come from. Empty (NULL) when the contract has no quote at this "
+            "hour, or when that candle's YES ask is missing or is not a price "
+            "above $0 and below $1 (an ask of $1 means nobody sells YES)."),
+        "yes_bid": (
+            f"The best YES bid of {who} at this hour, in dollars per contract, "
+            "from the same candle's own bid, so a real bid of 1 cent is kept. "
+            "Empty (NULL) when nobody bids YES (the candle's bid is $0), when "
+            "the candle's bid is missing or is not a price above $0 and below "
+            "$1, or when the contract has no quote at this hour."),
+        "no_ask": (
+            f"The NO ask of {who} at this hour, in dollars per contract, exactly "
+            "as the backtest reads it from the same candle: 1 minus the YES bid, "
+            f"held to at least {low} and at most {ceiling}, and {ceiling} when "
+            "nobody bids YES. Empty (NULL) when the contract has no quote at this "
+            f"hour, or when the candle's NO ask is missing or outside {low} to "
+            f"{high} (the candle fetch always stores one inside)."),
+        "quote_age_h": (
+            f"Hours from the end of the latest candle of {who} at or before this "
+            "hour to this hour: how old its quotes are. Empty (NULL) when it has "
+            f"no candle at or before this hour. A candle more than {carry} hours "
+            f"({_window_words(carry * _SECONDS_PER_HOUR)}) old counts as missing: "
+            "the contract then has no quote at this hour, so its quotes, its "
+            "open interest and everything built from them are empty (NULL), "
+            "while this column still holds the candle's age."),
+        "width": (
+            f"How wide the book of {who} is at this hour: its YES ask minus its "
+            "YES bid, in dollars. Empty (NULL) when either is missing, as when "
+            "nobody bids YES."),
+        "open_interest": (
+            f"How many contracts of {who} were held open at the end of the "
+            "candle its quotes at this hour come from. Empty (NULL) when the "
+            "contract has no quote at this hour, or the candle does not give a "
+            "number of at least 0."),
+        "hours_to_deadline": (
+            f"Hours from this hour to the end of the deadline the wording of {who} "
+            "states: 00:00 UTC on the day after the last day the deadline "
+            "includes. Read from the wording, never from the market's recorded "
+            "close, which can give the outcome away. Below 0 once that moment "
+            "has passed."),
+    }
+
+
 def _leg_meanings(leg: str) -> dict[str, str]:
     """
-    Give the meanings of one contract's columns: its quotes, age, width,
-    open interest, time to deadline, resolution and the views' text columns.
+    Give the meanings of one contract of a pair: its quotes, age, width, open
+    interest, time to deadline, resolution and the views' text columns.
 
     Args:
         leg (str): "a" for contract A (the earlier stated deadline) or "b"
@@ -266,57 +373,9 @@ def _leg_meanings(leg: str) -> dict[str, str]:
     Returns:
         dict[str, str]: Column name to meaning, for that contract's columns.
     """
-    name = "A" if leg == "a" else "B"
-    which = "the earlier" if leg == "a" else "the later"
-    who = f"contract {name} ({which} stated deadline)"
-    ceiling = f"${config.CANDLE_NO_ASK_CEILING:.2f}"
-    low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
-    carry = config.PAIR_FEATURE_MAX_CARRY_HOURS
-    return {
-        f"{leg}_yes_ask": (
-            f"The best YES ask of {who} at this hour, in dollars per contract "
-            "(0.45 is 45 cents): the price to buy YES, from its latest hourly "
-            "candle (Kalshi's hourly price record) that ended at or before this "
-            "hour, the one candle all its quotes and its open interest at this "
-            "hour come from. Empty (NULL) when the contract has no quote at this "
-            "hour, or when that candle's YES ask is missing or is not a price "
-            "above $0 and below $1 (an ask of $1 means nobody sells YES)."),
-        f"{leg}_yes_bid": (
-            f"The best YES bid of {who} at this hour, in dollars per contract, "
-            "from the same candle's own bid, so a real bid of 1 cent is kept. "
-            "Empty (NULL) when nobody bids YES (the candle's bid is $0), when "
-            "the candle's bid is missing or is not a price above $0 and below "
-            "$1, or when the contract has no quote at this hour."),
-        f"{leg}_no_ask": (
-            f"The NO ask of {who} at this hour, in dollars per contract, exactly "
-            "as the backtest reads it from the same candle: 1 minus the YES bid, "
-            f"held to at least {low} and at most {ceiling}, and {ceiling} when "
-            "nobody bids YES. Empty (NULL) when the contract has no quote at this "
-            f"hour, or when the candle's NO ask is missing or outside {low} to "
-            f"{high} (the candle fetch always stores one inside)."),
-        f"{leg}_quote_age_h": (
-            f"Hours from the end of the latest candle of {who} at or before this "
-            "hour to this hour: how old its quotes are. Empty (NULL) when it has "
-            f"no candle at or before this hour. A candle more than {carry} hours "
-            f"({_window_words(carry * _SECONDS_PER_HOUR)}) old counts as missing: "
-            "the contract then has no quote at this hour, so its quotes, its "
-            "open interest and everything built from them are empty (NULL), "
-            "while this column still holds the candle's age."),
-        f"{leg}_width": (
-            f"How wide the book of {who} is at this hour: its YES ask minus its "
-            "YES bid, in dollars. Empty (NULL) when either is missing, as when "
-            "nobody bids YES."),
-        f"{leg}_open_interest": (
-            f"How many contracts of {who} were held open at the end of the "
-            "candle its quotes at this hour come from. Empty (NULL) when the "
-            "contract has no quote at this hour, or the candle does not give a "
-            "number of at least 0."),
-        f"{leg}_hours_to_deadline": (
-            f"Hours from this hour to the end of the deadline the wording of {who} "
-            "states: 00:00 UTC on the day after the last day the deadline "
-            "includes. Read from the wording, never from the market's recorded "
-            "close, which can give the outcome away. Below 0 once that moment "
-            "has passed."),
+    who = _leg_words(leg)
+    meanings = {f"{leg}_{name}": text for name, text in _quote_meanings(who).items()}
+    meanings.update({
         f"{leg}_resolved_yes": f"1 when {who} settled YES, 0 when it settled NO.",
         f"{leg}_title": f"The title of {who} on Kalshi: the question it asks.",
         f"{leg}_category": (
@@ -325,12 +384,82 @@ def _leg_meanings(leg: str) -> dict[str, str]:
         f"{leg}_tags": (
             f"The Kalshi tags of the series of {who}, as a JSON list of tag "
             "names; an empty list when it has none."),
-    }
+    })
+    return meanings
+
+
+def _earlier_words(words: str) -> str:
+    """
+    Say a window's length as the time before an hour, for the meanings.
+
+    Args:
+        words (str): The window's length in words (_window_words).
+
+    Returns:
+        str: "one hour" or "one day" for one of either, else the words as they are.
+    """
+    return f"one {words}" if " " not in words else words
+
+
+def _moved_words(seconds: int) -> str:
+    """
+    Say how a movement column reads its window: what is taken from what, how
+    each value is read and when the column is empty.
+
+    Args:
+        seconds (int): The window's length in seconds.
+
+    Returns:
+        str: The end of a movement's meaning, from "over the last".
+    """
+    words = _window_words(seconds)
+    carry = config.PAIR_FEATURE_MAX_CARRY_HOURS
+    return (f"over the last {words}: its value at this hour minus its value "
+            f"{_earlier_words(words)} earlier, in dollars, each read by the same rules at its "
+            "own moment (from the latest candles at or before that moment, "
+            f"none more than {carry} hours old). Empty (NULL) when either "
+            "value is missing.")
+
+
+def _mid_chg_meaning(who: str, seconds: int) -> str:
+    """
+    Give the meaning of one contract's mid movement over one window.
+
+    Args:
+        who (str): What the meanings call the contract.
+        seconds (int): The window's length in seconds.
+
+    Returns:
+        str: The meaning.
+    """
+    return (f"How much the mid of {who}, halfway between its YES bid and YES ask, "
+            f"moved {_moved_words(seconds)}")
+
+
+def _volume_meaning(who: str, seconds: int) -> str:
+    """
+    Give the meaning of one contract's volume over one window.
+
+    Args:
+        who (str): What the meanings call the contract.
+        seconds (int): The window's length in seconds.
+
+    Returns:
+        str: The meaning.
+    """
+    words = _window_words(seconds)
+    return (f"How many contracts of {who} traded over the last "
+            f"{words}: the sum of the volumes of its hourly candles that ended "
+            f"after the moment {_earlier_words(words)} earlier and up to and including this "
+            "hour, skipping a candle whose volume is missing or not a finite "
+            "number. 0 when it has earlier candles but none in the window; "
+            "empty (NULL) when it has no candle at or before this hour, or when "
+            "candles ended in the window but every one of them was skipped.")
 
 
 def _window_meanings(suffix: str, seconds: int) -> dict[str, str]:
     """
-    Give the meanings of the movement and volume columns of one window.
+    Give the meanings of a pair's movement and volume columns of one window.
 
     Args:
         suffix (str): The window's column-name suffix ("1h", "1d", ...).
@@ -339,35 +468,16 @@ def _window_meanings(suffix: str, seconds: int) -> dict[str, str]:
     Returns:
         dict[str, str]: Column name to meaning, for that window's columns.
     """
-    words = _window_words(seconds)
-    earlier = f"one {words}" if " " not in words else words
-    carry = config.PAIR_FEATURE_MAX_CARRY_HOURS
-    moved = (f"over the last {words}: its value at this hour minus its value "
-             f"{earlier} earlier, in dollars, each read by the same rules at its "
-             "own moment (from the latest candles at or before that moment, "
-             f"none more than {carry} hours old). Empty (NULL) when either "
-             "value is missing.")
+    moved = _moved_words(seconds)
     meanings = {
-        f"a_mid_chg_{suffix}": (
-            "How much the mid of contract A (the earlier stated deadline), "
-            f"halfway between its YES bid and YES ask, moved {moved}"),
-        f"b_mid_chg_{suffix}": (
-            "How much the mid of contract B (the later stated deadline), "
-            f"halfway between its YES bid and YES ask, moved {moved}"),
+        f"a_mid_chg_{suffix}": _mid_chg_meaning(_leg_words("a"), seconds),
+        f"b_mid_chg_{suffix}": _mid_chg_meaning(_leg_words("b"), seconds),
         f"mid_spread_chg_{suffix}": f"How much mid_spread moved {moved}",
         f"ask_spread_chg_{suffix}": f"How much ask_spread moved {moved}",
         f"bid_spread_chg_{suffix}": f"How much bid_spread moved {moved}",
     }
-    for leg, name in (("a", "A (the earlier stated deadline)"),
-                      ("b", "B (the later stated deadline)")):
-        meanings[f"{leg}_volume_{suffix}"] = (
-            f"How many contracts of contract {name} traded over the last "
-            f"{words}: the sum of the volumes of its hourly candles that ended "
-            f"after the moment {earlier} earlier and up to and including this "
-            "hour, skipping a candle whose volume is missing or not a finite "
-            "number. 0 when it has earlier candles but none in the window; "
-            "empty (NULL) when it has no candle at or before this hour, or when "
-            "candles ended in the window but every one of them was skipped.")
+    for leg in ("a", "b"):
+        meanings[f"{leg}_volume_{suffix}"] = _volume_meaning(_leg_words(leg), seconds)
     return meanings
 
 
@@ -404,6 +514,28 @@ def _difference_meanings() -> dict[str, str]:
     return meanings
 
 
+def _net_buying_meaning(who: str) -> str:
+    """
+    Give the meaning of one contract's net buying column.
+
+    Args:
+        who (str): What the meanings call the contract.
+
+    Returns:
+        str: The meaning.
+    """
+    words = _window_words(dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW])
+    fewest = config.PAIR_NET_BUYING_MIN_TRADES
+    return (
+        f"Which side of {who} was being bought "
+        f"over the last {words}: the contracts traded by someone who paid the asking "
+        "price for YES, minus those traded by someone who paid it for NO, divided by "
+        "the two together. 1 when every such trade bought YES, -1 when every one "
+        "bought NO, 0 when they were equal. Read from the contract's own trades up to "
+        "and including this hour, each counted by its size. Empty (NULL) when it had "
+        f"fewer than {fewest} trades in that time, or its trades are not known in full.")
+
+
 def _trade_and_neighbour_meanings() -> dict[str, str]:
     """
     Give the meanings of the net buying columns and of the gap against the neighbours' pace.
@@ -412,20 +544,10 @@ def _trade_and_neighbour_meanings() -> dict[str, str]:
         dict[str, str]: Column name to meaning, for TRADE_COLUMNS and
             NEIGHBOUR_COLUMN.
     """
-    words = _window_words(dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW])
-    fewest = config.PAIR_NET_BUYING_MIN_TRADES
     low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
     column_a, column_b, column_diff = TRADE_COLUMNS
-    meanings = {
-        column: (
-            f"Which side of contract {name} ({which} stated deadline) was being bought "
-            f"over the last {words}: the contracts traded by someone who paid the asking "
-            "price for YES, minus those traded by someone who paid it for NO, divided by "
-            "the two together. 1 when every such trade bought YES, -1 when every one "
-            "bought NO, 0 when they were equal. Read from the contract's own trades up to "
-            "and including this hour, each counted by its size. Empty (NULL) when it had "
-            f"fewer than {fewest} trades in that time, or its trades are not known in full.")
-        for column, name, which in ((column_a, "A", "the earlier"), (column_b, "B", "the later"))}
+    meanings = {column_a: _net_buying_meaning(_leg_words("a")),
+                column_b: _net_buying_meaning(_leg_words("b"))}
     meanings[column_diff] = (
         f"{column_b} minus {column_a}: above 0 when buyers leaned toward YES more on contract "
         "B than on contract A, from -2 to 2. Empty (NULL) when either is.")
@@ -448,50 +570,133 @@ def _trade_and_neighbour_meanings() -> dict[str, str]:
     return meanings
 
 
+def _volatility_meaning(what: str, suffix: str) -> str:
+    """
+    Give the meaning of one volatility column: a price or gap over one window.
+
+    Args:
+        what (str): What moved, such as "the price of the market".
+        suffix (str): The window's column-name suffix.
+
+    Returns:
+        str: The meaning.
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    cent = f"${config.PAIR_FEATURE_QUOTE_RANGE[0]:.2f}"
+    return (
+        f"How much {what} jumped from one minute to the next over the last "
+        f"{_window_words(lengths[suffix])}, in dollars: the standard deviation of its "
+        "one-minute moves. 0 when every move counted was the same, as when the price stood "
+        "still. A price is halfway between the YES ask and 1 minus the NO ask Kalshi's price "
+        f"record stores, as in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, "
+        "and an offer that appears, goes or shifts counts as a move even when nobody "
+        "trades. In a contract few people trade that can be most of it. A minute in which "
+        "nobody offers YES has no price, so a move into it, out of it or across it is not "
+        "counted. Kalshi makes a one-minute record only for a minute in which something "
+        "changed, so a minute without one keeps the last price, for up to "
+        f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours, and each hour starts at the price of "
+        "the hourly record before it. The moves of an hour whose one-minute records do not "
+        "end at the price its hourly record gives, or that has an hourly record and no "
+        "one-minute one, are not known, because some are missing. "
+        f"Empty (NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
+        "moves are known, as when the contract was listed only lately, and when a contract's "
+        "one-minute records could not be read.")
+
+
+def _volatility_ratio_meaning(what: str, prefix: str, shorter: str, longer: str) -> str:
+    """
+    Give the meaning of one volatility percent column: a price's or gap's
+    volatility over a shorter window in percent of that over a longer one.
+
+    Args:
+        what (str): What moved.
+        prefix (str): What its column names begin with: "a_", "b_", "spread_",
+            or "" for a contract on its own.
+        shorter (str): The shorter window's suffix.
+        longer (str): The longer window's suffix.
+
+    Returns:
+        str: The meaning.
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    return (
+        f"How much {what} jumped lately next to how much it usually does, in percent: "
+        f"100 times {prefix}volatility_{shorter} divided by {prefix}volatility_{longer}. 100 "
+        f"means its usual one-minute move was as big in the last "
+        f"{_window_words(lengths[shorter])} as over the last {_window_words(lengths[longer])}; "
+        "above 100, bigger; 0, no jumps in the shorter time. Empty (NULL) when either figure "
+        f"is, and when {prefix}volatility_{longer} is 0, as when the price stood still all "
+        "that time, because there is then nothing to compare with.")
+
+
 def _volatility_meanings() -> dict[str, str]:
     """
-    Give the meanings of the volatility columns.
+    Give the meanings of a pair's volatility columns.
 
     Returns:
         dict[str, str]: Column name to meaning, for VOLATILITY_COLUMNS, then
             for VOLATILITY_RATIO_COLUMNS.
     """
-    lengths = dict(config.PAIR_FEATURE_WINDOWS)
-    cent = f"${config.PAIR_FEATURE_QUOTE_RANGE[0]:.2f}"
     measured = {
-        "a": "the price of contract A (the earlier stated deadline)",
-        "b": "the price of contract B (the later stated deadline)",
+        "a": f"the price of {_leg_words('a')}",
+        "b": f"the price of {_leg_words('b')}",
         "spread": "the gap between the two contracts' prices (contract B's minus contract A's)"}
     meanings = {
-        f"{name}_volatility_{suffix}": (
-            f"How much {what} jumped from one minute to the next over the last "
-            f"{_window_words(lengths[suffix])}, in dollars: the standard deviation of its "
-            "one-minute moves. 0 when every move counted was the same, as when the price stood "
-            "still. A price is halfway between the YES ask and 1 minus the NO ask Kalshi's price "
-            f"record stores, as in gate_mid_spread, so nobody bidding YES counts as a bid of {cent}, "
-            "and an offer that appears, goes or shifts counts as a move even when nobody "
-            "trades. In a contract few people trade that can be most of it. A minute in which "
-            "nobody offers YES has no price, so a move into it, out of it or across it is not "
-            "counted. Kalshi makes a one-minute record only for a minute in which something "
-            "changed, so a minute without one keeps the last price, for up to "
-            f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours, and each hour starts at the price of "
-            "the hourly record before it. The moves of an hour whose one-minute records do not "
-            "end at the price its hourly record gives, or that has an hourly record and no "
-            "one-minute one, are not known, because some are missing. "
-            f"Empty (NULL) when fewer than {config.PAIR_VOLATILITY_MIN_SHARE:.0%} of the window's "
-            "moves are known, as when the contract was listed only lately, and when a contract's "
-            "one-minute records could not be read.")
+        f"{name}_volatility_{suffix}": _volatility_meaning(what, suffix)
         for name, what in measured.items() for suffix in config.PAIR_VOLATILITY_WINDOWS}
     meanings.update({
-        f"{name}_volatility_pct_{shorter}_of_{longer}": (
-            f"How much {what} jumped lately next to how much it usually does, in percent: "
-            f"100 times {name}_volatility_{shorter} divided by {name}_volatility_{longer}. 100 "
-            f"means its usual one-minute move was as big in the last "
-            f"{_window_words(lengths[shorter])} as over the last {_window_words(lengths[longer])}; "
-            "above 100, bigger; 0, no jumps in the shorter time. Empty (NULL) when either figure "
-            f"is, and when {name}_volatility_{longer} is 0, as when the price stood still all "
-            "that time, because there is then nothing to compare with.")
+        f"{name}_volatility_pct_{shorter}_of_{longer}":
+            _volatility_ratio_meaning(what, f"{name}_", shorter, longer)
         for name, what in measured.items() for shorter, longer in config.PAIR_VOLATILITY_RATIOS})
+    return meanings
+
+
+def _single_contract_meanings() -> dict[str, str]:
+    """
+    Give the meanings of the columns only the single contracts' two tables
+    have: their own facts, then one contract's hourly columns
+    (CONTRACT_COLUMNS), worded by the functions that word the a_ and b_ columns.
+
+    Returns:
+        dict[str, str]: Column name to meaning.
+    """
+    who = "the market"
+    low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
+    meanings = {
+        "contract_id": (
+            "The contract's number in the single_contracts table, counting from 1 in the "
+            "order of the tickers. It links the contract to its hourly rows in the "
+            "contract_hours table. Never a model input."),
+        "question": (
+            "The question the contract asks, with its dates taken out, in the form two "
+            "listings of one question share. Never a model input."),
+        "first_quoted_ts": (
+            "The first hour the contract has a row in the contract_hours table, in Unix "
+            "seconds (UTC). Empty (NULL) when it has none. Never a model input: like "
+            "quoted_hours, it describes the contract's whole life, which can depend on the "
+            "outcome."),
+        "quoted_hours": (
+            "How many hourly rows the contract has in the contract_hours table: the hours "
+            f"at which it had a quoted price (a YES ask from {low} to {high} and a NO ask, "
+            "the two together not below $1). Never a model input: a contract whose event "
+            "happens early closes early and has fewer."),
+        "draw": (
+            "A number from 0 up to 1 fixed for the contract and the hour, worked out from "
+            "its ticker and the hour by a set formula (the BLAKE2b hash). Keeping the rows "
+            "whose draw is below a share chooses that share of all contracts' hours, the "
+            "same ones every time. Never a model input."),
+    }
+    meanings.update(_quote_meanings(who))
+    for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
+        meanings[f"mid_chg_{suffix}"] = _mid_chg_meaning(who, seconds)
+        meanings[f"volume_{suffix}"] = _volume_meaning(who, seconds)
+    meanings[f"net_buying_{config.PAIR_NET_BUYING_WINDOW}"] = _net_buying_meaning(who)
+    what = f"the price of {who}"
+    for suffix in config.PAIR_VOLATILITY_WINDOWS:
+        meanings[f"volatility_{suffix}"] = _volatility_meaning(what, suffix)
+    for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
+        meanings[f"volatility_pct_{shorter}_of_{longer}"] = _volatility_ratio_meaning(
+            what, "", shorter, longer)
     return meanings
 
 
@@ -542,8 +747,10 @@ def _column_meanings() -> dict[str, str]:
             "The deadline the contract's wording states, as an ISO date "
             "(YYYY-MM-DD): the last day it includes, read from its wording (its "
             "event title, title and outcome label)."),
-        "open_ts": ("When the contract's market opened, in Unix seconds (UTC). "
-                    "For reference only: never a model input."),
+        "open_ts": (
+            "When the contract's market opened, in Unix seconds (UTC). For a "
+            "contract stored on its own, training uses it to tell which contracts "
+            "are one event. Never a model input."),
         "close_ts": (
             "When the contract's market closed, in Unix seconds (UTC). A \"by "
             "<date>\" market closes early once its event happens, so this can "
@@ -605,11 +812,14 @@ def _column_meanings() -> dict[str, str]:
             "has fewer."),
         # The snapshots table: one row per pair per hour
         "ts": (
-            "The whole UTC hour the row describes, in Unix seconds. Every value "
-            "in the row is read from candles (Kalshi's hourly price records) at "
-            "or before this hour. A pair's rows run from the first whole hour by "
-            "which both contracts have a candle and stop before the first of the "
-            "two contracts' recorded closes and settlement times."),
+            "The whole UTC hour the row describes, in Unix seconds. Nothing in the "
+            "row reads a candle (Kalshi's price record of an hour or a minute) "
+            "that ended, or a trade made, after this hour. A pair's rows run from "
+            "the first whole hour by which both contracts have a candle and stop "
+            "before the first of the two contracts' recorded closes and settlement "
+            "times. A row of the contract_hours table is one contract's hour at "
+            "which it has a quoted price, from its first candle up to the first of "
+            "its recorded close and settlement time."),
         "ask_spread": (
             "Contract B's YES ask minus contract A's, in dollars: the gap the "
             "bot's entry rule reads. Empty (NULL) when either YES ask is "
@@ -668,6 +878,7 @@ def _column_meanings() -> dict[str, str]:
     meanings.update(_difference_meanings())
     meanings.update(_trade_and_neighbour_meanings())
     meanings.update(_volatility_meanings())
+    meanings.update(_single_contract_meanings())
     meanings.update(event_types.EVENT_TYPE_MEANINGS)
     return meanings
 
@@ -752,7 +963,7 @@ def model_input_columns(onehot_names: Iterable[str]) -> tuple[str, ...]:
 class LegHistory:
     """
     One contract's hourly candles, or its one-minute candles, as arrays, ready
-    for pair_hours and snapshot_columns.
+    for contract_hours, contract_columns, pair_hours and snapshot_columns.
 
     Each array has one entry per candle, oldest first, and no two candles
     share an end time. A value a candle does not give, or gives in a form
@@ -978,7 +1189,8 @@ def leg_history(candles: Iterable[Mapping]) -> LegHistory:
 @dataclass(frozen=True, eq=False)
 class TradeHistory:
     """
-    One contract's trades as arrays, oldest first, ready for snapshot_columns.
+    One contract's trades as arrays, oldest first, ready for contract_columns
+    and snapshot_columns.
 
     trade_history builds it. The contracts traded are held as whole
     hundredths, the smallest size Kalshi trades, so adding them up is exact
@@ -1092,7 +1304,7 @@ def deadline_end_ts(deadline: date) -> int:
 
     A contract's stated deadline is the last calendar day its wording
     includes ("by Mar 14, 2025" includes Mar 14). Each contract's hours to
-    deadline (snapshot_columns) are measured to this moment, and this one
+    deadline (contract_columns) are measured to this moment, and this one
     helper is the only place it is worked out, so every reader measures to
     the same moment: the pair database's writer and the live model row
     (model_live.build_row) alike. It is a fixed UTC moment, so a daylight-saving change
@@ -1185,18 +1397,98 @@ def pair_columns(deadline_a: date, deadline_b: date, *, same_event: bool,
     if not isinstance(same_event, bool):
         raise ValueError(f"same_event must be True or False, not {same_event!r}")
     return {"ladder": int(same_event), "gap_days": (deadline_b - deadline_a).days,
-            # What kind of event the question is about and who decides it, by
-            # fixed rules on its words
-            **event_types.event_type_columns(event_title, title)}
+            **contract_event_types(event_title, title)}
+
+
+def contract_event_types(event_title: str | None, title: str | None) -> dict[str, int]:
+    """
+    Say what kind of event one contract's question is about and who decides it.
+
+    The one definition of the event type columns: pair_columns gives a pair's,
+    from contract A's titles, and pair_db's writer a single contract's, from
+    its own.
+
+    Args:
+        event_title (str | None): The contract's event title on Kalshi; None
+            when it has none.
+        title (str | None): The contract's own title.
+
+    Returns:
+        dict[str, int]: Every name of EVENT_TYPE_COLUMNS, in order, each 0 or 1.
+
+    Raises:
+        ValueError: If a title is neither text nor None.
+    """
+    # Fixed rules on the words of Kalshi's titles
+    return event_types.event_type_columns(event_title, title)
+
+
+def contract_hours(leg: LegHistory, *, end_ts: int) -> np.ndarray:
+    """
+    Every whole UTC hour from the contract's first candle up to, not including, end_ts.
+
+    The first is the first whole hour (a multiple of 3,600 seconds) at or
+    after the end of that candle. An hour at which the contract has no price
+    is listed too.
+
+    Args:
+        leg (LegHistory): The contract's candles.
+        end_ts (int): Unix seconds; the caller passes a moment no later than
+            the contract's recorded close and settlement time, so nothing is
+            read from the moment its market closed or settled onward.
+            pair_hours passes its pair's end, which comes sooner when the
+            other contract closed or settled first.
+
+    Returns:
+        np.ndarray: The hours, in Unix seconds, ascending, as 64-bit whole
+            numbers; empty when the contract has no candle or no whole hour
+            falls before end_ts.
+
+    Raises:
+        ValueError: If end_ts is not a whole number.
+    """
+    if not _whole_number(end_ts):
+        raise ValueError(f"end_ts must be a whole number of seconds, not {end_ts!r}")
+    if leg.ts.size == 0:
+        return np.empty(0, dtype=np.int64)
+    # Rounded up to a whole hour
+    first = -(-int(leg.ts[0]) // _SECONDS_PER_HOUR) * _SECONDS_PER_HOUR
+    return np.arange(first, int(end_ts), _SECONDS_PER_HOUR, dtype=np.int64)
+
+
+def contract_draw(ticker: str, ts: int) -> float:
+    """
+    One contract-hour's fixed draw, 0 up to 1: BLAKE2b of "<ticker>\\0<hour>", as
+    model_lab.row_draw.
+
+    A share of all contracts' hours can be chosen by keeping those whose draw
+    is below the share. The draw depends only on the contract and the hour, so
+    the same hours are chosen every time, and a contract gives hours in
+    proportion to how many it has. model_lab.row_draw is the same rule for the
+    hours of a pair. The draw is the 8-byte BLAKE2b hash of that text (UTF-8,
+    the hour as whole Unix seconds), read as a big-endian whole number and
+    divided by 2^64. BLAKE2b gives another hash for each length it is asked
+    for, so these are not the first 8 bytes of its usual 64.
+
+    Args:
+        ticker (str): The contract's Kalshi ticker.
+        ts (int): The hour, in whole Unix seconds (UTC).
+
+    Returns:
+        float: The draw, from 0 up to 1.
+    """
+    digest = hashlib.blake2b(f"{ticker}\x00{int(ts)}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "big") / 2 ** 64
 
 
 def pair_hours(a: LegHistory, b: LegHistory, *, end_ts: int) -> np.ndarray:
     """
-    List the hours a pair has rows for.
+    List the hours a pair has rows for: the hours of contract_hours that its
+    two contracts share.
 
-    Every whole UTC hour (a multiple of 3,600 seconds) from the first whole
-    hour at or after the moment both contracts have a candle (the later of
-    the two first candles' end times), up to but not including end_ts.
+    Every whole UTC hour from the first whole hour at or after the moment
+    both contracts have a candle (the later of the two first candles' end
+    times), up to but not including end_ts.
 
     Args:
         a (LegHistory): Contract A's candles.
@@ -1214,14 +1506,9 @@ def pair_hours(a: LegHistory, b: LegHistory, *, end_ts: int) -> np.ndarray:
     Raises:
         ValueError: If end_ts is not a whole number.
     """
-    if not _whole_number(end_ts):
-        raise ValueError(f"end_ts must be a whole number of seconds, not {end_ts!r}")
-    if a.ts.size == 0 or b.ts.size == 0:
-        return np.empty(0, dtype=np.int64)
-    both = int(max(a.ts[0], b.ts[0]))
-    # Rounded up to a whole hour
-    first = -(-both // _SECONDS_PER_HOUR) * _SECONDS_PER_HOUR
-    return np.arange(first, int(end_ts), _SECONDS_PER_HOUR, dtype=np.int64)
+    # Both contracts' lists stop at end_ts, so the shorter one is the one that
+    # starts later, or the empty one of a contract with no candle
+    return min(contract_hours(a, end_ts=end_ts), contract_hours(b, end_ts=end_ts), key=len)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1656,10 +1943,66 @@ def _minute_prices(hourly: LegHistory, minutes: LegHistory | None, ends: np.ndar
     return np.where(minutes_complete(hourly, minutes, ends)[:, None], prices, np.nan)
 
 
-def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
-                  minutes_b: LegHistory | None, moments: np.ndarray) -> dict[str, np.ndarray]:
+@dataclass(frozen=True, eq=False)
+class _MinuteRun:
     """
-    Work out every volatility column of a pair at many moments.
+    A price at every minute of many hours that follow one another, and which
+    of the moments asked for are read from it.
+
+    Attributes:
+        at (np.ndarray): The places of those moments among all the ones
+            asked for.
+        places (np.ndarray): For each of them, the row of prices that ends at
+            it.
+        prices (np.ndarray): One row for each hour, as _minute_prices gives
+            them: the price at the hour's start and after each of its
+            minutes, in dollars; NaN where it is not known.
+    """
+    at: np.ndarray
+    places: np.ndarray
+    prices: np.ndarray
+
+
+def _minute_runs(hourly: LegHistory, minutes: LegHistory | None, moments: np.ndarray
+                 ) -> list[_MinuteRun]:
+    """
+    Work out the one-minute prices a contract's volatilities at many moments are read from.
+
+    Moments equally far past a whole hour share one run of hours, which
+    reaches back over the longest of config.PAIR_VOLATILITY_WINDOWS before the
+    first of them. The hours a pair has rows for are all whole ones, so they
+    make one run. snapshot_columns calls this once for each contract, and both
+    the contract's own volatilities and the gap's are read from what it gives.
+
+    Args:
+        hourly (LegHistory): The contract's hourly candles.
+        minutes (LegHistory | None): Its one-minute candles; None when they
+            are not known.
+        moments (np.ndarray): The moments, in Unix seconds (64-bit whole
+            numbers).
+
+    Returns:
+        list[_MinuteRun]: The runs, which share the moments out between them.
+            Two contracts asked for at the same moments get runs over the same
+            hours, in the same order.
+    """
+    lengths = dict(config.PAIR_FEATURE_WINDOWS)
+    longest = max(lengths[suffix] for suffix in config.PAIR_VOLATILITY_WINDOWS)
+    past_the_hour = moments % _SECONDS_PER_HOUR
+    runs = []
+    for past in np.unique(past_the_hour):
+        at = np.flatnonzero(past_the_hour == past)
+        # The end of the first hour of the first moment's longest window
+        first = moments[at].min() - longest + _SECONDS_PER_HOUR
+        ends = np.arange(first, moments[at].max() + 1, _SECONDS_PER_HOUR)
+        runs.append(_MinuteRun(at, (moments[at] - first) // _SECONDS_PER_HOUR,
+                               _minute_prices(hourly, minutes, ends)))
+    return runs
+
+
+def _volatilities(runs: Sequence[_MinuteRun], moments: np.ndarray) -> dict[str, np.ndarray]:
+    """
+    Work out every volatility column of one price, or of the gap between two, at many moments.
 
     Every window is measured from one minute to the next, on the one-minute
     candles (_minute_prices), so the windows can be held against one another.
@@ -1668,47 +2011,212 @@ def _volatilities(a: LegHistory, b: LegHistory, minutes_a: LegHistory | None,
     that needs a real bid would leave many more windows empty.
 
     Args:
-        a (LegHistory): Contract A's hourly candles.
-        b (LegHistory): Contract B's hourly candles.
-        minutes_a (LegHistory | None): Contract A's one-minute candles; None
-            when they are not known.
-        minutes_b (LegHistory | None): The same for contract B.
+        runs (Sequence[_MinuteRun]): The price minute by minute, as
+            _minute_runs gives it for these moments.
         moments (np.ndarray): The windows' ends, in Unix seconds (64-bit whole
-            numbers, each on the hour).
+            numbers).
 
     Returns:
-        dict[str, np.ndarray]: The names of VOLATILITY_COLUMNS, each with one
-            value for every moment, in dollars; NaN where too few of a window's
-            moves are known. Then those of VOLATILITY_RATIO_COLUMNS, in
-            percent; NaN where either window has no figure, or the longer one's
-            is 0.
+        dict[str, np.ndarray]: "volatility_<window>" for each window of
+            config.PAIR_VOLATILITY_WINDOWS, with one value for every moment, in
+            dollars; NaN where too few of a window's moves are known. Then
+            "volatility_pct_<shorter>_of_<longer>" for each pair of windows of
+            config.PAIR_VOLATILITY_RATIOS, in percent; NaN where either window
+            has no figure, or the longer one's is 0.
     """
-    columns = {name: np.full(moments.shape, np.nan) for name in VOLATILITY_COLUMNS}
     lengths = dict(config.PAIR_FEATURE_WINDOWS)
-    # The hours each window holds
-    windows = {suffix: lengths[suffix] // _SECONDS_PER_HOUR
-               for suffix in config.PAIR_VOLATILITY_WINDOWS}
-    # The windows of moments equally far past a whole hour share one run of
-    # hours. A pair's hours are all whole ones, so they make one run
-    past_the_hour = moments % _SECONDS_PER_HOUR
-    for past in np.unique(past_the_hour):
-        at = np.flatnonzero(past_the_hour == past)
-        first = moments[at].min() - (max(windows.values()) - 1) * _SECONDS_PER_HOUR
-        ends = np.arange(first, moments[at].max() + 1, _SECONDS_PER_HOUR)
-        places = (moments[at] - first) // _SECONDS_PER_HOUR
-        price_a, price_b = (_minute_prices(hourly, minutes, ends)
-                            for hourly, minutes in ((a, minutes_a), (b, minutes_b)))
-        for name, prices in (("a", price_a), ("b", price_b), ("spread", price_b - price_a)):
-            for suffix, hours in windows.items():
-                columns[f"{name}_volatility_{suffix}"][at] = _volatility(prices, places, hours)
-    for name in ("a", "b", "spread"):
-        for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
-            usual = columns[f"{name}_volatility_{longer}"]
-            # A price that stood still all through the longer window gives nothing to divide by
-            columns[f"{name}_volatility_pct_{shorter}_of_{longer}"] = (
-                100.0 * columns[f"{name}_volatility_{shorter}"]
-                / np.where(usual > 0, usual, np.nan))
+    columns: dict[str, np.ndarray] = {}
+    for suffix in config.PAIR_VOLATILITY_WINDOWS:
+        figures = np.full(moments.shape, np.nan)
+        for run in runs:
+            figures[run.at] = _volatility(run.prices, run.places,
+                                          lengths[suffix] // _SECONDS_PER_HOUR)
+        columns[f"volatility_{suffix}"] = figures
+    for shorter, longer in config.PAIR_VOLATILITY_RATIOS:
+        usual = columns[f"volatility_{longer}"]
+        # A price that stood still all through the longer window gives nothing to divide by
+        columns[f"volatility_pct_{shorter}_of_{longer}"] = (
+            100.0 * columns[f"volatility_{shorter}"] / np.where(usual > 0, usual, np.nan))
     return columns
+
+
+def _refuse_changed_windows() -> None:
+    """
+    Refuse to work out a column once config's windows have changed since import.
+
+    SNAPSHOT_COLUMNS, CONTRACT_COLUMNS and COLUMN_MEANINGS describe the
+    windows config.py gave when this module was imported: a column worked out
+    on others would not be what its name and meaning say.
+
+    Raises:
+        ValueError: If config.PAIR_FEATURE_WINDOWS,
+            config.PAIR_VOLUME_DIFF_WINDOWS, config.PAIR_NET_BUYING_WINDOW,
+            config.PAIR_VOLATILITY_WINDOWS or config.PAIR_VOLATILITY_RATIOS
+            differs from what it was then.
+    """
+    for name, imported in (("PAIR_FEATURE_WINDOWS", _IMPORT_WINDOWS),
+                           ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS),
+                           ("PAIR_NET_BUYING_WINDOW", _IMPORT_NET_BUYING_WINDOW),
+                           ("PAIR_VOLATILITY_WINDOWS", _IMPORT_VOLATILITY_WINDOWS),
+                           ("PAIR_VOLATILITY_RATIOS", _IMPORT_VOLATILITY_RATIOS)):
+        if tuple(getattr(config, name)) != tuple(imported):
+            raise ValueError(f"config.{name} has changed since import, so "
+                             "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
+
+
+def _whole_moments(hours: Any) -> np.ndarray:
+    """
+    Read a list of hours as 64-bit whole numbers of seconds.
+
+    Args:
+        hours (Any): The hours, in Unix seconds.
+
+    Returns:
+        np.ndarray: The same hours, in the same order.
+
+    Raises:
+        ValueError: If hours is not a flat list of whole numbers.
+    """
+    moments = np.asarray(hours)
+    if moments.ndim != 1 or not (moments.size == 0 or np.issubdtype(moments.dtype, np.integer)):
+        raise ValueError("hours must be a flat list of whole numbers of seconds")
+    return moments.astype(np.int64)
+
+
+def _check_contract(leg: Any, deadline_ts: Any, trades: Any, minutes: Any, *, whose: str
+                    ) -> None:
+    """
+    Check what one contract's columns are worked out from.
+
+    Args:
+        leg (Any): Its hourly candles.
+        deadline_ts (Any): The moment its stated deadline ends.
+        trades (Any): Its trades.
+        minutes (Any): Its one-minute candles.
+        whose (str): Which contract it is, as the error says it.
+
+    Raises:
+        ValueError: If leg is not a LegHistory, deadline_ts is not a whole
+            number, the trades are neither a TradeHistory nor None, or the
+            one-minute candles neither a LegHistory nor None.
+    """
+    if not isinstance(leg, LegHistory):
+        raise ValueError(f"{whose}'s hourly candles must be a LegHistory (leg_history builds one)")
+    if not _whole_number(deadline_ts):
+        raise ValueError(f"the moment {whose}'s deadline ends must be a whole number of "
+                         f"seconds, not {deadline_ts!r}")
+    if trades is not None and not isinstance(trades, TradeHistory):
+        raise ValueError(f"{whose}'s trades must be a TradeHistory (trade_history builds one) "
+                         "or None")
+    if minutes is not None and not isinstance(minutes, LegHistory):
+        raise ValueError(f"{whose}'s one-minute candles must be a LegHistory (leg_history "
+                         "builds one) or None")
+
+
+def contract_columns(leg: LegHistory, hours: np.ndarray, *, deadline_ts: int,
+                     trades: TradeHistory | None, minutes: LegHistory | None,
+                     minute_prices: Any = None) -> dict[str, np.ndarray]:
+    """
+    Work out every hourly column of one contract: CONTRACT_COLUMNS, then "quoted".
+
+    The one definition of each of them. A pair's rows hold them for both of
+    its contracts (snapshot_columns, which puts a_ or b_ before each name),
+    and COLUMN_MEANINGS gives their meanings under those names. At each hour:
+
+    - The contract's quotes (YES ask, YES bid, NO ask) and open interest come
+      from one candle, its latest at or before the hour, carried forward at
+      most config.PAIR_FEATURE_MAX_CARRY_HOURS; past that they are NaN, and
+      the quote age still holds the candle's age.
+    - The width is the YES ask minus the YES bid. The mid is
+      (YES ask + YES bid) / 2, NaN without a bid, and its movement over a
+      window of config.PAIR_FEATURE_WINDOWS is the mid at the hour minus the
+      mid one window earlier, read by the same rules at that earlier moment
+      (its own candle, its own age limit), NaN when either is.
+    - A volume sums the candles that ended in the window (hour - window,
+      hour] (_volumes).
+    - The net buying (_net_buying) reads the trades in the window
+      config.PAIR_NET_BUYING_WINDOW up to the hour.
+    - A volatility over a window of config.PAIR_VOLATILITY_WINDOWS is the
+      standard deviation of the price's minute-to-minute moves up to the hour
+      (_volatilities), on the prices gate_mid_spread compares and the
+      one-minute candles; NaN when fewer than
+      config.PAIR_VOLATILITY_MIN_SHARE of the moves are known. A volatility
+      percent is the shorter window's figure of a pair of
+      config.PAIR_VOLATILITY_RATIOS in percent of the longer one's; NaN when
+      either is, or when the longer one's is 0.
+    - Hours to deadline run to deadline_ts.
+
+    quoted is 1 when the YES ask and the NO ask are there, the YES ask lies within
+    config.PAIR_FEATURE_QUOTE_RANGE and the book is not crossed: the tests "buyable"
+    makes of each contract of a pair. minute_prices is the contract's one-minute prices,
+    one series for each run of hours, when the caller has already worked them out.
+
+    Nothing reads a candle that ended, or a trade made, after the hour. An
+    hour's values are the same whichever other hours are asked for with it,
+    so a contract's own hours and its pair's, which may start later, give the
+    same ones where they meet.
+
+    Args:
+        leg (LegHistory): The contract's hourly candles.
+        hours (np.ndarray): The hours, in Unix seconds, as whole numbers
+            (contract_hours lists a contract's).
+        deadline_ts (int): The moment its stated deadline ends, in Unix
+            seconds (deadline_end_ts).
+        trades (TradeHistory | None): Its trades (trade_history); None when
+            they are not known in full, which leaves its net buying empty.
+        minutes (LegHistory | None): Its one-minute candles, over the longest
+            of config.PAIR_VOLATILITY_WINDOWS up to each of the hours at
+            least; None when they are not known, which leaves its
+            volatilities empty.
+        minute_prices (Any): What _minute_runs gives for this contract at
+            these hours, read in place of minutes; None to work it out here.
+            It is not checked: prices made for another contract or for other
+            hours give wrong volatilities and no error.
+
+    Returns:
+        dict[str, np.ndarray]: The names of CONTRACT_COLUMNS, in that order,
+            each an array of 64-bit floats as long as hours with NaN for a
+            missing value; then "quoted", 0 or 1 as 64-bit whole numbers.
+
+    Raises:
+        ValueError: If leg is not a LegHistory, hours is not a list of whole
+            numbers, deadline_ts is not a whole number, the trades are
+            neither a TradeHistory nor None, the one-minute candles neither a
+            LegHistory nor None, or config's windows have changed since this
+            module was imported (_refuse_changed_windows).
+    """
+    _refuse_changed_windows()
+    moments = _whole_moments(hours)
+    _check_contract(leg, deadline_ts, trades, minutes, whose="the contract")
+    epsilon = config.PRICE_EPSILON
+    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+
+    quotes = _quotes_at(leg, moments)
+    columns: dict[str, np.ndarray] = {
+        "yes_ask": quotes.yes_ask,
+        "yes_bid": quotes.yes_bid,
+        "no_ask": quotes.no_ask,
+        "quote_age_h": quotes.age_h,
+        "width": quotes.yes_ask - quotes.yes_bid,
+        "open_interest": quotes.open_interest,
+        "hours_to_deadline": (int(deadline_ts) - moments) / _SECONDS_PER_HOUR,
+    }
+    for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
+        columns[f"mid_chg_{suffix}"] = quotes.mid - _quotes_at(leg, moments - seconds).mid
+        columns[f"volume_{suffix}"] = _volumes(leg, moments, seconds)
+    window = dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW]
+    columns[f"net_buying_{config.PAIR_NET_BUYING_WINDOW}"] = _net_buying(trades, moments, window)
+    columns.update(_volatilities(
+        _minute_runs(leg, minutes, moments) if minute_prices is None else minute_prices, moments))
+    # Each test is written so that NaN fails it (every comparison with NaN
+    # is False), so a missing value never reads as quoted
+    with np.errstate(invalid="ignore"):
+        quoted = ~np.isnan(quotes.yes_ask) & ~np.isnan(quotes.no_ask)
+        quoted &= (quotes.yes_ask >= low - epsilon) & (quotes.yes_ask <= high + epsilon)
+        # Not crossed: a YES ask plus NO ask below $1 is a crossed book
+        quoted &= quotes.yes_ask + quotes.no_ask >= 1.0 - epsilon
+    columns["quoted"] = quoted.astype(np.int64)
+    return {name: columns[name] for name in (*CONTRACT_COLUMNS, "quoted")}
 
 
 def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
@@ -1722,53 +2230,41 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
 
     The one definition of each column of the pair database's hourly table,
     by the meanings COLUMN_MEANINGS gives. Contract A is YES (the earlier
-    stated deadline) and contract B is NO (the later one). At each hour:
+    stated deadline) and contract B is NO (the later one). The columns that
+    start with a_ and b_ are each contract's own, as contract_columns works
+    them out: its quotes, their age and width, how its price moved and how
+    much it jumps, its volumes, open interest and net buying, and the hours
+    to its deadline. The others compare the two contracts at each hour:
 
-    - Each contract's quotes (YES ask, YES bid, NO ask) and open interest
-      come from one candle, its latest at or before the hour, carried
-      forward at most config.PAIR_FEATURE_MAX_CARRY_HOURS; past that they
-      are NaN, and its quote age still holds the candle's age.
-    - A contract's price is its mid, (YES ask + YES bid) / 2, NaN without a
-      bid. mid_spread comes from config.time_series_mid_spread on the real
+    - ask_spread and bid_spread are B minus A at the YES asks and at the YES
+      bids. mid_spread comes from config.time_series_mid_spread on the real
       bids (a NO ask of 1 minus each YES bid); gate_mid_spread from the same
       formula on the NO asks as the candles store them, as the backtest's
-      Kelly gate reads them. ask_spread and bid_spread are B minus A at the
-      YES asks and at the YES bids; each width is a contract's YES ask minus
-      its YES bid.
+      Kelly gate reads them.
     - cost is A's YES ask plus B's NO ask; fee is config.fee_per_pair_approx
       of those two prices, each contract charged its own fee multiplier;
       break_even is cost plus fee.
-    - A movement over a window of config.PAIR_FEATURE_WINDOWS is the value
-      at the hour minus the value one window earlier, the earlier value read
-      by the same rules at that earlier moment (its own candles, its own age
-      limit), NaN when either is.
-    - A volume sums the candles that ended in the window (hour - window,
-      hour] (_volumes).
+    - The movement of a spread over a window of config.PAIR_FEATURE_WINDOWS
+      is its value at the hour minus its value one window earlier, that one
+      from the two contracts' quotes read by the same rules at that earlier
+      moment (their own candles, their own age limit), NaN when either is.
     - The two volumes over each window of config.PAIR_VOLUME_DIFF_WINDOWS,
       and the two open interests, are compared in percent of their average
       (_percent_difference), with the sign and without.
-    - A contract's net buying (_net_buying) reads its trades in the window
-      config.PAIR_NET_BUYING_WINDOW up to the hour; net_buying_diff is
-      contract B's less contract A's.
+    - net_buying_diff is contract B's net buying less contract A's.
     - gap_over_neighbour_pace (_gap_over_neighbour_pace) compares
       gate_mid_spread with the gap the prices of the days before contract A's
       deadline and after contract B's suggest.
-    - A volatility over a window of config.PAIR_VOLATILITY_WINDOWS is the
-      standard deviation of the minute-to-minute moves of a contract's price,
-      or of the gap between the two, up to the hour (_volatilities), on the
-      prices gate_mid_spread compares and the one-minute candles; NaN when
-      fewer than config.PAIR_VOLATILITY_MIN_SHARE of the moves are known. A
-      volatility percent is the shorter window's figure of a pair of
-      config.PAIR_VOLATILITY_RATIOS in percent of the longer one's; NaN when
-      either is, or when the longer one's is 0.
-    - Hours to deadline run to each contract's deadline_end_ts.
-    - buyable is 1 exactly when both YES asks and both NO asks are there,
-      both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
-      backtest's entry step skips a quote outside it), neither contract's
-      book is crossed (YES ask plus NO ask below $1, as the backtest's Kelly
-      gate tests it), gate_mid_spread is above 0 and break_even is below $1;
-      every comparison has config.PRICE_EPSILON of room, and a missing
-      value never passes one.
+    - The volatilities of the gap between the two prices, contract B's minus
+      contract A's at each minute, are measured as each contract's own are
+      (_volatilities), and so are their percents.
+    - buyable is 1 exactly when both contracts are quoted (contract_columns:
+      both asks there, the YES ask within config.PAIR_FEATURE_QUOTE_RANGE,
+      since the backtest's entry step skips a quote outside it, and a book
+      that is not crossed, as the backtest's Kelly gate tests it),
+      gate_mid_spread is above 0 and break_even is below $1; every
+      comparison has config.PRICE_EPSILON of room, and a missing value never
+      passes one.
 
     Nothing reads a candle that ended, or a trade made, after the hour.
 
@@ -1818,23 +2314,10 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             imported (SNAPSHOT_COLUMNS and COLUMN_MEANINGS describe the windows
             they had then).
     """
-    for name, imported in (("PAIR_FEATURE_WINDOWS", _IMPORT_WINDOWS),
-                           ("PAIR_VOLUME_DIFF_WINDOWS", _IMPORT_VOLUME_DIFF_WINDOWS),
-                           ("PAIR_NET_BUYING_WINDOW", _IMPORT_NET_BUYING_WINDOW),
-                           ("PAIR_VOLATILITY_WINDOWS", _IMPORT_VOLATILITY_WINDOWS),
-                           ("PAIR_VOLATILITY_RATIOS", _IMPORT_VOLATILITY_RATIOS)):
-        if tuple(getattr(config, name)) != tuple(imported):
-            raise ValueError(f"config.{name} has changed since import, so "
-                             "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
-    if not isinstance(a, LegHistory) or not isinstance(b, LegHistory):
-        raise ValueError("a and b must be LegHistory (leg_history builds one)")
-    moments = np.asarray(hours)
-    if moments.ndim != 1 or not (moments.size == 0 or np.issubdtype(moments.dtype, np.integer)):
-        raise ValueError("hours must be a flat list of whole numbers of seconds")
-    moments = moments.astype(np.int64)
-    for name, value in (("deadline_a_ts", deadline_a_ts), ("deadline_b_ts", deadline_b_ts)):
-        if not _whole_number(value):
-            raise ValueError(f"{name} must be a whole number of seconds, not {value!r}")
+    _refuse_changed_windows()
+    moments = _whole_moments(hours)
+    _check_contract(a, deadline_a_ts, trades_a, minutes_a, whose="contract A")
+    _check_contract(b, deadline_b_ts, trades_b, minutes_b, whose="contract B")
     for name, value in (("fee_multiplier_a", fee_multiplier_a),
                         ("fee_multiplier_b", fee_multiplier_b)):
         # A negative multiplier would give a negative fee and could mark a
@@ -1842,12 +2325,6 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
         if (isinstance(value, bool) or not isinstance(value, numbers.Real)
                 or not math.isfinite(value) or value < 0):
             raise ValueError(f"{name} must be a finite number of at least 0, not {value!r}")
-    for name, value in (("trades_a", trades_a), ("trades_b", trades_b)):
-        if value is not None and not isinstance(value, TradeHistory):
-            raise ValueError(f"{name} must be a TradeHistory (trade_history builds one) or None")
-    for name, value in (("minutes_a", minutes_a), ("minutes_b", minutes_b)):
-        if value is not None and not isinstance(value, LegHistory):
-            raise ValueError(f"{name} must be a LegHistory (leg_history builds one) or None")
     after = deadline_b_ts
     for contract in later_contracts:
         if (not isinstance(contract, LaterContract) or not _whole_number(contract.deadline_ts)
@@ -1856,18 +2333,19 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
                              "are after contract B's, nearest first")
         after = contract.deadline_ts
     epsilon = config.PRICE_EPSILON
-    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+
+    # Each contract's one-minute prices are worked out once: its own
+    # volatilities and the gap's are both read from them
+    runs_a, runs_b = _minute_runs(a, minutes_a, moments), _minute_runs(b, minutes_b, moments)
+    own_a = contract_columns(a, moments, deadline_ts=deadline_a_ts, trades=trades_a,
+                             minutes=minutes_a, minute_prices=runs_a)
+    own_b = contract_columns(b, moments, deadline_ts=deadline_b_ts, trades=trades_b,
+                             minutes=minutes_b, minute_prices=runs_b)
+    columns = {f"{leg}_{name}": own[name] for leg, own in (("a", own_a), ("b", own_b))
+               for name in CONTRACT_COLUMNS}
 
     qa, qb = _quotes_at(a, moments), _quotes_at(b, moments)
     spreads = _pair_spreads(qa, qb)
-    columns: dict[str, np.ndarray] = {}
-    for leg, quotes in (("a", qa), ("b", qb)):
-        columns[f"{leg}_yes_ask"] = quotes.yes_ask
-        columns[f"{leg}_yes_bid"] = quotes.yes_bid
-        columns[f"{leg}_no_ask"] = quotes.no_ask
-        columns[f"{leg}_quote_age_h"] = quotes.age_h
-        columns[f"{leg}_width"] = quotes.yes_ask - quotes.yes_bid
-        columns[f"{leg}_open_interest"] = quotes.open_interest
     columns.update(spreads)
     # The mid spread as the backtest's Kelly gate reads it: on the NO asks as
     # the candles store them, where no YES bid reads as the ceiling
@@ -1880,14 +2358,9 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
     columns["cost"], columns["fee"], columns["break_even"] = cost, fee, cost + fee
     for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
         earlier = moments - seconds
-        pa, pb = _quotes_at(a, earlier), _quotes_at(b, earlier)
-        then = _pair_spreads(pa, pb)
-        columns[f"a_mid_chg_{suffix}"] = qa.mid - pa.mid
-        columns[f"b_mid_chg_{suffix}"] = qb.mid - pb.mid
+        then = _pair_spreads(_quotes_at(a, earlier), _quotes_at(b, earlier))
         for spread in ("mid_spread", "ask_spread", "bid_spread"):
             columns[f"{spread}_chg_{suffix}"] = spreads[spread] - then[spread]
-        columns[f"a_volume_{suffix}"] = _volumes(a, moments, seconds)
-        columns[f"b_volume_{suffix}"] = _volumes(b, moments, seconds)
     for what, endings in (
             ("volume", [f"_{suffix}" for suffix in config.PAIR_VOLUME_DIFF_WINDOWS]),
             ("open_interest", [""])):
@@ -1895,25 +2368,22 @@ def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
             apart = _percent_difference(columns[f"a_{what}{ending}"], columns[f"b_{what}{ending}"])
             columns[f"{what}_diff_pct{ending}"] = apart
             columns[f"{what}_abs_diff_pct{ending}"] = np.abs(apart)
-    window = dict(config.PAIR_FEATURE_WINDOWS)[config.PAIR_NET_BUYING_WINDOW]
-    buying_a, buying_b = (_net_buying(trades, moments, window) for trades in (trades_a, trades_b))
-    columns.update(zip(TRADE_COLUMNS, (buying_a, buying_b, buying_b - buying_a), strict=True))
+    buying_a, buying_b, buying_diff = TRADE_COLUMNS
+    columns[buying_diff] = columns[buying_b] - columns[buying_a]
     columns[NEIGHBOUR_COLUMN] = _gap_over_neighbour_pace(
         qa, qb, gate, later_contracts, moments,
         deadline_a_ts=int(deadline_a_ts), deadline_b_ts=int(deadline_b_ts))
-    columns.update(_volatilities(a, b, minutes_a, minutes_b, moments))
-    columns["a_hours_to_deadline"] = (int(deadline_a_ts) - moments) / _SECONDS_PER_HOUR
-    columns["b_hours_to_deadline"] = (int(deadline_b_ts) - moments) / _SECONDS_PER_HOUR
+    # The gap between the two prices minute by minute: both contracts' runs
+    # cover the same hours, since both were asked for at the same moments
+    gap_runs = [_MinuteRun(run_a.at, run_a.places, run_b.prices - run_a.prices)
+                for run_a, run_b in zip(runs_a, runs_b, strict=True)]
+    columns.update((f"spread_{name}", figures)
+                   for name, figures in _volatilities(gap_runs, moments).items())
     # Each test is written so that NaN fails it (every comparison with NaN
     # is False), so a missing value never reads as buyable
     with np.errstate(invalid="ignore"):
-        buyable = np.ones(moments.shape, dtype=bool)
-        for quotes in (qa, qb):
-            buyable &= ~np.isnan(quotes.yes_ask) & ~np.isnan(quotes.no_ask)
-            buyable &= (quotes.yes_ask >= low - epsilon) & (quotes.yes_ask <= high + epsilon)
-            # Not crossed: a YES ask plus NO ask below $1 is a crossed book
-            buyable &= quotes.yes_ask + quotes.no_ask >= 1.0 - epsilon
-        buyable &= (gate > epsilon) & (cost + fee < 1.0 - epsilon)
+        buyable = ((own_a["quoted"] == 1) & (own_b["quoted"] == 1)
+                   & (gate > epsilon) & (cost + fee < 1.0 - epsilon))
     columns["buyable"] = buyable.astype(np.int64)
     return {name: columns[name] for name in SNAPSHOT_COLUMNS}
 

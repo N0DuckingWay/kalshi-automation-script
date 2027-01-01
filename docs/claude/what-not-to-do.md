@@ -434,7 +434,7 @@ The defaults server (`defaults_server.py`) is a tool a person runs. Its pages wr
 ### Limit what the defaults server imports, starts and stops
 
 - **Imports:** never let it import `main`, `trader` or any other pipeline module. From the project it imports only `config` and `run_lock`.
-- **Process starts:** only `_App._start_run` (one run) and `_App._start_scheduler` (the scheduler daemon). The scheduler's start sits behind the same Host, Origin, token, nonce, fingerprint and attention checks as Confirm and trade, and is refused while any scheduler holds the machine's scheduler lock, while no live defaults are saved, or when the saved model file cannot be used.
+- **Process starts:** only `_App._start_run` (one run) and `_App._start_scheduler` (the scheduler daemon). The scheduler's start sits behind the same Host, Origin, token, nonce, fingerprint and attention checks as Confirm and trade, and is refused while any scheduler holds the machine's scheduler lock, while no live defaults are saved, or when the saved model file fails its check (`config.check_model_pin`).
 - **A session of its own:** each process starts with `start_new_session=True`, so Ctrl-C on the server never reaches a run that is placing orders.
 - **Only `main()` passes `subprocess.Popen`:** `start_process` defaults to `None`, which refuses every run, so no `_App` that a test (or `_Handler._app()`'s fallback) builds can start `main.py`.
 - **Never stop or kill a run, from the server or its pages:** a run killed mid-trade can leave half of a pair open.

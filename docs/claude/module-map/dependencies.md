@@ -75,11 +75,12 @@ Move one of these to the top of its file and you get an import loop, or every pr
 | Where | Imports | Why it waits |
 |---|---|---|
 | `backtest._update_models` | `new_models` | `new_models` imports `backtest` at its top: the package's one loop |
-| `backtester`, in nine functions | `model_lab` | Only a backtest given a training run needs it |
+| `backtester`, in the functions that replay, score and compare the models | `model_lab` | Only a backtest given a training run needs it |
 | `backtester.yardstick_purchases` | `pair_features` | Only the Models page's comparison needs it |
 | `eda.khat_view` | `backtester`, `dashboard` | The Data page's worker processes must not load pandas and plotly |
 | `eda._plotly`, `model_page._plotly`, `pair_page` | `plotly` (and `pandas` in `pair_page`) | Importing the file stays light |
 | `model_lab`, where a model is made or saved | `model_wrappers`, scikit-learn, XGBoost, `joblib` | Importing `model_lab` loads no model library |
+| `model_lab.leg_rows` | `model_wrappers` | It works out a pair's chance from its two contracts'. No other reader of the forecasts file needs a model library |
 | `model_live.load_pinned_model` | `joblib` | Only a run in model mode opens a model file |
 
 ## Import rules
@@ -106,7 +107,7 @@ The rest are below, each with the test that checks it, where there is one.
 - **`depth_model.py` is for the backtest only.** It makes up order books, and a made-up book must never price a real order. It never imports `trader`, `strategy`, `reporter` or `main`. `tests/test_depth_model.py::TestIsolation` `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_no_live_module_imports_the_depth_model` keeps it out of live code.
 - **`market_details.py` is for the backtest only, and only `backtester` imports it.** It never imports `scanner`, `trader`, `strategy`, `reporter` or `main`. `tests/test_market_details.py::TestIsolation`
 - **The commands of `depth_model` and `market_details` are run by hand and send only GETs,** so saving data can never place an order.
-- **`pair_db.py` never imports `backtester`.** `backtester` imports `pair_db` for its record classes, and `backtest._refresh_pair_data` hands the list of pairs from one to the other. `tests/test_pair_db.py::TestImports`
+- **`pair_db.py` never imports `backtester`.** `backtester` imports `pair_db` for its record classes, and `backtest._refresh_pair_data` hands the pairs and single contracts from one to the other. `tests/test_pair_db.py::TestImports`
 - **`model_lab.py` never imports `backtester`,** which imports it. `tests/test_model_lab.py::test_its_package_imports` No live module imports it: `tests/test_strategy.py::TestTimeSeriesKellyParity::test_ast_no_live_module_imports_model_lab`
 - **Importing `model_lab` must load no model library.** `tests/test_model_lab.py::test_importing_model_lab_loads_no_model_library`
 - **`model_wrappers.py` imports only `config` from the project, never `model_lab`.** A saved model built from its classes loads this file in any process that opens it, a live run included. It imports scikit-learn at its top, so import it only inside a function. `tests/test_model_lab.py::test_its_package_imports`

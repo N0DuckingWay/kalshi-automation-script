@@ -225,10 +225,10 @@ SET UP
        load_series_fee_multipliers
 
 PAIR DATABASE AND MODELS
-  5  backtest._refresh_pair_data          rebuild pair_data.sqlite: every possible pair
-       backtester.potential_pairs           settled since 2024-01-01, hour by hour, with
-                                            hourly and one-minute prices and trades
-       pair_db.write_pair_data              (--no-pair-data skips it)
+  5  backtest._refresh_pair_data          rebuild pair_data.sqlite: every possible pair and
+       backtester.potential_pairs           every deadline contract settled since 2024-01-01,
+                                            hour by hour, with hourly and one-minute prices
+       pair_db.write_pair_data              and trades (--no-pair-data skips it)
   6  backtest._train_models               train the forecasting models in a process of their
        model_lab.train_in_process           own (--no-models skips it)
 
@@ -260,7 +260,7 @@ SAVE AND REPORT
 What to know about these steps:
 
 - **A failure in a side step does not stop the run.** A pair database that cannot be rebuilt, a training that fails, or a Data, Pairs or Models page that cannot be built is one warning in the log, and the exit code does not change. The old pair database stays in place.
-- **A bad pair database is refused.** A rebuild is thrown away if it found no pair, missed the prices of more than 5% of its markets (or one-minute prices for more than 5% of the time they were open), or would keep fewer than 90% of the pairs in the old file.
+- **A bad pair database is refused.** A rebuild is thrown away if it found no pair, missed the prices of more than 5% of the pairs' markets (or one-minute prices for more than 5% of the time those were open), or would keep fewer than 90% of the pairs in the old file. What is missing for a contract in no pair never counts.
 - **Trades are sized over a modeled order book,** because Kalshi keeps no history of real ones. With no saved snapshot, every trade fills at the best price in any size, and the log and page say so.
 - **Step 17 can take many hours.** It simulates most menu settings in several worker processes. Finished work is kept until the page is written, so a build that stops can go on with `--dashboard-only`.
 - **Keep `backtest_dashboard_files/` with `backtest_dashboard.html`.** The page loads its other scenarios from that folder.
@@ -311,11 +311,11 @@ One row per file in `kalshi_betting/`. The detail of each is in the comment at i
 | `market_details.py` | Reads each settled market's full record and trades, and checks that they agree. |
 | `treasury.py` | Reads Treasury bill yields from the US Treasury, for the risk ratios. |
 | `depth_model.py` | Estimates how many contracts waited at each price, since Kalshi keeps no old order books. |
-| `event_types.py` | The word lists that sort pairs by the kind of event they are about, for the models. |
+| `event_types.py` | The word lists that sort pairs and single contracts by the kind of event they are about, for the models. |
 | `pair_features.py` | Works out every column a model may read, by the same rule for the backtest and for live runs. |
 | `pair_db.py` | Writes and reads the pair database, `pair_data.sqlite`. |
 | `model_wrappers.py` | The parts that change a model from its library's standard form, such as the price as a starting point. |
-| `model_lab.py` | Trains the four kinds of model (logistic regression, random forest, XGBoost, neural network) and tests them month by month. |
+| `model_lab.py` | Trains the models (logistic regression, random forest, XGBoost, neural network, each once on pairs and once on single contracts) and tests them month by month. |
 | `input_effects.py` | Works out what each input column does to a trained model's forecast, for the Models page. |
 
 ### Backtest and its pages

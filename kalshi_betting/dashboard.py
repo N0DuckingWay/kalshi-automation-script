@@ -8985,7 +8985,8 @@ _MODEL_TITLE = (
     "yours to pick. No shows the scenarios the other menus pick.")
 _MODEL_SELECT_TITLE = (
     "Which trained model's replay Model based trading Yes shows: each was trained month by "
-    "month on the pairs settled before that month (the Models tab compares them).")
+    "month on the pairs, or for a single-contract model the contracts, settled before that "
+    "month (the Models tab compares them).")
 # Why a page does not offer "Yes", by _model_why's key: the grey note beside
 # the menu (_MODEL_NOT_OFFERED) names the first that applies
 _MODEL_WHY = {

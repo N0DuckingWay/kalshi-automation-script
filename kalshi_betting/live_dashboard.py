@@ -1820,15 +1820,16 @@ _NO_PAIRS_HTML = (
 # loads the Models frame only on its first visit and after it was emptied, so
 # choosing the tab again would show the note again. The file name in the note
 # is read from config once, when this module loads (the route reads the name
-# again on each request), and the four model names are typed here because this
+# again on each request), and the eight model names are typed here because this
 # module reads no model constant that holds them; a test checks them against
 # config's, and every flag the note names against the backtest's own options
 _NO_MODELS_HTML = (
     '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>No Models page yet</title>'
     f'</head><body style="font-family:{escape(_FONT)};color:{_INK};background:{_PLANE};'
-    'padding:24px"><p>There is no Models page yet. It compares four kinds of model (Logit, '
-    "Random forest, XGBoost and Neural network) with your saved live settings, and is built at "
-    "the end of each backtest (<code>python3 -m kalshi_betting.backtest</code>), or from the "
+    'padding:24px"><p>There is no Models page yet. It compares eight kinds of model (Logit, '
+    "Random forest, XGBoost, Neural network, Logit (single), Random forest (single), "
+    "XGBoost (single) and Neural network (single)) with your saved live settings, and is built "
+    "at the end of each backtest (<code>python3 -m kalshi_betting.backtest</code>), or from the "
     "last backtest's saved results, without a new backtest, with <code>python3 -m "
     "kalshi_betting.backtest --dashboard-only</code>; a run given "
     "<code>--no-model-page</code> leaves it out either way. The page is the file "

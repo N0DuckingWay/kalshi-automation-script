@@ -23,7 +23,11 @@ Purpose:
     lets a contract settled late on that UTC day build and refuses one
     timed on the next day, and is read only after the fetch has returned;
     each contract is a PotentialLeg, read with the backtest's own
-    readers; the provenance holds exactly pair_db.PROVENANCE_KEYS in the
+    readers; every deadline contract is in the list on its own too, once,
+    with its question in the form two listings of it share, and those in no
+    pair are downloaded after the pairs' contracts, move no share a build is
+    refused at when that download fails, and reach the database with their
+    prices and trades; the provenance holds exactly pair_db.PROVENANCE_KEYS in the
     meta table's forms; candles_for reads the cache back, trimmed to the
     request's window, and never asks again for a market the fill got no
     candles for; the trades cache is filled from the endpoint the trades
@@ -44,8 +48,8 @@ Dependencies:
     the package
     (and scanner, whose source the pin reads and whose live search for
     later deadlines is checked against the writer's), and pytest.
-    tests/test_backtest.py imports _Served, _rain_pair, _candles and
-    _START, to run the pair database's rebuild for real.
+    tests/test_backtest.py imports _Served, _rain_pair, _alone, _candles
+    and _START, to run the pair database's rebuild for real.
 
 Notes:
     backtester.PAIR_DATA_START_DATE is the module's own copy of
@@ -908,6 +912,23 @@ def _rain_pair() -> list[dict]:
             _record("RAIN20", "KXRAINB-26MAR20", "Will it rain by March 20, 2026?", **common)]
 
 
+def _alone(ticker: str, weather: str) -> dict:
+    """
+    A market that asks a question no other does, open for as long as the rain markets.
+
+    Args:
+        ticker (str): Its ticker.
+        weather (str): What it asks about, such as "hail".
+
+    Returns:
+        dict: The record; it settled NO.
+    """
+    return _record(ticker, f"KX{ticker}-26MAR08", f"Will it {weather} by March 8, 2026?",
+                   event_title=f"{weather.capitalize()} in Paris",
+                   open_time="2026-03-01T00:00:00Z", close_time="2026-03-05T12:00:00Z",
+                   settlement="2026-03-05T13:00:00Z", result="no")
+
+
 def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataSummary:
     """
     Build a pair database from a list through pair_db.write_pair_data, with the list's fields.
@@ -921,7 +942,7 @@ def _write(listed: backtester.PotentialPairList, out: Path) -> pair_db.PairDataS
     """
     return pair_db.write_pair_data(
         listed.pairs, listed.candles_for, trades_for=listed.trades_for,
-        minutes_for=listed.minutes_for,
+        minutes_for=listed.minutes_for, contracts=listed.contracts,
         series_categories={"KXRAINA": ("Climate and Weather", ("Rain",)),
                            "KXRAINB": ("Climate and Weather", ("Rain",))},
         data_through=listed.data_through, out=out, provenance=listed.provenance)
@@ -1136,6 +1157,106 @@ class TestTheContracts:
         assert ten.settlement_ts == _ts("2026-03-05T13:00:00+00:00")
         assert all(type(t) is int for t in (ten.open_ts, ten.close_ts, ten.settlement_ts))
         assert (ten.result, ten.fee_multiplier, twenty.fee_multiplier) == ("yes", 0.5, 1.0)
+
+
+class TestTheSingleContracts:
+    """Every deadline contract is in the list on its own too, in a pair or not."""
+
+    def test_every_deadline_contract_is_listed_once(self, monkeypatch, db_start):
+        records = _corpus(0)
+        _Served(monkeypatch, records)
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        deadline = [m["ticker"] for m in records if backtester._could_pair_exactly(m)]
+        assert sorted(c.ticker for c in listed.contracts) == sorted(deadline)
+        # A pair's contract holds what its leg of the pair holds, and its question
+        contracts = {c.ticker: vars(c) for c in listed.contracts}
+        legs = {leg.ticker: leg for p in listed.pairs for leg in (p.leg_1, p.leg_2)}
+        for ticker, leg in legs.items():
+            assert contracts[ticker] == {**vars(leg), "question": contracts[ticker]["question"]}
+        # Not vacuous: many contracts are in no pair. IA is one, worded like
+        # another contract of its series, and it is read the same way
+        assert 0 < len(legs) < len(deadline) and "IA" not in legs
+        assert (contracts["IA"]["event_ticker"], contracts["IA"]["stated_deadline"],
+                contracts["IA"]["question"]) == ("KXSAME-1", date(2026, 3, 5), "same | q by")
+
+    def test_two_listings_of_one_question_give_one_question(self, monkeypatch, db_start):
+        _Served(monkeypatch, [
+            # Listed twice, once without "the": never a pair, but one question
+            _record("VOTE10", "KXVOTEA-1", "Will the Senate vote on SAVE America Act by "
+                                           "March 10, 2026?"),
+            _record("VOTE20", "KXVOTEB-1", "Will the Senate vote on the SAVE America Act by "
+                                           "March 20, 2026?"),
+            # Nothing is left of this one once small words are ignored, so it
+            # keeps the words it has
+            _record("SMALL", "KXSMALL-1", "The by June 30")])
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        assert listed.pairs == ()
+        assert {c.ticker: c.question for c in listed.contracts} == {
+            "VOTE10": "will senate vote on save america act by",
+            "VOTE20": "will senate vote on save america act by", "SMALL": "the"}
+
+    def test_those_in_no_pair_are_downloaded_after_the_pairs_contracts(self, monkeypatch,
+                                                                       db_start):
+        # HAIL8 comes first by its name, and last in both downloads
+        records = [_alone("HAIL8", "hail"), *_rain_pair()]
+        candles = {m["ticker"]: _candles(m) for m in records}
+        served = _Served(monkeypatch, records, candles=candles)
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=False)
+        for calls in (served.candle_calls, served.minute_calls):
+            assert sorted(call[0] for call in calls) == ["HAIL8", "RAIN10", "RAIN20"]
+            assert calls[-1][0] == "HAIL8"
+            # The request a pair's contract open for as long gets, but for its series
+            [rain] = [call for call in calls if call[0] == "RAIN10"]
+            assert calls[-1][1:] == (*rain[1:4], {**rain[4], "series": "KXHAIL8"})
+        assert listed.candles_for("HAIL8") == listed.minutes_for("HAIL8") == candles["HAIL8"]
+
+    @pytest.mark.parametrize("missing", ["hourly", "one-minute"])
+    def test_a_failed_download_moves_no_share_a_build_is_refused_at(self, monkeypatch, db_start,
+                                                                    missing):
+        # Kalshi serves nothing for one of the two contracts in no pair
+        records = [*_rain_pair(), _alone("HAIL8", "hail"), _alone("SLEET8", "sleet")]
+        every = {m["ticker"]: _candles(m) for m in records}
+        some = {ticker: candles for ticker, candles in every.items() if ticker != "HAIL8"}
+        served = _Served(monkeypatch, records, minutes=some,
+                         candles=some if missing == "hourly" else every)
+        listed = backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True)
+        # A build is refused on these three, which count the pairs' contracts alone
+        assert (listed.provenance["candle_fill_failures"],
+                listed.provenance["minute_fill_failures"], listed.minutes_missing_share) == (
+            0, 0, 0.0)
+        hourly = int(missing == "hourly")
+        # (The offline stand-in knows no contract's trades)
+        assert listed.unpaired_fill == backtester.UnpairedFill(
+            contracts=2, without_candles=hourly, without_minutes=1 - hourly, without_trades=2)
+        # The writer's reads of what is missing ask Kalshi nothing
+        served.candle_calls.clear()
+        served.minute_calls.clear()
+        assert listed.minutes_for("HAIL8") is None
+        assert listed.candles_for("SLEET8") and listed.minutes_for("SLEET8")
+        if missing == "hourly":
+            assert listed.candles_for("HAIL8") is None
+        assert {call[0] for call in served.candle_calls + served.minute_calls} == {"SLEET8"}
+
+    def test_the_prices_and_trades_of_one_in_no_pair_reach_the_database(
+            self, monkeypatch, db_start, tmp_path):
+        records = [*_rain_pair(), _alone("HAIL8", "hail")]
+        _Served(monkeypatch, records, candles={m["ticker"]: _candles(m) for m in records})
+        TestTheTradeReader._kalshi(
+            monkeypatch, {"HAIL8": [(f"2026-03-02T0{h}:00:00Z", "1.00", "yes") for h in range(5)]},
+            {"HAIL8": "5.00"})
+        path = tmp_path / "db.sqlite"
+        summary = _write(backtester.potential_pairs(MagicMock(), MagicMock(), use_cache=True), path)
+        assert (summary.pairs, summary.single_contracts) == (1, 3)
+        conn = pair_db.open_read_only(path)
+        try:
+            [row] = conn.execute(
+                "SELECT question, resolved_yes, count(*), count(volatility_1d) > 0, "
+                "max(net_buying_1w) FROM single_contracts JOIN contract_hours USING (contract_id) "
+                "WHERE ticker = 'HAIL8'").fetchall()
+        finally:
+            conn.close()
+        # Hourly from 01:00 on 1 March to 11:00 on 5 March, before its close at 12:00
+        assert row == ("hail in paris | will it hail by", 0, 107, 1, 1.0)
 
 
 class TestTheProvenance:
@@ -1597,9 +1718,11 @@ class TestTheLogLines:
                 f"({provenance['grouped_records']} markets) — pairs form only inside a "
                 "group") in own
         assert f"Pair database list: {len(listed.pairs)} potential time-series pairs" in own
+        paired = {leg.ticker for p in listed.pairs for leg in (p.leg_1, p.leg_2)}
+        assert (f"Pair database list: {len(listed.contracts)} contracts to store on their own, "
+                f"{len(listed.contracts) - len(paired)} of them in no pair") in own
         assert any(m.startswith(f"Pair database list: candle cache filled for "
-                                f"{len({leg.ticker for p in listed.pairs for leg in (p.leg_1, p.leg_2)})} markets in ")
-                   for m in own)
+                                f"{len(paired)} markets in ") for m in own)
         # The fill's progress line, indented like the backtest's own
         # progress lines
         assert any(m.startswith("  Pair database list: candle cache progress: ")

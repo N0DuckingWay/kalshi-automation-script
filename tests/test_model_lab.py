@@ -4,10 +4,12 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests kalshi_betting/model_lab.py, which trains four kinds of model on
-    the pair database month by month and keeps their forecasts. It runs the
-    training on a made-up pair database (tests/model_lab_fixture.py) with
-    small gates and tiny model settings, and checks what the plan asks of
+    Tests kalshi_betting/model_lab.py, which trains models of pairs and of
+    single contracts on the pair database month by month and keeps their
+    forecasts. This file trains the pair models alone
+    (tests/test_contract_models.py trains the single-contract ones) on a
+    made-up pair database (tests/model_lab_fixture.py) with small gates and
+    tiny model settings, and checks what the plan asks of
     it: which pairs each month's model learns from (only pairs whose later
     deadline passed 14 days before the month and that had settled), which
     rows (buyable hours, kept by a fixed hash at one rate per month), which
@@ -80,6 +82,7 @@ from kalshi_betting import (
     event_types,
     model_lab,
     model_page,
+    model_wrappers,
     pair_db,
     pair_features,
 )
@@ -117,6 +120,11 @@ _SMALL = {
     "MODEL_SIZED_TO_EVENTS": False,
     "MODEL_EQUAL_AVERAGE": False,
     "MODEL_RESHAPED_INPUTS": False,
+    # And no kind has settings to pick from
+    "MODEL_TUNING_GRIDS": {kind: {} for kind in config.MODEL_KINDS},
+    # And only the models of pairs are trained (tests/test_contract_models.py trains the
+    # single-contract ones)
+    "MODEL_CONTRACT_KINDS": (),
     "MODEL_PARAMS": {
         "logit": {"C": 1.0, "max_iter": 300},
         # Each split looks at most of the columns: few carry the made-up signal, and
@@ -125,7 +133,9 @@ _SMALL = {
                           "max_features": 0.75},
         "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
                     "tree_method": "hist"},
-        "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},
+        "neural_network": {"hidden_layer_sizes": [32], "alpha": 1e-3, "held_share": 0.15,
+                           "batch_rows": 100, "look_every": 10, "patience": 10,
+                           "least_gain": 0.0001, "most_passes": 10},
     },
 }
 # The k the backtest's builder is given: the run's k and the saved settings' k
@@ -231,7 +241,7 @@ def test_importing_model_lab_loads_no_model_library():
 
 
 def test_row_draw_is_the_blake2b_rule():
-    """row_draw is the first 8 bytes of BLAKE2b of 'A\\0B\\0hour', big-endian, over 2^64."""
+    """row_draw is the 8-byte BLAKE2b hash of 'A\\0B\\0hour', big-endian, over 2^64."""
     digest = hashlib.blake2b(b"KX-A\x00KX-B\x001767225600", digest_size=8).digest()
     assert model_lab.row_draw("KX-A", "KX-B", 1_767_225_600) == (
         int.from_bytes(digest, "big") / 2 ** 64)
@@ -325,6 +335,15 @@ def _key_of_even_rows(kind, label, training, constants, versions) -> str:
                  str(constants.seed), rows.hexdigest(), json.dumps(versions, sort_keys=True),
                  "model-file-v1"):
         digest.update(part.encode() + b"\x00")
+    if constants.training_versions[kind] != 1:
+        digest.update(json.dumps(
+            {"training_version": constants.training_versions[kind]}).encode() + b"\x00")
+    if kind == "neural_network":
+        # Its stop reads every row's vote and event, the events numbered as the rows meet them
+        numbers = {}
+        met = [numbers.setdefault(event, len(numbers)) for event in training.events.tolist()]
+        digest.update(b"{}\x00" + training.votes.tobytes()
+                      + np.array(met, dtype=np.int64).tobytes())
     return digest.hexdigest()
 
 
@@ -339,7 +358,8 @@ def test_every_row_counts_the_same_unless_the_setting_says_otherwise():
 
 
 def test_hour_adds_nothing_to_a_month_s_key(base_db, base_run, facts):
-    """With "hour" each month's key covers its rows and settings alone, and no weighting."""
+    """With "hour" each month's key covers its rows and settings alone, and no weighting. The
+    neural network's also covers what decides where it stops, whatever the choice."""
     constants = model_lab._constants_now()
     assert constants.row_weights == "hour"
     versions = config.installed_model_libraries()
@@ -374,6 +394,9 @@ def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypa
     monkeypatch.setattr(CalibratedClassifierCV, "fit", calibrate)
     seen = _recorded_fits(month_sets["hour"], monkeypatch)
     assert seen == [{}] and calibrations == [((), {})]
+    # The neural network is told only what it stops on
+    seen, = _recorded_fits(month_sets["hour"], monkeypatch, "neural_network")
+    assert list(seen) == ["events", "votes"] and calibrations == [((), {})] * 2
     for path in base_run.out_dir.rglob("*.joblib"):
         assert "row_weights" not in joblib.load(path)
 
@@ -381,7 +404,12 @@ def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypa
 def _recorded_fits(training, monkeypatch, kind="logit") -> list[dict]:
     """The extra keywords _fit hands the model it fits, one dict per fit."""
     from sklearn.linear_model import LogisticRegression
-    seen = []
+    seen, network_fit = [], model_wrappers.EventStopNetwork.fit
+
+    def fit_network(self, inputs, outcomes, **keywords):
+        """Note the keywords, then fit the neural network as usual."""
+        seen.append(keywords)
+        return network_fit(self, inputs, outcomes, **keywords)
 
     class Recorder(LogisticRegression):
         """A small model that notes the keywords it is fitted with."""
@@ -395,8 +423,13 @@ def _recorded_fits(training, monkeypatch, kind="logit") -> list[dict]:
             """Score rows with their empty values read as 0."""
             return super().decision_function(np.nan_to_num(inputs))
 
-    monkeypatch.setattr(model_lab, "_estimator", lambda kind, constants: Recorder())
-    model_lab._fit(kind, training, model_lab._constants_now())
+    with monkeypatch.context() as patcher:
+        # The neural network is a class of the package's own; the others come from _estimator
+        if kind == "neural_network":
+            patcher.setattr(model_wrappers.EventStopNetwork, "fit", fit_network)
+        else:
+            patcher.setattr(model_lab, "_estimator", lambda kind, constants: Recorder())
+        model_lab._fit(kind, training, model_lab._constants_now())
     return seen
 
 
@@ -623,18 +656,20 @@ def test_only_the_random_forest_gets_the_larger_leaf(month_sets):
                                       other.predict_proba(leaf.inputs[:200]))
 
 
-@pytest.mark.parametrize("kind, keyword", [
-    ("logit", "model__sample_weight"), ("random_forest", "model__sample_weight"),
-    ("neural_network", "model__sample_weight"), ("xgboost", "sample_weight")])
-def test_the_model_learns_with_its_rows_weights(month_sets, monkeypatch, kind, keyword):
-    """Each kind is handed the weights of exactly the rows it learns from, calibrated or not."""
+@pytest.mark.parametrize("kind, keywords", [
+    ("logit", ["model__sample_weight"]), ("random_forest", ["model__sample_weight"]),
+    ("neural_network", ["events", "votes", "sample_weight"]), ("xgboost", ["sample_weight"])])
+def test_the_model_learns_with_its_rows_weights(month_sets, monkeypatch, kind, keywords):
+    """Each kind is handed the weights of exactly the rows it learns from, calibrated or not, and
+    the neural network those rows' events and votes too, which it stops on."""
     training = month_sets["pair_planned"]
     everything = replace(training, calibrated=False, held=np.zeros(len(training.held), dtype=bool))
-    for rows, weights in ((training, training.weights[~training.held]),
-                          (everything, training.weights)):
-        seen = _recorded_fits(rows, monkeypatch, kind)
-        assert [list(keywords) for keywords in seen] == [[keyword]]
-        np.testing.assert_array_equal(seen[0][keyword], weights)
+    for rows in (training, everything):
+        seen, = _recorded_fits(rows, monkeypatch, kind)
+        assert list(seen) == keywords
+        for name, values in seen.items():
+            told = {"events": rows.events, "votes": rows.votes}.get(name, rows.weights)
+            np.testing.assert_array_equal(values, told[~rows.held])
 
 
 def test_every_kind_is_changed_by_the_weights_and_warns_of_nothing_new(month_sets):
@@ -649,8 +684,7 @@ def test_every_kind_is_changed_by_the_weights_and_warns_of_nothing_new(month_set
         rows = training.inputs[:300]
         assert not np.allclose(weighted.estimator.estimator.predict_proba(rows),
                                unweighted.estimator.estimator.predict_proba(rows)), kind
-        assert (warned, warned_even) == ((0, 0) if kind != "neural_network" else
-                                         (warned_even, warned_even)), kind
+        assert (warned, warned_even) == (0, 0), kind
 
 
 def test_the_calibration_uses_the_weights_of_the_rows_kept_back(month_sets):
@@ -1599,14 +1633,17 @@ def test_month_rows_sample_the_test_hours_by_the_draw(base_db, facts):
 
 
 def test_constants_out_of_range_are_refused(monkeypatch):
-    """A MODEL_PARAMS without every kind, or a share outside 0 to 1, is refused."""
-    monkeypatch.setattr(config, "MODEL_PARAMS", {"logit": {}})
-    with pytest.raises(ValueError):
-        model_lab._constants_now()
-    monkeypatch.setattr(config, "MODEL_PARAMS", _SMALL["MODEL_PARAMS"])
-    monkeypatch.setattr(config, "MODEL_CALIBRATION_SHARE", 1.5)
-    with pytest.raises(ValueError):
-        model_lab._constants_now()
+    """
+    Settings for one kind alone, a share outside 0 to 1, and a pair model listed
+    as a single-contract one are each refused.
+    """
+    for name, value, words in (("MODEL_PARAMS", {"logit": {}}, "one dict of settings"),
+                               ("MODEL_CALIBRATION_SHARE", 1.5, "between 0 and 1"),
+                               ("MODEL_CONTRACT_KINDS", ("logit",), "may name only contract_")):
+        with monkeypatch.context() as patch:
+            patch.setattr(config, name, value)
+            with pytest.raises(ValueError, match=words):
+                model_lab._constants_now()
 
 
 def test_train_in_process_returns_what_train_returns(base_db, base_run, tmp_path):
@@ -1794,7 +1831,7 @@ def test_a_last_month_with_no_test_hour_keeps_every_model_result(base_db, base_r
 
 # ── A training run read back from its forecasts file ──────────────────────────
 
-_RUN_TABLES = ("entry_check", "calibration", "importance", "history", "month_checks")
+_RUN_TABLES = ("entry_check", "calibration", "importance", "history", "month_checks", "picked")
 
 
 def test_a_training_run_can_be_read_back_from_its_forecasts_file(base_run):
@@ -1844,16 +1881,20 @@ def test_a_forecasts_file_says_which_models_and_data_it_belongs_to(base_run, bas
 
 
 def test_a_forecasts_file_says_which_of_its_settings_have_changed(base_run, tmp_path, monkeypatch):
-    """The least planned life always counts; the scored hours only when a month has more of them."""
+    """
+    The least planned life always counts, and so do the single contracts' scored
+    hours; the pairs' count only when a month has more of them.
+    """
     ours = base_run.predictions_file
     life, sample = "MODEL_WEIGHT_MIN_LIFE_HOURS", "MODEL_TEST_SAMPLE_ROWS"
-    was = {name: getattr(config, name) for name in (life, sample)}
+    single = "MODEL_TEST_SAMPLE_CONTRACT_ROWS"
+    was = {name: getattr(config, name) for name in (life, sample, single)}
     assert model_lab.settings_changed_since(ours) == {}
     busiest = max(hours for hours, in _rows(
         ours, "SELECT COUNT(*) FROM test_rows WHERE test = 1 GROUP BY month"))
     assert 1 < busiest < was[sample]
-    for name, now, counts in ((life, 100, True), (sample, busiest, False),
-                              (sample, busiest - 1, True)):
+    for name, now, counts in ((life, 100, True), (single, was[single] + 1, True),
+                              (sample, busiest, False), (sample, busiest - 1, True)):
         with monkeypatch.context() as patch:
             patch.setattr(config, name, now)
             expected = {name: (was[name], now)} if counts else {}
@@ -1885,7 +1926,9 @@ def test_two_forecasts_files_are_compared_by_the_hours_both_hold(base_run, tmp_p
 def test_no_other_module_reads_the_forecasts_files_tables():
     """Its tables may then change without a search for who reads them."""
     package = Path(model_lab.__file__).parent
-    named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?(test_rows|forecasts|finals|first_buys|month_k)\b")
+    named = re.compile(r"\b(FROM|JOIN)\s+(\w+\.)?"
+                       r"(test_rows|forecasts|finals|first_buys|month_k|month_picks|"
+                       r"leg_forecasts|tested_contracts|contract_test_rows|contract_forecasts)\b")
     assert [path.name for path in sorted(package.glob("*.py"))
             if named.search(path.read_text(encoding="utf-8"))] == ["model_lab.py"]
 
@@ -2298,13 +2341,15 @@ def test_new_events_are_those_the_month_trained_no_pair_of(base_db, base_run, fa
                for month, plan in plans.items())
 
 
-def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path, monkeypatch):
-    """A new key, a month no longer tested and a kind with no results leave no check behind."""
+def test_checks_and_picks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path,
+                                                               monkeypatch):
+    """A new key, a month no longer tested and a kind with no results leave neither behind."""
     folder = _copy_models(base_run, tmp_path / "models")
     path = folder / config.MODEL_PREDICTIONS_FILENAME
     conn = sqlite3.connect(path)
     with conn:
         conn.execute("INSERT INTO month_checks VALUES ('logit', '2020-01', 'x', '[]', NULL, '[]', '[]')")
+        conn.execute("INSERT INTO month_picks VALUES ('logit', '2020-01', 'x', '{}')")
     conn.close()
     fixture.keep_checksum(folder)
     before = dict(_rows(path, "SELECT kind || month, key FROM months"))
@@ -2316,6 +2361,10 @@ def test_checks_of_models_no_longer_used_are_dropped(base_db, base_run, tmp_path
     assert sorted(kept) == sorted(_rows(path, "SELECT kind, month, key FROM months"))
     assert {kind for kind, _, _ in kept} == set(config.MODEL_KINDS) - {"xgboost"}
     assert set(again.month_checks) == set(again.history)
+    # A final model has a pick of its own beside the months'
+    picked = _rows(path, "SELECT kind, month, key FROM month_picks")
+    assert sorted(picked) == sorted(kept + _rows(path, "SELECT kind, 'final', key FROM finals"))
+    assert set(again.picked) == set(again.history)
     # Logit's own settings changed, so each of its months has a new model and a new check
     assert all((before[kind + month] == key) == (kind != "logit") for kind, month, key in kept)
     assert again.month_checks["logit"] != base_run.month_checks["logit"]
@@ -2615,6 +2664,8 @@ def test_show_pins_with_no_manifest_names_every_kind(capsys):
     for kind in config.MODEL_KINDS:
         name = config.MODEL_NAMES[kind]
         assert f"{name}: none (the manifest lists no {name} model file)" in out
+    # Not every run makes the average or a single-contract model, so neither is missed
+    assert out.count(": none (") == len(config.MODEL_KINDS)
 
 
 @pytest.mark.parametrize("argv", [["--show-pins", "--out", "elsewhere"],

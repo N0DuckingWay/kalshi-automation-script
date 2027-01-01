@@ -13,7 +13,7 @@
 # pair_data_page.html, the report on the pair database, which each backtest
 # also rebuilds (or python3 -m kalshi_betting.backtest --pair-data-only; until
 # that file exists, the tab shows a short note that there is no page yet);
-# Models, model_dashboard.html, the comparison of four kinds of model with
+# Models, model_dashboard.html, the comparison of the trained models with
 # your saved settings, which each backtest also rebuilds (or
 # python3 -m kalshi_betting.backtest --dashboard-only, from the last run's
 # results; until that file exists, the tab shows a short note that there is

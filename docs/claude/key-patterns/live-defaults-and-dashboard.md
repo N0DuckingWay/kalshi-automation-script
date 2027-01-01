@@ -31,7 +31,7 @@ Every live run starts from `live_defaults.json` in the repo root (`config.LIVE_D
 - **The file is read once per run,** in `main._resolve_live_settings`, through `config.live_defaults`. That read travels on as the run's `reference`, so a save during a run cannot change it.
 - **What a run logs:** `Live defaults: <origin>` (the file and when it was saved), then `Live settings: …`. A setting a flag moved is marked `(default: X)`. A real-money run moved by a flag also logs a WARNING that it overrides the saved defaults. The trade log's separator row ends `| defaults: <origin>`.
 - **A change that can sell more of the held pairs** is a WARNING in a real-money run only when that run's own flags make it. For a saved change, the red line on the Trading tab is the only warning. `config.rebalance_change_warnings` names the changes ([the list](selling-and-rebalancing.md#settings-changes-that-sell-held-pairs)). **Turning rebalancing on is not one of them,** though the next run may then trim, so follow [the first-run order](selling-and-rebalancing.md#first-run-order-for-rebalancing).
-- **The scheduler checks the file as it starts** (`scheduler._check_live_defaults`). It logs an ERROR when no usable file is saved, or when the saved model file cannot be used, and keeps running. Each run then exits 2 and uses up its slot, since only exit 30 is tried again.
+- **The scheduler checks the file as it starts** (`scheduler._check_live_defaults`). It logs an ERROR when no usable file is saved, or when the saved model file fails its check (`config.check_model_pin`), and keeps running. Each run then exits 2 and uses up its slot, since only exit 30 is tried again. A model trained on a pair database of another format passes that check, and [only the runs refuse it](../known-gotchas/pair-data-and-models.md#checking-a-model-file).
 - **Save in the checkout that trades.** `python3 -m` from another checkout's root saves that checkout's file. From any other folder it saves the file of the checkout pip installed. The server's first log line and `/saved` name the file.
 
 ## What the file holds, and what a missing setting means
@@ -139,7 +139,7 @@ A red banner on the trading page, with a box to tick before Confirm and trade or
 
 The tab shows the server's `/scheduler` page: a Start scheduler button and one row per scheduled run, newest first, up to 168 (`DEFAULTS_SERVER_SCHEDULED_ROWS`).
 
-- **The button passes the same checks as Confirm and trade.** It is disabled while a scheduler runs, while no usable defaults are saved, or while the saved model cannot be used.
+- **The button passes the same checks as Confirm and trade.** It is disabled while a scheduler runs, while no usable defaults are saved, or while the saved model file fails its check (`config.check_model_pin`), which [does not see everything that stops a run](../known-gotchas/pair-data-and-models.md#checking-a-model-file).
 - **One scheduler per computer.** The daemon holds a lock (`config.SCHEDULER_LOCK_FILE`) for its whole life, and a second one exits 1.
 - **A failed pair reads "Not sent:"** when its result says no order went out, and "Not filled:" otherwise.
 - **Writing a run's record never stops the run.**

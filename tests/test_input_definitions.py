@@ -11,7 +11,8 @@ Purpose:
 
 Dependencies:
     kalshi_betting's input_definitions, config, event_types and
-    pair_features, and the made-up stored rows of tests/test_model_wrappers.py.
+    pair_features, and the made-up stored rows and single-contract step of
+    tests/test_model_wrappers.py.
 
 Notes:
     Offline. The formulas behind the columns handed on as stored (net buying,
@@ -23,15 +24,26 @@ import pytest
 
 from kalshi_betting import config, event_types, input_definitions, pair_features
 
-from .test_model_wrappers import _made, _step, _stored
+from .test_model_wrappers import (
+    _OWN_MADE,
+    _contract_a,
+    _contract_step,
+    _made,
+    _made_for_a,
+    _step,
+    _stored,
+)
 
 _DEFINITIONS = input_definitions.DEFINITIONS
 _LEAST = config.MODEL_RESHAPE_LEAST_PRICE
+# The columns a single-contract model reads as the pair database stores them
+_OWN_KEPT = {f"own_{name}" for name in pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS}
 
 
 def test_every_column_a_model_reads_is_defined_and_no_other_is():
     assert set(_DEFINITIONS) == {*config.MODEL_RESHAPED_COLUMNS,
-                                 *pair_features.KEPT_AS_STORED_COLUMNS}
+                                 *pair_features.KEPT_AS_STORED_COLUMNS,
+                                 *config.MODEL_CONTRACT_RESHAPED_COLUMNS, *_OWN_KEPT}
 
 
 @pytest.mark.parametrize("name", _DEFINITIONS)
@@ -39,7 +51,8 @@ def test_a_definition_is_short_and_whole(name):
     what, formula = _DEFINITIONS[name]
     assert what[0].isupper() and what.endswith(".") and 5 <= len(what.split()) <= 50
     # Only a yes or a no and a count of days say all there is to say in words
-    assert bool(formula) != (name in {"a_no_bid", "gap_days", *event_types.EVENT_TYPE_COLUMNS})
+    assert bool(formula) != (name in {"a_no_bid", "own_no_bid", "gap_days",
+                                      *event_types.EVENT_TYPE_COLUMNS})
     # The formula follows "Formula:" on the page
     assert not formula.endswith(".")
 
@@ -120,6 +133,79 @@ def test_each_formula_gives_the_number_the_model_reads():
                          } - handed_on - {"category_score", "tag_score"}
     for name, values in told.items():
         np.testing.assert_allclose(made[name], values, rtol=1e-4, atol=2e-5, err_msg=name)
+
+
+def _by_own_formula() -> dict[str, np.ndarray]:
+    """
+    Work every single-contract column with a formula out again, for contract A of _HOURS.
+
+    Returns:
+        dict[str, np.ndarray]: Column -> its two values. The category and tag
+            scores, which need results to learn from, are left out.
+    """
+    was = {name: np.array(values, dtype=float) for name, values in _HOURS.items()}
+    ask, bid = was["a_yes_ask"], was["a_yes_bid"]
+    # A missing bid counts as 1 cent in the price and as $0 in the width
+    price = (ask + np.nan_to_num(bid, nan=0.01)) / 2
+    # Over 1 hour and 7 days the contract's price was 8c lower in the first hour; unknown
+    # in the second
+    move = _ln_odds(price) - _ln_odds(price - was["a_mid_chg_1h"])
+    out = {
+        "own_price_odds": _ln_odds(price),
+        "own_width": ask - np.nan_to_num(bid),
+        "own_hours_left_log": np.log(1 + was["a_hours_to_deadline"]),
+        "own_quote_age_log": np.log(1 + was["a_quote_age_h"]),
+        "own_open_interest_log": np.log(1 + was["a_open_interest"]),
+        # The longest time the row holds a move over, 0 when it holds none
+        "own_longest_hours_log": np.log(1 + np.max([
+            np.where(np.isfinite(was[f"a_mid_chg_{end}"]), hours, 0)
+            for end, hours in (("1h", 1), ("1w", 168))], axis=0))}
+    for end in ("1h", "1d", "1w", "1m"):
+        out[f"own_volume_{end}_log"] = np.log(1 + was[f"a_volume_{end}"])
+    for end in ("1h", "1w", "longest"):
+        out[f"own_price_move_{end}"] = np.array([move[0], np.nan])
+    out["own_price_move_1d"] = np.full(2, np.nan)
+    return out
+
+
+def test_each_formula_of_a_single_contract_column_gives_the_number_the_model_reads():
+    # In the second hour nobody bids for the contract, so its NO ask is stored as 99 cents
+    hours = dict(_HOURS, a_no_ask=[1 - 0.36, 0.99])
+    made, told = _made_for_a(_stored(2, **hours)), _by_own_formula()
+    # Every formula of a column the first step makes, but the two scores (below)
+    assert set(told) == {name for name in config.MODEL_CONTRACT_RESHAPED_COLUMNS
+                         if _DEFINITIONS[name][1]} - {"own_category_score", "own_tag_score"}
+    for name, values in told.items():
+        np.testing.assert_allclose(made[name], values, rtol=1e-4, atol=2e-5, err_msg=name)
+
+
+def test_with_no_bid_now_a_contract_has_no_longest_move_however_old_its_prices():
+    # Hourly prices for 40 days, with somebody offering to buy in every hour but this last one
+    bids = [0.36] * (40 * 24) + [0.0]
+    leg = pair_features.leg_history(
+        {"ts": 3_600 * hour, "yes_ask_close": 0.40, "yes_bid_close": bid,
+         "no_ask_close": min(1 - bid, 0.99)} for hour, bid in enumerate(bids))
+    hours = leg.ts[-2:]
+    columns = pair_features.contract_columns(leg, hours, deadline_ts=int(hours[-1]) + 86_400,
+                                             trades=None, minutes=None)
+    made = _made_for_a(_stored(2, **{
+        f"a_{name}": columns[name] for name in pair_features.CONTRACT_COLUMNS}))
+    # An hour ago it looked back over 30 days
+    np.testing.assert_allclose(made["own_longest_hours_log"], [np.log(1 + 720), 0], atol=1e-5)
+    assert ("0 means no such move is known, as when nobody is offering to buy the contract now." in
+            _DEFINITIONS["own_longest_hours_log"][0])
+
+
+def test_a_single_contract_category_score_is_the_formula_of_its_definition():
+    pull = config.MODEL_RESHAPE_SCORE_PULL
+    # Six events of one contract and one hour each: four in crypto, two in no category
+    settled, crypto = np.array([1, 1, 1, 0, 0, 1]), np.array([1, 1, 1, 1, 0, 0])
+    rows = _contract_a(_stored(6, a_no_ask=0.64, a_cat_crypto=crypto))
+    made = _contract_step().fit(rows, settled, events=np.arange(6)).transform(rows)
+    beat = settled - 0.38                  # the middle of a 40c ask and a 36c bid
+    score = 4 / (4 + pull) * (beat[:4].mean() - beat.mean())
+    place = list(_OWN_MADE).index("own_category_score")
+    np.testing.assert_allclose(made[:, place], [score] * 4 + [0.0] * 2, atol=1e-6)
 
 
 def test_with_no_bid_now_a_price_move_compares_asking_prices_alone():

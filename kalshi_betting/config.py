@@ -86,8 +86,8 @@ Notes:
     read_model_manifest is the one reader that turns the models folder's
     manifest into entries (newest first; a missing or damaged file gives
     nothing and a damaged entry is skipped, never an error; model_lab's
-    writer reads the file only to add to it), and check_model_pin says
-    whether a pinned model file can be used: a regular file in MODELS_DIR,
+    writer reads the file only to add to it), and check_model_pin checks
+    a pinned model file without loading it: a regular file in MODELS_DIR,
     not a link, whose SHA-256 is the pin's, listed in the manifest, trained
     under the installed library versions. Both use the standard library only, so
     the defaults server and the scheduler can call them.
@@ -1183,12 +1183,12 @@ TRADING_QUERY_MAX_BYTES = min(
 
 # Bytes the confirmation form adds when posted back, at its longest: the
 # fingerprint, nonce and token fields, in model mode the model's file name
-# (model_file, 59 bytes with its "&" for the longest kind's name), and the
+# (model_file, 68 bytes with its "&" for the longest kind's name), and the
 # longest action and attention box fields. The backtest page's filter bar
 # budgets with it (dashboard._sync_max_form_bytes), so a proposal it passes
 # the Trading tab still fits DEFAULTS_SERVER_MAX_REQUEST_BYTES when the
 # trading page posts it back; a test checks the sum against a real form.
-DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES = 277
+DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES = 286
 
 # Bytes the backtest page's filter bar leaves unused under the defaults
 # server's request limit (DEFAULTS_SERVER_MAX_REQUEST_BYTES) when it budgets
@@ -1365,10 +1365,10 @@ NEW_MODELS_COMMAND = "python3 -m kalshi_betting.backtest --new-models-only"
 # The folder that command prepares its files in before it swaps them into place,
 # in the checkout's own folder so that a swap is a rename.
 NEW_MODELS_DIRNAME = ".new-models"
-# It needs this much free disk, in GB (10^9 bytes): room for a second copy of the
-# forecasts file, of the saved backtest and of both pages, and for the new files
-# beside the page.
-NEW_MODELS_MIN_FREE_GB = 3
+# The free disk it needs beside room for a second copy of the forecasts file as it
+# is, in GB (10^9 bytes): for what kinds added to that file take, for a second copy
+# of the saved backtest and of both pages, and for the new files beside the page.
+NEW_MODELS_SPARE_GB = 3
 
 # The file in PROJECT_ROOT (gitignored) where every full backtest run saves
 # what it hands the dashboard, right after the sweep: the BacktestSweep, the
@@ -1388,11 +1388,18 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # change, so an older file is refused rather than misread. A key of the line
 # that its readers do without needs no new tag, such as models_updated, the
 # models --new-models-only brought up to date.
-# v23 adds BacktestSweep.weight_sweep, the run's pairs sized by equal risk and
+# v24 adds what the results say of the single-contract models: how often each
+# one's chance for a pair is the most a forecast may be, and what it would stake
+# there (at_cap and cap_size on ModelView and ModelPartScores, cap_stake on
+# ModelView), and ModelResults.contract_views, their scores on one contract at a
+# time (backtester.ContractView). It also adds ModelResults.picked, the settings
+# picked for each month's model and each final one (backtester.ModelPick); a v23
+# file lacks them all.
+# (v23 added BacktestSweep.weight_sweep, the run's pairs sized by equal risk and
 # by maximum Sharpe (backtester.WeightSweep), and the weighting each
 # simulation sized by (weighting on SweepPoint and CapSweep); a v22 file
 # lacks them.
-# (v22 added ModelResults.band_scores, every column's and Kalshi's price's
+# v22 added ModelResults.band_scores, every column's and Kalshi's price's
 # forecast scores in each band of mid spread; a v21 file lacks it.
 # v21 added ModelResults.conditional_shap, the SHAP values that change each
 # input column together with those that move with it; a v20 file lacks it.
@@ -1448,7 +1455,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v23"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v24"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1656,7 +1663,9 @@ K_BY_DAYS_FILE = PROJECT_ROOT / K_BY_DAYS_FILENAME
 
 # The pair database: one SQLite file in PROJECT_ROOT that holds settled
 # potential time-series pairs (one question at two deadlines), with one row
-# for each pair for each whole UTC hour both of its contracts were open.
+# for each pair for each whole UTC hour both of its contracts were open. It
+# also holds single contracts, each with one row for each whole UTC hour at
+# which it had a quoted price.
 # pair_db.py defines its tables, writes a whole database (pair_db.write_pair_data)
 # and opens it read-only (pair_db.open_read_only); pair_features.py names its
 # columns, says what each one means and works each one out
@@ -1672,7 +1681,7 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # pair_db.open_read_only refuses a file that holds any other text there. A
 # change to the tables, or to what a column means or how it is measured,
 # needs a new value, so an older file is refused instead of read as the new one
-PAIR_DATA_FORMAT = "pair-data-v7"
+PAIR_DATA_FORMAT = "pair-data-v8"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
 # span it covers never depends on how far back any one run reads.
 # backtester.potential_pairs reads the settled markets from this day on and
@@ -1787,8 +1796,8 @@ PAIR_DATA_LEG_CACHE_SIZE = 64
 # per one-hot column): with the roughly 870 one-hot columns Kalshi's
 # categories and tags can give, a batch is about 35 MB
 PAIR_DATA_INSERT_BATCH_ROWS = 5_000
-# The largest share of the markets in the list of potential pairs whose candle
-# fill may fail before a backtest run refuses to rebuild the pair database:
+# The largest share of the potential pairs' markets whose candle fill may fail
+# before a backtest run refuses to rebuild the pair database:
 # 0.05, 5%. The pairs of the markets a fill got no candles for would be left
 # out as no_candles, so past this share backtest._refresh_pair_data keeps the
 # old file, with one WARNING. A miss is either a request Kalshi failed or
@@ -1796,14 +1805,17 @@ PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 # misses on every run (no close time to end a request at, none served by
 # either endpoint, or no candle in its window); should misses of that second
 # kind ever pass this share, every rebuild is refused until it is raised.
-# The real rebuild of 17 December 2026 got no candles for 22 of its list's
+# The real rebuild of 17 December 2026 got no candles for 22 of its pairs'
 # 2,292 markets (about 1%), well inside this share.
 # The same share caps the one-minute prices that may be missing, there
 # counted by how long the markets without any were open and not by market
 # (backtester._fill_minute_candles), because a long-lived market fills more
 # hourly rows. It cannot see a market Kalshi answers only in part: such hours
 # are found one by one (pair_features.minutes_complete), their moves count as
-# not known, and the writer's last log line counts them
+# not known, and the writer's last log line counts them.
+# The contracts in no pair are downloaded after the pairs' and never stop a
+# rebuild: when more than this share of them have prices missing, the run logs
+# one WARNING (backtest._log_unpaired_fill)
 PAIR_DATA_MAX_FAILED_SHARE = 0.05
 # The smallest share of the old pair database's pairs a rebuild must keep:
 # 0.90, 90%. backtest._refresh_pair_data counts the pairs the old file holds
@@ -1823,34 +1835,81 @@ PAIR_DATA_MIN_KEPT_SHARE = 0.90
 # the layout's one shape check). A model here forecasts the chance that a
 # time-series pair pays, from the pair database's columns. The backtester
 # binds its model constants by value:
-# for the results' layout, the eight below, MODEL_FILE_PATTERN, and
+# for the results' layout, those below (MODEL_CONTRACT_BASE only through
+# is_contract_kind), MODEL_FILE_PATTERN, and
 # MODEL_CALIBRATION_BINS, MODEL_IMPORTANCE_TOP and MODEL_TRAINING_CHANGE_NAMES in the
 # "Model training" block; for the models' replays and scores,
-# MODEL_RULES_CHOICES and its two values (model mode's block), and
+# MODEL_RULES_CHOICES and its two values and MODEL_PROBABILITY_BOUNDS (model
+# mode's block), and
 # MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model training" block). A test
 # that patches one patches the backtester's
 # binding. A change to any of them, a page name included, changes the
 # backtest's code fingerprint: the next --dashboard-only then refuses the
 # saved sweep until a full backtest run saves a new one (or
 # --accept-changed-simulator is passed).
-# The four kinds of model, in the order every table and menu shows them: a
+# The four kinds of pair model, in the order every table and menu shows them: a
 # logistic regression ("logit"), a random forest, XGBoost (gradient-boosted
 # trees) and a small neural network. ModelResults names each kind by these
 # words in its final_models, not_trained and per-kind tables
 MODEL_KINDS: tuple[str, ...] = ("logit", "random_forest", "xgboost", "neural_network")
-# The fifth forecast MODEL_EQUAL_AVERAGE adds: the plain average of the four
-# kinds' chances. It is trained on nothing itself, so it is not in MODEL_KINDS
+# The one more forecast MODEL_EQUAL_AVERAGE adds: the plain average of the four
+# pair kinds' chances. It is trained on nothing itself, so it is not in MODEL_KINDS
 MODEL_AVERAGE_KIND = "equal_average"
+# The single-contract kinds: the same four sorts of model, each forecasting the
+# chance that one contract settles YES. Asked about both contracts of a pair, it
+# gives the chance the pair pays (model_wrappers.PairFromContracts). A training
+# run trains every kind here beside MODEL_KINDS; with none, it trains no model of
+# single contracts. A run's results list every kind here, trained or with why
+# not, or none of them (backtester._model_kind_problems). Annotated, as
+# MODEL_KINDS is: new_models edits only annotated lists of kinds
+MODEL_CONTRACT_KINDS: tuple[str, ...] = (
+    "contract_logit", "contract_random_forest", "contract_xgboost", "contract_neural_network")
+# The kind whose settings, grid and training version each one uses
+MODEL_CONTRACT_BASE: dict[str, str] = {
+    "contract_logit": "logit", "contract_random_forest": "random_forest",
+    "contract_xgboost": "xgboost", "contract_neural_network": "neural_network"}
 # Every kind a model file, a saved choice of one or a run's results may name,
 # in the order every table and menu shows them. The average is here whether or
 # not it is switched on: a choice of it that was saved while it was on must
-# still be read once it is off, or every live run would stop
-MODEL_FILE_KINDS: tuple[str, ...] = (*MODEL_KINDS, MODEL_AVERAGE_KIND)
+# still be read once it is off, or every live run would stop. So is every
+# single-contract kind, whether or not a run trains it, for the same reason
+MODEL_FILE_KINDS: tuple[str, ...] = (*MODEL_KINDS, MODEL_AVERAGE_KIND, *MODEL_CONTRACT_BASE)
 # Each kind's name as a page shows it: the header of each trained kind's
 # column in a view (ModelView.columns)
 MODEL_NAMES: dict[str, str] = {
     "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
-    "neural_network": "Neural network", MODEL_AVERAGE_KIND: "Equal average"}
+    "neural_network": "Neural network", MODEL_AVERAGE_KIND: "Equal average",
+    "contract_logit": "Logit (single)", "contract_random_forest": "Random forest (single)",
+    "contract_xgboost": "XGBoost (single)",
+    "contract_neural_network": "Neural network (single)"}
+
+
+def model_family(kind: str) -> str:
+    """
+    Name the kind whose settings a kind uses: itself, or a single-contract kind's base.
+
+    Args:
+        kind (str): One of MODEL_FILE_KINDS.
+
+    Returns:
+        str: That kind, e.g. "xgboost" for "contract_xgboost".
+    """
+    return MODEL_CONTRACT_BASE.get(kind, kind)
+
+
+def is_contract_kind(kind: str) -> bool:
+    """
+    Say whether a kind is a single-contract kind, whatever kinds a run was asked for.
+
+    Args:
+        kind (str): One of MODEL_FILE_KINDS.
+
+    Returns:
+        bool: True for one of the four single-contract kinds.
+    """
+    return kind in MODEL_CONTRACT_BASE
+
+
 # The simple forecasts every model is compared with (backtester.ModelYardstick),
 # in table order, each with the name a page shows. Each is the chance that a
 # pair pays, worked out from the pair's gap (the later contract's middle price
@@ -1891,6 +1950,12 @@ MODEL_RANKINGS: tuple[str, ...] = ("kept", "reversed", "fixed")
 MODEL_METRICS: tuple[str, ...] = (
     "accuracy_ratio", "precision", "recall", "f1", "f0_5", "brier_score", "log_loss",
     "share_paid")
+# The forecast rows of the single-contract models' own table, where one contract at
+# a time is forecast (ContractView.metrics): those of MODEL_METRICS that say how good
+# a forecast is. Precision, recall, F1 and F0.5 judge what it would buy, and the bot
+# never buys one contract alone. ContractView.share_yes is the base rate, in
+# share_paid's place
+MODEL_CONTRACT_METRICS: tuple[str, ...] = ("accuracy_ratio", "brier_score", "log_loss")
 # Which hours a view's forecast rows count: "all", every hour of the view's
 # pairs in which the pair could be bought (the scores read a fixed-rate
 # sample of them), or "monday", only the weekly checkpoint hour the backtest
@@ -2004,11 +2069,13 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 MODEL_SCORE_READ_WORKERS = 4
 
 # ── Model training (model_lab.py) ─────────────────────────────────────────────
-# model_lab.py trains the four kinds of model on the pair database and tests
-# them month by month ("walk-forward"): each tested month has its own model,
-# which learned only from pairs whose outcome was known before that month
-# began and is scored on that month's hours. A final model of each kind is
-# then built the same way from every pair known by the last day of data.
+# model_lab.py trains the four kinds of pair model (MODEL_KINDS) and the four
+# kinds that forecast one contract at a time (MODEL_CONTRACT_KINDS) on the pair
+# database and tests them month by month ("walk-forward"): each tested month has
+# its own model, which learned only from pairs, or single contracts, whose
+# outcome was known before that month began and is scored on that month's hours.
+# A final model of each kind is then built the same way from all that are known
+# by the last day of data.
 # Every full backtest run trains them (backtest._train_models calls
 # model_lab.train_in_process into MODELS_DIR, after the pair database's rebuild
 # and before the sweep; --no-models skips it) and replays each trained model
@@ -2032,12 +2099,19 @@ MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
 # be bought in that month, and for every pair's row at each day's 9am
 # Pacific checkpoint, with each row's facts beside it (its pair's outcome,
 # break-even price, event group and four asks). It also holds each month's
-# single k, each test pair's deadlines, categories and tags, and how each
-# month's model scored on the hours it learned from. Outside
-# model_lab's own training, its eight readers daily_forecasts, scored_rows,
-# pair_facts, yardstick_hours, forecasts_belong_to, settings_changed_since,
-# same_hours_differ and run_from_file are the only code that reads its tables;
-# no other module reads its SQL
+# single k, each test pair's deadlines, categories and tags, how each
+# month's model scored on the hours it learned from, and the settings picked
+# for each model with every choice's score, or why none was picked. For the
+# single-contract models it holds four tables more: the chance each gave both
+# contracts of every pair it forecast (leg_forecasts), the settled contracts
+# they are scored on (tested_contracts), a sample of those contracts' hours and
+# every one of theirs at a Monday checkpoint (contract_test_rows), and each
+# model's forecast of each hour kept (contract_forecasts). Outside
+# model_lab's own training, its ten readers daily_forecasts, scored_rows,
+# contract_scored_rows, leg_rows, pair_facts, yardstick_hours,
+# forecasts_belong_to, settings_changed_since, same_hours_differ and
+# run_from_file are the only code that reads its tables; no other module reads
+# its SQL
 MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
 # The SHA-256 of the forecasts file as training left it, in a text file beside
 # it. A training run carries on with the forecasts file only when the two agree;
@@ -2048,8 +2122,8 @@ MODEL_PREDICTIONS_CHECKSUM_FILENAME = "predictions.sha256"
 # refuses a file that holds any other, and a training run starts a new file
 # instead of reusing one. Changing a table's columns, or what a value in one
 # means, needs a new text. A new table does not: a run adds the table to the
-# file it carries on with, and a reader that needs it says to train again
-# when it is missing
+# file it carries on with. A reader that may be given an older file looks for
+# the table first and, when it is missing, says to train again or does without
 MODEL_PREDICTIONS_FORMAT = "model-predictions-v1"
 # The list of final model files, inside the models folder: a JSON object
 # holding MODEL_MANIFEST_FORMAT and one entry per final model file
@@ -2064,16 +2138,20 @@ MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 # every model a new key, and a live run in model mode refuses every file that
 # holds the old one, so change it only when a file can no longer be read as
 # before. A field its readers may ignore needs no new text: "row_weights",
-# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one, and
-# "changes", which it holds only when a change of MODEL_CHANGES is on, another.
+# which a file holds only when MODEL_ROW_WEIGHTS is not "hour", is one;
+# "changes", which a pair model's file holds only when a change of MODEL_CHANGES
+# is on and a single-contract model's always, is
+# another; and "picked", the settings picked for the model with every choice's
+# score, or why none was, which a file of any kind but the average holds, a third.
 # Nor does a model built from model_wrappers.py: each part there carries a
 # version of its own, and loading refuses a different one
 MODEL_FILE_FORMAT = "model-file-v1"
 # The log file a training run writes, in PROJECT_ROOT: when it started, one
-# line for each tested month and kind (trained or reused), and how it
-# finished or why it failed. model_lab's command line and a backtest run's
-# training (backtest._train_models) read MODEL_LAB_LOG_FILE when they run, so
-# tests can point it elsewhere
+# line for each tested month and kind (trained or reused), one for the settings
+# picked for each model it trained, and how it finished or why it failed.
+# model_lab's command line and a backtest run's training
+# (backtest._train_models) read MODEL_LAB_LOG_FILE when they run, so tests can
+# point it elsewhere
 MODEL_LAB_LOG_FILENAME = "kalshi_model_lab.log"
 MODEL_LAB_LOG_FILE = PROJECT_ROOT / MODEL_LAB_LOG_FILENAME
 # The days after contract B's stated deadline before a pair's outcome counts
@@ -2084,11 +2162,14 @@ MODEL_LAB_LOG_FILE = PROJECT_ROOT / MODEL_LAB_LOG_FILENAME
 # as its event happens, but a NO only after its deadline has passed (half of
 # them within about 10 hours, 95% within about 5.5 days), so without these
 # days the newest pairs that paid on two NOs would be missing from training
-# and from the tests
+# and from the tests. A single contract follows the same rule by its own stated
+# deadline
 MODEL_LABEL_SETTLE_DAYS = 14
 # The most hourly rows one month's model learns from: 200,000. Each row is
 # kept or not by a fixed hash of its two tickers and its hour
-# (model_lab.row_draw). With MODEL_ROW_WEIGHTS at "hour" there is one rate for
+# (model_lab.row_draw), or, for a single-contract model, by the draw stored with
+# each contract's hour (pair_features.contract_draw). With MODEL_ROW_WEIGHTS at
+# "hour" there is one rate for
 # the whole month, min(1, this / the month's rows), so every row counts the
 # same and a pair gives rows in proportion to the hours it could be bought.
 # With any other choice a row that counts more is kept more often, and the
@@ -2111,19 +2192,23 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 #     calibrate the model stay as pair_planned has them
 #   pair_leaf: pair_planned, with a larger smallest leaf for the random forest
 #     (model_lab._leaf_size), so one leaf is not filled by one pair's hours
-# Any value but "hour" gives every model a new key, so each is trained again,
-# and needs scikit-learn 1.7 or later: before that its neural network takes no
-# weights. pyproject.toml allows 1.6, since "hour" passes none.
+# Any value but "hour" gives every pair model a new key, so each is trained again,
+# and trains no single-contract model: those are built for "hour" alone. So once a
+# saved backtest has results for one, such a change needs a full backtest
+# (new_models.load_saved_run).
 # scripts/model_weight_test.py compares them on past purchases. The Models page
 # says which one its models were trained with, in MODEL_ROW_WEIGHT_NOTES' words
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")
 MODEL_ROW_WEIGHTS = "hour"
-# The fewest planned hours a pair is counted as having: 24, so a pair first
-# listed on contract A's deadline day does not count for many times its share.
+# The fewest planned hours a pair, or a single contract, is counted as having: 24,
+# so one first listed on its deadline day does not count for many times its share.
 # The monthly k every model is compared with counts pairs this way whatever
 # MODEL_ROW_WEIGHTS says, so a change here needs a full backtest
-# (new_models.check_shared_settings)
+# (new_models.check_shared_settings). The neural network counts them this way
+# too when it decides where to stop (MODEL_PARAMS), so a change gives its models
+# a new key whatever else is set. As shipped it gives every kind's models one,
+# since the switches that are on (MODEL_CHANGES) count this way too
 MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # About how many rows "pair_capped" keeps of a pair that could be bought in
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
@@ -2143,15 +2228,17 @@ MODEL_ROW_WEIGHT_NOTES: dict[str, str] = {
     "pair_leaf": "Each pair counts about once, and each forecast of the random forest rests on "
                  "more rows"}
 # Whether each model starts from Kalshi's own price. The price here is the
-# chance the month's single k gives a pair, 1 - k x its gap (model_lab.monthly_k).
+# chance the month's single k gives a pair, 1 - k x its gap (model_lab.monthly_k);
+# for a single-contract model it is the middle of the contract's own prices.
 # With True, XGBoost and the logistic regression learn only what to add to that
-# price, and a last step takes the place of calibration for all four kinds: in
+# price, and a last step takes the place of calibration for every kind: in
 # log-odds, the forecast is the price + a level + a share of the model's
 # difference from the price. The level and the share (0 to 1) are fitted on
 # events the model did not learn from and pulled toward 0, so a model that adds
-# nothing gives the price back (model_wrappers.fit_last_step). It gives every
-# model a new key. False, as shipped, changes nothing
-MODEL_PRICE_START = False
+# nothing gives the price back (model_wrappers.fit_last_step). True, as shipped;
+# with False each model forecasts on its own and is calibrated
+# (MODEL_CALIBRATION). Each way gives every model its own key
+MODEL_PRICE_START = True
 # How hard the last step's level and share are pulled towards 0, where a forecast
 # is the price itself: 8 x each one squared is added to the misses it is fitted
 # on, one miss per event. Fixed, never chosen from the data
@@ -2159,26 +2246,29 @@ MODEL_LAST_STEP_PULL = 8.0
 # Whether each model has settings chosen for how many events there are, not how
 # many hours. An event's hours all share its result, so a few hundred events can
 # look like tens of thousands of separate facts to a model that counts rows.
-# With True, every kind takes MODEL_SIZED_PARAMS in place of MODEL_PARAMS, rows
-# are chosen and weighted as "pair_planned" does whatever MODEL_ROW_WEIGHTS
+# With True, every pair kind takes MODEL_SIZED_PARAMS in place of MODEL_PARAMS,
+# rows are chosen and weighted as "pair_planned" does whatever MODEL_ROW_WEIGHTS
 # says, and the weights XGBoost and the logistic regression learn with add up to
-# the number of events. It gives every model a new key, and its neural network
-# needs scikit-learn 1.7 or later. False, as shipped, changes nothing
+# the number of events. It gives every pair model a new key, and no single-contract
+# model is trained, since those are built for hour weights alone: turning it on then
+# needs a full backtest, as another MODEL_ROW_WEIGHTS does. False, as shipped,
+# changes nothing
 MODEL_SIZED_TO_EVENTS = False
 # Whether each model reads its inputs in a form that is easier to learn from. With
-# True, every model starts with one more step (model_wrappers.ReshapedInputs) that
-# turns the pair database's columns into MODEL_RESHAPED_COLUMNS: a missing bid
+# True, every pair model starts with one more step (model_wrappers.ReshapedInputs)
+# that turns the pair database's columns into MODEL_RESHAPED_COLUMNS: a missing bid
 # counts as a bid of $0 (1 cent in Kalshi's own chance, as everywhere else), huge
 # counts are drawn in with a logarithm, columns that say the same thing are merged,
-# and a pair's categories become one number and its tags another. The step is saved
+# and a pair's categories become one number and its tags another. A single-contract
+# model has a step of its own (model_wrappers.ContractInputs), which makes
+# MODEL_CONTRACT_RESHAPED_COLUMNS of its one contract's columns. The step is saved
 # inside the model's file, so training, the monthly tests, the backtest's replays
 # and live runs all read a row the same way. The pair database stays as it is, and
-# so does the outcome a model learns to forecast: whether the pair pays. True, as
-# shipped, by the user's choice: no accuracy test has compared the two ways yet.
-# With False the models read the stored columns themselves. Each way gives every
-# model its own key, so the first training one way trains them all, and switching
-# back uses the other way's again. A live run follows the model file saved for it,
-# never this setting
+# so does the outcome a model learns to forecast. True, as shipped, by the user's
+# choice: no accuracy test has compared the two ways yet. With False the models read
+# the stored columns themselves. Each way gives every model its own key, so the
+# first training one way trains them all, and switching back uses the other way's
+# again. A live run follows the model file saved for it, never this setting
 MODEL_RESHAPED_INPUTS = True
 # The numbers that step uses. Fixed, never chosen from results:
 #   LEAST_PRICE: a price is held at least half a cent from $0 and from $1 before it
@@ -2193,7 +2283,7 @@ MODEL_RESHAPE_LEAST_PRICE = 0.005
 MODEL_RESHAPE_LEAST_HOURS = 12
 MODEL_RESHAPE_SCORE_PULL = 20
 MODEL_RESHAPE_SCORE_PARTS = 5
-# The columns each model then reads, in order, each with what it holds in plain
+# The columns each pair model then reads, in order, each with what it holds in plain
 # words (the Models page shows them). "Log-odds" is the natural log of a chance over
 # its opposite: 0 for 50%, about 2.2 for 90%. A column "in log form" holds the
 # natural log of 1 + the number. No statement here that the simulator reads, itself
@@ -2253,8 +2343,34 @@ MODEL_RESHAPED_COLUMNS: dict[str, str] = {
 # wider gap never raises it. They stand in for the limits in MODEL_SIZED_PARAMS,
 # which name the pair database's columns
 MODEL_RESHAPED_LIMITS: dict[str, int] = {"price_odds": 1, "gap_over_pace": -1}
-# Whether a training run adds a fifth forecast, "Equal average": the plain
-# average of the four kinds' chances. With True it is in the results, the
+# The reshaped columns a single-contract model reads, each with what it holds (as
+# MODEL_RESHAPED_COLUMNS does for a pair model). "own_" means the one contract
+# forecast. Every name is written out, so no loop variable joins those above
+MODEL_CONTRACT_RESHAPED_COLUMNS: dict[str, str] = {
+    "own_price_odds": "The contract's mid price in log-odds; a missing YES bid counts as 1 cent",
+    "own_no_bid": "1 when nobody bids for the contract, else 0",
+    "own_width": "The contract's YES ask less its YES bid; with no bid, the whole ask",
+    "own_hours_left_log": "Hours to the contract's deadline, in log form",
+    "own_quote_age_log": "How many hours old the contract's quotes are, in log form",
+    "own_volume_1h_log": "Contracts traded in the last hour, in log form",
+    "own_volume_1d_log": "Contracts traded in the last day, in log form",
+    "own_volume_1w_log": "Contracts traded in the last 7 days, in log form",
+    "own_volume_1m_log": "Contracts traded in the last 30 days, in log form",
+    "own_open_interest_log": "Contracts held open, in log form",
+    "own_price_move_1h": "How far the contract's price moved, in log-odds, over the last hour",
+    "own_price_move_1d": "How far the contract's price moved, in log-odds, over the last day",
+    "own_price_move_1w": "How far the contract's price moved, in log-odds, over the last 7 days",
+    "own_price_move_longest": "How far the contract's price moved, in log-odds, over the longest "
+                              "time there are prices for, up to 30 days",
+    "own_longest_hours_log": "How many hours that longest time is, in log form; 0 when there is "
+                             "none",
+    "own_category_score": "How much more often past contracts of its category settled YES than "
+                          "their price said, less the same for all past contracts, each event "
+                          "counting once and drawn toward 0 when there are few; 0 for a category "
+                          "with no record",
+    "own_tag_score": "The same for its tags, averaged over the tags it has"}
+# Whether a training run adds one more forecast, "Equal average": the plain
+# average of the four pair kinds' chances. With True it is in the results, the
 # replays and the list of models that can be chosen, saved as one file that
 # holds the four models. It needs all four: when one is not trained, neither is
 # it. The four models themselves stay as they were. False, as shipped, changes
@@ -2263,20 +2379,22 @@ MODEL_EQUAL_AVERAGE = False
 # The changes to training that can be switched on, by the name a training run
 # and the Models page know them by, each with what it does in plain words
 MODEL_CHANGES: dict[str, str] = {
-    "price_start": "Each forecast starts from Kalshi's own price for the pair and moves toward "
-                   "the model's own chance only as far as events it had not learned from support.",
+    "price_start": "Each forecast starts from Kalshi's own price for the pair, or for the one "
+                   "contract, and moves toward the model's own chance only as far as events it "
+                   "had not learned from support.",
     "all_events": "Each model is calibrated on every event it learned from, not only the newest: "
                   "the events are dealt into five parts, and each part is forecast by a model "
                   "that learned from the other four.",
     "sized_to_events": "Each model has simpler settings, chosen for how many events there are "
                        "and not how many hours, and each pair counts about once however many "
                        "hours it was open.",
-    "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
-                     "models' chances, each counting the same.",
+    "equal_average": "The Equal average is one more forecast: the plain average of the four "
+                     "pair models' chances, each counting the same.",
     "reshaped_inputs": "Each model reads its inputs in a form that is easier to learn from: a "
-                       "missing bid counts as $0, huge counts are drawn in, columns that say "
-                       "the same thing are merged, and a pair's categories are one number and "
-                       "its tags another."}
+                       "missing bid counts as $0 for a pair model (for a single-contract model "
+                       "as 1 cent in the contract's price and as $0 in its width), huge counts "
+                       "are drawn in, columns that say the same thing are merged, and a pair's "
+                       "or a contract's categories are one number and its tags another."}
 # Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
 # MODEL_ROW_WEIGHTS other than "hour", that choice's own name. The backtester
 # reads only these names: a rebuild refuses a saved run when any value the
@@ -2348,38 +2466,60 @@ MODEL_ACCURACY_TEST_DIR = PROJECT_ROOT / MODEL_ACCURACY_TEST_DIRNAME
 # it is tested too. With fewer, nothing is tested and no model is trained
 MODEL_MIN_TRAIN_PAIRS = 300
 MODEL_MIN_TRAIN_EVENTS = 100
+# The fewest settled contracts a single-contract model may learn from. They must
+# lie on at least MODEL_MIN_TRAIN_EVENTS event groups, as the pairs must
+MODEL_MIN_TRAIN_CONTRACTS = 300
+# Two contracts of one question count as one event (model_lab._contract_groups)
+# when they were planned to be open at the same time for more than this many
+# hours: 24. One thing happening can then settle both. A question asked every week
+# is usually a new event each week: one week's contract is open beside the next
+# one for a few hours at most. But the rule counts to the end of the stated
+# deadline, because the real close can give the result away. A market that closed
+# as its last day began so counts as open for up to about 20 hours more, which can
+# join two weeks. The training log gives the biggest event's share of the votes
+# held back to pick settings on, which is high when many weeks were joined
+MODEL_CONTRACT_GROUP_OVERLAP_HOURS = 24
 # A one-hot column (one Kalshi category or tag on one contract) is an input
-# of a month's model only when the pairs it learns from carry it on at least
-# 5 event groups: a column found on one event's pairs alone would let the
-# model learn that event's outcome
+# of a month's model only when the pairs it learns from, or the single contracts,
+# carry it on at least 5 event groups: a column found on one event alone would
+# let the model learn that event's outcome
 MODEL_MIN_ONEHOT_EVENTS = 5
-# Calibration: each month's model learns from its older event groups and is
-# then calibrated (its forecasts mapped to how often pairs really paid) on
-# its newest ones, which it never learned from. The newest groups are kept
-# back until they hold at least 20% of the month's pairs and at least 30
-# groups; with too few groups the month's model learns from them all and is
-# not calibrated. MODEL_CALIBRATION picks the events:
-#   newest_events: as above, the shipped choice
-#   all_events: every one of them. The month's events are dealt into
-#     MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a model that
-#     learned from the other four, and the month's model is calibrated on all
-#     those forecasts and then learns from every event. It trains six models
-#     in place of one, and gives every model a new key. A month whose events
-#     cannot be dealt out so does as newest_events
-MODEL_CALIBRATION = "newest_events"
+# Calibration: a model's forecasts are mapped to how often pairs really paid,
+# or single contracts settled YES, on events it did not learn from. With
+# MODEL_PRICE_START on, its last step takes this mapping's place, fitted on the
+# same events. MODEL_CALIBRATION picks them:
+#   newest_events: each month's model learns from its older event groups and
+#     is calibrated on its newest ones. The newest groups are kept back until
+#     they hold at least 20% of the month's pairs (or single contracts) and at
+#     least 30 groups; with too few groups the month's model learns from them
+#     all and is not calibrated
+#   all_events, the shipped choice: every one of them. The month's events are
+#     dealt into MODEL_CALIBRATION_FOLDS (5) parts, each part is forecast by a
+#     model that learned from the other four, and the month's model is
+#     calibrated on all those forecasts and then learns from every event. It
+#     trains six models in place of one. A month whose events cannot be dealt
+#     out so does as newest_events
+# Each choice gives every model its own key
+MODEL_CALIBRATION = "all_events"
 MODEL_CALIBRATION_CHOICES: tuple[str, ...] = ("newest_events", "all_events")
 MODEL_CALIBRATION_FOLDS = 5
 MODEL_CALIBRATION_SHARE = 0.20
 MODEL_MIN_CALIBRATION_EVENTS = 30
 # The least slope a calibration on every event may have. Above 0, so it keeps the
-# order the model ranks pairs in
+# order the model ranks pairs in. With MODEL_PRICE_START on, as shipped, the last
+# step takes calibration's place and this number has no effect; while every event
+# calibrates, a change to it still gives every model a new key
 MODEL_LEAST_SLOPE = 0.1
 # The seed every model and every random choice of training starts from (any
 # fixed number: changing it gives every month's model a new key)
 MODEL_SEED = 20_261_216
-# Each kind's settings, handed to its scikit-learn or XGBoost estimator as
-# keywords (the seed is MODEL_SEED's). A change to one gives every month's
-# model of that kind a new key, so each is trained and scored again:
+# Each kind's settings, handed as keywords to its scikit-learn or XGBoost
+# estimator, or to model_wrappers.EventStopNetwork for the neural network (the
+# seed is MODEL_SEED's). What MODEL_TUNING_GRIDS lists values for is picked for
+# each model, on past events held back for that, and what is here stands when
+# nothing could be picked. A single-contract kind uses its family's (model_family).
+# A change to one gives every month's model of that kind, and of its
+# single-contract kind, a new key, so each is trained and scored again:
 #   logit: a logistic regression (C is the inverse of its penalty on large
 #     weights; max_iter the most steps its solver takes), after empty values
 #     are filled with each column's median, with a "was empty" column for
@@ -2390,15 +2530,23 @@ MODEL_SEED = 20_261_216
 #     round's step 0.05, each tree seeing 80% of the rows and 80% of the
 #     columns, on 4 threads (it reads empty values itself)
 #   neural_network: two hidden layers of 64 and 32 units with a penalty of
-#     0.001 on large weights, stopping when a tenth of its rows kept back stop
-#     improving, after the same fill and scaling as logit
+#     0.001 on large weights (alpha), stopping when its forecasts for whole
+#     events kept back (held_share, 15% of them) stop improving, or after 20
+#     passes through its rows (most_passes), after the same fill and scaling as
+#     logit. It learns from 200 rows a step (batch_rows), looks at the events
+#     kept back every 50 steps (look_every), and stops after 10 looks in a row
+#     (patience) that did not lower their log loss by 0.0001 (least_gain)
 MODEL_PARAMS: dict[str, dict] = {
     "logit": {"C": 1.0, "max_iter": 2_000},
     "random_forest": {"n_estimators": 200, "max_depth": 10, "min_samples_leaf": 50,
                       "n_jobs": 4},
     "xgboost": {"n_estimators": 300, "max_depth": 5, "learning_rate": 0.05, "subsample": 0.8,
                 "colsample_bytree": 0.8, "tree_method": "hist", "n_jobs": 4},
-    "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "early_stopping": True},
+    # The network that stops on whole events. The stop rule's numbers are
+    # MODEL_SIZED_PARAMS' own, copied, never tuned; only "passes" is tuned
+    "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "held_share": 0.15,
+                       "batch_rows": 200, "look_every": 50, "patience": 10,
+                       "least_gain": 0.0001, "most_passes": 20},
 }
 # Each kind's settings with MODEL_SIZED_TO_EVENTS on. Chosen once and not tuned:
 # picking the best of several would use up the past months a test can still learn
@@ -2410,13 +2558,8 @@ MODEL_PARAMS: dict[str, dict] = {
 #     no opinion, and a limit on every price column: -1 for one whose rise means a
 #     wider gap (the forecast may only fall as it rises), 1 for one whose fall
 #     does. Kalshi's fee can move either way as a gap widens, so it has no limit
-#   neural_network: the same layers, trained by model_wrappers.EventStopNetwork,
-#     which reads the rest: penalty (its penalty on large weights is this / the
-#     events it learns from), held_share (the share of events kept back to say when
-#     to stop), batch_rows (rows a step), look_every (steps between two looks at
-#     the events kept back), patience (looks with no gain before it stops),
-#     least_gain (the smallest gain in log loss that counts as one) and
-#     most_passes (times through its rows)
+#   neural_network: only its penalty on large weights differs. In place of alpha
+#     it is penalty / the number of events it learns from
 MODEL_SIZED_PARAMS: dict[str, dict] = {
     "logit": MODEL_PARAMS["logit"] | {"C": 0.01},
     "random_forest": MODEL_PARAMS["random_forest"] | {
@@ -2434,20 +2577,54 @@ MODEL_SIZED_PARAMS: dict[str, dict] = {
         "penalty": 2_000, "held_share": 0.15, "batch_rows": 200, "look_every": 50,
         "patience": 10, "least_gain": 0.0001, "most_passes": 20},
 }
+# The share of a model's known pairs (or single contracts) whose events are held back,
+# newest first, to pick its settings on, and the fewest event groups that part may hold
+MODEL_VALIDATION_SHARE = 0.20
+MODEL_MIN_VALIDATION_EVENTS = 30
+# The parts the held-back events are dealt into, so each candidate's last step is fitted
+# on held-back events other than the ones it is scored on
+MODEL_TUNING_FOLDS = 5
+# "best": the candidate with the lowest log loss on the held-back events; an exact tie
+# goes to the one whose own forecasts stay closest to Kalshi's price there.
+# "one_standard_error", the cautious choice: of the candidates that are not worse than
+# the best by more than one standard error of their event-by-event difference, the one
+# closest to the price. Each pick records what the other rule would have taken
+MODEL_TUNING_RULE = "best"
+MODEL_TUNING_RULES = ("best", "one_standard_error")
+# The network's choice that keeps its own stop, on events it keeps back itself
+MODEL_TUNING_EVENT_STOP = "event_stop"
+# What is tried for each kind: setting -> values. A kind's candidates are every
+# combination, the first setting changing slowest. The order decides only between
+# candidates that tie on the score and on how close they stay to the price.
+# min_child_weight is in XGBoost's own unit, the summed hessian of a branch's rows: at
+# these prices 1,500 is roughly 6,000 to 17,000 hours, so in a month of fewer than about
+# 30,000 rows a candidate with 1,500 splits nothing and gives the price plus one number.
+# An empty dict tunes nothing
+MODEL_TUNING_GRIDS: dict[str, dict[str, tuple]] = {
+    "logit": {"C": (0.00001, 0.0001, 0.001, 1.0)},
+    "random_forest": {},
+    "xgboost": {"n_estimators": (5, 25, 100, 300), "max_depth": (1, 2, 5),
+                "min_child_weight": (1_500, 1)},
+    "neural_network": {"passes": (1, 3, 10, MODEL_TUNING_EVENT_STOP)},
+}
 # Each kind's training version: how many times the code that trains it has
 # changed what it learns. A trained model is used again for as long as its rows,
 # settings and libraries are the same, and nothing in those says that the code
 # changed, so raise a kind's number by 1 with any change to the training code
-# that could give that kind another model or other scores. Its models are then
-# trained again and no other kind's are. Code that only runs with a switch of
-# MODEL_CHANGES on has a version word of its own in model_lab.py, to change
-# instead. tests/test_training_versions.py fails when the training code changes
-# and neither was raised. 1 is where every kind starts and is left out of a
-# model's key (model_lab._model_key). Each kind is spelled out: a loop over
-# MODEL_KINDS here would make every saved backtest look like another version's
+# that could give that kind another model or other scores. Its models and its
+# single-contract kind's are then trained again and no others. Code that only runs
+# with a switch of MODEL_CHANGES on has a version word of its own in model_lab.py,
+# to change instead. The price start and the reshaped inputs have two: one for the
+# pair models and one for the single-contract models. The code that picks settings
+# has a word too (_TUNING_VERSION). A change to model_wrappers.EventStopNetwork
+# raises the neural network's number here as well as _SIZED_VERSION.
+# tests/test_training_versions.py fails when the training code changes and what it
+# asks for was not raised. 1 is where every kind starts and is left out of a model's
+# key (model_lab._model_key). Each kind is spelled out: a loop over MODEL_KINDS here
+# would make every saved backtest look like another version's
 # (backtest._config_closure counts a loop's variable as a setting)
 MODEL_TRAINING_VERSIONS: dict[str, int] = {
-    "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 1}
+    "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 2}
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
 # hours than this, the scores read only those whose row_draw is below
@@ -2455,6 +2632,13 @@ MODEL_TRAINING_VERSIONS: dict[str, int] = {
 # A change that leaves other hours in the scores needs a full backtest
 # (new_models.check_shared_settings)
 MODEL_TEST_SAMPLE_ROWS = 1_000_000
+# The most hours of single contracts one tested month's scores of the
+# single-contract models count: 100,000. A contract's hour is among them when its
+# stored draw is below min(1, this / the month's hours of tested contracts).
+# Fewer than for pairs, because such scores are only as sure as there are events,
+# a few hundred, however many hours are read. A change to it needs a full backtest
+# (new_models.check_shared_settings)
+MODEL_TEST_SAMPLE_CONTRACT_ROWS = 100_000
 # How many slices calibration cuts a kind's test hours into, lowest forecast
 # first, each about the same size: 10 (tenths). Each slice holds its mean
 # forecast and the share of its hours whose pair paid, the slices the Models
@@ -2478,8 +2662,10 @@ MODEL_SPREAD_BAND_COUNT = 10
 MODEL_IMPORTANCE_TOP = 20
 # The neural network has no weights per column to read, so its importance is
 # measured by shuffling one column at a time and seeing how much its log loss
-# worsens (scikit-learn's permutation importance), on at most this many of
-# its calibration rows, each column shuffled this many times
+# worsens (scikit-learn's permutation importance), on at most this many of the
+# rows kept back to calibrate it, each column shuffled this many times. With no
+# row kept back (every event calibrates it, as shipped, or it is not
+# calibrated), those are rows it was trained on
 MODEL_PERMUTATION_ROWS = 10_000
 MODEL_PERMUTATION_REPEATS = 5
 # What each input column does to a final model's forecast (input_effects.py),
@@ -2487,14 +2673,14 @@ MODEL_PERMUTATION_REPEATS = 5
 # many of the model's training rows: 20,000, which puts an effect within about a
 # tenth of a point of the one over every row
 MODEL_EFFECT_ROWS = 20_000
-# The page's SHAP charts draw one dot for each of this many of those rows, in
+# The page's SHAP chart draws one dot for each of this many of those rows, in
 # each of a model's heaviest columns: 400, enough to show a column's spread
 MODEL_SHAP_ROWS = 400
 # How many random orders each of those rows' columns are changed in, each walked
 # both ways, to share out its forecast: 32. More make a dot steadier and take
 # longer in proportion
 MODEL_SHAP_WALKS = 32
-# The charts' other type of SHAP value, the conditional one, changes a column
+# The chart's other type of SHAP value, the conditional one, changes a column
 # together with the columns that usually move with it. It fills the columns not
 # shown yet from the hours of other events most like the one explained, looked
 # for among this many of the average effects' rows: 5,000, since searching twice
@@ -4249,7 +4435,7 @@ CANDLESTICK_CACHE_FIELDS_VERSION = 3
 # The same for a cached minute candle, which holds only the six fields
 # pair_features.leg_history reads (historical._RECENT_CANDLE_KEYS). It has a
 # version of its own because fetching every minute file again takes about
-# 43,000 requests, which a change to the hourly fields alone must not cause
+# 287,000 requests, which a change to the hourly fields alone must not cause
 MINUTE_CANDLE_CACHE_FIELDS_VERSION = 1
 
 # market_details.py's requests: tickers per request, rows per page, and the
@@ -6744,7 +6930,8 @@ class ModelEntry:
     One final model file as the models folder's manifest lists it.
 
     model_lab writes one entry for each final model file it trains (the
-    model each kind would trade with, learned from every pair known by the
+    model each kind would trade with, learned from every pair, or for a
+    single-contract kind every contract, known by the
     last day of data), with what a page needs to show it: when it was
     trained and on what data, the library versions it needs, how its kind
     scored month by month, and what it learned from. The manifest is for
@@ -6775,8 +6962,11 @@ class ModelEntry:
             and outcome over those same hours (0 to 1; 0 is perfect); None
             with no hours.
         test_hours (int): How many test hours those two scores count.
-        training_pairs (int): How many pairs the file learned from.
-        training_events (int): How many event groups those pairs are on.
+        training_pairs (int): How many pairs the file learned from; for a
+            single-contract kind (is_contract_kind), how many single
+            contracts, under the same name.
+        training_events (int): How many event groups those pairs (or
+            contracts) are on.
         calibration_events (int): How many of those groups calibrated it:
             those kept back from its first fit, or every one of them when it
             was trained with MODEL_CALIBRATION at "all_events"; 0 when it was
@@ -7057,7 +7247,7 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
 
 def check_model_pin(pin) -> str | None:
     """
-    Check that a pinned model file can be used here: say what is wrong, or None.
+    Check a pinned model file without loading it: say what is wrong, or None.
 
     A pin names a model file by its bare name and its SHA-256 (ModelPin).
     The file must be MODELS_DIR / pin.file (the folder read when it is
@@ -7067,14 +7257,17 @@ def check_model_pin(pin) -> str | None:
     library versions that entry records must be the installed ones
     (installed_model_libraries), since a model pickled under other versions
     may not load, or may forecast differently. The checks run in that order
-    and the first that fails is named. Standard library only. Its callers
-    are model_lab's --show-pins, model_live.load_pinned_model, which
-    loads a model file only once this check passes (main.py loads one in
-    every run in model mode, real-money and scheduled runs included), and the
-    defaults server, which refuses to save, trade or dry-run settings with a model
-    whose file fails it, and also calls it for each file its Model menu
-    would offer, for the proposal's own model on each trading page in model
-    mode, and for the saved model on each Scheduler tab load.
+    and the first that fails is named. A model trained on a pair database of
+    another format passes them all: only model_live.load_pinned_model, which
+    loads the file, refuses it. Standard library only. Its callers are the
+    scheduler as it starts, model_lab's --show-pins,
+    model_live.load_pinned_model, which loads a model file only once this
+    check passes (main.py loads one in every run in model mode, real-money
+    and scheduled runs included), and the defaults server, which refuses to
+    save, trade or dry-run settings with a model whose file fails it, and
+    also calls it for each file its Model menu would offer, for the
+    proposal's own model on each trading page in model mode, and for the
+    saved model on each Scheduler tab load.
 
     Args:
         pin: The pin to check (anything but a ModelPin fails).

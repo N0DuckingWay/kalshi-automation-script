@@ -35,7 +35,7 @@ The scheduler is a program that keeps running and starts a real-money run of the
    python3 -m kalshi_betting.scheduler
    ```
 
-The dashboard's **Scheduler** tab does the same with its **Start scheduler** button, which places real orders. The button is not offered while a scheduler is running, while no live defaults are saved or the saved file is refused, or while the saved model file cannot be used; the tab says which. If the tab warns that an earlier run needs a person to check it, read that run's result, then tick the box before you press the button. The tab also lists the latest 168 scheduled runs, about a week, with each one's date, time and trades.
+The dashboard's **Scheduler** tab does the same with its **Start scheduler** button, which places real orders. The button is not offered while a scheduler is running, while no live defaults are saved or the saved file is refused, or while the saved model file fails its checks; the tab says which. If the tab warns that an earlier run needs a person to check it, read that run's result, then tick the box before you press the button. The tab also lists the latest 168 scheduled runs, about a week, with each one's date, time and trades.
 
 - **One per machine:** a second scheduler stops with exit code `1` and names the one already running.
 - **No dry-run or dev mode:** every run it starts trades real money.
@@ -54,7 +54,7 @@ Press Ctrl-C in its terminal, close that terminal, or run `kill <process id>`. T
 Every scheduled run trades exactly the saved live defaults, in the `live_defaults.json` of the checkout the scheduler runs from (see [Live trading toggles](live-trading.md#live-trading-toggles)). Defaults saved in another checkout or worktree do not count. Save them with a dashboard started from the same folder.
 
 - **No usable defaults:** when none are saved, or the file is refused, every run stops with exit code `2`. The scheduler logs an ERROR as soon as it starts, naming the fix. A refused file must be fixed, or deleted before new defaults can be saved.
-- **Model based trading:** when the saved defaults use a trained model, every scheduled run trades real money at that model's forecasts, and the scheduler names the model in its log as it starts. If the model file cannot be used, every run stops with exit code `2` before contacting Kalshi, and the scheduler logs an ERROR as it starts. Train the models again and save the defaults with the new file, or turn Model based trading off.
+- **Model based trading:** when the saved defaults use a trained model, every scheduled run trades real money at that model's forecasts, and the scheduler names the model in its log as it starts. If the model file cannot be used, every run stops with exit code `2` before contacting Kalshi. Train the models again and save the defaults with the new file, or turn Model based trading off. The scheduler logs an ERROR as it starts, except for a model trained before an update of the bot that changed the pair database's format. Then only the runs say so, under `Job failed (exit 2)` in `kalshi_scheduler.log`. See [Turn on model trading](live-trading.md#turn-on-model-trading).
 
 ## Run times and the computer's clock
 

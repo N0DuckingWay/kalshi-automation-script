@@ -173,12 +173,19 @@ def test_the_settings_are_read_without_their_model(tmp_path):
 
 def test_the_log_line_says_how_each_choice_keeps_its_rows():
     """c is named for the rows it decides, and E's rows learned from by its cap."""
-    def line(choice: str, multiplier: float | None, calibrated: bool = True) -> str:
-        """The line for three rows learned from and two kept back, without its start."""
+    def line(choice: str, multiplier: float | None, calibrated: bool = True,
+             parts: int | None = None) -> str:
+        """
+        The line for five rows, without its start: three learned from and two kept back,
+        or, with parts, all five learned from and every event calibrating.
+        """
+        held = calibrated and parts is None
         training = types.SimpleNamespace(
             multiplier=multiplier, rate=0.25, leaf_size=None, calibrated=calibrated,
             why_uncalibrated="too few events", paid=np.ones(5),
-            held=np.array([False, False, False, calibrated, calibrated]))
+            held=np.array([False, False, False, held, held]),
+            folds=None if parts is None else np.arange(5) % parts,
+            fold_k=() if parts is None else (None,) * parts)
         settings = types.SimpleNamespace(
             pair_row_cap=16, params={script.DECIDER: {"min_samples_leaf": 5}})
         return script.training_line(date(2026, 3, 1), choice, training, settings, 0).partition(
@@ -197,6 +204,12 @@ def test_the_log_line_says_how_each_choice_keeps_its_rows():
         f"3 {capped}, 2 calibrated on, no c (every row kept) for those alone, leaf size 5")
     assert line("pair_capped", 45.5, calibrated=False) == (
         f"5 {capped}, 0 calibrated on, no c, leaf size 5; NOT calibrated: too few events")
+    # Every event calibrating, in parts: none is kept back, so no c decides E's rows
+    every = "calibrated on every one, in 4 parts"
+    assert line("hour", None, parts=4) == (
+        f"5 rows learned from, {every}, no c (each row kept with a chance of 0.2500), "
+        "leaf size 5")
+    assert line("pair_capped", 45.5, parts=4) == f"5 {capped}, {every}, no c, leaf size 5"
 
 
 def test_a_month_s_key_changes_with_everything_its_forecasts_depend_on(monkeypatch, tmp_path):

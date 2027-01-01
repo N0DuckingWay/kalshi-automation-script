@@ -7,7 +7,8 @@ Purpose:
     Tests for glossary.py, the dictionary of the dashboards' scores: every
     term is complete, listed once and tagged with a known page, a page lists
     only its own terms, every cell is escaped, the Terms link points at the
-    section's id, the tier-floor figures match config's, the Rebalance, Min.
+    section's id, the tier-floor figures and those of the single-contract
+    models' three entries match config's, the Rebalance, Min.
     price movement and "Rebalance until" entries sit after Size cap on the
     backtest page, the Rebalance entry is on the Models page too, the
     Per-category k entry sits just before Spread band on the backtest page
@@ -66,8 +67,10 @@ class TestTerms:
         assert config.MODEL_FIXED_TOGGLES["tier_floors"] is False
         assert config.MODEL_FIXED_TOGGLES["sell_at"] is None
         assert config.MODEL_FIXED_TOGGLES["buy_min_days_to_close"] is None
-        for kind in config.MODEL_KINDS:
-            assert config.MODEL_NAMES[kind] in text["Model"]
+        for kind in config.MODEL_FILE_KINDS:
+            # "Logit" is also the start of "Logit (single)", which names another model
+            name = config.MODEL_NAMES[kind]
+            assert text["Model"].count(name) > text["Model"].count(f"{name} (single)"), name
 
     def test_per_category_k_comes_first_of_the_bar_s_terms_on_the_backtest_page(self):
         # The bar puts its Per-category k menu first, before Spread band; the
@@ -118,6 +121,22 @@ class TestTerms:
             texts[f"{days}-day settlement rule"])
         assert f"passed at least {days} days before that month began" in (
             texts["Walk-forward testing"])
+
+
+    def test_the_single_contract_entries_type_the_figures_config_holds(self):
+        # The three entries type their figures (this module imports only the standard
+        # library), so config's values and the entries move together
+        texts = {t: m for t, m, _, _ in glossary.TERMS}
+        low, high = config.MODEL_PROBABILITY_BOUNDS
+        cap = f"{high * 100:g}%"
+        # The entry's own name types the cap too
+        for words in (f"the forecast is {cap}", f"{(1 - high) * 100:g} points below",
+                      f"then {cap} or more"):
+            assert words in texts[f"At the {cap} cap"], words
+        assert f"held between {low * 100:g}% and {cap}" in texts["Single-contract model"]
+        held = texts["Held-back events"]
+        assert config.MODEL_VALIDATION_SHARE == 0.2 and "the newest fifth" in held
+        assert f"at least {config.MODEL_MIN_VALIDATION_EVENTS} event groups" in held
 
 
 class TestPages:

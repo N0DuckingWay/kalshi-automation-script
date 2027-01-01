@@ -15,23 +15,32 @@ Purpose:
     (one row per contract), pairs (one row per pair, with its outcome),
     snapshots (one row per pair per whole UTC hour both contracts were open,
     with the columns pair_features.SNAPSHOT_COLUMNS lists), onehot_columns
-    (what each one-hot column stands for, in Kalshi's words) and pair_onehot
+    (what each one-hot column stands for, in Kalshi's words), pair_onehot
     (one row per pair: 1 or 0 for each Kalshi category and tag its contracts
-    carry). Its two views: pair_hours (each hourly row with both contracts'
-    titles, categories, tags and outcomes, for reading) and modelling (each
-    hourly row a model may learn from, with the pair's outcome, its one-hot
-    columns and no category or tag text, the impossible pairs left out).
+    carry), single_contracts (one row per contract stored on its own, with
+    its question, result, event types and how many hours it was quoted) and
+    contract_hours (one row per such contract per whole UTC hour at which it
+    had a quoted price, with the columns pair_features.CONTRACT_COLUMNS lists
+    and a draw by which a share of the hours can be chosen). Its two views:
+    pair_hours (each hourly row with both contracts' titles, categories, tags
+    and outcomes, for reading) and modelling (each hourly row of every pair
+    but the impossible ones, with the columns a pair model may read, no
+    category or tag text, and the pair's outcome; the pair models learn only
+    from its rows with buyable = 1, the hours in which the pair could be
+    bought).
 
     The layout is made in two steps, create_tables (the tables whose columns
-    are fixed) and then finish_layout (the one-hot table, the time index and
+    are fixed) and then finish_layout (the one-hot table, the two indexes and
     both views). open_read_only opens a database for reading, refusing
     (PairDataError) a file that is not a pair database of this format. The
     test database
     (tests/pair_data_fixture.py) is built through the two steps, and the
     tests open it with open_read_only. write_pair_data writes a whole
     database from a list of potential pairs (PotentialPair, two PotentialLeg
-    records each) and ways to read each contract's cached candles (hourly and
-    one-minute) and trades, through the same two steps, into a temporary file that takes the old database's
+    records each), a list of single contracts (PotentialContract, a
+    PotentialLeg with its question) and ways to read each contract's cached
+    candles (hourly and one-minute) and trades, through the same two steps,
+    into a temporary file that takes the old database's
     place only once it is complete, and only when it keeps the fewest pairs
     its caller asks for (min_pairs; a build under it raises
     TooFewPairsError). stored_pair_count counts the pairs a database holds,
@@ -40,13 +49,14 @@ Purpose:
 Dependencies:
     Imports config (PAIR_DATA_FILE, PAIR_DATA_FORMAT, PAIR_DATA_START_DATE
     and the writer's two sizes, PAIR_DATA_LEG_CACHE_SIZE and
-    PAIR_DATA_INSERT_BATCH_ROWS), pair_features (the snapshot column names,
-    the list of columns a model may read, the one-hot name check, every
-    column's computation and the rule that files a contract under its
-    category and tags, contract_labels), memory_use (the writer's peak memory), numpy and
+    PAIR_DATA_INSERT_BATCH_ROWS), pair_features (the snapshot and contract
+    column names, the event types, the list of columns a model may read, the
+    one-hot name check, every column's computation and the rule that files a
+    contract under its category and tags, contract_labels), memory_use (the
+    writer's peak memory), numpy and
     the standard library. It never imports the backtester. Imported by
-    backtester (PotentialLeg and PotentialPair, which potential_pairs
-    builds its list of), backtest (whose _refresh_pair_data hands that list
+    backtester (PotentialLeg, PotentialPair and PotentialContract, which
+    potential_pairs builds its list of), backtest (whose _refresh_pair_data hands that list
     to write_pair_data on every full backtest run, the one place the two
     meet, with the fewest pairs to keep, worked out from stored_pair_count
     on the old file), pair_page (which opens a database with open_read_only),
@@ -71,6 +81,11 @@ Notes:
     stored pair and that each pair's first_ts, last_ts and hours match its
     hourly rows, since checking the large hourly table on every open would
     be slow.
+
+    A single contract is never a reason to refuse the build: one that cannot
+    be stored is counted in the meta table (_write_contracts). The writer's
+    refusals of a time after the day the data was gathered, and of two
+    different records of one ticker, read the pairs' contracts only.
 
     The tables' CHECK constraints refuse the self-contradicting rows that
     _layout_statements lists, including a number of the wrong kind: a numpy
@@ -188,6 +203,25 @@ META_KEYS: dict[str, str] = {
         "How many pairs are stored in the opposite order from the backtest's raw "
         "list of pairs, which orders a pair on two events by their actual closes; "
         "this database orders every pair by its stated deadlines."),
+    "single_contracts": ("How many contracts the single_contracts table holds: each "
+                         "contract handed to the build on its own, in a pair or not, "
+                         "that it could store."),
+    "contract_hours": "How many hourly rows the contract_hours table holds.",
+    "contracts_without_candles": ("How many single contracts were left out because their "
+                                  "hourly candles could not be read, or they have none."),
+    "contracts_without_minutes": ("How many stored single contracts have no one-minute "
+                                  "candles, so their volatilities are empty."),
+    "contracts_without_trades": ("How many stored single contracts' trades are not known "
+                                 "in full, so their net buying is empty."),
+    "contracts_left_out": ("How many single contracts were left out for their own "
+                           "record: no question, no stated deadline read from their "
+                           "wording or one of 31 December 9999 (the last day a date can "
+                           "hold), a result that is neither 'yes' nor 'no', no close "
+                           "time, no settlement time, or a time after the day the data "
+                           "was gathered."),
+    "pairs_with_other_event_types": ("How many stored pairs' two contracts differ in "
+                                     "their own event types: the kind of event their "
+                                     "titles are about, or who decides it."),
     "grouped_records": ("How many settled contracts were in a group of two or more "
                         "that share one question and outcome label, the groups pairs "
                         "are looked for in (every one of them passed the wording test "
@@ -216,10 +250,10 @@ META_KEYS: dict[str, str] = {
                "wording test and share one question and outcome label."),
     "potential_pairs": ("How many potential pairs the list the database was built from "
                         "held, before the writer left any out."),
-    "candle_fill_failures": ("How many of that list's contracts got no hourly candles "
+    "candle_fill_failures": ("How many of those pairs' contracts got no hourly candles "
                              "when the candle cache was filled: none were served, or "
                              "the contract has no close time to end a request at."),
-    "minute_fill_failures": ("How many of that list's contracts with hourly candles got no "
+    "minute_fill_failures": ("How many of those pairs' contracts with hourly candles got no "
                              "one-minute candles, so their volatilities are empty."),
     "peak_memory_mib": (
         "The most memory the process that built the database had held in RAM "
@@ -308,6 +342,13 @@ _PAIR_COLUMNS = ("pair_id", "ticker_a", "ticker_b", "group_key",
                  *pair_features.PAIR_INPUT_COLUMNS, "category", "a_resolved_yes",
                  "b_resolved_yes", "pair_paid", "impossible", "label_known_ts", "first_ts",
                  "last_ts", "hours")
+# Those of the single contracts' two tables, likewise
+_SINGLE_CONTRACT_COLUMNS = ("contract_id", "ticker", "event_ticker", "series", "event_title",
+                            "title", "subtitle", "category", "tags", "question",
+                            "stated_deadline", "open_ts", "close_ts", "settlement_ts",
+                            "resolved_yes", "first_quoted_ts", "quoted_hours",
+                            *pair_features.EVENT_TYPE_COLUMNS)
+_CONTRACT_HOUR_COLUMNS = ("contract_id", "ts", "draw", *pair_features.CONTRACT_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -474,13 +515,13 @@ def _refuse_too_many_columns(conn: sqlite3.Connection, onehot_names: tuple[str, 
 
 def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """
-    Write the SQL that makes every table, the index and both views, in two steps.
+    Write the SQL that makes every table, both indexes and both views, in two steps.
 
     The first step makes the tables whose columns are fixed (create_tables
     runs it); the second makes pair_onehot, whose columns are the one-hot
-    columns, the snapshots_ts index and both views (finish_layout runs it),
-    so a writer can learn the one-hot columns from the pairs it stored and
-    build the index after the hourly rows are in.
+    columns, the snapshots_ts and contract_hours_draw indexes and both views
+    (finish_layout runs it), so a writer can learn the one-hot columns from
+    the pairs it stored and build the indexes after the hourly rows are in.
 
     Beyond the keys, the tables' CHECK constraints refuse these rows: a
     contract's result other than 'yes' or 'no', a resolved_yes that
@@ -490,8 +531,11 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
     the resolutions, or a pair_paid that does not follow from them (empty
     exactly when impossible, else 1 unless A settled NO and B YES); a
     one-hot or buyable value other than 0 or 1; a one-hot kind or leg
-    outside ONEHOT_KINDS or ONEHOT_LEGS; and a number of the wrong kind
-    (_number_check) in any other numeric column.
+    outside ONEHOT_KINDS or ONEHOT_LEGS; a single contract's resolved_yes or
+    event type other than 0 or 1, its stated deadline not an ISO date, or a
+    second contract of one ticker; a second row of one contract and hour;
+    and a number of the wrong kind (_number_check) in any other numeric
+    column.
 
     Args:
         onehot_names (tuple[str, ...]): The one-hot column names, already
@@ -499,10 +543,10 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
 
     Returns:
         tuple[tuple[str, ...], tuple[str, ...]]: The first step's CREATE
-            statements (meta, contracts, pairs, snapshots and
-            onehot_columns), then the second step's (pair_onehot, the
-            snapshots_ts index, pair_hours and modelling), each in the order
-            they must run.
+            statements (meta, contracts, pairs, snapshots, onehot_columns,
+            single_contracts and contract_hours), then the second step's
+            (pair_onehot, the snapshots_ts and contract_hours_draw indexes,
+            pair_hours and modelling), each in the order they must run.
     """
     snapshot_columns = ",\n  ".join(
         f"{_quoted(name)} INTEGER NOT NULL CHECK ({_quoted(name)} IN (0, 1))"
@@ -510,14 +554,24 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
         else f"{_quoted(name)} REAL {_number_check(name, kind='real', may_be_empty=True)}"
         for name in pair_features.SNAPSHOT_COLUMNS)
     # The kind of number each other numeric column holds: whole numbers that
-    # must be there (pair numbers, times in Unix seconds, days, counts), the
-    # contracts' times, which may be empty, and the fee multiplier, a REAL
+    # must be there (pair and contract numbers, times in Unix seconds, days,
+    # counts), the contracts' times and first quoted hours, which may be empty,
+    # and the fee multiplier and the draw, each a REAL
     number = {name: _number_check(name, kind="integer", may_be_empty=False)
-              for name in ("pair_id", "ts", "gap_days", "label_known_ts", "first_ts",
-                           "last_ts", "hours")}
+              for name in ("pair_id", "contract_id", "ts", "gap_days", "label_known_ts",
+                           "first_ts", "last_ts", "hours", "quoted_hours")}
     number.update({name: _number_check(name, kind="integer", may_be_empty=True)
-                   for name in ("open_ts", "close_ts", "settlement_ts")})
-    number["fee_multiplier"] = _number_check("fee_multiplier", kind="real", may_be_empty=False)
+                   for name in ("open_ts", "close_ts", "settlement_ts", "first_quoted_ts")})
+    number.update({name: _number_check(name, kind="real", may_be_empty=False)
+                   for name in ("fee_multiplier", "draw")})
+    # A single contract's 0 or 1 for each event type, and each hourly column of
+    # its hours, a REAL that may be empty
+    event_type_columns = ",\n  ".join(
+        f"{_quoted(name)} INTEGER NOT NULL CHECK ({_quoted(name)} IN (0, 1))"
+        for name in pair_features.EVENT_TYPE_COLUMNS)
+    contract_columns = ",\n  ".join(
+        f"{_quoted(name)} REAL {_number_check(name, kind='real', may_be_empty=True)}"
+        for name in pair_features.CONTRACT_COLUMNS)
     onehot_columns = "".join(
         f",\n  {_quoted(name)} INTEGER NOT NULL CHECK ({_quoted(name)} IN (0, 1))"
         for name in onehot_names)
@@ -595,10 +649,38 @@ def _layout_statements(onehot_names: tuple[str, ...]) -> tuple[tuple[str, ...], 
   label TEXT NOT NULL,
   UNIQUE (kind, leg, label)
 )""",
+        f"""CREATE TABLE single_contracts (
+  contract_id INTEGER PRIMARY KEY,
+  ticker TEXT NOT NULL UNIQUE,
+  event_ticker TEXT NOT NULL,
+  series TEXT NOT NULL,
+  event_title TEXT,
+  title TEXT,
+  subtitle TEXT,
+  category TEXT,
+  tags TEXT NOT NULL,
+  question TEXT NOT NULL,
+  stated_deadline TEXT NOT NULL CHECK (date(stated_deadline) IS stated_deadline),
+  open_ts INTEGER {number['open_ts']},
+  close_ts INTEGER NOT NULL {number['close_ts']},
+  settlement_ts INTEGER NOT NULL {number['settlement_ts']},
+  resolved_yes INTEGER NOT NULL CHECK (resolved_yes IN (0, 1)),
+  first_quoted_ts INTEGER {number['first_quoted_ts']},
+  quoted_hours INTEGER NOT NULL {number['quoted_hours']},
+  {event_type_columns}
+)""",
+        f"""CREATE TABLE contract_hours (
+  contract_id INTEGER NOT NULL {number['contract_id']},
+  ts INTEGER NOT NULL {number['ts']},
+  draw REAL NOT NULL {number['draw']},
+  {contract_columns},
+  PRIMARY KEY (contract_id, ts)
+) WITHOUT ROWID""",
     )
     finish = (
         f"CREATE TABLE pair_onehot (\n  pair_id INTEGER PRIMARY KEY{onehot_columns}\n)",
         "CREATE INDEX snapshots_ts ON snapshots (ts)",
+        "CREATE INDEX contract_hours_draw ON contract_hours (draw)",
         # Every hourly row, with both contracts' words and both outcomes. The
         # contracts are joined LEFT, so a row would stay even if a contract's
         # own row were missing (its words then read empty); open_read_only
@@ -610,8 +692,9 @@ FROM snapshots AS s
 JOIN pairs AS p ON p.pair_id = s.pair_id
 LEFT JOIN contracts AS ca ON ca.ticker = p.ticker_a
 LEFT JOIN contracts AS cb ON cb.ticker = p.ticker_b""",
-        # The rows a model may learn from: no category or tag text (the one-hot
-        # columns stand for them), and no impossible pair
+        # The rows for a pair model, which learns only from those with buyable = 1:
+        # no category or tag text (the one-hot columns stand for them), and no
+        # impossible pair
         f"""CREATE VIEW modelling AS
 SELECT {view_keys},
   {", ".join(model_inputs)},
@@ -665,7 +748,8 @@ def _run_layout(conn: sqlite3.Connection, statements: tuple[str, ...],
 def create_tables(conn: sqlite3.Connection) -> None:
     """
     Make the pair database's tables whose columns are fixed: meta, contracts,
-    pairs, snapshots and onehot_columns (the layout's first step).
+    pairs, snapshots, onehot_columns, single_contracts and contract_hours (the
+    layout's first step).
 
     write_pair_data runs it on its empty temporary file, fills those tables,
     and then runs finish_layout once it knows the one-hot columns; the test
@@ -689,16 +773,17 @@ def create_tables(conn: sqlite3.Connection) -> None:
 
 def finish_layout(conn: sqlite3.Connection, onehot: Iterable[OnehotColumn]) -> None:
     """
-    Make pair_onehot, the snapshots_ts index and both views, and list the
-    one-hot columns in onehot_columns (the layout's second step).
+    Make pair_onehot, the snapshots_ts and contract_hours_draw indexes and
+    both views, and list the one-hot columns in onehot_columns (the layout's
+    second step).
 
-    Run after create_tables. write_pair_data runs it once every pair is
-    stored, since the one-hot columns are the categories and tags of the
-    stored pairs' contracts, and building the index after the hourly rows
-    are in is quicker than keeping it up to date row by row. It runs as one
-    transaction, committed at the end (on a connection with the journal off,
-    as the writer's is, a failure can leave the file unusable: see
-    _run_layout).
+    Run after create_tables. write_pair_data runs it once every pair and
+    single contract is stored, since the one-hot columns are the categories
+    and tags of the stored pairs' contracts, and building the indexes after
+    the hourly rows are in is quicker than keeping them up to date row by
+    row. It runs as one transaction, committed at the end (on a connection
+    with the journal off, as the writer's is, a failure can leave the file
+    unusable: see _run_layout).
 
     Args:
         conn (sqlite3.Connection): A writable connection to a database
@@ -1009,6 +1094,39 @@ class PotentialLeg:
 
 
 @dataclass(frozen=True)
+class PotentialContract(PotentialLeg):
+    """
+    One settled contract as write_pair_data takes it to store on its own: a
+    PotentialLeg and the question it asks.
+
+    write_pair_data judges the question and the rest of the record itself (a
+    contract it cannot store is counted, never refused). Its fee multiplier
+    means nothing for a contract in no pair: the pair search writes the listed
+    multiplier only on the pair markets' records, and the single contracts'
+    tables store no fee.
+
+    Attributes:
+        question (str): The question the contract asks, with its dates taken
+            out, in the form two listings of one question share; "" when it
+            has none.
+    """
+    question: str
+
+    def __post_init__(self) -> None:
+        """
+        Check the record as a PotentialLeg is, and that the question is text.
+
+        Raises:
+            ValueError: As PotentialLeg.__post_init__ raises it, or if the
+                question is not text.
+        """
+        super().__post_init__()
+        if not isinstance(self.question, str):
+            raise ValueError(f"PotentialContract.question of {self.ticker} must be text, "
+                             f"not {self.question!r}")
+
+
+@dataclass(frozen=True)
 class PotentialPair:
     """
     Two settled contracts that may form a time-series pair, as the backtest's
@@ -1053,8 +1171,10 @@ class PairDataSummary:
     Attributes:
         path (Path): The database file, now in place.
         pairs (int): How many pairs it holds, the impossible ones included.
-        contracts (int): How many contracts it holds.
-        rows (int): How many hourly rows it holds.
+        contracts (int): How many pairs' contracts it holds (the contracts
+            table).
+        rows (int): How many hourly rows of pairs it holds (the snapshots
+            table).
         size_bytes (int): The file's size, in bytes.
         left_out (dict[str, int]): For every key of LEFT_OUT_KEYS, the count
             the meta table stores under it: the impossible pairs (kept, but
@@ -1065,6 +1185,20 @@ class PairDataSummary:
         seconds (float): How long the build took, in seconds.
         peak_mib (float | None): The process's peak memory at the end of the
             build, in MiB; None when the system does not report it.
+        single_contracts (int): How many contracts the single_contracts table
+            holds. This and the six counts after it are the meta table's, of
+            the same names (META_KEYS).
+        contract_hours (int): How many hourly rows contract_hours holds.
+        contracts_without_candles (int): Single contracts left out for want
+            of hourly candles.
+        contracts_without_minutes (int): Stored single contracts with no
+            one-minute candles.
+        contracts_without_trades (int): Stored single contracts whose trades
+            are not known in full.
+        contracts_left_out (int): Single contracts left out for their own
+            record.
+        pairs_with_other_event_types (int): Stored pairs whose two contracts'
+            own event types differ.
     """
     path: Path
     pairs: int
@@ -1075,6 +1209,13 @@ class PairDataSummary:
     reordered: int
     seconds: float
     peak_mib: float | None
+    single_contracts: int
+    contract_hours: int
+    contracts_without_candles: int
+    contracts_without_minutes: int
+    contracts_without_trades: int
+    contracts_left_out: int
+    pairs_with_other_event_types: int
 
 
 @dataclass(frozen=True)
@@ -1117,6 +1258,8 @@ class _Stored:
             count as not known.
         with_later (int): How many stored pairs had at least one contract at
             a later deadline to read gap_over_neighbour_pace from.
+        other_event_types (int): How many stored pairs' two contracts differ
+            in their own event types.
     """
     pairs: list[tuple[int, str, str]]
     labels: dict[str, tuple[str | None, tuple[str, ...]]]
@@ -1126,6 +1269,31 @@ class _Stored:
     without_minutes: set[str] = field(default_factory=set)
     incomplete_minutes: int = 0
     with_later: int = 0
+    other_event_types: int = 0
+
+
+@dataclass
+class _Singles:
+    """
+    What the writer has made of the single contracts, as counts. Every
+    contract handed over is counted once, under stored, without_candles or
+    left_out.
+
+    Attributes:
+        stored (int): How many are in single_contracts.
+        hours (int): How many rows contract_hours holds.
+        without_candles (int): How many were left out for want of hourly candles.
+        left_out (int): How many were left out for their own record
+            (_left_out_for_its_record).
+        without_trades (int): How many stored ones' trades are not known in full.
+        without_minutes (int): How many stored ones have no one-minute candles.
+    """
+    stored: int = 0
+    hours: int = 0
+    without_candles: int = 0
+    left_out: int = 0
+    without_trades: int = 0
+    without_minutes: int = 0
 
 
 class _RecentlyRead:
@@ -1322,6 +1490,22 @@ def _as_judged(leg: PotentialLeg) -> PotentialLeg:
     return replace(leg, stated_deadline=deadline, result=result)
 
 
+def _day_after(data_through: date) -> int:
+    """
+    The first second after the UTC day the market data was gathered. A
+    settled contract's open, close and settlement times normally come before
+    it, but a market that settled early can keep a later recorded close.
+
+    Args:
+        data_through (date): The UTC day.
+
+    Returns:
+        int: Unix seconds.
+    """
+    day_start = datetime(data_through.year, data_through.month, data_through.day, tzinfo=UTC)
+    return int((day_start + timedelta(days=1)).timestamp())
+
+
 def _refuse_unsound_records(pairs: list[PotentialPair], data_through: date) -> None:
     """
     Refuse contract records that cannot make a sound database, before
@@ -1344,9 +1528,7 @@ def _refuse_unsound_records(pairs: list[PotentialPair], data_through: date) -> N
             open, close or settlement time is after the end of data_through's
             UTC day.
     """
-    day_start = datetime(data_through.year, data_through.month, data_through.day, tzinfo=UTC)
-    # The first second after the day the data was gathered, in Unix seconds
-    day_after = int((day_start + timedelta(days=1)).timestamp())
+    day_after = _day_after(data_through)
     seen: dict[str, PotentialLeg] = {}
     for pair in pairs:
         for leg in (pair.leg_1, pair.leg_2):
@@ -1532,8 +1714,9 @@ def _bindable(values: np.ndarray) -> list:
     refuse or store as bytes.
 
     Args:
-        values (np.ndarray): One column from pair_features.snapshot_columns:
-            64-bit floats, or 64-bit whole numbers for buyable.
+        values (np.ndarray): One column from pair_features.snapshot_columns
+            or contract_columns: 64-bit floats, or 64-bit whole numbers for
+            buyable.
 
     Returns:
         list: The values, in order.
@@ -1651,7 +1834,8 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
     (pair_features.snapshot_columns, which is also handed both contracts'
     trades, their one-minute candles and the contracts at later deadlines),
     the pair facts
-    (pair_features.pair_columns) and what the pair paid
+    (pair_features.pair_columns), whether the two contracts' own event types
+    differ (pair_features.contract_event_types) and what the pair paid
     (pair_features.pair_paid). Each column comes from pair_features alone;
     nothing here changes a value. A pair whose candles cannot be read is
     counted under "no_candles", one with no hour under
@@ -1744,6 +1928,10 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
         stored.rows += len(hour_list)
         stored.reordered += int(pair.reordered)
         stored.with_later += int(bool(later_contracts))
+        # Whether the two contracts' own titles read as different kinds of event
+        stored.other_event_types += int(
+            pair_features.contract_event_types(a.event_title, a.title)
+            != pair_features.contract_event_types(b.event_title, b.title))
         stored.without_trades.update(
             leg.ticker for leg, read in ((a, trades_a), (b, trades_b)) if read is None)
         stored.without_minutes.update(
@@ -1760,6 +1948,133 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _R
     if batch:
         conn.executemany(insert_snapshot, batch)
     return stored
+
+
+def _left_out_for_its_record(contract: PotentialContract, day_after: int) -> bool:
+    """
+    Whether a single contract's own record keeps it out of the single
+    contracts' tables: it has no question, no stated deadline read from its
+    wording or one of 31 December 9999 (the last day a date can hold), a
+    result that is neither "yes" nor "no", no close time, no settlement
+    time, or a time after the UTC day the data was gathered.
+
+    Args:
+        contract (PotentialContract): The contract.
+        day_after (int): The first second after that day (_day_after).
+
+    Returns:
+        bool: True when it is left out.
+    """
+    if not contract.question or type(contract.stated_deadline) is not date:
+        return True
+    # Its hours to deadline would run to the day after it
+    # (pair_features.deadline_end_ts), which no date can hold
+    if contract.stated_deadline == date.max:
+        return True
+    if contract.result not in _RESULTS:
+        return True
+    if contract.close_ts is None or contract.settlement_ts is None:
+        return True
+    return any(value is not None and int(value) >= day_after
+               for value in (contract.open_ts, contract.close_ts, contract.settlement_ts))
+
+
+def _write_contracts(conn: sqlite3.Connection, contracts: list[PotentialContract],
+                     legs: _RecentlyRead, trades: _RecentlyRead, minutes: _RecentlyRead,
+                     series_categories: Mapping[str, object], *, day_after: int) -> _Singles:
+    """
+    Store each single contract in single_contracts, with its quoted hours in
+    contract_hours, or count it; none of them refuses the build.
+
+    The contracts are taken in ticker order and those stored numbered from 1,
+    so the same input gives the same numbers; a ticker handed over twice is one
+    contract, its first record. A contract is left out when its own record
+    rules it out (_left_out_for_its_record), or when its hourly candles cannot
+    be read. A stored contract's hours are the whole hours from its first
+    candle up to the first of its close and its settlement
+    (pair_features.contract_hours), so no row reads anything from that moment
+    on, and only those at which it is quoted are written (contract_columns'
+    "quoted"), each with its draw (contract_draw) and every column of
+    CONTRACT_COLUMNS. A contract with candles but no quoted hour is stored,
+    with quoted_hours 0. Hourly rows are inserted
+    config.PAIR_DATA_INSERT_BATCH_ROWS at a time.
+
+    Args:
+        conn (sqlite3.Connection): The temporary database, its tables made.
+        contracts (list[PotentialContract]): The contracts.
+        legs (_RecentlyRead): Reads each contract's candles (_read_candles).
+        trades (_RecentlyRead): Reads each contract's trades (_read_trades).
+        minutes (_RecentlyRead): Reads each contract's one-minute candles
+            (_read_candles).
+        series_categories (Mapping[str, object]): Kalshi's list of series,
+            for each contract's category and tags.
+        day_after (int): The first second after the day the data was gathered.
+
+    Returns:
+        _Singles: The counts.
+
+    Raises:
+        PairDataError: If a reader gives something of the wrong kind, or a
+            series' entry in series_categories is not (category, tags).
+    """
+    counted = _Singles()
+    insert_contract = _insert_sql("single_contracts", _SINGLE_CONTRACT_COLUMNS)
+    insert_hour = _insert_sql("contract_hours", _CONTRACT_HOUR_COLUMNS)
+    batch_rows = config.PAIR_DATA_INSERT_BATCH_ROWS
+    batch: list[tuple] = []
+    records: dict[str, PotentialContract] = {}
+    for contract in contracts:
+        records.setdefault(contract.ticker, contract)
+    for ticker in sorted(records):
+        contract = records[ticker]
+        if _left_out_for_its_record(contract, day_after):
+            counted.left_out += 1
+            continue
+        candles = legs.get(ticker)
+        if candles is None:
+            counted.without_candles += 1
+            continue
+        # The whole hours before the first of its close and its settlement
+        hours = pair_features.contract_hours(
+            candles, end_ts=min(int(contract.close_ts), int(contract.settlement_ts)))
+        trades_read, minutes_read = trades.get(ticker), minutes.get(ticker)
+        # The one definition of a contract's hourly columns; hours to deadline
+        # run to its stated deadline, never its recorded close
+        columns = pair_features.contract_columns(
+            candles, hours, deadline_ts=pair_features.deadline_end_ts(contract.stated_deadline),
+            trades=trades_read, minutes=minutes_read)
+        quoted = columns["quoted"] == 1
+        hour_list = hours[quoted].tolist()
+        counted.stored += 1
+        counted.hours += len(hour_list)
+        counted.without_trades += int(trades_read is None)
+        counted.without_minutes += int(minutes_read is None)
+        category, tags = _contract_labels(contract.series, series_categories)
+        # What kind of event its own titles are about and who decides it
+        event_type = pair_features.contract_event_types(contract.event_title, contract.title)
+        conn.execute(insert_contract, (
+            counted.stored, ticker, contract.event_ticker, contract.series,
+            contract.event_title, contract.title, contract.subtitle, category,
+            json.dumps(list(tags)), contract.question, contract.stated_deadline.isoformat(),
+            None if contract.open_ts is None else int(contract.open_ts),
+            int(contract.close_ts), int(contract.settlement_ts), int(contract.result == "yes"),
+            hour_list[0] if hour_list else None, len(hour_list),
+            *(event_type[name] for name in pair_features.EVENT_TYPE_COLUMNS)))
+        kept = [columns[name][quoted] for name in pair_features.CONTRACT_COLUMNS]
+        for start in range(0, len(hour_list), batch_rows):
+            stop = start + batch_rows
+            part = hour_list[start:stop]
+            # Each hour's draw, by which a share of all hours can be chosen
+            draws = [pair_features.contract_draw(ticker, ts) for ts in part]
+            batch.extend(zip(itertools.repeat(counted.stored), part, draws,
+                             *(_bindable(values[start:stop]) for values in kept),
+                             strict=False))
+            if len(batch) >= batch_rows:
+                conn.executemany(insert_hour, batch[:batch_rows])
+                del batch[:batch_rows]
+    if batch:
+        conn.executemany(insert_hour, batch)
+    return counted
 
 
 def _write_onehot_rows(conn: sqlite3.Connection, onehot: tuple[OnehotColumn, ...],
@@ -1965,13 +2280,15 @@ def write_pair_data(pairs: Iterable[PotentialPair],
                     candles_for: Callable[[str], list[dict] | None], *,
                     trades_for: Callable[[str], list[tuple] | None],
                     minutes_for: Callable[[str], list[dict] | None],
+                    contracts: Iterable[PotentialContract],
                     series_categories: Mapping[str, tuple[str, tuple[str, ...]]],
                     data_through: date, out: Path,
                     provenance: Mapping[str, str | int],
                     min_pairs: int | None = None) -> PairDataSummary:
     """
-    Write a whole pair database from a list of potential pairs, and put it in
-    place of the old one only once it is complete.
+    Write a whole pair database from a list of potential pairs and a list of
+    single contracts, and put it in place of the old one only once it is
+    complete.
 
     Each pair's contracts are ordered by their stated deadlines
     (pair_features.stated_order: contract A states the earlier one), and a
@@ -1990,22 +2307,27 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     when the series is unlisted or its category is "") and its tags as a
     JSON list ("[]" when unlisted). A pair's category is contract A's.
 
+    Each single contract is stored in single_contracts, with its quoted hours
+    in contract_hours, or counted: none of them refuses the build
+    (_write_contracts).
+
     It writes into ".<out's name>.<process id>.tmp" in out's folder (removing
     a file of that name an earlier process with the same number left, and
     first every such file whose build process has ended,
     _remove_dead_temporaries), with SQLite's journal and its waits for the
     disk off, since a failed build is thrown away whole: the plain tables
     first (create_tables), then every
-    pair, then the one-hot columns of the categories and tags the stored
-    pairs' contracts carry, pair_onehot, the snapshots_ts index and both
-    views (finish_layout), then every pair's one-hot row and the meta table,
-    every key of META_KEYS. The finished file is flushed to the disk and
+    pair, then every single contract, then the one-hot columns of the
+    categories and tags the stored pairs' contracts carry, pair_onehot, both
+    indexes and both views (finish_layout), then every pair's one-hot row and
+    the meta table, every key of META_KEYS. The finished file is flushed to the disk and
     renamed over out (os.replace). Only the most recently used contracts'
     candles, one-minute candles and trades are held (config.PAIR_DATA_LEG_CACHE_SIZE), and hourly rows are
     inserted config.PAIR_DATA_INSERT_BATCH_ROWS at a time. It logs one line
-    when it starts, one with the peak memory (memory_use.log_peak_rss) and
-    one when it ends, which also says how many contracts of the list it was
-    handed have a recorded close later than their settlement
+    when it starts, one with the peak memory (memory_use.log_peak_rss), one
+    with the single contracts' counts and one when it ends, which also says
+    how many contracts of the list it was handed have a recorded close later
+    than their settlement
     (_closes_after_settlement; no row of their pairs is from after it).
 
     With min_pairs given, a build that stores fewer pairs than that is
@@ -2030,6 +2352,10 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             Reads one contract's cached one-minute candles by ticker, the
             dicts historical.fetch_candlesticks stores for them; None when
             they are not known, which leaves its volatilities empty.
+        contracts (Iterable[PotentialContract]): Keyword-only. The contracts
+            to store on their own, in a pair or not; candles_for, trades_for
+            and minutes_for read each one. A ticker given twice is one
+            contract, its first record.
         series_categories (Mapping[str, tuple[str, tuple[str, ...]]]):
             historical.load_series_categories' mapping, series ticker to
             (category, tags), "" for no category.
@@ -2048,14 +2374,16 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     Raises:
         ValueError: Before anything is written, if an argument is not of
             its kind, a mistake in the call itself: a pair that is not a
-            PotentialPair, provenance with other keys or values, a
+            PotentialPair, a contract that is not a PotentialContract,
+            provenance with other keys or values, a
             data_through that is not exactly a date, a series_categories
             that is not a mapping, a min_pairs that is not None or a whole
             number of 0 or more, or a size in config.py below 1.
         PairDataError: If the build is refused because the data cannot make
             a sound database: before anything is written, two different
-            records of one contract, or a contract's open, close or
-            settlement time after the end of data_through's UTC day; during
+            records of one pair's contract, or a pair's contract with an
+            open, close or settlement time after the end of data_through's
+            UTC day (a single contract with such a time is only counted); during
             the build, candles_for, trades_for or minutes_for giving something
             other than a list or None, a series' entry in series_categories that is
             not (category, tags), or fewer pairs stored than min_pairs
@@ -2076,6 +2404,11 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     for pair in listed:
         if not isinstance(pair, PotentialPair):
             raise ValueError(f"every pair must be a PotentialPair, not {type(pair).__name__}")
+    singles = list(contracts)
+    for contract in singles:
+        if not isinstance(contract, PotentialContract):
+            raise ValueError(f"every contract must be a PotentialContract, not "
+                             f"{type(contract).__name__}")
     if type(data_through) is not date:
         raise ValueError(f"data_through must be a date, not {data_through!r}")
     if not isinstance(series_categories, Mapping):
@@ -2113,14 +2446,14 @@ def write_pair_data(pairs: Iterable[PotentialPair],
                                 f"(it reports {mode!r})")
         conn.execute("PRAGMA synchronous = OFF")
         create_tables(conn)
-        stored = _write_pairs(
-            conn, ordered,
-            _RecentlyRead(functools.partial(_read_candles, "candles_for", candles_for),
-                          cache_size),
-            _RecentlyRead(functools.partial(_read_trades, trades_for), cache_size),
-            _RecentlyRead(functools.partial(_read_candles, "minutes_for", minutes_for),
-                          cache_size),
-            _later_deadlines(ordered, data_through), series_categories, left_out)
+        legs = _RecentlyRead(functools.partial(_read_candles, "candles_for", candles_for),
+                             cache_size)
+        trades = _RecentlyRead(functools.partial(_read_trades, trades_for), cache_size)
+        minutes = _RecentlyRead(functools.partial(_read_candles, "minutes_for", minutes_for),
+                                cache_size)
+        stored = _write_pairs(conn, ordered, legs, trades, minutes,
+                              _later_deadlines(ordered, data_through), series_categories,
+                              left_out)
         conn.commit()
         # Every pair is written, so the count is final: a build that lost
         # too many of the old file's pairs stops here, and the handler below
@@ -2130,6 +2463,9 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             raise TooFewPairsError(
                 f"the new database would hold {kept:,} {'pair' if kept == 1 else 'pairs'}, "
                 f"fewer than the {min_pairs:,} it must keep")
+        counted = _write_contracts(conn, singles, legs, trades, minutes, series_categories,
+                                   day_after=_day_after(data_through))
+        conn.commit()
         onehot = _onehot_columns(stored)
         finish_layout(conn, onehot)
         _write_onehot_rows(conn, onehot, stored)
@@ -2147,6 +2483,13 @@ def write_pair_data(pairs: Iterable[PotentialPair],
                 column.name for column in onehot))),
             **{key: str(left_out[key]) for key in LEFT_OUT_KEYS},
             "reordered_from_raw_list": str(stored.reordered),
+            "single_contracts": str(counted.stored),
+            "contract_hours": str(counted.hours),
+            "contracts_without_candles": str(counted.without_candles),
+            "contracts_without_minutes": str(counted.without_minutes),
+            "contracts_without_trades": str(counted.without_trades),
+            "contracts_left_out": str(counted.left_out),
+            "pairs_with_other_event_types": str(stored.other_event_types),
             "peak_memory_mib": "" if peak is None else f"{peak:.0f}",
             **provenance_text,
         }
@@ -2176,7 +2519,20 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     summary = PairDataSummary(
         path=target, pairs=len(stored.pairs), contracts=len(stored.labels), rows=stored.rows,
         size_bytes=size_bytes, left_out=dict(left_out), reordered=stored.reordered,
-        seconds=seconds, peak_mib=peak)
+        seconds=seconds, peak_mib=peak, single_contracts=counted.stored,
+        contract_hours=counted.hours, contracts_without_candles=counted.without_candles,
+        contracts_without_minutes=counted.without_minutes,
+        contracts_without_trades=counted.without_trades, contracts_left_out=counted.left_out,
+        pairs_with_other_event_types=stored.other_event_types)
+    # The number handed over is the list's own length, not the counts added up, so
+    # a contract lost without being counted would show in this line
+    logging.info(
+        "Pair database: single contracts: %d stored of %d handed over, with %d quoted hours; "
+        "%d had no hourly prices and %d were left out for their own record; of the stored, %d "
+        "had no full trades and %d no one-minute prices; stored pairs whose two contracts' "
+        "event types differ: %d", counted.stored, len(singles), counted.hours,
+        counted.without_candles, counted.left_out, counted.without_trades,
+        counted.without_minutes, stored.other_event_types)
     logging.info(
         "Pair database: wrote %s: %d pairs of %d contracts, %d hourly rows, %.1f MiB, in "
         "%.1f s, peak memory %s; %d stored in the other order from the raw list; set "

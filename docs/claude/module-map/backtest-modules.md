@@ -140,7 +140,7 @@ Rules on other pages: [the hourly data pull](../known-gotchas/backtest-data.md#t
 
 ## `market_details.py`: scheduled closes, trades and data checks
 
-Extra data about the markets a backtest pairs: their full records, every trade, and the close time a live run would have seen. It also checks that the saved data agrees with itself. `backtester.py` uses it, for the replay and to read trades for the pair database. Its two commands are in [run commands](../run-commands.md#data-page-and-saved-market-data).
+Extra data about the markets a backtest pairs: their full records, every trade, and the close time a live run would have seen. It also checks that the saved data agrees with itself. `backtester.py` uses it, for the replay and to read the trades of every contract in the pair database, in a pair or not. Its two commands are in [run commands](../run-commands.md#data-page-and-saved-market-data).
 
 **Look first at:**
 
@@ -202,10 +202,14 @@ The one definition of every column of the pair database. The database's writer, 
 **Look first at:**
 
 - `SNAPSHOT_COLUMNS` and `COLUMN_MEANINGS`: the hourly columns, in table order, and what each means
-- `snapshot_columns`: works out the hourly columns for all of a pair's hours at once
-- `leg_history`, `trade_history`, `LaterContract`: what that function reads
+- `CONTRACT_COLUMNS`: the hourly columns that each contract of a pair has on its own, without the `a_` or `b_`
+- `contract_columns`: works out one contract's own hourly columns, for many hours at once
+- `snapshot_columns`: works out every hourly column for all of a pair's hours at once. It takes each contract's own from `contract_columns` and adds the ones that compare the two
+- `leg_history`, `trade_history`, `LaterContract`: what those two functions read
 - `minutes_complete`: whether an hour's one-minute prices are all there. The database's writer and live scoring both ask it
-- `pair_hours`, `pair_columns`, `pair_paid`: which hours a pair has, the facts about it, and whether it paid
+- `contract_hours`, `pair_hours`: which hours one contract has, and which a pair has
+- `contract_draw`: a fixed number for each hour of a contract, by which a share of all contracts' hours can be chosen
+- `pair_columns`, `pair_paid`: the facts about a pair, and whether it paid
 - `model_input_columns`: the columns a model may read
 
 **It must never:**
@@ -214,7 +218,10 @@ The one definition of every column of the pair database. The database's writer, 
 - **Work a column out in two places.** Both the writer and `model_live.build_row` call this file.
 - **Import the backtester, the depth model or a dashboard.** Live runs load it.
 
-**Easy to miss:** the column lists are built when the file is imported, from the windows in `config.py`. `snapshot_columns` refuses windows changed after that, so a test must not patch them alone.
+**Easy to miss:**
+
+- **The column lists are built when the file is imported,** from the windows in `config.py`. `snapshot_columns` and `contract_columns` refuse windows changed after that, so a test must not patch them alone.
+- **Each contract's price at every minute is worked out once for a pair.** `snapshot_columns` hands the prices to `contract_columns` (`minute_prices`) and reads the gap's volatilities from them too. `contract_columns` does not check that they were made for its contract and its hours.
 
 Rules on other pages: [adding or changing a column](../known-gotchas/pair-data-and-models.md#adding-or-changing-a-column), [how the hourly columns are measured](../known-gotchas/pair-data-and-models.md#how-the-hourly-columns-are-measured), [new data columns are on from the start](../key-patterns/code-rules.md#new-data-columns).
 
@@ -224,11 +231,12 @@ Makes, writes and opens `pair_data.sqlite`.
 
 **Look first at:**
 
-- `write_pair_data`: builds the whole file from a list of potential pairs
+- `write_pair_data`: builds the whole file from a list of potential pairs and a list of single contracts; a single contract it cannot store is counted, never a reason to refuse the build
 - `open_read_only`: the one way to open it
 - `files_beside`: the files another program left beside a database, also used for the models' forecasts
 - `stored_pair_count`: how many pairs a file holds, for the check that a rebuild lost none
 - `PotentialPair` and `PotentialLeg`: what the writer takes. `backtester.potential_pairs` makes them
+- `PotentialContract`: a single contract with the question it asks, which the writer stores hour by hour. `backtester.potential_pairs` makes these too
 - `META_KEYS`: the facts kept about each build
 
 **It must never:**
@@ -242,10 +250,12 @@ Rules on other pages: [writing the database](../known-gotchas/pair-data-and-mode
 
 ## `model_wrappers.py`: parts of a saved model
 
-Classes a trained model needs that scikit-learn and XGBoost lack, such as `ReshapedInputs`, `PriceStart`, `EveryEvent` and `EqualAverage`. A saved model file names its classes here.
+Classes a trained model needs that scikit-learn and XGBoost lack, such as `EventStopNetwork` (the neural network), `ReshapedInputs`, `PriceStart`, `EveryEvent` and `EqualAverage`. A saved model file names its classes here.
+
+The file of a single-contract model holds a `PairFromContracts`. It takes a pair's row, as every other model does, asks the model inside it about each of the two contracts, and works out the chance that the pair pays (`pair_chance`). `OwnPriceStart` holds the model inside close to its contract's own price, and `ContractInputs` is that model's first step.
 
 - **Put a class a saved model needs here, never in `model_lab.py`.** A live run that opens the file loads this module and must not load the training code.
-- **Raise a class's `VERSION` when a saved one would forecast differently.** Raise the version word of every switch that uses it as well. See [After you change the training code](../known-gotchas/pair-data-and-models.md#after-you-change-the-training-code).
+- **Raise a class's `VERSION` when a saved one would forecast differently.** Raise the version word of every switch that uses it as well. For `EventStopNetwork`, also raise the neural network's number in `config.MODEL_TRAINING_VERSIONS`. See [After you change the training code](../known-gotchas/pair-data-and-models.md#after-you-change-the-training-code).
 - **Import it only inside a function.** It loads scikit-learn at its top.
 
 ## `model_lab.py`: trains the models
@@ -259,12 +269,13 @@ Trains the forecasting models on the pair database and tests each month by month
 - `forecast_metrics` and `compare_forecasts`: score forecasts
 - `would_buy`: when a forecast is high enough to buy
 - `monthly_k`: the k a month's training pairs give
+- `_contract_month`: one tested month of the single-contract models, from which contracts teach it (`_contract_plan`) to what it forecasts
 - `unfinished_change` and `damaged`: whether another program's change to the forecasts is unfinished, and whether SQLite finds damage in them
-- `daily_forecasts`, `scored_rows`, `pair_facts`, `yardstick_hours`: the readers of `predictions.sqlite`
+- `daily_forecasts`, `scored_rows`, `contract_scored_rows`, `leg_rows`, `pair_facts`, `yardstick_hours`: the readers of `predictions.sqlite`
 
 **It must never:**
 
-- **Teach a month's model a pair whose outcome was not yet known.** See [What each month may learn from](../known-gotchas/pair-data-and-models.md#what-each-month-may-learn-from).
+- **Teach a month's model a pair or a contract whose outcome was not yet known.** See [What each month may learn from](../known-gotchas/pair-data-and-models.md#what-each-month-may-learn-from).
 - **Keep using a model whose training code changed.** The key that decides this does not see the code, so you raise a version by hand. See [What is trained again](../known-gotchas/pair-data-and-models.md#what-is-trained-again).
 - **Be imported by a live module,** or load scikit-learn, XGBoost or joblib when it is imported.
 - **Keep a forecast from a file that does not match its checksum.** See [the forecasts file's checksum](../known-gotchas/pair-data-and-models.md#the-forecasts-files-checksum).
@@ -276,7 +287,7 @@ Rules on other pages: [the models folder and which files are trusted](../known-g
 
 Five calculations for the Models page: `spreads_and_correlations`, `average_effects`, `shap_values`, `look_alikes` and `conditional_shap_values`. Each is handed rows of input columns, and all but the first and `look_alikes` a function that forecasts. `look_alikes` finds the similar hours that `conditional_shap_values` fills hidden columns from. `model_lab.py` calls them for each final model.
 
-- **It knows nothing about the bot's own models,** so one method serves all four kinds. It imports numpy alone.
+- **It knows nothing about the bot's own models,** so one method serves every kind. It imports numpy alone.
 - **An empty value stays empty** when its column is moved.
 - **Raise `model_lab._INPUT_EFFECTS_VERSION` with any change to the sums.** Otherwise the old figures stay on the page.
 
@@ -284,12 +295,12 @@ Rules on other pages: [what each input column does to a forecast](../known-gotch
 
 ## `backtester.py`: replays the strategy on settled markets
 
-Finds the pairs in the market history, decides which Mondays each could be bought on, and trades them with the live bot's own sizing code. It also makes the pair database's list of pairs. How it trades is in [the guide](../../guide/backtest.md#how-the-backtest-trades).
+Finds the pairs in the market history, decides which Mondays each could be bought on, and trades them with the live bot's own sizing code. It also makes the pair database's lists of pairs and single contracts. How it trades is in [the guide](../../guide/backtest.md#how-the-backtest-trades).
 
 **Look first at:**
 
 - `run_backtest_sweep`: the whole replay, as `backtest.py` calls it. It gives a `BacktestSweep`
-- `potential_pairs`: the pair database's list of pairs, and its downloads (hourly prices, one-minute prices, trades)
+- `potential_pairs`: the pair database's pairs and single contracts, and their downloads (hourly prices, one-minute prices, trades): the pairs' contracts first, then those in no pair
 - `_prepare_candidates`: downloads the data and finds the pairs, once for every setting
 - `_search_settled_pairs` and `_extract_pairs`: the pair search. `potential_pairs` shares it for the pair database
 - `_entries_for_band` and `_find_entry`: the Mondays each pair may be bought on
@@ -505,7 +516,7 @@ Rules on other pages: [the Models page](../known-gotchas/pair-data-and-models.md
 Holds what each score and word on the pages means and why it helps. `TERMS` is the list, `terms_for` gives one page's entries, and `terms_section_html` draws them.
 
 - **Change a figure's arithmetic and its entry in the same commit.** An entry says how this code works the figure out.
-- **Numbers here are typed by hand,** because the file imports only the standard library. When you change a tier floor, the 168-hour quote age or the 14-day settlement rule in `config.py`, change it here too. `tests/test_glossary.py` compares them.
+- **Numbers here are typed by hand,** because the file imports only the standard library. When you change a tier floor, the 168-hour quote age, the 14-day settlement rule, the model cap and floor (`MODEL_PROBABILITY_BOUNDS`, which also names the "At the 99.9% cap" entry), the held-back fifth (`MODEL_VALIDATION_SHARE`) or its 30 event groups (`MODEL_MIN_VALIDATION_EVENTS`) in `config.py`, change it here too. `tests/test_glossary.py` compares them.
 - **The "Rebalance" entry must not name a number of days.** The wait is picked on its own menu.
 
 ## `new_models.py`: updates only the models

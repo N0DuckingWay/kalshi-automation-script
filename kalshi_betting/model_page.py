@@ -4,10 +4,11 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    The Models page: a reporting-only look at how four kinds of model (Logit,
-    Random forest, XGBoost and Neural network), and their plain average when
-    it is switched on, each forecasting the chance
-    that a time-series pair pays $1, did against the saved live settings on
+    The Models page: a reporting-only look at how the models did (Logit,
+    Random forest, XGBoost and Neural network, each once as a pair model and
+    once as a single-contract model, and the pair models' plain average when
+    it is switched on), each forecasting the chance
+    that a time-series pair pays $1, against the saved live settings on
     the backtest's history. The backtest tests every model month by month and
     keeps the results as one backtester.ModelResults; build_model_page()
     turns that object into one self-contained HTML file.
@@ -16,10 +17,14 @@ Purpose:
     has two menus, From (the first day of a tested month) and Rows (all
     hours, or only the Monday 9am hours the backtest buys at), a table with a
     column for each model and for the saved settings (the forecast scores
-    first, then the money a replay of each column made), notes under the
-    table that say what was counted and what every column ran with, a second,
-    shorter table of each model buying only the pairs the saved settings' own
-    rules allow (or why there is none), and two
+    first, then, when there are single-contract models, three figures on pairs
+    they price at the highest chance a model may give, then the money a replay
+    of each column made), notes under the table that say what was counted and
+    what every column ran with, the single-contract models' scores on one
+    contract at a time beside Kalshi's price for it ("Single-contract models
+    and Kalshi's price"), a shorter table of each model buying only the pairs
+    the saved settings' own rules allow ("Each model under your own rules", or
+    why there is none), and two
     charts side by side (account value and profit). Below it come "Training
     choices" (how the models on the page were trained, beside how config.py
     would train them now), "Models
@@ -31,20 +36,20 @@ Purpose:
     the new month, which shows a model that memorized its events), "Hourly
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
-    its pairs paid, as a chart), "Top 20 input columns" (a row of SHAP
-    beeswarm charts, one for each model, showing what pushed its forecasts up
-    or down, under a menu, "SHAP type", that switches all of them between each
-    column changed alone (interventional) and columns that usually move
-    together changed together (conditional); the columns each model leaned on
-    most, with what moving one does to its forecast; and a pop-up with the same
-    figures for every column; the 20 is config.MODEL_IMPORTANCE_TOP), "By
-    month" (one table with a row for each tested month and a column for
-    Kalshi's price, the saved settings and each model, whose menu picks the
-    figure shown), "By mid spread" (the same columns with a row for each 10%
-    band of mid spread, over every tested month) and "How to read this page"
-    (plain notes, the final model files and the kinds of model with no
-    results). A page with no results, results
-    of the wrong shape or no tested month says so in words.
+    its pairs paid, as a chart), "Top 20 input columns" (a SHAP beeswarm chart
+    with a panel for each model, in a row that scrolls sideways, showing what
+    pushed that model's forecasts up or down, under a menu, "SHAP type", that
+    switches every panel between each column changed alone (interventional) and
+    columns that usually move together changed together (conditional); the
+    columns each model leaned on most, with what moving one does to its
+    forecast; and a pop-up with the same figures for every column; the 20 is
+    config.MODEL_IMPORTANCE_TOP), "By month" (one table with a row for each
+    tested month and a column for Kalshi's price, the saved settings and each
+    model, whose menu picks the figure shown), "By mid spread" (the same
+    columns with a row for each 10% band of mid spread, over every tested
+    month) and "How to read this page" (plain notes, the final model files and
+    the kinds of model with no results). A page with no results, results of
+    the wrong shape or no tested month says so in words.
 
     build_model_page() never raises and never changes the results it is
     given. A section that cannot be built gives one warning line in its place
@@ -71,7 +76,7 @@ Dependencies:
     _entry_mid_spread, the mid spread a trade was bought at), event_types (which
     input columns hold only a yes or a no), glossary (the Terms link and
     section), input_definitions (the short definition of each input column
-    that a chart's row and the pop-up show), pair_features (COLUMN_MEANINGS,
+    that a panel's row and the pop-up show), pair_features (COLUMN_MEANINGS,
     what each input column handed on as stored holds) and treasury
     (RiskFreeRates, the Treasury bill yields the two ratios subtract).
     plotly.graph_objects is imported inside one function (_plotly), not at
@@ -96,19 +101,29 @@ Notes:
       and charts, and only the forecast rows and the "Counted" line differ.
       "My rules" also changes the money: _money_points gives it each model's
       replay under the saved rules (ModelResults.rules_replays).
+    - What only the single-contract models bring (the cap rows, their own
+      table, the cap figures among the "Checks" choices of the two Show menus
+      and the sentences about them) is on the page only when the results hold
+      such a model. "Settings picked", the other "Checks" choice of By month,
+      is there whenever some tested month's model picked settings, whatever
+      the model. A cell reads "–" where a figure does not apply to its
+      column, and "n/a" where it does and could not be worked out.
     - Every view and every From month's charts are written into the page, and
       all but the default are hidden. The page's one script switches them,
-      opens and sorts the pop-up, shows the definition of the SHAP chart's row
-      under the pointer and switches the SHAP charts' dots. It writes the
+      opens and sorts the pop-up, shows the definition of the row of a SHAP
+      panel under the pointer and switches the panels' dots. It writes the
       hidden attribute, a definition's place and a header's sort direction,
       never text. It asks Plotly to resize the charts it reveals (a chart drawn
       while hidden has no width), and to show one kind's dots and row names in
-      a SHAP chart. Without the script, or without Plotly, the default view
+      the SHAP chart. Without the script, or without Plotly, the default view
       still shows.
-    - A SHAP chart holds the dots of both kinds of SHAP value, one kind hidden,
-      rather than the page holding a chart for each: a chart of dots takes some
-      of the browser's few graphics slots, and too many leave charts blank. A
-      chart has a row for each column of the longer of its two lists.
+    - The models' SHAP dots are one chart with a panel for each model, holding
+      the dots of both kinds of SHAP value with one kind hidden. A chart of
+      dots takes two of the browser's few graphics slots whatever it shows, and
+      a page that runs out of them shows blank charts. Browsers commonly allow
+      about 16 on a page, so a chart for each of eight models would use them
+      all. Every panel has a row for each column of the longest list on the
+      chart.
     - A chart gets plain Python lists, never numpy arrays: plotly 6 would
       write an array as base64 text, which the older Plotly the page loads
       from the CDN (config.LIVE_DASHBOARD_PLOTLY_URL) cannot read.
@@ -145,6 +160,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -164,6 +180,10 @@ from . import (
 
 PAGE_TITLE = "Models"
 NOT_AVAILABLE = "n/a"
+# A cell whose figure does not apply to its column, such as a figure on pairs at
+# the cap for a pair model; NOT_AVAILABLE is one that applies and could not be
+# worked out
+NOT_APPLICABLE = "\u2013"
 FACTS_SEPARATOR = " · "
 FACTS_DATA = "Data through {day}"
 FACTS_TRAINED = "trained {moment} UTC"
@@ -214,6 +234,10 @@ ROWS_HELP_RULES = (" My rules counts only the All hours rows at which your saved
                    "pair: Spread band {band}, Skip if closing within {close}. Categories "
                    "and tags you exclude are left out. The money rows and charts then show each "
                    "model buying only what those rules allow.{tiers}")
+# Added after the two above when the results hold single-contract models, whose
+# own table counts contracts
+ROWS_HELP_SINGLE = (" The single-contract table counts hours of single contracts instead; the "
+                    "note under it says which.")
 
 # The metrics table
 METRIC_HEADER = "Metric"
@@ -232,12 +256,22 @@ NO_FIGURE = "{na}: not enough rows"
 NOT_MEASURED = "not measured"
 NOT_MEASURED_TITLE = "K by days had no values yet when this month began"
 
+# The heading of the table of every model under the saved settings' own rules; other
+# texts name that table by it
+RULES_HEAD = "Each model under your own rules"
+
 # The notes under the table
 HOW_COUNTED = ("The forecast rows count the hours of the Rows menu. Each model's forecast comes "
                "from a model trained only on earlier pairs (walk-forward testing, explained "
-               "under How to read this page).{saved} Precision, Recall, F1 and F0.5 count an "
+               "under How to read this page).{single}{saved} Precision, Recall, F1 and F0.5 count an "
                "hour as one the forecast would buy when it beats the pair's break-even, its cost plus fee. "
                "Hover over a forecast figure to see its 90% range.")
+# Added to the line above when the results hold single-contract models; {low} and {cap}
+# are config.MODEL_PROBABILITY_BOUNDS
+HOW_COUNTED_SINGLE = (" A single-contract model instead learned from earlier single contracts, "
+                      "and its forecast for a pair is 1 − (B − A), held between {low} and {cap}, "
+                      "where A and B are its chances that the earlier and the later contract "
+                      "settle YES.")
 # Added to the line above when the saved settings have a column of their own
 HOW_COUNTED_SAVED = (" The saved settings' column is scored on the chance those settings "
                      "forecast (1 minus k times the pair's mid spread, the gap between the two "
@@ -252,8 +286,9 @@ MONEY_ROWS_FIXED = ("The money rows, Trades to Sortino ratio, come from each col
                     "from the From month on, so they do not change with Rows.")
 # The same line when there is a My rules choice: in the other views, then in it
 MONEY_ROWS_PAIRS = ("The money rows, Trades to Sortino ratio, come from each column's replay "
-                    "from the From month on, in which a model may buy any pair. The next table, "
-                    "and My rules under Rows, show each model buying only what your rules allow.")
+                    "from the From month on, in which a model may buy any pair. The table "
+                    f"“{RULES_HEAD}” below, and My rules under Rows, show each model buying only "
+                    "what your rules allow.")
 MONEY_ROWS_RULES = ("The money rows, Trades to Sortino ratio, come from each column's replay "
                     "from the From month on. Here each model buys only the pairs your saved "
                     "rules allow.")
@@ -261,6 +296,9 @@ COUNTED = "Counted: {rows} from {events}."
 COUNTED_WHY = ("Pairs on one event settle together, so the events, not the rows, are the "
                "number of separate outcomes behind each figure.")
 NO_ROWS_COUNTED = "No rows counted in this view, so every forecast figure is n/a."
+# The same above the single-contract models' table, which counts hours of its own
+NO_PAIR_HOURS_COUNTED = ("No pair hours counted in this view, so every forecast figure in the "
+                         "first table is n/a.")
 SETTINGS_HEAD = "Every column ran with these settings."
 # Where kept_settings["source"] says the settings came from, in words
 SETTINGS_SOURCES = {
@@ -275,12 +313,15 @@ SAVED_MODEL_NOTE = ("{model} is your saved model. Its money rows replay each mon
                     "file, which was trained on later data.")
 SAVED_MODEL_MISSING = ("Your saved settings trade the {model} model, which has no results here. "
                        "Reason: {why}")
-# The one kind a run may leave out without a reason of its own
-SAVED_AVERAGE_OFF = "The average of the four models was not switched on for this run."
+# Why a saved model has no results when the results give no reason of their own: the
+# average was not switched on, or the run was not asked for that single-contract model
+SAVED_AVERAGE_OFF = "The average of the four pair models was not switched on for this run."
+SAVED_CONTRACT_OFF = "This run was not asked to train that model."
 SAVED_RULES_NOTE = ("Your saved settings trade the {model} model on only the pairs your own rules "
-                    "allow, so the second table's {model} column stands for them, not this "
-                    "one's. Its money rows replay each month's walk-forward model (see How to "
-                    "read this page), not the saved model file, which was trained on later data.")
+                    "allow, so the {model} column in the table “" + RULES_HEAD + "” stands for "
+                    "them, not this table's. Its money rows replay each month's walk-forward "
+                    "model (see How to read this page), not the saved model file, which was "
+                    "trained on later data.")
 # The same in the My rules view, whose own table holds those replays
 SAVED_RULES_NOTE_HERE = ("Your saved settings trade the {model} model on only the pairs your own "
                          "rules allow, so this table's {model} column stands for them. Its money "
@@ -292,15 +333,77 @@ OLDER_MODEL_NOTE = ("Your saved settings, read {day}, trade an older version of 
                     "new version, not the one those settings trade.")
 NOTHING_SAVED = ("No live settings are saved, so there is no saved-settings column. Save them "
                  "on the Trading tab, and the next full backtest adds a column for them.")
-# The second table: every model under the saved settings' own rules
-RULES_HEAD = "Each model under your own rules"
+# The table of every model under the saved settings' own rules (RULES_HEAD)
 RULES_INTRO = ("Each model again, buying only the pairs your saved rules allow: Spread band {band}, "
-               "Skip if closing within {close}. Everything else is as in the table above. This is "
+               "Skip if closing within {close}. Everything else is as in the first table. This is "
                f"what Model rules “{config.MODEL_RULES_LABELS[config.MODEL_RULES_MINE]}” does on "
                "the Trading tab.")
 RULES_TIERS = ("Your Tier floors are left out: a model trades without them.")
 RULES_NONE = ("There is no table of the models under your own rules, and no My rules choice under "
               "Rows: {why}.")
+
+# The first table's three rows on pairs the single-contract models price at the model
+# cap, the top of config.MODEL_PROBABILITY_BOUNDS. _cap_rows puts the cap ({cap}) and
+# how far below the later chance the earlier one may be and still get there ({gap},
+# in points) into them
+CAP_LABEL = "At the {cap} cap"
+CAP_SIZE_LABEL = "Stake on a capped pair"
+CAP_STAKE_LABEL = "Share of buying at the cap"
+CAP_TIP = ("Share of hours where the forecast is {cap}, the highest chance a model may give. A "
+           "single-contract model gets there when its chance for the earlier contract is above "
+           "its chance for the later one, or no more than {gap} points below it: 1 − (B − A) is "
+           "then {cap} or more. For those models, a high share means the two answers are often "
+           "the wrong way round or almost the same.")
+CAP_SIZE_TIP = ("How much of the portfolio this model would put on a pair at the cap, on "
+                "average, before your size cap. Kelly sizes a pair that looks almost sure to "
+                "pay very large.")
+CAP_STAKE_TIP = ("Of everything this model would buy with no size cap, the share that goes to "
+                 "pairs at the cap. It can be large when the share of hours is small.")
+# Ends the first and the last: which hours they are counted on
+CAP_HOURS = (" It counts the same hours as the forecast scores, all of them hours at which the "
+             "pair could be bought.")
+# The same for the stake, an average over some of those hours only
+CAP_SIZE_HOURS = (" It averages only the hours at the cap, out of the hours the forecast scores "
+                  "count, all of them hours at which the pair could be bought.")
+# The hover text of each one's "n/a"
+NO_HOURS_COUNTED = "No hours counted"
+NO_CAPPED_HOUR = "No hour reached the cap"
+NOTHING_TO_BUY = "This model would buy nothing"
+# What a cell of theirs says for a share above 0 that one decimal would write as 0.0%
+CAP_SMALL_SHARE = "under 0.1%"
+# The hover text of a share of hours
+CAP_HOURS_COUNT = "{count:,} of {rows:,} hours"
+
+# The single-contract models' table: their forecasts of one contract at a time
+CONTRACT_HEAD = "Single-contract models and Kalshi's price"
+CONTRACT_SHARE = "Share settled YES"
+CONTRACT_SHARE_TIP = ("Of the hours counted, the share whose contract settled YES: the base rate "
+                      "the other rows are read against.")
+# The rows under its share: each one's label, the ContractView field it shows and what it means
+CONTRACT_COUNT_ROWS = (
+    ("Hours", "rows", "How many hours of single contracts are behind each figure."),
+    ("Contracts", "contracts", "How many contracts those hours are of."),
+    ("Events", "events", "How many groups of events those contracts are in. Contracts that can "
+                         "settle together are one group, so this is how many separate results "
+                         "are behind each figure."),
+)
+# What it counted, by the Rows menu's choice
+CONTRACT_COUNTED = {
+    "all": ("Counted: a fixed sample of every hour a tested contract had prices, whether or not "
+            "it was in a pair."),
+    "monday": ("Counted: the tested contracts' Monday 9am Pacific checkpoint hours, whether or "
+               "not they were in a pair."),
+    config.MODEL_ROW_SET_RULES: ("Counted: both contracts of each pair hour the first table "
+                                 "counts, each contract hour once."),
+}
+CONTRACT_NOTE = ("{counted} Each figure is one contract's chance of settling YES. The bot only "
+                 "ever trades these models as pairs, on the combined chance in the first table. "
+                 "A model can beat the price on single contracts and still lose on pairs, "
+                 "because much of what it knows about an event is the same for both contracts "
+                 "and cancels. Of these two tables only the first tests pairs; "
+                 f"“{HEADING_PRICE}” below compares every model with Kalshi's price on pairs.")
+CONTRACT_LEFT_OUT = ("Precision, Recall, F1, F0.5 and the money rows are left out, because they "
+                     "judge a decision to buy, and the bot never buys one contract alone.")
 
 TBILL_NET = ("Sharpe and Sortino are net of the 8-week Treasury bill yield on the money in open "
              "trades.")
@@ -401,11 +504,16 @@ LEARNED_LEAD = ("A model can memorize its training events instead of finding a r
                 "from and on the hours of the month it was tested on, beside Kalshi's price on "
                 "the same hours. A model that beats the price on the old events and not on the "
                 "new ones has memorized them.")
-LEARNED_PARTS_NOTE = ("Learned from: the hours the model learned from, without the events kept "
-                      "back to calibrate it. New month: the tested month's hours. New events: "
-                      "those of them whose event had no pair in the model's training. One event "
-                      "can have an early pair in training and a later one in the month, and the "
-                      "model can look too good on the later one.")
+LEARNED_PARTS_NOTE = ("Learned from: the hours the model learned from, without any events kept "
+                      "back to calibrate it. For the neural network they include any events it "
+                      "kept back to decide when to stop. New month: the tested month's hours. New "
+                      "events: those of them whose event had no pair in the model's training. One "
+                      "event can have an early pair in training and a later one in the month, and "
+                      "the model can look too good on the later one.{single}")
+# {single} above, when the results hold single-contract models
+LEARNED_PARTS_SINGLE = (" For a single-contract model, Learned from is scored on the pairs whose "
+                        "two contracts it learned from, and New events are those whose event had "
+                        "no contract in its training, in a pair or not.")
 LEARNED_ALL_HEADING = "Every month together"
 LEARNED_ALL = ("The model's log loss less the price's, averaged over every month's hours. Below "
                "0, the model beat the price.")
@@ -487,6 +595,14 @@ INPUTS_LEAD = ("The {top} input columns each model leaned on most, heaviest firs
 # What {names} says, by whether the models reshaped their inputs (config.MODEL_RESHAPED_INPUTS)
 INPUTS_NAMES = {False: "The names are the pair database's own column names",
                 True: "Each is made from the pair database's columns, as the second table says"}
+# Added to the first when a single-contract model's columns are listed: its columns are
+# stored under the pair database's names with own_ in front
+INPUTS_NAMES_SINGLE = ", with own_ in front for a single-contract model"
+# Shown under it when the models were trained with a start from the price
+# (config.MODEL_PRICE_START): a weight is measured inside the last step, where the price comes in
+INPUTS_PRICE_START = ("A weight covers only the model's own part of a forecast. The price every "
+                      "forecast starts from is not in it, but it is in Avg. effect and in the "
+                      "dots.")
 INPUTS_MEANINGS = ("Column", "What it holds")
 INPUTS_RANK = "Rank"
 INPUTS_COLUMN = "Column"
@@ -495,7 +611,8 @@ INPUTS_ALONE = "Avg. effect"
 INPUTS_TOGETHER = "Combined avg. effect"
 # What each figure's header says when the pointer rests on it
 INPUTS_TIPS = {
-    INPUTS_WEIGHT: "The column's share of the model's total importance.",
+    INPUTS_WEIGHT: ("The column's share of the model's total importance. A price the forecast "
+                    "starts from is not counted."),
     INPUTS_ALONE: ("Average marginal effect: how far the forecast chance moves, on average, when "
                    "this column goes up by one standard deviation and nothing else changes."),
     INPUTS_TOGETHER: ("Combined average marginal effect: this column goes up by one standard "
@@ -505,14 +622,18 @@ INPUTS_EFFECTS = ("Avg. effect moves one column up by one standard deviation and
                   "as they are. Combined avg. effect also moves every other column, by its "
                   "correlation with that column times its own standard deviation. Both are in "
                   "points of the forecast chance that a pair pays: +5.0 pts turns a 60% forecast "
-                  "into 65%. They say how the model answers, not what would happen in the market.")
+                  "into 65%.{single} They say how the model answers, not what would happen in the "
+                  "market.")
+# {single} above, when a single-contract model's effects are listed
+INPUTS_EFFECTS_SINGLE = (" For a single-contract model, both are in points of the chance that "
+                         "one contract settles YES.")
 INPUTS_YES_NO = ("For a yes-or-no column, one standard deviation is at most half the step from no to "
                  "yes. Random forest and XGBoost read anything up to half-way as a no, so their "
                  "Avg. effect for it is always 0.0 pts. The dots show what such a column really "
                  "does.")
 INPUTS_MISSING = "input columns"
 EFFECTS_MISSING = "effects"
-# The dot charts (SHAP beeswarm summary plots)
+# The chart of dots (a SHAP beeswarm summary plot, one panel a model)
 # The menu above them: the two ways a column's push is worked out, the first the
 # one the page opens on, and the line under the menu that says what each means
 SHAP_LABEL = "SHAP type"
@@ -528,7 +649,11 @@ SHAP_NOTES = {
 SHAP_HEADING = "What pushed each forecast up or down (SHAP)"
 SHAP_LEAD = ("One dot is one hour of one pair. Right of the line, the column pushed that hour's "
              "forecast up; left of it, down. The columns with the largest average push are at the "
-             "top. Each chart has its own scale.")
+             "top. Each model's panel has its own scale.")
+# Added under it when a single-contract model has a panel
+SHAP_SINGLE = ("In a single-contract model's panel, one dot is one hour of one contract, and the "
+               "push is on that contract's chance of settling YES. In a pair, a higher chance for "
+               "contract A raises the pair's chance and a higher one for contract B lowers it.")
 SHAP_COLOURS = ("Low value of the column", "High value", "No value")
 SHAP_AXIS = "Push on the forecast (points)"
 SHAP_HOVER = "Value %{customdata}<br>Push %{x:.1f} pts<extra></extra>"
@@ -569,6 +694,50 @@ MONTHS_NO_RULES = ("The menu has no return figures: no live settings are saved, 
 MONTHS_REVERSED_NOTE = ("Calibration reversed a model's ranking in: {months}. On the newest "
                         "events, kept back from its training, the pairs it ranked highest did "
                         "worse than the pairs it ranked lowest.")
+# The group of both Show menus that only the single-contract models bring
+CHECKS_GROUP = "Checks"
+# Under each figure on pairs at the cap, by month and by mid spread
+CAP_NOTE = ("Each row counts its own hours only. Only the single-contract models have this "
+            "figure.")
+CAP_SIZE_NOTE = ("Averaged over the row's hours at the cap only. n/a: no hour reached the cap. "
+                 "Only the single-contract models have this figure.")
+# "Settings picked" by month: the settings training picked for each month's model
+PICKED_LABEL = "Settings picked"
+PICKED_TIP = "The settings each model used that month, picked on held-back events."
+PICKED_MISSING = "No settings were recorded for this month"
+# A model that had nothing picked keeps its shipped settings, and one with no settings
+# to choose from reads "fixed": PICK_NO_SETTINGS is the reason model_lab records then
+PICKED_SHIPPED = "shipped"
+PICKED_FIXED = "fixed"
+PICKED_FIXED_TIP = "This model has no settings to pick"
+PICK_NO_SETTINGS = "it has no settings to pick"
+# A network whose training stopped when its held-back events said to
+PICKED_OWN_STOP = "own stop"
+# What a picked cell says on hover, by the rule the pick records: the lowest score
+# ("best"), or the choice closest to the price among those not clearly worse
+# ("one_standard_error"), and then what the other rule would have picked
+PICK_LOWEST = ("Lowest log loss of {tried} tried: {score} on {events} held-back events, worth "
+               "{worth} equal ones. {near}")
+PICK_CAUTIOUS = ("Log loss {score} on {events} held-back events, worth {worth} equal ones, of "
+                 "{tried} tried. {near}")
+PICK_NONE_NEAR = "Every other could be told apart from {than}."
+PICK_ONE_NEAR = "1 other could not be told apart from {than}."
+PICK_MANY_NEAR = "{near} others could not be told apart from {than}."
+PICK_OTHER_CAUTIOUS = " The cautious rule would have taken {other}."
+PICK_OTHER_LOWEST = " The lowest score would have taken {other}."
+# The note under the table; {fraction} and {events} are config.MODEL_VALIDATION_SHARE
+# and config.MODEL_MIN_VALIDATION_EVENTS
+PICKED_NOTE = ("Each month's settings were picked on that month's held-back events: about the "
+               "newest {fraction} of what was known before the month, and at least {events} event "
+               "groups are held back. A cell can show fewer, because only groups with hours to "
+               "score count.")
+PICKED_BY_LOWEST = (" The setting with the lowest log loss there was taken. Point at a cell to "
+                    "see how many other settings could not be told apart from it.")
+PICKED_BY_CAUTION = (" Of the settings not clearly worse than the best, the one closest to the "
+                     "price was taken. Point at a cell to see how many other settings could not "
+                     "be told apart from the best.")
+# A share in words; a share with none reads as a percent
+_FRACTION_WORDS = {0.5: "half", 0.25: "quarter", 0.2: "fifth", 0.1: "tenth"}
 
 # By mid spread
 BANDS_EMPTY = "No figures by mid spread were saved, so there is nothing to show here."
@@ -606,8 +775,10 @@ CHOICES_CHANGED = "{name}, was \u201c{then}\u201d, now \u201c{now}\u201d"
 CHOICES_START = ("Starts from", "Nothing", "Kalshi's price")
 CHOICES_CALIBRATED = ("Calibrated on", "Newest events", "Every event")
 CHOICES_SETTINGS = ("Model settings", "Standard", "Simpler, for few events")
+# What Model settings reads when they were picked month by month (_choice_rows)
+CHOICES_PICKED = "Picked each month"
 CHOICES_INPUTS = ("Input columns", "As stored", "Reshaped")
-CHOICES_AVERAGE = ("Average of the four", "Off", "On")
+CHOICES_AVERAGE = ("Average of the four pair models", "Off", "On")
 CHOICES_ROWS = "Training rows"
 CHOICES_ROW_LABELS = {"hour": "Every hour equal", "pair_planned": "One vote a pair",
                       "pair_event_root": "One vote a pair, less if its event has more",
@@ -629,7 +800,13 @@ NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tes
               "the pairs whose later deadline passed at least {days} days before that month "
               "began, with both contracts settled. It is calibrated on {calibrated_on}, then "
               "tested on that month's hours only. {counted}, and the rows "
-              "cover only hours in which the pair could be bought.")
+              "cover only hours in which the pair could be bought.{single}")
+# {single} above, when the results hold single-contract models; {days} as above
+NOTES_WALK_SINGLE = (" A single-contract model follows the same rule with single contracts, in "
+                     "a pair or not: it learns from those whose own deadline passed at least "
+                     "{days} days before that month began and that had settled by then. Its rows "
+                     "are hours at which the contract had prices, whether or not a pair could be "
+                     "bought.")
 NOTES_NEWEST = "its newest events"
 NOTES_EVERY = "every event it learned from"
 NOTES_CHANGE = "Switched on when these models were trained: {what}"
@@ -638,7 +815,10 @@ NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own
                 "model column trades from its first tested month, with nothing held before "
                 "the From month.")
 NOTES_EVENTS = ("Few separate outcomes. Pairs on one event settle together, so the models "
-                "learn from few outcomes{about}. Expect modest results and wide ranges.")
+                "learn from few outcomes{about}.{single} Expect modest results and wide ranges.")
+# {single} above, when the results hold single-contract models
+NOTES_EVENTS_SINGLE = (" A single-contract model learns from more contracts, paired or not, but "
+                       "contracts that can settle together still count as one.")
 NOTES_EVENTS_ABOUT = " (about {events:,} training events for the latest tested month's model)"
 FINAL_HEADING = "The final model files"
 FINAL_NONE = "No final model file was built."
@@ -653,8 +833,9 @@ NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the r
 # ─── Chart looks ──────────────────────────────────────────────────────────────
 
 # Okabe-Ito colours, which stay apart for readers who see colour differently,
-# one for each kind of model in every chart and every month; the saved
-# settings' column is a dark grey dashed line
+# one for each kind of model in every chart and every month. A single-contract
+# kind has its pair kind's colour, and its line is dotted (_column_style); the
+# saved settings' column is a dark grey dashed line
 _KIND_COLORS = {"logit": "#0072B2", "random_forest": "#E69F00", "xgboost": "#009E73",
                 "neural_network": "#CC79A7", config.MODEL_AVERAGE_KIND: "#D55E00"}
 # A kind of model with no colour of its own yet
@@ -663,12 +844,26 @@ _SAVED_COLOR = "#4d4d4d"
 _INK = "#0b0b0b"
 _GRID = "#e1e0d9"
 _PLOT_CONFIG = {"displaylogo": False, "responsive": True}
-# The plot's height in pixels
+# A chart's height in pixels, its legend and axis titles included
 _CHART_HEIGHT = 380
-# A dot chart: the height of one input column's row and of everything else, in
-# pixels, how many slices of the width dots are stacked in, and how far from its
-# row's middle a dot may sit, as a share of the row
+# The Calibration chart's height in pixels. Its legend sits above the plot and takes four
+# rows with nine models at the chart's full width, more on a narrow page, so at the
+# account charts' 380 px the plot itself would be under 200 px tall
+_CALIBRATION_HEIGHT = 440
+# The chart of dots: the height of one input column's row and of everything else,
+# in pixels, how many slices of the width dots are stacked in, and how far from
+# its row's middle a dot may sit, as a share of the row
 _SWARM_ROW, _SWARM_REST, _SWARM_SLICES, _SWARM_REACH = 23, 88, 90, 0.42
+# The least width of one model's panel in the row of dot charts, in pixels, names
+# included; what one character of a row's name takes in the 11 px fixed-width type the
+# names are set in; and the least room a panel's dots and its axis title need
+_SWARM_CELL = 420
+_SWARM_NAME_PX = 6.7
+_SWARM_DOTS = 205
+# The chart's element id, and the fixed-width type its rows' names are set in, so their
+# width is known when the page is built
+_SWARM_CHART = "chart-shap"
+_SWARM_FONT = "Menlo, Consolas, monospace"
 # A dot's colour, from the column's lowest values to its highest, as SHAP charts
 # are usually drawn, and grey where the row has no value
 _SWARM_COLOURS = ((0.0, "#257de0"), (0.5, "#9a5bb5"), (1.0, "#ec4647"))
@@ -722,13 +917,13 @@ details { border: 1px solid #E0E0E0; border-radius: 4px; padding: 8px 12px; marg
 summary { cursor: pointer; font-size: 14px; line-height: 1.4; }
 /* Wider than the text above it, as far as the window allows */
 .wide { margin: 0 calc(50% - min(50vw - 24px, 900px)); }
-.swarms { display: grid; gap: 12px; overflow-x: auto; }
-.swarms > div { min-width: 0; }
+/* The chart of dots keeps its own width, and this box scrolls it sideways */
+.swarms { overflow-x: auto; }
 .key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px;
        color: #52514e; margin: 8px 0; }
 .key .ramp { width: 90px; height: 10px; border-radius: 5px; }
 .key .dot { width: 10px; height: 10px; border-radius: 5px; margin-left: 16px; }
-/* What a dot chart's row or a table's name means, beside the pointer and never in its way */
+/* What a row of dots or a table's name means, beside the pointer and never in its way */
 .tip { position: fixed; z-index: 5; box-sizing: border-box; width: 330px; padding: 8px 12px;
        background: #ffffff; border: 1px solid #9e9e9e; border-radius: 4px;
        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); pointer-events: none; }
@@ -737,6 +932,8 @@ td.num { white-space: nowrap; }
 .tight th, .tight td { padding: 5px 7px; font-size: 13px; }
 /* A column's name stands clear of the figures of the model before it */
 .wide.tight td:not(.num), .wide.tight tr + tr th:not(.num) { padding-left: 18px; }
+/* The rank stays in view while the columns beside it scroll under it */
+th.rank, td.rank { position: sticky; left: 0; background: #ffffff; }
 button.link { background: none; border: 0; padding: 0; font: inherit; font-size: 14px;
               color: #0b57d0; text-decoration: underline; cursor: pointer; }
 dialog { width: min(96vw, 1500px); max-height: 90vh; padding: 0; border: 1px solid #9e9e9e;
@@ -758,13 +955,13 @@ ul.how { margin: 8px 0; padding-left: 22px; }
 ul.how li { font-size: 14px; line-height: 1.4; margin: 6px 0; }
 """
 
-# The page's one script. It switches views, switches the dot charts between their
-# two kinds of dots, opens and sorts the pop-up, and shows what the row of a dot
-# chart, or the name in a table, under the pointer means. It writes the hidden
+# The page's one script. It switches views, switches the chart of dots between its
+# two kinds of dots, opens and sorts the pop-up, and shows what the row of a panel
+# of dots, or the name in a table, under the pointer means. It writes the hidden
 # attribute, a tip's place and a header's sort direction, never any text, and
 # moves a tip into the pop-up when the name is in there. It asks Plotly to resize
 # the charts of a view it reveals (a chart drawn while hidden has no width), and
-# to show one kind's dots and row names in a dot chart. It still switches views
+# to show one kind's dots and row names in the chart of dots. It still switches views
 # and definitions if Plotly did not load; it only skips those two. It reads the
 # menus when it starts, so a browser that kept a menu at its old choice still
 # shows what matches. __CONFIG__ is replaced by what the sections registered.
@@ -820,7 +1017,8 @@ _SCRIPT = """(function () {
       head.addEventListener('click', function () { sortRows(body, heads, index); });
     });
   });
-  var shown = null;
+  // The box showing, and the panel of dots it was put up for (two panels may show one box)
+  var shown = null, shownPanel = -1;
   function hideTip() {
     if (shown) { shown.hidden = true; shown = null; }
   }
@@ -833,31 +1031,42 @@ _SCRIPT = """(function () {
     tip.style.left = Math.max(Math.min(left, window.innerWidth - tip.offsetWidth - 8), 8) + 'px';
     tip.style.top = Math.max(fits ? under : over - tip.offsetHeight, 8) + 'px';
   }
-  function showTip(chart, tips, y) {
-    var area = chart.querySelector('.nsewdrag');
-    if (!area) { return; }
-    var plot = area.getBoundingClientRect(), high = plot.height / tips.length;
+  function showTip(chart, entry, x, y) {
+    var plot = null, panel = -1;
+    // The panel under the pointer: the first whose dots end at or right of it
+    entry.plots.some(function (id, i) {
+      var area = chart.querySelector('.nsewdrag[data-subplot="' + id + '"]');
+      if (!area) { return false; }
+      plot = area.getBoundingClientRect();
+      panel = i;
+      return x <= plot.right;
+    });
+    if (panel < 0) { return; }
+    var tips = entry.views[byId(entry.select).value].tips[panel];
+    var high = plot.height / tips.length;
     // The rows start a tenth of a row below the plot's top (_swarm_chart's range)
     var row = Math.max(Math.floor((y - plot.top) / high - 0.1), 0);
     var tip = y > plot.bottom ? null : byId(tips[row]);
-    if (tip === shown) { return; }
+    if (tip === shown && panel === shownPanel) { return; }
     hideTip();
     if (!tip) { return; }
     var over = plot.top + (row + 0.1) * high - 14;
-    placeTip(tip, document.body, chart.getBoundingClientRect().left, over, over + high + 28);
+    shownPanel = panel;
+    // The box starts where the strip of names left of the dots does
+    placeTip(tip, document.body, plot.left - entry.names_px, over, over + high + 28);
   }
   function draw(entry) {
     var view = entry.views[byId(entry.select).value];
     hideTip();
     if (typeof Plotly === 'undefined' || !Plotly.update) { return; }
     try {
-      Plotly.update(byId(entry.chart), {visible: view.visible}, {'yaxis.ticktext': view.names});
+      Plotly.update(byId(entry.chart), {visible: view.visible}, view.names);
     } catch (e) { /* a chart that is not drawn */ }
   }
   cfg.tips.forEach(function (entry) {
     var chart = byId(entry.chart), menu = byId(entry.select);
     chart.addEventListener('mousemove', function (event) {
-      showTip(chart, entry.views[menu.value].tips, event.clientY);
+      showTip(chart, entry, event.clientX, event.clientY);
     });
     chart.addEventListener('mouseleave', hideTip);
     menu.addEventListener('change', function () { draw(entry); });
@@ -1235,16 +1444,17 @@ def _whole(value: float) -> str:
 @dataclass(frozen=True)
 class _Row:
     """
-    One row of the metrics table.
+    One row of a table, or one figure of a Show menu.
 
     Attributes:
         key (str): The row's key: a config.MODEL_METRICS name for a forecast
-            row, a _point_kpis key for a money row.
+            row, a _point_kpis key for a money row, the field a figure on pairs
+            at the cap is read from (_cap_rows), or "picked".
         label (str): The row's label.
         write (Callable[[float], str]): Writes a figure of this row.
         tip (str): The row label's hover text: what the row means.
-        missing (str): The hover text of a forecast cell with no value (empty
-            for a money row, which never has one to explain).
+        missing (str): The hover text of a cell whose figure could not be
+            worked out (empty for a money row, which never has one to explain).
         needs_trades (bool): For a money row, True when the replay's figure
             means nothing without a trade, so it reads n/a for a replay that
             made none.
@@ -1292,6 +1502,63 @@ _FORECAST_ROWS = (
          "the base rate the other rows are read against.",
          NO_FIGURE.format(na=NOT_AVAILABLE)),
 )
+
+# The scores of the single-contract models' table, in the order of
+# config.MODEL_CONTRACT_METRICS, each worded for one contract's chance of settling YES
+_CONTRACT_ROWS = (
+    _Row("accuracy_ratio", "Accuracy ratio", _two,
+         "How well the forecast ranks the contracts that settled YES above the ones that did "
+         "not: 1 is a perfect ranking, 0 a coin flip and below 0 worse than a coin flip.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("brier_score", "Brier score", _three,
+         "The average squared gap between the forecast chance that a contract settles YES and "
+         "the result (1 if it did, 0 if not). 0 is perfect; lower is better.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("log_loss", "Log loss", _three,
+         "Like the Brier score, but a confident forecast about a contract that turns out wrong "
+         "costs far more. 0 is perfect; lower is better.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+)
+
+
+def _cap_share(value: float) -> str:
+    """
+    Write a share on pairs at the model cap, so that only a share of 0 reads as 0.0%.
+
+    Args:
+        value (float): The share, from 0 to 1.
+
+    Returns:
+        str: What _share writes, or CAP_SMALL_SHARE for a share above 0 that
+            _share would write as "0.0%".
+    """
+    text = _share(value)
+    return CAP_SMALL_SHARE if value > 0 and text == _share(0.0) else text
+
+
+def _cap_rows() -> tuple[_Row, _Row, _Row]:
+    """
+    The three figures on pairs at the model cap, in the first table's order.
+
+    Returns:
+        tuple[_Row, _Row, _Row]: The share of hours at the cap, the stake on a
+            capped pair and the share of buying at the cap, their words built
+            from config.MODEL_PROBABILITY_BOUNDS. Each row's key is the field
+            of ModelView it shows (the first two are fields of ModelPartScores
+            too), and its missing text says why a figure is "n/a".
+    """
+    cap = config.MODEL_PROBABILITY_BOUNDS[1]
+    words = {"cap": _share(cap), "gap": f"{round(100 * (1 - cap), 6):g}"}
+    return (_Row("at_cap", CAP_LABEL.format(**words), _cap_share,
+                 CAP_TIP.format(**words) + CAP_HOURS, NO_HOURS_COUNTED),
+            _Row("cap_size", CAP_SIZE_LABEL, _cap_share, CAP_SIZE_TIP + CAP_SIZE_HOURS,
+                 NO_CAPPED_HOUR),
+            _Row("cap_stake", CAP_STAKE_LABEL, _cap_share, CAP_STAKE_TIP + CAP_HOURS,
+                 NOTHING_TO_BUY))
+
+
+# The settings picked each month, offered in By month's menu
+_PICKED_ROW = _Row("picked", PICKED_LABEL, str, PICKED_TIP, PICKED_MISSING)
 
 # The money rows, worked out from each column's replay (dashboard._point_kpis)
 _MONEY_ROWS = (
@@ -1401,10 +1668,13 @@ class _Reg:
         """Start with no panels."""
         self.panels: list[dict] = []
         self.popups: list[str] = []
-        # For each dot chart: its id ("chart"), the id of the menu that picks its
-        # dots ("select") and, for each of the menu's choices ("views"), each row's
-        # tip ("tips") and name ("names"), "" for a row with no column, and which
-        # of the chart's traces show ("visible")
+        # For the chart of dots, one chart with a panel for each model: its id
+        # ("chart"), the id of the menu that picks its dots ("select"), each panel's
+        # subplot id ("plots"), the width of a panel's strip of names in pixels
+        # ("names_px") and, for each of the menu's choices ("views"), which of the
+        # chart's traces show ("visible"), each panel's row names as a Plotly layout
+        # update ("names") and, for each panel, each row's tip ("tips"), "" for a
+        # row with no column
         self.tips: list[dict] = []
         # Whether a table's names have tips, which the script finds on the page by itself
         self.named = False
@@ -1493,6 +1763,20 @@ def _row_sets(results: Any) -> tuple[str, ...]:
     return (*config.MODEL_ROW_SETS, *((config.MODEL_ROW_SET_RULES,) if kept else ()))
 
 
+def _holds_singles(results: Any) -> bool:
+    """
+    Whether the results hold a single-contract model, so the page shows what only they bring.
+
+    Args:
+        results (Any): The backtester.ModelResults, already checked.
+
+    Returns:
+        bool: True when they hold a table of one contract's forecasts, which
+            they do exactly when a single-contract model was trained.
+    """
+    return bool(results.contract_views)
+
+
 def _view_at(ctx: _Build, start: date, row_set: str) -> Any:
     """
     One view of the results.
@@ -1571,8 +1855,8 @@ def _saved_kind_column(results: Any, columns: tuple) -> str | None:
         str | None: The saved model's column name, or None when the saved
             settings do not trade a model, trade one that has no column, or
             trade it under their own rules: a view's columns cover all
-            pairs, so the saved column is then in the second table
-            (_rules_block).
+            pairs, so the saved column is then in the table under your own
+            rules (_rules_block).
     """
     if results.saved_model_rules == config.MODEL_RULES_MINE:
         return None
@@ -1674,6 +1958,34 @@ def _money_cell(row: _Row, figures: dict) -> str:
     return f'<td class="num">{_esc(row.write(number))}</td>'
 
 
+def _cap_cell(row: _Row, part: Any, column: str) -> str:
+    """
+    One cell of a figure on pairs at the model cap.
+
+    Args:
+        row (_Row): The figure's row; its key names the field of `part` shown.
+        part (backtester.ModelView | backtester.ModelPartScores): The hours
+            the figure is of: a view's, a month's or a band of mid spread's.
+            Its field has only the single-contract models' columns.
+        column (str): The column.
+
+    Returns:
+        str: HTML for the cell: NOT_APPLICABLE for a column with no such
+            figure, "n/a" with the row's missing text on hover for one that
+            could not be worked out, else the share. A share of hours says on
+            hover how many hours it is.
+    """
+    figures = getattr(part, row.key)
+    if column not in figures:
+        return f'<td class="num">{NOT_APPLICABLE}</td>'
+    value = _real(figures[column])
+    if value is None:
+        return f'<td class="num" title="{_esc(row.missing)}">{NOT_AVAILABLE}</td>'
+    hours = (CAP_HOURS_COUNT.format(count=round(value * part.rows), rows=part.rows)
+             if row.key == "at_cap" else None)
+    return f'<td class="num"{_tip(hours)}>{_esc(row.write(value))}</td>'
+
+
 def _marked_column(results: Any, view: Any) -> str | None:
     """
     The model column a view marks "(saved)", if any.
@@ -1696,7 +2008,7 @@ def _marked_column(results: Any, view: Any) -> str | None:
 
 def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str:
     """
-    The table of one view: the forecast rows, then the money rows.
+    The table of one view: the forecast rows, the single-contract models' cap rows, the money rows.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1717,6 +2029,12 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
                         for column in view.columns)
         lines.append(f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
                      f"{cells}</tr>")
+    # The figures on pairs at the cap; a view with no single-contract model has none
+    if view.at_cap:
+        for row in _cap_rows():
+            cells = "".join(_cap_cell(row, view, column) for column in view.columns)
+            lines.append(f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
+                         f"{cells}</tr>")
     for number, row in enumerate(_MONEY_ROWS):
         cells = "".join(_not_measured_cell() if column in view.not_measured
                         else _money_cell(row, money[column]) for column in view.columns)
@@ -1726,9 +2044,52 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
     return f'<div class="scroll"><table><tr>{head}</tr>{"".join(lines)}</table></div>'
 
 
+def _contract_block(ctx: _Build, start: date, row_set: str) -> str:
+    """
+    The table of the single-contract models' forecasts of one contract at a time.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+        row_set (str): One of _row_sets' choices.
+
+    Returns:
+        str: HTML: a heading, a column for each single-contract model and one
+            for Kalshi's price for the contract, their scores with each one's
+            90% range on hover, the share that settled YES and how many hours,
+            contracts and event groups they rest on, what was counted and what
+            is left out; "" when the results hold no such model.
+    """
+    found = ctx.results.contract_views.get((start, row_set))
+    if found is None:
+        return ""
+    # The same column is marked as in the first table above
+    marked = _marked_column(ctx.results, _view_at(ctx, start, row_set))
+    head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
+            + "".join(_header_cell(ctx, column, marked) for column in found.columns))
+    rows = [(row.label, row.tip,
+             "".join(_forecast_cell(row, found.metrics[row.key][column], found.rows)
+                     for column in found.columns)) for row in _CONTRACT_ROWS]
+    # The share and the counts are of the hours themselves, so every column reads the same
+    share = found.share_yes
+    share_cell = (f'<td class="num">{_esc(_share(share))}</td>' if share is not None else
+                  f'<td class="num" title="{_esc(NO_FIGURE.format(na=NOT_AVAILABLE))}">'
+                  f"{NOT_AVAILABLE}</td>")
+    rows.append((CONTRACT_SHARE, CONTRACT_SHARE_TIP, share_cell * len(found.columns)))
+    rows += [(label, tip, f'<td class="num">{_count_text(getattr(found, attribute))}</td>'
+              * len(found.columns))
+             for label, attribute, tip in CONTRACT_COUNT_ROWS]
+    lines = "".join(f'<tr><th scope="row" title="{_esc(tip)}">{_esc(label)}</th>{cells}</tr>'
+                    for label, tip, cells in rows)
+    return (f"<h3>{_esc(CONTRACT_HEAD)}</h3>"
+            f'<div class="scroll"><table><tr>{head}</tr>{lines}</table></div>'
+            + _note(CONTRACT_NOTE.format(counted=CONTRACT_COUNTED[row_set]))
+            + _note(CONTRACT_LEFT_OUT))
+
+
 def _rules_block(ctx: _Build, start: date) -> str:
     """
-    The second table: each model's money rows under the saved settings' own rules.
+    The table of each model's money rows under the saved settings' own rules.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1840,14 +2201,15 @@ def _saved_note(ctx: _Build, columns: tuple, row_set: str) -> str:
         ctx (_Build): What the build gives every section.
         columns (tuple): The view's columns.
         row_set (str): The view's row set, which says whether a model saved
-            under its own rules is in this table or the second one.
+            under its own rules is in this table or in the one under your own
+            rules.
 
     Returns:
         str: One of six sentences: the saved settings have a column of their
             own, they trade a model that has a column, they trade one under
-            their own rules (its column is in the second table), they trade an
-            older version of a model than this page shows, they trade a model
-            that has no results, or nothing is saved.
+            their own rules (its column is in the table under your own rules),
+            they trade an older version of a model than this page shows, they
+            trade a model that has no results, or nothing is saved.
     """
     results = ctx.results
     if results.saved_name is not None:
@@ -1862,7 +2224,8 @@ def _saved_note(ctx: _Build, columns: tuple, row_set: str) -> str:
                 return SAVED_MODEL_NOTE.format(model=model)
             return (SAVED_RULES_NOTE_HERE if row_set == config.MODEL_ROW_SET_RULES
                     else SAVED_RULES_NOTE).format(model=model)
-        why = str(results.not_trained.get(kind, SAVED_AVERAGE_OFF)).strip()
+        off = SAVED_CONTRACT_OFF if config.is_contract_kind(kind) else SAVED_AVERAGE_OFF
+        why = str(results.not_trained.get(kind, off)).strip()
         # The reason is a sentence of its own: close this one with a full stop
         # only when the reason does not already end with one
         return SAVED_MODEL_MISSING.format(model=model, why=why) + ("" if why.endswith(".")
@@ -1884,14 +2247,20 @@ def _view_notes(ctx: _Build, view: Any) -> str:
             and how the two ratios treat the Treasury bill yield.
     """
     if view.rows == 0:
-        counted = NO_ROWS_COUNTED
+        counted = NO_PAIR_HOURS_COUNTED if _holds_singles(ctx.results) else NO_ROWS_COUNTED
     else:
         counted = (COUNTED.format(rows=_noun(view.rows, "row"),
                                   events=_noun(view.events, "event")) + " " + COUNTED_WHY)
     rates = getattr(ctx.risk_free, "auctions", None)
     saved = ctx.results.saved_name
-    how = HOW_COUNTED.format(saved="" if saved is None else HOW_COUNTED_SAVED
-                             + (HOW_COUNTED_DAYS if saved == config.K_BY_DAYS_LABEL else ""))
+    single = ""
+    if _holds_singles(ctx.results):
+        low, cap = config.MODEL_PROBABILITY_BOUNDS
+        single = HOW_COUNTED_SINGLE.format(low=_share(low), cap=_share(cap))
+    how = HOW_COUNTED.format(
+        single=single,
+        saved="" if saved is None else HOW_COUNTED_SAVED
+        + (HOW_COUNTED_DAYS if saved == config.K_BY_DAYS_LABEL else ""))
     if view.row_set == config.MODEL_ROW_SET_RULES:
         money = MONEY_ROWS_RULES
     elif config.MODEL_ROW_SET_RULES in _row_sets(ctx.results):
@@ -1906,7 +2275,7 @@ def _view_notes(ctx: _Build, view: Any) -> str:
 
 def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[str, dict]:
     """
-    One view: its table, the notes under it, and the models under the saved settings' own rules.
+    One view: its table and notes, the single-contract models' table, then the one under your rules.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1922,8 +2291,8 @@ def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[st
     view = _view_at(ctx, start, row_set)
     div = f"view-{start.isoformat()}-{row_set}"
     body = (_metrics_table(ctx, view, _money_figures(ctx, start, row_set))
-            + _view_notes(ctx, view))
-    # In the My rules view the second table would repeat the first one's money
+            + _view_notes(ctx, view) + _contract_block(ctx, start, row_set))
+    # In the My rules view the table under your own rules would repeat the first one's money
     if row_set != config.MODEL_ROW_SET_RULES:
         body += _rules_block(ctx, start)
     hidden = "" if shown else " hidden"
@@ -1940,12 +2309,14 @@ def _column_style(column: str) -> tuple[str, str]:
 
     Returns:
         tuple[str, str]: (colour, dash): one fixed colour for each kind of
-            model, solid; dark grey, dashed, for any other column (the saved
+            model, solid; for a single-contract kind its pair kind's colour,
+            dotted; dark grey, dashed, for any other column (the saved
             settings').
     """
     for kind, name in config.MODEL_NAMES.items():
         if name == column:
-            return _KIND_COLORS.get(kind, _OTHER_KIND_COLOR), "solid"
+            return (_KIND_COLORS.get(config.model_family(kind), _OTHER_KIND_COLOR),
+                    "dot" if config.is_contract_kind(kind) else "solid")
     return _SAVED_COLOR, "dash"
 
 
@@ -1979,6 +2350,13 @@ def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
     The figure carries no copy of Plotly itself (the page loads it once) and
     no template, which keeps each chart small.
 
+    The legend sits below the plot, unless the x axis has a title: then it
+    sits above. Below the plot, a legend sits a share of the plot's height
+    under it, while an axis title takes a fixed strip there. The figure's
+    height is fixed, so each further row of the legend shortens the plot and
+    moves the legend up into the title. Above the plot the two never meet, and
+    the top margin grows to hold the legend.
+
     Args:
         go (Any): plotly.graph_objects.
         title (str): The heading above the chart.
@@ -1990,16 +2368,23 @@ def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
         x_axis (dict | None): Extra x axis settings for a chart whose x axis
             is not a date axis (its title, range and tick format); None gives
             the date axis the account charts use.
+        height (int): The figure's height in pixels, legend and axis titles
+            included.
+        layout (dict | None): Further layout settings, laid over the ones
+            this function sets; None adds none.
 
     Returns:
         str: HTML.
     """
     bottom = {"gridcolor": _GRID, "automargin": True}
+    titled = x_axis is not None and bool(x_axis.get("title", {}).get("text"))
+    legend = ({"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0} if titled
+              else {"orientation": "h", "yanchor": "top", "y": -0.18, "x": 0})
     fig = go.Figure(data=traces)
     fig.update_layout(
         template="none", height=height, margin={"l": 64, "r": 16, "t": 12, "b": 80},
         paper_bgcolor="#ffffff", plot_bgcolor="#ffffff", font={"color": _INK, "size": 12},
-        legend={"orientation": "h", "yanchor": "top", "y": -0.18, "x": 0},
+        legend=legend,
         xaxis={"type": "date", **bottom} if x_axis is None else {**bottom, **x_axis},
         yaxis={"gridcolor": _GRID, "title": {"text": y_title}, **y_ticks})
     fig.update_layout(layout or {})
@@ -2141,7 +2526,8 @@ def _menus_html(ctx: _Build) -> str:
         f'<select id="sel-from" autocomplete="off">{from_options}</select></span>'
         f'<span><label for="sel-rows">{_esc(ROWS_LABEL)}</label>'
         f'<select id="sel-rows" autocomplete="off">{row_options}</select></span></div>'
-        + _note(ROWS_HELP + rules_help))
+        + _note(ROWS_HELP + rules_help
+                + (ROWS_HELP_SINGLE if _holds_singles(ctx.results) else "")))
 
 
 def _not_trained_table(results: Any) -> str:
@@ -2465,7 +2851,8 @@ def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
 
     Returns:
         list[tuple[str, str]]: Each choice's name and what was chosen, always
-            the same six in the same order.
+            the same six in the same order. Model settings reads "Picked each
+            month" when training held events back to pick them.
     """
     def pick(texts: tuple[str, str, str], name: str) -> tuple[str, str]:
         """
@@ -2480,8 +2867,13 @@ def _choice_rows(changes: tuple[str, ...]) -> list[tuple[str, str]]:
         """
         return texts[0], texts[2 if name in changes else 1]
 
+    settings = pick(CHOICES_SETTINGS, "sized_to_events")
+    # Training holds events back, and so picks settings, only when the models start from the
+    # price, are calibrated on every event and are not sized to events
+    if {"price_start", "all_events"} <= set(changes) and "sized_to_events" not in changes:
+        settings = (CHOICES_SETTINGS[0], CHOICES_PICKED)
     return [pick(CHOICES_START, "price_start"), pick(CHOICES_CALIBRATED, "all_events"),
-            pick(CHOICES_SETTINGS, "sized_to_events"), pick(CHOICES_INPUTS, "reshaped_inputs"),
+            settings, pick(CHOICES_INPUTS, "reshaped_inputs"),
             (CHOICES_ROWS, CHOICES_ROW_LABELS[_rows_choice(changes)]),
             pick(CHOICES_AVERAGE, "equal_average")]
 
@@ -2721,7 +3113,8 @@ def _learned_section(ctx: _Build, reg: _Reg) -> str:
     kinds = _kinds_with(results, results.month_checks)
     if not kinds:
         return _note(LEARNED_EMPTY)
-    parts = [_note(LEARNED_LEAD), _note(LEARNED_PARTS_NOTE),
+    single = LEARNED_PARTS_SINGLE if _holds_singles(results) else ""
+    parts = [_note(LEARNED_LEAD), _note(LEARNED_PARTS_NOTE.format(single=single)),
              f"<h3>{_esc(LEARNED_ALL_HEADING)}</h3>", _note(LEARNED_ALL),
              _table(LEARNED_ALL_HEADERS,
                     [[config.MODEL_NAMES[kind],
@@ -2813,8 +3206,9 @@ def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
         kinds (list[str]): The kinds to draw, in legend order.
 
     Returns:
-        list: One trace for each kind, in the kind's colour, with each slice's
-            rows and events in its hover text. Plain lists only.
+        list: One trace for each kind, in the kind's colour and dash
+            (_column_style), with each slice's rows and events in its hover
+            text. Plain lists only.
     """
     traces = []
     for kind in kinds:
@@ -2823,11 +3217,11 @@ def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
             figures = [_real(value) for value in piece]
             if None not in figures:
                 points.append(figures)
-        color = _KIND_COLORS.get(kind, _OTHER_KIND_COLOR)
+        color, dash = _column_style(config.MODEL_NAMES[kind])
         traces.append(go.Scatter(
             x=[point[0] for point in points], y=[point[1] for point in points],
             mode="lines+markers", name=_plot_text(config.MODEL_NAMES[kind]),
-            line={"color": color, "width": 2}, marker={"color": color, "size": 7},
+            line={"color": color, "dash": dash, "width": 2}, marker={"color": color, "size": 7},
             customdata=[[round(point[2]), round(point[3])] for point in points],
             hovertemplate=CALIBRATION_HOVER))
     return traces
@@ -2859,7 +3253,8 @@ def _calibration_section(ctx: _Build, reg: _Reg) -> str:
                              hoverinfo="skip"))
     percent = {"range": [0, 1], "tickformat": ".0%"}
     chart = _chart(go, CALIBRATION_CHART, traces, "chart-calibration", y_title="Share paid",
-                   y_ticks=percent, x_axis={"title": {"text": "Mean forecast"}, **percent})
+                   y_ticks=percent, x_axis={"title": {"text": "Mean forecast"}, **percent},
+                   height=_CALIBRATION_HEIGHT)
     # This chart sits in no menu's view, so the page must still load Plotly for it
     ctx.drew = True
     return (_note(CALIBRATION_LEAD.format(bins=config.MODEL_CALIBRATION_BINS))
@@ -2869,6 +3264,11 @@ def _calibration_section(ctx: _Build, reg: _Reg) -> str:
 
 
 # ── Top input columns ──
+
+# What a single-contract model's column names start with: model_wrappers.OWN_PREFIX,
+# typed here because the page imports no module that trains a model
+_OWN_PREFIX = "own_"
+
 
 def _input_meanings(reshaped: bool) -> dict[str, str]:
     """
@@ -2880,13 +3280,18 @@ def _input_meanings(reshaped: bool) -> dict[str, str]:
     Returns:
         dict[str, str]: For reshaped inputs, the columns made from the pair
             database's, then those handed on beside them as stored, in the
-            order the models read them; else the database's own columns.
+            order the models read them; else the database's own columns. Then
+            the same for a single-contract model's columns, own_ in front.
     """
     stored = pair_features.COLUMN_MEANINGS
     if not reshaped:
-        return dict(stored)
+        return {**stored,
+                **{_OWN_PREFIX + name: stored[name] for name in pair_features.CONTRACT_COLUMNS}}
     return {**config.MODEL_RESHAPED_COLUMNS,
-            **{name: stored[name] for name in pair_features.KEPT_AS_STORED_COLUMNS}}
+            **{name: stored[name] for name in pair_features.KEPT_AS_STORED_COLUMNS},
+            **config.MODEL_CONTRACT_RESHAPED_COLUMNS,
+            **{_OWN_PREFIX + name: stored[name]
+               for name in pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS}}
 
 
 def _definition(name: str, reshaped: bool) -> tuple[str, str]:
@@ -2900,11 +3305,15 @@ def _definition(name: str, reshaped: bool) -> tuple[str, str]:
     Returns:
         tuple[str, str]: What the column is, in a sentence or three, and its
             formula, "" when it needs none. A column with no short definition,
-            as the pair database's own columns have none, gets the longer one
-            of _input_meanings, or "".
+            as most of the pair database's own columns have none, gets the
+            longer one of _input_meanings, or "". So does a contract's width
+            when the inputs are not reshaped: the short one counts a missing
+            bid as $0, and the database leaves the width empty then.
     """
-    what, formula = input_definitions.DEFINITIONS.get(name) or (
-        _input_meanings(reshaped).get(name, ""), "")
+    short = input_definitions.DEFINITIONS.get(name)
+    if short is None or (name.endswith("_width") and not reshaped):
+        short = _input_meanings(reshaped).get(name, ""), ""
+    what, formula = short
     return what, f"{INPUT_FORMULA} {formula}" if formula else ""
 
 
@@ -2912,7 +3321,7 @@ class _TipBoxes:
     """
     The hidden boxes that say what a name in the "Top input columns" section means.
 
-    A name has one box, which every dot chart and table that shows the name
+    A name has one box, which every panel of dots and table that shows the name
     points at by its id. The page's script shows it beside the pointer.
     """
 
@@ -3028,17 +3437,17 @@ def _inputs_table(results: Any, kinds: list[str], boxes: _TipBoxes) -> str:
         boxes (_TipBoxes): The section's boxes, which say what each name means.
 
     Returns:
-        str: HTML for the table: a rank from 1 down, and for each kind the
-            column's name, its weight as a percent and its two effects in
-            points; a cell is blank where a kind lists fewer columns than the
-            rows below.
+        str: HTML for the table: a rank from 1 down, which stays in view when the
+            table is scrolled sideways, and for each kind the column's name, its
+            weight as a percent and its two effects in points; a cell is blank
+            where a kind lists fewer columns than the rows below.
     """
     limit = config.MODEL_IMPORTANCE_TOP
     lists = {kind: list(results.importance[kind])[:limit] for kind in kinds}
     effects = {kind: {entry[0]: entry for entry in results.input_effects.get(kind, ())}
                for kind in kinds}
     depth = max(len(columns) for columns in lists.values())
-    header_top = f'<th scope="col" rowspan="2">{_esc(INPUTS_RANK)}</th>' + "".join(
+    header_top = f'<th scope="col" rowspan="2" class="rank">{_esc(INPUTS_RANK)}</th>' + "".join(
         f'<th scope="colgroup" colspan="4" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
         for kind in kinds)
     second = "".join(
@@ -3056,7 +3465,7 @@ def _inputs_table(results: Any, kinds: list[str], boxes: _TipBoxes) -> str:
                           + _effect_cells(effects[kind].get(name)))
             else:
                 cells += "<td></td>" * 4
-        lines.append(f'<tr><td class="num">{place + 1}</td>{cells}</tr>')
+        lines.append(f'<tr><td class="num rank">{place + 1}</td>{cells}</tr>')
     return (f'<div class="wide scroll tight"><table><tr>{header_top}</tr><tr>{second}</tr>'
             f'{"".join(lines)}</table></div>')
 
@@ -3075,7 +3484,8 @@ def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg, boxes: _TipBoxe
     Returns:
         str: HTML for the closed pop-up: one row for each input
             column, heaviest for the first model first, and for each model
-            its weight and two effects. Each cell holds its figure for sorting.
+            its weight and two effects, its cells empty for a column it does
+            not read. Each cell holds its figure for sorting.
     """
     by_kind = {kind: {entry[0]: entry for entry in results.input_effects[kind]} for kind in kinds}
     names = list(dict.fromkeys(name for entries in by_kind.values() for name in entries))
@@ -3099,7 +3509,11 @@ def _all_inputs_popup(results: Any, kinds: list[str], reg: _Reg, boxes: _TipBoxe
         cells = ""
         for kind in kinds:
             figures = by_kind[kind].get(name)
-            weight = None if figures is None else _real(figures[1])
+            if figures is None:
+                # A column this model does not read: empty cells, which sort last
+                cells += '<td class="num"></td>' * 3
+                continue
+            weight = _real(figures[1])
             held = "" if weight is None else f' data-v="{weight:.6g}"'
             cells += (f'<td class="num"{held}>{_esc(_figure_text(weight, _share))}</td>'
                       + _effect_cells(figures))
@@ -3165,15 +3579,17 @@ def _swarm_heights(pushes: list[float], slice_width: float) -> list[float]:
     return [round(step * scale, 3) for step in steps]
 
 
-def _swarm_traces(go: Any, columns: tuple, visible: bool) -> list:
+def _swarm_traces(go: Any, columns: tuple, visible: bool, axes: tuple[str, str]) -> list:
     """
-    The dots of one model's chart for one kind of SHAP value.
+    The dots of one model's panel for one kind of SHAP value.
 
     Args:
         go (Any): plotly.graph_objects.
         columns (tuple): ((column, ((value, push), ...)), ...), the largest
             average push first.
         visible (bool): Whether the dots are drawn when the page opens.
+        axes (tuple[str, str]): The panel's x and y axes as Plotly names them,
+            such as ("x2", "y2").
 
     Returns:
         list: The traces (one set of dots each), a row for each column: the
@@ -3197,63 +3613,93 @@ def _swarm_traces(go: Any, columns: tuple, visible: bool) -> list:
                 "colorscale": [list(stop) for stop in _SWARM_COLOURS]}
             traces.append(go.Scattergl(
                 x=[pushes[n] for n in picked], y=[round(heights[n] - place, 3) for n in picked],
-                mode="markers", name=_plot_text(name), showlegend=False, visible=visible,
+                xaxis=axes[0], yaxis=axes[1], mode="markers", name=_plot_text(name),
+                showlegend=False, visible=visible,
                 marker={"size": 4, "opacity": 0.8, **colour},
                 customdata=[NOT_AVAILABLE if empty else f"{dots[n][0]:.4g}" for n in picked],
                 hovertemplate=SHAP_HOVER))
     return traces
 
 
-def _swarm_chart(go: Any, kind: str, columns: tuple, conditional: tuple) -> tuple[str, dict]:
+def _swarm_chart(go: Any, tables: dict[str, tuple[tuple, tuple]]) -> tuple[str, dict]:
     """
-    One model's SHAP beeswarm summary plot, holding the dots of both kinds of SHAP value.
+    Every model's SHAP beeswarm in one chart: a panel for each model, side by side.
 
-    Both kinds are drawn in one chart, the conditional dots hidden, and the
-    page's script switches which show: each chart takes some of the browser's
-    few graphics slots, so a second chart for each model could leave charts
-    blank. The chart has a row for each column of the longer list.
+    A chart of dots takes two of a browser's few graphics slots whatever it
+    shows, and browsers commonly allow about 16 on a page, so the models share
+    one chart. Both kinds of SHAP value are drawn in it, the conditional dots
+    hidden, and the page's script switches which show. Each panel has axes of
+    its own, so its own scale, and a row for each column of the longest list on
+    the chart. A panel is wide enough for its names, set in a fixed-width type,
+    with room left for its dots, so a long column name widens every panel.
 
     Args:
         go (Any): plotly.graph_objects.
-        kind (str): The kind of model.
-        columns (tuple): ModelResults.shap[kind]: ((column, ((value, push),
-            ...)), ...), the largest average push first.
-        conditional (tuple): ModelResults.conditional_shap[kind], the same shape.
+        tables (dict): kind -> (ModelResults.shap[kind], ModelResults.conditional_shap[kind]),
+            in the order the panels are drawn.
 
     Returns:
-        tuple[str, dict]: HTML for the chart (a row of dots for each column, a
-            dot for each explained hour, across by its push in points and
-            coloured by the column's value), and for each of SHAP_KINDS what
-            the script needs to show it: "names" (each row's name, "" past the
-            end of that kind's list) and "visible" (for each of the chart's
-            traces, whether it shows).
+        tuple[str, dict]: HTML for the chart, and what the script needs to show it:
+            "plots" (each panel's subplot id, in order), "names_px" (the width of the
+            names' strip, worked out here and nowhere else) and, for each of SHAP_KINDS,
+            "visible" (for each trace, whether it shows) and "names" (for each panel's
+            y axis, its rows' names, as a Plotly layout update).
     """
-    tables = {"interventional": columns, "conditional": conditional}
-    rows = max(len(table) for table in tables.values())
-    drawn = {name: _swarm_traces(go, table, name == "interventional")
-             for name, table in tables.items()}
-    views = {name: {
-        "names": [_plot_text(column) for column, _ in table] + [""] * (rows - len(table)),
-        "visible": [other == name for other, traces in drawn.items() for _ in traces],
-    } for name, table in tables.items()}
-    ticks = {"tickmode": "array", "tickvals": [-n for n in range(rows)],
-             "ticktext": views["interventional"]["names"], "zeroline": False,
-             "range": [0.6 - rows, 0.6], "automargin": True, "fixedrange": True}
-    chart = _chart(go, config.MODEL_NAMES[kind],
-                   [trace for traces in drawn.values() for trace in traces],
-                   f"chart-shap-{kind}", y_title="", y_ticks=ticks,
-                   x_axis={"title": {"text": SHAP_AXIS}, "zeroline": True, "zerolinewidth": 1,
-                           "zerolinecolor": "#7a7a7a"},
-                   height=_SWARM_ROW * rows + _SWARM_REST,
-                   # The top margin keeps Plotly's buttons off the first row's dots
-                   layout={"margin": {"l": 8, "r": 8, "t": 28, "b": 44}, "hovermode": "closest",
-                           "font": {"color": _INK, "size": 11}})
-    return chart, views
+    listed = [table for both in tables.values() for table in both]
+    rows = max(len(table) for table in listed)
+    longest = max(len(name) for table in listed for name, _ in table)
+    names_px = math.ceil(_SWARM_NAME_PX * longest) + 12
+    cell = max(_SWARM_CELL, names_px + _SWARM_DOTS)
+    width, height = cell * len(tables), _SWARM_ROW * rows + _SWARM_REST
+    traces, plots, axes, titles = [], [], {}, []
+    shown: dict[str, list[bool]] = {view: [] for view in SHAP_KINDS}
+    names: dict[str, dict[str, list[str]]] = {view: {} for view in SHAP_KINDS}
+    for panel, (kind, both) in enumerate(tables.items()):
+        number = "" if panel == 0 else str(panel + 1)
+        x, y = f"x{number}", f"y{number}"
+        plots.append(x + y)
+        for view, table in zip(SHAP_KINDS, both, strict=True):
+            drawn = _swarm_traces(go, table, view == "interventional", (x, y))
+            traces += drawn
+            for other in SHAP_KINDS:
+                shown[other] += [other == view] * len(drawn)
+            names[view][f"yaxis{number}.ticktext"] = (
+                [_plot_text(name) for name, _ in table] + [""] * (rows - len(table)))
+        # The panel's strip of names is at its left, its dots and axis title in the rest
+        left = panel * cell
+        axes[f"xaxis{number}"] = {
+            "domain": [(left + names_px) / width, (left + cell - 8) / width], "anchor": y,
+            "title": {"text": SHAP_AXIS}, "gridcolor": _GRID, "automargin": True,
+            "zeroline": True, "zerolinewidth": 1, "zerolinecolor": "#7a7a7a"}
+        axes[f"yaxis{number}"] = {
+            "anchor": x, "tickmode": "array", "tickvals": [-n for n in range(rows)],
+            "ticktext": names["interventional"][f"yaxis{number}.ticktext"], "zeroline": False,
+            "range": [0.6 - rows, 0.6], "gridcolor": _GRID, "automargin": True,
+            "fixedrange": True, "tickfont": {"family": _SWARM_FONT, "size": 11}}
+        titles.append({"text": f"<b>{_plot_text(config.MODEL_NAMES[kind])}</b>",
+                       "xref": "paper", "yref": "paper", "x": (left + 4) / width, "y": 1,
+                       "xanchor": "left", "yanchor": "bottom", "yshift": 4,
+                       "showarrow": False, "font": {"size": 14}})
+    fig = go.Figure(data=traces)
+    # No template, which keeps the chart small. Almost no margin at the sides (Plotly adds a
+    # few pixels for the numbers under the panels), so each panel is about its own share of
+    # the width. The top margin holds the models' names and Plotly's buttons
+    fig.update_layout(
+        template="none", width=width, height=height, hovermode="closest", annotations=titles,
+        margin={"l": 0, "r": 0, "t": 44, "b": 44}, paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff", font={"color": _INK, "size": 11})
+    fig.update_layout(axes)
+    # A fixed width: the page scrolls the row rather than squeeze the panels
+    figure = fig.to_html(full_html=False, include_plotlyjs=False, div_id=_SWARM_CHART,
+                         config={**_PLOT_CONFIG, "responsive": False},
+                         default_height=f"{height}px", default_width=f"{width}px")
+    told = {view: {"visible": shown[view], "names": names[view]} for view in SHAP_KINDS}
+    return figure, {"plots": plots, "names_px": names_px, **told}
 
 
 def _shap_menu(reg: _Reg) -> str:
     """
-    The menu that picks which kind of SHAP value the dot charts show, and a line on each kind.
+    The menu that picks which kind of SHAP value the chart of dots shows, and a line on each kind.
 
     Args:
         reg (_Reg): Told of the two lines as views of the menu, so the page's
@@ -3279,21 +3725,21 @@ def _shap_menu(reg: _Reg) -> str:
 
 def _shap_row(ctx: _Build, reg: _Reg, boxes: _TipBoxes) -> str:
     """
-    The row of dot charts above the table, one for each model, side by side.
+    The chart of dots above the table, a panel for each model, in a row that scrolls sideways.
 
     Args:
         ctx (_Build): What the build gives every section.
-        reg (_Reg): Told of the menu's lines, and of what each chart shows for
-            each of the menu's choices and which definition each of its rows
-            then has, so the page's script can switch the dots and show a
+        reg (_Reg): Told of the menu's lines, and of what the chart shows for
+            each of the menu's choices and which definition each panel's rows
+            then have, so the page's script can switch the dots and show a
             definition when the pointer rests on a row.
         boxes (_TipBoxes): The section's boxes, which hold the definitions.
 
     Returns:
-        str: HTML: a heading, how to read a chart, what the colours mean, the
-            menu that picks the kind of SHAP value and the charts; one line in
-            their place when the chart library did not load, and "" when no
-            model has SHAP values.
+        str: HTML: a heading, how to read a panel, what the colours mean, the
+            menu that picks the kind of SHAP value and the chart, in a box that
+            scrolls sideways; one line in their place when the chart library
+            did not load, and "" when no model has SHAP values.
     """
     kinds = _kinds_with(ctx.results, ctx.results.shap)
     if not kinds:
@@ -3301,30 +3747,29 @@ def _shap_row(ctx: _Build, reg: _Reg, boxes: _TipBoxes) -> str:
     if ctx.go is None:
         return _note(CHARTS_UNAVAILABLE, "warn")
     menu = _shap_menu(reg)
-    charts = ""
-    # These charts sit in no menu's view, so the page must still load Plotly for them
+    # This chart sits in no menu's view, so the page must still load Plotly for it
     ctx.drew = True
-    for kind in kinds:
-        tables = {"interventional": ctx.results.shap[kind],
-                  "conditional": ctx.results.conditional_shap[kind]}
-        chart, views = _swarm_chart(ctx.go, kind, tables["interventional"], tables["conditional"])
-        charts += chart
-        for view, table in tables.items():
-            # One entry for each of the chart's rows, "" where the row has no column
-            views[view]["tips"] = ([boxes.box(name) for name, _ in table]
-                                   + [""] * (len(views[view]["names"]) - len(table)))
-        reg.tips.append({"chart": f"chart-shap-{kind}", "select": "sel-shap", "views": views})
+    tables = {kind: (ctx.results.shap[kind], ctx.results.conditional_shap[kind]) for kind in kinds}
+    chart, told = _swarm_chart(ctx.go, tables)
+    views = {}
+    for place, view in enumerate(SHAP_KINDS):
+        # For each panel one entry a row, "" where the panel's list has ended
+        tips = [[boxes.box(name) for name, _ in both[place]]
+                + [""] * (len(labels) - len(both[place]))
+                for both, labels in zip(tables.values(), told[view]["names"].values(), strict=True)]
+        views[view] = {**told[view], "tips": tips}
+    reg.tips.append({"chart": _SWARM_CHART, "select": "sel-shap", "plots": told["plots"],
+                     "names_px": told["names_px"], "views": views})
     low, high, none = SHAP_COLOURS
     ramp = ", ".join(colour for _, colour in _SWARM_COLOURS)
     key = (f'<div class="key">{_esc(low)}'
            f'<span class="ramp" style="background: linear-gradient(90deg, {ramp})"></span>'
            f'{_esc(high)}<span class="dot" style="background: {_SWARM_EMPTY}"></span>'
            f"{_esc(none)}</div>")
-    return (f"<h3>{_esc(SHAP_HEADING)}</h3>{_note(SHAP_LEAD)}{_note(SHAP_ROWS)}{key}{menu}"
-            # The columns are counted out here: each chart takes its width when it is
-            # drawn, before the ones after it exist
-            f'<div class="wide swarms" style="grid-template-columns: '
-            f'repeat({len(kinds)}, minmax(330px, 1fr))">{charts}</div>'
+    single = any(config.is_contract_kind(kind) for kind in kinds)
+    return (f"<h3>{_esc(SHAP_HEADING)}</h3>{_note(SHAP_LEAD)}"
+            f"{_note(SHAP_SINGLE) if single else ''}{_note(SHAP_ROWS)}{key}{menu}"
+            f'<div class="wide swarms">{chart}</div>'
             + _missing_note(ctx.results, kinds, SHAP_MISSING))
 
 
@@ -3334,12 +3779,13 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
 
     Args:
         ctx (_Build): What the build gives every section.
-        reg (_Reg): Told of the charts' menu, their definitions and the pop-up,
+        reg (_Reg): Told of the chart's menu, its definitions and the pop-up,
             for the page's script.
 
     Returns:
-        str: HTML for the body: a row of dot charts, one for each model, under
-            the menu that picks the kind of SHAP value; what the columns,
+        str: HTML for the body: a chart of dots with a panel for each model, in a
+            row that scrolls sideways, under the menu that picks the kind of
+            SHAP value; what the columns,
             weights and effects are and one table of them; the link to the
             pop-up with every input column; then, for models that reshaped
             their inputs, a table of what each column listed holds; and,
@@ -3356,13 +3802,19 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     meanings = [[name, what] for name, what in _input_meanings(reshaped).items()
                 if reshaped and name in listed]
     measured = _kinds_with(results, results.input_effects)
-    yes_no = any(name in ("a_no_bid", *event_types.EVENT_TYPE_COLUMNS)
+    yes_no = any(name in ("a_no_bid", f"{_OWN_PREFIX}no_bid", *event_types.EVENT_TYPE_COLUMNS)
                  for kind in measured for name, *_ in results.input_effects[kind])
+    single_listed = any(config.is_contract_kind(kind) for kind in kinds)
+    single_measured = any(config.is_contract_kind(kind) for kind in measured)
+    # Reshaped columns are named by what they are made from, whichever model reads them
+    names = INPUTS_NAMES[reshaped] + (INPUTS_NAMES_SINGLE if single_listed and not reshaped else "")
+    effects = INPUTS_EFFECTS.format(single=INPUTS_EFFECTS_SINGLE if single_measured else "")
     boxes = _TipBoxes(reshaped)
     reg.named = True
     return (_shap_row(ctx, reg, boxes)
-            + _note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=INPUTS_NAMES[reshaped]))
-            + (_note(INPUTS_EFFECTS) if measured else "") + (_note(INPUTS_YES_NO) if yes_no else "")
+            + _note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=names))
+            + (_note(INPUTS_PRICE_START) if "price_start" in results.changes else "")
+            + (_note(effects) if measured else "") + (_note(INPUTS_YES_NO) if yes_no else "")
             + _inputs_table(results, kinds, boxes)
             + (f'<p><button type="button" class="link" id="{ALL_INPUTS_ID}-open">'
                f"{_esc(ALL_INPUTS_LINK)}</button></p>" if measured else "")
@@ -3545,6 +3997,120 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
     return _months_block(ctx, reg) if ctx.results.month_scores else _note(MONTHS_EMPTY)
 
 
+def _plain_number(value: Any) -> str:
+    """
+    Write a setting's value in full.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        str: A number with a thousands comma and no trailing zeros ("0.00001",
+            "1,500"), never in exponent form; anything else as text.
+    """
+    if _real(value) is None:
+        return str(value)
+    written = format(Decimal(str(value)), ",f")
+    return written.rstrip("0").rstrip(".") if "." in written else written
+
+
+def _settings_words(settings: Mapping[str, Any]) -> str:
+    """
+    Name every setting picked, in a few words.
+
+    Args:
+        settings (Mapping[str, Any]): Setting -> value, in the grid's order
+            (config.MODEL_TUNING_GRIDS).
+
+    Returns:
+        str: Such as "25 rounds, depth 2, min. weight 1", "C 0.0001",
+            "3 passes" or "own stop".
+    """
+    words = []
+    for name, value in settings.items():
+        number = _plain_number(value)
+        if name == "n_estimators":
+            words.append(f"{number} round{'' if value == 1 else 's'}")
+        elif name == "max_depth":
+            words.append(f"depth {number}")
+        elif name == "min_child_weight":
+            words.append(f"min. weight {number}")
+        elif name == "passes":
+            words.append(PICKED_OWN_STOP if value == config.MODEL_TUNING_EVENT_STOP
+                         else f"{number} pass{'' if value == 1 else 'es'}")
+        else:
+            words.append(f"{name} {number}")
+    return ", ".join(words)
+
+
+def _pick_hover(pick: Any) -> str:
+    """
+    How the settings picked for one month's model did, and what the other rule would pick.
+
+    Args:
+        pick (backtester.ModelPick): A pick with settings.
+
+    Returns:
+        str: The score on the held-back events, how many other choices could not
+            be told apart from the best, and the other rule's pick.
+    """
+    cautious = pick.rule == "one_standard_error"
+    near = (PICK_NONE_NEAR if pick.near == 0 else PICK_ONE_NEAR if pick.near == 1
+            else PICK_MANY_NEAR).format(near=pick.near, than="the best" if cautious else "it")
+    told = (PICK_CAUTIOUS if cautious else PICK_LOWEST).format(
+        tried=_count_text(pick.tried), score=_figure_text(pick.score, _three),
+        events=_count_text(pick.events), worth=_figure_text(pick.worth, _whole), near=near)
+    if pick.other is None:
+        return told
+    other = PICK_OTHER_LOWEST if cautious else PICK_OTHER_CAUTIOUS
+    return told + other.format(other=_settings_words(pick.other))
+
+
+def _picked_cell(pick: Any) -> str:
+    """
+    The "Settings picked" cell of one tuned model's month.
+
+    Args:
+        pick (backtester.ModelPick | None): The month's pick, or None when
+            none was recorded.
+
+    Returns:
+        str: HTML for the cell: the settings picked, with how they scored on
+            hover; "fixed" for a model with none to choose; "shipped" with the
+            reason for one that picked nothing; "n/a" when nothing was recorded.
+    """
+    if pick is None:
+        return f'<td class="num" title="{_esc(_PICKED_ROW.missing)}">{NOT_AVAILABLE}</td>'
+    if pick.settings:
+        shown, hover = _settings_words(pick.settings), _pick_hover(pick)
+    elif pick.why_not == PICK_NO_SETTINGS:
+        shown, hover = PICKED_FIXED, PICKED_FIXED_TIP
+    else:
+        why = (pick.why_not or "").strip()
+        # The reason is model_lab's, written to follow "because": make it a sentence
+        shown = PICKED_SHIPPED
+        hover = why[:1].upper() + why[1:] + ("" if not why or why.endswith(".") else ".")
+    return f'<td class="num"{_tip(hover)}>{_esc(shown)}</td>'
+
+
+def _picked_note(results: Any) -> str:
+    """
+    The note under "Settings picked": how much was held back, and the rule the picks used.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: Plain text. The rule's words are those of the rule the picks
+            record.
+    """
+    share = config.MODEL_VALIDATION_SHARE
+    note = PICKED_NOTE.format(fraction=_FRACTION_WORDS.get(share, f"{share:.0%}"),
+                              events=config.MODEL_MIN_VALIDATION_EVENTS)
+    rules = {pick.rule for picks in results.picked.values() for pick in picks if pick.rule}
+    return note + (PICKED_BY_CAUTION if rules == {"one_standard_error"} else PICKED_BY_LOWEST)
+
+
 def _figure_menu(reg: _Reg, prefix: str, menu_label: str, groups: list[tuple[str, list[_Row]]],
                  block: Callable[[_Row], str]) -> str:
     """
@@ -3592,7 +4158,10 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
     Returns:
         str: HTML: the menu, each figure's table with what the figure means
             (all but the first hidden), and which months' rankings
-            calibration reversed, if any.
+            calibration reversed, if any. The menu ends with a "Checks" group
+            when it has a choice: the two figures on pairs at the cap with
+            single-contract models, and the settings picked when any month's
+            model picked some.
     """
     results = ctx.results
     columns = _months_columns(results, _view_at(ctx, ctx.starts[0], config.MODEL_ROW_SETS[0]))
@@ -3605,6 +4174,18 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
         money = _months_money(ctx, columns)
         money_note = MONTHS_MONEY_NOTE.format(start=_full_day_text(ctx.starts[0]),
                                               price=columns[0])
+    cap_row, size_row, _stake_row = _cap_rows()
+    # The cap figures are the single-contract models' alone; the picks are any tuned model's
+    checks = [cap_row, size_row] if _holds_singles(results) else []
+    # With none picked in any month, each cell would say only that nothing was
+    if any(pick.settings for picks in results.picked.values() for pick in picks
+           if pick.month in results.month_scores):
+        checks.append(_PICKED_ROW)
+    if checks:
+        groups.append((CHECKS_GROUP, checks))
+    # The models with settings of their own, by column name; the average has none
+    tuned = {config.MODEL_NAMES[kind]: kind for kind in config.MODEL_FILE_KINDS
+             if kind != config.MODEL_AVERAGE_KIND}
 
     def forecast(row: _Row, start: date, column: str) -> str:
         """
@@ -3623,6 +4204,38 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
         scored = results.month_scores[start]
         return _forecast_cell(row, scored.metrics[row.key][column], scored.rows)
 
+    def capped(row: _Row, start: date, column: str) -> str:
+        """
+        Draw one figure on pairs at the cap.
+
+        Args:
+            row (_Row): The figure.
+            start (date): The month.
+            column (str): The column.
+
+        Returns:
+            str: HTML for the cell.
+        """
+        return _cap_cell(row, results.month_scores[start], column)
+
+    def picked(row: _Row, start: date, column: str) -> str:
+        """
+        Draw the settings picked for one month's model.
+
+        Args:
+            row (_Row): The "Settings picked" row.
+            start (date): The month.
+            column (str): The column.
+
+        Returns:
+            str: HTML for the cell.
+        """
+        kind = tuned.get(column)
+        if kind is None:
+            return f'<td class="num">{NOT_APPLICABLE}</td>'
+        return _picked_cell(next((pick for pick in results.picked.get(kind, ())
+                                  if pick.month == start), None))
+
     def amount(row: _Row, start: date, column: str) -> str:
         """
         Draw one money figure.
@@ -3638,6 +4251,10 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
         figures = money[column].get(start)
         return _not_measured_cell() if figures is None else _money_cell(row, figures)
 
+    writers = {**dict.fromkeys(forecast_rows, (forecast, MONTHS_FORECAST_NOTE)),
+               cap_row.key: (capped, CAP_NOTE), size_row.key: (capped, CAP_SIZE_NOTE),
+               _PICKED_ROW.key: (picked, _picked_note(results))}
+
     def block(row: _Row) -> str:
         """
         Draw one figure's table and the note under it.
@@ -3648,9 +4265,8 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
         Returns:
             str: HTML.
         """
-        draw, note = ((forecast, MONTHS_FORECAST_NOTE) if row.key in forecast_rows
-                      else (amount, money_note))
-        return (_months_table(ctx, columns, partial(draw, row), counts=draw is forecast)
+        draw, note = writers.get(row.key, (amount, money_note))
+        return (_months_table(ctx, columns, partial(draw, row), counts=draw in (forecast, capped))
                 + _note(note))
 
     # Which months' models calibration turned around, kept with each model's checks
@@ -3719,6 +4335,8 @@ def _bands_section(ctx: _Build, reg: _Reg) -> str:
     money[price] = [{"trades": 0, "profit": 0.0}] * config.MODEL_SPREAD_BAND_COUNT
     marked = _marked_column(results, view)
     names = "".join(_header_cell(ctx, column, marked) for column in columns)
+    cap_row, size_row, _stake_row = _cap_rows()
+    cap_notes = {cap_row.key: CAP_NOTE, size_row.key: CAP_SIZE_NOTE}
 
     def block(row: _Row) -> str:
         """
@@ -3728,10 +4346,13 @@ def _bands_section(ctx: _Build, reg: _Reg) -> str:
             row (_Row): The figure.
 
         Returns:
-            str: HTML. Only a forecast score's table says how many events and
-                hours a band has, since a money figure counts trades instead.
+            str: HTML. Only the table of a forecast score, or of a figure on
+                pairs at the cap, says how many events and hours a band has,
+                since a money figure counts trades instead.
         """
-        scores = row.key in forecast_rows
+        capped = row.key in cap_notes
+        # The cap figures are of the scored hours, so their table keeps Events and Share paid
+        scores = capped or row.key in forecast_rows
         head = "".join(
             f'<th scope="col"{_num_class(at, (1, 2))}{_tip(BANDS_TIPS[at])}>{_esc(header)}</th>'
             for at, header in enumerate(BANDS_HEADERS if scores else BANDS_HEADERS[:1]))
@@ -3746,7 +4367,10 @@ def _bands_section(ctx: _Build, reg: _Reg) -> str:
                 cells += (f'<td class="num">{_count_text(scored.events)}</td>'
                           f'<td class="num">{_figure_text(paid, _share)}</td>')
             for column in columns:
-                if column in view.not_measured:
+                if capped:
+                    # A column with no such figure reads "–", measured or not
+                    cells += _cap_cell(row, scored, column)
+                elif column in view.not_measured:
                     cells += _not_measured_cell(BANDS_NOT_MEASURED)
                 elif scores:
                     cells += _forecast_cell(row, scored.metrics[row.key][column], scored.rows)
@@ -3756,13 +4380,15 @@ def _bands_section(ctx: _Build, reg: _Reg) -> str:
         saved = ("" if results.saved_name is None
                  else BANDS_MONEY_SAVED.format(name=results.saved_name))
         return (f'<div class="scroll"><table><tr>{head}{names}</tr>{"".join(lines)}</table></div>'
-                + _note(BANDS_FORECAST_NOTE if scores
+                + _note(cap_notes[row.key] if capped else BANDS_FORECAST_NOTE if scores
                         else BANDS_MONEY_NOTE.format(saved=saved, price=price)))
 
     groups = [(label, [forecast_rows[key] for key in keys])
               for label, keys in (MONTHS_ACCURACY, MONTHS_LOSS)]
+    checks = [(CHECKS_GROUP, [cap_row, size_row])] if _holds_singles(results) else []
     return _note(BANDS_LEAD) + _figure_menu(
-        reg, "bands", BANDS_LABEL, [*groups, (BANDS_RETURN, list(_BAND_MONEY_ROWS))], block)
+        reg, "bands", BANDS_LABEL,
+        [*groups, (BANDS_RETURN, list(_BAND_MONEY_ROWS)), *checks], block)
 
 
 # ── How to read this page ──
@@ -3829,14 +4455,19 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     if ctx.starts:
         events = _latest_training_events(results)
         about = "" if events is None else NOTES_EVENTS_ABOUT.format(events=events)
+        walk_single = events_single = ""
+        if _holds_singles(results):
+            walk_single = NOTES_WALK_SINGLE.format(days=config.MODEL_LABEL_SETTLE_DAYS)
+            events_single = NOTES_EVENTS_SINGLE
         notes = (NOTES_WALK.format(
                      days=config.MODEL_LABEL_SETTLE_DAYS,
                      calibrated_on=NOTES_EVERY if "all_events" in results.changes
                      else NOTES_NEWEST,
-                     counted=config.MODEL_ROW_WEIGHT_NOTES[_rows_choice(results.changes)]),
+                     counted=config.MODEL_ROW_WEIGHT_NOTES[_rows_choice(results.changes)],
+                     single=walk_single),
                  *(NOTES_CHANGE.format(what=config.MODEL_TRAINING_CHANGES[name])
                    for name in results.changes),
-                 NOTES_MONDAY, NOTES_EVENTS.format(about=about))
+                 NOTES_MONDAY, NOTES_EVENTS.format(about=about, single=events_single))
         parts.append('<ul class="how">' + "".join(f"<li>{_esc(text)}</li>" for text in notes)
                      + "</ul>")
     parts.append(f"<h3>{_esc(FINAL_HEADING)}</h3>")

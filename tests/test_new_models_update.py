@@ -217,7 +217,8 @@ def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path
     whole = _full_run_page(tmp_path, full_run, monkeypatch)
     assert _same(_results(folder), _results(whole))
     mine, theirs = _block(folder), _block(whole)
-    assert mine["model_kinds"] == theirs["model_kinds"] == list(config.MODEL_FILE_KINDS)
+    assert mine["model_kinds"] == theirs["model_kinds"] == [
+        *config.MODEL_KINDS, config.MODEL_AVERAGE_KIND]
     # Its choice is in the bar the page shows, as a full run draws it
     average = config.MODEL_NAMES[config.MODEL_AVERAGE_KIND]
     assert f"{average} added December 26." in said
@@ -234,7 +235,7 @@ def test_an_average_switched_on_is_added_to_the_menus(full_run, folder, tmp_path
 def test_a_change_to_every_model_on_top_of_reshaped_columns_gives_a_full_run(tmp_path,
                                                                              monkeypatch):
     """
-    The settings as config.py has them, and the next change to them.
+    Reshaped inputs alone, then the price start as well.
 
     The saved run's models read the reshaped columns. Then they start from
     Kalshi's price as well.

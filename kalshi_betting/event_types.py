@@ -4,7 +4,7 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Says what kind of event a pair's question is about (an IPO, a bill
+    Says what kind of event a question is about (an IPO, a bill
     becoming law, an appointment, a resignation and so on) and who decides
     when it happens: one person or company, a group that has to vote or
     agree, or no one. Each answer is a 0 or 1 column of the pair database
@@ -18,11 +18,12 @@ Purpose:
 Dependencies:
     Imports only the standard library. pair_features.py calls
     event_type_columns for every pair, both when the pair database is built
-    and when a live run scores a pair, and lists EVENT_TYPE_COLUMNS among the
-    columns a model may read.
+    and when a live run scores a pair, and for every single contract the
+    database stores, and lists EVENT_TYPE_COLUMNS among the columns a model
+    may read.
 
 Notes:
-    A pair has at most one type: the rules are tried in the order of _RULES
+    A question has at most one type: the rules are tried in the order of _RULES
     and the first whose words match wins, so a narrow rule stands above a
     wider one ("call for her resignation" is a statement, not a departure).
     Kalshi's tags are not read: a tag is broader than the question ("release
@@ -175,8 +176,8 @@ EVENT_TYPE_COLUMNS: tuple[str, ...] = (*_TYPE_MEANINGS, *_DECIDER_MEANINGS)
 # One plain meaning for each column, for the pair database and the dashboard
 EVENT_TYPE_MEANINGS: dict[str, str] = {
     name: (f"1 when the question is about {what}, going by fixed rules on the words of "
-           "contract A's titles; 0 otherwise. A pair has at most one type, "
-           "and 0 in every type column when no rule recognizes the question.")
+           "the contract's titles (contract A's, for a pair); 0 otherwise. A question "
+           "has at most one type, and 0 in every type column when no rule recognizes it.")
     for name, what in _TYPE_MEANINGS.items()}
 EVENT_TYPE_MEANINGS.update({
     name: (f"1 when {what}, going by the same rules as the event types; 0 otherwise. 0 in all "
@@ -188,9 +189,10 @@ def event_type_columns(event_title: str | None, title: str | None) -> dict[str, 
     """
     Label one question with its type of event and who decides it.
 
-    pair_features.pair_columns calls it with contract A's words. The two
-    contracts of a pair ask one question at two deadlines, so either would
-    give the same answer but for its dates.
+    pair_features.contract_event_types calls it: for a pair with contract A's
+    words, and for a single contract with its own. The two contracts of a pair
+    ask one question at two deadlines, so either would give the same answer
+    but for its dates.
 
     Args:
         event_title (str | None): Kalshi's title of the event.

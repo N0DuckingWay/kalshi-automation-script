@@ -9684,6 +9684,27 @@ class TestGroupableSubset:
         for lone in ("DA", "DB", "DZ", "NW", "LONE", "RX"):
             assert all(m is not by_ticker[lone] for m in subset)
 
+    @pytest.mark.parametrize("seed", [0, 1])
+    def test_handing_on_every_eligible_record_keeps_the_same_ones(self, seed):
+        # The pair database also stores the contracts that share their question
+        # with no other, so its search asks for every eligible record. The
+        # backtest's search does not, and both must keep the same records
+        markets = _ss1_corpus(seed)
+        index = backtester._index_eligible_keys(
+            markets, _ss1_keep, backtester._OutcomeLabelTally())
+        handed: list[tuple[dict, str]] = []
+        kept = backtester._materialize_groupable(
+            markets, _ss1_keep, index, on_eligible=lambda m, key: handed.append((m, key)))
+        assert [id(m) for m in kept] == [id(m) for m in self._subset(markets)]
+        # Every eligible record once, in the market list's order, each with its
+        # grouping key (worked out here without _ts_group_key)
+        assert [(id(m), key) for m, key in handed] == [
+            (id(m), scanner.time_series_group_key(backtester._pair_key(m),
+                                                  m.get("subtitle") or ""))
+            for m in self._eligible(markets)]
+        # Not vacuous: some of them share it with no other
+        assert len(kept) < len(handed)
+
     @pytest.mark.parametrize("ladders", [True, False])
     @pytest.mark.parametrize("seed", [0, 1])
     def test_prepare_candidates_equals_grouping_the_whole_eligible_list(
@@ -21912,7 +21933,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v23"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v24"
 
     # ── In the sweep: the entries' three sources ──
 
@@ -26094,10 +26115,11 @@ def _training_run(kinds: tuple[str, ...], months: tuple[date, ...], through: dat
     Each trained kind's final model is make_model_pin's file; its tables
     (the hourly first-buy check, calibration and importance from the model
     results' fixture, one history entry per month) keep the results'
-    layout. A kind not trained is in not_trained.
+    layout. A kind not trained is in not_trained: the single-contract kinds
+    only when one of them is trained.
 
     Args:
-        kinds (tuple[str, ...]): The kinds trained.
+        kinds (tuple[str, ...]): The kinds trained, single-contract ones too.
         months (tuple[date, ...]): The tested months' first days, in order.
         through (date): The last day of data.
         predictions_file: The forecasts file's path (None: no month was tested).
@@ -26110,8 +26132,10 @@ def _training_run(kinds: tuple[str, ...], months: tuple[date, ...], through: dat
     from kalshi_betting import model_lab
 
     from . import model_results_fixture as fx
-    trained = [kind for kind in config.MODEL_KINDS if kind in kinds]
-    slot = {kind: config.MODEL_KINDS.index(kind) for kind in trained}
+    trained = [kind for kind in config.MODEL_FILE_KINDS if kind in kinds]
+    slot = {kind: fx._slot(kind) for kind in trained}
+    asked = (*config.MODEL_KINDS, *(
+        config.MODEL_CONTRACT_KINDS if any(map(config.is_contract_kind, trained)) else ()))
     return model_lab.TrainingRun(
         entry_check={kind: fx._entry_check(slot[kind]) for kind in trained},
         calibration={kind: fx._calibration(slot[kind]) for kind in trained},
@@ -26129,7 +26153,7 @@ def _training_run(kinds: tuple[str, ...], months: tuple[date, ...], through: dat
                             _PIN_TRAINED_AT, through) for kind in trained),
         not_trained={kind: f"The {config.MODEL_NAMES[kind]} model was not trained: its "
                            f"library could not be loaded."
-                     for kind in config.MODEL_KINDS if kind not in trained},
+                     for kind in asked if kind not in trained},
         out_dir=Path("models"), predictions_file=predictions_file, tested_months=tuple(months))
 
 
@@ -26225,26 +26249,27 @@ class TestForecastLookup:
 
     def test_one_lookup_per_trained_kind_in_model_kinds_order(self, monkeypatch):
         from kalshi_betting import model_lab
+        # A chance of its own for each kind, so a lookup that holds another kind's would show
+        own = {kind: 0.1 + 0.05 * place for place, kind in enumerate(config.MODEL_FILE_KINDS)}
         read = []
 
         def daily_forecasts(predictions_file, kind):
             """Each kind's rows, recording which file and kind were read."""
             read.append((predictions_file, kind))
-            return {("A", "B", 100): {"xgboost": 0.8, "logit": 0.6}[kind]}
+            return {("A", "B", 100): own[kind]}
 
         monkeypatch.setattr(model_lab, "daily_forecasts", daily_forecasts)
-        pins = {kind: make_model_pin(kind) for kind in ("xgboost", "logit")}
+        # The run lists them the other way round
+        pins = {kind: make_model_pin(kind) for kind in reversed(config.MODEL_FILE_KINDS)}
         run = SimpleNamespace(
             predictions_file="predictions.sqlite",
             final_models=tuple((pin.kind, pin.file, pin.digest, "2026-12-16T09:30:00Z",
                                 date(2026, 12, 15)) for pin in pins.values()))
         lookups = backtester._forecast_lookups(run)
-        # Logit comes before XGBoost in config.MODEL_FILE_KINDS
-        assert list(lookups) == ["logit", "xgboost"]
-        assert [lookups[kind].pin for kind in lookups] == [pins["logit"], pins["xgboost"]]
-        assert lookups["logit"]("A", "B", 100) == 0.6 and lookups["xgboost"]("A", "B", 100) == 0.8
-        assert sorted(read) == [("predictions.sqlite", "logit"),
-                                ("predictions.sqlite", "xgboost")]
+        assert list(lookups) == list(config.MODEL_FILE_KINDS)
+        assert {kind: lookup.pin for kind, lookup in lookups.items()} == pins
+        assert {kind: lookup("A", "B", 100) for kind, lookup in lookups.items()} == own
+        assert sorted(read) == [("predictions.sqlite", kind) for kind in sorted(own)]
 
 
 class TestEntriesFrom:
@@ -27444,7 +27469,8 @@ class TestSweepModelReplays:
         # The results hold the saved settings and the reason alone
         assert backtester.model_results_problems(result.models) == []
         assert result.models.views == {} and result.models.final_models == ()
-        assert result.models.not_trained == dict.fromkeys(config.MODEL_KINDS, "training failed")
+        assert result.models.not_trained == dict.fromkeys(
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS), "training failed")
 
     def test_results_that_break_their_layout_are_not_kept(self, monkeypatch, caplog):
         monkeypatch.setattr(backtester, "model_results_problems", lambda results: [
@@ -27460,6 +27486,7 @@ class TestSweepModelReplays:
         # The saved settings are pinned to config's own (a column of their
         # own), whose LiveSettings the replays read; the pickled sweep still
         # names no class of config.py
+        from . import model_results_fixture as fx
         from .test_model_results import _globals_loaded, _globals_named
         saved = config.live_settings()
         monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
@@ -27472,6 +27499,16 @@ class TestSweepModelReplays:
         assert {("kalshi_betting.backtester", "ModelResults"),
                 ("kalshi_betting.backtester", "ModelView")} <= named
         assert not any(module.startswith("kalshi_betting.config") for module, _ in named)
+        # Nor do the results of every kind, with the single-contract ones' own table and
+        # the settings picked for each model
+        whole = pickle.dumps(fx.model_results(trained=config.MODEL_FILE_KINDS),
+                             protocol=pickle.HIGHEST_PROTOCOL)
+        assert {(module, name) for module, name in _globals_named(whole)
+                if module.startswith("kalshi_betting")} == {
+            ("kalshi_betting.backtester", name) for name in (
+                "BacktestTrade", "ContractView", "ForecastComparison", "ModelPartScores",
+                "ModelPick", "ModelResults", "ModelRulesReplays", "ModelView",
+                "ModelYardstick", "SweepPoint")}
         loaded = pickle.loads(data)
         assert backtester.model_results_problems(loaded.models) == []
         assert (loaded.models.views[(date(2026, 1, 1), "all")].replays["XGBoost"]
@@ -27649,7 +27686,8 @@ class TestSweepModelReplays:
         failed = sweep(model_run="training failed").models
         assert backtester.model_results_problems(failed) == []
         assert failed.views == {} and failed.kept_settings["source"] == "the run's own"
-        assert failed.not_trained == dict.fromkeys(config.MODEL_KINDS, "training failed")
+        assert failed.not_trained == dict.fromkeys(
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS), "training failed")
         result = sweep(model_run=self._model_run(monkeypatch))
         models = result.models
         assert backtester.model_results_problems(models) == []
@@ -28032,7 +28070,8 @@ class TestModelResults:
         assert backtester.model_results_problems(results) == []
         assert results.saved_name == "Band 0–100% · k 0.75" and results.views == {}
         assert results.not_trained == dict.fromkeys(
-            config.MODEL_KINDS, "the training failed: ModelLabError: no pair database")
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS),
+            "the training failed: ModelLabError: no pair database")
         assert (results.final_models, results.first_month, results.data_through,
                 results.trained_at) == ((), None, None, None)
         assert ("Models tab: no model was trained (the training failed: ModelLabError: no "
@@ -28043,8 +28082,9 @@ class TestModelResults:
                              rank_by="win-profit").rank_by == "win-profit"
         # A blank reason still names one in words
         blank = self._results(monkeypatch, None, model_run="  ")
-        assert blank.not_trained == dict.fromkeys(config.MODEL_KINDS,
-                                                  "the training failed and gave no reason")
+        assert blank.not_trained == dict.fromkeys(
+            (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS),
+            "the training failed and gave no reason")
         assert backtester.model_results_problems(blank) == []
 
     def test_an_unreadable_forecasts_file_keeps_no_results(self, monkeypatch, tmp_path,
@@ -28102,6 +28142,362 @@ class TestModelResults:
         assert results is None
         assert ("Models tab: the forecasts file holds other 'all' hours for XGBoost than for "
                 "Logit, so this run keeps no model results") in caplog.text
+
+
+def _single_contract_file(folder, pairs: dict, hours: list[tuple], contracts: dict,
+                          own_hours: list[tuple]):
+    """
+    Write a forecasts file by hand, with single-contract models' forecasts in it.
+
+    Args:
+        folder (Path): The folder to write it in.
+        pairs (dict): (ticker A, ticker B) -> (its event group, 1 when it
+            paid else 0, its four asks, 1 when it is a test pair else 0).
+        hours (list[tuple]): (ticker A, ticker B, the hour in Unix seconds,
+            the break-even in dollars, 1 at a Monday checkpoint else 0, kind
+            -> the pair's chance, or for a single-contract kind its chances
+            for A and for B).
+        contracts (dict): Ticker -> (1 when it settled YES else 0, its event
+            group). A contract the file knows no result of is left out.
+        own_hours (list[tuple]): The hours the contracts are scored at one at
+            a time: (ticker, the hour, the middle price, 1 in the scores'
+            sample else 0, 1 at a Monday checkpoint else 0, kind -> the chance).
+
+    Returns:
+        Path: The file.
+    """
+    import contextlib
+
+    from kalshi_betting import model_lab, model_wrappers
+
+    def month(ts: int) -> str:
+        """The month an hour is in, as the file writes it."""
+        return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m")
+
+    conn, path, _carried = model_lab._start_predictions(folder)
+    with contextlib.closing(conn), conn:
+        conn.execute("INSERT INTO meta VALUES ('format', ?)", (config.MODEL_PREDICTIONS_FORMAT,))
+        for (a, b), (group, _paid, _asks, _test) in pairs.items():
+            conn.execute("INSERT INTO pair_facts VALUES (?, ?, '2026-12-01', '2026-12-31', 30, "
+                         "?, 'Economics', '[]', 'Economics', '[]', 0)", (a, b, group))
+        for a, b, ts, break_even, monday, chances in hours:
+            group, paid, asks, test = pairs[(a, b)]
+            conn.execute(
+                "INSERT INTO test_rows VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, "
+                "'same')", (a, b, ts, month(ts), group, paid, break_even, monday, test, test,
+                            *asks))
+            for kind, chance in chances.items():
+                if config.is_contract_kind(kind):
+                    conn.execute("INSERT INTO leg_forecasts VALUES (?, ?, ?, ?, ?, ?, 'key')",
+                                 (kind, a, b, ts, *chance))
+                    # As training stores the pair's chance beside its two contracts'
+                    chance = float(model_wrappers.pair_chance(*chance))
+                conn.execute("INSERT INTO forecasts VALUES (?, ?, ?, ?, ?, 'key')",
+                             (kind, a, b, ts, chance))
+        conn.executemany("INSERT INTO tested_contracts VALUES (?, ?, ?)",
+                         ((ticker, *known) for ticker, known in contracts.items()))
+        for ticker, ts, price, sampled, monday, chances in own_hours:
+            conn.execute("INSERT INTO contract_test_rows VALUES (?, ?, ?, ?, ?, ?, 'same')",
+                         (ticker, ts, month(ts), price, monday, sampled))
+            conn.executemany("INSERT INTO contract_forecasts VALUES (?, ?, ?, ?, 'key')",
+                             ((kind, ticker, ts, p) for kind, p in chances.items()))
+    return path
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestSingleContractResults:
+    """What backtester._model_results adds for the single-contract models: in
+    every view, month and band of mid spread, how often one's chance for a
+    pair is the most a forecast may be and what it would stake there; and a
+    second table for each view, its scores and Kalshi's price's on one
+    contract at a time. They are read from a real forecasts file, written
+    here by hand.
+
+    The replays are TestModelReplays' (January and February tested; data
+    through 03-31). The file holds four test pairs: K (KA/KB, paid), R1
+    (RA/RB, paid) and R2 (RB/RC, lost), three rungs of one ladder, so RB is in
+    both, and T (TA/TB, lost), whose contract TB it knows no result of. S
+    (SA/SB) is no test pair: only its daily forecasts are there. Logit
+    (single) gives RB one chance at the hour both its pairs have. Its chance
+    for a pair is the most a forecast may be at four hours: twice where A's
+    chance equals B's, once where it is above it, once where it is within a
+    tenth of a point under it. At one more hour it is half a point under it,
+    which is near the most and not at it."""
+
+    _JAN, _FEB = TestModelReplays._JAN, TestModelReplays._FEB
+    _THROUGH = TestModelReplays._THROUGH
+    _R_ASKS = ((0.10, 0.92), (0.40, 0.62), (0.70, 0.33))
+    _PAIRS = {
+        ("KA", "KB"): ("EVK-1", 1, (0.20, 0.80, 0.60, 0.40), 1),
+        ("RA", "RB"): ("EVR-1", 1, (*_R_ASKS[0], *_R_ASKS[1]), 1),
+        ("RB", "RC"): ("EVR-1", 0, (*_R_ASKS[1], *_R_ASKS[2]), 1),
+        ("SA", "SB"): ("EVS-1", 0, (0.30, 0.71, 0.50, 0.52), 0),
+        ("TA", "TB"): ("EVT-1", 0, (0.15, 0.85, 0.35, 0.66), 1)}
+    # (ticker A, ticker B, hour, break-even, a Monday checkpoint, logit's
+    # chance for the pair, logit (single)'s for A and for B)
+    _HOURS = (
+        ("KA", "KB", _hour(date(2026, 1, 5), 17), 0.62, 1, 0.85, (0.30, 0.30)),
+        ("KA", "KB", _hour(date(2026, 1, 14), 3), 0.62, 0, 0.55, (0.20, 0.205)),
+        # At its most, yet the pair costs more than that, so it would stake nothing
+        ("KA", "KB", _hour(date(2026, 2, 2), 17), 0.9995, 1, 0.75, (0.50, 0.40)),
+        ("KA", "KB", _hour(date(2026, 2, 20), 8), 0.62, 0, 0.70, (0.10, 0.60)),
+        ("RA", "RB", _hour(date(2026, 1, 12), 17), 0.74, 1, 0.78, (0.35, 0.50)),
+        ("RA", "RB", _hour(date(2026, 2, 16), 17), 0.74, 1, 0.66, (0.60, 0.6005)),
+        ("RB", "RC", _hour(date(2026, 1, 12), 17), 0.75, 1, 0.60, (0.50, 0.90)),
+        ("RB", "RC", _hour(date(2026, 2, 17), 5), 0.75, 0, 0.80, (0.55, 0.65)),
+        ("SA", "SB", _hour(date(2026, 1, 12), 17), 0.80, 1, 0.80, (0.40, 0.40)),
+        ("TA", "TB", _hour(date(2026, 1, 26), 17), 0.83, 1, 0.90, (0.20, 0.20)),
+        ("TA", "TB", _hour(date(2026, 2, 23), 2), 0.83, 0, 0.45, (0.10, 0.35)))
+    # Ticker -> (settled YES, event group). The groups' names do not sort as the
+    # tickers do, and the second tables from January for all hours and for Mondays
+    # score contracts of four groups. Some of their ranges would change if the groups
+    # were numbered in another order, so they show that the groups go by name
+    _CONTRACTS = {"KA": (0, "C3"), "KB": (0, "C3"), "RA": (0, "C2"), "RB": (0, "C2"),
+                  "RC": (1, "C2"), "TA": (0, "C1"), "LONE": (0, "C0"), "SOLO": (0, "C4")}
+    # (ticker, hour, middle price, in the sample, a Monday checkpoint, logit (single)'s chance)
+    _OWN_HOURS = (
+        ("KA", _hour(date(2026, 1, 5), 17), 0.20, 1, 1, 0.30),
+        ("KB", _hour(date(2026, 2, 3), 9), 0.58, 1, 0, 0.55),
+        # In no pair
+        ("LONE", _hour(date(2026, 1, 7), 4), 0.25, 1, 0, 0.30),
+        ("LONE", _hour(date(2026, 2, 2), 17), 0.50, 0, 1, 0.60),
+        ("SOLO", _hour(date(2026, 1, 12), 17), 0.20, 1, 1, 0.15),
+        ("RC", _hour(date(2026, 1, 12), 17), 0.685, 1, 1, 0.90),
+        ("RC", _hour(date(2026, 2, 18), 11), 0.70, 1, 0, 0.80))
+
+    def _results(self, monkeypatch, folder, saved, *, more=(), change=None, **changes):
+        """
+        _model_results on the file above, with Logit and Logit (single) trained.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            folder (Path): Where the file goes.
+            saved (config.LiveSettings | None): The saved settings.
+            more (tuple[str, ...]): More single-contract kinds trained, with
+                the same forecasts.
+            change (str | None): One statement run on the finished file.
+            **changes: TrainingRun fields to change.
+
+        Returns:
+            ModelResults | None: The results.
+        """
+        import contextlib
+        import sqlite3
+
+        from kalshi_betting import model_lab
+        singles = ("contract_logit", *more)
+        path = _single_contract_file(
+            folder, self._PAIRS,
+            [(*hour[:5], {"logit": hour[5], **dict.fromkeys(singles, hour[6])})
+             for hour in self._HOURS],
+            self._CONTRACTS, [(*hour[:5], dict.fromkeys(singles, hour[5]))
+                              for hour in self._OWN_HOURS])
+        if change:
+            with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+                assert conn.execute(change).rowcount == 1
+        # The replays buy K alone, at one chance on every day
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, _kind: _forecast_rows(
+            {("KA", "KB"): 0.85, ("SA", "SB"): 0.85}, end=self._THROUGH))
+        run = _training_run(("logit", *singles), (self._JAN, self._FEB), self._THROUGH,
+                            predictions_file=path)
+        return TestModelResults()._results(monkeypatch, saved,
+                                           model_run=dc_replace(run, **changes))
+
+    def _pair_hours(self, start: date, row_set: str) -> list[tuple]:
+        """The hours of the test pairs a view counts, when the saved rules allow every pair."""
+        return [hour for hour in self._HOURS if self._PAIRS[hour[:2]][3]
+                and hour[2] >= backtester._day_start_ts(start)
+                and (row_set != "monday" or hour[4])]
+
+    @staticmethod
+    def _at_the_cap(hours: list[tuple]) -> tuple:
+        """
+        Work out at_cap, cap_size and cap_stake over some hours, one hour at a time.
+
+        Args:
+            hours (list[tuple]): Hours of _HOURS.
+
+        Returns:
+            tuple: The three figures, each None where there is none.
+        """
+        low, high = config.MODEL_PROBABILITY_BOUNDS
+        capped, every = [], []
+        for _a, _b, _ts, break_even, _monday, _logit, (p_a, p_b) in hours:
+            p = min(max(1 - (p_b - p_a), low), high)
+            # Kelly's share of the portfolio, before any cap on a trade's size
+            stake = (p - break_even) / (1 - break_even) if p > break_even + 1e-6 else 0.0
+            every.append(stake)
+            if p >= high - 1e-6:
+                capped.append(stake)
+        return (len(capped) / len(hours) if hours else None,
+                sum(capped) / len(capped) if capped else None,
+                sum(capped) / sum(every) if sum(every) else None)
+
+    def _contract_hours(self, start: date, row_set: str) -> list[tuple]:
+        """
+        List the contract hours a view's second table counts, when the rules allow every pair.
+
+        Args:
+            start (date): The view's From month.
+            row_set (str): Its row set.
+
+        Returns:
+            list[tuple]: (event group, the chance, the middle price, settled
+                YES) for each contract hour, counted once.
+        """
+        if row_set != "my_rules":
+            place = {"all": 3, "monday": 4}[row_set]
+            return [(self._CONTRACTS[hour[0]][1], hour[5], hour[2], self._CONTRACTS[hour[0]][0])
+                    for hour in self._OWN_HOURS
+                    if hour[1] >= backtester._day_start_ts(start) and hour[place]]
+        found = {}
+        for a, b, ts, _be, _monday, _logit, chances in self._pair_hours(start, "all"):
+            asks = self._PAIRS[(a, b)][2]
+            for ticker, chance, (yes, no) in zip((a, b), chances, (asks[:2], asks[2:]),
+                                                 strict=True):
+                if ticker in self._CONTRACTS:
+                    settled, group = self._CONTRACTS[ticker]
+                    found[(ticker, ts)] = (group, chance, (yes + 1 - no) / 2, settled)
+        return list(found.values())
+
+    @staticmethod
+    def _same(got: tuple, want: tuple) -> bool:
+        """Whether two rows of figures are the same, None where the other is None."""
+        return len(got) == len(want) and all(
+            one is other if one is None or other is None else abs(one - other) < 1e-9
+            for one, other in zip(got, want, strict=True))
+
+    def test_every_view_says_how_often_it_is_at_its_most_and_scores_the_contracts(
+            self, monkeypatch, tmp_path):
+        from kalshi_betting import model_lab
+        # These settings' band is 0 to 1 and they have no other rule, so My rules
+        # allows every pair hour
+        results = self._results(monkeypatch, tmp_path, TestModelReplays._saved())
+        assert backtester.model_results_problems(results) == []
+        single, price = "Logit (single)", "Kalshi's price"
+        # No other column has the figures: a pair model gives no chance of its own to a contract
+        for scores in (*results.views.values(), *results.month_scores.values(),
+                       *results.band_scores.values()):
+            assert set(scores.at_cap) == set(scores.cap_size) == {single}
+        share = {(self._JAN, "all"): 4 / 10, (self._JAN, "monday"): 4 / 6,
+                 (self._FEB, "all"): 2 / 5, (self._FEB, "monday"): 1.0,
+                 (self._JAN, "my_rules"): 4 / 10, (self._FEB, "my_rules"): 2 / 5}
+        assert set(share) == set(results.views)
+        for key, view in results.views.items():
+            assert view.at_cap[single] == pytest.approx(share[key], abs=1e-12)
+            assert self._same((view.at_cap[single], view.cap_size[single],
+                               view.cap_stake[single]), self._at_the_cap(self._pair_hours(*key)))
+        for month, scores in results.month_scores.items():
+            hours = [hour for hour in self._pair_hours(month, "all")
+                     if hour[2] < backtester._day_start_ts(self._FEB) or month == self._FEB]
+            assert self._same((scores.at_cap[single], scores.cap_size[single]),
+                              self._at_the_cap(hours)[:2])
+        for band, scores in results.band_scores.items():
+            hours = [hour for hour in self._pair_hours(self._JAN, "all")
+                     if config.model_spread_band(time_series_mid_spread(
+                         *self._PAIRS[hour[:2]][2])) == band]
+            assert self._same((scores.at_cap[single], scores.cap_size[single]),
+                              self._at_the_cap(hours)[:2])
+        # The second table: its hours, contracts, their events and the share that settled YES.
+        # My rules counts RB once at the hour both its pairs have, and never TB
+        counts = {(self._JAN, "all"): (6, 5, 4, 2 / 6), (self._JAN, "monday"): (4, 4, 4, 1 / 4),
+                  (self._JAN, "my_rules"): (17, 6, 3, 2 / 17),
+                  (self._FEB, "all"): (2, 2, 2, 1 / 2), (self._FEB, "monday"): (1, 1, 1, 0.0),
+                  (self._FEB, "my_rules"): (9, 6, 3, 1 / 9)}
+        assert list(results.contract_views) == list(results.views)
+        for key, table in results.contract_views.items():
+            assert (table.start, table.row_set, table.end) == (*key, self._THROUGH)
+            assert table.columns == (single, price)
+            assert self._same((table.rows, table.contracts, table.events, table.share_yes),
+                              counts[key])
+            groups, chances, prices, settled = zip(*self._contract_hours(*key), strict=True)
+            for column, p in ((single, chances), (price, prices)):
+                want = model_lab.forecast_metrics(p, settled, [False] * len(p), groups,
+                                                  seed=config.MODEL_SEED)
+                for metric in config.MODEL_CONTRACT_METRICS:
+                    assert self._same(table.metrics[metric][column], want[metric]), (key, metric)
+
+    @pytest.mark.parametrize("band, figures, rows", [
+        # Only T, at its most in January and not bought in February
+        ((0.0, 0.25), {"January": (1 / 2, (0.999 - 0.83) / 0.17, 1.0),
+                       "February": (0.0, None, None)}, (2, 1)),
+        # No pair at all
+        ((0.8, 1.0), dict.fromkeys(("January", "February"), (None, None, None)), (0, 0))])
+    def test_a_figure_with_nothing_to_work_it_out_from_is_none(self, monkeypatch, tmp_path, band,
+                                                               figures, rows):
+        saved = TestModelReplays._saved(spread_band=band)
+        results = self._results(monkeypatch, tmp_path, saved)
+        assert backtester.model_results_problems(results) == []
+        for month, want, counted in zip((self._JAN, self._FEB), figures.values(), rows,
+                                        strict=True):
+            view = results.views[(month, "my_rules")]
+            assert self._same(tuple(getattr(view, name)["Logit (single)"]
+                                    for name in ("at_cap", "cap_size", "cap_stake")), want)
+            table = results.contract_views[(month, "my_rules")]
+            # TA's hours alone: TB has no known result
+            assert (table.rows, table.contracts, table.events, table.share_yes) == (
+                (counted, 1, 1, 0.0) if counted else (0, 0, 0, None))
+
+    def test_a_model_that_buys_only_at_its_most_stakes_exactly_all_of_it_there(
+            self, monkeypatch, tmp_path):
+        # 2,000 hours, each at a price of its own. Added up over fewer rows, the same stakes
+        # can come out a hair above the whole sum, and the check of the results refuses a
+        # share above 1: every model's results would be lost
+        draw = random.Random(12)
+        singles = config.MODEL_CONTRACT_KINDS
+        hours, first = [], _hour(self._JAN, 0)
+        for number in range(2_000):
+            break_even = round(0.3 + 0.69 * draw.random(), 4)
+            hours.append(("KA", "KB", first + 3_600 * number, break_even, number % 7 == 0, {
+                "logit": 0.5,
+                # Bought where the chance is at its most, and not where it is below the price
+                **{kind: (0.5, 0.5) if draw.random() < 0.3 else (0.0, 1.05 - break_even)
+                   for kind in singles}}))
+        path = _single_contract_file(
+            tmp_path, self._PAIRS, hours, self._CONTRACTS,
+            [(*hour[:5], dict.fromkeys(singles, hour[5])) for hour in self._OWN_HOURS])
+        from kalshi_betting import model_lab
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, _kind: _forecast_rows(
+            {("KA", "KB"): 0.85, ("SA", "SB"): 0.85}, end=self._THROUGH))
+        results = TestModelResults()._results(
+            monkeypatch, None, model_run=_training_run(
+                ("logit", *singles), (self._JAN, self._FEB), self._THROUGH,
+                predictions_file=path))
+        assert results is not None
+        stakes = [share for view in results.views.values() for share in view.cap_stake.values()]
+        assert len(stakes) == 4 * len(singles) and set(stakes) == {1.0}
+
+    @pytest.mark.parametrize("change, words", [
+        ("DELETE FROM leg_forecasts WHERE kind = 'contract_logit' AND ticker_a = 'TA' "
+         "AND ts > 1771800000", "for Logit (single)'s two contracts than for Logit"),
+        ("DELETE FROM contract_forecasts WHERE kind = 'contract_xgboost' AND ticker = 'KB'",
+         "of single contracts for XGBoost (single) than for Logit (single)")])
+    def test_tables_that_hold_different_hours_keep_no_results(self, monkeypatch, tmp_path,
+                                                              caplog, change, words):
+        with caplog.at_level(logging.WARNING):
+            assert self._results(monkeypatch, tmp_path, None, more=("contract_xgboost",),
+                                 change=change) is None
+        assert (f"Models tab: the forecasts file holds other 'all' hours {words}, so this run "
+                "keeps no model results") in caplog.text
+
+    def test_the_settings_picked_for_each_model_are_kept(self, monkeypatch, tmp_path):
+        from kalshi_betting import model_lab
+        tried = (({"C": 0.001}, 0.52, 0.0, 0.1), ({"C": 1.0}, 0.53, 0.02, 0.4))
+        picked = model_lab._Pick({"C": 0.001}, 0.52, 41, tried, near=1, other={"C": 1.0},
+                                 rule="best", worth=30.5)
+        nothing = model_lab._Pick({}, None, 0, (), why_not="it has no settings to pick")
+        results = self._results(monkeypatch, tmp_path, None, picked={
+            "logit": ((self._JAN, picked), ("final", nothing)),
+            "contract_logit": ((self._FEB, picked),)})
+        assert backtester.model_results_problems(results) == []
+        kept = backtester.ModelPick(
+            month=self._JAN, settings={"C": 0.001}, score=0.52, events=41, worth=30.5, tried=2,
+            near=1, other={"C": 1.0}, rule="best", why_not=None)
+        assert results.picked == {
+            "logit": (kept, backtester.ModelPick(
+                month="final", settings={}, score=None, events=0, worth=None, tried=0, near=0,
+                other=None, rule=None, why_not="it has no settings to pick")),
+            "contract_logit": (dc_replace(kept, month=self._FEB),)}
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")

@@ -5,10 +5,11 @@ Last edited by: Claude
 
 Purpose:
     Tests the models' results layout (laid out for the Models page that
-    model_page.py draws and the dashboard's Models tab shows), for the four
-    kinds of model that forecast whether a time-series pair pays and for the
-    saved live settings. It checks config.py's model constants of the layout (the
-    kinds and their names, and how few calibration tenths may pass),
+    model_page.py draws and the dashboard's Models tab shows), for the pair
+    models, their average and the single-contract models, which forecast
+    whether a time-series pair pays, and for the saved live settings. It
+    checks config.py's model constants of the layout (the kinds and their
+    names, and how few calibration tenths may pass),
     backtester.model_results_problems (the layout's one shape check: one
     test per rule, each breaking that rule on a fresh copy of the test
     results and checking the problem is named, and that it never raises),
@@ -37,7 +38,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from kalshi_betting import config
+from kalshi_betting import backtester, config
 from kalshi_betting.backtester import ModelResults, ModelView, model_results_problems
 
 from . import model_results_fixture as fx
@@ -51,15 +52,31 @@ class TestTheConstants:
 
     def test_the_kinds_and_their_names_agree(self):
         assert config.MODEL_KINDS == ("logit", "random_forest", "xgboost", "neural_network")
-        # A file can hold one more: the average of the four, whatever its switch says
-        assert config.MODEL_FILE_KINDS == (*config.MODEL_KINDS, "equal_average")
-        assert config.MODEL_NAMES == {"logit": "Logit", "random_forest": "Random forest",
-                                      "xgboost": "XGBoost", "neural_network": "Neural network",
-                                      "equal_average": "Equal average"}
+        assert config.MODEL_CONTRACT_KINDS == (
+            "contract_logit", "contract_random_forest", "contract_xgboost",
+            "contract_neural_network")
+        # A file can also hold the average of the four, or a model of single contracts,
+        # whichever of them a run makes
+        assert config.MODEL_FILE_KINDS == (
+            *config.MODEL_KINDS, "equal_average", *config.MODEL_CONTRACT_BASE)
+        assert config.MODEL_NAMES == {
+            "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
+            "neural_network": "Neural network", "equal_average": "Equal average",
+            "contract_logit": "Logit (single)", "contract_random_forest": "Random forest (single)",
+            "contract_xgboost": "XGBoost (single)",
+            "contract_neural_network": "Neural network (single)"}
         # Every kind has a name, given in the kinds' own order, and no two
         # kinds share one (a view keys its columns by these names)
         assert tuple(config.MODEL_NAMES) == config.MODEL_FILE_KINDS
         assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_FILE_KINDS)
+
+    def test_a_single_contract_kind_uses_the_settings_of_its_pair_kind(self, monkeypatch):
+        # A saved one is still such a kind when no run trains it
+        monkeypatch.setattr(config, "MODEL_CONTRACT_KINDS", ())
+        assert [config.model_family(kind) for kind in config.MODEL_FILE_KINDS] == [
+            *config.MODEL_KINDS, "equal_average", *config.MODEL_KINDS]
+        assert [kind for kind in config.MODEL_FILE_KINDS if config.is_contract_kind(kind)] == [
+            *config.MODEL_CONTRACT_BASE]
 
     def test_fewer_tenths_pass_while_their_rows_are_fewer_than_the_slices(self):
         # Seven hours make at most seven slices of one hour each
@@ -103,6 +120,23 @@ class TestTheFixture:
             # Switched on, it may say why it is missing
             results.not_trained["equal_average"] = "It needs all four models."
             assert model_results_problems(results) == []
+
+    def test_a_run_lists_every_single_contract_kind_it_was_asked_for_or_none(self, monkeypatch):
+        results = fx.model_results(trained=config.MODEL_FILE_KINDS)
+        assert model_results_problems(results) == []
+        assert [kind for kind, *_ in results.final_models] == list(config.MODEL_FILE_KINDS)
+        # One of them trained: the other three say why they were not
+        results = fx.model_results(trained=(*_FIVE, "contract_xgboost"))
+        assert model_results_problems(results) == [] and list(results.not_trained) == [
+            "contract_logit", "contract_random_forest", "contract_neural_network"]
+        # None asked for: none is trained or explained
+        results = fx.model_results()
+        assert not results.not_trained and model_results_problems(results) == []
+        # A run is asked only for the ones config.py lists, so the others are not missed
+        monkeypatch.setattr(backtester, "MODEL_CONTRACT_KINDS", ("contract_logit",
+                                                                 "contract_xgboost"))
+        results.not_trained.update(contract_logit="It failed.", contract_xgboost="It failed.")
+        assert model_results_problems(results) == []
 
     def test_a_saved_average_that_is_off_is_a_kind_with_no_reason(self):
         results = fx.model_results(saved="model")
@@ -252,6 +286,30 @@ def _check(results, **changes) -> None:
     names = ("month", "learned", "new", "unseen", "ranking")
     results.month_checks["logit"] = (
         tuple(changes.get(name, value) for name, value in zip(names, first, strict=True)), *rest)
+
+
+def _contract_view(results: ModelResults, **changes) -> None:
+    """
+    Change the single-contract kinds' own table beside September's "all" view.
+
+    Args:
+        results (ModelResults): The results, changed in place.
+        **changes: Fields of ContractView and their new values.
+    """
+    key = (SEPTEMBER, "all")
+    results.contract_views[key] = replace(results.contract_views[key], **changes)
+
+
+def _pick(results: ModelResults, **changes) -> None:
+    """
+    Change which settings were picked for logit's September model.
+
+    Args:
+        results (ModelResults): The results, changed in place.
+        **changes: Fields of ModelPick and their new values.
+    """
+    first, *rest = results.picked["logit"]
+    results.picked["logit"] = (replace(first, **changes), *rest)
 
 
 def _drop_view(results: ModelResults, row_set: str = "monday") -> None:
@@ -421,7 +479,9 @@ class _UnequalUnreadably:
 
 
 # The four kinds and their average
-_FIVE = config.MODEL_FILE_KINDS
+_FIVE = (*config.MODEL_KINDS, config.MODEL_AVERAGE_KIND)
+# The fixture's arguments for results with every kind of model, the single-contract ones too
+_EVERY_KIND = {"trained": config.MODEL_FILE_KINDS}
 # One case per rule of model_results_problems: (fixture arguments, the change
 # that breaks the rule, words the problem must name)
 _RULES = [
@@ -740,6 +800,33 @@ _RULES = [
     ({}, lambda r: r.band_scores.update({3: 3}), "band_scores[3] is a int, not a ModelPartScores"),
     ({}, lambda r: r.band_scores[4].metrics["log_loss"].pop("Kalshi's price"),
      "its log_loss row has the columns"),
+    # How often a single-contract model's chance for a pair is at its most, and the stake there
+    (_EVERY_KIND, lambda r: _view(r).cap_stake.update({"Logit (single)": 1.0000000000000002}),
+     "the view from 2026-09-01 (all hours): its cap_stake of 'Logit (single)' is "
+     "1.0000000000000002, neither None nor a float from 0 to 1"),
+    (_EVERY_KIND, lambda r: r.month_scores[SEPTEMBER].at_cap.pop("XGBoost (single)"),
+     "month_scores[datetime.date(2026, 9, 1)]: its at_cap is not a dict of exactly the "
+     "single-contract models' columns"),
+    # Those models' own table of scores, one contract at a time
+    (_EVERY_KIND, lambda r: setattr(r, "contract_views", {}),
+     "contract_views does not hold one table for each view"),
+    (_EVERY_KIND, lambda r: _contract_view(r, row_set="monday"),
+     "contract_views[(datetime.date(2026, 9, 1), 'all')] is not a ContractView of its key's "
+     "month and row set"),
+    (_EVERY_KIND, lambda r: _contract_view(r, contracts=10**6),
+     "its rows 61300, contracts 1000000 and events 356 are not three counts"),
+    (_EVERY_KIND, lambda r: _contract_view(r, share_yes=None), "its share_yes is None"),
+    (_EVERY_KIND, lambda r: _contract_view(r, metrics={
+        **r.contract_views[(SEPTEMBER, "all")].metrics, "precision": {}}),
+     "contract_views[(datetime.date(2026, 9, 1), 'all')]: its metrics rows are"),
+    # The settings picked for each month's model and for the final one
+    ({}, lambda r: setattr(r, "picked", []), "picked is a list, not a dict"),
+    ({"trained": ("random_forest",)}, lambda r: r.picked.update(logit=()),
+     "picked names 'logit', which is not a trained kind"),
+    ({}, lambda r: r.picked.update(logit=r.picked["logit"][::-1]),
+     "picked['logit'] is not a tuple of ModelPicks"),
+    ({}, lambda r: _pick(r, score=math.inf),
+     "picked['logit']: datetime.date(2026, 9, 1)'s pick holds something of the wrong kind"),
     # The changes to training that were switched on
     # The average of the four: beside all of them, or left out
     ({"trained": _FIVE}, lambda r: r.not_trained.update(equal_average="It failed."),
@@ -749,6 +836,12 @@ _RULES = [
     ({"trained": _FIVE}, lambda r: setattr(
         r, "final_models", (r.final_models[4], *r.final_models[:4])),
      "names 'logit' after 'equal_average', out of the model kinds' order"),
+    # The single-contract kinds: two of the four, explained or trained, leave two unsaid
+    ({}, lambda r: r.not_trained.update(contract_logit="It failed.", contract_xgboost="It failed."),
+     "the model kind 'contract_random_forest' is in neither final_models nor not_trained"),
+    ({"trained": config.MODEL_FILE_KINDS}, lambda r: setattr(
+        r, "final_models", r.final_models[:7]),
+     "the model kind 'contract_xgboost' is in neither final_models nor not_trained"),
     ({}, lambda r: setattr(r, "changes", ["price_start"]), "is not a tuple of names from"),
     ({}, lambda r: setattr(r, "changes", ("price_start", "luck")), "is not a tuple of names from"),
     ({}, lambda r: setattr(r, "changes", ("price_start",) * 2), "each at most once"),

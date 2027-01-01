@@ -4,12 +4,12 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Tests the fifth forecast a training run can add
+    Tests the extra forecast a training run can add
     (config.MODEL_EQUAL_AVERAGE, off as shipped): the plain average of the
-    four models' chances. It must be exactly that average in every month and
-    in its own file, train nothing again, be missing with a reason when one of
-    the four is, and leave no trace while it is off, except that a choice of
-    it saved earlier can still be read.
+    four pair models' chances. It must be exactly that average in every
+    month and in its own file, train nothing again, be missing with a reason
+    when one of the four is, and leave no trace while it is off, except that
+    a choice of it saved earlier can still be read.
 
 Dependencies:
     kalshi_betting's backtester, config, model_lab, model_live, model_wrappers
@@ -41,6 +41,7 @@ from .test_model_lab import _SMALL, _ended_process_number
 
 AVERAGE = "equal_average"
 FOUR = ("logit", "random_forest", "xgboost", "neural_network")
+FIVE = (*FOUR, AVERAGE)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -123,7 +124,7 @@ def _mean(chances) -> float:
 def test_a_run_with_it_off_never_mentions_it(off_run, monkeypatch, capsys):
     kinds = {kind for kind, *_ in off_run.final_models}
     assert kinds == set(FOUR) and not off_run.not_trained and off_run.changes == ()
-    for table in ("months", "month_checks", "forecasts", "first_buys", "finals"):
+    for table in ("months", "month_checks", "month_picks", "forecasts", "first_buys", "finals"):
         found = {kind for kind, in _rows(off_run.predictions_file,
                                          f"SELECT DISTINCT kind FROM {table}")}
         assert found == set(FOUR), table
@@ -159,9 +160,11 @@ def test_switching_it_on_trains_no_model_again(off_run, average_run):
     assert average_run.finals_trained == (AVERAGE,)
     # The four are the files the earlier run wrote, with the same scores
     assert average_run.final_models[:4] == off_run.final_models
-    for table in ("entry_check", "calibration", "importance", "history", "month_checks"):
+    for table in ("entry_check", "calibration", "importance", "history", "month_checks", "picked"):
         found = getattr(average_run, table)
         assert {kind: found[kind] for kind in FOUR} == getattr(off_run, table), table
+    # It has no settings of its own to pick
+    assert AVERAGE not in average_run.picked
 
 
 def test_every_months_forecast_is_the_plain_average_of_the_four(average_run):
@@ -169,7 +172,7 @@ def test_every_months_forecast_is_the_plain_average_of_the_four(average_run):
     told = _forecasts(path)
     assert told
     for chances in told.values():
-        assert set(chances) == set(config.MODEL_FILE_KINDS)
+        assert set(chances) == set(FIVE)
         assert chances[AVERAGE] == _mean(chances[kind] for kind in FOUR)
     keys: dict[str, dict[str, str]] = {}
     for kind, month, key in _rows(path, "SELECT kind, month, key FROM months"):
@@ -335,10 +338,10 @@ def _left_out(run: model_lab.TrainingRun, kind: str) -> None:
     name = config.MODEL_NAMES[kind]
     assert set(run.not_trained) == {kind, AVERAGE}
     assert run.not_trained[AVERAGE] == (
-        "The Equal average model was not trained: it needs all four models, and this run has no "
-        f"{name} model.")
+        "The Equal average model was not trained: it needs all four pair models, and this run has "
+        f"no {name} pair model.")
     assert [one for one, *_ in run.final_models] == [one for one in FOUR if one != kind]
-    for table in ("months", "month_checks", "forecasts", "first_buys", "finals"):
+    for table in ("months", "month_checks", "month_picks", "forecasts", "first_buys", "finals"):
         assert _rows(run.predictions_file, f"SELECT COUNT(*) FROM {table} WHERE kind IN (?, ?)",
                      (kind, AVERAGE))[0][0] == 0, table
 
@@ -359,7 +362,7 @@ def test_when_one_model_fails_there_is_no_average(base_db, folder, monkeypatch, 
     else:
         gone, = folder.glob("neural_network-*")
     gone.unlink()
-    real = model_lab._fit
+    real = model_lab._fit_picked
 
     def fail(kind, *rest):
         """Fail for the neural network, whose file is missing."""
@@ -367,7 +370,7 @@ def test_when_one_model_fails_there_is_no_average(base_db, folder, monkeypatch, 
             raise RuntimeError("no memory")
         return real(kind, *rest)
 
-    monkeypatch.setattr(model_lab, "_fit", fail)
+    monkeypatch.setattr(model_lab, "_fit_picked", fail)
     run = _train(base_db, folder)
     _left_out(run, "neural_network")
     assert "no memory" in run.not_trained["neural_network"]
@@ -376,7 +379,7 @@ def test_when_one_model_fails_there_is_no_average(base_db, folder, monkeypatch, 
 def test_with_no_month_to_test_it_has_the_same_reason_as_the_four(base_db, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "MODEL_MIN_TRAIN_PAIRS", 100_000)
     on, off = (_train(base_db, tmp_path / "models", on=on) for on in (True, False))
-    assert tuple(on.not_trained) == config.MODEL_FILE_KINDS and tuple(off.not_trained) == FOUR
+    assert tuple(on.not_trained) == FIVE and tuple(off.not_trained) == FOUR
     assert on.not_trained[AVERAGE] == on.not_trained["logit"].replace("Logit", "Equal average")
 
 
@@ -409,10 +412,9 @@ def test_the_backtest_shows_it_beside_the_four(average_run):
         saved_entries=[], start_date=average_run.tested_months[0], initial_balance=1_000.0,
         run_k=0.75, series_categories=None, live=saved)
     assert backtester.model_results_problems(results) == []
-    assert results.yardstick.forecasts[-5:] == config.MODEL_FILE_KINDS
+    assert results.yardstick.forecasts[-5:] == FIVE
     for view in results.views.values():
-        assert view.columns[:5] == tuple(config.MODEL_NAMES[kind]
-                                         for kind in config.MODEL_FILE_KINDS)
+        assert view.columns[:5] == tuple(config.MODEL_NAMES[kind] for kind in FIVE)
     start = average_run.tested_months[0]
     rows = model_lab.scored_rows(average_run.predictions_file, AVERAGE,
                                  backtester._day_start_ts(start), "all")
@@ -429,6 +431,6 @@ def test_when_the_whole_training_failed_it_is_only_named_while_it_is_on(monkeypa
         "the disk is full", saved=backtester._saved_rule(saved, date(2026, 12, 17), 0.2),
         entries=[], saved_entries=[], start_date=date(2026, 1, 1), initial_balance=1_000.0,
         run_k=0.75, series_categories=None, live=saved)
-    kinds = config.MODEL_FILE_KINDS if on else FOUR
+    kinds = FIVE if on else FOUR
     assert results.not_trained == dict.fromkeys(kinds, "the disk is full")
     assert backtester.model_results_problems(results) == []

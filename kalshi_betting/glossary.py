@@ -27,7 +27,11 @@ Notes:
     SHORT_DEADLINE_GAP_DAYS, the 168 hours of the "Quote age" entry equal to
     config's PAIR_FEATURE_MAX_CARRY_HOURS, and the 14 days of the "14-day
     settlement rule" and "Walk-forward testing" entries equal to config's
-    MODEL_LABEL_SETTLE_DAYS. The "Rebalance" entry names
+    MODEL_LABEL_SETTLE_DAYS. The "Single-contract model", "At the 99.9% cap"
+    and "Held-back events" entries, the cap's in its name too, type the cap,
+    the floor and the tenth of a point of config's MODEL_PROBABILITY_BOUNDS,
+    the fifth of MODEL_VALIDATION_SHARE and the 30 groups of
+    MODEL_MIN_VALIDATION_EVENTS, held equal the same way. The "Rebalance" entry names
     the menu its wait is picked on, never a number of days. The terms tagged
     for the Pairs page alone describe the pair database's columns as
     pair_features.COLUMN_MEANINGS words them. The terms the Models page shares
@@ -218,18 +222,24 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Yes: the backtest replays a trained model, buying, adding to and selling "
      "down each time-series pair at the model's forecast that it pays, in place of "
      "k. While Yes, spread band 0-1, tier floors off, Skip if closing within off "
-     "and no selling are held, as model mode always trades, and so are the "
+     "and no selling are held, as model mode trades with Model rules at All "
+     "pairs, and so are the "
      "minimum price movement and the wait after a trade you saved; the size cap, "
      "Rebalance, Rebalance until and the exclusions stay yours to pick. Live runs "
-     "do not trade in model mode yet.",
+     "trade this way too, once a model is saved on the Trading tab.",
      "Shows how a model's own forecasts would have traded, beside the one-k "
      "scenarios.",
      _BACKTEST),
     ("Model",
-     "Which trained model Model based trading replays: Logit, Random forest, "
-     "XGBoost, Neural network, or the Equal average of all four when the "
-     "training run made one. Each was trained month by month, only on pairs "
-     "settled before the month it forecasts; the Models tab compares them.",
+     "Which trained model Model based trading replays, from those the training run "
+     "made. Logit, Random forest, XGBoost and Neural network are pair models: each "
+     "forecasts the chance that a whole pair pays. The Equal average is the average "
+     "of those four. Logit (single), Random forest (single), XGBoost (single) and "
+     "Neural network (single) are single-contract models: each forecasts the chance "
+     "that one contract settles YES, and the pair's chance is worked out from its "
+     "forecasts for both contracts. Each model was trained month by month, only on "
+     "pairs, or for a single-contract model on contracts, settled before the month "
+     "it forecasts; the Models tab compares them.",
      "Lets you compare the models' trading under the same settings.",
      _BACKTEST),
     ("Per-category k",
@@ -459,7 +469,10 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("Event",
      "A group of Kalshi events that pairs join together: pairs that share an event "
      "on either contract fall in one group, and the pairs of a group resolve "
-     "together, because one outcome decides them all.",
+     "together, because one outcome decides them all. The single-contract table "
+     "groups single contracts instead: events are also joined when they ask one "
+     "question and either have the same deadline or were planned to be open together "
+     "long enough that one outcome can settle both.",
      "Pairs on one event are not separate pieces of evidence, so the number of "
      "events, not of rows or pairs, is how many separate outcomes a figure rests "
      "on.",
@@ -474,14 +487,18 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Every column trades, and is scored on, only the pairs whose later deadline "
      "plus 14 days falls on or before the last day of data. A YES settles at once "
      "but a NO only after its deadline, so without the rule the newest months "
-     "would hold mostly the pairs whose event happened early.",
+     "would hold mostly the pairs whose event happened early. The single-contract "
+     "table goes by each contract's own deadline in the same way.",
      "Keeps the newest months from looking better or worse than they are: pairs "
      "still waiting to settle are set aside, not guessed.",
      _MODELS),
     ("Walk-forward testing",
      "Each tested month is scored with a model trained only on pairs whose later "
      "deadline passed at least 14 days before that month began, with both "
-     "contracts settled, so a model never learned from an hour it is scored on.",
+     "contracts settled, so a model never learned from an hour it is scored on. "
+     "Where settings are picked, they are picked inside each month's past too. A "
+     "single-contract model learns by the same rule from contracts, each by its own "
+     "deadline.",
      "The honest test of a forecast on history: a model trained on later data "
      "would look better than it could have been at the time.",
      _MODELS),
@@ -505,8 +522,10 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "buy at any hour.",
      _MODELS),
     ("Weight (input column)",
-     "An input column's share of everything a model leaned on. How it is measured "
-     "depends on the kind of model, so compare weights within one model.",
+     "An input column's share of everything the model itself leaned on. A price its "
+     "forecast starts from is not counted, though Avg. effect and the dots include it. "
+     "How a weight is measured depends on the kind of model, so compare weights within "
+     "one model.",
      "Shows which facts about a pair a model uses most.",
      _MODELS),
     ("Standard deviation",
@@ -525,6 +544,31 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "first column times its own standard deviation.",
      "Columns seldom change alone, so this is closer to what a model says when that "
      "column is high.",
+     _MODELS),
+    ("Single-contract model",
+     "A model that forecasts one contract's chance of settling YES, learned from "
+     "settled contracts, in a pair or not. For a pair, its forecast is 1 − (B − A), "
+     "held between 0.1% and 99.9%, where A and B are its chances for the earlier and "
+     "the later contract. The bot only ever trades it as pairs.",
+     "It learns from far more settled contracts than a pair model learns from pairs; "
+     "whether that helps on pairs shows in the first table and in the comparison with "
+     "the Kalshi price.",
+     _MODELS),
+    ("At the 99.9% cap",
+     "Share of hours where the forecast is 99.9%, the highest chance a model may give. A "
+     "single-contract model gets there when its chance for the earlier contract is above "
+     "its chance for the later one, or no more than 0.1 points below it: 1 − (B − A) is "
+     "then 99.9% or more. Only hours at which the pair could be bought count.",
+     "For those models, a high share means the two answers are often the wrong way round "
+     "or almost the same.",
+     _MODELS),
+    ("Held-back events",
+     "The newest events of a month's past, kept out while each choice of a model's "
+     "settings is fitted so the choices can be scored on them: about the newest fifth of "
+     "what was known before the month, and at least 30 event groups. The model that is "
+     "then used learns from them too.",
+     "Settings are picked on events the model had not learned from, never on a tested "
+     "month.",
      _MODELS),
     ("SHAP value (push)",
      "How many points one input column added to, or took from, one forecast. For one "

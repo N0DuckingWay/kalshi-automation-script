@@ -212,6 +212,7 @@ Most eligible markets share their question with no other market, so they can for
 - **Hashing is safe here.** Equal keys always have equal hashes. Two different keys with one hash can only keep an extra market, which the exact grouping then drops.
 - **The two reads must see the same list,** since markets are chosen by position. A different count, order, ticker or grouping field raises `RuntimeError`.
 - **`Groupable subset: materializing N of M eligible markets`** is the log line.
+- **The pair database holds every eligible market instead.** It stores the contracts that share their question with no other too, so its second read hands each eligible market on (`on_eligible`), with its group key worked out again. They were 19,268 in December 2026, few enough to hold. The markets kept for pairing are the same either way.
 
 ## Today's settled markets: the open-day file
 
@@ -284,12 +285,12 @@ Kalshi also serves one price a minute (`period_interval=1`), on both endpoints a
 - **A record exists only for a minute in which something changed,** about 9 for each hour that has an hourly record. Never read a missing minute as a missing price.
 - **They have a folder of their own,** `backtest_cache/candlesticks_1m_v1/`, one file per market with six fields a record (`config.MINUTE_CANDLE_CACHE_FIELDS_VERSION`). No hourly file is read or changed.
 - **The download follows the hourly one** (`backtester._fill_minute_candles`), for every market that got hourly prices and over its whole life. A market is saved whole or not at all, and each that failed gets one more try. A stopped run carries on where it left off.
-- **It is a large first download:** about 43,000 requests, since a market open for a year takes about 106. Later runs ask only for new markets.
+- **It is a very large first download:** about 287,000 requests, since a market open for a year takes about 106. About 43,000 of them are for the contracts in pairs, which come first. At the 19 requests a second a run has logged, that is 4 to 5 hours; allow 4 to 8 (an estimate), and a few GB of disk. Later runs ask only for new markets.
 - **Live selling and trimming never ask for them.** They read hourly prices only.
 
 ### When a saved candle file is reused
 
-- **`--no-cache` reads no saved candle file.** It downloads the candles of every market in a pair again, for the backtest and for the pair database (its one-minute prices too), and saves them for the next run.
+- **`--no-cache` reads no saved candle file.** It downloads again the candles of every market in a pair for the backtest, and of every contract, in a pair or not, for the pair database (its one-minute prices too), and saves them for the next run.
 - **Its window must cover the request,** and its candle length and `config.CANDLESTICK_CACHE_FIELDS_VERSION` must match. Otherwise it is fetched again.
 - **An unreadable file is fetched again.** An empty one is trusted for 24 hours.
 - **A request starts at the market's own opening hour** when that is later than the start date (`backtester._candle_window_open`), so different start dates can share a file.

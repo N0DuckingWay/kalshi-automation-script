@@ -55,10 +55,10 @@ Notes:
     Saved defaults in model mode are traded too: every scheduled run sizes,
     adds to and trims each pair at the pinned model's chance of paying. The
     daemon names the model on an INFO line at start, or logs an ERROR when
-    the pinned file cannot be used (config.check_model_pin), since every
-    run then exits 2 before any request. To
-    change the run times, edit config.SCHEDULER_RUN_TIMES. The backtest does
-    not follow them: it enters trades once a week, at config.SCHEDULED_RUN.
+    the pinned file fails config.check_model_pin, since every run then exits
+    2 before any request. To change the run times, edit
+    config.SCHEDULER_RUN_TIMES. The backtest does not follow them: it enters
+    trades once a week, at config.SCHEDULED_RUN.
 
     Host clock: `schedule` fires on the computer's local clock and must stay
     that way, never `.at(time, tz)` (see _daily_jobs). At startup
@@ -1913,13 +1913,15 @@ def _check_live_defaults() -> None:
 
     Saved defaults in model mode (a pinned model file in place of k) are
     traded by every scheduled run, with real money: when the pinned file
-    cannot be used (config.check_model_pin: missing, changed, not in the
-    models folder's list, or trained under other library versions), every
-    run exits 2 before any request, and an ERROR names the problem and its
-    fix (train the models again and save the defaults again with the new
-    file on the Trading tab, or turn model-based trading off there);
-    otherwise an INFO line names the model the runs will trade with.
-    Nothing is logged when usable defaults out of model mode are saved.
+    fails config.check_model_pin (missing, changed, not in the models
+    folder's list, or trained under other library versions), every run
+    exits 2 before any request, and an ERROR names the problem and its fix
+    (train the models again and save the defaults again with the new file
+    on the Trading tab, or turn model-based trading off there); otherwise an
+    INFO line names the model the runs will trade with. That check never
+    loads the model, so one trained on a pair database of another format
+    passes it, and only the runs say so, when they refuse it. Nothing is
+    logged when usable defaults out of model mode are saved.
 
     Returns:
         None
@@ -1951,7 +1953,7 @@ def _check_live_defaults() -> None:
         # The pinned model file first: a run in model mode loads it and exits
         # 2 when it cannot be used, so its fix is named on its own
         try:
-            # config's one check of a pinned model file: None when it can be used
+            # config's one check of a pinned model file: None when the file passes it
             problem = check_model_pin(saved.model)
         except Exception as exc:     # anything unexpected while reading the models folder
             # The daemon must still register its run jobs, so the check's own

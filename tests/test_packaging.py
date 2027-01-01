@@ -78,7 +78,7 @@ class TestModelLibraries:
     def test_scikit_learn_and_xgboost_for_each_platform(self):
         dependencies = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))["project"][
             "dependencies"]
-        assert "scikit-learn>=1.6" in dependencies
+        assert "scikit-learn>=1.7" in dependencies
         assert "xgboost>=2.1; sys_platform != 'linux'" in dependencies
         assert "xgboost-cpu>=2.1; sys_platform == 'linux'" in dependencies
         # One XGBoost package on each platform, never both

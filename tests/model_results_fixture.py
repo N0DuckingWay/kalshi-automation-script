@@ -5,7 +5,7 @@ Last edited by: Claude
 
 Purpose:
     Builds the test models' results: a small, made-up but realistic
-    backtester.ModelResults (the four models' and the saved live settings'
+    backtester.ModelResults (the models' and the saved live settings'
     results, laid out for the dashboard's Models tab: ModelView and
     ModelResults in kalshi_betting/backtester.py), so a test, or a page
     drawn from that layout, can read one without training a model.
@@ -22,8 +22,9 @@ Purpose:
         "monday", the Monday 9am Pacific checkpoint hour): eight views. With
         "band", "category_k" and "my_rules" each month has a third,
         "my_rules" (the "all" hours the saved rules allow): twelve.
-      - Columns: Logit, Random forest, XGBoost and Neural network (the
-        trained kinds, all four by default), then the saved settings'
+      - Columns: the trained kinds (the four pair ones by default: Logit,
+        Random forest, XGBoost and Neural network; a trained single-contract
+        kind has a column too), then the saved settings'
         column. `saved` picks the saved settings: "band" (the default:
         "Band 20–80% · k 0.75", the spread band 20% to 80% with tier floors
         off and k 0.75), "category_k" ("Per-category k"), "model" (model
@@ -65,6 +66,20 @@ Purpose:
         recall of 0; December's "monday" view counts no rows (its pairs
         were open only from 1 to 3 December, which holds no Monday), so
         every figure there is None.
+      - For each single-contract kind trained (none by default), how often
+        its chance for a pair is the most a forecast may be and what it would
+        stake there, in each view, month and band of mid spread. No December
+        hour is there, and Neural network (single) would stake nothing in
+        December. Those kinds also have one more table for each view
+        (contract_views): their scores, and those of Kalshi's price, on one
+        contract at a time. Such a kind's scores, trades and checks are not
+        those of the pair kind whose settings it uses, a month's cap figures
+        are not its views', and a column's scores on single contracts are
+        not its scores on pairs, so a test sees when a page shows one in
+        place of another.
+      - The settings picked for each kind's models (picked), the average's
+        aside: one entry for each tested month, then the final model's. A
+        kind with no settings to pick says so in each.
       - The hourly first-buy check, calibration (ten tenths), the 20
         heaviest input columns (named from pair_features' columns and the
         test pair database's one-hot columns), history (one entry per
@@ -95,7 +110,8 @@ Purpose:
 
 Dependencies:
     Imports kalshi_betting.backtester (BacktestTrade, SweepPoint,
-    ModelView, ModelResults and _build_equity_curve, the one definition of
+    ModelView, ContractView, ModelPick, ModelResults and
+    _build_equity_curve, the one definition of
     a daily equity curve), config (the model constants, the run's own
     settings, the fee, a pair's mid spread and the payout per contract),
     pair_features (the
@@ -120,6 +136,7 @@ Notes:
     buy it.
 """
 import hashlib
+import itertools
 import math
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -276,14 +293,19 @@ BETS = (
 # trades the rest at (contracts = round(Bet.contracts x size)); "saved" is
 # the saved settings' own column, which skips the two pairs under its band
 COLUMN_SKIPS = {"logit": {2, 7}, "random_forest": {4, 10}, "xgboost": {1, 8},
-                "neural_network": {5, 9, 11}, "saved": {0, 6}, "equal_average": {4, 10}}
+                "neural_network": {5, 9, 11}, "saved": {0, 6}, "equal_average": {4, 10},
+                "contract_logit": {2, 7, 9}, "contract_random_forest": {4},
+                "contract_xgboost": {1, 4, 8}, "contract_neural_network": {5, 11}}
 COLUMN_SIZES = {"logit": 1.0, "random_forest": 1.3, "xgboost": 1.6, "neural_network": 0.7,
-                "saved": 1.0, "equal_average": 1.1}
+                "saved": 1.0, "equal_average": 1.1, "contract_logit": 0.9,
+                "contract_random_forest": 1.2, "contract_xgboost": 1.5,
+                "contract_neural_network": 0.8}
 # Each model column's made-up forecast of a pair: the pair's cost (A's YES
 # ask plus B's NO ask) plus this edge, in dollars, which beats the cost plus
 # the fee per pair of every bet, so the model would buy each one
 MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_network": 0.045,
-               "equal_average": 0.05}
+               "equal_average": 0.05, "contract_logit": 0.042, "contract_random_forest": 0.052,
+               "contract_xgboost": 0.062, "contract_neural_network": 0.047}
 # The per-category k column's k for each category
 CATEGORY_KS = {"Crypto": 0.8, "Economics": 0.7, "Politics": 0.75, "Sports": 0.75,
                "Science and Technology": 0.7, "Companies": 0.7, "Climate and Weather": 0.8}
@@ -348,7 +370,7 @@ def forecast(bet: Bet, kind: str) -> float:
 
     Args:
         bet (Bet): The pair.
-        kind (str): The model kind (a key of MODEL_EDGES).
+        kind (str): The model kind.
 
     Returns:
         float: The chance the pair pays, from 0 to 1, rounded to 4 decimals.
@@ -503,7 +525,7 @@ def _rules_replays(trained: tuple[str, ...], saved: str | None, kept: dict
     Build every trained kind's replay under the saved settings' own rules, or say why there is none.
 
     Args:
-        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
         saved (str | None): The saved choice.
         kept (dict): The kept settings.
 
@@ -581,7 +603,7 @@ def _cap_replays(trained: tuple[str, ...], kept: dict
     Build every trained kind's Backtest tab model replays, at each cap and rebalancing choice.
 
     Args:
-        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
         kept (dict): The kept settings.
 
     Returns:
@@ -629,16 +651,17 @@ def _clipped(value: float, least: float, most: float) -> float:
 
 
 # Each forecast row's figure for each column at the September "all" view
-# (Logit, Random forest, XGBoost, Neural network, the saved settings), how
-# much it moves per later month, and the half-width of its 90% range
+# (Logit, Random forest, XGBoost, Neural network, the saved settings, then the
+# four single-contract kinds in the first four's order), how much it moves per
+# later month, and the half-width of its 90% range
 _METRIC_BASES = {
-    "accuracy_ratio": ((0.24, 0.31, 0.35, 0.28, 0.12), -0.03, 0.09),
-    "precision": ((0.84, 0.86, 0.87, 0.85, 0.81), -0.01, 0.04),
-    "recall": ((0.62, 0.55, 0.58, 0.49, 0.71), -0.02, 0.06),
-    "f1": ((0.713, 0.671, 0.696, 0.622, 0.757), -0.02, 0.05),
-    "f0_5": ((0.784, 0.773, 0.791, 0.743, 0.788), -0.02, 0.05),
-    "brier_score": ((0.168, 0.159, 0.155, 0.163, 0.181), 0.004, 0.02),
-    "log_loss": ((0.512, 0.489, 0.481, 0.503, 0.547), 0.01, 0.05),
+    "accuracy_ratio": ((0.24, 0.31, 0.35, 0.28, 0.12, 0.27, 0.33, 0.38, 0.22), -0.03, 0.09),
+    "precision": ((0.84, 0.86, 0.87, 0.85, 0.81, 0.83, 0.88, 0.89, 0.82), -0.01, 0.04),
+    "recall": ((0.62, 0.55, 0.58, 0.49, 0.71, 0.66, 0.51, 0.6, 0.47), -0.02, 0.06),
+    "f1": ((0.713, 0.671, 0.696, 0.622, 0.757, 0.735, 0.646, 0.717, 0.598), -0.02, 0.05),
+    "f0_5": ((0.784, 0.773, 0.791, 0.743, 0.788, 0.789, 0.769, 0.812, 0.714), -0.02, 0.05),
+    "brier_score": ((0.168, 0.159, 0.155, 0.163, 0.181, 0.165, 0.157, 0.152, 0.17), 0.004, 0.02),
+    "log_loss": ((0.512, 0.489, 0.481, 0.503, 0.547, 0.506, 0.485, 0.474, 0.519), 0.01, 0.05),
 }
 # Each row's bounds where they are not 0 to 1
 _METRIC_LIMITS = {"accuracy_ratio": (-1.0, 1.0), "log_loss": (0.0, math.inf)}
@@ -651,8 +674,8 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
 
     Args:
         columns (tuple[str, ...]): The view's columns.
-        slots (tuple[int, ...]): Each column's place in _METRIC_BASES (0 to
-            3 for the four kinds, 4 for the saved settings).
+        slots (tuple[int, ...]): Each column's place in _METRIC_BASES (a
+            kind's _slot, 4 for the saved settings).
         month (int): The From month's place in MONTHS (0 for September).
         row_set (str): The view's row set.
 
@@ -679,8 +702,8 @@ def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_s
                 bases, step, width = _METRIC_BASES[metric]
                 value = bases[slot] + step * month - (0.02 if monday else 0.0) - under_rules
                 width += 0.01 * month + (0.05 if monday else 0.0)
-            if december and slot == 3 and metric in ("precision", "recall", "f1", "f0_5"):
-                # Neural network would buy no hour of December: no precision, the rest 0
+            if december and slot in (3, 8) and metric in ("precision", "recall", "f1", "f0_5"):
+                # Neither neural network would buy an hour of December: no precision, the rest 0
                 value = None if metric == "precision" else 0.0
             if december:
                 # Six events: too few for a range
@@ -707,11 +730,14 @@ def _band_scores(trained: tuple[str, ...], saved_name: str | None
             bands whose hours add up to the first "all" view's 45,880. The
             last has six events, too few for a range.
     """
-    # Made anew for each band, so a test can change one band alone
+    # Made anew for each band, so a test can change one band alone. Each reads one month's
+    # figures: the last band December's
+    months = {band: _month_scores(trained, saved_name)[MONTHS[3 if band == 9 else band % 3]]
+              for band in range(10)}
     return {band: backtester.ModelPartScores(
         rows=1_000 * (band + 1) if band < 9 else 880, events=60 - 6 * band,
-        metrics=_month_scores(trained, saved_name)[MONTHS[3 if band == 9 else band % 3]].metrics)
-        for band in range(10)}
+        metrics=scores.metrics, at_cap=scores.at_cap, cap_size=scores.cap_size)
+        for band, scores in months.items()}
 
 
 def _month_scores(trained: tuple[str, ...], saved_name: str | None
@@ -737,11 +763,54 @@ def _month_scores(trained: tuple[str, ...], saved_name: str | None
             metrics["precision"][columns[-1]] = (None, None, None)
             for metric in ("recall", "f1", "f0_5"):
                 metrics[metric][columns[-1]] = (0.0, 0.0, 0.0)
+        rows = (10_440, 14_465, 20_563, 412)[month]
+        at_cap, cap_size, _ = _cap_figures(trained, month, rows, 3)
         # The layout's own record of one month's scores
         scores[start] = backtester.ModelPartScores(
-            rows=(10_440, 14_465, 20_563, 412)[month], events=(96, 88, 101, 6)[month],
-            metrics=metrics)
+            rows=rows, events=(96, 88, 101, 6)[month], metrics=metrics, at_cap=at_cap,
+            cap_size=cap_size)
     return scores
+
+
+# For each single-contract kind: the share of September's "all" hours at which its chance for
+# the pair is the most a forecast may be, the average stake there, and that stake's share of
+# all it would stake
+_CAP_BASES = {"contract_logit": (0.021, 0.12, 0.34), "contract_random_forest": (0.018, 0.1, 0.27),
+              "contract_xgboost": (0.026, 0.14, 0.41),
+              "contract_neural_network": (0.012, 0.08, 0.22)}
+
+
+def _cap_figures(trained: tuple[str, ...], month: int, rows: int, part: int
+                 ) -> tuple[dict[str, float | None], ...]:
+    """
+    Make up how often each single-contract kind's chance is at its most, and the stake there.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds.
+        month (int): The From month's place in MONTHS (0 for September).
+        rows (int): How many hours count.
+        part (int): Which hours they are: 0 to 2 for the view of that row set
+            (in _ROWS' order), 3 for the month's own.
+
+    Returns:
+        tuple[dict[str, float | None], ...]: at_cap, cap_size and cap_stake
+            (ModelView's), each by the column's name; {} for each when no
+            single-contract kind was trained. All are None with no hours. In
+            December no hour is there, and Neural network (single) would
+            stake nothing at all.
+    """
+    figures = {}
+    for kind in filter(config.is_contract_kind, trained):
+        if not rows:
+            figures[config.MODEL_NAMES[kind]] = (None, None, None)
+        elif month == len(MONTHS) - 1:
+            figures[config.MODEL_NAMES[kind]] = (
+                0.0, None, None if kind == "contract_neural_network" else 0.0)
+        else:
+            # No two parts of one column have the same figure
+            figures[config.MODEL_NAMES[kind]] = tuple(
+                round(base + 0.004 * month + 0.001 * part, 4) for base in _CAP_BASES[kind])
+    return tuple({name: values[place] for name, values in figures.items()} for place in range(3))
 
 
 # Each view's rows and events, by From month: the "all" hours, the Monday 9am hours
@@ -762,7 +831,7 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
     Build every row set's view for each tested month, sharing each month's replays.
 
     Args:
-        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
         saved (str | None): The saved choice.
         saved_name (str | None): The saved settings' column name, when they have one.
         kept (dict): The kept settings.
@@ -778,8 +847,7 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
     keys = trained + (("saved",) if saved_name else ())
     columns = tuple(config.MODEL_NAMES[kind] for kind in trained) + (
         (saved_name,) if saved_name else ())
-    slots = tuple(_slot(kind) for kind in trained) + (
-        (len(config.MODEL_KINDS),) if saved_name else ())
+    slots = tuple(_slot(kind) for kind in trained) + ((4,) if saved_name else ())
     views = {}
     for month, start in enumerate(MONTHS):
         built = {column: _replay(key, start, kept, saved)
@@ -787,6 +855,8 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
         replays = {column: point for column, (point, _) in built.items()}
         excluded = {column: count for column, (_, count) in built.items()}
         for row_set in row_sets:
+            at_cap, cap_size, cap_stake = _cap_figures(
+                trained, month, _ROWS[row_set][month], list(_ROWS).index(row_set))
             # One view of the layout; each view has its own dicts, while the
             # row sets of a month hold the very same SweepPoints
             views[(start, row_set)] = backtester.ModelView(
@@ -795,23 +865,75 @@ def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
                 saved_trades_set_aside=(_SAVED_TRADES_SET_ASIDE[month] if saved_name
                                         else None),
                 columns=columns, metrics=_metrics(columns, slots, month, row_set),
-                replays=dict(replays), trades_excluded=dict(excluded), not_measured=())
+                replays=dict(replays), trades_excluded=dict(excluded), not_measured=(),
+                at_cap=at_cap, cap_size=cap_size, cap_stake=cap_stake)
     return views
+
+
+# The single-contract kinds' own table: each view's contract hours, the contracts they are
+# hours of and those contracts' events, by From month as in _ROWS
+_CONTRACT_ROWS = {"all": (61_300, 47_900, 28_450, 640), "monday": (502, 391, 226, 0),
+                  config.MODEL_ROW_SET_RULES: (24_180, 18_930, 10_760, 171)}
+_CONTRACTS = {"all": (1_480, 1_220, 810, 52), "monday": (311, 248, 152, 0),
+              config.MODEL_ROW_SET_RULES: (604, 493, 318, 21)}
+_CONTRACT_EVENTS = {"all": (356, 291, 204, 14), "monday": (118, 93, 60, 0),
+                    config.MODEL_ROW_SET_RULES: (131, 104, 70, 4)}
+# How far a column's score on one contract at a time is from its score on pairs
+_CONTRACT_MOVES = {"accuracy_ratio": 0.35, "brier_score": -0.045, "log_loss": -0.14}
+
+
+def _contract_views(trained: tuple[str, ...], views: dict
+                    ) -> dict[tuple[date, str], backtester.ContractView]:
+    """
+    Make up the single-contract kinds' own table for each view: how well each forecasts one contract.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_FILE_KINDS order.
+        views (dict): ModelResults.views.
+
+    Returns:
+        dict[tuple[date, str], backtester.ContractView]:
+            ModelResults.contract_views, in the views' order; {} when no
+            single-contract kind was trained.
+    """
+    singles = tuple(filter(config.is_contract_kind, trained))
+    if not singles:
+        return {}
+    columns = (*(config.MODEL_NAMES[kind] for kind in singles),
+               config.MODEL_YARDSTICK_NAMES["price"])
+    built = {}
+    for start, row_set in views:
+        month = MONTHS.index(start)
+        rows = _CONTRACT_ROWS[row_set][month]
+        scores = _metrics(columns, (*map(_slot, singles), 4), month, row_set)
+        # The layout's own record of one such table
+        built[(start, row_set)] = backtester.ContractView(
+            start=start, end=DATA_THROUGH, row_set=row_set, rows=rows,
+            contracts=_CONTRACTS[row_set][month], events=_CONTRACT_EVENTS[row_set][month],
+            share_yes=round(0.31 + 0.01 * month, 4) if rows else None, columns=columns,
+            metrics={name: {column: tuple(
+                None if figure is None else round(figure + _CONTRACT_MOVES[name], 4)
+                for figure in cell) for column, cell in scores[name].items()}
+                for name in config.MODEL_CONTRACT_METRICS})
+    return built
 
 
 def _slot(kind: str) -> int:
     """
-    Say which of the made-up lists of four figures a kind reads.
+    Number a kind, so that each has made-up figures of its own.
 
     Args:
         kind (str): One of config.MODEL_FILE_KINDS.
 
     Returns:
-        int: Its place in config.MODEL_KINDS; the average reads Random
-            forest's figures.
+        int: 0 to 3 for a pair kind, its place in config.MODEL_KINDS, and 5
+            more than the place of the kind whose settings it uses for a
+            single-contract one. The average has Random forest's, so it
+            reads that kind's figures; 4 is the saved settings' own.
     """
-    return config.MODEL_KINDS.index("random_forest" if kind == config.MODEL_AVERAGE_KIND
-                                    else kind)
+    place = config.MODEL_KINDS.index("random_forest" if kind == config.MODEL_AVERAGE_KIND
+                                     else config.model_family(kind))
+    return place + 5 if config.is_contract_kind(kind) else place
 
 
 def _entry_check(slot: int) -> dict:
@@ -819,21 +941,25 @@ def _entry_check(slot: int) -> dict:
     Make up one kind's hourly first-buy check.
 
     Args:
-        slot (int): The kind's place in config.MODEL_KINDS.
+        slot (int): The kind's number (_slot).
 
     Returns:
-        dict: ModelResults.entry_check[kind].
+        dict: ModelResults.entry_check[kind]. A single-contract kind would
+            buy 30 fewer pairs than the pair kind whose settings it uses in
+            each of the two parts, all of them pairs that paid.
     """
-    monday = {"pairs": 610, "events": 139, "bought": (402, 431, 447, 388)[slot],
-              "bought_events": (118, 123, 126, 115)[slot],
-              "paid": (331, 362, 379, 314)[slot],
-              "mean_p": (0.861, 0.874, 0.879, 0.856)[slot]}
-    short = {"pairs": 212, "events": 58, "bought": (131, 140, 152, 97)[slot],
-             "bought_events": (44, 47, 49, 36)[slot], "paid": (97, 108, 119, 70)[slot],
-             "mean_p": (0.843, 0.852, 0.861, 0.838)[slot]}
+    single, place = divmod(slot, 5)
+    monday = {"pairs": 610, "events": 139, "bought": (402, 431, 447, 388)[place] - 30 * single,
+              "bought_events": (118, 123, 126, 115)[place],
+              "paid": (331, 362, 379, 314)[place] - 30 * single,
+              "mean_p": (0.861, 0.874, 0.879, 0.856)[place] - 0.005 * single}
+    short = {"pairs": 212, "events": 58, "bought": (131, 140, 152, 97)[place] - 30 * single,
+             "bought_events": (44, 47, 49, 36)[place],
+             "paid": (97, 108, 119, 70)[place] - 30 * single,
+             "mean_p": (0.843, 0.852, 0.861, 0.838)[place] - 0.005 * single}
     bought = monday["bought"] + short["bought"]
     whole = {"pairs": 822, "events": 151, "bought": bought,
-             "bought_events": (127, 132, 135, 121)[slot],
+             "bought_events": (127, 132, 135, 121)[place],
              "paid": monday["paid"] + short["paid"],
              "mean_p": round((monday["mean_p"] * monday["bought"]
                               + short["mean_p"] * short["bought"]) / bought, 4)}
@@ -845,7 +971,7 @@ def _calibration(slot: int) -> tuple:
     Make up one kind's calibration: ten tenths, lowest forecast first.
 
     Args:
-        slot (int): The kind's place in config.MODEL_KINDS.
+        slot (int): The kind's number (_slot).
 
     Returns:
         tuple: ModelResults.calibration[kind].
@@ -886,16 +1012,18 @@ def _importance(slot: int) -> tuple:
     Make up one kind's 20 heaviest input columns, heaviest first.
 
     Args:
-        slot (int): The kind's place in config.MODEL_KINDS.
+        slot (int): The kind's number (_slot).
 
     Returns:
         tuple: ModelResults.importance[kind].
     """
     names = input_columns()
+    single, place = divmod(slot, 5)
     # Each kind ranks the columns its own way: the list turned by 3 places a kind
-    ranked = names[3 * slot:] + names[:3 * slot]
-    return tuple((name, round((0.10 + 0.01 * slot) * 0.86 ** place, 4))
-                 for place, name in enumerate(ranked))
+    turn = 3 * slot % len(names)
+    ranked = names[turn:] + names[:turn]
+    heaviest = 0.10 + 0.01 * place - 0.005 * single
+    return tuple((name, round(heaviest * 0.86 ** rank, 4)) for rank, name in enumerate(ranked))
 
 
 def _input_effects(slot: int) -> tuple:
@@ -903,7 +1031,7 @@ def _input_effects(slot: int) -> tuple:
     Make up what every input column does to one kind's forecast: its 20 heaviest and four lighter ones.
 
     Args:
-        slot (int): The kind's place in config.MODEL_KINDS.
+        slot (int): The kind's number (_slot).
 
     Returns:
         tuple: ModelResults.input_effects[kind]. The first 20 weights are
@@ -924,7 +1052,7 @@ def _shap(slot: int) -> tuple:
     Make up one kind's SHAP values: 12 hours in each of its 20 heaviest columns.
 
     Args:
-        slot (int): The kind's place in config.MODEL_KINDS.
+        slot (int): The kind's number (_slot).
 
     Returns:
         tuple: ModelResults.shap[kind]. The third hour has no value in any column.
@@ -939,7 +1067,7 @@ def _conditional_shap(slot: int) -> tuple:
     Make up one kind's conditional SHAP values: _shap's hours and columns, ranked the other way round.
 
     Args:
-        slot (int): The kind's place in config.MODEL_KINDS.
+        slot (int): The kind's number (_slot).
 
     Returns:
         tuple: ModelResults.conditional_shap[kind]. Its pushes are half _shap's.
@@ -955,7 +1083,7 @@ def _history(kind: str, slot: int) -> tuple:
 
     Args:
         kind (str): The kind.
-        slot (int): Its place in config.MODEL_KINDS.
+        slot (int): Its number (_slot).
 
     Returns:
         tuple: ModelResults.history[kind].
@@ -964,10 +1092,11 @@ def _history(kind: str, slot: int) -> tuple:
     training_pairs = (1_812, 1_955, 2_104, 2_236)
     training_events = (268, 287, 301, 318)
     calibration_events = (40, 43, 45, 48)
+    single, place = divmod(slot, 5)
     return tuple(
-        (start, round((0.27, 0.33, 0.36, 0.30)[slot] - 0.02 * month, 4),
-         round((0.165, 0.157, 0.152, 0.161)[slot] + 0.003 * month, 4), rows[month],
-         training_pairs[month], training_events[month], calibration_events[month],
+        (start, round((0.27, 0.33, 0.36, 0.30)[place] + 0.01 * single - 0.02 * month, 4),
+         round((0.165, 0.157, 0.152, 0.161)[place] - 0.002 * single + 0.003 * month, 4),
+         rows[month], training_pairs[month], training_events[month], calibration_events[month],
          not (kind == "neural_network" and month == 0))
         for month, start in enumerate(MONTHS))
 
@@ -981,7 +1110,7 @@ def _month_checks(kind: str, slot: int) -> tuple:
 
     Args:
         kind (str): The kind.
-        slot (int): Its place in config.MODEL_KINDS.
+        slot (int): Its number (_slot).
 
     Returns:
         tuple: ModelResults.month_checks[kind].
@@ -1004,6 +1133,38 @@ def _month_checks(kind: str, slot: int) -> tuple:
     return tuple(entries)
 
 
+def _picked(kind: str) -> tuple[backtester.ModelPick, ...]:
+    """
+    Make up which settings were picked for one kind's models: each tested month's, then the final one's.
+
+    Args:
+        kind (str): The kind; not the average, which picks nothing.
+
+    Returns:
+        tuple[backtester.ModelPick, ...]: ModelResults.picked[kind].
+    """
+    grid = config.MODEL_TUNING_GRIDS[config.model_family(kind)]
+    models = (*MONTHS, "final")
+    if not grid:
+        return tuple(backtester.ModelPick(
+            month=month, settings={}, score=None, events=0, worth=None, tried=0, near=0,
+            other=None, rule=None, why_not="it has no settings to pick") for month in models)
+    candidates = [dict(zip(grid, values, strict=True))
+                  for values in itertools.product(*grid.values())]
+    slot = _slot(kind)
+    picks = []
+    for number, month in enumerate(models):
+        # The first model's best stands alone, so the other rule picks the same settings
+        near = number % 3
+        picks.append(backtester.ModelPick(
+            month=month, settings=candidates[(slot + number) % len(candidates)],
+            score=round(0.531 + 0.004 * number + 0.003 * slot, 4), events=54 + 5 * number,
+            worth=round(31.5 + 3.2 * number, 1), tried=len(candidates), near=near,
+            other=candidates[(slot + number + near) % len(candidates)],
+            rule=config.MODEL_TUNING_RULE, why_not=None))
+    return tuple(picks)
+
+
 # Each forecast's made-up scores on the yardstick's purchases: the log loss,
 # the Brier score, the accuracy ratio and the average forecast less the share paid
 _YARDSTICK_BASES = {
@@ -1011,7 +1172,10 @@ _YARDSTICK_BASES = {
     "saved_k": (0.546, 0.184, 0.110, 0.048), "logit": (0.561, 0.189, 0.171, 0.012),
     "random_forest": (0.533, 0.179, 0.236, -0.008), "xgboost": (0.571, 0.193, 0.204, 0.027),
     "neural_network": (0.598, 0.201, 0.095, 0.061),
-    "equal_average": (0.540, 0.181, 0.198, 0.023)}
+    "equal_average": (0.540, 0.181, 0.198, 0.023), "contract_logit": (0.557, 0.187, 0.18, 0.018),
+    "contract_random_forest": (0.529, 0.177, 0.241, -0.003),
+    "contract_xgboost": (0.565, 0.191, 0.212, 0.031),
+    "contract_neural_network": (0.587, 0.198, 0.101, 0.054)}
 
 
 def _comparison(forecasts: tuple[str, ...], rows: int, events: int, left_out: int,
@@ -1115,7 +1279,9 @@ def model_results(*, saved: str | None = "band",
             rule) or None (nothing saved).
         trained (tuple[str, ...]): The kinds that were trained, any of
             config.MODEL_FILE_KINDS in any order; the rest of the four go to
-            not_trained with a reason. () trains nothing: no views and no
+            not_trained with a reason, and so do the rest of the
+            single-contract kinds when one of them is trained (a run lists
+            all of those or none). () trains nothing: no views and no
             tested month.
         cap_replays (bool): Whether the Backtest tab's model replays
             (cap_replays and held_rebalance) are filled: True (default)
@@ -1136,6 +1302,8 @@ def model_results(*, saved: str | None = "band",
     if unknown:
         raise ValueError(f"not model kinds: {unknown}")
     kinds = tuple(kind for kind in config.MODEL_FILE_KINDS if kind in trained)
+    asked = (*config.MODEL_KINDS, *(
+        config.MODEL_CONTRACT_KINDS if any(map(config.is_contract_kind, kinds)) else ()))
     saved_name = {"band": BAND_NAME, "category_k": CATEGORY_K_NAME}.get(saved)
     kept = _kept_settings(saved)
     views = _views(kinds, saved, saved_name, kept)
@@ -1170,11 +1338,14 @@ def model_results(*, saved: str | None = "band",
         final_models=tuple(_final_model(kind) for kind in kinds),
         not_trained={kind: (f"The {config.MODEL_NAMES[kind]} model was not trained: its "
                             f"library could not be loaded.")
-                     for kind in config.MODEL_KINDS if kind not in kinds},
+                     for kind in asked if kind not in kinds},
         cap_replays=_cap_replays(kinds, kept) if filled else None,
         held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
                         else None),
         yardstick=_yardstick(kinds, saved) if kinds else None,
         month_checks={kind: _month_checks(kind, slot[kind]) for kind in kinds},
         month_scores=_month_scores(kinds, saved_name) if kinds else {},
-        band_scores=_band_scores(kinds, saved_name) if kinds else {})
+        band_scores=_band_scores(kinds, saved_name) if kinds else {},
+        contract_views=_contract_views(kinds, views),
+        # The average picks no settings of its own
+        picked={kind: _picked(kind) for kind in kinds if kind != config.MODEL_AVERAGE_KIND})

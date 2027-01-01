@@ -839,7 +839,7 @@ def make_model_pin(kind: str = "xgboost", prefix: str = "1a2b3c4d") -> config.Mo
     The pin names no real file, and no test reads the file a pin names.
 
     Args:
-        kind (str): One of config.MODEL_KINDS.
+        kind (str): One of config.MODEL_FILE_KINDS.
         prefix (str): The first 8 hex digits of the fingerprint, which the
             file's name carries; the other 56 are all "e".
 

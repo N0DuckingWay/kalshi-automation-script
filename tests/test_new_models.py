@@ -8,12 +8,15 @@ Purpose:
     backtest up to date after only the forecasting models changed.
 
 Dependencies:
-    Imports kalshi_betting.new_models and the modules it uses, and
-    tests/new_models_fixture.py (one small full backtest, with all its files).
+    Imports kalshi_betting.new_models and the modules it uses,
+    tests/new_models_fixture.py (one small full backtest, with all its files)
+    and tests/test_contract_models.py (the single contracts added to its pair
+    database for the tests of the single-contract models).
 
 Notes:
-    The small full backtest is run once for the module; each test works on a
-    copy of its folder. No test makes a request.
+    The small full backtest is run once for the module, and once more with the
+    single-contract models for their own class; each test works on a copy of
+    its folder. No test makes a request.
 """
 import ast
 import base64
@@ -36,6 +39,7 @@ from kalshi_betting import new_models as nm
 from kalshi_betting.treasury import SOURCE_UNAVAILABLE
 from tests import new_models_fixture as fixture
 from tests.conftest import apply_pre_toggle_defaults
+from tests.test_contract_models import _write_single_contracts
 
 _HERE = Path(backtest.__file__).parent
 _files, _give, _whole_run = fixture.files_of, fixture.give, fixture.whole_run
@@ -135,20 +139,21 @@ def _with_switches(source: str, *names: str) -> str:
 
 
 def _with_kind(source: str, kind: str) -> str:
-    """config.py's text with a made-up kind of model added."""
-    for old, new in (
-            ('MODEL_KINDS: tuple[str, ...] = (', f'MODEL_KINDS: tuple[str, ...] = ("{kind}", '),
-            ('MODEL_NAMES: dict[str, str] = {\n',
-             f'MODEL_NAMES: dict[str, str] = {{\n    "{kind}": "Made up",\n')):
-        assert source.count(old) == 1
-        source = source.replace(old, new)
+    """config.py's text with a made-up kind added: of single contracts when named as they are."""
+    lists = [('MODEL_KINDS: tuple[str, ...] = (', f'"{kind}", ')]
+    if kind.startswith("contract_"):
+        lists = [('MODEL_CONTRACT_KINDS: tuple[str, ...] = (', f'"{kind}", '),
+                 ('MODEL_CONTRACT_BASE: dict[str, str] = {', f'"{kind}": "logit", ')]
+    for start, added in [*lists, ('MODEL_NAMES: dict[str, str] = {', f'"{kind}": "Made up", ')]:
+        assert source.count(start) == 1
+        source = source.replace(start, start + added)
     return source
 
 
 @pytest.mark.parametrize("kinds, switches", [
     ((), ("made_up",)), ((), ("made_up", "another")), (("made_up_kind",), ()),
-    (("made_up_kind",), ("made_up",))],
-    ids=["a switch", "two switches", "a kind", "a kind and a switch"])
+    (("made_up_kind",), ("made_up",)), (("contract_made_up",), ())],
+    ids=["a switch", "two switches", "a kind", "a kind and a switch", "a single-contract kind"])
 def test_added_names_are_recognised(kinds, switches):
     """Without the names added since, the check is the one from before, so the saved run stands."""
     before = fixture.config_source()
@@ -996,9 +1001,9 @@ def trained_with(tmp_path_factory, _small):
     return run
 
 
-def _checked_run(folder: Path, inputs: dict) -> nm.Checked:
-    """What the starting checks hand over for a run whose page was not built."""
-    _save(folder, inputs)
+def _checked_run(folder: Path, inputs: dict, parts: dict | None = None) -> nm.Checked:
+    """What the starting checks hand over for a run whose page was not built, saved as _save does."""
+    _save(folder, inputs, parts)
     saved = nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME)
     forecasts = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
     return nm.Checked(saved=saved, page=None, pairs=nm.find_pairs(saved), forecasts=forecasts,
@@ -1056,7 +1061,7 @@ def test_a_kind_added_since_gives_what_a_full_run_gives(full_run, folder, tmp_pa
                          built_at=model_lab.forecasts_belong_to(forecasts)[1])
     # One that does not train is named with the reason
     with monkeypatch.context() as patcher:
-        patcher.setattr(model_lab, "_fit", lambda *_, **__: (_ for _ in ()).throw(
+        patcher.setattr(model_lab, "_fit_picked", lambda *_, **__: (_ for _ in ()).throw(
             RuntimeError("no such library")))
         with pytest.raises(nm.Refused, match=f"{config.MODEL_NAMES[added]}.*no such library"):
             nm.train_again(checked)
@@ -1126,7 +1131,7 @@ def test_an_unchanged_model_that_comes_out_differently_stops_it(folder, monkeypa
     ids=["the same model", "an unchanged model", "a model it could not train"])
 def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other, untrained):
     """Its forecasts must never be published under the names of the models trained here."""
-    real = model_lab._fit
+    real = model_lab._fit_picked
 
     def fit(kind, *args, **kwargs):
         """Train a model, unless it is the one the other training cannot."""
@@ -1140,7 +1145,7 @@ def test_another_training_during_the_replay_stops_it(folder, monkeypatch, other,
     with monkeypatch.context() as patcher:
         # python3 -m kalshi_betting.model_lab, after its settings were changed once more
         patcher.setattr(config, "MODEL_PARAMS", {**config.MODEL_PARAMS, **other})
-        patcher.setattr(model_lab, "_fit", fit)
+        patcher.setattr(model_lab, "_fit_picked", fit)
         model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
                         log_file=config.MODEL_LAB_LOG_FILE)
     with pytest.raises(nm.Refused, match="trained again") as refused:
@@ -1197,7 +1202,7 @@ def test_a_pair_database_only_the_training_finds_damaged_asks_for_a_full_run(
 
 
 def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypatch):
-    real = model_lab._fit
+    real = model_lab._fit_picked
 
     def fit(kind, *args, **kwargs):
         """Fail for one kind."""
@@ -1206,7 +1211,7 @@ def test_a_model_that_no_longer_trains_is_named_with_its_reason(folder, monkeypa
         return real(kind, *args, **kwargs)
 
     _give(monkeypatch, "xgboost")
-    monkeypatch.setattr(model_lab, "_fit", fit)
+    monkeypatch.setattr(model_lab, "_fit_picked", fit)
     refused = _refused_after_training(folder)
     assert "XGBoost" in str(refused) and "no such setting" in str(refused)
     assert ".." not in str(refused)
@@ -1340,3 +1345,179 @@ def test_kinds_are_named_in_a_sentence():
     assert backtest.join_names(["Logit", "XGBoost"]) == "Logit and XGBoost"
     assert backtest.join_names(["Logit", "XGBoost", "Neural network"]) == (
         "Logit, XGBoost and Neural network")
+
+
+# ── A run that trained the single-contract models too ─────────────────────────
+
+_SINGLES = tuple(config.MODEL_CONTRACT_BASE)
+# All eight kinds of model, with settings to pick from for the two logits. The fewest
+# contracts to learn from is one the first tested month has
+_ALL_EIGHT = {
+    "MODEL_CONTRACT_KINDS": _SINGLES, "MODEL_PRICE_START": True,
+    "MODEL_CALIBRATION": "all_events", "MODEL_MIN_TRAIN_CONTRACTS": 60,
+    "MODEL_MIN_VALIDATION_EVENTS": 3, "MODEL_TUNING_FOLDS": 2,
+    "MODEL_TEST_SAMPLE_CONTRACT_ROWS": 400,
+    "MODEL_TUNING_GRIDS": {**fixture.SMALL["MODEL_TUNING_GRIDS"], "logit": {"C": (0.01, 1.0)}}}
+
+
+def _with(models: backtester.ModelResults, table: str, key, **changes) -> backtester.ModelResults:
+    """Results with some fields of one entry of one of their tables changed."""
+    entries = getattr(models, table)
+    return replace(models, **{table: {**entries, key: replace(entries[key], **changes)}})
+
+
+def _figure(table: str, key, name: str, column: str = "Logit (single)"):
+    """A change to one of an entry's figures: a single-contract model's own, or the entry's count."""
+    def change(models: backtester.ModelResults) -> backtester.ModelResults:
+        """The results with it changed."""
+        was = getattr(getattr(models, table)[key], name)
+        # Neither a share nor a count of anything here is 2
+        return _with(models, table, key, **{name: {**was, column: 2.0} if isinstance(was, dict)
+                                            else 2})
+    return change
+
+
+def _contract_score(column: str):
+    """A change to one of a column's scores in a view's table of single contracts."""
+    def change(models: backtester.ModelResults) -> backtester.ModelResults:
+        """The results with it changed."""
+        key = (fixture.START, "all")
+        metrics = models.contract_views[key].metrics
+        return _with(models, "contract_views", key, metrics={
+            **metrics, "log_loss": {**metrics["log_loss"], column: (2.0, 2.0, 2.0)}})
+    return change
+
+
+def _no_picks(kind: str):
+    """A change that loses what was picked for a kind's models."""
+    return lambda models: replace(models, picked={**models.picked, kind: ()})
+
+
+class TestSingleContractKinds:
+    """The same steps for a run that also trained the four models of single contracts: the first
+    check passes whichever sort of model it works out again, what the saved run holds of them is
+    compared when that is one of them, and they can be added to a run that has none."""
+
+    @pytest.fixture(scope="class", autouse=True)
+    def _all_eight(self, _small):
+        """The settings above, for every test of the class."""
+        with pytest.MonkeyPatch.context() as patcher:
+            for name, value in _ALL_EIGHT.items():
+                patcher.setattr(config, name, value)
+            yield
+
+    @pytest.fixture(scope="class")
+    def full_run(self, tmp_path_factory, _all_eight):
+        """One small full backtest with all eight kinds, and all its files, for folder to copy."""
+        return fixture.made_run(tmp_path_factory.mktemp("all_eight"), _write_single_contracts)
+
+    def test_the_saved_file_gives_every_result_back(self, full_run, folder):
+        models = full_run.inputs["sweep"].models
+        assert [kind for kind, *_ in models.final_models] == [*config.MODEL_KINDS, *_SINGLES]
+        assert backtester.model_results_problems(models) == []
+        assert models.contract_views.keys() == models.views.keys()
+        read = nm.load_saved_run(folder / config.BACKTEST_SWEEP_FILENAME).models
+        assert read is not models and nm.first_difference(models, read, "models") is None
+
+    @pytest.mark.parametrize("kind", ["logit", "contract_logit"])
+    def test_the_first_check_passes_for_either_sort_of_model(self, full_run, folder, monkeypatch,
+                                                             kind):
+        picked = full_run.inputs["sweep"].models.picked
+        # Else what was picked would be compared only where nothing was
+        assert all(any(pick.settings for pick in picked[one])
+                   for one in ("logit", "contract_logit"))
+        real, read = model_lab.run_from_file, []
+
+        def reading(forecasts, kinds, **given):
+            """Read the saved training run back, and keep which kinds of it were asked for."""
+            read.append(kinds)
+            return real(forecasts, kinds, **given)
+
+        monkeypatch.setattr(model_lab, "run_from_file", reading)
+        monkeypatch.setattr(nm, "kind_to_check", lambda _saved: kind)
+        assert _checks(folder).saved.since == nm.CodeSince()
+        assert read == [(kind,)]
+
+    @pytest.mark.parametrize("change, found_for", [
+        *((_figure("views", (fixture.START, "all"), name), ("contract_logit",))
+          for name in ("at_cap", "cap_size", "cap_stake")),
+        *((_figure(table, key, name), ("contract_logit",))
+          for table, key in (("month_scores", fixture.START), ("band_scores", 1))
+          for name in ("at_cap", "cap_size")),
+        *((_figure("contract_views", (fixture.START, "all"), name), _SINGLES)
+          for name in ("rows", "contracts", "events", "share_yes")),
+        (_contract_score("Logit (single)"), ("contract_logit",)),
+        (_contract_score("Kalshi's price"), _SINGLES),
+        (_no_picks("logit"), ("logit",)), (_no_picks("contract_logit"), ("contract_logit",))],
+        ids=["a view's hours at the most", "the stake there", "its share of all stakes",
+             "a month's hours at the most", "the stake there in a month",
+             "a band's hours at the most", "the stake there in a band", "contract hours",
+             "contracts", "their events", "the share that settled YES", "a score of a contract",
+             "the price's score of a contract", "a pair model's picks",
+             "a single-contract model's picks"])
+    def test_one_changed_figure_is_found_for_the_models_it_is_about(self, full_run, change,
+                                                                    found_for):
+        models = full_run.inputs["sweep"].models
+        changed = change(models)
+        assert tuple(kind for kind, *_ in models.final_models
+                     if nm.results_difference(models, changed, (kind,))) == found_for
+
+    def test_another_number_of_contract_hours_is_put_down_to_its_setting(self, full_run):
+        models = full_run.inputs["sweep"].models
+        changed = _figure("contract_views", (fixture.START, "all"), "rows")(models)
+        where = nm.results_difference(models, changed, ("contract_logit",))
+        assert str(nm._not_the_saved_results(where, "They differ.")).startswith(
+            "How many contract hours the single-contract scores count came out differently than in "
+            "the saved backtest. That happens when MODEL_TEST_SAMPLE_CONTRACT_ROWS was changed")
+
+    @pytest.mark.parametrize("name, value", [
+        ("MODEL_ROW_WEIGHTS", "pair_planned"), ("MODEL_SIZED_TO_EVENTS", True)])
+    def test_a_setting_they_do_not_train_under_is_refused_before_any_training(
+            self, folder, monkeypatch, name, value):
+        monkeypatch.setattr(config, name, value)
+        # These are the checks that come before any training
+        refused = _refusal(folder)
+        assert name in str(refused) and "Logit (single)" in str(refused)
+        assert refused.fix == nm.FIX_FULL_RUN
+
+    def test_the_four_added_since_give_what_a_full_run_gives(self, full_run, folder, monkeypatch):
+        """The saved run was made before any of them existed."""
+        with monkeypatch.context() as patcher:
+            for kind in _SINGLES:
+                fixture.without_kind(patcher, kind)
+            # The pair models are the ones trained already
+            trained = model_lab.train(config.PAIR_DATA_FILE, config.MODELS_DIR,
+                                      log_file=config.MODEL_LAB_LOG_FILE)
+            inputs = fixture.simulate(full_run.live, trained, patcher)[0]
+        before = inputs["sweep"].models
+        assert [kind for kind, *_ in before.final_models] == list(config.MODEL_KINDS)
+        assert not set(_SINGLES) & set(before.not_trained) and before.contract_views == {}
+        checked = _checked_run(folder, inputs, fixture.check_before(kinds=_SINGLES))
+        assert checked.saved.since == nm.CodeSince(kinds=_SINGLES)
+        update = nm.bring_up_to_date(checked, nm.train_again(checked))
+        assert update.changed == _SINGLES
+        _same_but_for_files(full_run.inputs["sweep"].models, update.sweep.models)
+
+    def test_a_contract_s_hour_with_other_numbers_is_noticed(self, folder):
+        """The pair database went bad there, so a model that learned from it is no changed one."""
+        ours = folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME
+        newer = folder / "newer.sqlite"
+        shutil.copyfile(ours, newer)
+        first, last = ("WHERE (ticker, ts) = (SELECT ticker, ts FROM contract_test_rows "
+                       f"ORDER BY ticker {way}, ts {way} LIMIT 1)" for way in ("ASC", "DESC"))
+        # An hour only one of the two files has is no difference
+        _edit(newer, f"DELETE FROM contract_test_rows {first}")
+        assert not model_lab.same_hours_differ(ours, newer)
+        _edit(newer, f"UPDATE contract_test_rows SET row_digest = 'other' {last}")
+        assert model_lab.same_hours_differ(ours, newer)
+        with pytest.raises(nm.Refused, match="holds other numbers") as refused:
+            nm.check_same_numbers(ours, newer)
+        assert refused.value.pair_data
+
+    def test_the_page_s_model_menu_offers_them(self, full_run):
+        kinds = (*config.MODEL_KINDS, *_SINGLES)
+        page = nm.open_page(full_run.folder / config.DASHBOARD_FILENAME)
+        assert tuple(page.block["grid_model"]) == kinds
+        menu = re.search(r'<select id="flt-model" [^>]*title="[^"]*">(.*?)</select>', page.text)
+        assert re.findall('<option value="([^"]+)"[^>]*>([^<]+)</option>', menu.group(1)) == [
+            (kind, config.MODEL_NAMES[kind]) for kind in kinds]

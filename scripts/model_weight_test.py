@@ -44,6 +44,10 @@ Notes:
       carries on with the months it had not finished, and changing only how
       purchases are scored needs no new training.
     - The random forest decides; the other three models are only reported.
+    - Every choice's models have their settings picked as the bot's training
+      picks them (model_lab._fit, config.MODEL_TUNING_GRIDS), for each month,
+      choice and seed on its own, so a choice's figures include that picking.
+      The random forest has no settings to pick.
 """
 import argparse
 import contextlib
@@ -90,8 +94,8 @@ START_CASH = 10_000.0
 # A pair whose rows add up to more than this many votes is counted in the log:
 # it stayed open well past contract A's stated deadline
 MANY_VOTES = 1.5
-# How many months are trained at once. Each needs up to about 1.6 GB of memory
-# and 4 processor cores
+# How many months are trained at once. Each may need 2 GiB of memory or more
+# (an estimate) and 4 processor cores
 WORKERS = 2
 
 # ── The choices ───────────────────────────────────────────────────────────────
@@ -540,9 +544,11 @@ def training_line(month: date, choice: str, training: "model_lab._TrainingSet",
     Returns:
         str: One plain line: the rows learned from and calibrated on, c (what
             a row's weight is multiplied by to give its chance of being
-            kept), and the random forest's smallest leaf. For "pair_capped",
-            c is for the rows calibrated on alone, and the line gives the
-            chance each row learned from was kept with.
+            kept), and the random forest's smallest leaf. With every event
+            calibrating, it says so and in how many parts. For "pair_capped",
+            c is for the rows kept back to calibrate on alone ("no c" when
+            none is), and the line gives the chance each row learned from was
+            kept with.
     """
     if training.multiplier is None:
         c = f"no c (each row kept with a chance of {training.rate:.4f})"
@@ -555,11 +561,14 @@ def training_line(month: date, choice: str, training: "model_lab._TrainingSet",
         # The cap alone decides which rows it learns from
         learned += (f" (each kept with a chance of {settings.pair_row_cap} / its pair's planned "
                     "hours)")
-        c = f"{c} for those alone" if training.calibrated else "no c"
+        c = f"{c} for those alone" if training.held.any() else "no c"
     leaf = training.leaf_size or settings.params[DECIDER]["min_samples_leaf"]
     held = int(training.held.sum())
+    # With every event calibrating the model, none is kept back
+    calibrated_on = (f"{held:,} calibrated on" if training.folds is None
+                     else f"calibrated on every one, in {len(training.fold_k)} parts")
     return (f"{month:%Y-%m}  {LABELS[choice]}: {len(training.paid) - held:,} {learned}, "
-            f"{held:,} calibrated on, {c}, leaf size {leaf}"
+            f"{calibrated_on}, {c}, leaf size {leaf}"
             + ("" if training.calibrated else f"; NOT calibrated: {training.why_uncalibrated}")
             + (f"; warnings from the libraries: {warned}" if warned else ""))
 
