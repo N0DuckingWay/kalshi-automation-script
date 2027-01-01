@@ -503,7 +503,17 @@ The first section, **Models and your saved settings**, is a table with a column 
 | Mondays 9am | Only the backtest's weekly purchase times |
 | My rules | Only hours that your saved spread band, "Skip if closing within" and exclusions allow. The money rows then follow those rules too. Missing when nothing is saved, or when your saved model buys from all pairs |
 
-With "All hours" or "Mondays 9am" chosen, the money rows of the first table let a model buy any pair. A second table, **Each model under your own rules**, shows what each model would have earned buying only the pairs your saved spread band and "Skip if closing within" allow. That is what Model rules "My rules" does on the Trading tab. When there is no such table, a line says why.
+With "All hours" or "Mondays 9am" chosen, the money rows of the first table let a model buy any pair. The table **Each model under your own rules** shows what each model would have earned buying only the pairs your saved spread band and "Skip if closing within" allow. That is what Model rules "My rules" does on the Trading tab. When there is no such table, a line says why.
+
+With single-contract models, the first table also has a column for each, and three rows on the pairs they price at 99.9%, the highest chance a model may give: **At the 99.9% cap** (the share of hours), **Stake on a capped pair** (the share of the portfolio) and **Share of buying at the cap**. A column that is not a single-contract model's shows "–" in them. Directly under the first table, **Single-contract models and Kalshi's price** scores their forecasts of one contract at a time beside Kalshi's price for it. The Rows menu moves it too:
+
+| Rows | What it counts |
+|---|---|
+| All hours | A fixed sample of every hour a tested contract had prices, in a pair or not |
+| Mondays 9am | Those contracts' Monday 9am checkpoint hours |
+| My rules | Both contracts of each pair hour the first table counts, each contract hour once |
+
+A model can beat Kalshi's price on single contracts and still lose on pairs, so only the first table tests pairs. The single-contract table has no precision, recall, F1, F0.5 or money rows, because the bot never buys one contract alone.
 
 The sections after it:
 
@@ -514,7 +524,7 @@ The sections after it:
 - **Hourly entry check**: whether pairs a model would have bought at any hour paid, and how pairs open only between two Mondays did. The replays cannot buy those, but a live run can.
 - **Calibration**: whether pairs given, say, a 90% chance really paid 90% of the time.
 - **Top 20 input columns**: what each model leaned on most, and what each column does to its forecast ([how to read it](#top-20-input-columns)).
-- **By month**: one row for each month. Its Show menu picks an accuracy, loss or return figure.
+- **By month**: one row for each month. Its Show menu picks an accuracy, loss or return figure, or one of the "Checks": the settings picked each month and, with single-contract models, two figures on pairs at the 99.9% cap.
 - **By mid spread**: one row for each 10% of mid spread, over every tested month ([how to read it](#the-by-mid-spread-table)).
 - **How to read this page**, then **Terms**.
 
@@ -522,7 +532,7 @@ A model that was not trained is listed with the reason.
 
 ### Top 20 input columns
 
-**The dot charts (SHAP)** show what pushed each model's forecasts up or down: one chart with a panel for each model, side by side in a row you can scroll sideways, each panel on its own scale. One dot is one hour of one pair. Right of the line, the column pushed that forecast up. Blue means the column was low, red high and grey empty. Rest the pointer on a row to see what its column means. The **SHAP type** menu switches every panel: **Interventional** changes each column on its own, and **Conditional** changes it together with the columns that usually move with it. A column the model ignores can get a conditional push, because it moves with one the model uses.
+**The dot charts (SHAP)** show what pushed each model's forecasts up or down: one chart with a panel for each model, side by side in a row you can scroll sideways, each panel on its own scale. One dot is one hour of one pair; in a single-contract model's panel, one hour of one contract, and the push is on that contract's chance of settling YES. In a pair, a higher chance for contract A raises the pair's chance and a higher one for contract B lowers it. Right of the line, the column pushed that forecast up. Blue means the column was low, red high and grey empty. Rest the pointer on a row to see what its column means. The **SHAP type** menu switches every panel: **Interventional** changes each column on its own, and **Conditional** changes it together with the columns that usually move with it. A column the model ignores can get a conditional push, because it moves with one the model uses.
 
 **The table under them** has three figures for each column, and its Rank column stays in view when you scroll it sideways:
 
@@ -533,7 +543,7 @@ A model that was not trained is listed with the reason.
 | Combined avg. effect | The same step, with the other columns moved as they usually move with it |
 
 - **Rest the pointer on a column's name, or on a figure's header,** to see what it means, here and in the pop-up below.
-- **"see this data for all inputs"** opens the same figures for every column. Click a header to sort.
+- **"see this data for all inputs"** opens the same figures for every column. Click a header to sort. A model's cells are empty for a column it does not read.
 - **A yes-or-no column always shows an Avg. effect of 0.0** for the random forest and XGBoost. The dots show what it really does.
 - **The effects say how a model answers,** not what the market would do.
 
@@ -561,6 +571,7 @@ A last table, **Monthly k**, lists the k that each month's training pairs give.
 - Return figures follow your saved rules. Each column is one account that carries on from month to month. With no saved live settings there are none, and a line says so.
 - Kalshi's price never beats a pair's cost plus its fee, so its column makes no trades.
 - A line below the table names months whose ranking the calibration reversed: the model was wrong on the events used to calibrate it, so the pairs it liked best got its lowest chances.
+- **"Checks"** holds "Settings picked" when training picked settings for any tested month: the settings each tuned model used that month, with how they scored on hover. With single-contract models it also holds "At the 99.9% cap" and "Stake on a capped pair", each counted on that month's hours.
 
 ### The By mid spread table
 
@@ -569,6 +580,7 @@ The mid spread is the gap between the two contracts' middle prices. It is Kalshi
 - **Compare across a row, not down a column.** Few pairs pay at a wide spread and most pay at a narrow one, and that alone moves most scores from row to row. **Share paid** shows how many did.
 - **Check Events first.** Pairs on one event settle together, so a row with few events says little.
 - **The money figures** (return on cost, profit, trades and win rate) count each trade in the row of its mid spread on the day it was bought. Each model could buy any pair. Your saved settings bought only what your rules allow.
+- With single-contract models, **"Checks"** adds the same two cap figures for each band, counted on that band's hours.
 
 ## Updating only the models
 

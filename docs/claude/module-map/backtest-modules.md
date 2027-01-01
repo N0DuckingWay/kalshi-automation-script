@@ -516,7 +516,7 @@ Rules on other pages: [the Models page](../known-gotchas/pair-data-and-models.md
 Holds what each score and word on the pages means and why it helps. `TERMS` is the list, `terms_for` gives one page's entries, and `terms_section_html` draws them.
 
 - **Change a figure's arithmetic and its entry in the same commit.** An entry says how this code works the figure out.
-- **Numbers here are typed by hand,** because the file imports only the standard library. When you change a tier floor, the 168-hour quote age or the 14-day settlement rule in `config.py`, change it here too. `tests/test_glossary.py` compares them.
+- **Numbers here are typed by hand,** because the file imports only the standard library. When you change a tier floor, the 168-hour quote age, the 14-day settlement rule, the model cap and floor (`MODEL_PROBABILITY_BOUNDS`, which also names the "At the 99.9% cap" entry), the held-back fifth (`MODEL_VALIDATION_SHARE`) or its 30 event groups (`MODEL_MIN_VALIDATION_EVENTS`) in `config.py`, change it here too. `tests/test_glossary.py` compares them.
 - **The "Rebalance" entry must not name a number of days.** The wait is picked on its own menu.
 
 ## `new_models.py`: updates only the models

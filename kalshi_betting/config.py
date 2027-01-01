@@ -2379,8 +2379,9 @@ MODEL_EQUAL_AVERAGE = False
 # The changes to training that can be switched on, by the name a training run
 # and the Models page know them by, each with what it does in plain words
 MODEL_CHANGES: dict[str, str] = {
-    "price_start": "Each forecast starts from Kalshi's own price for the pair and moves toward "
-                   "the model's own chance only as far as events it had not learned from support.",
+    "price_start": "Each forecast starts from Kalshi's own price for the pair, or for the one "
+                   "contract, and moves toward the model's own chance only as far as events it "
+                   "had not learned from support.",
     "all_events": "Each model is calibrated on every event it learned from, not only the newest: "
                   "the events are dealt into five parts, and each part is forecast by a model "
                   "that learned from the other four.",
@@ -2388,11 +2389,12 @@ MODEL_CHANGES: dict[str, str] = {
                        "and not how many hours, and each pair counts about once however many "
                        "hours it was open.",
     "equal_average": "The Equal average is a fifth forecast: the plain average of the four "
-                     "models' chances, each counting the same.",
+                     "pair models' chances, each counting the same.",
     "reshaped_inputs": "Each model reads its inputs in a form that is easier to learn from: a "
-                       "missing bid counts as $0, huge counts are drawn in, columns that say "
-                       "the same thing are merged, and a pair's categories are one number and "
-                       "its tags another."}
+                       "missing bid counts as $0 for a pair model (for a single-contract model "
+                       "as 1 cent in the contract's price and as $0 in its width), huge counts "
+                       "are drawn in, columns that say the same thing are merged, and a pair's "
+                       "or a contract's categories are one number and its tags another."}
 # Every name ModelResults.changes may hold: MODEL_CHANGES' and, for a choice of
 # MODEL_ROW_WEIGHTS other than "hour", that choice's own name. The backtester
 # reads only these names: a rebuild refuses a saved run when any value the

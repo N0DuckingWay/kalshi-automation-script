@@ -15,7 +15,9 @@ Purpose:
     none), that the builder never raises, never changes its input and leaves
     no temporary file, that the module imports no module that places orders,
     the page's file names in .gitignore and config, and that every term the
-    Models page's Terms section lists is used on the page.
+    Models page's Terms section lists is used on the page. A page whose results
+    hold the single-contract models is checked for their columns, cap rows,
+    own table, menu choices and the words that say what they are.
 
 Dependencies:
     model_page, backtester, config, dashboard, glossary, input_definitions,
@@ -159,6 +161,26 @@ def _headings(section_html: str) -> list[str]:
     return [unescape(h) for h in re.findall(r"<h3>(.*?)</h3>", section_html, re.S)]
 
 
+def _after_heading(block_html: str, heading: str) -> str:
+    """The part of a block under one small heading (h3), up to the next one."""
+    for part in block_html.split("<h3>")[1:]:
+        title, _, body = part.partition("</h3>")
+        if unescape(title) == heading:
+            return body
+    raise AssertionError(heading)
+
+
+def _div(page: str, div_id: str) -> str:
+    """The div with this id, up to the end tag that closes it."""
+    start = page.index(f'<div id="{div_id}"')
+    depth = 0
+    for mark in re.finditer(r"<(/?)div\b", page[start:]):
+        depth += -1 if mark.group(1) else 1
+        if not depth:
+            return page[start:start + mark.start()]
+    raise AssertionError(f"{div_id} never closes")
+
+
 def _visible_text(page: str) -> str:
     """The page's text outside scripts and styles."""
     text = re.sub(r"<(script|style)\b.*?</\1>", " ", page, flags=re.S)
@@ -273,6 +295,33 @@ def pages(tmp_path_factory):
     }
 
 
+# The columns a single-contract model reads in the page below, in place of the
+# pair columns the fixture lists for it: (column, weight, effect, combined effect)
+_OWN_EFFECTS = (("own_price_odds", 0.4, 0.05, 0.06), ("own_no_bid", 0.2, -0.02, -0.03),
+                ("own_price_move_1w", 0.1, 0.01, 0.02), ("own_width", 0.05, None, None),
+                ("own_volatility_1h", 0.02, 0.001, 0.002))
+
+
+def _own_inputs(results):
+    """The fixture's results with each single-contract model reading columns of its own."""
+    dots = ((1.0, 0.1), (0.5, -0.1))
+    table = tuple((name, dots) for name, *_ in _OWN_EFFECTS)
+    for kind in config.MODEL_CONTRACT_KINDS:
+        results.input_effects[kind] = _OWN_EFFECTS
+        results.importance[kind] = tuple((name, weight) for name, weight, *_ in _OWN_EFFECTS)
+        results.shap[kind] = table
+        results.conditional_shap[kind] = tuple(reversed(table))
+    return results
+
+
+@pytest.fixture(scope="module")
+def singles(tmp_path_factory):
+    """The results with every kind of model, and their page."""
+    results = _own_inputs(fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS))
+    assert not backtester.model_results_problems(results)
+    return results, _build(tmp_path_factory.mktemp("singles") / "singles.html", results)
+
+
 # ─── What the page says ───────────────────────────────────────────────────────
 
 class TestPage:
@@ -368,7 +417,7 @@ class TestPage:
             assert [c.text for c in mine[forecast + 3][1:]] == [
                 f"${kpis['final_balance']:,.0f}" for kpis in figures]
             assert mine[forecast][-1].text == every[forecast][-1].text
-            # The second table would repeat these rows, so this view has none
+            # The table under your own rules would repeat these rows, so this view has none
             assert len(_tables(blocks[("view", month.isoformat(), "my_rules")].html)) == 1
             for row_set in ("all", "monday"):
                 assert len(_tables(blocks[("view", month.isoformat(), row_set)].html)) == 2
@@ -606,7 +655,7 @@ class TestPage:
             notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
             matches = [n for n in notes if "saved" in n.lower() and "Every column" not in n
                        and "Sharpe" not in n and "forecast rows" not in n
-                       and "under your own rules" not in n and "Each model again" not in n]
+                       and "There is no table" not in n and "Each model again" not in n]
             assert len(matches) == 1, matches
             return matches[0]
 
@@ -618,7 +667,8 @@ class TestPage:
         assert "walk-forward model" in model and "not the saved model file" in model
         mine = saved_note(pages["my_rules"])
         assert mine.startswith("Your saved settings trade the XGBoost model on only the pairs "
-                               "your own rules allow, so the second table's XGBoost column")
+                               "your own rules allow, so the XGBoost column in the table "
+                               "“Each model under your own rules” stands for them")
         assert "not the saved model file" in mine
         assert saved_note(pages["missing_saved_kind"]) == (
             "Your saved settings trade the XGBoost model, which has no results here. "
@@ -688,7 +738,8 @@ class TestPage:
             "XGBoost (saved)", "Your saved settings trade this model")
         notes = " ".join(_notes(block))
         assert "this table's XGBoost column stands for them" in notes
-        assert "second table" not in notes
+        # Its own table holds those replays, so it points at no other
+        assert "Each model under your own rules" not in notes
 
     def test_dropped_tier_floors_are_said(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -787,7 +838,8 @@ class TestPage:
         assert unescape(facts) == "Data through Dec 17, 2026 · trained Dec 17, 2026 15:20 UTC"
 
     def test_every_model_term_is_used_on_the_page(self, pages):
-        page = pages["band"]
+        # The page with every kind of model, the single-contract ones and their picks
+        page = pages["nine"]
         body = _visible_text(page[:page.index(f'id="{glossary.TERMS_ANCHOR}"')]).lower()
         used_as = {"Total return": "return", "Brier score (models)": "brier score",
                    "Log loss (models)": "log loss", "Share paid (models)": "share paid",
@@ -1027,6 +1079,9 @@ MONTH_FORECASTS = {"accuracy_ratio": "Accuracy ratio", "precision": "Precision",
 MONTH_MONEY = {"total_return": "Return", "trades": "Trades", "win_rate": "Win rate",
                "final_balance": "End value", "max_drawdown": "Max drawdown",
                "sharpe": "Sharpe ratio", "sortino": "Sortino ratio"}
+# By month's "Checks" on a page without single-contract models: the made-up results hold a
+# pick for every model but the average, so the settings picked are offered
+MONTH_CHECKS = {"picked": "Settings picked"}
 MONTH_ROWS = ["Sep 2026", "Oct 2026", "Nov 2026", "Dec 2026 (to Dec 17)"]
 
 
@@ -1445,25 +1500,24 @@ class TestLowerSections:
         assert model_page.SHAP_HEADING not in unescape(section) and "chart-shap" not in section
         assert len(_tables(section)) == 2
 
-    def test_eight_models_are_eight_panels_in_one_chart(self, monkeypatch):
-        results = fx.model_results(saved="band")
-        tables = {kind: (results.shap[kind], results.conditional_shap[kind])
-                  for kind in config.MODEL_KINDS}
-        for number in range(1, 5):
-            monkeypatch.setitem(config.MODEL_NAMES, f"made_up_{number}", f"Made up {number}")
-            tables[f"made_up_{number}"] = tables["logit"]
-        _, told = model_page._swarm_chart(_FakeGo, tables)
-        traces, layout = _FakeGo.last
+    def test_eight_models_are_eight_panels_in_one_chart(self, pages):
+        page = pages["nine"]
+        kinds = (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS)
+        traces, layout = _figure(page, model_page._SWARM_CHART)
+        (told,) = _script_config(page)["tips"]
+        cell, width = model_page._SWARM_CELL, layout["width"]
         assert told["plots"] == ["xy", *(f"x{n}y{n}" for n in range(2, 9))]
-        assert layout["width"] == 8 * model_page._SWARM_CELL
-        assert _FakeGo.written["default_width"] == f"{8 * model_page._SWARM_CELL}px"
-        assert _FakeGo.written["config"]["responsive"] is False
+        assert width == len(kinds) * cell
+        # The chart keeps that width on the page, so the page scrolls it rather than squeeze the
+        # panels: Plotly puts the size on the chart's own div or, in its newer versions, around it
+        chart = rf'<div id="{model_page._SWARM_CHART}"'
+        assert re.search(rf'width:{width}px;">\s*{chart}|{chart}[^>]*width:{width}px', page)
+        assert _plot_config(page, model_page._SWARM_CHART)["responsive"] is False
         assert [note["text"] for note in layout["annotations"]] == [
-            f"<b>{config.MODEL_NAMES[kind]}</b>" for kind in tables]
+            f"<b>{config.MODEL_NAMES[kind]}</b>" for kind in kinds]
         # The dots are on eight pairs of axes, one for each panel. A panel has its names in the
         # strip left of its dots, and nothing of its own in its neighbour's part of the chart
         assert len({(trace["xaxis"], trace["yaxis"]) for trace in traces}) == 8
-        cell, width = model_page._SWARM_CELL, layout["width"]
         for n in range(8):
             number = "" if n == 0 else str(n + 1)
             left, right = (side * width for side in layout[f"xaxis{number}"]["domain"])
@@ -1669,16 +1723,16 @@ class TestLowerSections:
     def test_by_month_is_one_table_with_a_menu_of_figures(self, pages):
         page = pages["band"]
         views = _month_views(page)
-        assert list(views) == [*MONTH_FORECASTS, *MONTH_MONEY]
+        figures = {**MONTH_FORECASTS, **MONTH_MONEY, **MONTH_CHECKS}
+        assert list(views) == list(figures)
         # One table shows at a time, the first figure's until the menu is used
         assert [key for key, block in views.items() if not block.hidden] == ["accuracy_ratio"]
         section = _section(page, "months")
         assert _headings(section) == []
         menu = re.search(r'<select id="sel-months"[^>]*>(.*?)</select>', section, re.S).group(1)
         assert re.findall(r'<optgroup label="([^"]+)">', menu) == [
-            "Accuracy", "Loss", "Return, under your rules"]
-        assert dict(re.findall(r'<option value="([^"]+)"(?: selected)?>([^<]+)<', menu)) == {
-            **MONTH_FORECASTS, **MONTH_MONEY}
+            "Accuracy", "Loss", "Return, under your rules", "Checks"]
+        assert dict(re.findall(r'<option value="([^"]+)"(?: selected)?>([^<]+)<', menu)) == figures
         for key, block in views.items():
             table, = _tables(block.html)
             # Months down the side; Kalshi's price, the saved settings and every model across
@@ -1686,7 +1740,7 @@ class TestLowerSections:
                 "Month", "Kalshi's price", fx.BAND_NAME, *list(config.MODEL_NAMES.values())[:4]]
             assert table[0][2].parts[1].startswith("Your saved settings, read")
             assert [row[0].text for row in table[1:]] == MONTH_ROWS, key
-            assert _notes(block.html)[0].startswith({**MONTH_FORECASTS, **MONTH_MONEY}[key] + ": ")
+            assert _notes(block.html)[0].startswith(figures[key] + ": ")
 
     def test_by_month_shows_each_month_s_own_scores(self, pages):
         results = fx.model_results(saved="band")
@@ -1789,8 +1843,33 @@ class TestLowerSections:
         table, = _tables(_month_views(pages["model"])["trades"].html)
         assert sum(int(row[4].text) for row in table[1:]) == len(point.trades)
 
+    def test_the_settings_picked_are_offered_whenever_some_month_picked(self, tmp_path, pages):
+        # Without single-contract models "Checks" holds the picks alone: the cap figures are
+        # those models' only
+        page = pages["band"]
+        menu = re.search(r'<select id="sel-months"[^>]*>(.*?)</select>', _section(page, "months"),
+                         re.S).group(1)
+        assert re.findall(r'<option value="([^"]+)"', menu[menu.index('label="Checks"'):]) == [
+            "picked"]
+        results = fx.model_results(saved="band")
+        table, = _tables(_month_views(page)["picked"].html)
+        names = [cell.parts[0] for cell in table[0]]
+        for kind in config.MODEL_KINDS:
+            cells = [row[names.index(config.MODEL_NAMES[kind])] for row in table[1:]]
+            # One cell for each tested month's pick, each saying how it was picked on hover
+            assert len(cells) == len(results.picked[kind]) - 1
+            assert all(cell.text not in ("", "–") and cell.title for cell in cells), kind
+        # By mid spread has no pick to show, so no "Checks" without those models
+        assert "Checks" not in re.findall(r'<optgroup label="([^"]+)">', _section(page, "bands"))
+        # With no pick recorded, By month has nothing to check either
+        results.picked = {}
+        assert not backtester.model_results_problems(results)
+        section = _section(_build(tmp_path / "x.html", results), "months")
+        assert re.findall(r'<optgroup label="([^"]+)">', section) == [
+            "Accuracy", "Loss", "Return, under your rules"]
+
     def test_with_nothing_saved_the_menu_has_no_return_figures_and_says_why(self, pages):
-        assert list(_month_views(pages["none"])) == list(MONTH_FORECASTS)
+        assert list(_month_views(pages["none"])) == [*MONTH_FORECASTS, *MONTH_CHECKS]
         section = _section(pages["none"], "months")
         assert "Return, under" not in section
         assert any("no live settings are saved" in note for note in _notes(section))
@@ -1813,6 +1892,10 @@ class TestLowerSections:
         views = _month_views(_build(tmp_path / "x.html", results))
         for key, block in views.items():
             table, = _tables(block.html)
+            if key in MONTH_CHECKS:
+                # Saved settings have no settings to pick, measured or not
+                assert {row[2].text for row in table[1:]} == {"–"}
+                continue
             assert [row[2].text == "not measured" for row in table[1:]] == [
                 True, False, False, False], key
         # Its account opens in the first month it was measured in
@@ -2025,8 +2108,19 @@ class TestLowerSections:
         results.saved_model_kind = "equal_average"
         page = _build(tmp_path / "x.html", results)
         assert ("Your saved settings trade the Equal average model, which has no results here. "
-                "Reason: The average of the four models was not switched on for this run."
+                "Reason: The average of the four pair models was not switched on for this run."
                 ) in unescape(page)
+
+    def test_a_single_contract_model_a_run_was_not_asked_to_train_says_so(self, tmp_path):
+        results = fx.model_results(saved="model")
+        # Saved settings can name one: the run trained none of the four, or the
+        # one they name has been taken out of the list of those trained
+        results.saved_model_kind = "contract_logit"
+        assert not backtester.model_results_problems(results)
+        page = _build(tmp_path / "x.html", results)
+        assert ("Your saved settings trade the Logit (single) model, which has no results here. "
+                "Reason: This run was not asked to train that model.") in _notes(
+            _blocks(page)[("view", "2026-09-01", "all")].html)
 
     def test_the_kinds_with_no_results_are_always_listed(self, pages):
         for name, kinds in (("two", ["XGBoost", "Neural network"]),
@@ -2112,6 +2206,385 @@ class TestLowerSections:
         notes = _section(page, "notes")
         assert notes.count(shown) == 1 + 2
         assert [row[1].text for row in _tables(notes)[0][1:2]] == [_HOSTILE]
+
+
+# ─── The single-contract models ───────────────────────────────────────────────
+
+# The first table's three cap rows: each one's name, and why its cell can be n/a
+CAP_ROWS = (("At the 99.9% cap", "No hours counted"),
+            ("Stake on a capped pair", "No hour reached the cap"),
+            ("Share of buying at the cap", "This model would buy nothing"))
+CONTRACT_HEADING = "Single-contract models and Kalshi's price"
+CONTRACT_LABELS = ["Accuracy ratio", "Brier score", "Log loss", "Share settled YES", "Hours",
+                   "Contracts", "Events"]
+SINGLES = tuple(config.MODEL_NAMES[kind] for kind in config.MODEL_CONTRACT_KINDS)
+
+
+def _cap_text(figures: dict, column: str, why: str) -> tuple[str, str]:
+    """A cap figure's cell for one column: its text and its hover text."""
+    if column not in figures:
+        return "–", ""
+    if figures[column] is None:
+        return "n/a", why
+    return _pct(figures[column]), ""
+
+
+def _names(table: list[list[Cell]]) -> list[str]:
+    """The names at the head of a table's columns, after the first."""
+    return [cell.parts[0] for cell in table[0][1:]]
+
+
+def _picked_nothing(pick: backtester.ModelPick, why: str) -> backtester.ModelPick:
+    """A pick as training records it for a model that picked no settings, and why it did not."""
+    return dataclasses.replace(pick, settings={}, score=None, events=0, worth=None, tried=0, near=0,
+                               other=None, rule=None, why_not=why)
+
+
+class TestSingleContractModels:
+    """A page whose results hold the four single-contract models, with their picks."""
+
+    def test_the_first_table_ends_its_forecast_rows_with_the_three_cap_rows(self, singles):
+        results, page = singles
+        for (start, row_set), view in results.views.items():
+            table = _rows(_blocks(page)[("view", start.isoformat(), row_set)].html)
+            assert _names(table) == list(view.columns)
+            assert [row[0].text for row in table[1:]] == [
+                *FORECAST_LABELS, *(label for label, _ in CAP_ROWS), *MONEY_LABELS]
+
+    def test_a_cap_cell_is_a_share_a_dash_or_n_a_with_why(self, singles):
+        results, page = singles
+        shown = set()
+        for (start, row_set), view in results.views.items():
+            table = _rows(_blocks(page)[("view", start.isoformat(), row_set)].html)
+            rows = table[1 + len(FORECAST_LABELS):][:len(CAP_ROWS)]
+            for row, figures, (_, why) in zip(rows, (view.at_cap, view.cap_size, view.cap_stake),
+                                              CAP_ROWS, strict=True):
+                for column, cell in zip(view.columns, row[1:], strict=True):
+                    assert (cell.text, cell.title) == _cap_text(figures, column, why), (
+                        start, row_set, column)
+                    shown.add(cell.title or cell.text[-1])
+        # The made-up figures give each of the three reasons, a share and a dash
+        assert shown == {"%", "–", *(why for _, why in CAP_ROWS)}
+
+    def test_each_cap_row_says_what_it_means(self, singles):
+        _, page = singles
+        table = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
+        told = {row[0].text: row[0].title for row in table[1:]}
+        hours = (" It counts the same hours as the forecast scores, all of them hours at which "
+                 "the pair could be bought.")
+        assert told["At the 99.9% cap"] == (
+            "Share of hours where the forecast is 99.9%, the highest chance a model may give. A "
+            "single-contract model gets there when its chance for the earlier contract is above "
+            "its chance for the later one, or no more than 0.1 points below it: 1 − (B − A) is "
+            "then 99.9% or more. For those models, a high share means the two answers are often "
+            "the wrong way round or almost the same." + hours)
+        assert told["Stake on a capped pair"] == (
+            "How much of the portfolio this model would put on a pair at the cap, on average, "
+            "before your size cap. Kelly sizes a pair that looks almost sure to pay very large. "
+            "It averages only the hours at the cap, out of the hours the forecast scores count, "
+            "all of them hours at which the pair could be bought.")
+        assert told["Share of buying at the cap"] == (
+            "Of everything this model would buy with no size cap, the share that goes to pairs at "
+            "the cap. It can be large when the share of hours is small." + hours)
+
+    def test_the_cap_s_figures_are_config_s(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "MODEL_PROBABILITY_BOUNDS", (0.002, 0.998))
+        page = _build(tmp_path / "x.html",
+                      fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS))
+        block = _blocks(page)[("view", "2026-09-01", "all")].html
+        told = {row[0].text: row[0].title for row in _rows(block)[1:]}
+        assert "no more than 0.2 points below it" in told["At the 99.8% cap"]
+        assert "held between 0.2% and 99.8%" in " ".join(_notes(block))
+
+    def test_every_view_holds_their_own_table_above_the_one_under_your_rules(self, singles):
+        results, page = singles
+        for (start, row_set), found in results.contract_views.items():
+            # Inside the view's own block, so it is hidden with it
+            block = _div(page, f"view-{start.isoformat()}-{row_set}")
+            under = [] if row_set == config.MODEL_ROW_SET_RULES else [model_page.RULES_HEAD]
+            assert _headings(block) == [CONTRACT_HEADING, *under]
+            # Under the first table's notes
+            assert block.index("The forecast rows count") < block.index("<h3>")
+            table = _tables(_after_heading(block, CONTRACT_HEADING))[0]
+            assert _names(table) == list(found.columns)
+            assert [row[0].text for row in table[1:]] == CONTRACT_LABELS
+            for key, row, write in zip(config.MODEL_CONTRACT_METRICS, table[1:4],
+                                       (_two, _three, _three), strict=True):
+                for column, cell in zip(found.columns, row[1:], strict=True):
+                    value, low, _ = found.metrics[key][column]
+                    assert cell.text == ("n/a" if value is None else write(value)), (start, row_set)
+                    assert cell.title.startswith("90% range: ") == (low is not None)
+            share = "n/a" if found.share_yes is None else _pct(found.share_yes)
+            for row, text in zip(table[4:], (share, f"{found.rows:,}", f"{found.contracts:,}",
+                                             f"{found.events:,}"), strict=True):
+                assert [cell.text for cell in row[1:]] == [text] * len(found.columns)
+
+    @pytest.mark.parametrize("row_set, counted", [
+        ("all", "Counted: a fixed sample of every hour a tested contract had prices, whether or "
+                "not it was in a pair."),
+        ("monday", "Counted: the tested contracts' Monday 9am Pacific checkpoint hours, whether "
+                   "or not they were in a pair."),
+        ("my_rules", "Counted: both contracts of each pair hour the first table counts, each "
+                     "contract hour once.")])
+    def test_the_note_under_their_table(self, singles, row_set, counted):
+        _, page = singles
+        block = _blocks(page)[("view", "2026-09-01", row_set)].html
+        body = _after_heading(block, CONTRACT_HEADING)
+        note, left_out = _notes(body)
+        assert note == (
+            f"{counted} Each figure is one contract's chance of settling YES. The bot only ever "
+            "trades these models as pairs, on the combined chance in the first table. A model can "
+            "beat the price on single contracts and still lose on pairs, because much of what it "
+            "knows about an event is the same for both contracts and cancels. Only the first "
+            "table tests pairs.")
+        assert left_out == ("Precision, Recall, F1, F0.5 and the money rows are left out, because "
+                            "they judge a decision to buy, and the bot never buys one contract "
+                            "alone.")
+        # Each score's row name says it is about one contract
+        first = {row[0].text: row[0].title for row in _rows(block)[1:]}
+        for row in _tables(body)[0][1:4]:
+            assert "contract" in row[0].title and row[0].title != first[row[0].text]
+
+    def test_a_view_with_no_pair_hours_says_it_of_the_first_table_alone(self, singles):
+        # Single contracts can have hours in it all the same, in the table under the note
+        results, page = singles
+        assert results.views[(fx.MONTHS[3], "monday")].rows == 0
+        notes = _notes(_blocks(page)[("view", "2026-12-01", "monday")].html)
+        assert [note for note in notes if "counted in this view" in note] == [
+            "No pair hours counted in this view, so every forecast figure in the first table is "
+            "n/a."]
+
+    def test_each_text_they_would_make_untrue_says_more_beside_them(self, singles, pages):
+        _, page = singles
+        sentences = (
+            "A single-contract model instead learned from earlier single contracts, and its "
+            "forecast for a pair is 1 − (B − A), held between 0.1% and 99.9%, where A and B are "
+            "its chances that the earlier and the later contract settle YES.",
+            "The single-contract table counts hours of single contracts instead; the note under "
+            "it says which.",
+            "A single-contract model follows the same rule with single contracts, in a pair or "
+            "not: it learns from those whose own deadline passed at least "
+            f"{config.MODEL_LABEL_SETTLE_DAYS} days before that month began and that had settled "
+            "by then. Its rows are hours at which the contract had prices, whether or not a pair "
+            "could be bought.",
+            "A single-contract model learns from more contracts, paired or not, but contracts "
+            "that can settle together still count as one.",
+            "For a single-contract model, Learned from is scored on the pairs whose two contracts "
+            "it learned from, and New events are those whose event had no contract in its "
+            "training, in a pair or not.",
+            "For a single-contract model, both are in points of the chance that one contract "
+            "settles YES.",
+            "In a single-contract model's panel, one dot is one hour of one contract, and the "
+            "push is on that contract's chance of settling YES. In a pair, a higher chance for "
+            "contract A raises the pair's chance and a higher one for contract B lowers it.")
+        with_them, without = _visible_text(page), _visible_text(pages["band"])
+        for sentence in sentences:
+            assert sentence in with_them, sentence
+            assert sentence not in without, sentence
+        # The help beside the Rows menu ends with the sentence on their table
+        help_ = next(note for note in _notes(_section(page, "compare"))
+                     if note.startswith("All hours counts"))
+        assert help_.endswith(sentences[1])
+
+    def test_the_learned_note_says_the_network_s_hours_hold_its_kept_back_events(self, pages):
+        for name in ("band", "two"):
+            text = " ".join(_notes(_section(pages[name], "learned")))
+            assert ("without the events kept back to calibrate it. For the neural network they "
+                    "include the events it kept back to decide when to stop.") in text, name
+
+    def test_the_inputs_section_names_and_explains_their_columns(self, singles):
+        _, page = singles
+        section = _section(page, "inputs")
+        assert ("The names are the pair database's own column names, with own_ in front for a "
+                "single-contract model, and a weight") in unescape(section)
+        # own_no_bid is a yes-or-no column, as a_no_bid is
+        assert model_page.INPUTS_YES_NO in _notes(section)
+
+    def test_every_column_one_of_them_can_read_has_a_meaning(self):
+        # Imported here: it loads the model libraries, and only this test needs it
+        from kalshi_betting import model_wrappers
+        made = model_page._input_meanings(True)
+        stored = model_page._input_meanings(False)
+        kept = [f"own_{name}" for name in pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS]
+        assert len({*config.MODEL_CONTRACT_RESHAPED_COLUMNS, *kept}) == 25
+        for name in (*config.MODEL_CONTRACT_RESHAPED_COLUMNS, *kept):
+            assert made[name], name
+        for name in pair_features.CONTRACT_COLUMNS:
+            assert stored[f"own_{name}"] == pair_features.COLUMN_MEANINGS[name], name
+        # The page types the prefix, as it may not import the module that trains
+        assert model_page._OWN_PREFIX == model_wrappers.OWN_PREFIX
+
+    @pytest.mark.parametrize("name, stored", [
+        ("a_width", "a_width"), ("b_width", "b_width"), ("own_width", "width")])
+    def test_a_width_read_as_stored_has_the_database_s_own_meaning(self, name, stored):
+        # Reshaping counts a missing bid as $0; the database leaves the width empty then
+        assert "a missing bid counting as $0" in model_page._definition(name, True)[1]
+        assert model_page._definition(name, False) == (pair_features.COLUMN_MEANINGS[stored], "")
+
+    def test_the_pop_up_leaves_a_model_s_cells_empty_for_a_column_it_does_not_read(self, singles):
+        _, page = singles
+        dialog = page[page.index('<dialog id="all-inputs"'):]
+        rows = dict(re.findall(r'<tr><th scope="row" data-v="([^"]+)"[^>]*>[^<]*</th>(.*?)</tr>',
+                               dialog[:dialog.index("</dialog>")]))
+        kinds = (*config.MODEL_KINDS, *config.MODEL_CONTRACT_KINDS)
+
+        def cells(name: str, kind: str) -> list[str]:
+            at = 3 * kinds.index(kind)
+            return re.findall(r"<td[^>]*>[^<]*</td>", rows[name])[at:at + 3]
+
+        empty = ['<td class="num"></td>'] * 3
+        assert cells("gap_days", "contract_logit") == empty
+        assert cells("own_width", "logit") == empty
+        # A figure the model has a column for and could not work out still reads n/a
+        assert cells("own_width", "contract_logit") == [
+            '<td class="num" data-v="0.05">5.0%</td>', '<td class="num">n/a</td>',
+            '<td class="num">n/a</td>']
+
+    def test_by_month_s_menu_ends_with_the_checks(self, singles):
+        _, page = singles
+        menu = re.search(r'<select id="sel-months"[^>]*>(.*?)</select>', _section(page, "months"),
+                         re.S).group(1)
+        assert re.findall(r'<optgroup label="([^"]+)">', menu) == [
+            "Accuracy", "Loss", "Return, under your rules", "Checks"]
+        assert re.findall(r'<option value="([^"]+)"', menu[menu.index('label="Checks"'):]) == [
+            "at_cap", "cap_size", "picked"]
+
+    def test_by_mid_spread_s_menu_ends_with_the_two_cap_figures(self, singles):
+        _, page = singles
+        section = _section(page, "bands")
+        assert re.findall(r'<optgroup label="([^"]+)">', section) == [
+            "Accuracy", "Loss", "Money, buying any pair", "Checks"]
+        assert list(_figure_views(page, "bands"))[-2:] == ["at_cap", "cap_size"]
+
+    @pytest.mark.parametrize("key, label, why, note", [
+        ("at_cap", "At the 99.9% cap", "No hours counted",
+         "Each row counts its own hours only. Only the single-contract models have this figure."),
+        ("cap_size", "Stake on a capped pair", "No hour reached the cap",
+         "Averaged over the row's hours at the cap only. n/a: no hour reached the cap. Only the "
+         "single-contract models have this figure.")])
+    def test_a_cap_choice_is_drawn_as_shares_by_month_and_by_mid_spread(
+            self, singles, key, label, why, note):
+        results, page = singles
+        by_month, by_band = _month_views(page)[key], _figure_views(page, "bands")[key]
+        for block in (by_month, by_band):
+            told, under = _notes(block.html)[:2]
+            assert told.startswith(f"{label}: ") and under == note
+        table = _tables(by_month.html)[0]
+        for row, month in zip(table[1:], fx.MONTHS, strict=True):
+            found = results.month_scores[month]
+            assert row[0].title == f"{found.rows:,} hours from {found.events} events"
+            assert [(cell.text, cell.title) for cell in row[1:]] == [
+                _cap_text(getattr(found, key), column, why) for column in _names(table)]
+        # By mid spread keeps the Events and Share paid columns of the scored hours
+        table = _tables(by_band.html)[0]
+        assert [cell.parts[0] for cell in table[0][:3]] == ["Mid spread", "Events", "Share paid"]
+        columns = [cell.parts[0] for cell in table[0][3:]]
+        for band, row in enumerate(table[1:]):
+            found = results.band_scores[band]
+            assert (row[0].title, row[1].text) == (f"{found.rows:,} hours", str(found.events))
+            assert row[2].text == _pct(found.metrics["share_paid"]["Logit"][0])
+            assert [(cell.text, cell.title) for cell in row[3:]] == [
+                _cap_text(getattr(found, key), column, why) for column in columns]
+
+    def test_by_month_shows_the_settings_picked_and_why_on_hover(self, singles):
+        _, page = singles
+        block = _month_views(page)["picked"]
+        table = _tables(block.html)[0]
+        place = {name: 1 + number for number, name in enumerate(_names(table))}
+        picked = {
+            "Logit": ["C 0.00001", "C 0.0001", "C 0.001", "C 1"],
+            "Random forest": ["fixed"] * 4,
+            "XGBoost": ["5 rounds, depth 2, min. weight 1,500", "5 rounds, depth 2, min. weight 1",
+                        "5 rounds, depth 5, min. weight 1,500", "5 rounds, depth 5, min. weight 1"],
+            "Neural network": ["own stop", "1 pass", "3 passes", "10 passes"]}
+        picked |= {f"{name} (single)": texts for name, texts in picked.items()}
+        for name, texts in picked.items():
+            assert [row[place[name]].text for row in table[1:]] == texts, name
+        for name in ("Kalshi's price", fx.BAND_NAME, "Equal average"):
+            assert [(row[place[name]].text, row[place[name]].title) for row in table[1:]] == [
+                ("–", "")] * 4, name
+        assert [row[0].title for row in table[1:]] == [""] * 4
+        assert table[1][place["Logit"]].title == (
+            "Lowest log loss of 4 tried: 0.531 on 54 held-back events, worth 32 equal ones. Every "
+            "other could be told apart from it. The cautious rule would have taken C 0.00001.")
+        assert table[2][place["XGBoost"]].title == (
+            "Lowest log loss of 24 tried: 0.541 on 59 held-back events, worth 35 equal ones. 1 "
+            "other could not be told apart from it. The cautious rule would have taken 5 rounds, "
+            "depth 5, min. weight 1,500.")
+        assert table[3][place["Neural network (single)"]].title == (
+            "Lowest log loss of 4 tried: 0.548 on 64 held-back events, worth 38 equal ones. 2 "
+            "others could not be told apart from it. The cautious rule would have taken own "
+            "stop.")
+        assert table[1][place["Random forest"]].title == "This model has no settings to pick"
+        told, under = _notes(block.html)[:2]
+        assert told == ("Settings picked: The settings each model used that month, picked on "
+                        "held-back events.")
+        assert under == (
+            "Each month's settings were picked on that month's held-back events: about the newest "
+            "fifth of what was known before the month, and at least 30 event groups are held "
+            "back. A cell can show fewer, because only groups with hours to score count. The "
+            "setting with the lowest log loss there was taken. Point at a cell to see how many "
+            "other settings could not be told apart from it.")
+
+    def test_the_picked_note_and_hover_follow_config_and_the_picks_rule(self, tmp_path,
+                                                                        monkeypatch):
+        monkeypatch.setattr(config, "MODEL_VALIDATION_SHARE", 0.25)
+        monkeypatch.setattr(config, "MODEL_MIN_VALIDATION_EVENTS", 12)
+        results = fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)
+        # As a run whose settings were picked by the cautious rule records them
+        results.picked = {kind: tuple(dataclasses.replace(
+            pick, rule=None if pick.rule is None else "one_standard_error") for pick in picks)
+            for kind, picks in results.picked.items()}
+        block = _month_views(_build(tmp_path / "x.html", results))["picked"]
+        under = _notes(block.html)[1]
+        assert under.startswith(
+            "Each month's settings were picked on that month's held-back events: about the newest "
+            "quarter of what was known before the month, and at least 12 event groups are held "
+            "back.")
+        assert under.endswith(
+            "Of the settings not clearly worse than the best, the one closest to the price was "
+            "taken. Point at a cell to see how many other settings could not be told apart from "
+            "the best.")
+        table = _tables(block.html)[0]
+        place = 1 + _names(table).index("XGBoost")
+        assert table[2][place].title == (
+            "Log loss 0.541 on 59 held-back events, worth 35 equal ones, of 24 tried. 1 other "
+            "could not be told apart from the best. The lowest score would have taken 5 rounds, "
+            "depth 5, min. weight 1,500.")
+
+    def test_a_model_that_picked_nothing_says_why(self, tmp_path):
+        results = fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)
+        first, *later = results.picked["logit"]
+        why = "it does not start from Kalshi's price, which picking settings needs"
+        results.picked["logit"] = (_picked_nothing(first, why), *later)
+        # As a rebuild from forecasts an earlier version saved gives them
+        results.picked["xgboost"] = ()
+        assert not backtester.model_results_problems(results)
+        table = _tables(_month_views(_build(tmp_path / "x.html", results))["picked"].html)[0]
+        logit, xgboost = (1 + _names(table).index(name) for name in ("Logit", "XGBoost"))
+        assert (table[1][logit].text, table[1][logit].title) == (
+            "shipped", "It does not start from Kalshi's price, which picking settings needs.")
+        assert [(row[xgboost].text, row[xgboost].title) for row in table[1:]] == [
+            ("n/a", "No settings were recorded for this month")] * 4
+
+    @pytest.mark.parametrize("recorded", [False, True])
+    def test_settings_picked_is_offered_only_when_a_month_picked_some(self, tmp_path, recorded):
+        results = fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)
+        # Nothing recorded, as in forecasts an earlier version saved, or every month says why it
+        # picked nothing and only the final models, which learn from more events, picked some
+        why = ("it had too few event groups (55) to keep 30 back to pick settings on and learn "
+               "from at least as many")
+        results.picked = {kind: tuple(
+            pick if pick.month == "final" or not pick.settings else _picked_nothing(pick, why)
+            for pick in picks) if recorded else () for kind, picks in results.picked.items()}
+        assert not backtester.model_results_problems(results)
+        views = _month_views(_build(tmp_path / "x.html", results))
+        assert "picked" not in views and "at_cap" in views
+
+    def test_the_words_for_no_settings_to_pick_are_the_trainer_s(self):
+        # The page reads a pick's reason to write "fixed" for a model with no settings
+        source = (Path(model_page.__file__).parent / "model_lab.py").read_text(encoding="utf-8")
+        assert f'why_not="{model_page.PICK_NO_SETTINGS}"' in source
 
 
 class _FakeGo:
@@ -2774,7 +3247,7 @@ class TestTrainingChoices:
             ["Model settings", "Standard", "Standard"],
             ["Input columns", "As stored", "As stored"],
             ["Training rows", "Every hour equal", "Every hour equal"],
-            ["Average of the four", "Off", "Off"]]
+            ["Average of the four pair models", "Off", "Off"]]
         assert _STALE not in _visible_text(pages["band"])
 
     @pytest.mark.parametrize("name, value, row, then, now", [
@@ -2783,7 +3256,7 @@ class TestTrainingChoices:
         ("MODEL_ROW_WEIGHTS", "pair_planned", "Training rows", "Every hour equal",
          "One vote a pair"),
         ("MODEL_RESHAPED_INPUTS", True, "Input columns", "As stored", "Reshaped"),
-        ("MODEL_EQUAL_AVERAGE", True, "Average of the four", "Off", "On")])
+        ("MODEL_EQUAL_AVERAGE", True, "Average of the four pair models", "Off", "On")])
     def test_each_setting_changed_since_is_shown_and_warned_about(
             self, tmp_path, monkeypatch, name, value, row, then, now):
         monkeypatch.setattr(config, name, value)
@@ -2794,6 +3267,20 @@ class TestTrainingChoices:
             "under Training choices" in text
         # Above every figure
         assert text.index(_STALE) < text.index("Models and your saved settings")
+
+    def test_settings_are_picked_each_month_only_with_the_price_start_and_every_event(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "MODEL_PRICE_START", True)
+        monkeypatch.setattr(config, "MODEL_CALIBRATION", "all_events")
+        results = fx.model_results(saved="band")
+        results.changes = ("price_start", "all_events")
+        page = _build(tmp_path / "x.html", results)
+        assert ["Model settings", "Picked each month", "Picked each month"] in self._choices(page)
+        assert _STALE not in _visible_text(page)
+        # Sized to events, the settings are fixed and nothing is picked
+        monkeypatch.setattr(config, "MODEL_SIZED_TO_EVENTS", True)
+        assert ["Model settings", "Picked each month", "Simpler, for few events"] in (
+            self._choices(_build(tmp_path / "y.html", results)))
 
     def test_settings_sized_to_events_bring_their_own_row_weights(self, tmp_path, monkeypatch):
         monkeypatch.setattr(config, "MODEL_SIZED_TO_EVENTS", True)

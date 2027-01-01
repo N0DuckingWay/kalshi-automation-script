@@ -865,6 +865,7 @@ Guard tests: `tests/test_model_live.py::TestSingleContractFiles` and `tests/test
 - **Which pairs it takes cash from:** both Pair choices rank pairs by a score per 30 days. At "Highest expected return" a pair at 99.9% comes before other pairs of about the same cost and days. At "Widest gap" the score is the profit if the pair wins, at the average prices its own size pays. The model's chance counts there only through that size: a higher chance asks for more contracts, which reach dearer levels of the order book and lower the score.
 - **A narrow gap ranks low at both, unless it closes much sooner than the other pairs.** It can earn only a few cents, so beside pairs that close as soon or sooner it takes whatever cash is left, up to the size cap. One that closes within days can rank first at both, and then takes its full stake before any other pair. On a made-up $1,000 with no size cap, a 6c gap that closed in 2 days took $937 and left $42 for a 30c gap that closed in 45 days. "My rules" with a number of days at "Skip if closing within" keeps such pairs out, and "All pairs" does not.
 - **Narrow gaps are where this should happen most** (reasoning, not measured). A pair whose prices are 5c apart reaches the cap when the model's two forecasts sit 5 points closer together than the prices do. "My rules" with a smallest gap keeps such pairs out, and "All pairs" does not.
+- **Read a single-contract model's three cap figures before it trades** ("At the 99.9% cap", "Stake on a capped pair" and "Share of buying at the cap"), in the first table of the Models tab.
 
 ### What model mode holds fixed
 
@@ -1252,13 +1253,17 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 - **By mid spread cuts the first month's "All hours" view into ten bands** (`config.model_spread_band`), so its rows add up to that view. A column that view could not measure is "not measured" in every band. Its money comes from the same view's replays, where a model may buy any pair, so it differs from By month's.
 - **Pairs left out of training are counted but not shown.** `ModelResults.settle_dropped` holds them, and `--new-models-only` compares it.
 - **The final model files' scores are their kind's,** from the month-by-month tests. They are not a score of that one file.
-- **"Training choices" compares six choices only:** what a forecast starts from, the calibration events, the models' settings (sized to events or not), the input columns, the row weights and the average. A change to `MODEL_PARAMS`, or to the days and counts training uses, is not seen. The warning can appear only on a `--dashboard-only` rebuild after a change.
+- **"Training choices" compares six choices only:** what a forecast starts from, the calibration events, the models' settings (sized to events, picked each month or neither), the input columns, the row weights and the average. A change to `MODEL_PARAMS`, to a settings grid or the picking rule, or to the days and counts training uses, is not seen. The warning can appear only on a `--dashboard-only` rebuild after a change.
 - **The SHAP panels and the table under them can list columns in a different order.** A panel goes by the largest average push, the table by weight.
 - **"Accuracy tests" reads only the `.md` reports** in `model_accuracy_test/`. Never show that folder's other files, which hold your settings and purchases.
+- **The single-contract table is its own count.** It scores one contract's chance of settling YES on hours of single contracts, in a pair or not ("My rules": both contracts of each counted pair hour, once), so its figures do not compare with the first table's.
 
 ### Rules for changing the page
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
+- **Keep "–" and "n/a" apart.** "–" is a figure that does not apply to its column (a cap figure of a pair model, the average, Kalshi's price or a saved k); "n/a" is one that applies and could not be worked out, with why on hover (`model_page._cap_cell`).
+- **Show what only the single-contract models bring only when the results hold one** (`model_page._holds_singles`): the cap rows, their own table, the two cap figures under "Checks" and the sentences about them. "Settings picked" is not one of these: By month offers it whenever some tested month's model picked settings, for the pair models too.
+- **"Settings picked" reads "fixed" from the trainer's own words.** `model_page.PICK_NO_SETTINGS` must stay what `model_lab` records for a model with no settings to choose. A test reads `model_lab.py` for it.
 - **Give no two models the same line.** Each pair model and the average has a colour of its own (`model_page._KIND_COLORS`). A single-contract model has its pair model's colour, dotted (`_column_style`). Guard test: `tests/test_model_page.py::TestCharts::test_no_two_models_have_the_same_line`.
 - **Give Plotly plain lists, never numpy arrays.** The page's older Plotly script cannot read them.
 - **Escape every text that comes from the results or a report.** The page's script never writes text: it shows and hides, sorts the pop-up with every input column, places a definition beside the pointer, and hands the chart library the already escaped row names of the SHAP chart.
