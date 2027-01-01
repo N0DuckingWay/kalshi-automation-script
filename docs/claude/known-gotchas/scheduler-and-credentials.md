@@ -68,7 +68,7 @@ In tests, the `_host_clock_gate` fixture skips the check. Use `real_host_clock_g
 - **Exit 40** (the run could not tell what it holds) is an ERROR, since the same fault can stop all buying run after run.
 - **Only exit 0 can start a [data pull](#the-scheduler-can-start-a-data-pull).**
 - **Exit 50** (another real-money run or the V2 probe holds the lock) is a WARNING naming the holder. It is an ERROR when the holder has run for over 4 hours or its start is unknown. Several in a row mean a run this scheduler did not start may be stuck.
-- **At the start, `_check_live_defaults` logs an ERROR** when the saved live settings are missing or refused, or the model file they name cannot be used, because every run would then exit 2.
+- **At the start, `_check_live_defaults` logs an ERROR** when the saved live settings are missing or refused, or the model file they name fails its check (`config.check_model_pin`), because every run would then exit 2. It says nothing about a model trained on a pair database of another format. That passes the check, and [only the runs refuse it](pair-data-and-models.md#checking-a-model-file).
 
 ## The time limit on a run
 

@@ -341,11 +341,12 @@ _GAP_COLUMN = "gate_mid_spread"
 _BUYABLE_COLUMN = "buyable"
 # The keyword each kind that learns what to add to the price takes the price by
 _PRICE_KEYWORDS = {"xgboost": "base_margin", "logit": "offset"}
-# In the key of every model that starts from the price: change it whenever the
-# same settings would give another such model
+# In the key of every pair model that starts from the price (a single-contract
+# model has _OWN_PRICE_START_VERSION instead): change it whenever the same
+# settings would give another such model
 _PRICE_START_VERSION = "price-start-1"
 # The choice of config.MODEL_CALIBRATION that calibrates on every event, and
-# its part of a model's key: change it as above
+# its part of the key of every model, pair or single-contract: change it as above
 _ALL_EVENTS = "all_events"
 _ALL_EVENTS_VERSION = "all-events-1"
 # The label a final model's key is made under, in place of a month
@@ -359,7 +360,8 @@ _EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
 # must add up to the number of events
 _ONE_VOTE_EACH = "pair_planned"
 _SIZED_VERSION = "sized-to-events-2"
-# Its part of a model's key when config.MODEL_RESHAPED_INPUTS is on: change it
+# In the key of every pair model while config.MODEL_RESHAPED_INPUTS is on (a
+# single-contract model has _CONTRACT_RESHAPED_VERSION instead): change it
 # whenever model_wrappers.ReshapedInputs would make other values from the same rows
 _RESHAPED_VERSION = "reshaped-inputs-3"
 # The first part of an average's key: change it whenever the same four models

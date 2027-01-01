@@ -155,7 +155,7 @@ Only then is the nonce marked used. Confirm and save and Confirm and trade write
 
 - **Both kinds of run:** a run started from this checkout's server that is still going, also one from before a restart. The server finds it by the lock the run holds on its `output.log` (`_run_alive`).
 - **A real-money run:** any live run, or the probe, that holds the live-run lock. When a live run has held it for over 4 hours (`SCHEDULER_JOB_TIMEOUT_SECONDS`), the page says it may be hung. For the probe it says to finish it in its own terminal instead, because stopping it at its close or sale prompt leaves 0.01 contracts open (`run_lock.LockHolder.waiting_note`).
-- **The scheduler:** one already running anywhere on this computer, no saved settings, or a saved model that cannot be used.
+- **The scheduler:** one already running anywhere on this computer, no saved settings, or a saved model file that fails its check (`config.check_model_pin`), which [does not see everything that stops a run](../known-gotchas/pair-data-and-models.md#checking-a-model-file).
 - **A server built without a process starter:** it starts nothing. Only `main()` hands it `subprocess.Popen`, so no test can start a run.
 
 **Locks:** the server holds neither machine-wide lock. It only looks at them for an instant (`run_lock.held`, `run_lock.scheduler_held`). Each run takes the live-run lock itself. The one lock the server takes is on a run's `output.log`, which the run then keeps for as long as it lives.

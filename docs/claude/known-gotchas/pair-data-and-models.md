@@ -97,7 +97,7 @@ For any column's meaning, unit and way of measuring, read `pair_features.COLUMN_
 
 - **`pair_hours` is the view for reading.** It has every hourly row, impossible pairs included, with titles, categories, tags and outcomes.
 - **`modelling` is the view for pair models.** It leaves out impossible pairs. It holds four columns to find a row by, then the columns a model may read, then the outcomes. The pair models learn only from its rows with `buyable` = 1, the hours in which the pair could be bought. The single-contract models learn from `contract_hours`.
-- **Times in `contracts` and `single_contracts` are for reference.** They are whole Unix seconds, with any fraction dropped, not rounded.
+- **Times in `contracts` are for reference; training reads three of those in `single_contracts`.** The opening, or else the first quoted hour, helps decide which contracts are one event. The settlement decides which months a contract teaches. The first quoted hour goes into its vote. All of these times are whole Unix seconds, with any fraction dropped, not rounded.
 - **The meta keys are `pair_db.META_KEYS`,** each with its meaning. Every value is text. The reader checks only `format`. The ten facts about the market data (`pair_db.PROVENANCE_KEYS`) come from the writer's caller, because the writer never sees that data.
 
 ### What the tables refuse
@@ -698,7 +698,7 @@ Guard tests: `tests/test_contract_models.py`, `tests/test_backtester.py::TestSin
 - **Read it only through `model_lab`'s functions.** No other code reads its tables.
 - **A new table needs no new format name.** A training adds it. A reader that may be given an older file looks for the table first and, when it is missing, says to train again or does without. Changing a table's columns, or what a value means, needs a new `config.MODEL_PREDICTIONS_FORMAT`.
 - **It also keeps a fingerprint of each hour's input values** and the three settings that [change the results of models that learned nothing new](#settings-that-need-a-full-backtest).
-- **It grows after the first run** by about the size of one of its tables, because later runs leave free space in it (774 MB against 631 MB on 17 December 2026).
+- **Its size:** about 3.2 GB with eight kinds over twelve tested months, and each further month adds about 0.25 GB. It grows after the first run by about the size of one of its tables, because later runs leave free space in it.
 
 ### The forecasts file's checksum
 
@@ -730,14 +730,15 @@ Guard tests: `tests/test_model_lab.py::test_a_changed_forecasts_file_is_made_aga
 
 `tests/test_training_versions.py` fails and names what to raise. It compares the code with `tests/training_code.json`.
 
-- **Code every model uses, or one kind's code:** raise the number in `config.MODEL_TRAINING_VERSIONS` of each kind the change alters. Every month and the final model of that kind are trained again, and the average with them. For code every model uses, the word of a switch that is on will do too.
-- **Code that runs only with a switch on:** change that switch's version word at the top of `model_lab.py` (`_PRICE_START_VERSION`, `_ALL_EVENTS_VERSION`, `_SIZED_VERSION`, `_RESHAPED_VERSION` or `_AVERAGE_VERSION`).
+- **Code every model uses, or one kind's code:** raise the number in `config.MODEL_TRAINING_VERSIONS` of each kind the change alters. Every month and the final model of that kind and of its single-contract kind are trained again, and the average with them.
+- **For code every model uses, `_ALL_EVENTS_VERSION` will do too** while that switch is on, because every model has it in its key. `_PRICE_START_VERSION` and `_RESHAPED_VERSION` are in the pair models' keys alone. `_OWN_PRICE_START_VERSION`, `_CONTRACT_RESHAPED_VERSION` and `_PAIR_FROM_CONTRACTS_VERSION` are in the single-contract models' alone. So raise one of each group together: with one word alone, the other four models stay in use, trained by the old code.
+- **Code that runs only with a switch on:** change that switch's version word at the top of `model_lab.py` (`_PRICE_START_VERSION`, `_ALL_EVENTS_VERSION`, `_SIZED_VERSION`, `_RESHAPED_VERSION` or `_AVERAGE_VERSION`). When the single-contract models run the code too, change `_OWN_PRICE_START_VERSION` with `_PRICE_START_VERSION`, and `_CONTRACT_RESHAPED_VERSION` with `_RESHAPED_VERSION`.
 - **Code that picks settings** (`_tune`, `_candidates`, `_with_settings` and `_held_back_losses`): change `_TUNING_VERSION` at the top of `model_lab.py`. Every model with settings to pick is trained again.
 - **A class in `model_wrappers.py`:** raise its `VERSION` when a saved one would forecast differently, and the word of every switch that uses it. `EventStopNetwork` is the neural network whatever the switches say, so a change to it raises that kind's number in `config.MODEL_TRAINING_VERSIONS` as well as `_SIZED_VERSION`. A raised `VERSION` alone trains nothing, and live runs then refuse the old files (exit 2).
 - **How the input columns' effects are measured:** raise `_INPUT_EFFECTS_VERSION` in `model_lab.py`. It measures them again and trains nothing ([what is measured](#what-each-input-column-does-to-a-forecast)).
 - **The order or the names of `pair_features.KEPT_AS_STORED_COLUMNS`:** change `_RESHAPED_VERSION`. A reshaped model reads these columns by place, and its key does not see the change.
 - **A part of a single-contract model:** change `_OWN_PRICE_START_VERSION` for `OwnPriceStart`, `_CONTRACT_RESHAPED_VERSION` for `ContractInputs` or for the order or the names of `pair_features.CONTRACT_KEPT_AS_STORED_COLUMNS`, and `_PAIR_FROM_CONTRACTS_VERSION` for `PairFromContracts`. `ContractInputs` is built on `ReshapedInputs`, so a change to that class asks for both of their words.
-- **Then record the code again** with the command below. It refuses while a version still has to be raised or when one was lowered. Add `--same-models` only for a change that cannot alter any model.
+- **Then record the code again** with the command below. It refuses while a version still has to be raised or when one was lowered. Add `--same-models` only for a change that cannot alter any model, or once the word of the only models it alters is raised.
 
 ```bash
 python3 -m tests.test_training_versions
@@ -786,6 +787,7 @@ After each final model is trained, `model_lab._keep_effects` measures what each 
 | Conditional SHAP value | The same push, with each column changed together with the columns that usually move with it. Columns not shown yet are filled from the `config.MODEL_CONDITIONAL_ALIKE` (10) most similar hours | The same 400 rows, compared with `config.MODEL_CONDITIONAL_HOURS` (5,000) of the average effects' rows |
 
 - **They say how the model answers, not what the market would do.**
+- **A column's weight is another figure: it covers only the model inside the last step** (`model_lab._shares`). A price that the forecast starts from is added there, so it is in the average effects and the SHAP values and not in a weight. The page says so beside the weights.
 - **A yes-or-no column's average effect is always 0.0 in the random forest and XGBoost.** One standard deviation is at most 0.5, and both models read anything up to half-way as a no. Its SHAP values do show what it does.
 - **The columns are the ones the model reads after reshaping.** The reshaping step is done once, before anything is moved. A model that starts from Kalshi's price reads that price from the moved `price_odds` column too. Guard test: `tests/test_input_effects.py::test_the_effects_ask_the_same_model_the_file_holds`.
 - **One hour's SHAP values add up to its forecast less the average one,** over all the columns. For conditional values, that is the average over the hours of other events that were searched. The page keeps only the `config.MODEL_IMPORTANCE_TOP` columns with the largest average push, so the ones it shows need not add up.
@@ -811,7 +813,7 @@ python3 -m kalshi_betting.model_lab --show-pins               # list the files a
 - **A training that fails is one WARNING** (`Models not trained: …` or `Models not trained after N.N min: …`). The backtest goes on, its exit code does not change, and the Models page gives the reason. The same happens with no pair database, or while another training holds the folder.
 - **Ctrl-C during the training stops the whole backtest.**
 
-**Time and memory.** A first training of every tested month should take about an hour or two (an estimate; one in one go has not been timed). Measured offline in four steps, eleven of the twelve tested months of 2026 took 3.4 to 6.1 minutes each for their eight models, about 51 minutes together (April was split over two steps). Of a month's time the four pair models took 1.7 to 4.5 minutes and the four single-contract ones 1.5 to 2.6. The eight final models took about 4.5 minutes when their input-effect figures were kept and about 9 when those were worked out. Memory peaked at about 2 GiB. A run with December 2026 as its one tested month and all eight kinds took 13.5 minutes, against 9.3 minutes for a run of the four pair models alone. All of it was measured on databases with the same pair rows, built from saved prices, without one-minute prices. Only the one for all eight kinds held single contracts, about a quarter of those a full download stores. A second run with nothing to train took under half a minute. The two test scripts train two months at once, and each month may need 2 GiB or more (estimated from the figures above, not measured), so do not run them beside a backtest.
+**Time and memory.** A first training of every tested month should take about an hour or two (an estimate; one in one go has not been timed). Measured offline in four steps, eleven of the twelve tested months of 2026 took 3.4 to 6.1 minutes each for their eight models, about 51 minutes together (April was split over two steps). Of a month's time the four pair models took 1.7 to 4.5 minutes and the four single-contract ones 1.5 to 2.6. The eight final models took about 4.5 minutes when their input-effect figures were kept and about 9 when those were worked out. Memory peaked at about 2 GiB. A run with December 2026 as its one tested month and all eight kinds took 13.5 minutes, against 9.3 minutes for a run of the four pair models alone. All of it was measured on databases with the same pair rows, built from saved prices, without one-minute prices. Only the one for all eight kinds held single contracts, about a quarter of those a full download stores. A run with nothing to train took under half a minute with one tested month, and about 4 minutes with all twelve (214 and 234 seconds, at a peak of about 1.6 GiB). The two test scripts train two months at once, and each month may need 2 GiB or more (estimated from the figures above, not measured), so do not run them beside a backtest.
 
 **Tests never touch the real `models/` folder or its log.** `tests/conftest.py` points both at a temporary folder. Read `config.MODELS_DIR` and `config.MODEL_LAB_LOG_FILE` when a function runs, never at import, or that guard stops working. A backtest's training runs in a new process that is handed only the `MODEL_*` training settings, so a test that patches any other setting does not reach it.
 
@@ -848,7 +850,7 @@ Guard tests: `tests/test_strategy.py::TestModelModeSizing`, `tests/test_seller.p
 - **Nothing else in model mode differs.** The saved file holds a wrapper that takes the ordinary pair row, so loading, scoring, sizing, trims, the Trading tab and the replays treat it like any other model.
 - **What a run reads for it:** one-minute prices and trades, because the file's columns hold both contracts' volatilities and net buying. They hold nothing of a later deadline, so the run does not keep every market for it.
 - **Keep the wrapper's own check** (`PairFromContracts.problem_with`). `model_live` never looks at the model inside the wrapper, so this is the only thing that refuses a file whose inner model learned from other columns than the wrapper hands it.
-- **Judge one by the first table of the Models tab.** A model can beat the price on single contracts and still lose on pairs, because much of what it knows about an event is the same for both contracts and cancels. Only the first table tests pairs.
+- **Judge one on pairs, and not by the first table of the Models tab alone.** A model can beat the price on single contracts and still lose on pairs, because much of what it knows about an event is the same for both contracts and cancels. Of the first two tables only the first tests pairs. It counts every hour once, and how pairs are counted changes the picture. On the twelve tested months of 2026 (an offline test on a quarter of the single contracts; log loss, lower is better) these models scored 0.403 to 0.417 by hours, against the pair models' 0.439 to 0.444 and the price's 0.412; by each pair's planned hours 0.468 to 0.471, against 0.480 to 0.489 and 0.482, the one count in which their 90% ranges against the price did not hold zero; and with each pair counted once all eight models and the price lay between 0.395 and 0.403. Read it beside "Models against the Kalshi price", which compares every model with the price on pairs and whose first table counts one purchase for each event. There, on every tested hour, no model's log loss beat the price beyond chance, while three of the four single-contract models ranked the hours better (accuracy ratio 0.012 to 0.017 higher, ranges above zero). So those months do not settle whether these models know more about pairs than the price does.
 
 Guard tests: `tests/test_model_live.py::TestSingleContractFiles` and `tests/test_main.py::TestModelModeRuns`.
 
@@ -1017,7 +1019,7 @@ A replay is a backtest that starts with nothing held and buys at a model's chanc
 - **It keeps the live rule.** A day with no forecast for a pair buys, adds to and trims nothing for it. A lone leg is left alone.
 - **It runs under the fixed settings of model mode,** and the simulator refuses any other value, a sell level or a per-category table.
 - **Held pairs are checked every day,** also when your saved settings do not rebalance.
-- **Its log line** is `Model forecasts missing (…)`, one for each replay, even when none is missing. A default run logs more than 300.
+- **Its log line** is `Model forecasts missing (…)`, one for each replay, even when none is missing. A default run with all eight kinds of model logs more than 700.
 
 ### The replays under your own rules
 
@@ -1117,7 +1119,7 @@ The bar's "Model based trading" and "Model" menus show these replays. They chang
 - **A refusal after the training leaves what was trained in `models/`,** the new forecasts file included.
 - **It takes no other flag,** sends no request and never reads `live_defaults.json`. Every setting comes from the saved run.
 - **It holds two locks throughout:** the one for backtest commands and the one for page builds.
-- **It needs 3 GB of free disk space** (`config.NEW_MODELS_MIN_FREE_GB`).
+- **It needs free disk space for a second copy of the forecasts file and 3 GB more** (`config.NEW_MODELS_SPARE_GB`), because the training writes the new file while the old one is still there. That is about 6 GB with eight kinds over twelve tested months.
 
 ### What it checks
 
@@ -1148,6 +1150,7 @@ Some settings change the results of models that learned nothing new. The saved f
 - `MODEL_TEST_SAMPLE_CONTRACT_ROWS` moves which hours of single contracts are scored. Any change to it counts, because the file holds only the hours the old limit let in.
 - `MODEL_RANGE_LEVEL`, `MODEL_BOOTSTRAP_RESAMPLES` and `MODEL_METRIC_BINS` move the scores' ranges. They are caught when the saved results are worked out again.
 - `MODEL_MIN_TRAIN_PAIRS` and `MODEL_MIN_TRAIN_EVENTS` are refused after the training, when they move the tested months.
+- `MODEL_MIN_TRAIN_CONTRACTS` needs one only when it is raised above what some tested month has. The single-contract models then cannot be trained, so an update refuses. Lowered far enough, it lets an update add the ones the saved run had to leave out.
 
 `MODEL_PERMUTATION_ROWS` and `MODEL_PERMUTATION_REPEATS` change nothing until a model is trained again.
 
@@ -1266,6 +1269,7 @@ The dashboard shows the page at `http://127.0.0.1:8767/pairs/`, inside its Pairs
 
 - **Read every figure in its words from `config.py`,** such as the 14 days.
 - **Keep "–" and "n/a" apart.** "–" is a figure that does not apply to its column (a cap figure of a pair model, the average, Kalshi's price or a saved k); "n/a" is one that applies and could not be worked out, with why on hover (`model_page._cap_cell`).
+- **Never write a figure at the 99.9% cap that is above 0 as "0.0%"** (`model_page._cap_share` writes "under 0.1%"). Few hours reach the cap, and the stakes at them are large, so a reader must not take a small share for none.
 - **Show what only the single-contract models bring only when the results hold one** (`model_page._holds_singles`): the cap rows, their own table, the two cap figures under "Checks" and the sentences about them. "Settings picked" is not one of these: By month offers it whenever some tested month's model picked settings, for the pair models too.
 - **"Settings picked" reads "fixed" from the trainer's own words.** `model_page.PICK_NO_SETTINGS` must stay what `model_lab` records for a model with no settings to choose. A test reads `model_lab.py` for it.
 - **Give no two models the same line.** Each pair model and the average has a colour of its own (`model_page._KIND_COLORS`). A single-contract model has its pair model's colour, dotted (`_column_style`). Guard test: `tests/test_model_page.py::TestCharts::test_no_two_models_have_the_same_line`.

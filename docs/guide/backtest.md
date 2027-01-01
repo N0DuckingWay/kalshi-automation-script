@@ -505,7 +505,7 @@ The first section, **Models and your saved settings**, is a table with a column 
 
 With "All hours" or "Mondays 9am" chosen, the money rows of the first table let a model buy any pair. The table **Each model under your own rules** shows what each model would have earned buying only the pairs your saved spread band and "Skip if closing within" allow. That is what Model rules "My rules" does on the Trading tab. When there is no such table, a line says why.
 
-With single-contract models, the first table also has a column for each, and three rows on the pairs they price at 99.9%, the highest chance a model may give: **At the 99.9% cap** (the share of hours), **Stake on a capped pair** (the share of the portfolio) and **Share of buying at the cap**. A column that is not a single-contract model's shows "–" in them. Directly under the first table, **Single-contract models and Kalshi's price** scores their forecasts of one contract at a time beside Kalshi's price for it. The Rows menu moves it too:
+With single-contract models, the first table also has a column for each, and three rows on the pairs they price at 99.9%, the highest chance a model may give: **At the 99.9% cap** (the share of hours), **Stake on a capped pair** (the share of the portfolio) and **Share of buying at the cap**. A column that is not a single-contract model's shows "–" in them. In these rows 0.0% means none at all; a tiny share reads "under 0.1%". Rest the pointer on a share of hours to see how many hours it is. Directly under the first table, **Single-contract models and Kalshi's price** scores their forecasts of one contract at a time beside Kalshi's price for it. The Rows menu moves it too:
 
 | Rows | What it counts |
 |---|---|
@@ -513,7 +513,7 @@ With single-contract models, the first table also has a column for each, and thr
 | Mondays 9am | Those contracts' Monday 9am checkpoint hours |
 | My rules | Both contracts of each pair hour the first table counts, each contract hour once |
 
-A model can beat Kalshi's price on single contracts and still lose on pairs, so only the first table tests pairs. The single-contract table has no precision, recall, F1, F0.5 or money rows, because the bot never buys one contract alone.
+A model can beat Kalshi's price on single contracts and still lose on pairs. Of these two tables only the first tests pairs, and **Models against the Kalshi price**, below, compares every model with Kalshi's price on pairs. The single-contract table has no precision, recall, F1, F0.5 or money rows, because the bot never buys one contract alone.
 
 The sections after it:
 
@@ -538,7 +538,7 @@ A model that was not trained is listed with the reason.
 
 | Figure | What it says |
 |---|---|
-| Weight | How much the model leaned on the column. Compare weights within one model only |
+| Weight | How much the model itself leaned on the column. The price a forecast starts from is not counted here, but it is in the other two figures and in the dots. Compare weights within one model only |
 | Avg. effect | How far the forecast moves, on average, when the column goes up by one standard deviation (its usual distance from its average) and nothing else changes |
 | Combined avg. effect | The same step, with the other columns moved as they usually move with it |
 
@@ -588,7 +588,7 @@ The mid spread is the gap between the two contracts' middle prices. It is Kalshi
 python3 -m kalshi_betting.backtest --new-models-only
 ```
 
-Use this after you change how the models are trained, and nothing else. It keeps your last full backtest, trains the models that changed, replays them, and adds their results to the Backtest and Models tabs. That takes from a few minutes to about two hours, depending on which models changed (an estimate), where a full backtest takes most of a day. It reads no account, sends no request, changes no live setting and refuses every other flag. It needs 3 GB of free disk space.
+Use this after you change how the models are trained, and nothing else. It keeps your last full backtest, trains the models that changed, replays them, and adds their results to the Backtest and Models tabs. That takes from a few minutes to about two hours, depending on which models changed (an estimate), where a full backtest takes most of a day. It reads no account, sends no request, changes no live setting and refuses every other flag. It needs free disk space for a second copy of the models' forecasts and 3 GB more: about 6 GB with all eight kinds of model over twelve tested months. With less, it says how much it needs and stops.
 
 ### What counts as a change
 
@@ -606,6 +606,7 @@ Use this after you change how the models are trained, and nothing else. It keeps
 | The names in `MODEL_RESHAPED_COLUMNS`, or their order | Every pair model, while `MODEL_RESHAPED_INPUTS` is on. New wording for a column trains nothing |
 | The names in `MODEL_CONTRACT_RESHAPED_COLUMNS`, or their order | Every single-contract model (one that forecasts a single contract), while `MODEL_RESHAPED_INPUTS` is on. New wording for a column trains nothing |
 | `MODEL_CONTRACT_GROUP_OVERLAP_HOURS` | Every single-contract model |
+| `MODEL_MIN_TRAIN_CONTRACTS` | Nothing, unless the saved run left the single-contract models out because a month had too few contracts: lowered far enough, it adds them. Raised above what some tested month has, it leaves none of them trained, so the update refuses. Only a full backtest gives results at that value |
 | `MODEL_EQUAL_AVERAGE` turned on | Nothing; the average is added |
 | A new kind of model | That kind, and the average when it is on and the kind forecasts pairs |
 | The version of a training library, or a bug-fix release of Python (3.11.9 to 3.11.10, say) | Every kind |
@@ -624,7 +625,7 @@ Before adding anything, it works out saved results again with today's code, and 
 - you moved to a newer Python, such as 3.11 to 3.13;
 - a model that did not change comes out differently;
 - you trained by hand with changed settings, or while the saved forecasts did not match their checksum or had none yet, which replaced the forecasts of your last full run;
-- you changed `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_TEST_SAMPLE_ROWS`, `MODEL_TEST_SAMPLE_CONTRACT_ROWS`, `MODEL_SEED`, `MODEL_PAIR_ROW_CAP`, `MODEL_MIN_TRAIN_CONTRACTS`, `MODEL_RANGE_LEVEL` or `MODEL_MIN_TRAIN_PAIRS`, or a setting like the last two, which decide the scores' ranges and when testing starts;
+- you changed `MODEL_WEIGHT_MIN_LIFE_HOURS`, `MODEL_TEST_SAMPLE_ROWS`, `MODEL_TEST_SAMPLE_CONTRACT_ROWS`, `MODEL_SEED`, `MODEL_PAIR_ROW_CAP`, `MODEL_RANGE_LEVEL` or `MODEL_MIN_TRAIN_PAIRS`, or a setting like the last two, which decide the scores' ranges and when testing starts;
 - you changed `MODEL_ROW_WEIGHTS` or `MODEL_SIZED_TO_EVENTS`, and the saved backtest has results for single-contract models: those are trained only with both as shipped;
 - the last full run left out results the models' menus need, for example with `--no-rebalance-sweep`. When only a later rebuild of the page left them out, `--dashboard-only` without those flags is enough.
 
@@ -677,7 +678,7 @@ Every full backtest trains the models after it rebuilds the pair database, so th
 - **Training picks some of the settings itself.** For logit, XGBoost and the neural network, training tries each combination of the values in `MODEL_TUNING_GRIDS`: each learns from older events and is scored on the newest ones, which hold at least a fifth of the pairs, or single contracts, the model may learn from. The model is then fitted with the one `MODEL_TUNING_RULE` takes: as shipped, the one that forecast those newest events best. The random forest has nothing to pick. No pick reads the month its model is tested on, and each pick is written in `kalshi_model_lab.log`. [The notes](../claude/known-gotchas/pair-data-and-models.md#how-a-models-settings-are-picked) give the rules and the limits.
 - **When nothing can be picked,** the model keeps the settings `config.py` gives its kind, and the log says why. That is every model with `MODEL_PRICE_START` at `False`, `MODEL_CALIBRATION` at "newest_events" or `MODEL_SIZED_TO_EVENTS` at `True` (see [the switches](#switches-that-change-how-the-models-learn)). With those three as shipped it can still be a single model, such as one with too few events to hold some back.
 - **A single-contract model needs enough contracts to learn from:** at least 300 settled ones on 100 events before every tested month. When one month has fewer, that model has no results in the run, and the log and the Models page say why. The pair models are not affected.
-- **Time and memory:** calibrating on every event (`MODEL_CALIBRATION` at "all_events", as shipped) fits each model six times in place of once, and picking settings adds a fit for each choice tried. A first training takes about an hour or two (an estimate). Measured offline in steps, eleven of the twelve tested months of 2026 took about 51 minutes together for all eight models, and the final models 5 to 9 minutes more; memory peaked at about 2 GiB (on a database built from saved prices, with about a quarter of the single contracts a full download stores and no one-minute prices). A run with nothing changed takes a few minutes (an estimate). Later runs train only what changed, and the final models whenever there are new days of data or the pair database has a new format.
+- **Time and memory:** calibrating on every event (`MODEL_CALIBRATION` at "all_events", as shipped) fits each model six times in place of once, and picking settings adds a fit for each choice tried. A first training takes about an hour or two (an estimate). Measured offline in steps, eleven of the twelve tested months of 2026 took about 51 minutes together for all eight models, and the final models 5 to 9 minutes more; memory peaked at about 2 GiB (on a database built from saved prices, with about a quarter of the single contracts a full download stores and no one-minute prices). With nothing to train, a run over all twelve months took about 4 minutes. Later runs train only what changed, and the final models whenever there are new days of data or the pair database has a new format.
 - **What it writes:** each kind's final model file, `manifest.json` (the list of them), `predictions.sqlite` (the forecasts), `predictions.sha256` (their checksum) and each month's models. Progress goes to `kalshi_model_lab.log`.
 - **If the forecasts no longer match their checksum,** because the file was damaged or another program changed it, the next training says so and makes every forecast and every final model again, which adds only minutes. The same happens once in a folder that has no checksum yet. In such a folder run a full backtest or `--new-models-only` first, not this command: it replaces what `--new-models-only` compares with, which then needs a full backtest.
 - **Exit codes:** 0 when at least one kind has a final model, 1 when none has or the training failed.

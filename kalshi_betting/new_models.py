@@ -2268,11 +2268,12 @@ def run(today: date | None = None) -> str:
             if model_lab.damaged(config.PAIR_DATA_FILE):
                 raise Refused("The pair database is damaged.", pair_data=True)
             refuse_unfinished_builds(saved_file, root / config.DASHBOARD_FILENAME, builds)
+            # The training writes the new forecasts file while the old one is still there
+            needed = found.stat().st_size / 1e9 + config.NEW_MODELS_SPARE_GB
             free = shutil.disk_usage(root).free / 1e9
-            if free < config.NEW_MODELS_MIN_FREE_GB:
-                raise Refused(f"This needs {config.NEW_MODELS_MIN_FREE_GB} GB of free disk space, "
-                              f"and {free:.1f} GB is free. Free some, then run it again.",
-                              FIX_NOTHING)
+            if free < needed:
+                raise Refused(f"This needs {needed:.1f} GB of free disk space, and {free:.1f} GB "
+                              "is free. Free some, then run it again.", FIX_NOTHING)
             with log_step("Checking that today's code gives the saved results"):
                 checked = starting_checks(saved, root / config.DASHBOARD_FILENAME,
                                           config.PAIR_DATA_FILE, [found])

@@ -369,6 +369,10 @@ CAP_SIZE_HOURS = (" It averages only the hours at the cap, out of the hours the 
 NO_HOURS_COUNTED = "No hours counted"
 NO_CAPPED_HOUR = "No hour reached the cap"
 NOTHING_TO_BUY = "This model would buy nothing"
+# What a cell of theirs says for a share above 0 that one decimal would write as 0.0%
+CAP_SMALL_SHARE = "under 0.1%"
+# The hover text of a share of hours
+CAP_HOURS_COUNT = "{count:,} of {rows:,} hours"
 
 # The single-contract models' table: their forecasts of one contract at a time
 CONTRACT_HEAD = "Single-contract models and Kalshi's price"
@@ -396,7 +400,8 @@ CONTRACT_NOTE = ("{counted} Each figure is one contract's chance of settling YES
                  "ever trades these models as pairs, on the combined chance in the first table. "
                  "A model can beat the price on single contracts and still lose on pairs, "
                  "because much of what it knows about an event is the same for both contracts "
-                 "and cancels. Only the first table tests pairs.")
+                 "and cancels. Of these two tables only the first tests pairs; "
+                 f"“{HEADING_PRICE}” below compares every model with Kalshi's price on pairs.")
 CONTRACT_LEFT_OUT = ("Precision, Recall, F1, F0.5 and the money rows are left out, because they "
                      "judge a decision to buy, and the bot never buys one contract alone.")
 
@@ -499,8 +504,8 @@ LEARNED_LEAD = ("A model can memorize its training events instead of finding a r
                 "from and on the hours of the month it was tested on, beside Kalshi's price on "
                 "the same hours. A model that beats the price on the old events and not on the "
                 "new ones has memorized them.")
-LEARNED_PARTS_NOTE = ("Learned from: the hours the model learned from, without the events kept "
-                      "back to calibrate it. For the neural network they include the events it "
+LEARNED_PARTS_NOTE = ("Learned from: the hours the model learned from, without any events kept "
+                      "back to calibrate it. For the neural network they include any events it "
                       "kept back to decide when to stop. New month: the tested month's hours. New "
                       "events: those of them whose event had no pair in the model's training. One "
                       "event can have an early pair in training and a later one in the month, and "
@@ -593,6 +598,11 @@ INPUTS_NAMES = {False: "The names are the pair database's own column names",
 # Added to the first when a single-contract model's columns are listed: its columns are
 # stored under the pair database's names with own_ in front
 INPUTS_NAMES_SINGLE = ", with own_ in front for a single-contract model"
+# Shown under it when the models were trained with a start from the price
+# (config.MODEL_PRICE_START): a weight is measured inside the last step, where the price comes in
+INPUTS_PRICE_START = ("A weight covers only the model's own part of a forecast. The price every "
+                      "forecast starts from is not in it, but it is in Avg. effect and in the "
+                      "dots.")
 INPUTS_MEANINGS = ("Column", "What it holds")
 INPUTS_RANK = "Rank"
 INPUTS_COLUMN = "Column"
@@ -601,7 +611,8 @@ INPUTS_ALONE = "Avg. effect"
 INPUTS_TOGETHER = "Combined avg. effect"
 # What each figure's header says when the pointer rests on it
 INPUTS_TIPS = {
-    INPUTS_WEIGHT: "The column's share of the model's total importance.",
+    INPUTS_WEIGHT: ("The column's share of the model's total importance. A price the forecast "
+                    "starts from is not counted."),
     INPUTS_ALONE: ("Average marginal effect: how far the forecast chance moves, on average, when "
                    "this column goes up by one standard deviation and nothing else changes."),
     INPUTS_TOGETHER: ("Combined average marginal effect: this column goes up by one standard "
@@ -1510,6 +1521,21 @@ _CONTRACT_ROWS = (
 )
 
 
+def _cap_share(value: float) -> str:
+    """
+    Write a share on pairs at the model cap, so that only a share of 0 reads as 0.0%.
+
+    Args:
+        value (float): The share, from 0 to 1.
+
+    Returns:
+        str: What _share writes, or CAP_SMALL_SHARE for a share above 0 that
+            _share would write as "0.0%".
+    """
+    text = _share(value)
+    return CAP_SMALL_SHARE if value > 0 and text == _share(0.0) else text
+
+
 def _cap_rows() -> tuple[_Row, _Row, _Row]:
     """
     The three figures on pairs at the model cap, in the first table's order.
@@ -1523,11 +1549,11 @@ def _cap_rows() -> tuple[_Row, _Row, _Row]:
     """
     cap = config.MODEL_PROBABILITY_BOUNDS[1]
     words = {"cap": _share(cap), "gap": f"{round(100 * (1 - cap), 6):g}"}
-    return (_Row("at_cap", CAP_LABEL.format(**words), _share,
+    return (_Row("at_cap", CAP_LABEL.format(**words), _cap_share,
                  CAP_TIP.format(**words) + CAP_HOURS, NO_HOURS_COUNTED),
-            _Row("cap_size", CAP_SIZE_LABEL, _share, CAP_SIZE_TIP + CAP_SIZE_HOURS,
+            _Row("cap_size", CAP_SIZE_LABEL, _cap_share, CAP_SIZE_TIP + CAP_SIZE_HOURS,
                  NO_CAPPED_HOUR),
-            _Row("cap_stake", CAP_STAKE_LABEL, _share, CAP_STAKE_TIP + CAP_HOURS,
+            _Row("cap_stake", CAP_STAKE_LABEL, _cap_share, CAP_STAKE_TIP + CAP_HOURS,
                  NOTHING_TO_BUY))
 
 
@@ -1932,27 +1958,32 @@ def _money_cell(row: _Row, figures: dict) -> str:
     return f'<td class="num">{_esc(row.write(number))}</td>'
 
 
-def _cap_cell(row: _Row, figures: Mapping[str, float | None], column: str) -> str:
+def _cap_cell(row: _Row, part: Any, column: str) -> str:
     """
     One cell of a figure on pairs at the model cap.
 
     Args:
-        row (_Row): The figure's row.
-        figures (Mapping[str, float | None]): The figure by column; only the
-            single-contract models' columns have one.
+        row (_Row): The figure's row; its key names the field of `part` shown.
+        part (backtester.ModelView | backtester.ModelPartScores): The hours
+            the figure is of: a view's, a month's or a band of mid spread's.
+            Its field has only the single-contract models' columns.
         column (str): The column.
 
     Returns:
         str: HTML for the cell: NOT_APPLICABLE for a column with no such
             figure, "n/a" with the row's missing text on hover for one that
-            could not be worked out, else the share.
+            could not be worked out, else the share. A share of hours says on
+            hover how many hours it is.
     """
+    figures = getattr(part, row.key)
     if column not in figures:
         return f'<td class="num">{NOT_APPLICABLE}</td>'
     value = _real(figures[column])
     if value is None:
         return f'<td class="num" title="{_esc(row.missing)}">{NOT_AVAILABLE}</td>'
-    return f'<td class="num">{_esc(row.write(value))}</td>'
+    hours = (CAP_HOURS_COUNT.format(count=round(value * part.rows), rows=part.rows)
+             if row.key == "at_cap" else None)
+    return f'<td class="num"{_tip(hours)}>{_esc(row.write(value))}</td>'
 
 
 def _marked_column(results: Any, view: Any) -> str | None:
@@ -2001,8 +2032,7 @@ def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict | None]) -> str
     # The figures on pairs at the cap; a view with no single-contract model has none
     if view.at_cap:
         for row in _cap_rows():
-            cells = "".join(_cap_cell(row, getattr(view, row.key), column)
-                            for column in view.columns)
+            cells = "".join(_cap_cell(row, view, column) for column in view.columns)
             lines.append(f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
                          f"{cells}</tr>")
     for number, row in enumerate(_MONEY_ROWS):
@@ -3783,6 +3813,7 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     reg.named = True
     return (_shap_row(ctx, reg, boxes)
             + _note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP, names=names))
+            + (_note(INPUTS_PRICE_START) if "price_start" in results.changes else "")
             + (_note(effects) if measured else "") + (_note(INPUTS_YES_NO) if yes_no else "")
             + _inputs_table(results, kinds, boxes)
             + (f'<p><button type="button" class="link" id="{ALL_INPUTS_ID}-open">'
@@ -4185,7 +4216,7 @@ def _months_block(ctx: _Build, reg: _Reg) -> str:
         Returns:
             str: HTML for the cell.
         """
-        return _cap_cell(row, getattr(results.month_scores[start], row.key), column)
+        return _cap_cell(row, results.month_scores[start], column)
 
     def picked(row: _Row, start: date, column: str) -> str:
         """
@@ -4338,7 +4369,7 @@ def _bands_section(ctx: _Build, reg: _Reg) -> str:
             for column in columns:
                 if capped:
                     # A column with no such figure reads "–", measured or not
-                    cells += _cap_cell(row, getattr(scored, row.key), column)
+                    cells += _cap_cell(row, scored, column)
                 elif column in view.not_measured:
                     cells += _not_measured_cell(BANDS_NOT_MEASURED)
                 elif scores:

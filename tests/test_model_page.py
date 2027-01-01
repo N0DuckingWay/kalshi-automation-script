@@ -322,6 +322,13 @@ def singles(tmp_path_factory):
     return results, _build(tmp_path_factory.mktemp("singles") / "singles.html", results)
 
 
+@pytest.fixture(params=["pair models", "every model"])
+def drawn(request, pages, singles):
+    """Two results, each with its page: the four pair models', then every kind of model's."""
+    return singles if request.param == "every model" else (fx.model_results(saved="band"),
+                                                           pages["band"])
+
+
 # ─── What the page says ───────────────────────────────────────────────────────
 
 class TestPage:
@@ -440,7 +447,7 @@ class TestPage:
         assert not any(kind == "charts" and rows for kind, _iso, rows in _blocks(pages["none"]))
 
     def test_the_my_rules_lines_are_the_rules_replays_values(self):
-        results = fx.model_results(saved="band")
+        results = fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)
         ctx = model_page._Build(results=results, risk_free=None, go=None, starts=list(fx.MONTHS))
         month = fx.MONTHS[0]
         view = results.views[(month, "my_rules")]
@@ -495,11 +502,11 @@ class TestPage:
         assert all(len(cell.parts) == 1 for i, cell in enumerate(header[1:]) if i != 2)
 
     @pytest.mark.parametrize("month", fx.MONTHS)
-    def test_forecast_cells_agree_with_the_fixture_in_every_view(self, pages, month):
-        results = fx.model_results(saved="band")
+    def test_forecast_cells_agree_with_the_fixture_in_every_view(self, drawn, month):
+        results, page = drawn
         for row_set in ROW_SETS:
             view = results.views[(month, row_set)]
-            block = _blocks(pages["band"])[("view", month.isoformat(), row_set)]
+            block = _blocks(page)[("view", month.isoformat(), row_set)]
             rows = _rows(block.html)
             for row, key in zip(rows[1:len(FORECAST_LABELS) + 1], config.MODEL_METRICS, strict=True):
                 for cell, column in zip(row[1:], view.columns, strict=True):
@@ -529,10 +536,13 @@ class TestPage:
         assert all(cell.text == "n/a" and cell.title == "n/a: not enough rows"
                    for row in monday[1:len(FORECAST_LABELS) + 1] for cell in row[1:])
 
-    @pytest.mark.parametrize("name, rates", [("band", None), ("band_rates", RATES)])
+    @pytest.mark.parametrize("name, rates, trained", [
+        ("band", None, config.MODEL_KINDS), ("band_rates", RATES, config.MODEL_KINDS),
+        ("nine", None, config.MODEL_FILE_KINDS)])
     @pytest.mark.parametrize("month", fx.MONTHS)
-    def test_money_cells_agree_with_the_backtest_page_s_figures(self, pages, name, rates, month):
-        results = fx.model_results(saved="band")
+    def test_money_cells_agree_with_the_backtest_page_s_figures(self, pages, name, rates, trained,
+                                                                month):
+        results = fx.model_results(saved="band", trained=trained)
         for row_set in ROW_SETS:
             view = results.views[(month, row_set)]
             rows = _rows(_blocks(pages[name])[("view", month.isoformat(), row_set)].html)
@@ -540,7 +550,7 @@ class TestPage:
             for index, column in enumerate(view.columns, start=1):
                 point = mine.get(column, view.replays[column])
                 kpis = dashboard._point_kpis(point, risk_free=rates)
-                got = [row[index].text for row in rows[len(FORECAST_LABELS) + 1:]]
+                got = [row[index].text for row in rows[-len(MONEY_LABELS):]]
                 assert got == _expected_money(kpis), (month, row_set, column)
 
     def test_the_t_bill_line_follows_the_rates(self, pages, tmp_path):
@@ -700,14 +710,14 @@ class TestPage:
         assert [c.parts for c in header[1:]] == [("Logit",), ("Random forest",)]
 
     @pytest.mark.parametrize("month", fx.MONTHS)
-    def test_the_second_table_is_each_model_under_the_saved_rules(self, pages, month):
+    def test_the_table_under_your_rules_is_each_model_under_them(self, pages, singles, month):
         # The same money rows, worked out from the replays on those pairs alone
-        for name in ("band", "my_rules"):
-            results = fx.model_results(saved=name)
+        for results, page in ((fx.model_results(saved="band"), pages["band"]),
+                              (fx.model_results(saved="my_rules"), pages["my_rules"]), singles):
             replays = results.rules_replays.replays[month]
             for row_set in ("all", "monday"):
-                block = _blocks(pages[name])[("view", month.isoformat(), row_set)].html
-                first, second = _tables(block)
+                block = _blocks(page)[("view", month.isoformat(), row_set)].html
+                second = _tables(_after_heading(block, model_page.RULES_HEAD))[0]
                 assert [cell.parts[0].removesuffix(" (saved)") for cell in second[0]] == [
                     "Metric", *replays]
                 assert [row[0].text for row in second[1:]] == [
@@ -906,11 +916,11 @@ class TestCharts:
             color, dash = lines[config.MODEL_NAMES[pair_kind]]
             assert dash == "solid" and lines[config.MODEL_NAMES[kind]] == (color, "dot")
 
-    def test_the_account_chart_draws_the_replays_account_value_day_by_day(self, pages):
-        results = fx.model_results(saved="band")
+    def test_the_account_chart_draws_the_replays_account_value_day_by_day(self, drawn):
+        results, page = drawn
         for month in fx.MONTHS:
             view = results.views[(month, "all")]
-            traces, layout = _figure(pages["band"], f"chart-account-{month.isoformat()}")
+            traces, layout = _figure(page, f"chart-account-{month.isoformat()}")
             for trace, column in zip(traces, view.columns, strict=True):
                 curve = view.replays[column].equity_df
                 assert len(trace["x"]) == len(trace["y"]) == len(curve)
@@ -919,11 +929,11 @@ class TestCharts:
             assert layout["xaxis"]["type"] == "date"
             assert layout["height"] == 380 and layout["yaxis"]["tickprefix"] == "$"
 
-    def test_the_profit_chart_starts_at_zero_and_ends_at_the_percent_gained(self, pages):
-        results = fx.model_results(saved="band")
+    def test_the_profit_chart_starts_at_zero_and_ends_at_the_percent_gained(self, drawn):
+        results, page = drawn
         for month in fx.MONTHS:
             view = results.views[(month, "all")]
-            traces, layout = _figure(pages["band"], f"chart-profit-{month.isoformat()}")
+            traces, layout = _figure(page, f"chart-profit-{month.isoformat()}")
             for trace, column in zip(traces, view.columns, strict=True):
                 values = [float(v) for v in view.replays[column].equity_df["portfolio_value"]]
                 assert len(trace["y"]) == len(values)
@@ -1072,6 +1082,12 @@ def _expected_entry_rows(results, kinds) -> list[list[str]]:
     return rows
 
 
+def _model_names(results) -> list[str]:
+    """The names of a page's models, in the order every table and chart lists them."""
+    names = ["Logit", "Random forest", "XGBoost", "Neural network"]
+    return names if len(results.final_models) == 4 else [*names, "Equal average", *SINGLES]
+
+
 # The By month table's menu: each figure's key and words, in order
 MONTH_FORECASTS = {"accuracy_ratio": "Accuracy ratio", "precision": "Precision",
                    "recall": "Recall", "f1": "F1 score", "f0_5": "F0.5 score",
@@ -1113,16 +1129,16 @@ class TestLowerSections:
 
     # ── Models against Kalshi's price ──
 
-    def test_the_price_section_scores_every_forecast_on_the_purchases_and_the_hours(self, pages):
-        found = fx.model_results(saved="band").yardstick
-        section = _section(pages["band"], "price")
+    def test_the_price_section_scores_every_forecast_on_the_purchases_and_the_hours(self, drawn):
+        results, page = drawn
+        found = results.yardstick
+        section = _section(page, "price")
         assert _headings(section) == [
             "On the purchases your settings would have made",
             "Without the first hour's purchases", "On every tested hour", "Monthly k"]
         tables = _tables(section)
         assert len(tables) == 4
-        names = ["Kalshi's price", "Monthly k", "Your saved k", "Logit", "Random forest",
-                 "XGBoost", "Neural network"]
+        names = ["Kalshi's price", "Monthly k", "Your saved k", *_model_names(results)]
         for table, comparison in zip(
                 tables, (found.purchases, found.without_first, found.hours), strict=False):
             assert [c.text for c in table[0]] == [
@@ -1201,16 +1217,16 @@ class TestLowerSections:
 
     # ── Old events against new events ──
 
-    def test_the_learned_section_shows_each_month_three_ways(self, pages):
-        results = fx.model_results(saved="band")
-        section = _section(pages["band"], "learned")
-        assert _headings(section) == ["Every month together", "Logit", "Random forest", "XGBoost",
-                                      "Neural network"]
+    def test_the_learned_section_shows_each_month_three_ways(self, drawn):
+        results, page = drawn
+        section = _section(page, "learned")
+        names = _model_names(results)
+        assert _headings(section) == ["Every month together", *names]
         total, *tables = _tables(section)
-        assert len(tables) == len(config.MODEL_KINDS)
         assert [c.text for c in total[0]] == ["Model", "Learned from", "New month", "New events"]
-        for row, table, kind in zip(total[1:], tables, config.MODEL_KINDS, strict=True):
-            checks = results.month_checks[kind]
+        assert [row[0].text for row in total[1:]] == names
+        for row, table, checks in zip(total[1:], tables, results.month_checks.values(),
+                                      strict=True):
             # Every hour counts the same, so the average is that of all the hours together
             for at, cell in enumerate(row[1:], start=1):
                 hours = sum(check[at][0] for check in checks)
@@ -1248,15 +1264,15 @@ class TestLowerSections:
     # ── Hourly entry check ──
 
     def test_the_entry_check_has_three_rows_for_each_model_that_agree_with_the_fixture(
-            self, pages):
-        results = fx.model_results(saved="band")
-        rows = _rows(_section(pages["band"], "entry"))
+            self, drawn):
+        results, page = drawn
+        rows = _rows(_section(page, "entry"))
         assert [c.text for c in rows[0]] == [
             "Model", "Which pairs", "Pairs", "Events", "Would buy", "Of those, paid",
             "Of those, % paid", "Mean forecast"]
+        assert [row[0].text for row in rows[1::3]] == _model_names(results)
         assert [[c.text for c in row] for row in rows[1:]] == _expected_entry_rows(
-            results, config.MODEL_KINDS)
-        assert len(rows) == 1 + 4 * 3
+            results, results.entry_check)
         # Every figure column is right-aligned and every one but the first two has a hover
         assert [c.css for c in rows[0]] == ["", ""] + ["num"] * 6
         assert all(c.title for c in rows[0][2:]) and not rows[0][0].title
@@ -1288,20 +1304,20 @@ class TestLowerSections:
 
     # ── Calibration ──
 
-    def test_the_calibration_chart_has_a_line_for_each_model_and_a_diagonal(self, pages):
-        results = fx.model_results(saved="band")
-        traces, layout = _figure(pages["band"], "chart-calibration")
-        assert [t["name"] for t in traces] == [*(config.MODEL_NAMES[k] for k in config.MODEL_KINDS),
+    def test_the_calibration_chart_has_a_line_for_each_model_and_a_diagonal(self, drawn):
+        results, page = drawn
+        traces, layout = _figure(page, "chart-calibration")
+        assert [t["name"] for t in traces] == [*_model_names(results),
                                                "Forecast equals share paid"]
-        for trace, kind in zip(traces, config.MODEL_KINDS, strict=False):
-            tenths = results.calibration[kind]
+        for trace, (kind, tenths) in zip(traces, results.calibration.items(), strict=False):
             assert len(tenths) == 10
             assert trace["x"] == [t[0] for t in tenths]
             assert trace["y"] == [t[1] for t in tenths]
             assert trace["customdata"] == [[t[2], t[3]] for t in tenths]
             assert trace["mode"] == "lines+markers"
-            color = TestCharts._COLORS[config.MODEL_NAMES[kind]]
-            assert trace["line"]["color"] == color and trace["marker"]["color"] == color
+            if kind in config.MODEL_KINDS:
+                color = TestCharts._COLORS[config.MODEL_NAMES[kind]]
+                assert trace["line"]["color"] == color and trace["marker"]["color"] == color
             assert "%{customdata[0]:,} rows" in trace["hovertemplate"]
             assert "%{customdata[1]:,} events" in trace["hovertemplate"]
             assert "%{fullData.name}" in trace["hovertemplate"]
@@ -1348,29 +1364,33 @@ class TestLowerSections:
 
     # ── Top 20 input columns ──
 
-    def test_the_input_columns_table_agrees_with_the_fixture(self, pages):
-        results = fx.model_results(saved="band")
-        rows = _rows(_section(pages["band"], "inputs"))
-        assert [c.text for c in rows[0]] == ["Rank", "Logit", "Random forest", "XGBoost",
-                                             "Neural network"]
+    @pytest.mark.parametrize("name, trained", [("band", config.MODEL_KINDS),
+                                               ("nine", config.MODEL_FILE_KINDS)])
+    def test_the_input_columns_table_agrees_with_the_fixture(self, pages, name, trained):
+        # Each model's own columns and figures, also where a model has a pair model beside it
+        results, page = fx.model_results(saved="band", trained=trained), pages[name]
+        kinds = list(results.importance)
+        assert set(kinds) >= set(trained) - {config.MODEL_AVERAGE_KIND}
+        rows = _rows(_section(page, "inputs"))
+        assert [c.text for c in rows[0]] == ["Rank", *(config.MODEL_NAMES[kind] for kind in kinds)]
         assert [c.text for c in rows[1]] == ["Column", "Weight", "Avg. effect",
-                                             "Combined avg. effect"] * 4
+                                             "Combined avg. effect"] * len(kinds)
         assert len(rows) == 2 + config.MODEL_IMPORTANCE_TOP
         for place, row in enumerate(rows[2:]):
             assert row[0].text == str(place + 1)
             expected = []
-            for kind in config.MODEL_KINDS:
+            for kind in kinds:
                 name, weight, alone, together = results.input_effects[kind][place]
                 expected += [name, f"{weight * 100:.1f}%", f"{alone * 100:+.1f} pts",
                              f"{together * 100:+.1f} pts"]
             assert [c.text for c in row[1:]] == expected
-            assert [c.css for c in row[1:]] == ["", "num", "num", "num"] * 4
+            assert [c.css for c in row[1:]] == ["", "num", "num", "num"] * len(kinds)
         # The rank stays in view while the columns scroll sideways under it, and
         # its cells are white so that nothing shows through them
         assert rows[0][0].css == "rank"
         assert {row[0].css for row in rows[2:]} == {"num rank"}
         assert ("th.rank, td.rank { position: sticky; left: 0; background: #ffffff; }"
-                in pages["band"])
+                in page)
 
     def test_a_model_that_lists_fewer_columns_has_blank_cells(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -1408,6 +1428,16 @@ class TestLowerSections:
         assert "passed at least 9 days before that month began" in text
         assert "one point for each of 8 equal slices" in text
         assert "14-day" not in text and "14 days" not in text and "tenth" not in text
+
+    def test_a_weight_s_note_says_it_leaves_out_the_price_a_forecast_starts_from(
+            self, tmp_path, pages):
+        # A weight is measured inside the last step, which is where the price comes in
+        note = ("A weight covers only the model's own part of a forecast. The price every forecast "
+                "starts from is not in it, but it is in Avg. effect and in the dots.")
+        results = fx.model_results(saved="band")
+        results.changes = ("price_start",)
+        section = _section(_build(tmp_path / "x.html", results), "inputs")
+        assert note in _notes(section) and note not in _visible_text(pages["band"])
 
     def test_reshaped_columns_are_explained_and_stored_ones_are_not(self, tmp_path, pages):
         # Only the table of the heaviest columns and the pop-up's
@@ -1472,12 +1502,29 @@ class TestLowerSections:
         assert layout["width"] == len(config.MODEL_KINDS) * model_page._SWARM_CELL
         assert _plot_config(page, model_page._SWARM_CHART)["responsive"] is False
         assert layout["yaxis"]["tickfont"]["family"].endswith("monospace")
-        # Each panel holds its own model's dots: for each column, in its row, the grey hours with
-        # no value, then the others, coloured by it. The interventional dots come first and are
-        # shown, then the conditional ones, hidden, and the rows open with the interventional
-        # columns' names
+        grey, coloured = traces[:2]
+        assert grey["customdata"] == ["n/a"] and coloured["marker"]["color"][0] == 0.0
+        # Plotly shows the raw figure for a format that asks for a plus sign
+        assert "%{x:.1f} pts" in coloured["hovertemplate"]
+        # No model with SHAP values: no row, and everything below it still there
+        results.shap = results.conditional_shap = {}
+        section = _section(_build(tmp_path / "x.html", results), "inputs")
+        assert model_page.SHAP_HEADING not in unescape(section) and "chart-shap" not in section
+        assert len(_tables(section)) == 2
+
+    @pytest.mark.parametrize("name, trained", [("band", config.MODEL_KINDS),
+                                               ("nine", config.MODEL_FILE_KINDS)])
+    def test_each_panel_holds_its_own_model_s_dots(self, pages, name, trained):
+        # For each column, in its row, the grey hours with no value, then the others, coloured by
+        # it. The interventional dots come first and are shown, then the conditional ones, hidden,
+        # and the rows open with the interventional columns' names. A single-contract model's
+        # panel holds that model's dots, not its pair model's
+        results = fx.model_results(saved="band", trained=trained)
+        kinds = list(results.shap)
+        assert set(kinds) >= set(trained) - {config.MODEL_AVERAGE_KIND}
+        traces, layout = _figure(pages[name], model_page._SWARM_CHART)
         half = 2 * config.MODEL_IMPORTANCE_TOP
-        for place, kind in enumerate(config.MODEL_KINDS):
+        for place, kind in enumerate(kinds):
             number = str(place + 1) if place else ""
             panel = [trace for trace in traces
                      if (trace["xaxis"], trace["yaxis"]) == (f"x{number}", f"y{number}")]
@@ -1490,15 +1537,6 @@ class TestLowerSections:
                 for row, (column, dots) in enumerate(table) for empty in (True, False)], kind
             assert layout[f"yaxis{number}"]["ticktext"] == [
                 column for column, _ in results.shap[kind]], kind
-        grey, coloured = traces[:2]
-        assert grey["customdata"] == ["n/a"] and coloured["marker"]["color"][0] == 0.0
-        # Plotly shows the raw figure for a format that asks for a plus sign
-        assert "%{x:.1f} pts" in coloured["hovertemplate"]
-        # No model with SHAP values: no row, and everything below it still there
-        results.shap = results.conditional_shap = {}
-        section = _section(_build(tmp_path / "x.html", results), "inputs")
-        assert model_page.SHAP_HEADING not in unescape(section) and "chart-shap" not in section
-        assert len(_tables(section)) == 2
 
     def test_eight_models_are_eight_panels_in_one_chart(self, pages):
         page = pages["nine"]
@@ -1742,9 +1780,9 @@ class TestLowerSections:
             assert [row[0].text for row in table[1:]] == MONTH_ROWS, key
             assert _notes(block.html)[0].startswith(figures[key] + ": ")
 
-    def test_by_month_shows_each_month_s_own_scores(self, pages):
-        results = fx.model_results(saved="band")
-        views = _month_views(pages["band"])
+    def test_by_month_shows_each_month_s_own_scores(self, drawn):
+        results, page = drawn
+        views = _month_views(page)
         for key in MONTH_FORECASTS:
             table, = _tables(views[key].html)
             write = (lambda v: f"{v:.2f}") if key == "accuracy_ratio" else (
@@ -1760,9 +1798,9 @@ class TestLowerSections:
         assert table[1][1].title.startswith("90% range: ")
         assert _tables(views["trades"].html)[0][1][0].title == ""
 
-    def test_by_month_money_is_each_month_s_part_of_the_replay_under_the_rules(self, pages):
-        results = fx.model_results(saved="band")
-        views = {key: _tables(block.html)[0] for key, block in _month_views(pages["band"]).items()
+    def test_by_month_money_is_each_month_s_part_of_the_replay_under_the_rules(self, drawn):
+        results, page = drawn
+        views = {key: _tables(block.html)[0] for key, block in _month_views(page).items()
                  if key in MONTH_MONEY}
         first = fx.MONTHS[0]
         names = [cell.parts[0] for cell in views["trades"][0]]
@@ -1931,9 +1969,9 @@ class TestLowerSections:
             assert [cell.parts[0] for cell in table[0]] == before + columns, key
             assert [row[0].text for row in table[1:]] == BAND_ROWS, key
 
-    def test_by_mid_spread_shows_each_band_s_own_scores(self, pages):
-        results = fx.model_results(saved="band")
-        views = _figure_views(pages["band"], "bands")
+    def test_by_mid_spread_shows_each_band_s_own_scores(self, drawn):
+        results, page = drawn
+        views = _figure_views(page, "bands")
         for key in MONTH_FORECASTS:
             table, = _tables(views[key].html)
             write = (lambda v: f"{v:.2f}") if key == "accuracy_ratio" else (
@@ -1948,10 +1986,10 @@ class TestLowerSections:
                     value = scored.metrics[key][name.parts[0]][0]
                     assert cell.text == ("n/a" if value is None else write(value)), (key, band)
 
-    def test_by_mid_spread_money_counts_each_trade_in_the_band_it_was_bought_in(self, pages):
-        results = fx.model_results(saved="band")
+    def test_by_mid_spread_money_counts_each_trade_in_the_band_it_was_bought_in(self, drawn):
+        results, page = drawn
         views = {key: _tables(block.html)[0]
-                 for key, block in _figure_views(pages["band"], "bands").items()
+                 for key, block in _figure_views(page, "bands").items()
                  if key in BAND_MONEY}
         replays = results.views[(fx.MONTHS[0], "all")].replays
         names = [cell.parts[0] for cell in views["trades"][0]]
@@ -2220,13 +2258,15 @@ CONTRACT_LABELS = ["Accuracy ratio", "Brier score", "Log loss", "Share settled Y
 SINGLES = tuple(config.MODEL_NAMES[kind] for kind in config.MODEL_CONTRACT_KINDS)
 
 
-def _cap_text(figures: dict, column: str, why: str) -> tuple[str, str]:
-    """A cap figure's cell for one column: its text and its hover text."""
+def _cap_text(part, key: str, column: str, why: str) -> tuple[str, str]:
+    """A cap figure's cell for one column of a view, month or band: its text and hover text."""
+    figures = getattr(part, key)
     if column not in figures:
         return "–", ""
     if figures[column] is None:
         return "n/a", why
-    return _pct(figures[column]), ""
+    hours = f"{round(figures[column] * part.rows):,} of {part.rows:,} hours"
+    return _pct(figures[column]), hours if key == "at_cap" else ""
 
 
 def _names(table: list[list[Cell]]) -> list[str]:
@@ -2257,14 +2297,47 @@ class TestSingleContractModels:
         for (start, row_set), view in results.views.items():
             table = _rows(_blocks(page)[("view", start.isoformat(), row_set)].html)
             rows = table[1 + len(FORECAST_LABELS):][:len(CAP_ROWS)]
-            for row, figures, (_, why) in zip(rows, (view.at_cap, view.cap_size, view.cap_stake),
-                                              CAP_ROWS, strict=True):
+            for row, key, (_, why) in zip(rows, ("at_cap", "cap_size", "cap_stake"), CAP_ROWS,
+                                          strict=True):
                 for column, cell in zip(view.columns, row[1:], strict=True):
-                    assert (cell.text, cell.title) == _cap_text(figures, column, why), (
+                    assert (cell.text, cell.title) == _cap_text(view, key, column, why), (
                         start, row_set, column)
-                    shown.add(cell.title or cell.text[-1])
+                    shown.add(cell.title if cell.text == "n/a" else cell.text[-1])
         # The made-up figures give each of the three reasons, a share and a dash
         assert shown == {"%", "–", *(why for _, why in CAP_ROWS)}
+
+    def test_a_cap_share_reads_0_only_when_it_is_0(self, tmp_path):
+        # Two hours in a million, and none: as a plain percent both would read 0.0%
+        results = fx.model_results(saved="band", trained=config.MODEL_FILE_KINDS)
+        few, none, month = "XGBoost (single)", "Logit (single)", fx.MONTHS[0]
+        for parts, key in ((results.views, (month, "all")), (results.month_scores, month),
+                           (results.band_scores, 0)):
+            parts[key] = dataclasses.replace(parts[key], rows=1_000_000)
+            parts[key].at_cap.update({few: 0.000002, none: 0.0})
+            parts[key].cap_size.update({few: 0.0004, none: None})
+        results.views[(month, "all")].cap_stake.update({few: 0.0004, none: 0.0})
+        assert not backtester.model_results_problems(results)
+        page = _build(tmp_path / "x.html", results)
+
+        def cells(row: list[Cell], table: list[list[Cell]]) -> list[tuple[str, str]]:
+            """The two models' cells in one row of a table: each one's text and hover text."""
+            names = [cell.parts[0] for cell in table[0]]
+            return [(row[names.index(name)].text, row[names.index(name)].title)
+                    for name in (few, none)]
+
+        first = _rows(_blocks(page)[("view", month.isoformat(), "all")].html)
+        rows = {row[0].text: row for row in first[1:]}
+        drawn = {label: [cells(rows[label], first)] for label, _ in CAP_ROWS}
+        for key, label in (("at_cap", CAP_ROWS[0][0]), ("cap_size", CAP_ROWS[1][0])):
+            for block in (_month_views(page)[key], _figure_views(page, "bands")[key]):
+                table = _tables(block.html)[0]
+                drawn[label].append(cells(table[1], table))
+        assert drawn == {
+            "At the 99.9% cap": [[("under 0.1%", "2 of 1,000,000 hours"),
+                                  ("0.0%", "0 of 1,000,000 hours")]] * 3,
+            "Stake on a capped pair": [
+                [("under 0.1%", ""), ("n/a", "No hour reached the cap")]] * 3,
+            "Share of buying at the cap": [[("under 0.1%", ""), ("0.0%", "")]]}
 
     def test_each_cap_row_says_what_it_means(self, singles):
         _, page = singles
@@ -2335,8 +2408,9 @@ class TestSingleContractModels:
             f"{counted} Each figure is one contract's chance of settling YES. The bot only ever "
             "trades these models as pairs, on the combined chance in the first table. A model can "
             "beat the price on single contracts and still lose on pairs, because much of what it "
-            "knows about an event is the same for both contracts and cancels. Only the first "
-            "table tests pairs.")
+            "knows about an event is the same for both contracts and cancels. Of these two tables "
+            "only the first tests pairs; “Models against the Kalshi price” below compares every "
+            "model with Kalshi's price on pairs.")
         assert left_out == ("Precision, Recall, F1, F0.5 and the money rows are left out, because "
                             "they judge a decision to buy, and the bot never buys one contract "
                             "alone.")
@@ -2387,10 +2461,11 @@ class TestSingleContractModels:
         assert help_.endswith(sentences[1])
 
     def test_the_learned_note_says_the_network_s_hours_hold_its_kept_back_events(self, pages):
+        # "Any": with every event calibrating a model, none is kept back to do it
         for name in ("band", "two"):
             text = " ".join(_notes(_section(pages[name], "learned")))
-            assert ("without the events kept back to calibrate it. For the neural network they "
-                    "include the events it kept back to decide when to stop.") in text, name
+            assert ("without any events kept back to calibrate it. For the neural network they "
+                    "include any events it kept back to decide when to stop.") in text, name
 
     def test_the_inputs_section_names_and_explains_their_columns(self, singles):
         _, page = singles
@@ -2474,7 +2549,7 @@ class TestSingleContractModels:
             found = results.month_scores[month]
             assert row[0].title == f"{found.rows:,} hours from {found.events} events"
             assert [(cell.text, cell.title) for cell in row[1:]] == [
-                _cap_text(getattr(found, key), column, why) for column in _names(table)]
+                _cap_text(found, key, column, why) for column in _names(table)]
         # By mid spread keeps the Events and Share paid columns of the scored hours
         table = _tables(by_band.html)[0]
         assert [cell.parts[0] for cell in table[0][:3]] == ["Mid spread", "Events", "Share paid"]
@@ -2484,7 +2559,7 @@ class TestSingleContractModels:
             assert (row[0].title, row[1].text) == (f"{found.rows:,} hours", str(found.events))
             assert row[2].text == _pct(found.metrics["share_paid"]["Logit"][0])
             assert [(cell.text, cell.title) for cell in row[3:]] == [
-                _cap_text(getattr(found, key), column, why) for column in columns]
+                _cap_text(found, key, column, why) for column in columns]
 
     def test_by_month_shows_the_settings_picked_and_why_on_hover(self, singles):
         _, page = singles
@@ -2496,8 +2571,13 @@ class TestSingleContractModels:
             "Random forest": ["fixed"] * 4,
             "XGBoost": ["5 rounds, depth 2, min. weight 1,500", "5 rounds, depth 2, min. weight 1",
                         "5 rounds, depth 5, min. weight 1,500", "5 rounds, depth 5, min. weight 1"],
-            "Neural network": ["own stop", "1 pass", "3 passes", "10 passes"]}
-        picked |= {f"{name} (single)": texts for name, texts in picked.items()}
+            "Neural network": ["own stop", "1 pass", "3 passes", "10 passes"],
+            "Logit (single)": ["C 0.0001", "C 0.001", "C 1", "C 0.00001"],
+            "Random forest (single)": ["fixed"] * 4,
+            "XGBoost (single)": [
+                "25 rounds, depth 1, min. weight 1", "25 rounds, depth 2, min. weight 1,500",
+                "25 rounds, depth 2, min. weight 1", "25 rounds, depth 5, min. weight 1,500"],
+            "Neural network (single)": ["1 pass", "3 passes", "10 passes", "own stop"]}
         for name, texts in picked.items():
             assert [row[place[name]].text for row in table[1:]] == texts, name
         for name in ("Kalshi's price", fx.BAND_NAME, "Equal average"):
@@ -2512,9 +2592,8 @@ class TestSingleContractModels:
             "other could not be told apart from it. The cautious rule would have taken 5 rounds, "
             "depth 5, min. weight 1,500.")
         assert table[3][place["Neural network (single)"]].title == (
-            "Lowest log loss of 4 tried: 0.548 on 64 held-back events, worth 38 equal ones. 2 "
-            "others could not be told apart from it. The cautious rule would have taken own "
-            "stop.")
+            "Lowest log loss of 4 tried: 0.563 on 64 held-back events, worth 38 equal ones. 2 "
+            "others could not be told apart from it. The cautious rule would have taken 1 pass.")
         assert table[1][place["Random forest"]].title == "This model has no settings to pick"
         told, under = _notes(block.html)[:2]
         assert told == ("Settings picked: The settings each model used that month, picked on "

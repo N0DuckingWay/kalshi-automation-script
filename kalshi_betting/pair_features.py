@@ -65,11 +65,13 @@ Dependencies:
     (write_pair_data) for every column's computation, one contract's event
     types (contract_event_types) and the filing rule (contract_labels);
     model_lab.py imports
-    it for the column names (SNAPSHOT_COLUMNS, PAIR_INPUT_COLUMNS and
-    KEPT_AS_STORED_COLUMNS, those reshaping hands on unchanged), the
+    it for the column names (SNAPSHOT_COLUMNS, PAIR_INPUT_COLUMNS,
+    CONTRACT_COLUMNS and EVENT_TYPE_COLUMNS, and KEPT_AS_STORED_COLUMNS and
+    CONTRACT_KEPT_AS_STORED_COLUMNS, those reshaping hands on unchanged), the
     list of columns a model may read, the one-hot name check and the moment
-    contract A's stated deadline ends (deadline_end_ts), for how much each
-    training row counts;
+    the stated deadline of contract A, or of a single contract, ends
+    (deadline_end_ts), for how much each training row counts and for which
+    single contracts are one event;
     model_live.py imports it to build a live pair's model row (every
     hourly column, the pair facts, the one-hot values and the filing
     rule, contract_labels), and to check a model file's columns;
@@ -745,8 +747,10 @@ def _column_meanings() -> dict[str, str]:
             "The deadline the contract's wording states, as an ISO date "
             "(YYYY-MM-DD): the last day it includes, read from its wording (its "
             "event title, title and outcome label)."),
-        "open_ts": ("When the contract's market opened, in Unix seconds (UTC). "
-                    "For reference only: never a model input."),
+        "open_ts": (
+            "When the contract's market opened, in Unix seconds (UTC). For a "
+            "contract stored on its own, training uses it to tell which contracts "
+            "are one event. Never a model input."),
         "close_ts": (
             "When the contract's market closed, in Unix seconds (UTC). A \"by "
             "<date>\" market closes early once its event happens, so this can "

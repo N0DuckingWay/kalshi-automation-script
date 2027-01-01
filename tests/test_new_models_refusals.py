@@ -195,10 +195,19 @@ def test_a_stopped_build_of_this_run_has_to_be_finished_first(folder, older):
 
 
 def test_too_little_disk_space_says_how_much_is_needed(folder, monkeypatch):
-    monkeypatch.setattr(nm.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(
-        10 ** 12, 10 ** 12, 2_900_000_000))
-    said = _refused(folder)
-    assert "needs 3 GB of free disk space, and 2.9 GB is free" in said
+    """Room for a second copy of the forecasts, however big their file has grown, and 3 GB more."""
+    def leave(free: int) -> None:
+        """Make the disk have this many bytes free."""
+        monkeypatch.setattr(nm.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(
+            10 ** 12, 10 ** 12 - free, free))
+
+    needed = (folder / FORECASTS).stat().st_size + 3_000_000_000
+    for free in (2_900_000_000, needed - 1):
+        leave(free)
+        assert (f"needs {needed / 1e9:.1f} GB of free disk space, and {free / 1e9:.1f} GB is free"
+                in _refused(folder))
+    leave(needed)
+    assert nm.run(DAY).startswith("No model changed")
 
 
 def test_a_refusal_after_training_warns_about_the_file_no_page_shows(folder, monkeypatch):

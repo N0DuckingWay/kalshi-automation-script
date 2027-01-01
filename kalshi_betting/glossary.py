@@ -471,8 +471,8 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "on either contract fall in one group, and the pairs of a group resolve "
      "together, because one outcome decides them all. The single-contract table "
      "groups single contracts instead: events are also joined when they ask one "
-     "question by the same deadline, or were planned to be open together long enough "
-     "that one outcome can settle both.",
+     "question and either have the same deadline or were planned to be open together "
+     "long enough that one outcome can settle both.",
      "Pairs on one event are not separate pieces of evidence, so the number of "
      "events, not of rows or pairs, is how many separate outcomes a figure rests "
      "on.",
@@ -522,8 +522,10 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "buy at any hour.",
      _MODELS),
     ("Weight (input column)",
-     "An input column's share of everything a model leaned on. How it is measured "
-     "depends on the kind of model, so compare weights within one model.",
+     "An input column's share of everything the model itself leaned on. A price its "
+     "forecast starts from is not counted, though Avg. effect and the dots include it. "
+     "How a weight is measured depends on the kind of model, so compare weights within "
+     "one model.",
      "Shows which facts about a pair a model uses most.",
      _MODELS),
     ("Standard deviation",
@@ -549,7 +551,8 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "held between 0.1% and 99.9%, where A and B are its chances for the earlier and "
      "the later contract. The bot only ever trades it as pairs.",
      "It learns from far more settled contracts than a pair model learns from pairs; "
-     "whether that helps on pairs shows in the first table.",
+     "whether that helps on pairs shows in the first table and in the comparison with "
+     "the Kalshi price.",
      _MODELS),
     ("At the 99.9% cap",
      "Share of hours where the forecast is 99.9%, the highest chance a model may give. A "

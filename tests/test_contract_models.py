@@ -6,13 +6,15 @@ Last edited by: Claude
 Purpose:
     Tests the training of the four models that forecast one contract at a time
     and trade pairs (config.MODEL_CONTRACT_KINDS): which contracts each month's
-    model learns from, and which of their hours and columns, which contracts
-    count as one event, that a pair's forecast comes from its two contracts'
-    chances, which single contracts are scored, what a later run keeps, and
-    that the models of pairs are the same with and without them. It also tests
-    what the final models' effect figures explain, and that a final model file
-    made from a pair database of another format is made again. The parts such a
-    model is saved in are tested in tests/test_model_wrappers.py.
+    model learns from, and which of their hours and columns, which of their
+    events pick its settings and how the events are dealt out to calibrate it,
+    which contracts count as one event, that a pair's forecast comes from its
+    two contracts' chances, that each model's results are of its own forecasts,
+    which single contracts are scored, what a later run keeps, and that the
+    models of pairs are the same with and without them. It also tests what the
+    final models' effect figures explain, and that a final model file made from
+    a pair database of another format is made again. The parts such a model is
+    saved in are tested in tests/test_model_wrappers.py.
 
 Dependencies:
     kalshi_betting's backtester (its check of a run's results), config,
@@ -96,6 +98,9 @@ _SHARED_QUESTIONS = {
     "KXSTRIKE-JUL": _STRIKE}
 # Stored without its opening, and stored with neither an opening nor a quoted hour
 _NO_OPENING, _NO_HOURS = "KXSTRIKE-LATE", "KXSTRIKE-MUTE"
+# The two first quoted long after they opened, the first of them only in its last 19 hours ->
+# how many hours after
+_QUOTED_LATE = {"KXSTRIKE-EARLY": 245, "KXMEET-3-T": 100}
 
 
 # ── The made-up single contracts ──────────────────────────────────────────────
@@ -213,6 +218,7 @@ def _write_single_contracts(path: Path) -> None:
         for number, contract in enumerate(contracts, start=1):
             rows = [] if contract.ticker == _NO_HOURS else _hour_rows(
                 contract, np.random.default_rng(70_000 + number))
+            rows = rows[_QUOTED_LATE.get(contract.ticker, 0):]
             opened = None if contract.ticker in (_NO_OPENING, _NO_HOURS) else contract.open_ts
             types = [int(name in fixture.EVENT_TYPES[contract.tags[0]])
                      for name in pair_features.EVENT_TYPE_COLUMNS]
@@ -395,7 +401,11 @@ def test_a_contract_teaches_only_once_its_own_deadline_and_settlement_are_past(
 
 
 def test_a_training_row_is_one_contract_at_one_quoted_hour(database, contracts, rows, constants):
-    """Its columns read by name from the database, its vote one over the contract's planned hours."""
+    """
+    Its columns read by name from the database, its vote one over the contract's planned hours.
+
+    Those run from the contract's first quoted hour, not from its opening, to its deadline's end.
+    """
     order = {name: place for place, name in enumerate(rows.plan.columns)}
     held = _rows(database, (
         "SELECT c.ticker, h.ts, c.resolved_yes, c.first_quoted_ts, c.stated_deadline, c.category, "
@@ -413,6 +423,7 @@ def test_a_training_row_is_one_contract_at_one_quoted_hour(database, contracts, 
     planned = [max((pair_features.deadline_end_ts(date.fromisoformat(row[4])) - row[3]) / _HOUR,
                    constants.weight_min_life_hours) for row in held]
     assert rows.votes == pytest.approx([1 / hours / rows.rate for hours in planned])
+    assert _QUOTED_LATE.keys() <= {row[0] for row in held}
     names = [*(f"own_{name}" for name in pair_features.CONTRACT_COLUMNS),
              *pair_features.EVENT_TYPE_COLUMNS]
     expected = np.array([[np.nan if value is None else value for value in row[7:]]
@@ -426,6 +437,31 @@ def test_a_training_row_is_one_contract_at_one_quoted_hour(database, contracts, 
     # Every hourly column, whether or not it is ever filled, then what enough events carry
     assert set(names[:23]) <= set(order) and len(order) == rows.inputs.shape[1]
     assert all(value is None for value in (rows.month_k, rows.validation_k, *rows.fold_k))
+
+
+def test_each_event_of_contracts_is_held_back_whole_and_dealt_to_one_part(database, contracts,
+                                                                          rows):
+    """
+    Both by the contracts' own stated deadlines, never by when one was quoted or settled.
+
+    The newest events pick the settings, so nothing that picks them may learn from an hour of
+    those. Each part's forecasts come from a model that learned from the other parts.
+    """
+    stated = dict(_rows(database, "SELECT ticker, stated_deadline FROM single_contracts"))
+    newest, size = {}, dict.fromkeys(contracts.groups, 0)
+    for place in rows.plan.pairs:
+        event = contracts.groups[contracts.group[place]]
+        newest[event] = max(newest.get(event, ""), stated[contracts.ticker[place]])
+        size[event] += 1
+    order = sorted(newest, key=lambda event: (newest[event], event))
+    # The fewest that hold a tenth of the contracts
+    held = order[-7:]
+    assert sum(size[event] for event in held) >= 0.1 * len(rows.plan.pairs) > sum(
+        size[event] for event in held[1:])
+    events = [contracts.groups[event] for event in rows.events]
+    assert rows.validation.tolist() == [event in held for event in events]
+    part = {event: place % 5 for place, event in enumerate(order)}
+    assert rows.folds.tolist() == [part[event] for event in events]
 
 
 def test_the_newest_contracts_can_be_kept_back_to_calibrate(conn, facts, contracts, constants):
@@ -485,8 +521,9 @@ def test_contracts_that_can_resolve_together_are_one_event(database, contracts):
     # One question by one deadline from two series, though each was open for 18 hours only
     assert group["KXRAIN-JUN10-T"] == group["KXWEATHER-JUN10-T"]
     # One question at deadlines too far apart for a pair: the two short ones never met, and the
-    # long one, planned to last over both, had settled before either opened. The late one's
-    # opening is not known, so its first quoted hour stands in; one with neither joins nobody
+    # long one, planned to last over both, had settled before either opened. The early one was
+    # open for 11 days, though quoted only in its last 19 hours. The late one's opening is not
+    # known, so its first quoted hour stands in; one with neither joins nobody
     assert len({group[f"KXSTRIKE-{name}"] for name in ("LONG", "EARLY", "LATE")}) == 1
     assert group[_NO_HOURS] != group["KXSTRIKE-LONG"]
     # A question asked again every week is a new one each week: six weeks on five events
@@ -589,14 +626,19 @@ def test_a_month_whose_pairs_cannot_be_fitted_trains_neither(database, folder, m
 
 # ── The forecasts of pairs ────────────────────────────────────────────────────
 
-def _problems(run: model_lab.TrainingRun) -> list[str]:
-    """What is wrong with a run's results as the backtest builds them, with no trade in a replay."""
+def _results(run: model_lab.TrainingRun) -> backtester.ModelResults | None:
+    """A run's results as the backtest builds them, with no trade in a replay."""
     saved = replace(config.live_settings(), tier_floors=False, spread_band=(0.0, 1.0),
                     interval_discount=_REPLAY_K, size_cap=0.2)
-    return backtester.model_results_problems(backtester._model_results(
+    return backtester._model_results(
         run, saved=backtester._saved_rule(saved, date(2026, 12, 17), 0.2), entries=[],
         saved_entries=[], start_date=_MONTH, initial_balance=1_000.0, run_k=_REPLAY_K,
-        series_categories=None, live=saved))
+        series_categories=None, live=saved)
+
+
+def _problems(run: model_lab.TrainingRun) -> list[str]:
+    """What is wrong with a run's results."""
+    return backtester.model_results_problems(_results(run))
 
 
 def test_every_kind_forecasts_the_same_hours_of_the_same_pairs(run):
@@ -609,6 +651,45 @@ def test_every_kind_forecasts_the_same_hours_of_the_same_pairs(run):
     assert run.tested_months == (_MONTH, date(2026, 11, 1))
     assert set(run.history) == set(_BOTH) and set(run.settle_dropped) == set(run.tested_months)
     assert _problems(run) == []
+
+
+def test_each_models_figures_are_of_its_own_forecasts(run):
+    """
+    Its score on pairs, its scores on single contracts and how often its chance is at its most.
+
+    Single contracts are scored twice: one at a time, and as the two contracts of each pair hour
+    the saved rules allow, which here is every pair hour.
+    """
+    results, view, asked = _results(run), (_MONTH, "all"), (_ts(_MONTH), "all")
+    first, second = results.views[view], results.contract_views[view]
+    rules = (_MONTH, config.MODEL_ROW_SET_RULES)
+    assert results.views[rules].rows == first.rows
+    shown, own = {}, {}
+    for kind in _BOTH:
+        name = config.MODEL_NAMES[kind]
+        pairs = model_lab.scored_rows(run.predictions_file, kind, *asked)
+        shown["pairs", kind] = first.metrics["brier_score"][name][0]
+        own["pairs", kind] = np.mean((pairs.p - pairs.paid) ** 2)
+        if kind in _KINDS:
+            alone = model_lab.contract_scored_rows(run.predictions_file, kind, *asked)
+            shown["contracts", kind] = second.metrics["brier_score"][name][0]
+            own["contracts", kind] = np.mean((alone.p - alone.settled_yes) ** 2)
+            both = model_lab.leg_rows(run.predictions_file, kind, *asked)
+            shown["cap", kind] = first.at_cap[name]
+            cap = config.MODEL_PROBABILITY_BOUNDS[1] - config.PRICE_EPSILON
+            own["cap", kind] = np.mean(both.p >= cap)
+            # Each contract's hour once, as first met: a contract can be in several pairs
+            legs, told = both.contracts, {}
+            for contract, ts, p, yes in zip(legs.contract.tolist(), legs.ts.tolist(),
+                                            legs.p.tolist(), legs.settled_yes.tolist(),
+                                            strict=True):
+                if yes >= 0:
+                    told.setdefault((contract, ts), (p - yes) ** 2)
+            shown["rules", kind] = results.contract_views[rules].metrics["brier_score"][name][0]
+            own["rules", kind] = np.mean(list(told.values()))
+    assert shown == pytest.approx(own, abs=1e-12)
+    # No two models have the same figure, so one shown in place of another is seen
+    assert len({(what, round(float(figure), 9)) for (what, _), figure in own.items()}) == len(own)
 
 
 @pytest.mark.parametrize("kind", _KINDS)
@@ -992,6 +1073,13 @@ def test_a_change_to_what_only_they_read_leaves_every_model_of_pairs_alone(
 
 
 # ── What a single-contract model is made of ───────────────────────────────────
+
+def test_the_kinds_with_settings_to_try_pick_some_for_every_month(run):
+    """On the events of contracts held back, as the models of pairs do on theirs."""
+    for kind in ("contract_logit", "contract_xgboost"):
+        picks = dict(run.picked[kind])
+        assert all(picks[month].settings and picks[month].events for month in run.tested_months)
+
 
 def test_the_logit_is_fitted_with_the_contracts_price_and_every_month_is_logged(run, contracts,
                                                                                 rows):

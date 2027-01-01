@@ -86,8 +86,8 @@ Notes:
     read_model_manifest is the one reader that turns the models folder's
     manifest into entries (newest first; a missing or damaged file gives
     nothing and a damaged entry is skipped, never an error; model_lab's
-    writer reads the file only to add to it), and check_model_pin says
-    whether a pinned model file can be used: a regular file in MODELS_DIR,
+    writer reads the file only to add to it), and check_model_pin checks
+    a pinned model file without loading it: a regular file in MODELS_DIR,
     not a link, whose SHA-256 is the pin's, listed in the manifest, trained
     under the installed library versions. Both use the standard library only, so
     the defaults server and the scheduler can call them.
@@ -1365,10 +1365,10 @@ NEW_MODELS_COMMAND = "python3 -m kalshi_betting.backtest --new-models-only"
 # The folder that command prepares its files in before it swaps them into place,
 # in the checkout's own folder so that a swap is a rename.
 NEW_MODELS_DIRNAME = ".new-models"
-# It needs this much free disk, in GB (10^9 bytes): room for a second copy of the
-# forecasts file, of the saved backtest and of both pages, and for the new files
-# beside the page.
-NEW_MODELS_MIN_FREE_GB = 3
+# The free disk it needs beside room for a second copy of the forecasts file as it
+# is, in GB (10^9 bytes): for what kinds added to that file take, for a second copy
+# of the saved backtest and of both pages, and for the new files beside the page.
+NEW_MODELS_SPARE_GB = 3
 
 # The file in PROJECT_ROOT (gitignored) where every full backtest run saves
 # what it hands the dashboard, right after the sweep: the BacktestSweep, the
@@ -2613,15 +2613,15 @@ MODEL_TUNING_GRIDS: dict[str, dict[str, tuple]] = {
 # changed, so raise a kind's number by 1 with any change to the training code
 # that could give that kind another model or other scores. Its models and its
 # single-contract kind's are then trained again and no others. Code that only runs
-# with a switch of
-# MODEL_CHANGES on has a version word of its own in model_lab.py, to change
-# instead, and so has the code that picks settings (_TUNING_VERSION). A change
-# to model_wrappers.EventStopNetwork raises the neural network's number here as
-# well as _SIZED_VERSION. tests/test_training_versions.py fails when the
-# training code changes and what it asks for was not raised. 1 is where every
-# kind starts and is left out of a model's key (model_lab._model_key). Each
-# kind is spelled out: a loop over
-# MODEL_KINDS here would make every saved backtest look like another version's
+# with a switch of MODEL_CHANGES on has a version word of its own in model_lab.py,
+# to change instead. The price start and the reshaped inputs have two: one for the
+# pair models and one for the single-contract models. The code that picks settings
+# has a word too (_TUNING_VERSION). A change to model_wrappers.EventStopNetwork
+# raises the neural network's number here as well as _SIZED_VERSION.
+# tests/test_training_versions.py fails when the training code changes and what it
+# asks for was not raised. 1 is where every kind starts and is left out of a model's
+# key (model_lab._model_key). Each kind is spelled out: a loop over MODEL_KINDS here
+# would make every saved backtest look like another version's
 # (backtest._config_closure counts a loop's variable as a setting)
 MODEL_TRAINING_VERSIONS: dict[str, int] = {
     "logit": 1, "random_forest": 1, "xgboost": 1, "neural_network": 2}
@@ -7247,7 +7247,7 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
 
 def check_model_pin(pin) -> str | None:
     """
-    Check that a pinned model file can be used here: say what is wrong, or None.
+    Check a pinned model file without loading it: say what is wrong, or None.
 
     A pin names a model file by its bare name and its SHA-256 (ModelPin).
     The file must be MODELS_DIR / pin.file (the folder read when it is
@@ -7257,14 +7257,17 @@ def check_model_pin(pin) -> str | None:
     library versions that entry records must be the installed ones
     (installed_model_libraries), since a model pickled under other versions
     may not load, or may forecast differently. The checks run in that order
-    and the first that fails is named. Standard library only. Its callers
-    are model_lab's --show-pins, model_live.load_pinned_model, which
-    loads a model file only once this check passes (main.py loads one in
-    every run in model mode, real-money and scheduled runs included), and the
-    defaults server, which refuses to save, trade or dry-run settings with a model
-    whose file fails it, and also calls it for each file its Model menu
-    would offer, for the proposal's own model on each trading page in model
-    mode, and for the saved model on each Scheduler tab load.
+    and the first that fails is named. A model trained on a pair database of
+    another format passes them all: only model_live.load_pinned_model, which
+    loads the file, refuses it. Standard library only. Its callers are the
+    scheduler as it starts, model_lab's --show-pins,
+    model_live.load_pinned_model, which loads a model file only once this
+    check passes (main.py loads one in every run in model mode, real-money
+    and scheduled runs included), and the defaults server, which refuses to
+    save, trade or dry-run settings with a model whose file fails it, and
+    also calls it for each file its Model menu would offer, for the
+    proposal's own model on each trading page in model mode, and for the
+    saved model on each Scheduler tab load.
 
     Args:
         pin: The pin to check (anything but a ModelPin fails).

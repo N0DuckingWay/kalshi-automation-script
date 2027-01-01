@@ -28,7 +28,8 @@ Notes:
 
     It refuses while a version still has to be raised, or when one was
     lowered. For a change that cannot alter any model, such as a new name for
-    a variable, add --same-models.
+    a variable, add --same-models. Add it too once the word of the only models
+    a change alters is raised, when the check asks for others' as well.
 
     Comments, docstrings and layout do not count as code here.
 """
@@ -39,6 +40,7 @@ import hashlib
 import json
 import shutil
 import sys
+from collections.abc import Iterable
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -66,10 +68,19 @@ _IN_USE = {"_PRICE_START_VERSION": config.MODEL_PRICE_START,
                                          and config.MODEL_RESHAPED_INPUTS,
            "_PAIR_FROM_CONTRACTS_VERSION": bool(config.MODEL_CONTRACT_KINDS)}
 _WORDS = tuple(_IN_USE)
-_ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS), *_WORDS)
+# The two sorts of trained model, and each version that only one sort has in its key. Both have
+# the others: a kind's number is in its single-contract model's key too. The average trains
+# nothing, and its word is in its own key alone
+_PAIRS, _SINGLES, _AVERAGE = "the pair models", "the single-contract models", "the average"
+_ONE_SORT = {"_PRICE_START_VERSION": _PAIRS, "_RESHAPED_VERSION": _PAIRS,
+             "_OWN_PRICE_START_VERSION": _SINGLES, "_CONTRACT_RESHAPED_VERSION": _SINGLES,
+             "_PAIR_FROM_CONTRACTS_VERSION": _SINGLES, "_AVERAGE_VERSION": _AVERAGE}
+_ANY = (*(f"MODEL_TRAINING_VERSIONS[{kind}]" for kind in config.MODEL_KINDS),
+        *(word for word in _WORDS if word != "_AVERAGE_VERSION"))
 # The code outside model_wrappers.py that a model, or a score kept with it, comes from, and
-# the versions of which at least one must be raised when it changes. _ANY marks the code every
-# model uses: raise the number of each kind the change alters, or the word of a switch that is on
+# the versions to choose from when it changes: one that every sort of model running the code
+# has in its key, or one of each sort's own (_ONE_SORT). _ANY marks the code every model uses:
+# raise the number of each kind the change alters, or the words of switches that are on
 _TRAINING_CODE = {
     **{f"model_lab.{name}": _ANY for name in (
         "_fit", "_fit_kind", "_fit_picked", "_estimator", "_untrained", "_own_kind", "_learn",
@@ -217,8 +228,14 @@ def _number(version: int | str) -> int:
     return version if isinstance(version, int) else int(version.rsplit("-", 1)[1])
 
 
+def _reached(versions: Iterable[str]) -> set[str]:
+    """The sorts of model that raising these versions gives another key."""
+    return {sort for name in versions
+            for sort in ([_ONE_SORT[name]] if name in _ONE_SORT else [_PAIRS, _SINGLES])}
+
+
 def _settled_by(piece: str) -> tuple[str, ...]:
-    """The versions that settle a change to a piece outside model_wrappers.py when one is raised."""
+    """The versions to choose from when a piece outside model_wrappers.py changes."""
     asked = _TRAINING_CODE[piece]
     # Code every model uses: the word of a switch that is off is in no key of theirs
     return tuple(name for name in asked if _IN_USE.get(name, True)) if asked == _ANY else asked
@@ -241,10 +258,17 @@ def _to_raise(record: dict, trees: dict[str, ast.Module], versions: dict) -> lis
         same = [name for name in asked if name not in raised]
         if piece in wrappers and same:
             problems.append(f"{piece} changed: raise {' and '.join(same)}")
-        elif piece not in wrappers and len(same) == len(asked):
+        elif piece not in wrappers and _reached(asked) - _reached(raised.intersection(asked)):
+            # What one sort alone has in its key leaves the other sort trained by the old code
+            own = {sort: ", ".join(name for name in asked if _ONE_SORT.get(name) == sort)
+                   for sort in (_PAIRS, _SINGLES)}
+            both = "" if not all(own.values()) else (
+                f"Only {_PAIRS} have {own[_PAIRS]} in their key, and only {_SINGLES} "
+                f"{own[_SINGLES]}: raise one of these with one of those. ")
             problems.append(f"{piece} changed: raise the one it alters of {', '.join(asked)}. "
-                            "For code that only runs with a switch that is off, change that "
-                            "switch's word, then record with --same-models")
+                            f"{both}For code that only one sort of model runs, or that only runs "
+                            "with a switch that is off, change its own word, then record with "
+                            "--same-models")
     return problems
 
 
@@ -267,7 +291,7 @@ def test_training_code_never_changes_without_a_version_raised():
 def test_only_a_higher_version_that_the_models_use_settles_a_change(monkeypatch):
     """A lowered number, or the word of a switch that is off, leaves the models as they are."""
     trees, versions = _edited("model_lab._estimator"), _versions()
-    logit, off = "MODEL_TRAINING_VERSIONS[logit]", "_AVERAGE_VERSION"
+    logit, off = "MODEL_TRAINING_VERSIONS[logit]", "_SIZED_VERSION"
     monkeypatch.setitem(_IN_USE, off, False)
     record = _record_now()
     record["versions"][logit] = 2
@@ -300,18 +324,34 @@ def _edited(piece: str) -> dict[str, ast.Module]:
     return trees
 
 
-# One piece of each sort: functions, classes, settings and the list of columns, from all four
-# files, used by every model, by one switch or by several
-@pytest.mark.parametrize("piece", [
-    "model_lab._fit", "model_lab.YARDSTICK_SCORES", "model_lab._own_model", "model_lab._tune",
-    "model_lab._final_average", "model_lab._PRICE_KEYWORDS", "model_live.forecast",
-    "model_wrappers.EventStopNetwork", "model_wrappers._Versioned", "model_wrappers.GAP_COLUMN",
-    "model_wrappers.log_odds", "pair_features.KEPT_AS_STORED_COLUMNS"])
-def test_a_change_to_any_piece_asks_for_its_own_version(piece):
-    """A piece changed alone is named; raising an unrelated version does not settle it, its own does."""
+# Functions, classes, settings and the list of columns, from all four files, used by every
+# model, by one switch or by several. Beside each piece outside model_wrappers.py, versions
+# that are enough together: one that both sorts of model have in their key, or one of each
+# sort's. A part of model_wrappers.py needs every version it asks for
+@pytest.mark.parametrize("piece, enough", [
+    ("model_lab._fit", ["MODEL_TRAINING_VERSIONS[logit]"]),
+    ("model_lab._learn", ["_RESHAPED_VERSION", "_PAIR_FROM_CONTRACTS_VERSION"]),
+    ("model_lab.YARDSTICK_SCORES", ["_ALL_EVENTS_VERSION"]),
+    ("model_live.forecast", ["_PRICE_START_VERSION", "_CONTRACT_RESHAPED_VERSION"]),
+    ("model_lab._own_model", ["_ALL_EVENTS_VERSION"]),
+    ("model_lab._own_model", ["_PRICE_START_VERSION", "_OWN_PRICE_START_VERSION"]),
+    ("model_lab._PRICE_KEYWORDS", ["_PRICE_START_VERSION", "_OWN_PRICE_START_VERSION"]),
+    ("model_lab._reshaped_names", ["_RESHAPED_VERSION", "_CONTRACT_RESHAPED_VERSION"]),
+    ("model_lab._tune", ["_TUNING_VERSION"]),
+    ("model_lab._final_average", ["_AVERAGE_VERSION"]),
+    ("pair_features.KEPT_AS_STORED_COLUMNS", ["_RESHAPED_VERSION"]),
+    *((f"model_wrappers.{name}", None) for name in ("EventStopNetwork", "_Versioned",
+                                                    "GAP_COLUMN", "log_odds"))])
+def test_a_change_to_any_piece_asks_for_its_own_version(monkeypatch, piece, enough):
+    """A piece changed alone is named; only its own versions settle it, and no part of them does."""
+    # The words a case raises are those of switches that are on, whichever way config.py has them:
+    # the word of a switch that is off settles nothing, which the test above this one checks
+    for word in {*(enough or ())} & set(_IN_USE):
+        monkeypatch.setitem(_IN_USE, word, True)
     record, versions, trees = _record_now(), _versions(), _edited(piece)
     wrappers = _wrapper_versions(trees["model_wrappers"])
     asked = wrappers.get(piece) or _settled_by(piece)
+    enough = enough or asked
     (problem,) = _to_raise(record, trees, versions)
     assert problem.startswith(f"{piece} changed: raise ")
     # With the space before it: _PRICE_START_VERSION also ends _OWN_PRICE_START_VERSION
@@ -320,7 +360,9 @@ def test_a_change_to_any_piece_asks_for_its_own_version(piece):
               for name, now in versions.items()}
     others = {name: raised[name] for name in versions if name not in asked}
     assert _to_raise(record, trees, versions | others) == [problem]
-    enough = asked if piece in wrappers else asked[:1]
+    for left_out in enough:
+        some = {name: raised[name] for name in enough if name != left_out}
+        assert len(_to_raise(record, trees, versions | some)) == 1, left_out
     assert _to_raise(record, trees, versions | {name: raised[name] for name in enough}) == []
 
 
@@ -508,6 +550,35 @@ def test_a_raised_version_changes_its_own_kinds_key_alone(base_db):
             assert [kind for kind in after if after[kind] != before[kind]] == [raised]
             seen.add(after[raised])
         assert len(seen) == 3
+
+
+def test_each_version_is_in_the_keys_of_the_sorts_of_model_named_above(base_db, monkeypatch):
+    """With every switch on, another value of it gives those models another key, and no others."""
+    constants = replace(
+        model_lab._constants_now(), price_start=True, calibration="all_events",
+        sized_to_events=True, reshaped_inputs=True,
+        # Something to pick for every kind: only then is the word of picking in its key
+        tuning_grids={kind: {"any": (1, 2)} for kind in config.MODEL_KINDS})
+    pairs = _rows(base_db, constants)
+    training = {**dict.fromkeys(config.MODEL_KINDS, pairs), **dict.fromkeys(
+        config.MODEL_CONTRACT_BASE, replace(pairs, unit=model_lab._CONTRACT_UNIT))}
+
+    def keys(constants: model_lab._Constants) -> dict[str, str]:
+        """The key of every kind that is trained."""
+        return {kind: _key(kind, rows, constants) for kind, rows in training.items()}
+
+    before = keys(constants)
+    numbers = {f"MODEL_TRAINING_VERSIONS[{kind}]": {**constants.training_versions, kind: 9}
+               for kind in config.MODEL_KINDS}
+    for name in _versions():
+        with monkeypatch.context() as patcher:
+            if name not in numbers:
+                patcher.setattr(model_lab, name, "changed-9")
+            after = keys(replace(constants, training_versions=numbers.get(
+                name, constants.training_versions)))
+        changed = {_SINGLES if config.is_contract_kind(kind) else _PAIRS
+                   for kind in training if after[kind] != before[kind]}
+        assert changed == _reached([name]) - {_AVERAGE}, name
 
 
 def test_raising_one_number_trains_that_kind_again_and_no_other(base_db, base_run, tmp_path,

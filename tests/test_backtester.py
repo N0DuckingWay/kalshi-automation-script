@@ -26249,26 +26249,27 @@ class TestForecastLookup:
 
     def test_one_lookup_per_trained_kind_in_model_kinds_order(self, monkeypatch):
         from kalshi_betting import model_lab
+        # A chance of its own for each kind, so a lookup that holds another kind's would show
+        own = {kind: 0.1 + 0.05 * place for place, kind in enumerate(config.MODEL_FILE_KINDS)}
         read = []
 
         def daily_forecasts(predictions_file, kind):
             """Each kind's rows, recording which file and kind were read."""
             read.append((predictions_file, kind))
-            return {("A", "B", 100): {"xgboost": 0.8, "logit": 0.6}[kind]}
+            return {("A", "B", 100): own[kind]}
 
         monkeypatch.setattr(model_lab, "daily_forecasts", daily_forecasts)
-        pins = {kind: make_model_pin(kind) for kind in ("xgboost", "logit")}
+        # The run lists them the other way round
+        pins = {kind: make_model_pin(kind) for kind in reversed(config.MODEL_FILE_KINDS)}
         run = SimpleNamespace(
             predictions_file="predictions.sqlite",
             final_models=tuple((pin.kind, pin.file, pin.digest, "2026-12-16T09:30:00Z",
                                 date(2026, 12, 15)) for pin in pins.values()))
         lookups = backtester._forecast_lookups(run)
-        # Logit comes before XGBoost in config.MODEL_FILE_KINDS
-        assert list(lookups) == ["logit", "xgboost"]
-        assert [lookups[kind].pin for kind in lookups] == [pins["logit"], pins["xgboost"]]
-        assert lookups["logit"]("A", "B", 100) == 0.6 and lookups["xgboost"]("A", "B", 100) == 0.8
-        assert sorted(read) == [("predictions.sqlite", "logit"),
-                                ("predictions.sqlite", "xgboost")]
+        assert list(lookups) == list(config.MODEL_FILE_KINDS)
+        assert {kind: lookup.pin for kind, lookup in lookups.items()} == pins
+        assert {kind: lookup("A", "B", 100) for kind, lookup in lookups.items()} == own
+        assert sorted(read) == [("predictions.sqlite", kind) for kind in sorted(own)]
 
 
 class TestEntriesFrom:
@@ -28220,7 +28221,8 @@ class TestSingleContractResults:
     (single) gives RB one chance at the hour both its pairs have. Its chance
     for a pair is the most a forecast may be at four hours: twice where A's
     chance equals B's, once where it is above it, once where it is within a
-    tenth of a point under it."""
+    tenth of a point under it. At one more hour it is half a point under it,
+    which is near the most and not at it."""
 
     _JAN, _FEB = TestModelReplays._JAN, TestModelReplays._FEB
     _THROUGH = TestModelReplays._THROUGH
@@ -28235,7 +28237,7 @@ class TestSingleContractResults:
     # chance for the pair, logit (single)'s for A and for B)
     _HOURS = (
         ("KA", "KB", _hour(date(2026, 1, 5), 17), 0.62, 1, 0.85, (0.30, 0.30)),
-        ("KA", "KB", _hour(date(2026, 1, 14), 3), 0.62, 0, 0.55, (0.20, 0.45)),
+        ("KA", "KB", _hour(date(2026, 1, 14), 3), 0.62, 0, 0.55, (0.20, 0.205)),
         # At its most, yet the pair costs more than that, so it would stake nothing
         ("KA", "KB", _hour(date(2026, 2, 2), 17), 0.9995, 1, 0.75, (0.50, 0.40)),
         ("KA", "KB", _hour(date(2026, 2, 20), 8), 0.62, 0, 0.70, (0.10, 0.60)),
