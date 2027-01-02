@@ -166,7 +166,7 @@ A backtest logs to `kalshi_backtest.log` only, not the terminal. A full one can 
 
 | Tab | What it shows |
 |---|---|
-| **Portfolio** | The account, read from Kalshi on each load: value, return, profit, Sharpe and Sortino, value by category, and every holding. Read-only |
+| **Portfolio** | The account, read from Kalshi on each load: value, return, profit, Sharpe and Sortino, value and returns by category, tag or price paid, and every holding. Read-only |
 | **Backtest** | The backtest report. Its filter bar and the Trading tab follow each other |
 | **Trading** | The live defaults in force beside a proposal, every change highlighted, and three buttons: **Dry run**, **Confirm and save**, and **Confirm and trade** (real orders) |
 | **Run** | The page of a run started from the Trading tab, once one starts |

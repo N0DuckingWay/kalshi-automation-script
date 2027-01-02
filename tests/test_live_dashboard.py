@@ -69,6 +69,8 @@ from kalshi_betting.live_dashboard import (
     payload,
 )
 from kalshi_betting.live_portfolio import (
+    BY_PRICE,
+    BY_TAG,
     INTEREST_CREDIT,
     OTHER_BETS,
     CashCheck,
@@ -132,7 +134,7 @@ def _holding(ticker, group, side="yes", contracts="10", price="0.45", cost="3.07
 
 
 def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
-          history=True, **changes) -> LiveView:
+          history=True, tags=None, prices=None, **changes) -> LiveView:
     """
     A LiveView as build_live_view returns one, its periods worked out by live_portfolio itself.
 
@@ -142,6 +144,10 @@ def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
         holdings: The holdings; None is one per group.
         warnings: The view's warnings.
         history (bool): False for a view from before the bot's first trade.
+        tags (dict[str, float] | None): Each tag's value at the start; None is BTC, Rain and
+            Other bets.
+        prices (dict[str, float] | None): Each step of price paid's likewise; None is two
+            steps and Other bets.
         **changes: Any other field.
 
     Returns:
@@ -155,8 +161,14 @@ def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
         live_portfolio.period_stats(hist, [], None, label, months, days)
         for label, months, days in config.LIVE_DASHBOARD_PERIODS)
     order = live_portfolio._group_order(hist, list(held))
+    tags = {"BTC": 20.0, "Rain": 10.0, OTHER_BETS: 5.0} if tags is None else tags
+    prices = {"60–70¢": 12.0, "20–30¢": 18.0, OTHER_BETS: 5.0} if prices is None else prices
+    splits = () if periods is None else tuple(
+        live_portfolio._breakdown(key, _history(split), periods)
+        for key, split in ((BY_TAG, tags), (BY_PRICE, prices)))
     view = LiveView(READ, D("90.9050"), D("12.25"), held, order, hist, periods, (),
-                    CashCheck(22, 22, D("0.0075"), ()), None, False, tuple(warnings))
+                    CashCheck(22, 22, D("0.0075"), ()), None, False, tuple(warnings),
+                    breakdowns=splits)
     return dataclasses.replace(view, **changes)
 
 
@@ -302,7 +314,7 @@ class TestFormats:
 class TestArea:
     def test_bands_run_cash_first_and_other_bets_last_and_add_up(self):
         view = _view()
-        area = payload(view)["area"]
+        area = payload(view)["breakdowns"][0]["area"]
         stacked = [t for t in area["data"] if "stackgroup" in t]
         assert [t["name"] for t in stacked] == [CASH, "Crypto", "Climate", OTHER_BETS]
         for i in range(len(view.history.times)):
@@ -335,7 +347,7 @@ class TestArea:
         view = _view(groups)
         assert view.group_order[:8] == tuple(f"Cat{i}" for i in range(8))
         out = payload(view)
-        stacked = out["area"]["data"][:-1]
+        stacked = out["breakdowns"][0]["area"]["data"][:-1]
         names = [t["name"] for t in stacked]
         assert names == [CASH, *(f"Cat{i}" for i in range(6)), MORE_CATEGORIES, OTHER_BETS]
         more = stacked[7]["y"]
@@ -358,28 +370,30 @@ class TestArea:
         assert rows[6].put_in == pytest.approx(put_in)
         assert rows[6].ret == pytest.approx(pnl / put_in)
         assert rows[6].members == ("Cat6", "Cat7")
-        bars = out["periods"][0]["groups"]["data"][0]
+        returns = out["breakdowns"][0]["returns"][0]
+        bars = returns["pct"]["bars"]["data"][0]
         assert bars["y"] == [r.label for r in rows]
         assert bars["text"][6] == (f"{live_dashboard._pct(pnl / put_in)} · "
                                    f"{live_dashboard._signed_money(pnl)}")
         assert bars["customdata"][6] == " (Cat6, Cat7)" and bars["customdata"][5] == ""
         assert bars["hovertemplate"] == "%{y}: %{text}%{customdata}<extra></extra>"
         assert bars["marker"]["cornerradius"] == 4
-        row = out["periods"][0]["group_rows"][6]
-        assert row["cells"] == [
-            MORE_CATEGORIES, live_dashboard._pct(pnl / put_in),
-            live_dashboard._signed_money(pnl), live_dashboard._money(put_in)]
-        assert row["tip"] == "Cat6, Cat7"
-        assert out["periods"][0]["group_rows"][5]["tip"] is None
+        # The table gives each of them a row of its own, in the gray they are drawn in
+        for unit, cell in (("usd", lambda r: live_dashboard._signed_money(r.pnl)),
+                           ("pct", lambda r: live_dashboard._pct(r.ret))):
+            assert [row["cells"] for row in returns[unit]["rows"]] == [
+                [r.group, cell(r), live_dashboard._money(r.put_in)] for r in stats.groups]
+        assert [row["swatch"] for row in returns["usd"]["rows"][6:8]] == [
+            [0, live_dashboard._MORE_COLOR]] * 2
 
     def test_a_lone_category_past_the_six_keeps_its_name(self):
         groups = {f"Cat{i}": 80.0 - 5 * i for i in range(7)}
         view = _view(groups)
         out = payload(view)
-        stacked = out["area"]["data"][:-1]
+        stacked = out["breakdowns"][0]["area"]["data"][:-1]
         assert [t["name"] for t in stacked] == [CASH, *(f"Cat{i}" for i in range(7))]
         assert stacked[7]["fillcolor"] == live_dashboard._MORE_COLOR
-        rows = out["periods"][0]["group_rows"]
+        rows = out["breakdowns"][0]["returns"][0]["pct"]["rows"]
         assert [r["cells"][0] for r in rows] == [f"Cat{i}" for i in range(7)]
         assert rows[6]["swatch"] == [0, live_dashboard._MORE_COLOR] and rows[6]["tip"] is None
         swatches = {r["cells"][-1]: r["swatch"][1] for r in out["holdings"]["rows"]}
@@ -398,21 +412,28 @@ class TestArea:
         assert (more.label, more.pnl, more.put_in, more.ret) == (MORE_CATEGORIES, 8.0, 100.0,
                                                                   0.08)
         assert rows[2].ret is None
-        bars = live_dashboard._bars(rows)
+        bars = live_dashboard._bars(rows, "pct")
         assert bars["data"][0]["text"][2] == "— · +$0.50"
         assert bars["data"][0]["x"] == pytest.approx([10.0, 8.0, 0.0])
         # Room past the longest bar for its label; a side with no bar barely any
         assert bars["layout"]["xaxis"]["range"] == pytest.approx([-0.5, 15.0])
-        losing = live_dashboard._bars([dataclasses.replace(rows[0], ret=-0.4)])
+        losing = live_dashboard._bars([dataclasses.replace(rows[0], ret=-0.4)], "pct")
         assert losing["layout"]["xaxis"]["range"] == pytest.approx([-60.0, 2.0])
+        # In dollars the bars are as long as the profits, and each label still gives both
+        dollars = live_dashboard._bars(rows, "usd")
+        assert dollars["data"][0]["x"] == [1.0, 8.0, 0.5]
+        assert dollars["data"][0]["text"] == bars["data"][0]["text"]
+        assert dollars["layout"]["xaxis"]["range"] == pytest.approx([-0.4, 12.0])
+        assert dollars["layout"]["xaxis"]["tickformat"] == "$,.2~f"
+        assert "ticksuffix" not in dollars["layout"]["xaxis"]
 
     def test_a_category_keeps_its_color_across_periods(self):
         out = payload(_view())
-        colors = [dict(zip(p["groups"]["data"][0]["y"], p["groups"]["data"][0]["marker"]["color"],
-                           strict=True)) for p in out["periods"]]
+        bars = [r["usd"]["bars"]["data"][0] for r in out["breakdowns"][0]["returns"]]
+        colors = [dict(zip(b["y"], b["marker"]["color"], strict=True)) for b in bars]
         assert all(c == colors[0] for c in colors)
         assert colors[0] == {"Crypto": "#2a78d6", "Climate": "#eb6834", OTHER_BETS: "#4a3aa7"}
-        area = {t["name"]: t["fillcolor"] for t in out["area"]["data"] if "fillcolor" in t}
+        area = {t["name"]: t["fillcolor"] for t in out["breakdowns"][0]["area"]["data"] if "fillcolor" in t}
         assert all(area[name] == color for name, color in colors[0].items())
         swatches = {row["cells"][-1]: row["swatch"][1] for row in out["holdings"]["rows"]}
         assert swatches == colors[0]
@@ -424,7 +445,7 @@ class TestArea:
         # slot, then the gray
         def colors(groups):
             out = payload(_view(groups))
-            return {t["name"]: t["fillcolor"] for t in out["area"]["data"] if "fillcolor" in t}
+            return {t["name"]: t["fillcolor"] for t in out["breakdowns"][0]["area"]["data"] if "fillcolor" in t}
 
         before = colors({"Crypto": 20.0, "Climate": 10.0, OTHER_BETS: 5.0})
         after = colors({"Crypto": 20.0, "Climate": 10.0, "Politics": 900.0, OTHER_BETS: 5.0})
@@ -442,9 +463,83 @@ class TestArea:
         view = _view(holdings=(_holding("T0", "Crypto"), _holding("N", "Newcomer")))
         out = payload(view)
         assert "Newcomer" in view.group_order
-        assert "Newcomer" not in [t["name"] for t in out["area"]["data"]]
+        assert "Newcomer" not in [t["name"] for t in out["breakdowns"][0]["area"]["data"]]
         row = next(r for r in out["holdings"]["rows"] if r["cells"][-1] == "Newcomer")
         assert row["swatch"][1] in live_dashboard._PALETTE
+
+
+class TestBreakdowns:
+    """The value chart and the returns by category, by tag and by price paid per contract."""
+
+    def test_each_button_has_its_chart_and_its_returns(self):
+        view = _view()
+        out = payload(view)["breakdowns"]
+        assert [(b["name"], b["value_title"], b["return_title"]) for b in out] == [
+            ("Category", "Account value by category", "Return by category"),
+            ("Tag", "Account value by tag", "Return by tag"),
+            ("Price paid", "Account value by price paid per contract",
+             "Return by price paid per contract")]
+        bands = [[t["name"] for t in b["area"]["data"]] for b in out]
+        assert bands == [[CASH, "Crypto", "Climate", OTHER_BETS, "Total"],
+                         [CASH, "BTC", "Rain", OTHER_BETS, "Total"],
+                         [CASH, "20–30¢", "60–70¢", OTHER_BETS, "Total"]]
+        for b, names in zip(out, bands, strict=True):
+            assert b["area_table"]["head"] == ["Time (New York)", *names]
+            # One set of returns per period, each in dollars and in percent
+            assert len(b["returns"]) == len(view.periods)
+            for returns in b["returns"]:
+                assert list(returns) == ["usd", "pct"]
+                for shown in returns.values():
+                    assert [r["cells"][0] for r in shown["rows"]] == names[1:-1]
+                    assert shown["bars"]["data"][0]["y"] == names[1:-1]
+
+    def test_the_returns_are_in_the_unit_asked_for(self):
+        rows = {unit: shown["rows"][0]["cells"] for unit, shown in
+                live_dashboard._returns((GroupReturn("BTC", -4.56, 37.08, -0.123),),
+                                        live_dashboard._Bands(("BTC",), (), {"BTC": "#2a78d6"})
+                                        ).items()}
+        assert rows == {"usd": ["BTC", "-$4.56", "$37.08"], "pct": ["BTC", "-12.3%", "$37.08"]}
+
+    def test_the_tags_with_the_most_money_put_in_have_the_colors(self):
+        # Nine tags, the later ones bigger: the six with the most spent are drawn by name, in
+        # the order they first appeared, and the first three together in gray
+        tags = {f"Tag{i}": 1.0 for i in range(9)}
+        view = _view(tags={**tags, OTHER_BETS: 1.0})
+        split = view.breakdowns[0]
+        n = len(split.history.times)
+        spent = {g: (0.0,) * (n - 1) + (float(i),) for i, g in enumerate((*tags, OTHER_BETS))}
+        split = dataclasses.replace(split, history=dataclasses.replace(split.history, spent=spent))
+        out = payload(dataclasses.replace(view, breakdowns=(split, view.breakdowns[1])))
+        drawn = out["breakdowns"][1]["area"]["data"][:-1]
+        assert [(t["name"], t["fillcolor"]) for t in drawn[1:]] == [
+            *((f"Tag{i + 3}", live_dashboard._PALETTE[i]) for i in range(6)),
+            (live_dashboard.MORE_TAGS, live_dashboard._MORE_COLOR),
+            (OTHER_BETS, live_dashboard._OTHER_BETS_COLOR)]
+        assert drawn[7]["customdata"][0] == "Tag0, Tag1, Tag2"
+        # The table still lists all nine
+        rows = out["breakdowns"][1]["returns"][0]["usd"]["rows"]
+        assert sorted(r["cells"][0] for r in rows) == sorted([*tags, OTHER_BETS])
+
+    def test_a_long_list_of_names_is_cut_short(self):
+        text = live_dashboard._members_text
+        assert text(["A", "B", "C", "D"]) == "A, B, C, D"
+        assert text(["A", "B", "C", "D", "E", "F"]) == "A, B, C, D and 2 more"
+
+    def test_each_step_of_price_has_its_own_shade_of_blue(self):
+        ramp = live_dashboard._PRICE_RAMP
+        assert len(set(ramp)) == len(ramp) == config.LIVE_PRICE_BANDS
+
+        def colors(prices):
+            data = payload(_view(prices=prices))["breakdowns"][2]["area"]["data"]
+            return {t["name"]: t["fillcolor"] for t in data if "fillcolor" in t}
+
+        assert colors({"70–80¢": 1.0, "20–30¢": 1.0}) == {
+            CASH: live_dashboard._CASH_COLOR, "20–30¢": ramp[2], "70–80¢": ramp[7]}
+        # Every step has a name and a color, whichever others are there
+        names = [live_portfolio.price_band_name(i) for i in range(config.LIVE_PRICE_BANDS)]
+        every = colors(dict.fromkeys(reversed(names), 1.0))
+        assert list(every.items()) == [(CASH, live_dashboard._CASH_COLOR),
+                                       *zip(names, ramp, strict=True)]
 
 
 class TestHoldings:
@@ -542,6 +637,11 @@ class TestNotes:
             "The chart's times are New York time. It has a point at each daily close (midnight "
             "there, where Kalshi's days close) and now, joined by straight lines, so a trade made "
             "during a day shows as a slope up to that day's close.")
+        assert notes[5] == (
+            "A purchase's tag is its earlier contract's first Kalshi tag; \"General\" means it "
+            "has none. By price paid, each contract is filed by what it was bought at itself, "
+            "before fees, so a pair's two contracts are usually in two different steps.")
+        assert len(notes) == 6
 
     def test_the_credits_note_says_how_much_of_the_profit_kalshi_paid_in(self):
         # Kalshi's credits count as profit, so the note under the cash check
@@ -606,18 +706,21 @@ class TestSortValues:
         out = payload(view)
         stats = view.periods[0]
         crypto = next(g for g in stats.groups if g.group == "Crypto")
-        assert out["periods"][0]["group_rows"][0]["sort"] == ["Crypto", crypto.ret, crypto.pnl,
-                                                              crypto.put_in]
+        returns = out["breakdowns"][0]["returns"][0]
+        assert returns["usd"]["rows"][0]["sort"] == ["Crypto", crypto.pnl, crypto.put_in]
+        assert returns["pct"]["rows"][0]["sort"] == ["Crypto", crypto.ret, crypto.put_in]
         history = view.history
-        assert out["area_table"]["rows"][1]["sort"] == [
+        assert out["breakdowns"][0]["area_table"]["rows"][1]["sort"] == [
             history.times[1].timestamp(), history.cash[1], history.value["Crypto"][1],
             history.value["Climate"][1], history.value[OTHER_BETS][1], history.total(1)]
 
     def test_every_row_has_one_value_per_cell(self):
         out = payload(_with_returns(_view()))
-        tables = [out["holdings"]["rows"], out["area_table"]["rows"]]
+        tables = [out["holdings"]["rows"]]
+        tables += [b["area_table"]["rows"] for b in out["breakdowns"]]
         tables += [p["holdings"]["rows"] for p in out["periods"]]
-        tables += [p["group_rows"] for p in out["periods"]]
+        tables += [r[unit]["rows"] for b in out["breakdowns"] for r in b["returns"]
+                   for unit in ("usd", "pct")]
         for row in (row for table in tables for row in table):
             assert len(row["sort"]) == len(row["cells"])
 
@@ -635,7 +738,7 @@ class TestPayload:
 
     def test_the_area_s_figures_as_a_table(self):
         view = _view()
-        table = payload(view)["area_table"]
+        table = payload(view)["breakdowns"][0]["area_table"]
         assert table["head"] == ["Time (New York)", CASH, "Crypto", "Climate", OTHER_BETS,
                                  "Total"]
         assert len(table["rows"]) == len(view.history.times)
@@ -647,7 +750,7 @@ class TestPayload:
     def test_no_bot_trade_yet_shows_the_holdings_and_says_so(self):
         view = _view({OTHER_BETS: 5.0}, history=False)
         out = payload(view)
-        assert out["periods"] == [] and out["area"] is None and out["area_table"] is None
+        assert out["periods"] == [] and out["breakdowns"] == []
         assert out["empty"].startswith("The bot has made no live trade yet.")
         assert [r["cells"][0] for r in out["holdings"]["rows"]] == ["Will T0?"]
         assert not any("New York time" in note for note in out["notes"])
@@ -792,6 +895,22 @@ class TestPageApp:
             assert f'id="period-{i}" aria-pressed="{pressed}">{label}</button>' in page
         for key, label in live_dashboard.CARD_LABELS:
             assert f'>{label}</div><div class="card-value flat" id="card-{key}">' in page
+        # The breakdown buttons are above the value chart, in the period buttons' style, and the
+        # unit buttons above the returns table, which comes before the bars
+        assert ('<h2 id="live-area-title">Account value by category</h2>\n'
+                '<div class="periods" role="group" aria-label="Break down by">'
+                '<button type="button" id="split-0" aria-pressed="true">Category</button>'
+                '<button type="button" id="split-1" aria-pressed="false">Tag</button>'
+                '<button type="button" id="split-2" aria-pressed="false">Price paid</button>'
+                '</div>\n<div id="live-area" class="chart"></div>') in page
+        assert ('<h2 id="live-returns-title">Return by category</h2>\n'
+                '<div class="periods" role="group" aria-label="Returns in">'
+                '<button type="button" id="unit-0" aria-pressed="true" '
+                'title="Show returns in dollars">$</button>'
+                '<button type="button" id="unit-1" aria-pressed="false" '
+                'title="Show returns in percent">%</button>') in page
+        assert (page.index('id="live-area-details"') < page.index('id="live-returns-title"')
+                < page.index('id="group-table"') < page.index('id="live-groups"'))
         frames = re.findall(r'<iframe id="([^"]+)" title="([^"]+)" sandbox="([^"]+)"></iframe>',
                             page)
         assert [(i, t) for i, t, _ in frames] == [("backtest-frame", "Backtest dashboard"),
@@ -2223,8 +2342,9 @@ class TestPageScript:
                     len(config.LIVE_DASHBOARD_PERIODS) - 1)
         assert [(p["call"], p["id"]) for p in snap["plots"]] == [
             ("react", "live-area"), ("react", "live-groups"), ("relayout", "live-area")]
-        assert snap["plots"][0]["data"] == data["area"]["data"]
-        assert snap["plots"][1]["data"] == first["groups"]["data"]
+        assert snap["plots"][0]["data"] == data["breakdowns"][0]["area"]["data"]
+        returns = data["breakdowns"][0]["returns"][0]["usd"]
+        assert snap["plots"][1]["data"] == returns["bars"]["data"]
         assert snap["plots"][2]["update"] == {"xaxis.range": first["range"]}
         assert snap["plots"][0]["config"] == {"responsive": True, "displaylogo": False}
         assert _cells(snap, "live-holdings") == [r["cells"] for r in first["holdings"]["rows"]]
@@ -2237,15 +2357,16 @@ class TestPageScript:
         assert [el[f"holdings-period-{i}"]["attrs"]["aria-pressed"]
                 for i in range(len(data["periods"]))] == ["true"] + ["false"] * (
                     len(config.LIVE_DASHBOARD_PERIODS) - 1)
-        assert _cells(snap, "live-group-rows") == [r["cells"] for r in first["group_rows"]]
+        assert _cells(snap, "live-group-rows") == [r["cells"] for r in returns["rows"]]
+        assert el["live-returns-range"]["text"] == first["note"]
         assert [r["text"] for r in el["live-notes"]["rows"]] == data["notes"]
         assert [r["text"] for r in el["live-warnings"]["rows"]] == data["warnings"]
         assert el["live-warnings"]["hidden"] is False
         assert el["live-empty"]["hidden"] is True and el["live-stats"]["hidden"] is False
         # The area's figures, as a table
         assert el["live-area-details"]["hidden"] is False
-        assert [r["text"] for r in el["live-area-head"]["rows"]] == data["area_table"]["head"]
-        assert _cells(snap, "live-area-rows") == [r["cells"] for r in data["area_table"]["rows"]]
+        assert [r["text"] for r in el["live-area-head"]["rows"]] == data["breakdowns"][0]["area_table"]["head"]
+        assert _cells(snap, "live-area-rows") == [r["cells"] for r in data["breakdowns"][0]["area_table"]["rows"]]
 
     def test_a_refresh_hides_what_the_read_before_showed(self, tmp_path):
         # A read before the bot's first trade, with no holdings and a warning, shows the
@@ -2283,6 +2404,53 @@ class TestPageScript:
             ("react", "live-groups"), ("relayout", "live-area")]
         assert snap["plots"][1]["update"] == {"xaxis.range": chosen["range"]}
         assert snap["fetches"] == []
+
+    def test_a_breakdown_click_and_a_unit_click(self, tmp_path):
+        data = payload(_view())
+        snaps = _run_live_script(
+            tmp_path, [{"status": 200, "body": data}, {"status": 200, "body": data}],
+            [["settle"], ["snap", "shown"], ["click", "split-2"], ["snap", "price"],
+             ["click", "unit-1"], ["snap", "percent"], ["click", "period-1"], ["snap", "period"],
+             ["click", "live-refresh"], ["settle"], ["snap", "refreshed"],
+             ["click", "split-1"], ["snap", "tag"]])
+
+        def check(name, split, unit, period):
+            el, chosen = snaps[name]["el"], data["breakdowns"][split]
+            shown = chosen["returns"][period][("usd", "pct")[unit]]
+            assert [el[f"split-{i}"]["attrs"]["aria-pressed"] for i in range(3)] == [
+                "true" if i == split else "false" for i in range(3)]
+            assert [el[f"unit-{i}"]["attrs"]["aria-pressed"] for i in range(2)] == [
+                "true" if i == unit else "false" for i in range(2)]
+            assert (el["live-area-title"]["text"], el["live-returns-title"]["text"],
+                    el["group-sort-0"]["text"]) == (chosen["value_title"],
+                                                    chosen["return_title"], chosen["name"])
+            assert [r["text"] for r in el["live-area-head"]["rows"]] == chosen["area_table"]["head"]
+            assert _cells(snaps[name], "live-area-rows") == [
+                r["cells"] for r in chosen["area_table"]["rows"]]
+            assert _cells(snaps[name], "live-group-rows") == [r["cells"] for r in shown["rows"]]
+            # Whatever was drawn since the snapshot before is the choice now shown
+            for plot in snaps[name]["plots"]:
+                if plot["id"] == "live-groups":
+                    assert plot["data"] == shown["bars"]["data"]
+                elif plot["call"] == "react":
+                    assert plot["data"] == chosen["area"]["data"]
+                else:
+                    assert plot["update"] == {"xaxis.range": data["periods"][period]["range"]}
+            return [(p["call"], p["id"]) for p in snaps[name]["plots"]]
+
+        whole = [("react", "live-area"), ("react", "live-groups"), ("relayout", "live-area")]
+        assert check("shown", 0, 0, 0) == whole
+        # A breakdown click draws both charts, keeping the period
+        assert check("price", 2, 0, 0) == whole
+        # A unit click draws the returns alone
+        assert check("percent", 2, 1, 0) == [("react", "live-groups")]
+        # Both choices outlast a period click and a refresh
+        assert check("period", 2, 1, 1) == whole[1:]
+        assert check("refreshed", 2, 1, 1) == whole
+        assert check("tag", 1, 1, 1) == whole
+        # Only the page's opening and the refresh read the account
+        assert [len(snaps[n]["fetches"]) for n in ("price", "percent", "period", "tag")] == [
+            0, 0, 0, 0]
 
     def test_the_two_rows_of_period_buttons_stay_in_step(self, tmp_path):
         data = payload(_with_returns(_view()))
@@ -2396,14 +2564,14 @@ class TestPageScript:
         data = payload(_view())
         # A category that appears later moves the columns after it one place along
         later = payload(_view({"Crypto": 20.0, "Climate": 10.0, "Tech": 500.0, OTHER_BETS: 5.0}))
-        total, moved = (d["area_table"]["head"].index("Total") for d in (data, later))
+        total, moved = (d["breakdowns"][0]["area_table"]["head"].index("Total") for d in (data, later))
         assert moved == total + 1
         snaps = _run_live_script(
             tmp_path, [{"status": 200, "body": data}, {"status": 200, "body": later}],
             [["settle"], ["heading", "live-area-head", 0], ["snap", "newest"],
              ["heading", "live-area-head", total], ["heading", "live-area-head", total],
              ["snap", "total"], ["click", "live-refresh"], ["settle"], ["snap", "refreshed"]])
-        rows = [r["cells"] for r in data["area_table"]["rows"]]
+        rows = [r["cells"] for r in data["breakdowns"][0]["area_table"]["rows"]]
         # Times sort as moments, the newest first
         assert _cells(snaps["newest"], "live-area-rows") == rows[::-1]
         # The history grows at every point, so its smallest total is its first

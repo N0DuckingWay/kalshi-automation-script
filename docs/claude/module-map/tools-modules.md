@@ -246,6 +246,7 @@ It reads the account from Kalshi and the bot's trade log, tells the bot's trades
 - `build_ledger`: replays every fill and payout, so each contract has an owner and a cost
 - `read_marks` and `quote_mid`: what a contract was worth on each day, and now
 - `build_history`, `period_stats`, `trade_returns`, `holding_returns`: the figures
+- `Breakdown` and `_price_group`: the same figures by tag and by price paid per contract
 - `check_logged_cash`: compares the rebuilt cash with what each run logged
 - `append_snapshot`: one line per read in `live_portfolio_log.jsonl`
 
@@ -317,7 +318,8 @@ It listens on two ports of this computer. To a browser, two ports are two separa
 - `payload`: turns that read into the text and charts the page shows
 - `_shell` and `_SCRIPT_TEMPLATE`: the tab page and its script
 - `_PAGE_CSP` and the `_…_FRAME_SANDBOX` constants: what the page and each frame may do
-- `_bands`: which category gets which color
+- `_breakdowns`: the value chart and the returns by category, tag and price paid
+- `_bands`, `_tag_bands` and `_price_bands`: which group gets which color
 
 ### It must never
 
@@ -352,7 +354,8 @@ It listens on two ports of this computer. To a browser, two ports are two separa
 ### Easy to miss
 
 - **Every number is formatted in Python.** The page's script only places the text. A new table column needs a plain `sort` value beside it. See [Sorting the tables](../key-patterns/live-defaults-and-dashboard.md#sorting-the-portfolio-tabs-tables).
-- **A category keeps its color** because colors follow the order in which categories first appeared. The first six get a color each, and the rest are gray.
+- **A category keeps its color** because colors follow the order in which categories first appeared. The first six get a color each, and the rest are gray. Tags and steps of price paid have [rules of their own](../key-patterns/live-defaults-and-dashboard.md#stable-colors-and-saved-files).
+- **A new way to break the account down** needs an entry in `BREAKDOWNS` and a `Breakdown` of the same key from `live_portfolio`. The button, both headings, the chart and the table follow from those.
 - **Report pages are read from disk on each load,** so a rebuilt page shows after a reload. A page that does not exist yet shows a short note.
 - **A program on port 8766 in the dashboard's place** could show the trading page in a frame of its own. See [the known limits](../key-patterns/live-defaults-and-dashboard.md#known-limits-of-trading-from-the-server).
 - **Its log is `kalshi_live_dashboard.log`.**

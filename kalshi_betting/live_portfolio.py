@@ -23,7 +23,9 @@ Purpose:
     Kalshi's daily closes (midnight New York time), at each deposit or
     withdrawal, and now, by category
     (a bot purchase's category is its market A's Kalshi category; everything
-    else is Other bets). Each credit is in the cash from the moment Kalshi
+    else is Other bets). It does the same by tag (market A's first Kalshi
+    tag) and by the price paid for each contract, in steps of 10 cents
+    (Breakdown). Each credit is in the cash from the moment Kalshi
     made it and counts as money the account earned, never as a deposit. From
     those values it works out each period's statistics (total return,
     profit, Sharpe and Sortino, each category's return, and each holding's
@@ -36,7 +38,8 @@ Purpose:
 Dependencies:
     config (the LIVE_* page sizes, matching windows, read retries, candle
     limits, periods and files, SCANNER_MAX_PAGES,
-    CANDLESTICK_MAX_CANDLES_PER_REQUEST, CALENDAR_DAYS_PER_YEAR, count_text);
+    CANDLESTICK_MAX_CANDLES_PER_REQUEST, CALENDAR_DAYS_PER_YEAR, count_text,
+    and LIVE_PRICE_BANDS, how many steps of price paid there are);
     auth (_positions_value_cents, its reading of what the balance reply says
     the positions are worth); historical (_historical_get, the retried,
     signed, read-only GET, looked up when it is called so tests can replace
@@ -105,6 +108,10 @@ from ._http import api_error_summary
 
 # The owner of every contract the bot's trade log does not account for
 OTHER_BETS = "Other bets"
+
+# The ways the account is broken down beside by category: by Kalshi tag and by
+# the price paid for each contract (Breakdown.key)
+BY_TAG, BY_PRICE = "tag", "price"
 
 # Kalshi's type for a credit of interest on the account's money; every other
 # type, such as "incentive" for a reward, counts as another credit
@@ -1296,6 +1303,9 @@ class LedgerEvent:
         basis (Decimal): The change in what the owner's open contracts in
             this market cost: the cost added by an open, less the share of
             the cost a close or payout takes away.
+        price (Decimal): What each of these contracts was bought at, in
+            dollars, fees left out: the same on the event that opened them
+            and on every one that closes or pays them out.
     """
     time: datetime
     ticker: str
@@ -1305,6 +1315,7 @@ class LedgerEvent:
     cash: Decimal
     spent: Decimal
     basis: Decimal
+    price: Decimal
 
 
 @dataclass(frozen=True)
@@ -1334,11 +1345,13 @@ class _Lot:
         side (str): "yes" or "no".
         count (Decimal): Contracts still open.
         cost (Decimal): What the open contracts cost, fees included.
+        price (Decimal): The fill's price per contract, fees left out.
     """
     owner: str
     side: str
     count: Decimal
     cost: Decimal
+    price: Decimal
 
 
 def tickers_needing_payout(account: Account) -> set[str]:
@@ -1505,13 +1518,15 @@ def _book_fill(lots: list[_Lot], fill: Fill, owner: str, partners: frozenset[str
                  else (lot.cost * take / lot.count).quantize(Decimal(config.LIVE_SHARE_STEP_DOLLARS)))
         lot.count, lot.cost = lot.count - take, lot.cost - basis
         events.append(LedgerEvent(fill.time, fill.ticker, lot.owner, lot.side, -take,
-                                  take * close_price - fee, _ZERO, -basis))
+                                  take * close_price - fee, _ZERO, -basis, lot.price))
     lots[:] = [lot for lot in lots if lot.count]
     if left:
         side = "yes" if fill.buys_yes else "no"
-        cost = left * (fill.yes_price if fill.buys_yes else fill.no_price) + fees[-1]
-        lots.append(_Lot(owner, side, left, cost))
-        events.append(LedgerEvent(fill.time, fill.ticker, owner, side, left, -cost, cost, cost))
+        price = fill.yes_price if fill.buys_yes else fill.no_price
+        cost = left * price + fees[-1]
+        lots.append(_Lot(owner, side, left, cost, price))
+        events.append(LedgerEvent(fill.time, fill.ticker, owner, side, left, -cost, cost, cost,
+                                  price))
     return events
 
 
@@ -1537,7 +1552,7 @@ def _book_payout(lots: list[_Lot], payout: Payout) -> tuple[list[LedgerEvent], s
                         f"this page can read")
         paid += lot.count * per
         events.append(LedgerEvent(payout.time, payout.ticker, lot.owner, lot.side, -lot.count,
-                                  lot.count * per, _ZERO, -lot.cost))
+                                  lot.count * per, _ZERO, -lot.cost, lot.price))
     lots.clear()
     tolerance = Decimal(config.LIVE_PAYOUT_TOLERANCE_DOLLARS)
     if payout.revenue is not None and abs(paid - payout.revenue) > tolerance:
@@ -2153,7 +2168,8 @@ class History:
     """
     The account's value at each moment it is valued at, by group.
 
-    A group is a Kalshi category (for the bot's purchases) or OTHER_BETS.
+    A group is a Kalshi category (for the bot's purchases) or OTHER_BETS. In
+    a Breakdown it is a tag or a step of price paid instead of a category.
     Every series has one value per moment in `times`.
 
     Attributes:
@@ -2226,7 +2242,7 @@ def _cash_reader(account: Account, ledger: Ledger) -> Callable[[datetime], Decim
 
 
 def build_history(account: Account, ledger: Ledger, marks: Marks,
-                  group_of: Callable[[str], str], start: datetime) -> History:
+                  group_of: Callable[[LedgerEvent], str], start: datetime) -> History:
     """
     Value the account at the start, at each daily close since and now, group by group.
 
@@ -2245,7 +2261,10 @@ def build_history(account: Account, ledger: Ledger, marks: Marks,
         account (Account): The account, from read_account.
         ledger (Ledger): The ledger, from build_ledger.
         marks (Marks): The markets' values over time, from read_marks.
-        group_of (Callable[[str], str]): A ledger owner's group.
+        group_of (Callable[[LedgerEvent], str]): The group a change to the
+            account's contracts belongs to. It must give the same group for
+            the event that opened a contract and the one that closed it, so it
+            may read only the owner, the market, the side and the price.
         start (datetime): Just before the bot's first fill.
 
     Returns:
@@ -2255,6 +2274,7 @@ def build_history(account: Account, ledger: Ledger, marks: Marks,
     landed = {f.time for f in account.flows if start < f.time < account.read_at}
     times = tuple(sorted({start, *day_ends(start, account.read_at), *landed, account.read_at}))
     cash_then = _cash_reader(account, ledger)
+    # Keyed by group, market and side: what each group holds in each market, and its cost
     held: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
     basis: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
     net: dict[str, Decimal] = defaultdict(Decimal)
@@ -2262,12 +2282,13 @@ def build_history(account: Account, ledger: Ledger, marks: Marks,
     columns: dict[str, dict[str, list[float]]] = {name: defaultdict(list)
                                                   for name in ("value", "net", "spent")}
     steps: dict[str, list[tuple[datetime, float]]] = defaultdict(list)
-    groups = sorted({group_of(e.owner) for e in ledger.events})
+    groups = sorted({group_of(e) for e in ledger.events})
     events, i = ledger.events, 0
     for moment in times:
         while i < len(events) and events[i].time <= moment:
             event = events[i]
-            group, key = group_of(event.owner), (event.ticker, event.owner, event.side)
+            group = group_of(event)
+            key = (group, event.ticker, event.side)
             held[key] += event.contracts
             basis[key] += event.basis
             if event.time > start:                   # only what happened since the start
@@ -2276,10 +2297,10 @@ def build_history(account: Account, ledger: Ledger, marks: Marks,
                 steps[group].append((event.time, float(net[group])))
             i += 1
         worth: dict[str, Decimal] = defaultdict(Decimal)
-        for (ticker, owner, side), count in held.items():
+        for (group, ticker, side), count in held.items():
             if count:
-                worth[group_of(owner)] += _value(side, count, basis[(ticker, owner, side)],
-                                                 marks.at(ticker, moment))
+                worth[group] += _value(side, count, basis[(group, ticker, side)],
+                                       marks.at(ticker, moment))
         for group in groups:
             columns["value"][group].append(float(worth[group]))
             columns["net"][group].append(float(net[group]))
@@ -2412,7 +2433,7 @@ def pair_weighted(returns: list[TradeReturn]) -> tuple[float | None, float | Non
 @dataclass(frozen=True)
 class GroupReturn:
     """
-    How one group (a category, or Other bets) did over a period.
+    How one group (a category, a tag, a step of price paid, or Other bets) did over a period.
 
     Attributes:
         group (str): The group.
@@ -2542,6 +2563,101 @@ def _group_returns(history: History, a: int) -> tuple[GroupReturn, ...]:
         put_in = history.value[group][a] + out_most
         out.append(GroupReturn(group, gain, put_in, gain / put_in if put_in > 0 else None))
     return tuple(out)
+
+
+@dataclass(frozen=True)
+class Breakdown:
+    """
+    The account split another way than by category: its value over time, and each period's returns.
+
+    LiveView.history and PeriodStats.groups hold the split by category. This
+    holds the same figures with the bot's contracts filed by something else, so
+    the page can show either. The cash, the moments and the account's total
+    value are the same in every split.
+
+    Attributes:
+        key (str): What the contracts are filed by: BY_TAG or BY_PRICE.
+        group_order (tuple[str, ...]): The groups in the history, in page
+            order, OTHER_BETS last.
+        history (History): The account over time, by these groups.
+        returns (tuple[tuple[GroupReturn, ...], ...]): Each group's return
+            over each period, one tuple per LiveView.periods entry.
+    """
+    key: str
+    group_order: tuple[str, ...]
+    history: History
+    returns: tuple[tuple[GroupReturn, ...], ...]
+
+
+def price_band_name(band: int) -> str:
+    """
+    Name a step of price paid as the page shows it.
+
+    Args:
+        band (int): The step, 0 to config.LIVE_PRICE_BANDS - 1.
+
+    Returns:
+        str: Its lowest and highest price in cents, e.g. "20–30¢" for step 2.
+    """
+    low, high = (f"{100 * edge / config.LIVE_PRICE_BANDS:g}" for edge in (band, band + 1))
+    return f"{low}–{high}¢"
+
+
+def _price_group(event: LedgerEvent) -> str:
+    """
+    The price-paid group of a change to the account's contracts.
+
+    Each contract is filed by what it was bought at itself, so a pair's two
+    contracts are usually in two groups, and so are parts of one order that
+    filled on both sides of an edge.
+
+    Args:
+        event (LedgerEvent): The change.
+
+    Returns:
+        str: The name of the step its contracts' price is in (a price on an
+            edge is in the step above it), or OTHER_BETS for contracts the
+            bot did not buy.
+    """
+    if event.owner == OTHER_BETS:
+        return OTHER_BETS
+    return price_band_name(min(int(event.price * config.LIVE_PRICE_BANDS),
+                               config.LIVE_PRICE_BANDS - 1))
+
+
+def _price_order(history: History) -> tuple[str, ...]:
+    """
+    Order the price-paid groups a history holds: lowest price first, OTHER_BETS last.
+
+    Args:
+        history (History): The history by price paid.
+
+    Returns:
+        tuple[str, ...]: Its groups, in that order.
+    """
+    bands = [price_band_name(band) for band in range(config.LIVE_PRICE_BANDS)]
+    return tuple(g for g in (*bands, OTHER_BETS) if g in history.value)
+
+
+def _breakdown(key: str, history: History, periods: Iterable[PeriodStats]) -> Breakdown:
+    """
+    Put one split of the account together: its groups in order, and each period's returns.
+
+    Args:
+        key (str): BY_TAG or BY_PRICE.
+        history (History): The history by that split's groups, from
+            build_history with the same account, ledger and start as the
+            history the periods were worked out from, so its moments are the
+            same.
+        periods (Iterable[PeriodStats]): The view's periods.
+
+    Returns:
+        Breakdown: The split.
+    """
+    order = _price_order(history) if key == BY_PRICE else _group_order(history, [])
+    return Breakdown(key, order, history,
+                     tuple(_group_returns(history, history.times.index(p.first))
+                           for p in periods))
 
 
 def _days_between(start: datetime, end: datetime) -> Decimal:
@@ -2908,6 +3024,9 @@ class LiveView:
             empty before the bot's first live trade. Each period's profit and
             total return count the credits made inside it, and the page's
             notes say what these add up to.
+        breakdowns (tuple[Breakdown, ...]): The account by tag and by price
+            paid per contract (history and periods hold it by category);
+            empty before the bot's first live trade.
     """
     read_at: datetime
     cash: Decimal
@@ -2922,6 +3041,7 @@ class LiveView:
     changing: bool
     warnings: tuple[str, ...]
     credits: tuple[Credit, ...] = ()
+    breakdowns: tuple[Breakdown, ...] = ()
 
     @property
     def holdings_value(self) -> Decimal:
@@ -3090,8 +3210,11 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
     the cash check and Kalshi's credits since the history's start. A bot purchase's group is its market A's Kalshi category
     (historical.series_labels, the backtest page's filing rule, with
     historical.infer_category for a series Kalshi's listing lacks);
-    everything else is OTHER_BETS. Before the bot's first fill there is no
-    history, no period and no credit counted.
+    everything else is OTHER_BETS. The history and the periods' group returns
+    are then worked out twice more, with each purchase filed by its first
+    Kalshi tag (the same rule's tag, "General" for a series with none), and with each
+    contract filed by the price paid for it (_price_group). Before the bot's first fill there is no
+    history, no period, no breakdown and no credit counted.
 
     Args:
         client (Any): A client from auth.build_client.
@@ -3139,21 +3262,31 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
         marks, mark_warnings = read_marks(client, priced, start, markets, account.read_at)
 
     category: dict[str, str] = {}
+    tag: dict[str, str] = {}
     for trade in trades:
         event = _event_of(trade.legs[0].ticker, markets)
-        # Cross-module: the backtest page's filing rule, so a category means the same on both tabs
-        category[trade.trade_id] = historical.series_labels(
-            event, historical.infer_category(event), series_categories)[0]
+        # Cross-module: the backtest page's filing rule, so a category or tag means the same on
+        # both tabs
+        category[trade.trade_id], tag[trade.trade_id] = historical.series_labels(
+            event, historical.infer_category(event), series_categories)
 
     def group_of(owner: str) -> str:
         """A ledger owner's group: its purchase's category, or OTHER_BETS."""
         return category.get(owner, OTHER_BETS)
 
-    history = None if start is None else build_history(account, ledger, marks, group_of, start)
+    def history_by(group: Callable[[LedgerEvent], str]) -> History:
+        """The account over time, its contracts filed by `group`."""
+        return build_history(account, ledger, marks, group, start)
+
+    history = None if start is None else history_by(lambda event: group_of(event.owner))
     returns = trade_returns(trades, ledger, marks)
     periods = None if history is None else tuple(
         period_stats(history, returns, risk_free, label, months, days)
         for label, months, days in config.LIVE_DASHBOARD_PERIODS)
+    # The same account again, by tag and then by what was paid for each contract
+    breakdowns = () if start is None else (
+        _breakdown(BY_TAG, history_by(lambda event: tag.get(event.owner, OTHER_BETS)), periods),
+        _breakdown(BY_PRICE, history_by(_price_group), periods))
     holdings = _holdings(ledger, marks, markets, group_of)
     group_order = _group_order(history, holdings)
     holdings = _sorted_holdings(holdings, group_order)
@@ -3181,7 +3314,7 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
     credits = () if start is None else tuple(c for c in account.credits if c.time > start)
     return LiveView(account.read_at, account.cash, account.kalshi_positions_value,
                     tuple(holdings), group_order, history, periods, tuple(returns), cash_check,
-                    risk_free, account.changing, tuple(warnings), credits)
+                    risk_free, account.changing, tuple(warnings), credits, breakdowns)
 
 
 # ---- the log line ----------------------------------------------------------

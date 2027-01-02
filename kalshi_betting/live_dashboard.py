@@ -57,7 +57,7 @@ Dependencies:
     MODEL_PAGE_SETTINGS_MAX_BYTES (the settings the Models page was built
     with), read_saved_live_defaults, LIVE_TOGGLE_FIELDS, live_setting_text and
     live_setting_label (the settings saved now, and their wording),
-    LIVE_DASHBOARD_PERIODS,
+    LIVE_DASHBOARD_PERIODS, LIVE_DASHBOARD_MAX_CATEGORY_BANDS,
     LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS, LIVE_CANDLE_DAY_ZONE,
     RISK_FREE_BILL_TERM, count_text, and DEFAULTS_SERVER_HOST,
     DEFAULTS_SERVER_PORT and TRADING_QUERY_MAX_BYTES: where the live-defaults
@@ -164,7 +164,10 @@ Notes:
     and their categories stay the same; Kalshi filing a series under another
     category, a /series listing that cannot be read with no copy cached, or
     an older trade log found later can rename or reorder them. Within one
-    read every chart and table agrees.
+    read every chart and table agrees. The value chart and the returns can
+    also be broken down by tag, where the six tags with the most money put in
+    have the colors (_tag_bands), and by price paid per contract, where
+    each step of 10 cents has its own shade of one blue (_price_bands).
 
     Known limit, recorded rather than fixed: a read has no overall deadline
     (each request to Kalshi has its timeouts, but their retries can stretch
@@ -191,7 +194,7 @@ import urllib.request
 import webbrowser
 from base64 import b64encode
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from email.utils import formatdate, parsedate_to_datetime
@@ -218,6 +221,13 @@ _PALETTE = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300")
 # ones (muted gray) and cash (the light axis gray, so the money not in a bet
 # recedes)
 _OTHER_BETS_COLOR, _MORE_COLOR, _CASH_COLOR = "#4a3aa7", "#898781", "#c3c2b7"
+# The colors of the steps of price paid, lowest price first, one per
+# config.LIVE_PRICE_BANDS: one blue from light to dark, in even steps of
+# lightness, so the darker a band the dearer its contracts. The steps are wide
+# enough to tell neighbours apart (0.06 in OKLCH lightness) and the lightest
+# still shows on the chart's surface (2:1)
+_PRICE_RAMP = ("#88b7f3", "#6ba3ea", "#4d8fe0", "#2c7ad6", "#1367c1", "#1156a1", "#0f4582",
+                "#0c3564", "#092648", "#06172d")
 # The chart surface, and the colors of a gain and a loss
 _SURFACE, _UP, _DOWN = "#fcfcfb", "#006300", "#d03b3b"
 # The reference chrome: the page behind the charts, primary and secondary
@@ -228,6 +238,23 @@ _FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
 # The bands that are not a single category
 CASH = "Cash"
 MORE_CATEGORIES = "More categories"
+MORE_TAGS = "More tags"
+
+# A chart's hover names at most this many of the groups drawn together in gray,
+# then counts the rest: the table under the value chart lists every one
+_MOST_MEMBER_NAMES = 4
+
+# What the account can be broken down by, in the order of the buttons above the
+# value chart: (key, the button's words and the table's first heading, the
+# words the two headings end with). "category" is the view's own history and
+# periods; the others are the keys of its breakdowns
+BREAKDOWNS = (("category", "Category", "category"),
+              (live_portfolio.BY_TAG, "Tag", "tag"),
+              (live_portfolio.BY_PRICE, "Price paid", "price paid per contract"))
+
+# The units the returns can be shown in, in the order of their buttons: (key,
+# the button's sign, what it says when pointed at)
+RETURN_UNITS = (("usd", "$", "Show returns in dollars"), ("pct", "%", "Show returns in percent"))
 
 # The seven statistic cards: (key, label), in page order. The first, the
 # account's value now, is the same for every period
@@ -257,8 +284,10 @@ HOLDINGS_COLUMNS = (
                  "and by the days it was held in the period"),
     ("Category", None),
 )
-# The columns of the table under "Return by category", in page order
-GROUP_COLUMNS = ("Category", "Return", "Profit", "Put in")
+# The columns of the returns table, in page order. The script words the first
+# one for the breakdown chosen (BREAKDOWNS), and the unit buttons say whether
+# Return is in dollars or percent
+GROUP_COLUMNS = ("Category", "Return", "Put in")
 
 # Kalshi's days close at midnight here; the chart's times are in this zone
 _DAY_ZONE = ZoneInfo(config.LIVE_CANDLE_DAY_ZONE)
@@ -526,20 +555,25 @@ def _stale_text(read_at: datetime) -> str:
 @dataclass(frozen=True)
 class _Bands:
     """
-    How the groups are drawn: which categories have a band of their own, and every group's color.
+    How the groups of one breakdown are drawn: which have a band of their own, and every group's color.
 
     Attributes:
-        named (tuple[str, ...]): Categories drawn by name, in the order each
-            first appeared (a lone category past the palette's slots last,
-            in gray).
-        folded (tuple[str, ...]): Categories drawn together as MORE_CATEGORIES
-            (two or more, or none).
-        colors (dict[str, str]): Each group's color (a category past the
-            palette's slots has the MORE_CATEGORIES gray).
+        named (tuple[str, ...]): Groups drawn by name, in stack order (a lone
+            one past the palette's slots last, in gray).
+        folded (tuple[str, ...]): Groups drawn together as one gray band (two
+            or more, or none).
+        colors (dict[str, str]): Each group's color (one past the palette's
+            slots has the gray).
+        more (str): What the gray band is called.
     """
     named: tuple[str, ...]
     folded: tuple[str, ...]
     colors: dict[str, str]
+    more: str = MORE_CATEGORIES
+
+    def unfolded(self) -> _Bands:
+        """The same groups and colors with every group by its own name, for the returns table."""
+        return replace(self, named=self.named + self.folded, folded=())
 
 
 def _bands(view: live_portfolio.LiveView) -> _Bands:
@@ -566,14 +600,76 @@ def _bands(view: live_portfolio.LiveView) -> _Bands:
     categories = [g for g in view.group_order if g != other]
     if view.history is not None:
         categories += [g for g in view.history.value if g != other and g not in categories]
-    most = min(config.LIVE_DASHBOARD_MAX_CATEGORY_BANDS, len(_PALETTE))
-    named, folded = tuple(categories[:most]), tuple(categories[most:])
+    return _with_colors(categories[:_color_slots()], categories[_color_slots():], MORE_CATEGORIES)
+
+
+def _color_slots() -> int:
+    """How many groups get a color of their own: the setting, but never more than the palette has."""
+    return min(config.LIVE_DASHBOARD_MAX_CATEGORY_BANDS, len(_PALETTE))
+
+
+def _with_colors(own: Iterable[str], rest: Iterable[str], more: str) -> _Bands:
+    """
+    Give some groups the palette's colors in order, and the rest the gray.
+
+    Args:
+        own (Iterable[str]): The groups with a color of their own, in stack
+            order, at most _color_slots() of them.
+        rest (Iterable[str]): The others, drawn together; a lone one is drawn
+            by its own name, so no band hides a single group's name.
+        more (str): What the band of the others is called.
+
+    Returns:
+        _Bands: The bands, Other bets' color included.
+    """
+    named, folded = tuple(own), tuple(rest)
+    colors = dict(zip(named, _PALETTE, strict=False))
+    colors.update(dict.fromkeys(folded, _MORE_COLOR))
+    colors[live_portfolio.OTHER_BETS] = _OTHER_BETS_COLOR
     if len(folded) == 1:
         named, folded = named + folded, ()
-    colors = {g: _PALETTE[i] if i < most else _MORE_COLOR for i, g in enumerate(named)}
-    colors.update(dict.fromkeys(folded, _MORE_COLOR))
-    colors[other] = _OTHER_BETS_COLOR
-    return _Bands(named, folded, colors)
+    return _Bands(named, folded, colors, more)
+
+
+def _tag_bands(split: live_portfolio.Breakdown) -> _Bands:
+    """
+    Choose which tags have a color of their own: the ones the bot has put the most money into.
+
+    There are far more tags than colors, so the first tags to appear (the
+    rule for categories) would leave most of the money in the gray band. What
+    the bot has spent on a tag since its first trade never falls, so the tags
+    chosen change seldom; when one does, the colors after it can move by one.
+
+    Args:
+        split (live_portfolio.Breakdown): The account by tag.
+
+    Returns:
+        _Bands: The chosen tags in the order each first appeared, the rest
+            together as MORE_TAGS.
+    """
+    tags = [g for g in split.group_order if g != live_portfolio.OTHER_BETS]
+    spent = split.history.spent
+    own = set(sorted(tags, key=lambda g: -spent[g][-1])[:_color_slots()])
+    return _with_colors([g for g in tags if g in own], [g for g in tags if g not in own],
+                        MORE_TAGS)
+
+
+def _price_bands(split: live_portfolio.Breakdown) -> _Bands:
+    """
+    Draw every step of price paid by name, lowest first, each in its own shade of one blue.
+
+    A step's color depends on the step alone, never on which others are there.
+
+    Args:
+        split (live_portfolio.Breakdown): The account by price paid per contract.
+
+    Returns:
+        _Bands: The steps, none of them folded.
+    """
+    colors = {live_portfolio.price_band_name(i): color for i, color in enumerate(_PRICE_RAMP)}
+    colors[live_portfolio.OTHER_BETS] = _OTHER_BETS_COLOR
+    return _Bands(tuple(g for g in split.group_order if g != live_portfolio.OTHER_BETS), (),
+                  colors)
 
 
 @dataclass(frozen=True)
@@ -582,11 +678,11 @@ class _Band:
     One band of the area chart: its values at each of the history's moments.
 
     Attributes:
-        name (str): Cash, a category, MORE_CATEGORIES or Other bets.
+        name (str): Cash, a group, the gray band's name or Other bets.
         values (list[float]): Its value at each moment.
         color (str): Its color.
-        members (tuple[str, ...]): For MORE_CATEGORIES, the categories it
-            holds; empty otherwise.
+        members (tuple[str, ...]): For the gray band, the groups it holds;
+            empty otherwise.
     """
     name: str
     values: list[float]
@@ -596,7 +692,7 @@ class _Band:
 
 def _area_bands(history: live_portfolio.History, bands: _Bands) -> list[_Band]:
     """
-    The area chart's bands, bottom first: Cash, each named category, MORE_CATEGORIES, Other bets.
+    The area chart's bands, bottom first: Cash, each named group, the gray band of the rest, Other bets.
 
     Each band is there only when the history holds it; each moment's bands
     add up to the account's whole value then.
@@ -615,7 +711,7 @@ def _area_bands(history: live_portfolio.History, bands: _Bands) -> list[_Band]:
     folded = [g for g in bands.folded if g in history.value]
     if folded:
         values = [sum(point) for point in zip(*(history.value[g] for g in folded), strict=True)]
-        out.append(_Band(MORE_CATEGORIES, values, _MORE_COLOR, tuple(folded)))
+        out.append(_Band(bands.more, values, _MORE_COLOR, tuple(folded)))
     other = live_portfolio.OTHER_BETS
     if other in history.value:
         out.append(_Band(other, list(history.value[other]), _OTHER_BETS_COLOR))
@@ -624,40 +720,40 @@ def _area_bands(history: live_portfolio.History, bands: _Bands) -> list[_Band]:
 
 def _members_text(members: Iterable[str]) -> str:
     """
-    The categories MORE_CATEGORIES holds, as one line: "Mentions, Weather".
+    The groups the gray band holds, as one line: "Mentions, Weather".
 
     Args:
-        members (Iterable[str]): The categories.
+        members (Iterable[str]): The groups.
 
     Returns:
-        str: Their names, comma separated.
+        str: Their names, comma separated. Past _MOST_MEMBER_NAMES of them
+            the rest are counted: "Space, AI, Trump, 2028 and 24 more".
     """
-    return ", ".join(members)
+    names = list(members)
+    left = len(names) - _MOST_MEMBER_NAMES
+    return ", ".join(names[:_MOST_MEMBER_NAMES]) + (f" and {left} more" if left > 0 else "")
 
 
-def _area(view: live_portfolio.LiveView, bands: _Bands) -> dict | None:
+def _area(history: live_portfolio.History, bands: _Bands) -> dict:
     """
     The stacked area chart of the account's value over time, by band.
 
-    Cash first (at the bottom), then each named category, MORE_CATEGORIES
-    and Other bets last (_area_bands). A 2-pixel line in the surface color
+    Cash first (at the bottom), then each named group, the gray band of the
+    rest and Other bets last (_area_bands). A 2-pixel line in the surface color
     separates the bands. Hovering shows every band at that moment and the
     account's total (a line drawn in no width, kept out of the legend), and
-    MORE_CATEGORIES names the categories it holds; a slider below the chart
+    the gray band names the groups it holds; a slider below the chart
     chooses the span shown, as the period buttons above it do. The legend
     sits to the right, its entries in the stack's order (the top band
     first).
 
     Args:
-        view (live_portfolio.LiveView): The view.
-        bands (_Bands): The bands.
+        history (live_portfolio.History): The account over time, by one breakdown's groups.
+        bands (_Bands): That breakdown's bands.
 
     Returns:
-        dict | None: {"data", "layout"} for Plotly; None without a history.
+        dict: {"data", "layout"} for Plotly.
     """
-    history = view.history
-    if history is None:
-        return None
     x = [_chart_time(moment) for moment in history.times]
     data = []
     for band in _area_bands(history, bands):
@@ -688,24 +784,21 @@ def _area(view: live_portfolio.LiveView, bands: _Bands) -> dict | None:
     return {"data": data, "layout": layout}
 
 
-def _area_table(view: live_portfolio.LiveView, bands: _Bands) -> dict | None:
+def _area_table(history: live_portfolio.History, bands: _Bands) -> dict:
     """
     The area chart's figures as a table: one row per point, each band's value and the total.
 
     Args:
-        view (live_portfolio.LiveView): The view.
-        bands (_Bands): The bands.
+        history (live_portfolio.History): The account over time, by one breakdown's groups.
+        bands (_Bands): That breakdown's bands.
 
     Returns:
-        dict | None: "head" (the column names: the time in New York, each
+        dict: "head" (the column names: the time in New York, each
             band in stack order, then Total) and "rows" (each {"cells",
             "sort", "tip", "swatch"}, oldest first; "sort" is what the page
             sorts the row by under each heading: the moment, as seconds
-            since 1970, then each amount); None without a history.
+            since 1970, then each amount).
     """
-    history = view.history
-    if history is None:
-        return None
     area = _area_bands(history, bands)
     rows = []
     for i, moment in enumerate(history.times):
@@ -722,16 +815,16 @@ def _area_table(view: live_portfolio.LiveView, bands: _Bands) -> dict | None:
 @dataclass(frozen=True)
 class _GroupRow:
     """
-    One band's return over a period, folded categories already summed.
+    One band's return over a period, folded groups already summed.
 
     Attributes:
-        label (str): The category, MORE_CATEGORIES or Other bets.
+        label (str): The group, the gray band's name or Other bets.
         pnl (float): Its profit.
         put_in (float): What it put in.
         ret (float | None): pnl over put_in; None when nothing was put in.
         color (str): Its band's color.
-        members (tuple[str, ...]): For MORE_CATEGORIES, the categories it
-            holds in the period; empty otherwise.
+        members (tuple[str, ...]): For the gray band, the groups it holds in
+            the period; empty otherwise.
     """
     label: str
     pnl: float
@@ -757,9 +850,9 @@ def _moved(pnl: float, put_in: float) -> bool:
 
 def _group_rows(groups: Iterable[live_portfolio.GroupReturn], bands: _Bands) -> list[_GroupRow]:
     """
-    A period's returns by band: each named category, MORE_CATEGORIES, then Other bets.
+    A period's returns by band: each named group, the gray band of the rest, then Other bets.
 
-    The folded categories' profits and what they put in are each added up,
+    The folded groups' profits and what they put in are each added up,
     and their return is the one over the other (never an average of returns).
 
     Args:
@@ -778,7 +871,7 @@ def _group_rows(groups: Iterable[live_portfolio.GroupReturn], bands: _Bands) -> 
     if folded:
         pnl = sum(r.pnl for _, r in folded)
         put_in = sum(r.put_in for _, r in folded)
-        rows.append(_GroupRow(MORE_CATEGORIES, pnl, put_in, pnl / put_in if put_in > 0 else None,
+        rows.append(_GroupRow(bands.more, pnl, put_in, pnl / put_in if put_in > 0 else None,
                               _MORE_COLOR, tuple(g for g, _ in folded)))
     if other in by_group:
         r = by_group[other]
@@ -786,26 +879,29 @@ def _group_rows(groups: Iterable[live_portfolio.GroupReturn], bands: _Bands) -> 
     return [row for row in rows if _moved(row.pnl, row.put_in)]
 
 
-def _bars(rows: list[_GroupRow]) -> dict:
+def _bars(rows: list[_GroupRow], unit: str) -> dict:
     """
     The bar chart of a period's returns by band, each bar labelled "+12.3% · +$4.56".
 
+    The bars' lengths are in the unit chosen; the labels give both. The x
+    axis reaches half as far again past the longest bar on each side
+    that has bars, so each bar's label (drawn past its end) clears the
+    group names and the chart's edge. Each bar's end away from zero is
+    rounded; hovering on the gray band names the groups it holds.
+
     Args:
         rows (list[_GroupRow]): The rows, from _group_rows.
-
-    The x axis reaches half as far again past the longest bar on each side
-    that has bars, so each bar's label (drawn past its end) clears the
-    category names and the chart's edge. Each bar's end away from zero is
-    rounded; hovering on MORE_CATEGORIES names the categories it holds.
+        unit (str): A key of RETURN_UNITS.
 
     Returns:
         dict: {"data", "layout"} for Plotly; the bars run top to bottom in
             the rows' order, each in its band's color.
     """
-    returns = [_finite(r.ret) for r in rows]
-    xs = [0.0 if ret is None else ret * 100 for ret in returns]
+    dollars = unit == "usd"
+    figures = [_finite(r.pnl if dollars else r.ret) for r in rows]
+    xs = [0.0 if figure is None else figure * (1 if dollars else 100) for figure in figures]
     low, high = min([0.0, *xs]), max([0.0, *xs])
-    span = max(high - low, 10.0)
+    span = max(high - low, 1.0 if dollars else 10.0)     # $1, or 10 points of percent, at least
     reach = [low - (0.5 if low < 0 else 0.05) * span, high + (0.5 if high > 0 else 0.05) * span]
     data = [{"type": "bar", "orientation": "h",
              "y": [r.label for r in rows],
@@ -822,11 +918,88 @@ def _bars(rows: list[_GroupRow]) -> dict:
         "paper_bgcolor": _SURFACE, "plot_bgcolor": _SURFACE,
         "font": {"family": _FONT, "color": _INK, "size": 12},
         "showlegend": False, "bargap": 0.35,
-        "xaxis": {"ticksuffix": "%", "gridcolor": _GRID, "zeroline": True,
+        "xaxis": {**({"tickformat": "$,.2~f"} if dollars else {"ticksuffix": "%"}), "gridcolor": _GRID, "zeroline": True,
                   "zerolinecolor": _AXIS, "range": reach},
         "yaxis": {"autorange": "reversed", "automargin": True},
     }
     return {"data": data, "layout": layout}
+
+
+def _returns(groups: Iterable[live_portfolio.GroupReturn], bands: _Bands) -> dict[str, dict]:
+    """
+    One period's returns by one breakdown's groups, in each unit: the table, and the bars under it.
+
+    The table gives every group a row of its own; the bars draw those past
+    the palette's colors together, as the value chart does.
+
+    Args:
+        groups (Iterable[live_portfolio.GroupReturn]): The period's returns by group.
+        bands (_Bands): The breakdown's bands.
+
+    Returns:
+        dict[str, dict]: For each key of RETURN_UNITS, "rows" (the cells of
+            GROUP_COLUMNS, each row with its group's color as a swatch on the
+            first cell, and in "sort" the values the page sorts it by) and
+            "bars" (the bar chart, from _bars).
+    """
+    groups = tuple(groups)
+    every, drawn = _group_rows(groups, bands.unfolded()), _group_rows(groups, bands)
+    out = {}
+    for unit, _, _ in RETURN_UNITS:
+        rows = []
+        for r in every:
+            text, figure = ((_signed_money(r.pnl), r.pnl) if unit == "usd"
+                            else (_pct(r.ret), r.ret))
+            rows.append({"cells": [r.label, text, _money(r.put_in)],
+                         "sort": [r.label, _finite(figure), _finite(r.put_in)],
+                         "tip": None, "swatch": [0, r.color]})
+        out[unit] = {"rows": rows, "bars": _bars(drawn, unit)}
+    return out
+
+
+def _titles(words: str) -> tuple[str, str]:
+    """
+    The headings of the value chart and of the returns under it, for one breakdown.
+
+    Args:
+        words (str): What the account is broken down by (the last part of a BREAKDOWNS entry).
+
+    Returns:
+        tuple[str, str]: E.g. "Account value by tag" and "Return by tag".
+    """
+    return f"Account value by {words}", f"Return by {words}"
+
+
+def _breakdowns(view: live_portfolio.LiveView, bands: _Bands) -> list[dict]:
+    """
+    The value chart and the returns by each thing the account can be broken down by.
+
+    Args:
+        view (live_portfolio.LiveView): A view with a history.
+        bands (_Bands): The categories' bands, which the holdings table uses too.
+
+    Returns:
+        list[dict]: One per entry of BREAKDOWNS, in that order: "name" (the
+            returns table's first heading), "value_title" and "return_title"
+            (the two headings), "area" (the stacked chart, see _area),
+            "area_table" (its figures, see _area_table) and "returns" (one
+            per period of the view, see _returns).
+    """
+    splits = {split.key: split for split in view.breakdowns}
+    out = []
+    for key, name, words in BREAKDOWNS:
+        if key == "category":
+            history, returns, drawn = view.history, [p.groups for p in view.periods or ()], bands
+        else:
+            split = splits[key]
+            history, returns = split.history, split.returns
+            drawn = (_price_bands if key == live_portfolio.BY_PRICE else _tag_bands)(split)
+        value_title, return_title = _titles(words)
+        out.append({"name": name, "value_title": value_title,
+                    "return_title": return_title, "area": _area(history, drawn),
+                    "area_table": _area_table(history, drawn),
+                    "returns": [_returns(groups, drawn) for groups in returns]})
+    return out
 
 
 def _cards(stats: live_portfolio.PeriodStats, value: Decimal) -> dict[str, dict[str, str]]:
@@ -917,14 +1090,9 @@ def _period(view: live_portfolio.LiveView, stats: live_portfolio.PeriodStats,
     Returns:
         dict: "label", "note" (its span), "cards", "trades" (the line under
             the cards), "range" (its first and last moment as the area
-            chart's x values), "groups" (the bar chart) and "group_rows" (the
-            table under it: band, return, profit, put in, each row with its
-            band's color as a swatch on the first cell, MORE_CATEGORIES
-            naming its categories as that cell's tooltip, and in "sort" the
-            values the page sorts it by) and "holdings" (the
+            chart's x values) and "holdings" (the
             holdings table with this period's returns, see _holdings).
     """
-    rows = _group_rows(stats.groups, bands)
     return {
         "label": stats.label,
         "note": _range_note(stats.first, stats.last),
@@ -932,11 +1100,6 @@ def _period(view: live_portfolio.LiveView, stats: live_portfolio.PeriodStats,
         "cards": _cards(stats, view.cash + view.holdings_value),
         "trades": _trades_note(stats),
         "range": [_chart_time(stats.first), _chart_time(stats.last)],
-        "groups": _bars(rows),
-        "group_rows": [{"cells": [r.label, _pct(r.ret), _signed_money(r.pnl), _money(r.put_in)],
-                        "sort": [r.label, _finite(r.ret), _finite(r.pnl), _finite(r.put_in)],
-                        "tip": _members_text(r.members) or None, "swatch": [0, r.color]}
-                       for r in rows],
         "holdings": _holdings(view, bands, stats),
     }
 
@@ -1053,7 +1216,7 @@ def _risk_free_note(rates: treasury.RiskFreeRates | None) -> str:
 
 def _notes(view: live_portfolio.LiveView) -> list[str]:
     """
-    The notes under the holdings: how positions are valued, the cash check, Kalshi's credits, Kalshi's own value, the ratios' yield.
+    The notes under the holdings: how positions are valued, the cash check, Kalshi's credits, Kalshi's own value, the ratios' yield, the chart's times, and what a tag and a price paid are.
 
     The credits note shows only when the credits Kalshi paid into the
     account after the bot's first trade (interest and rewards) do not add
@@ -1099,6 +1262,10 @@ def _notes(view: live_portfolio.LiveView) -> list[str]:
                      "(midnight there, where Kalshi's days close) and now, joined by straight "
                      "lines, so a trade made during a day shows as a slope up to that day's "
                      "close.")
+        notes.append("A purchase's tag is its earlier contract's first Kalshi tag; "
+                     "\"General\" means it has none. By price paid, each contract is filed by "
+                     "what it was bought at itself, before fees, so a pair's two contracts are "
+                     "usually in two different steps.")
     return notes
 
 
@@ -1118,8 +1285,9 @@ def payload(view: live_portfolio.LiveView) -> dict:
             refresh that fails says beside its error), "read_at" (ISO time),
             "empty" (a sentence, or None), "periods" (one per
             config.LIVE_DASHBOARD_PERIODS, see _period; [] without a
-            history), "area" (the stacked chart, or None), "area_table" (its
-            figures, see _area_table, or None), "holdings" (see _holdings:
+            history), "breakdowns" (the value chart and the returns by
+            category, tag and price paid, see _breakdowns; [] without a
+            history), "holdings" (see _holdings:
             the table with no period's returns, shown only when there is no
             period; each period carries its own),
             "notes" and "warnings" (sentences).
@@ -1136,8 +1304,7 @@ def payload(view: live_portfolio.LiveView) -> dict:
         "read_at": view.read_at.isoformat(),
         "empty": empty,
         "periods": periods,
-        "area": _area(view, bands),
-        "area_table": _area_table(view, bands),
+        "breakdowns": [] if view.history is None else _breakdowns(view, bands),
         "holdings": _holdings(view, bands),
         "notes": _notes(view),
         "warnings": list(view.warnings),
@@ -2009,10 +2176,17 @@ _SCRIPT_TEMPLATE = """
   var TEXT = __TEXT__;
   var HEADERS = __HEADERS__;
   var PERIODS = __PERIODS__;
+  var BREAKDOWNS = __BREAKDOWNS__;
+  var UNITS = __UNITS__;
   var CARDS = __CARDS__;
   var CHART_CONFIG = __CHART_CONFIG__;
   var DATA = null;
   var CHOSEN = 0;
+  // What the value chart and the returns are broken down by, and the unit the
+  // returns are in, as places in the rows of buttons. Like the period chosen
+  // (CHOSEN), both outlast a refresh
+  var SPLIT = 0;
+  var UNIT = 0;
   // The tables a click on a heading sorts: the id of the body of each, its
   // headings (names, and heads, their cells), its rows as the server sent
   // them (list), the heading it is sorted by (by: null for the order the
@@ -2157,7 +2331,7 @@ _SCRIPT_TEMPLATE = """
   }
 
   // The headings of the table under the value chart: a column for each
-  // category, so they are made again on each read
+  // band, so they are made again on each read and each choice of breakdown
   function areaHead(names) {
     var line = byId('live-area-head');
     line.textContent = '';
@@ -2174,15 +2348,63 @@ _SCRIPT_TEMPLATE = """
     });
   }
 
+  // Mark the chosen button of a row of n buttons as the one pressed
+  function press(row, n, chosen) {
+    for (var k = 0; k < n; k++) {
+      byId(row + '-' + k).setAttribute('aria-pressed', k === chosen ? 'true' : 'false');
+    }
+  }
+
+  // The value chart, its figures and both headings, by the breakdown chosen
+  function drawValue() {
+    var split = DATA.breakdowns[SPLIT];
+    press('split', BREAKDOWNS, SPLIT);
+    byId('live-area-title').textContent = split.value_title;
+    byId('live-returns-title').textContent = split.return_title;
+    byId('group-sort-0').textContent = split.name;
+    areaHead(split.area_table.head);
+    place(TABLES.area, split.area_table.rows);
+    var P = charts();
+    if (P) { P.react('live-area', split.area.data, split.area.layout, CHART_CONFIG); }
+  }
+
+  // The returns over the period chosen, by the breakdown and in the unit chosen
+  function drawReturns() {
+    var shown = DATA.breakdowns[SPLIT].returns[CHOSEN][UNITS[UNIT]];
+    press('unit', UNITS.length, UNIT);
+    place(TABLES.group, shown.rows);
+    var P = charts();
+    if (P) { P.react('live-groups', shown.bars.data, shown.bars.layout, CHART_CONFIG); }
+  }
+
+  // Show the period chosen on the value chart
+  function zoom() {
+    var P = charts();
+    if (P) { P.relayout('live-area', {'xaxis.range': DATA.periods[CHOSEN].range}); }
+  }
+
+  function splitBy(i) {
+    if (!DATA || !DATA.breakdowns[i]) { return; }
+    SPLIT = i;
+    drawValue();
+    drawReturns();
+    zoom();
+  }
+
+  function showIn(i) {
+    if (!DATA || !DATA.breakdowns.length) { return; }
+    UNIT = i;
+    drawReturns();
+  }
+
   function choose(i) {
     var period = DATA && DATA.periods[i];
     if (!period) { return; }
     CHOSEN = i;
-    for (var k = 0; k < PERIODS; k++) {
-      byId('period-' + k).setAttribute('aria-pressed', k === i ? 'true' : 'false');
-      byId('holdings-period-' + k).setAttribute('aria-pressed', k === i ? 'true' : 'false');
-    }
+    press('period', PERIODS, i);
+    press('holdings-period', PERIODS, i);
     byId('live-range').textContent = period.note;
+    byId('live-returns-range').textContent = period.note;
     byId('live-holdings-range').textContent = period.note;
     place(TABLES.holdings, period.holdings.rows);
     rows('live-holdings-foot', period.holdings.foot);
@@ -2194,12 +2416,8 @@ _SCRIPT_TEMPLATE = """
       value.title = card.title;
     });
     byId('live-trades').textContent = period.trades;
-    place(TABLES.group, period.group_rows);
-    var P = charts();
-    if (P) {
-      P.react('live-groups', period.groups.data, period.groups.layout, CHART_CONFIG);
-      if (DATA.area) { P.relayout('live-area', {'xaxis.range': period.range}); }
-    }
+    drawReturns();
+    zoom();
   }
 
   function show(data) {
@@ -2219,18 +2437,11 @@ _SCRIPT_TEMPLATE = """
     none.hidden = !data.holdings.empty;
     fill('live-notes', data.notes);
     fill('live-warnings', data.warnings);
-    var table = data.area_table;
-    byId('live-area-details').hidden = !table;
-    if (table) {
-      areaHead(table.head);
-      place(TABLES.area, table.rows);
-    }
-    var P = charts();
-    if (!P) {
+    byId('live-area-details').hidden = !data.breakdowns.length;
+    if (data.breakdowns.length) { drawValue(); }
+    if (!charts()) {
       status.textContent = data.status + ' · ' + TEXT.no_charts;
       status.className = 'status error';
-    } else if (data.area) {
-      P.react('live-area', data.area.data, data.area.layout, CHART_CONFIG);
     }
     choose(CHOSEN < data.periods.length ? CHOSEN : 0);
   }
@@ -2341,7 +2552,7 @@ _SCRIPT_TEMPLATE = """
     var live = name === 'live';
     var P = charts();
     if (live && P && DATA) {
-      if (DATA.area) { P.Plots.resize(byId('live-area')); }
+      if (DATA.breakdowns.length) { P.Plots.resize(byId('live-area')); }
       if (DATA.periods.length) { P.Plots.resize(byId('live-groups')); }
     }
   }
@@ -2485,6 +2696,14 @@ _SCRIPT_TEMPLATE = """
       byId('holdings-period-' + i).addEventListener('click', function () { choose(i); });
     })(k);
   }
+  for (var b = 0; b < BREAKDOWNS; b++) {
+    (function (i) {
+      byId('split-' + i).addEventListener('click', function () { splitBy(i); });
+    })(b);
+  }
+  UNITS.forEach(function (unit, i) {
+    byId('unit-' + i).addEventListener('click', function () { showIn(i); });
+  });
   // The headings the page itself holds (those under the value chart are made
   // by areaHead)
   ['holdings', 'group'].forEach(function (key) {
@@ -2528,6 +2747,8 @@ def _script() -> str:
         "__TEXT__": json.dumps(_SCRIPT_TEXT, ensure_ascii=False),
         "__HEADERS__": json.dumps({config.LIVE_DASHBOARD_REQUEST_HEADER: "1"}),
         "__PERIODS__": str(len(config.LIVE_DASHBOARD_PERIODS)),
+        "__BREAKDOWNS__": str(len(BREAKDOWNS)),
+        "__UNITS__": json.dumps([key for key, _, _ in RETURN_UNITS]),
         "__CARDS__": json.dumps([key for key, _ in CARD_LABELS]),
         "__HOLDINGS_NAMES__": json.dumps([name for name, _ in HOLDINGS_COLUMNS]),
         "__GROUP_NAMES__": json.dumps(GROUP_COLUMNS),
@@ -2707,6 +2928,29 @@ def _headings(table: str, columns: Iterable[tuple[str, str | None]]) -> str:
     return "".join(cells)
 
 
+def _choices(row: str, buttons: Iterable[tuple[str, str | None]]) -> str:
+    """
+    A row of buttons of which one is pressed, the first as the page opens.
+
+    The page's script finds each by its id ("period-0" for the first button
+    of the "period" row) and marks the one chosen.
+
+    Args:
+        row (str): The row's name in the script.
+        buttons (Iterable[tuple[str, str | None]]): Each button's words and
+            what it says when pointed at (None: no hover text), in order.
+
+    Returns:
+        str: The buttons' HTML.
+    """
+    out = []
+    for i, (words, hint) in enumerate(buttons):
+        tip = f' title="{escape(hint)}"' if hint else ""
+        out.append(f'<button type="button" id="{row}-{i}" '
+                   f'aria-pressed="{"true" if i == 0 else "false"}"{tip}>{escape(words)}</button>')
+    return "".join(out)
+
+
 def _shell() -> str:
     """
     The tab page: its eight tabs, the Portfolio panel's places, the seven frames and the script.
@@ -2717,27 +2961,27 @@ def _shell() -> str:
     frame under a one-line note with a Reload button); none is given an
     address here, the script sets each. Built once, from config: the period
     buttons from config.LIVE_DASHBOARD_PERIODS (twice: at the top, and again
-    just above the holdings table, the script keeping the two rows in step), the cards from CARD_LABELS,
+    just above the holdings table, the script keeping the two rows in step), the
+    breakdown buttons above the value chart from BREAKDOWNS, the unit buttons
+    above the returns table from RETURN_UNITS, the cards from CARD_LABELS,
     the Plotly file with its integrity hash, the live-defaults server's
     address in the Trading tab's note.
 
     Returns:
         str: The page's HTML.
     """
-    periods = "".join(
-        f'<button type="button" id="period-{i}" aria-pressed="{"true" if i == 0 else "false"}">'
-        f"{escape(label)}</button>"
-        for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
+    labels = [label for label, _, _ in config.LIVE_DASHBOARD_PERIODS]
+    periods = _choices("period", ((label, None) for label in labels))
     cards = "".join(
         f'<div class="card"><div class="card-label" title="{escape(_CARD_HINTS[key])}">'
         f'{escape(label)}</div><div class="card-value flat" id="card-{key}">—</div></div>'
         for key, label in CARD_LABELS)
     holdings_head = _headings("holdings", HOLDINGS_COLUMNS)
     # The same period buttons again, just above the holdings table
-    holdings_periods = "".join(
-        f'<button type="button" id="holdings-period-{i}" '
-        f'aria-pressed="{"true" if i == 0 else "false"}">{escape(label)}</button>'
-        for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
+    holdings_periods = _choices("holdings-period", ((label, None) for label in labels))
+    splits = _choices("split", ((name, None) for _, name, _ in BREAKDOWNS))
+    value_title, return_title = _titles(BREAKDOWNS[0][2])      # as the page opens
+    units = _choices("unit", ((sign, hint) for _, sign, hint in RETURN_UNITS))
     group_head = _headings("group", ((name, None) for name in GROUP_COLUMNS))
     # The Trading tab's one line: whose page it shows, and what starts that server
     trading_note = (f"Trading uses the live-defaults server ({config.DEFAULTS_SERVER_HOST}:"
@@ -2772,13 +3016,15 @@ def _shell() -> str:
 <div class="periods" role="group" aria-label="Period">{periods}<span id="live-range" class="range"></span></div>
 <div class="cards">{cards}</div>
 <p id="live-trades" class="trades"></p>
-<h2>Account value by category</h2>
+<h2 id="live-area-title">{escape(value_title)}</h2>
+<div class="periods" role="group" aria-label="Break down by">{splits}</div>
 <div id="live-area" class="chart"></div>
 <details id="live-area-details"><summary>The chart's figures</summary>
 <table id="area-table"><thead><tr id="live-area-head"></tr></thead><tbody id="live-area-rows"></tbody></table></details>
-<h2>Return by category</h2>
-<div id="live-groups" class="chart"></div>
+<h2 id="live-returns-title">{escape(return_title)}</h2>
+<div class="periods" role="group" aria-label="Returns in">{units}<span id="live-returns-range" class="range"></span></div>
 <table id="group-table"><thead><tr>{group_head}</tr></thead><tbody id="live-group-rows"></tbody></table>
+<div id="live-groups" class="chart"></div>
 </div>
 <h2>Holdings now</h2>
 <div id="live-holdings-periods" class="periods" role="group" aria-label="Period">{holdings_periods}<span id="live-holdings-range" class="range"></span></div>
