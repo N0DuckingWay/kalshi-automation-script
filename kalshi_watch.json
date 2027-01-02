@@ -1,13 +1,13 @@
 {
  "last_complete_check_utc": null,
  "window_start_until_first_complete_check": "2026-12-14",
- "last_run_utc": "2027-01-01T04:34:32Z",
+ "last_run_utc": "2027-01-02T04:41:31Z",
  "main_commit_checked": "c47d9c6aae2d9d568bbca3e8b5d398e106d6bc1d",
  "newest_sdk_version_seen": "3.43.0",
  "sdk_3_42_0_wheel_sha256": "fa29d17d314a602cea762f27cf81dfa5251895729d348ffdea188a5735869d55",
  "document_fingerprints": {
   "changelog.md": "dcac424339a6590994e6f9c76a1894d1df53a8d40fba144098386b422bab6ca7",
-  "changelog/rss.xml": "99eb8d3bd612a7f2beb550ce8a6d6b78b683ea625a23a8f924ea5a82a7e53e66",
+  "changelog/rss.xml": "ead1aa5eeac2a66c2b64d08a652af9027cd917f667251167cf60f941835a369f",
   "llms.txt": "6823963d406fc9af7ee3e3eaa5fc340f361bf53d57bb41bea8f28bd98e7867eb",
   "openapi.yaml": "efd8d725088823512738d16494c4a00421cccfc6a52f2c92c60b0fc82cd305ac",
   "developer_agreement.pdf": "9d3e33685c0f0a88d23895685107975b0745283aac96f8bf7d202f5ae4dc1fa6",
@@ -1911,7 +1911,8 @@
   "SDK 3.43.0 (uploaded 2026-12-31 UTC): no model field or API method added or removed; repo stays pinned to 3.2.0",
   "2027-01-01 liquidity rewards paid by the day (RSS 2026-12-31): incentive programs not used",
   "2027-01-07 microsecond WebSocket timestamps (RSS 2026-12-31): WebSocket not used",
-  "SDK 3.43.0 vs 3.42.0 re-compared: Configuration gains proxy/TLS options, one FCM field gains limits; repo pins 3.2.0"
+  "SDK 3.43.0 vs 3.42.0 re-compared: Configuration gains proxy/TLS options, one FCM field gains limits; repo pins 3.2.0",
+  "2027-01-01 evening run: only the RSS lastBuildDate changed; changelog, llms.txt, openapi 3.43.0, the doc pages and both agreements byte-identical; no new SDK release; all re-read and re-assessed; no PR"
  ],
  "open_note": "GET /portfolio/deposits may return type points (2026-12-24); the Portfolio tab counts every applied deposit as money put in",
  "source_status": {
@@ -1921,7 +1922,10 @@
  "standing_risks": [
   "Market.title and Market.subtitle are deprecated in the spec with no removal date; title has no fallback in scanner.py or historical.py",
   "series categories list: code reads only the primary category (historical.py:552-555), so excluding a secondary category does not exclude the series",
-  "exchange status: docs say re-read before treating one false shard flag as a pause; scanner.fetch_shard_statuses reads once (fails closed)"
+  "exchange status: docs say re-read before treating one false shard flag as a pause; scanner.fetch_shard_statuses reads once (fails closed)",
+  "35-day live history: with a rebalance wait set, an empty live fills list stops trims and add-ons and the archive is not read (seller.py ~1922 and ~2242, main.py ~1834); reported to owner 2027-01-01",
+  "backtest market-list build reads the archive cutoff once (historical.py ~6318); a cutoff advance during the build could leave a gap (inference, not observed); reported 2027-01-01",
+  "settlement floors (not live, date TBA): finder and backtest do not skip settlement_bounds_type=floor"
  ],
  "sdk_3_43_0_wheel_sha256": "10a3d80a9545b99ac4d82f3bf9747176201fd23118160391563f769845573f3a",
  "member_agreement_url": "https://assets.kalshi.com/regulatory/agreement/kalshi_member_agreement.pdf"
