@@ -23,7 +23,9 @@ Purpose:
     Kalshi's daily closes (midnight New York time), at each deposit or
     withdrawal, and now, by category
     (a bot purchase's category is its market A's Kalshi category; everything
-    else is Other bets). Each credit is in the cash from the moment Kalshi
+    else is Other bets). It does the same by tag (market A's first Kalshi
+    tag) and by the mid spread each purchase was made at, in bands of 10%
+    (Breakdown). Each credit is in the cash from the moment Kalshi
     made it and counts as money the account earned, never as a deposit. From
     those values it works out each period's statistics (total return,
     profit, Sharpe and Sortino, each category's return, and each holding's
@@ -36,7 +38,9 @@ Purpose:
 Dependencies:
     config (the LIVE_* page sizes, matching windows, read retries, candle
     limits, periods and files, SCANNER_MAX_PAGES,
-    CANDLESTICK_MAX_CANDLES_PER_REQUEST, CALENDAR_DAYS_PER_YEAR, count_text);
+    CANDLESTICK_MAX_CANDLES_PER_REQUEST, CALENDAR_DAYS_PER_YEAR, count_text,
+    and time_series_mid_spread, model_spread_band and MODEL_SPREAD_BAND_COUNT,
+    the mid spread and the 10% bands the Models page also uses);
     auth (_positions_value_cents, its reading of what the balance reply says
     the positions are worth); historical (_historical_get, the retried,
     signed, read-only GET, looked up when it is called so tests can replace
@@ -106,6 +110,14 @@ from ._http import api_error_summary
 # The owner of every contract the bot's trade log does not account for
 OTHER_BETS = "Other bets"
 
+# The ways the account is broken down beside by category: by Kalshi tag and by
+# the mid spread at purchase (Breakdown.key)
+BY_TAG, BY_SPREAD = "tag", "spread"
+
+# The mid-spread group of a purchase whose trade-log row does not hold the
+# prices it is worked out from (an older same-title pair's row)
+NOT_RECORDED = "Not recorded"
+
 # Kalshi's type for a credit of interest on the account's money; every other
 # type, such as "incentive" for a reward, counts as another credit
 INTEREST_CREDIT = "interest"
@@ -132,19 +144,26 @@ _PAIR_STATUSES = frozenset({"executed", "manual_review"})
 # The start of a trade-log row's Notes: "[time_series: YES A / NO B ..."
 _NOTE = re.compile(r"^\[(\w+): (YES|NO) A / (YES|NO) B")
 
+# The same start on a time-series purchase, with the price its NO leg paid on
+# market B ("nB=0.4000"), exactly as reporter._result_to_row writes it
+_NO_PRICE_NOTE = re.compile(r"^\[time_series: YES A / NO B nB=(\d+(?:\.\d+)?) ")
+
 # The start of a sale row's Notes (a held position the bot sold), exactly as
 # reporter._sale_to_row writes it. A sale row is never read as a purchase.
 _SALE_NOTE = "[sale: "
 
 # The trade-log header cells this module reads (0-based column: header).
 # Columns 11 and 12 (the counts) are left out: older logs name them
-# differently, and their place has never changed.
+# differently, and their place has never changed. So are 8 to 10 (the asking
+# prices), which only the mid spread at purchase needs.
 _LOG_HEADERS = {0: "Date", 1: "Time", 2: "Market A", 3: "Ticker A", 5: "Ticker B",
                 16: "Status", 17: "Notes"}
 
 # Column positions in a trade-log row (0-based)
 _COL_DATE, _COL_TIME, _COL_TITLE, _COL_TICKER_A, _COL_TICKER_B = 0, 1, 2, 3, 5
 _COL_MARKET_B = 4
+# Market A's YES ask, market B's YES ask and market A's NO ask, in dollars
+_COL_YES_ASK_A, _COL_YES_ASK_B, _COL_NO_ASK_A = 8, 9, 10
 _COL_COUNT_A, _COL_COUNT_B, _COL_STATUS, _COL_NOTES = 11, 12, 16, 17
 _LOG_COLUMNS = 18
 
@@ -839,6 +858,9 @@ class BotTrade:
             later: this run's orders come after it.
         logged_at (datetime): When this run wrote the log (UTC): its orders
             come before it.
+        mid_spread (float | None): The pair's mid spread when it was bought,
+            in dollars (_logged_mid_spread); None when its row does not hold
+            the prices.
     """
     trade_id: str
     status: str
@@ -846,6 +868,7 @@ class BotTrade:
     legs: tuple[BotLeg, BotLeg]
     run_after: datetime
     logged_at: datetime
+    mid_spread: float | None = None
 
 
 @dataclass(frozen=True)
@@ -971,6 +994,37 @@ def _sale_markets(row: tuple) -> set[str]:
             pass                                      # unreadable: it may have sold
         markets.add(str(row[ticker_col]))
     return markets
+
+
+def _logged_mid_spread(row: tuple) -> float | None:
+    """
+    Work out the mid spread a pair was bought at, from the prices its trade-log row holds.
+
+    The mid spread is the later market's midpoint less the earlier one's. The
+    log does not hold it, but holds the four prices it is made of: both
+    markets' YES asks, market A's NO ask, and market B's NO price in the
+    Notes. Two of the four can differ slightly from the top of the book the
+    bot measured at that moment: the YES price on A and the NO price on B are
+    averages over every contract bought, and A's NO ask is from the start of
+    the run. So this is usually exact and otherwise within about a cent.
+
+    Args:
+        row (tuple): The trade row's values.
+
+    Returns:
+        float | None: The mid spread in dollars. Returns None if the row is
+            not a time-series purchase's, or lacks one of the prices.
+    """
+    note = _NO_PRICE_NOTE.match(str(row[_COL_NOTES] or ""))
+    if note is None:
+        return None
+    try:
+        yes_a, yes_b, no_a = (float(_dec(row[column])) for column in
+                              (_COL_YES_ASK_A, _COL_YES_ASK_B, _COL_NO_ASK_A))
+    except ValueError:
+        return None
+    # Cross-module: the one definition of a mid spread, which live runs size trades on
+    return config.time_series_mid_spread(yes_a, no_a, yes_b, float(note.group(1)))
 
 
 class _NotATradeLog(Exception):
@@ -1114,7 +1168,7 @@ def read_trade_logs(paths: Iterable[Path]) -> tuple[list[BotTrade], list[RunStar
                             f"its contracts count as {OTHER_BETS}")
             continue
         trades.append(BotTrade(trade_id, status, str(row[_COL_TITLE] or row[_COL_TICKER_A]),
-                               legs, after[logged], logged))
+                               legs, after[logged], logged, _logged_mid_spread(row)))
     starts = [RunStart(after[logged], logged, cash, frozenset(sold_markets.get(logged, ())))
               for logged, cash in cash_before.items()]
     return trades, starts, warnings
@@ -2153,7 +2207,8 @@ class History:
     """
     The account's value at each moment it is valued at, by group.
 
-    A group is a Kalshi category (for the bot's purchases) or OTHER_BETS.
+    A group is a Kalshi category (for the bot's purchases) or OTHER_BETS. In
+    a Breakdown it is a tag or a band of mid spread instead of a category.
     Every series has one value per moment in `times`.
 
     Attributes:
@@ -2412,7 +2467,7 @@ def pair_weighted(returns: list[TradeReturn]) -> tuple[float | None, float | Non
 @dataclass(frozen=True)
 class GroupReturn:
     """
-    How one group (a category, or Other bets) did over a period.
+    How one group (a category, a tag, a band of mid spread, or Other bets) did over a period.
 
     Attributes:
         group (str): The group.
@@ -2542,6 +2597,96 @@ def _group_returns(history: History, a: int) -> tuple[GroupReturn, ...]:
         put_in = history.value[group][a] + out_most
         out.append(GroupReturn(group, gain, put_in, gain / put_in if put_in > 0 else None))
     return tuple(out)
+
+
+@dataclass(frozen=True)
+class Breakdown:
+    """
+    The account split another way than by category: its value over time, and each period's returns.
+
+    LiveView.history and PeriodStats.groups hold the split by category. This
+    holds the same figures with each bot purchase filed by something else, so
+    the page can show either. The cash, the moments and the account's total
+    value are the same in every split.
+
+    Attributes:
+        key (str): What the purchases are filed by: BY_TAG or BY_SPREAD.
+        group_order (tuple[str, ...]): The groups in the history, in page
+            order, OTHER_BETS last.
+        history (History): The account over time, by these groups.
+        returns (tuple[tuple[GroupReturn, ...], ...]): Each group's return
+            over each period, one tuple per LiveView.periods entry.
+    """
+    key: str
+    group_order: tuple[str, ...]
+    history: History
+    returns: tuple[tuple[GroupReturn, ...], ...]
+
+
+def spread_band_name(band: int) -> str:
+    """
+    Name a 10% band of mid spread as the page shows it.
+
+    Args:
+        band (int): The band, 0 to config.MODEL_SPREAD_BAND_COUNT - 1.
+
+    Returns:
+        str: Its lowest and highest mid spread, e.g. "20–30%" for band 2.
+    """
+    low, high = (f"{100 * edge / config.MODEL_SPREAD_BAND_COUNT:g}" for edge in (band, band + 1))
+    return f"{low}–{high}%"
+
+
+def _spread_group(mid_spread: float | None) -> str:
+    """
+    The mid-spread group a purchase is filed in.
+
+    Args:
+        mid_spread (float | None): BotTrade.mid_spread.
+
+    Returns:
+        str: Its band's name (a spread on an edge is in the band above it),
+            or NOT_RECORDED when the spread is not known.
+    """
+    if mid_spread is None:
+        return NOT_RECORDED
+    # Cross-module: the Models page's own bands, so 20–30% means the same on both pages
+    return spread_band_name(config.model_spread_band(mid_spread))
+
+
+def _spread_order(history: History) -> tuple[str, ...]:
+    """
+    Order the mid-spread groups a history holds: lowest band first, then NOT_RECORDED, then OTHER_BETS.
+
+    Args:
+        history (History): The history by mid-spread group.
+
+    Returns:
+        tuple[str, ...]: Its groups, in that order.
+    """
+    bands = [spread_band_name(band) for band in range(config.MODEL_SPREAD_BAND_COUNT)]
+    return tuple(g for g in (*bands, NOT_RECORDED, OTHER_BETS) if g in history.value)
+
+
+def _breakdown(key: str, history: History, periods: Iterable[PeriodStats]) -> Breakdown:
+    """
+    Put one split of the account together: its groups in order, and each period's returns.
+
+    Args:
+        key (str): BY_TAG or BY_SPREAD.
+        history (History): The history by that split's groups, from
+            build_history with the same account, ledger and start as the
+            history the periods were worked out from, so its moments are the
+            same.
+        periods (Iterable[PeriodStats]): The view's periods.
+
+    Returns:
+        Breakdown: The split.
+    """
+    order = _spread_order(history) if key == BY_SPREAD else _group_order(history, [])
+    return Breakdown(key, order, history,
+                     tuple(_group_returns(history, history.times.index(p.first))
+                           for p in periods))
 
 
 def _days_between(start: datetime, end: datetime) -> Decimal:
@@ -2908,6 +3053,9 @@ class LiveView:
             empty before the bot's first live trade. Each period's profit and
             total return count the credits made inside it, and the page's
             notes say what these add up to.
+        breakdowns (tuple[Breakdown, ...]): The account by tag and by mid
+            spread at purchase (history and periods hold it by category);
+            empty before the bot's first live trade.
     """
     read_at: datetime
     cash: Decimal
@@ -2922,6 +3070,7 @@ class LiveView:
     changing: bool
     warnings: tuple[str, ...]
     credits: tuple[Credit, ...] = ()
+    breakdowns: tuple[Breakdown, ...] = ()
 
     @property
     def holdings_value(self) -> Decimal:
@@ -3090,8 +3239,11 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
     the cash check and Kalshi's credits since the history's start. A bot purchase's group is its market A's Kalshi category
     (historical.series_labels, the backtest page's filing rule, with
     historical.infer_category for a series Kalshi's listing lacks);
-    everything else is OTHER_BETS. Before the bot's first fill there is no
-    history, no period and no credit counted.
+    everything else is OTHER_BETS. The history and the periods' group returns
+    are then worked out twice more, with each purchase filed by its first
+    Kalshi tag (the same rule's tag, "General" for a series with none) and by
+    its mid spread at purchase (_spread_group). Before the bot's first fill there is no
+    history, no period, no breakdown and no credit counted.
 
     Args:
         client (Any): A client from auth.build_client.
@@ -3139,11 +3291,14 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
         marks, mark_warnings = read_marks(client, priced, start, markets, account.read_at)
 
     category: dict[str, str] = {}
+    tag: dict[str, str] = {}
     for trade in trades:
         event = _event_of(trade.legs[0].ticker, markets)
-        # Cross-module: the backtest page's filing rule, so a category means the same on both tabs
-        category[trade.trade_id] = historical.series_labels(
-            event, historical.infer_category(event), series_categories)[0]
+        # Cross-module: the backtest page's filing rule, so a category or tag means the same on
+        # both tabs
+        category[trade.trade_id], tag[trade.trade_id] = historical.series_labels(
+            event, historical.infer_category(event), series_categories)
+    spread = {trade.trade_id: _spread_group(trade.mid_spread) for trade in trades}
 
     def group_of(owner: str) -> str:
         """A ledger owner's group: its purchase's category, or OTHER_BETS."""
@@ -3154,6 +3309,12 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
     periods = None if history is None else tuple(
         period_stats(history, returns, risk_free, label, months, days)
         for label, months, days in config.LIVE_DASHBOARD_PERIODS)
+    # The same account again with each purchase filed by its tag, then by its mid spread
+    breakdowns = () if start is None else tuple(
+        _breakdown(key, build_history(account, ledger, marks,
+                                      lambda owner, group=group: group.get(owner, OTHER_BETS),
+                                      start), periods or ())
+        for key, group in ((BY_TAG, tag), (BY_SPREAD, spread)))
     holdings = _holdings(ledger, marks, markets, group_of)
     group_order = _group_order(history, holdings)
     holdings = _sorted_holdings(holdings, group_order)
@@ -3181,7 +3342,7 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
     credits = () if start is None else tuple(c for c in account.credits if c.time > start)
     return LiveView(account.read_at, account.cash, account.kalshi_positions_value,
                     tuple(holdings), group_order, history, periods, tuple(returns), cash_check,
-                    risk_free, account.changing, tuple(warnings), credits)
+                    risk_free, account.changing, tuple(warnings), credits, breakdowns)
 
 
 # ---- the log line ----------------------------------------------------------
