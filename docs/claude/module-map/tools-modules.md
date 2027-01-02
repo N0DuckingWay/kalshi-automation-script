@@ -246,6 +246,7 @@ It reads the account from Kalshi and the bot's trade log, tells the bot's trades
 - `build_ledger`: replays every fill and payout, so each contract has an owner and a cost
 - `read_marks` and `quote_mid`: what a contract was worth on each day, and now
 - `build_history`, `period_stats`, `trade_returns`, `holding_returns`: the figures
+- `Breakdown` and `_logged_mid_spread`: the same figures by tag and by mid spread at purchase
 - `check_logged_cash`: compares the rebuilt cash with what each run logged
 - `append_snapshot`: one line per read in `live_portfolio_log.jsonl`
 
@@ -261,6 +262,7 @@ It reads the account from Kalshi and the bot's trade log, tells the bot's trades
 - **The account is read again when it changed during the read,** three times at most (`LIVE_READ_ATTEMPTS`). If it never settles, the page says the figures may not be from one moment.
 - **A damaged trade-log file or row is a warning.** Its trades then count as Other bets.
 - **A sale row is never read as a purchase.** `_SALE_NOTE` must match what `reporter._sale_to_row` writes.
+- **The mid spread at purchase comes from the row's prices and its note.** `_NO_PRICE_NOTE` must match what `reporter._result_to_row` writes. If it stops matching, every new purchase is "Not recorded", with no warning.
 - **A shard listed twice counts once,** with a warning, as in the bot's own balance reading.
 - **An open market's prices are never saved.** Only a finalized market's are.
 - **The ledger's cash must add up exactly.** Amounts are `Decimal`, and the last share of a split fee takes what is left. `tests/test_live_portfolio.py::TestLedgerMatchesARunningPosition` checks it on random cases.
@@ -317,7 +319,8 @@ It listens on two ports of this computer. To a browser, two ports are two separa
 - `payload`: turns that read into the text and charts the page shows
 - `_shell` and `_SCRIPT_TEMPLATE`: the tab page and its script
 - `_PAGE_CSP` and the `_…_FRAME_SANDBOX` constants: what the page and each frame may do
-- `_bands`: which category gets which color
+- `_breakdowns`: the value chart and the returns by category, tag and mid spread
+- `_bands`, `_tag_bands` and `_spread_bands`: which group gets which color
 
 ### It must never
 
@@ -352,7 +355,8 @@ It listens on two ports of this computer. To a browser, two ports are two separa
 ### Easy to miss
 
 - **Every number is formatted in Python.** The page's script only places the text. A new table column needs a plain `sort` value beside it. See [Sorting the tables](../key-patterns/live-defaults-and-dashboard.md#sorting-the-portfolio-tabs-tables).
-- **A category keeps its color** because colors follow the order in which categories first appeared. The first six get a color each, and the rest are gray.
+- **A category keeps its color** because colors follow the order in which categories first appeared. The first six get a color each, and the rest are gray. Tags and mid-spread bands have [rules of their own](../key-patterns/live-defaults-and-dashboard.md#stable-colors-and-saved-files).
+- **A new way to break the account down** needs an entry in `BREAKDOWNS` and a `Breakdown` of the same key from `live_portfolio`. The button, both headings, the chart and the table follow from those.
 - **Report pages are read from disk on each load,** so a rebuilt page shows after a reload. A page that does not exist yet shows a short note.
 - **A program on port 8766 in the dashboard's place** could show the trading page in a frame of its own. See [the known limits](../key-patterns/live-defaults-and-dashboard.md#known-limits-of-trading-from-the-server).
 - **Its log is `kalshi_live_dashboard.log`.**

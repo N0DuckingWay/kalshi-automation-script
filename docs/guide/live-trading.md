@@ -108,8 +108,8 @@ python3 -m kalshi_betting.live_dashboard [--no-browser]   # the live dashboard a
 The tab reads the account from Kalshi each time the page loads or Refresh is clicked. From the bot's first live trade on, it shows:
 
 - **The headline figures:** the portfolio value now (cash plus holdings, in US dollars), then Total return, Profit, Sharpe, Sortino, Mean trade and Median trade. The periods are All, 1Y, 6M, 3M, 1M, 1W and 1D (since midnight New York time).
-- **The account's value over time,** stacked by category: Cash, up to six named categories, "More categories" for the rest, and "Other bets" for anything the bot did not buy.
-- **The return of each category** over the period.
+- **The account's value over time,** stacked. Buttons above the chart choose what it is split by: **Category**, **Tag** or **Mid spread** (the pair's mid spread when it was bought, in steps of 10%). Cash is at the bottom and "Other bets", anything the bot did not buy, at the top.
+- **The returns over the period,** in a table split the same way. The **$** and **%** buttons above it switch between dollars and percent. The bars under the table show the same returns.
 - **The holdings now,** with each one's dollar and percent return over the period.
 - **Notes and warnings.**
 
@@ -123,9 +123,11 @@ How the figures are worked out:
 - **Total return** is time-weighted: a deposit or withdrawal is taken out at the moment it lands. Interest and rewards Kalshi pays count as profit, and the notes say how much they came to.
 - **Sharpe and Sortino** compare return with its ups and downs. They use whole days only (midnight to midnight, New York), less the 8-week Treasury bill yield on the money held in positions. With fewer than two whole days they show "—".
 - **Mean and median trade** count each pair once, open pairs at today's value.
-- **A category's return** is its profit over what it put in: its value at the start plus the most cash it had out since. A sale counts as cash back, not as a loss.
+- **A category's return** is its profit over what it put in: its value at the start plus the most cash it had out since. A sale counts as cash back, not as a loss. A tag's and a mid-spread step's are worked out the same way.
+- **A purchase's tag** is the first tag Kalshi lists for its earlier contract, and "General" when it lists none. Two categories' tags of the same name count as one.
+- **A purchase's mid spread** is the later contract's middle price less the earlier one's, worked out from the prices in the trade log. It is usually exact, and otherwise within about a cent. A purchase whose log row lacks those prices is under "Not recorded".
 - **A holding's return** covers the contracts held when the period starts, at that day's price, and those bought since, at cost with fees. A sale takes the oldest contracts first. The percent is weighted by dollars and by days held.
-- **Colors** stay with a category between loads, unless the bot's purchases or their categories change.
+- **Colors** stay with a category between loads, unless the bot's purchases or their categories change. Six categories have a color of their own, and the rest are drawn together in gray as "More categories". Of the tags, the six with the most money put in have the colors, and the rest are "More tags". The returns table still lists every one. Mid-spread steps are always the same blues, darker for a wider spread.
 
 The tab is read-only. It sends Kalshi only GET requests and never loads the code that places orders. The backtest, Data, Pairs and Models pages come from a separate address (`127.0.0.1:8767`), so nothing on them can read the account. Each load adds one line to `live_portfolio_log.jsonl`.
 

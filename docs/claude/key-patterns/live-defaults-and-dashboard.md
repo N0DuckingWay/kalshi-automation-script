@@ -189,10 +189,15 @@ The tab shows the server's `/scheduler` page: a Start scheduler button and one r
 - **Sharpe and Sortino** use the backtest page's own functions, on whole days only, less the 8-week Treasury bill yield on the share held in positions. With fewer than 2 whole days (`LIVE_RATIO_MIN_WHOLE_DAYS`) they show "—".
 - **Mean and median trade** count each contract pair once, over purchases with both orders found. A rolled-back attempt is no pair, but its money counts in its category.
 - **A category's return** is its profit over its value at the start plus the most cash it had out since, so a payout put back to work is not counted twice. A purchase is filed by market A's category, as on the backtest page.
+- **By tag and by mid spread** the same account is worked out again with each purchase filed another way (`live_portfolio.Breakdown`), so a tag's or a band's value and return follow the category's rules. The moments, the cash and the account's total are the same in all three.
+- **A purchase's tag** is market A's first Kalshi tag (`historical.series_labels`), grouped by the tag's name alone: "General" under two categories is one group.
+- **The mid spread at purchase is worked out, not logged.** `live_portfolio._logged_mid_spread` takes the trade log's four prices. YES on A and NO on B are averages over the contracts bought, so it can be about a cent off the spread the bot sized on. The bands are the Models page's (`config.model_spread_band`). A row without all four prices, such as an old same-title pair's, is "Not recorded".
 
 ### Stable colors and saved files
 
 - **Colors:** categories are ordered by their first bot purchase, with Other bets last, and take the six colors in that order. A later category never takes an earlier one's color. Kalshi refiling a series, a missing listing or an older log found later can still reorder them.
+- **Tags take the six colors by money put in** (`live_dashboard._tag_bands`), because there are far more tags than colors and the first six would leave most of the money in gray. What has been put in never falls, so the six change seldom. The returns table lists every tag.
+- **Each mid-spread band has one fixed step of a single blue** (`live_dashboard._SPREAD_RAMP`), whichever bands are there. There must be one step per `config.MODEL_SPREAD_BAND_COUNT`.
 - **Each read adds a line** to `live_portfolio_log.jsonl` (time, cash, positions value, every holding) and to `kalshi_live_dashboard.log`. A line that cannot be written is a WARNING.
 - **Only one thing is cached:** the daily prices of finalized markets (`LIVE_MARKS_CACHE_DIR`), which can never change.
 
@@ -222,7 +227,7 @@ The tab shows the server's `/scheduler` page: a Start scheduler button and one r
 - **Give every new column a `sort` value.** Each row carries `sort` beside `cells`: one plain value per column, or None where the cell shows "—". The page never reads a number back out of its text. Guard: `tests/test_live_dashboard.py::TestSortValues::test_every_row_has_one_value_per_cell`.
 - **Order:** the first click puts numbers and times largest or latest first and words A to Z. The next click reverses it. Rows with no value come last either way.
 - **Total rows have no `sort`** and never move.
-- **The chosen order is kept by the heading's name,** so it outlasts a refresh that adds a column.
+- **The chosen order is kept by the heading's name,** so it outlasts a refresh that adds a column. The returns table's first heading changes with the breakdown chosen, but its order is kept by the name it opens with.
 
 ## The live defaults of 2026-09-27 — decision record
 
