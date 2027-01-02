@@ -166,8 +166,8 @@ Notes:
     an older trade log found later can rename or reorder them. Within one
     read every chart and table agrees. The value chart and the returns can
     also be broken down by tag, where the six tags with the most money put in
-    have the colors (_tag_bands), and by mid spread at purchase, where each
-    band has its own step of one blue (_spread_bands).
+    have the colors (_tag_bands), and by price paid per contract, where
+    each step of 10 cents has its own shade of one blue (_price_bands).
 
     Known limit, recorded rather than fixed: a read has no overall deadline
     (each request to Kalshi has its timeouts, but their retries can stretch
@@ -221,12 +221,12 @@ _PALETTE = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300")
 # ones (muted gray) and cash (the light axis gray, so the money not in a bet
 # recedes)
 _OTHER_BETS_COLOR, _MORE_COLOR, _CASH_COLOR = "#4a3aa7", "#898781", "#c3c2b7"
-# The colors of the mid-spread bands, lowest band first, one per
-# config.MODEL_SPREAD_BAND_COUNT: one blue from light to dark, in even steps of
-# lightness, so the darker a band the wider the spread. The steps are wide
+# The colors of the steps of price paid, lowest price first, one per
+# config.LIVE_PRICE_BANDS: one blue from light to dark, in even steps of
+# lightness, so the darker a band the dearer its contracts. The steps are wide
 # enough to tell neighbours apart (0.06 in OKLCH lightness) and the lightest
 # still shows on the chart's surface (2:1)
-_SPREAD_RAMP = ("#88b7f3", "#6ba3ea", "#4d8fe0", "#2c7ad6", "#1367c1", "#1156a1", "#0f4582",
+_PRICE_RAMP = ("#88b7f3", "#6ba3ea", "#4d8fe0", "#2c7ad6", "#1367c1", "#1156a1", "#0f4582",
                 "#0c3564", "#092648", "#06172d")
 # The chart surface, and the colors of a gain and a loss
 _SURFACE, _UP, _DOWN = "#fcfcfb", "#006300", "#d03b3b"
@@ -250,7 +250,7 @@ _MOST_MEMBER_NAMES = 4
 # periods; the others are the keys of its breakdowns
 BREAKDOWNS = (("category", "Category", "category"),
               (live_portfolio.BY_TAG, "Tag", "tag"),
-              (live_portfolio.BY_SPREAD, "Mid spread", "mid spread at purchase"))
+              (live_portfolio.BY_PRICE, "Price paid", "price paid per contract"))
 
 # The units the returns can be shown in, in the order of their buttons: (key,
 # the button's sign, what it says when pointed at)
@@ -654,20 +654,19 @@ def _tag_bands(split: live_portfolio.Breakdown) -> _Bands:
                         MORE_TAGS)
 
 
-def _spread_bands(split: live_portfolio.Breakdown) -> _Bands:
+def _price_bands(split: live_portfolio.Breakdown) -> _Bands:
     """
-    Draw every mid-spread band by name, lowest first, each in its own step of one blue.
+    Draw every step of price paid by name, lowest first, each in its own shade of one blue.
 
-    A band's color depends on the band alone, never on which others are there.
+    A step's color depends on the step alone, never on which others are there.
 
     Args:
-        split (live_portfolio.Breakdown): The account by mid spread at purchase.
+        split (live_portfolio.Breakdown): The account by price paid per contract.
 
     Returns:
-        _Bands: The bands; purchases whose spread was not recorded are gray.
+        _Bands: The steps, none of them folded.
     """
-    colors = {live_portfolio.spread_band_name(i): color for i, color in enumerate(_SPREAD_RAMP)}
-    colors[live_portfolio.NOT_RECORDED] = _MORE_COLOR
+    colors = {live_portfolio.price_band_name(i): color for i, color in enumerate(_PRICE_RAMP)}
     colors[live_portfolio.OTHER_BETS] = _OTHER_BETS_COLOR
     return _Bands(tuple(g for g in split.group_order if g != live_portfolio.OTHER_BETS), (),
                   colors)
@@ -994,7 +993,7 @@ def _breakdowns(view: live_portfolio.LiveView, bands: _Bands) -> list[dict]:
         else:
             split = splits[key]
             history, returns = split.history, split.returns
-            drawn = (_spread_bands if key == live_portfolio.BY_SPREAD else _tag_bands)(split)
+            drawn = (_price_bands if key == live_portfolio.BY_PRICE else _tag_bands)(split)
         value_title, return_title = _titles(words)
         out.append({"name": name, "value_title": value_title,
                     "return_title": return_title, "area": _area(history, drawn),
@@ -1217,7 +1216,7 @@ def _risk_free_note(rates: treasury.RiskFreeRates | None) -> str:
 
 def _notes(view: live_portfolio.LiveView) -> list[str]:
     """
-    The notes under the holdings: how positions are valued, the cash check, Kalshi's credits, Kalshi's own value, the ratios' yield, the chart's times, and what a tag and a mid spread are.
+    The notes under the holdings: how positions are valued, the cash check, Kalshi's credits, Kalshi's own value, the ratios' yield, the chart's times, and what a tag and a price paid are.
 
     The credits note shows only when the credits Kalshi paid into the
     account after the bot's first trade (interest and rewards) do not add
@@ -1264,11 +1263,9 @@ def _notes(view: live_portfolio.LiveView) -> list[str]:
                      "lines, so a trade made during a day shows as a slope up to that day's "
                      "close.")
         notes.append("A purchase's tag is its earlier contract's first Kalshi tag; "
-                     "\"General\" means it has none. Its mid spread at purchase is the later "
-                     "contract's midpoint less the earlier one's, worked out from the prices in "
-                     "the trade log, so it can be about a cent off what the bot measured. "
-                     f"\"{live_portfolio.NOT_RECORDED}\" means the log does not hold those "
-                     "prices.")
+                     "\"General\" means it has none. By price paid, each contract is filed by "
+                     "what it was bought at itself, before fees, so a pair's two contracts are "
+                     "usually in two different steps.")
     return notes
 
 
@@ -1289,7 +1286,7 @@ def payload(view: live_portfolio.LiveView) -> dict:
             "empty" (a sentence, or None), "periods" (one per
             config.LIVE_DASHBOARD_PERIODS, see _period; [] without a
             history), "breakdowns" (the value chart and the returns by
-            category, tag and mid spread, see _breakdowns; [] without a
+            category, tag and price paid, see _breakdowns; [] without a
             history), "holdings" (see _holdings:
             the table with no period's returns, shown only when there is no
             period; each period carries its own),

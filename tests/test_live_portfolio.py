@@ -664,29 +664,6 @@ class TestReadTradeLogs:
         assert [(s.logged_at, s.run_after, s.cash_before) for s in starts] == [
             (run1, run1 - window, D("132.45")), (run2, run1, D("110.07"))]
 
-    def test_a_purchase_carries_its_mid_spread(self, log_paths, pacific, monkeypatch):
-        # As reporter writes the row: A is 0.30 to buy YES and 0.70 to buy NO (midpoint 0.30), B
-        # 0.60 and 0.40 (midpoint 0.60). A same-title pair's row does not hold all four prices
-        _write_run(monkeypatch, T0, [_trade_result("A1", "B1", "executed")], 100.00)
-        _append_same_title_row(log_paths, "A2", "B2", 9)
-        trades, _, _ = live_portfolio.read_trade_logs(live_portfolio.trade_log_paths())
-        assert [t.mid_spread for t in trades] == [pytest.approx(0.30), None]
-
-    @pytest.mark.parametrize("prices,note,spread", [
-        # Midpoints 0.25 and 0.62: (0.26 + 1 - 0.76) / 2 and (0.64 + 1 - 0.40) / 2
-        ((0.26, 0.64, 0.76), "[time_series: YES A / NO B nB=0.4000 fees=$0.10] ", 0.37),
-        ((None, 0.64, 0.76), "[time_series: YES A / NO B nB=0.4000 fees=$0.10] ", None),
-        ((0.26, 0.64, "n/a"), "[time_series: YES A / NO B nB=0.4000 fees=$0.10] ", None),
-        ((0.26, 0.64, 0.76), "[time_series: YES A / NO B fees=$0.10] ", None),
-        ((0.26, 0.64, 0.76), "[same_title: NO A / YES B nB=0.4000 fees=$0.10] ", None),
-        ((0.26, 0.64, 0.76), None, None)])
-    def test_a_mid_spread_needs_every_price(self, prices, note, spread):
-        row = [None] * live_portfolio._LOG_COLUMNS
-        row[live_portfolio._COL_YES_ASK_A], row[live_portfolio._COL_YES_ASK_B] = prices[:2]
-        row[live_portfolio._COL_NO_ASK_A], row[live_portfolio._COL_NOTES] = prices[2], note
-        got = live_portfolio._logged_mid_spread(tuple(row))
-        assert got == (None if spread is None else pytest.approx(spread))
-
     def test_a_runs_sales_are_a_log_time_of_their_own(self, log_paths, pacific, monkeypatch):
         # Run 1 buys; a dry run would have sold; run 2 sells three positions
         # (a pair, a lone held market whose partner paid out, and a pair left
@@ -1850,9 +1827,9 @@ def _after(cash_at_start, ledger, *, flows=(), credits=(), read_at=READ, shards=
                    credits=tuple(credits))
 
 
-def _crypto(owner: str) -> str:
+def _crypto(event) -> str:
     """Bot purchases T1, T2 ... are Crypto; everything else is Other bets."""
-    return "Crypto" if owner.startswith("T") else OTHER_BETS
+    return "Crypto" if event.owner.startswith("T") else OTHER_BETS
 
 
 class TestHistory:
@@ -1885,6 +1862,55 @@ class TestHistory:
                                                START)
         assert history.cash == tuple(float(cash_then(moment)) for moment in history.times)
         assert sum(history.flows) == pytest.approx(float(sum((f.amount for f in flows), D(0))))
+        # Filed by price paid instead, the bot's contracts add up to the same at every moment
+        by_price = live_portfolio.build_history(account, ledger, Marks({}, {}, read_at),
+                                                live_portfolio._price_group, START)
+        assert by_price.times == history.times
+        for name in ("value", "net_cash", "spent"):
+            whole, split = getattr(history, name), getattr(by_price, name)
+            steps = [series for group, series in split.items() if group != OTHER_BETS]
+            for i in range(len(history.times)):
+                assert sum(series[i] for series in steps) == pytest.approx(
+                    whole["Crypto"][i] if "Crypto" in whole else 0.0)
+            assert split.get(OTHER_BETS) == whole.get(OTHER_BETS)
+
+    def test_each_contract_is_filed_by_its_own_price(self):
+        # One order filled at 29 and 31 cents, a NO bought at 40 (YES 60), and your own bet at
+        # 29. Five YES are then sold at 50 (the four at 29 first), and the market pays YES $1
+        bought = T0 + timedelta(seconds=1)
+        sold, settled = _utc(2026, 9, 29, 10), _utc(2026, 9, 30, 10)
+        ledger = _ledger(
+            [_fill("no", "B", T0, False, 10, "0.60"),
+             _fill("low", "A", bought, True, 4, "0.29", "0.04"),
+             _fill("high", "A", bought + timedelta(seconds=1), True, 6, "0.31"),
+             _fill("yours", "C", bought, True, 2, "0.29"),
+             _fill("sale", "A", sold, False, 5, "0.50")],
+            {"no": "T1", "low": "T1", "high": "T1"}, [Payout("A", settled, "yes", None, D(5))],
+            {"T1": frozenset({"A", "B"})})
+        # The price leaves the fee out, and stays with a contract until it is gone
+        assert [(e.ticker, e.contracts, e.price) for e in ledger.events] == [
+            ("B", D(10), D("0.40")), ("A", D(4), D("0.29")), ("C", D(2), D("0.29")),
+            ("A", D(6), D("0.31")), ("A", D(-4), D("0.29")), ("A", D(-1), D("0.31")),
+            ("A", D(-5), D("0.31"))]
+        read_at = _utc(2026, 10, 1, 12)
+        closes = live_portfolio.day_ends(START, read_at)
+        marks = Marks({t: tuple((c, D("0.60")) for c in closes) for t in "ABC"},
+                      {t: D("0.60") for t in "ABC"}, read_at)
+        history = live_portfolio.build_history(_after(D(100), ledger, read_at=read_at), ledger,
+                                               marks, live_portfolio._price_group, START)
+        assert live_portfolio._price_order(history) == ("20–30¢", "30–40¢", "40–50¢", OTHER_BETS)
+        # Start, the closes of Sep 29, Sep 30 and Oct 1 (New York midnights), the read
+        assert history.value == {
+            "20–30¢": pytest.approx((0.0, 2.4, 0.0, 0.0, 0.0)),
+            "30–40¢": pytest.approx((0.0, 3.6, 3.0, 0.0, 0.0)),
+            "40–50¢": pytest.approx((0.0, 4.0, 4.0, 4.0, 4.0)),
+            OTHER_BETS: pytest.approx((0.0, 1.2, 1.2, 1.2, 1.2))}
+        returns = {r.group: r for r in live_portfolio._group_returns(history, 0)}
+        assert {g: (r.pnl, r.put_in) for g, r in returns.items()} == {
+            "20–30¢": pytest.approx((0.80, 1.20)),     # $2.00 back on $1.16 and a 4 cent fee
+            "30–40¢": pytest.approx((3.64, 1.86)),     # $0.50 and $5.00 back on $1.86
+            "40–50¢": pytest.approx((0.0, 4.0)),
+            OTHER_BETS: pytest.approx((0.62, 0.58))}
 
     def _half_sold_pair(self, sale_price: str) -> History:
         """A bot pair bought, then 5 of its 10 YES A sold by you the next day."""
@@ -1936,7 +1962,7 @@ class TestHistory:
         read_at = _utc(2026, 10, 1, 12)
         history = live_portfolio.build_history(
             _after(D(100), ledger, read_at=read_at), ledger, Marks({}, {}, read_at),
-            lambda owner: "Old" if owner == "T9" else OTHER_BETS, START)
+            lambda event: "Old" if event.owner == "T9" else OTHER_BETS, START)
         assert history.value == {OTHER_BETS: (0.0,) * 5}
         assert history.net_cash[OTHER_BETS][-1] == pytest.approx(0.5)
 
@@ -2189,13 +2215,13 @@ class TestHoldingReturns:
     def _buy(when, contracts, spent, ticker="M", side="yes", owner="o"):
         """A purchase: contracts opened for `spent` dollars, fees included."""
         return live_portfolio.LedgerEvent(when, ticker, owner, side, D(contracts), -D(spent),
-                                          D(spent), D(spent))
+                                          D(spent), D(spent), D("0.40"))
 
     @staticmethod
     def _sell(when, contracts, cash, basis, ticker="M", side="yes", owner="o"):
         """A sale: contracts closed for `cash` dollars after fees, taking `basis` of their cost."""
         return live_portfolio.LedgerEvent(when, ticker, owner, side, -D(contracts), D(cash),
-                                          D(0), -D(basis))
+                                          D(0), -D(basis), D("0.40"))
 
     def _returns(self, events, daily, now, group_of=lambda owner: "G"):
         """holding_returns over FIRST to LAST, by ticker."""
@@ -2558,14 +2584,19 @@ def whole_account(kalshi, monkeypatch):
     return kalshi, fake
 
 
-class TestSpreadGroups:
-    """The 10% bands a purchase's mid spread is filed in."""
+class TestPriceGroups:
+    """The 10-cent steps a contract's price is filed in."""
 
-    @pytest.mark.parametrize("mid_spread,group", [
-        (0.0, "0–10%"), (0.0999, "0–10%"), (0.10, "10–20%"), (0.30, "30–40%"), (0.345, "30–40%"),
-        (0.9999, "90–100%"), (1.0, "90–100%"), (None, live_portfolio.NOT_RECORDED)])
-    def test_the_band_of_a_spread(self, mid_spread, group):
-        assert live_portfolio._spread_group(mid_spread) == group
+    @pytest.mark.parametrize("price,group", [
+        ("0.001", "0–10¢"), ("0.0999", "0–10¢"), ("0.10", "10–20¢"), ("0.2999", "20–30¢"),
+        ("0.30", "30–40¢"), ("0.57", "50–60¢"), ("0.70", "70–80¢"), ("0.999", "90–100¢"),
+        ("1", "90–100¢")])
+    def test_the_step_of_a_price(self, price, group):
+        def event(owner):
+            return live_portfolio.LedgerEvent(T0, "M", owner, "yes", D(1), -D(price), D(price),
+                                              D(price), D(price))
+        assert live_portfolio._price_group(event("T1")) == group
+        assert live_portfolio._price_group(event(OTHER_BETS)) == OTHER_BETS
 
 
 class TestBuildLiveView:
@@ -2635,24 +2666,29 @@ class TestBuildLiveView:
             "A1", "B1", "X"}
         assert view.changing is False
         assert view.credits == ()
-        # The same account by tag and by mid spread (0.60 less 0.30): your own bet is in neither
+        # The same account by tag, and by price paid: YES A1 at 0.30 and NO B1 at 0.40 are in
+        # different steps, and your own bet is in neither
         assert [(b.key, b.group_order) for b in view.breakdowns] == [
             (live_portfolio.BY_TAG, ("BTC", OTHER_BETS)),
-            (live_portfolio.BY_SPREAD, ("30–40%", OTHER_BETS))]
+            (live_portfolio.BY_PRICE, ("30–40¢", "40–50¢", OTHER_BETS))]
+        tags, prices = view.breakdowns
         for split in view.breakdowns:
             assert split.history.times == view.history.times
             assert split.history.cash == view.history.cash
-            # One bot pair, so its group holds what its category holds, and returns the same
-            group = split.group_order[0]
-            assert split.history.value[group] == view.history.value["Crypto"]
             assert split.history.value[OTHER_BETS] == view.history.value[OTHER_BETS]
-            assert [[(r.pnl, r.put_in, r.ret) for r in groups] for groups in split.returns] == [
-                [(r.pnl, r.put_in, r.ret) for r in p.groups] for p in view.periods]
+        # One bot pair, so its tag holds what its category holds, and returns the same
+        assert tags.history.value["BTC"] == view.history.value["Crypto"]
+        assert [[(r.pnl, r.put_in, r.ret) for r in groups] for groups in tags.returns] == [
+            [(r.pnl, r.put_in, r.ret) for r in p.groups] for p in view.periods]
+        # A1's $3.90 is worth $5.85 now; B1's $5.20 is worth $5.20
+        assert [(r.group, r.pnl, r.put_in) for r in prices.returns[0][:2]] == [
+            ("30–40¢", pytest.approx(1.95), pytest.approx(3.90)),
+            ("40–50¢", pytest.approx(0.0), pytest.approx(5.20))]
 
-    def test_two_pairs_split_by_tag_and_by_mid_spread(self, whole_account, log_paths, pacific,
-                                                      monkeypatch):
-        # A second pair from a run an hour later: the same category, another tag, and a later
-        # contract at 0.45 (mid spread 0.15), so each split files the two pairs apart
+    def test_two_pairs_split_by_tag_and_by_price(self, whole_account, log_paths, pacific,
+                                                 monkeypatch):
+        # A second pair from a run an hour later, of the same category and another tag: YES at
+        # 0.30 like the first pair's, and NO at 0.55
         kalshi, fake = whole_account
         self._account(kalshi, fake, positions={"A1": "13.00", "B1": "-13.00", "X": "5.00",
                                                "A2": "10.00", "B2": "-10.00"})
@@ -2665,33 +2701,32 @@ class TestBuildLiveView:
         closes = live_portfolio.day_ends(T0 - timedelta(days=3), datetime.now(UTC))
         for ticker, mid in (("A2", ("0.30", "0.40")), ("B2", ("0.40", "0.50"))):
             fake.batch[ticker] = [_candle(c, *mid) for c in closes]
-        second = _trade_result("A2", "B2", "executed", count=10)
-        second.spec.pair.pB, second.spec.pair.nB = 0.45, 0.55
         _write_run(monkeypatch, T0, [_trade_result("A1", "B1", "executed")], 100.00)
-        _write_run(monkeypatch, later, [second], 90.90)
+        _write_run(monkeypatch, later, [_trade_result("A2", "B2", "executed", count=10)], 90.90)
         view = live_portfolio.build_live_view(
             object(), risk_free=None,
             series_categories={**self.CATEGORIES, "KXETH": ("Crypto", ("ETH", "BTC"))},
             trade_logs=live_portfolio.trade_log_paths())
         assert view.group_order == ("Crypto", OTHER_BETS)
-        tags, spreads = view.breakdowns
-        # Tags in the order they first appeared; bands lowest first, though the second pair's
-        # is the lower
+        tags, prices = view.breakdowns
+        # Tags in the order they first appeared; steps of price lowest first
         assert tags.group_order == ("BTC", "ETH", OTHER_BETS)
-        assert spreads.group_order == ("10–20%", "30–40%", OTHER_BETS)
+        assert prices.group_order == ("30–40¢", "40–50¢", "50–60¢", OTHER_BETS)
         for split in view.breakdowns:
             for i in range(len(view.history.times)):
                 assert split.history.total(i) == pytest.approx(view.history.total(i))
             for groups, period in zip(split.returns, view.periods, strict=True):
-                assert len(groups) == 3
                 assert sum(r.pnl for r in groups) == pytest.approx(
                     sum(r.pnl for r in period.groups))
-        # ETH is the pair in the 10-20% band: 10 contracts bought at 0.30 and 0.55, now 0.35
-        # and 0.55
-        [eth] = [r for r in tags.returns[0] if r.group == "ETH"]
-        [low] = [r for r in spreads.returns[0] if r.group == "10–20%"]
-        assert (eth.pnl, eth.put_in) == (low.pnl, low.put_in) == (
-            pytest.approx(0.50), pytest.approx(8.50))
+        # ETH is the second pair: 10 contracts at 0.30 and 0.55, now worth 0.35 and 0.55
+        assert [(r.group, r.pnl, r.put_in) for r in tags.returns[0][:2]] == [
+            ("BTC", pytest.approx(1.95), pytest.approx(9.10)),
+            ("ETH", pytest.approx(0.50), pytest.approx(8.50))]
+        # Both pairs' YES contracts are in the first step, and their NO contracts apart
+        assert [(r.group, r.pnl, r.put_in) for r in prices.returns[0][:3]] == [
+            ("30–40¢", pytest.approx(2.45), pytest.approx(6.90)),
+            ("40–50¢", pytest.approx(0.0), pytest.approx(5.20)),
+            ("50–60¢", pytest.approx(0.0), pytest.approx(5.50))]
 
     def test_kalshis_credits_are_in_the_cash_and_counted_from_the_start(
             self, whole_account, log_paths, pacific, monkeypatch):

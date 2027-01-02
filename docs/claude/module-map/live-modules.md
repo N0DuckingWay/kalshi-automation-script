@@ -322,7 +322,7 @@ Adds each run's trades and sales to `trade_log.xlsx`, writes the workbook of a d
 
 **The rules:**
 
-- **Change the log's layout only together with `live_portfolio`,** which reads it back for the Portfolio tab. It relies on the column titles (`live_portfolio._LOG_HEADERS`), the fallback files' names (`_FALLBACK_LOG`), sale notes that start `[sale: ` (`_SALE_NOTE`), the three asking-price columns and the `nB=` price in the notes (`_logged_mid_spread`), and times on the bot's own clock, Pacific (`_log_readings`).
+- **Change the log's layout only together with `live_portfolio`,** which reads it back for the Portfolio tab. It relies on the column titles (`live_portfolio._LOG_HEADERS`), the fallback files' names (`_FALLBACK_LOG`), sale notes that start `[sale: ` (`_SALE_NOTE`), and times on the bot's own clock, Pacific (`_log_readings`).
 - **Put a note about the whole run on its separator row, never in a new column.** An existing workbook keeps the header row it was made with.
 - **Never lose a run's rows.** Each save replaces the whole file at once (BS-18). When another program holds the log's lock for too long, the rows go to a separate file with a new name (TS-18).
 - **`report_trades`, `report_sales` and `write_run_report` must never raise.** They run after money has moved, and an error there would stop the run before it writes the trade log.

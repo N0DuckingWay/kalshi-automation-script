@@ -2804,6 +2804,11 @@ LIVE_DASHBOARD_PLOTLY_SRI = "sha384-H7GB7Kme/VbPI/0S4LNq7OixFNVRgRGE8kyqTntBuiXl
 # when the account is shown by tag, and the rest are then "More tags".
 LIVE_DASHBOARD_MAX_CATEGORY_BANDS = 6
 
+# How many equal steps the Portfolio tab splits the price paid for a contract into
+# ($0 to $1): 10 makes each step 10 cents. live_dashboard._PRICE_RAMP holds one
+# color per step, so change the two together.
+LIVE_PRICE_BANDS = 10
+
 # Which side each leg of a time-series pair buys, as (side bought on market_a,
 # side bought on market_b): YES on the earlier contract (market_a), NO on the
 # later (market_b). scanner.leg_sides() is the ONLY reader — never hardcode a

@@ -69,10 +69,9 @@ from kalshi_betting.live_dashboard import (
     payload,
 )
 from kalshi_betting.live_portfolio import (
-    BY_SPREAD,
+    BY_PRICE,
     BY_TAG,
     INTEREST_CREDIT,
-    NOT_RECORDED,
     OTHER_BETS,
     CashCheck,
     Credit,
@@ -135,7 +134,7 @@ def _holding(ticker, group, side="yes", contracts="10", price="0.45", cost="3.07
 
 
 def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
-          history=True, tags=None, spreads=None, **changes) -> LiveView:
+          history=True, tags=None, prices=None, **changes) -> LiveView:
     """
     A LiveView as build_live_view returns one, its periods worked out by live_portfolio itself.
 
@@ -147,8 +146,8 @@ def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
         history (bool): False for a view from before the bot's first trade.
         tags (dict[str, float] | None): Each tag's value at the start; None is BTC, Rain and
             Other bets.
-        spreads (dict[str, float] | None): Each mid-spread group's likewise; None is two
-            bands and Other bets.
+        prices (dict[str, float] | None): Each step of price paid's likewise; None is two
+            steps and Other bets.
         **changes: Any other field.
 
     Returns:
@@ -163,11 +162,10 @@ def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
         for label, months, days in config.LIVE_DASHBOARD_PERIODS)
     order = live_portfolio._group_order(hist, list(held))
     tags = {"BTC": 20.0, "Rain": 10.0, OTHER_BETS: 5.0} if tags is None else tags
-    spreads = ({"60–70%": 12.0, "20–30%": 18.0, OTHER_BETS: 5.0} if spreads is None
-               else spreads)
+    prices = {"60–70¢": 12.0, "20–30¢": 18.0, OTHER_BETS: 5.0} if prices is None else prices
     splits = () if periods is None else tuple(
         live_portfolio._breakdown(key, _history(split), periods)
-        for key, split in ((BY_TAG, tags), (BY_SPREAD, spreads)))
+        for key, split in ((BY_TAG, tags), (BY_PRICE, prices)))
     view = LiveView(READ, D("90.9050"), D("12.25"), held, order, hist, periods, (),
                     CashCheck(22, 22, D("0.0075"), ()), None, False, tuple(warnings),
                     breakdowns=splits)
@@ -471,7 +469,7 @@ class TestArea:
 
 
 class TestBreakdowns:
-    """The value chart and the returns by category, by tag and by mid spread at purchase."""
+    """The value chart and the returns by category, by tag and by price paid per contract."""
 
     def test_each_button_has_its_chart_and_its_returns(self):
         view = _view()
@@ -479,12 +477,12 @@ class TestBreakdowns:
         assert [(b["name"], b["value_title"], b["return_title"]) for b in out] == [
             ("Category", "Account value by category", "Return by category"),
             ("Tag", "Account value by tag", "Return by tag"),
-            ("Mid spread", "Account value by mid spread at purchase",
-             "Return by mid spread at purchase")]
+            ("Price paid", "Account value by price paid per contract",
+             "Return by price paid per contract")]
         bands = [[t["name"] for t in b["area"]["data"]] for b in out]
         assert bands == [[CASH, "Crypto", "Climate", OTHER_BETS, "Total"],
                          [CASH, "BTC", "Rain", OTHER_BETS, "Total"],
-                         [CASH, "20–30%", "60–70%", OTHER_BETS, "Total"]]
+                         [CASH, "20–30¢", "60–70¢", OTHER_BETS, "Total"]]
         for b, names in zip(out, bands, strict=True):
             assert b["area_table"]["head"] == ["Time (New York)", *names]
             # One set of returns per period, each in dollars and in percent
@@ -527,24 +525,21 @@ class TestBreakdowns:
         assert text(["A", "B", "C", "D"]) == "A, B, C, D"
         assert text(["A", "B", "C", "D", "E", "F"]) == "A, B, C, D and 2 more"
 
-    def test_each_spread_band_has_its_own_step_of_blue(self):
-        assert len(set(live_dashboard._SPREAD_RAMP)) == config.MODEL_SPREAD_BAND_COUNT
+    def test_each_step_of_price_has_its_own_shade_of_blue(self):
+        ramp = live_dashboard._PRICE_RAMP
+        assert len(set(ramp)) == len(ramp) == config.LIVE_PRICE_BANDS
 
-        def colors(spreads):
-            data = payload(_view(spreads=spreads))["breakdowns"][2]["area"]["data"]
+        def colors(prices):
+            data = payload(_view(prices=prices))["breakdowns"][2]["area"]["data"]
             return {t["name"]: t["fillcolor"] for t in data if "fillcolor" in t}
 
-        few = colors({"70–80%": 1.0, "20–30%": 1.0})
-        assert few == {CASH: live_dashboard._CASH_COLOR,
-                       "20–30%": live_dashboard._SPREAD_RAMP[2],
-                       "70–80%": live_dashboard._SPREAD_RAMP[7]}
-        # Every band has a name and a color, whichever others are there
-        names = [live_portfolio.spread_band_name(i)
-                 for i in range(config.MODEL_SPREAD_BAND_COUNT)]
-        every = colors({NOT_RECORDED: 1.0, **dict.fromkeys(names, 1.0)})
-        assert list(every) == [CASH, *names, NOT_RECORDED]
-        assert [every[name] for name in names] == list(live_dashboard._SPREAD_RAMP)
-        assert every[NOT_RECORDED] == live_dashboard._MORE_COLOR
+        assert colors({"70–80¢": 1.0, "20–30¢": 1.0}) == {
+            CASH: live_dashboard._CASH_COLOR, "20–30¢": ramp[2], "70–80¢": ramp[7]}
+        # Every step has a name and a color, whichever others are there
+        names = [live_portfolio.price_band_name(i) for i in range(config.LIVE_PRICE_BANDS)]
+        every = colors(dict.fromkeys(reversed(names), 1.0))
+        assert list(every.items()) == [(CASH, live_dashboard._CASH_COLOR),
+                                       *zip(names, ramp, strict=True)]
 
 
 class TestHoldings:
@@ -644,10 +639,8 @@ class TestNotes:
             "during a day shows as a slope up to that day's close.")
         assert notes[5] == (
             "A purchase's tag is its earlier contract's first Kalshi tag; \"General\" means it "
-            "has none. Its mid spread at purchase is the later contract's midpoint less the "
-            "earlier one's, worked out from the prices in the trade log, so it can be about a "
-            "cent off what the bot measured. \"Not recorded\" means the log does not hold those "
-            "prices.")
+            "has none. By price paid, each contract is filed by what it was bought at itself, "
+            "before fees, so a pair's two contracts are usually in two different steps.")
         assert len(notes) == 6
 
     def test_the_credits_note_says_how_much_of_the_profit_kalshi_paid_in(self):
@@ -908,7 +901,7 @@ class TestPageApp:
                 '<div class="periods" role="group" aria-label="Break down by">'
                 '<button type="button" id="split-0" aria-pressed="true">Category</button>'
                 '<button type="button" id="split-1" aria-pressed="false">Tag</button>'
-                '<button type="button" id="split-2" aria-pressed="false">Mid spread</button>'
+                '<button type="button" id="split-2" aria-pressed="false">Price paid</button>'
                 '</div>\n<div id="live-area" class="chart"></div>') in page
         assert ('<h2 id="live-returns-title">Return by category</h2>\n'
                 '<div class="periods" role="group" aria-label="Returns in">'
@@ -2416,7 +2409,7 @@ class TestPageScript:
         data = payload(_view())
         snaps = _run_live_script(
             tmp_path, [{"status": 200, "body": data}, {"status": 200, "body": data}],
-            [["settle"], ["snap", "shown"], ["click", "split-2"], ["snap", "spread"],
+            [["settle"], ["snap", "shown"], ["click", "split-2"], ["snap", "price"],
              ["click", "unit-1"], ["snap", "percent"], ["click", "period-1"], ["snap", "period"],
              ["click", "live-refresh"], ["settle"], ["snap", "refreshed"],
              ["click", "split-1"], ["snap", "tag"]])
@@ -2448,7 +2441,7 @@ class TestPageScript:
         whole = [("react", "live-area"), ("react", "live-groups"), ("relayout", "live-area")]
         assert check("shown", 0, 0, 0) == whole
         # A breakdown click draws both charts, keeping the period
-        assert check("spread", 2, 0, 0) == whole
+        assert check("price", 2, 0, 0) == whole
         # A unit click draws the returns alone
         assert check("percent", 2, 1, 0) == [("react", "live-groups")]
         # Both choices outlast a period click and a refresh
@@ -2456,7 +2449,7 @@ class TestPageScript:
         assert check("refreshed", 2, 1, 1) == whole
         assert check("tag", 1, 1, 1) == whole
         # Only the page's opening and the refresh read the account
-        assert [len(snaps[n]["fetches"]) for n in ("spread", "percent", "period", "tag")] == [
+        assert [len(snaps[n]["fetches"]) for n in ("price", "percent", "period", "tag")] == [
             0, 0, 0, 0]
 
     def test_the_two_rows_of_period_buttons_stay_in_step(self, tmp_path):
